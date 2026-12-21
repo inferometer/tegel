@@ -1,0 +1,1721 @@
+// tests/backend/arch/turing/turing_host_test.cpp - host-only tests for the Turing (sm_75) backend.
+//
+// Covers: registration/support check (cc 7.5 only), mixed sm86+sm75 backend selection and multi-device planning with
+// the Ampere backend, OpTable OpInfo availability/capturability matrix, codec support queries and refusal paths,
+// prepare-stage validation with device-resident dummy weights, scratch sizing, scalar codec parity, routing/rope
+// helpers, software E4M3/E2M1/BF16 helpers, Turing MMA fragment lowering math (host emulation of m16n8k32 ->
+// 4x m8n8k16 and m16n8k16 -> 2x m16n8k8), and the CPU expert path.
+// No GPU execution: run via tests/backend/arch/turing/run_host_tests.sh (builds basalt_backend_turing +
+// basalt_backend_ampere first).
+#include "basalt/backend/backend.hpp"
+#include "basalt/backend/cuda/arch.hpp"
+#include "basalt/backend/device.hpp"
+#include "basalt/backend/ext.hpp"
+#include "basalt/backend/plan.hpp"
+#include "backend/common/codec/codec.hpp"
+#include "backend/common/cpu_bridge.hpp"
+
+#include "backend/arch/ampere/ampere.hpp"
+#include "backend/arch/turing/ext_turing.hpp"
+#include "backend/arch/turing/turing.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace basalt::backend;
+namespace tb = basalt::backend::arch::turing;
+namespace ab = basalt::backend::arch::ampere;
+
+namespace {
+
+int fails = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++fails;
+    }
+}
+
+bool near(float a, float b, float tol = 1e-5f) { return std::fabs(a - b) <= tol; }
+
+DeviceCaps caps_for(cuda::CudaArch a, int dev_index = -1) {
+    DeviceCaps c = cuda::cuda_caps_for(a);
+    c.device_index = dev_index;
+    return c;
+}
+
+WeightPlan fake_weight(int64_t rows, int64_t cols, QuantFormat fmt = QuantFormat::F32) {
+    WeightPlan w;
+    w.source_fmt = fmt;
+    w.device_fmt = fmt;
+    w.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1000));  // dummy device pointer (never read)
+    w.rows = rows;
+    w.cols = cols;
+    w.row_bytes = tb::tur_format_row_bytes(fmt, cols);
+    w.backend_tag = tb::kWeightFlagDeviceResident;
+    return w;
+}
+
+struct DummyView {
+    static WeightView make(int64_t rows, int64_t cols, QuantFormat fmt) {
+        WeightView v;
+        v.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x2000));
+        v.fmt = fmt;
+        v.rows = rows;
+        v.cols = cols;
+        v.row_bytes = tb::tur_format_row_bytes(fmt, cols);
+        v.flags = tb::kExpertLayerFlagDeviceResident;
+        return v;
+    }
+};
+
+}  // namespace
+
+// ---- Turing backend registration, selection and mixed sm86+sm75 hooks -----------------------------------------
+void test_backend_registration() {
+    const Backend& b = tb::make_backend();
+    check(valid_backend(b), "turing make_backend() is a valid backend");
+    check(b.kind == BackendKind::Cuda, "turing backend kind is Cuda");
+    check(std::string(b.name) == "cuda-turing", "backend name is cuda-turing");
+    check(b.api_version == kBackendApiVersion, "turing backend api version");
+    check(b.ops != nullptr && b.ops->api_version == kStageApiVersion, "turing op table api version");
+    check(b.supports_device != nullptr && b.open_device != nullptr && b.close_device != nullptr && b.prepare != nullptr,
+          "turing backend hooks populated");
+
+    // supports_device matrix: cc 7.5 only.
+    {
+        DeviceCaps c;
+        c.kind = BackendKind::Cuda;
+        c.cc_major = 7;
+        c.cc_minor = 5;
+        check(b.supports_device(c), "turing supports cc 7.5");
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "turing refuses Volta sm_70");
+        c.cc_minor = 2;
+        check(!b.supports_device(c), "turing refuses Volta sm_72");
+        c.cc_minor = 5;
+        c.cc_major = 6;
+        check(!b.supports_device(c), "turing refuses Pascal sm_65-like cc");
+        c.cc_major = 6;
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "turing refuses Pascal sm_60");
+        c.cc_major = 6;
+        c.cc_minor = 1;
+        check(!b.supports_device(c), "turing refuses Pascal sm_61");
+        c.cc_major = 8;
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "turing refuses Ampere sm_80");
+        c.cc_major = 8;
+        c.cc_minor = 6;
+        check(!b.supports_device(c), "turing refuses Ampere sm_86");
+        c.cc_minor = 9;
+        check(!b.supports_device(c), "turing refuses Ada sm_89");
+        c.cc_major = 12;
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "turing refuses Blackwell sm_120");
+    }
+
+    // select_backend_from with both old-GPU backends available: sm75 -> turing, sm80/86 -> ampere.
+    const Backend& amp = ab::make_backend();
+    {
+        const Backend* candidates[] = {&b, &amp};
+        const Backend* out = nullptr;
+        std::string err;
+        DeviceCaps c75 = caps_for(cuda::CudaArch::Sm75);
+        check(select_backend_from(candidates, c75, out, err).ok() && out == &b,
+              "select_backend_from picks turing on sm75");
+        DeviceCaps c86 = caps_for(cuda::CudaArch::Sm86);
+        out = nullptr;
+        check(select_backend_from(candidates, c86, out, err).ok() && out == &amp,
+              "select_backend_from picks ampere on sm86");
+        DeviceCaps c80 = caps_for(cuda::CudaArch::Sm80);
+        out = nullptr;
+        check(select_backend_from(candidates, c80, out, err).ok() && out == &amp,
+              "select_backend_from picks ampere on sm80");
+        DeviceCaps c61 = caps_for(cuda::CudaArch::Sm61);
+        out = nullptr;
+        Result r = select_backend_from(candidates, c61, out, err);
+        check(r.status == Status::Refused && out == nullptr, "select_backend_from refuses sm61 with both backends");
+        check(err.find("does not support") != std::string::npos, "refusal names unsupported device");
+    }
+
+    // create_device + close_device (host-only caps device_index = -1 so no CUDA runtime calls).
+    {
+        DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+        std::unique_ptr<Device> dev;
+        Result r = create_device(b, caps, dev);
+        check(r.ok() && dev != nullptr, "create_device succeeds for sm75");
+        if (dev != nullptr) {
+            check(std::string(dev->backend_name()) == "cuda-turing", "device backend name cuda-turing");
+            check(dev->caps().cc_major == 7 && dev->caps().cc_minor == 5, "device caps preserved");
+            check(dev->state() != nullptr, "open_device allocated Turing state");
+            check(!dev->caps().async_copy && !dev->caps().tma && !dev->caps().tensor_core_fp8 &&
+                      !dev->caps().tensor_core_fp4 && !dev->caps().programmatic_dependent_launch,
+                  "sm75 caps carry no cp.async/TMA/FP8/FP4/PDL");
+            check(dev->caps().tensor_core_f16 && dev->caps().tensor_core_i8 && dev->caps().dp4a,
+                  "sm75 caps carry HMMA/IMMA/dp4a");
+        }
+        DeviceCaps bad = caps_for(cuda::CudaArch::Sm86);
+        std::unique_ptr<Device> dev_bad;
+        Result rb = create_device(b, bad, dev_bad);
+        check(rb.status == Status::Refused && dev_bad == nullptr, "create_device refused for sm86 caps");
+        if (!rb.ok()) check(rb.message.find("7.5") != std::string::npos, "turing refusal names cc 7.5");
+    }
+
+    // builtin registry: generated builtin_backends.inc lists turing (and ampere) when both libs are linked.
+    {
+        bool found_turing = false;
+        bool found_ampere = false;
+        for (const Backend* p : builtin_backends()) {
+            if (p != nullptr && std::string(p->name) == "cuda-turing") found_turing = true;
+            if (p != nullptr && std::string(p->name) == "cuda-ampere") found_ampere = true;
+        }
+        check(found_turing, "builtin_backends contains cuda-turing when generated inc is linked");
+        check(found_ampere, "builtin_backends contains cuda-ampere (mixed-arch build)");
+        DeviceCaps c75 = caps_for(cuda::CudaArch::Sm75);
+        std::unique_ptr<Device> dev;
+        Result r = open_device(c75, dev);
+        check(r.ok() && dev != nullptr && std::string(dev->backend_name()) == "cuda-turing",
+              "open_device via registry selects turing on sm75");
+        DeviceCaps c86 = caps_for(cuda::CudaArch::Sm86);
+        std::unique_ptr<Device> dev86;
+        Result r86 = open_device(c86, dev86);
+        check(r86.ok() && dev86 != nullptr && std::string(dev86->backend_name()) == "cuda-ampere",
+              "open_device via registry selects ampere on sm86");
+    }
+}
+
+void test_runtime_gating() {
+    DeviceCaps c75 = caps_for(cuda::CudaArch::Sm75);
+    DeviceCaps c80 = caps_for(cuda::CudaArch::Sm80);
+    DeviceCaps c86 = caps_for(cuda::CudaArch::Sm86);
+    DeviceCaps c89 = caps_for(cuda::CudaArch::Sm86);
+    c89.cc_major = 8;
+    c89.cc_minor = 9;
+    DeviceCaps c70 = caps_for(cuda::CudaArch::Sm70);
+    DeviceCaps c61 = caps_for(cuda::CudaArch::Sm61);
+    check(!tb::fp4_dense_supported(c75) && !tb::moe_fp4_supported(c75) && !tb::mxfp8_prompt_supported(c75) &&
+              !tb::hc_fp8_mix_supported(c75) && !tb::dense_tc_supported(c75) && !tb::hc_fused_supported(c75) &&
+              !tb::qsa_block_scores_bf16_ready(c75) && !tb::cluster_kernels_supported(c75) &&
+              !tb::warp_reduce_intrinsics_supported(c75) && !tb::cp_async_supported(c75) &&
+              !tb::bf16_tensor_supported(c75) && !tb::fp8_tensor_supported(c75) && !tb::fp4_tensor_supported(c75),
+          "sm120a/Ada/sm80-only fast paths and features disabled on Turing");
+    check(tb::q8_i8_mma_supported(c75) && tb::hmma_f16_supported(c75) && tb::dp4a_supported(c75),
+          "Turing IMMA/HMMA/dp4a paths enabled on sm75");
+    for (const DeviceCaps* c : {&c80, &c86, &c89, &c70, &c61}) {
+        check(!tb::q8_i8_mma_supported(*c) && !tb::hmma_f16_supported(*c) && !tb::dp4a_supported(*c),
+              "Turing instruction predicates reject non-sm75 cards");
+    }
+}
+
+void test_extension_registry() {
+    struct TestExt {
+        int magic;
+    };
+    static const TestExt kExt1{11};
+    static const TestExt kExt2{22};
+    tb::clear_extension_registry();
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    check(create_device(tb::make_backend(), caps, dev).ok() && dev != nullptr,
+          "device for extension registry test");
+    if (dev == nullptr) return;
+    check(dev->ops().extension == &tb::extension_lookup, "turing OpTable has extension hook");
+    check(find_extension(*dev, "test_ext", 1) == nullptr, "empty extension registry returns null");
+    check(tb::extension_lookup(nullptr, 1) == nullptr, "null arch lookup returns null");
+
+    const ExtensionEntry table[] = {
+        {"test_ext", 1, &kExt1},
+        {"test_ext", 2, &kExt2},
+        {"null_abi", 1, nullptr},
+    };
+    check(tb::register_extension_table(table, 3).ok(), "register extension table");
+    check(find_extension(*dev, "test_ext", 1) == &kExt1, "extension v1 found through Device");
+    check(find_extension(*dev, "test_ext", 2) == &kExt2, "extension v2 found through Device");
+    const TestExt* typed = extension_for<TestExt>(*dev, "test_ext", 1);
+    check(typed == &kExt1 && typed->magic == 11, "typed extension_for v1");
+    check(has_extension(*dev, "test_ext", 2) && !has_extension(*dev, "test_ext", 3),
+          "has_extension exact version");
+    check(find_extension(*dev, "null_abi", 1) == nullptr, "null abi table slot skipped");
+    check(tb::register_extension_table(table, 1).ok(), "duplicate identical extension registration is idempotent");
+    check(tb::register_extension("test_ext", 1, &kExt2).status == Status::Refused,
+          "conflicting extension registration refused");
+    check(tb::register_extension(nullptr, 1, &kExt1).status == Status::Error, "null arch registration error");
+    check(tb::register_extension("test_ext", 3, nullptr).status == Status::Error, "null abi registration error");
+    check(tb::register_extension_table(nullptr, 1).status == Status::Error, "null table registration error");
+    check(tb::register_extension("test_ext3", 7, &kExt1).ok() && tb::extension_lookup("test_ext3", 7) == &kExt1,
+          "register_extension single entry");
+    check(has_stage(available_stages(dev->ops()), StageId::Extension),
+          "extension stage available with installed hook");
+    std::string err;
+    check(check_stage_support(dev->ops(), StageId::Extension, CapturePolicy{RunMode::Captured, true}, err).ok(),
+          "extension stage support check passes");
+    tb::clear_extension_registry();
+    check(find_extension(*dev, "test_ext", 1) == nullptr && find_extension(*dev, "test_ext3", 7) == nullptr,
+          "clear_extension_registry empties registry");
+}
+
+void test_codec_profile_alignment() {
+    // T3 shared old-GPU policy (profile.cpp) and the Turing backend-local codec (codec_turing.cpp) should agree for
+    // every format/role on sm75 except the documented policy differences: T3 reports standard GGUF blocks Native on
+    // Turing (generic dp4a/IMMA assumption) while codec_turing reports them Decode (on-the-fly software decode), and
+    // T3 reports NVFP4_PLANES Decode while codec_turing reports None (no whole-matrix plane decoder in this backend).
+    // Everything else (elements, Norm, Vision, hardware FP8/FP4 software Decode, activation-only None) must match.
+    const TensorRole roles[] = {TensorRole::Dense,    TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                TensorRole::Router,   TensorRole::Head,         TensorRole::Embedding,
+                                TensorRole::Norm,     TensorRole::SideTable,    TensorRole::Vision};
+    const QuantFormat fmts[] = {
+        QuantFormat::F32,     QuantFormat::F16,     QuantFormat::BF16,       QuantFormat::Q8_0,
+        QuantFormat::I8,      QuantFormat::F8_E4M3, QuantFormat::NVFP4,      QuantFormat::NVFP4_PLANES,
+        QuantFormat::MXFP4,   QuantFormat::MXFP8,   QuantFormat::Q4_0,       QuantFormat::Q4_1,
+        QuantFormat::Q5_0,    QuantFormat::Q5_1,    QuantFormat::Q2_0,       QuantFormat::Q2_K,
+        QuantFormat::Q3_K,    QuantFormat::Q4_K,    QuantFormat::Q5_K,       QuantFormat::Q6_K,
+        QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS,  QuantFormat::Q8_1,       QuantFormat::Q8_K,
+        QuantFormat::Q8P,     QuantFormat::IQ1_S,   QuantFormat::IQ2_XS,     QuantFormat::IQ3_XXS,
+        QuantFormat::TQ1_0,   QuantFormat::EXL3_1,  QuantFormat::STQ_P1_N32, QuantFormat::Unknown,
+    };
+    auto is_standard = [](QuantFormat f) {
+        switch (f) {
+            case QuantFormat::Q4_0:
+            case QuantFormat::Q4_1:
+            case QuantFormat::Q5_0:
+            case QuantFormat::Q5_1:
+            case QuantFormat::Q8_0:
+            case QuantFormat::Q2_K:
+            case QuantFormat::Q3_K:
+            case QuantFormat::Q4_K:
+            case QuantFormat::Q5_K:
+            case QuantFormat::Q6_K:
+            case QuantFormat::IQ4_NL:
+            case QuantFormat::IQ4_XS:
+            case QuantFormat::Q2_0:
+                return true;
+            default:
+                return false;
+        }
+    };
+    const codec::CodecProfile profile = codec::profile_from_caps(caps_for(cuda::CudaArch::Sm75));
+    check(profile.family == codec::ArchFamily::Turing, "T3 profile maps sm75 to Turing family");
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    if (!create_device(tb::make_backend(), caps, dev).ok() || dev == nullptr) {
+        check(false, "device for codec profile alignment test");
+        return;
+    }
+    bool all_ok = true;
+    bool saw_gguf_difference = false;
+    bool saw_planes_difference = false;
+    bool saw_vision_difference = false;
+    for (TensorRole role : roles) {
+        for (QuantFormat f : fmts) {
+            const SupportLevel shared_policy = codec::support_level(profile, f, role);
+            const SupportLevel backend_level = device_support_level(*dev, f, role);
+            if (role == TensorRole::Vision && backend_level == SupportLevel::None) {
+                // No Turing GPU vision stage: backend is truthful None; T3 only special-cases Ampere Vision so far.
+                saw_vision_difference = true;
+                continue;
+            }
+            if (is_standard(f) && shared_policy == SupportLevel::Native && backend_level == SupportLevel::Decode) {
+                saw_gguf_difference = true;  // T3 assumes native dp4a/IMMA, backend uses software decode
+                continue;
+            }
+            if (f == QuantFormat::NVFP4_PLANES && shared_policy == SupportLevel::Decode &&
+                backend_level == SupportLevel::None) {
+                saw_planes_difference = true;  // no whole-matrix NVFP4 plane decoder in this backend
+                continue;
+            }
+            if (shared_policy != backend_level) {
+                std::printf("codec mismatch role=%d fmt=%s shared=%s backend=%s\n", static_cast<int>(role),
+                            quant_format_name(f), support_level_name(shared_policy),
+                            support_level_name(backend_level));
+                all_ok = false;
+            }
+        }
+    }
+    check(all_ok, "T3 profile and Turing codec agree except documented GGUF Decode / NVFP4_PLANES None / Vision None");
+    check(saw_gguf_difference && saw_planes_difference && saw_vision_difference,
+          "documented T3/Turing policy differences observed");
+    // KV policy agreement.
+    for (KvFormat kf : {KvFormat::F32, KvFormat::F16, KvFormat::FP8, KvFormat::INT8, KvFormat::NVFP4, KvFormat::K8V4,
+                        KvFormat::K8V5}) {
+        const bool shared_kv = codec::supports_kv(profile, kf);
+        const bool backend_kv = device_supports_kv(*dev, kf);
+        if (shared_kv != backend_kv) {
+            std::printf("kv policy mismatch fmt=%s shared=%d backend=%d\n", kv_format_name(kf),
+                        static_cast<int>(shared_kv), static_cast<int>(backend_kv));
+            all_ok = false;
+        }
+    }
+    check(all_ok, "T3 KV policy matches Turing codec");
+}
+
+void test_op_table_metadata() {
+    const Backend& b = tb::make_backend();
+    const OpTable& ops = *b.ops;
+    const StageMask avail = available_stages(ops);
+    const StageMask cap = capturable_stages(ops);
+
+    check(has_stage(avail, StageId::Codec), "codec available");
+    check(has_stage(avail, StageId::Attention), "attention available");
+    check(has_stage(avail, StageId::Router), "router available");
+    check(has_stage(avail, StageId::Moe), "moe available");
+    check(has_stage(avail, StageId::Ffn), "ffn available");
+    check(has_stage(avail, StageId::Mixer), "mixer available");
+    check(has_stage(avail, StageId::Head), "head available");
+    check(has_stage(avail, StageId::Sample), "sample available");
+    check(has_stage(avail, StageId::CpuExpert), "cpu expert available");
+
+    check(!has_stage(avail, StageId::Prompt), "prompt whole-loop stage unavailable");
+    check(!has_stage(avail, StageId::Verify), "verify stage unavailable (model extension)");
+    check(!has_stage(avail, StageId::Drafter), "drafter stage unavailable (model extension)");
+    check(!has_stage(avail, StageId::Vision), "vision stage unavailable (CPU vision)");
+    check(has_stage(avail, StageId::Extension), "extension hook installed (empty registry still counts available)");
+
+    check(!has_stage(cap, StageId::Codec), "codec not capturable (load-time resolve allocates)");
+    check(!has_stage(cap, StageId::CpuExpert), "cpu expert not capturable");
+    check(has_stage(cap, StageId::Attention) && has_stage(cap, StageId::Ffn) && has_stage(cap, StageId::Moe) &&
+              has_stage(cap, StageId::Router) && has_stage(cap, StageId::Mixer) && has_stage(cap, StageId::Head) &&
+              has_stage(cap, StageId::Sample),
+          "kernel-only stages capturable");
+
+    check(ops.codec.info.available && ops.codec.supports_format != nullptr && ops.codec.supports_kv != nullptr &&
+              ops.codec.resolve_weight != nullptr && ops.codec.quantize_act != nullptr &&
+              ops.codec.dequantize_rows != nullptr && ops.codec.kv_encode != nullptr &&
+              ops.codec.kv_decode != nullptr && ops.codec.release_weight != nullptr && ops.codec.repack_weight == nullptr,
+          "codec callbacks wired");
+    check(ops.attention.info.available && ops.attention.decode && ops.attention.prompt && ops.attention.batch,
+          "attention callbacks wired");
+    check(ops.router.info.available && ops.router.topk != nullptr, "router callback wired");
+    check(ops.moe.info.available && ops.moe.decode && ops.moe.prompt, "moe callbacks wired");
+    check(ops.ffn.info.available && ops.ffn.decode && ops.ffn.prompt, "ffn callbacks wired");
+    check(ops.mixer.info.available && ops.mixer.step && ops.mixer.chunk, "mixer callbacks wired");
+    check(ops.head.info.available && ops.head.logits && ops.head.logits_and_sample == nullptr, "head callback wired");
+    check(ops.sample.info.available && ops.sample.draw != nullptr, "sample callback wired");
+    check(ops.cpu.info.available && ops.cpu.decode && ops.cpu.prompt, "cpu expert callbacks wired");
+    check(!ops.prompt.info.available && ops.prompt.plan_chunk == nullptr && ops.prompt.run_chunk == nullptr,
+          "unavailable prompt callbacks null");
+    check(!ops.verify.info.available && ops.verify.prepare == nullptr && ops.verify.run == nullptr,
+          "unavailable verify callbacks null");
+    check(!ops.drafter.info.available && ops.drafter.step == nullptr && ops.drafter.commit == nullptr,
+          "unavailable drafter callbacks null");
+    check(!ops.vision.info.available && ops.vision.encode == nullptr, "unavailable vision callbacks null");
+    check(ops.extension == &tb::extension_lookup, "extension hook installed");
+    check(ops.codec.info.version == kStageApiVersion && ops.attention.info.version == kStageApiVersion &&
+              ops.moe.info.version == kStageApiVersion && ops.sample.info.version == kStageApiVersion,
+          "op info versions match stage api version");
+
+    std::string err;
+    CapturePolicy cap_pol{RunMode::Captured, true};
+    check(check_stage_support(ops, StageId::Ffn, cap_pol, err).ok(), "ffn capturable support check passes");
+    check(check_stage_support(ops, StageId::Codec, cap_pol, err).status == Status::Refused,
+          "codec captured support check refused");
+    check(check_stage_support(ops, StageId::Verify, CapturePolicy{}, err).status == Status::Refused,
+          "verify support check refused");
+    check(check_stage_support(ops, StageId::Drafter, CapturePolicy{}, err).status == Status::Refused,
+          "drafter support check refused");
+    check(check_stage_support(ops, StageId::Vision, CapturePolicy{}, err).status == Status::Refused,
+          "vision support check refused");
+    check(check_stage_support(ops, StageId::Extension, cap_pol, err).ok(),
+          "extension hook satisfies extension stage support");
+}
+
+void test_codec_queries_and_refusals() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    Result r = create_device(tb::make_backend(), caps, dev);
+    check(r.ok() && dev != nullptr, "device for codec tests");
+    if (dev == nullptr) return;
+
+    // Native: element types + Q8_0/I8 (dedicated Turing lowered-IMMA GEMM / dp4a GEMV, plus F16 HMMA).
+    const QuantFormat native_fmts[] = {QuantFormat::F32, QuantFormat::F16, QuantFormat::BF16, QuantFormat::Q8_0,
+                                       QuantFormat::I8};
+    for (QuantFormat f : native_fmts) {
+        check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Native, "dense format Native");
+        check(device_support_level(*dev, f, TensorRole::ExpertGateUp) == SupportLevel::Native,
+              "expert gate_up format Native");
+        check(device_support_level(*dev, f, TensorRole::ExpertDown) == SupportLevel::Native,
+              "expert down format Native");
+    }
+    // Decode (software on-the-fly decode fallback; sm_75 has no hardware FP4/FP8 tensor cores or conversions).
+    const QuantFormat decode_fmts[] = {
+        QuantFormat::F8_E4M3, QuantFormat::Q4_0, QuantFormat::Q4_1,   QuantFormat::Q5_0,   QuantFormat::Q5_1,
+        QuantFormat::Q2_0,    QuantFormat::Q2_K, QuantFormat::Q3_K,   QuantFormat::Q4_K,   QuantFormat::Q5_K,
+        QuantFormat::Q6_K,    QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::NVFP4, QuantFormat::MXFP4,
+        QuantFormat::MXFP8};
+    for (QuantFormat f : decode_fmts) {
+        check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Decode,
+              "dense software-decoded format Decode");
+        check(device_support_level(*dev, f, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+              "expert gate_up Decode");
+        check(device_support_level(*dev, f, TensorRole::ExpertDown) == SupportLevel::Decode,
+              "expert down Decode");
+        if (f == QuantFormat::NVFP4 || f == QuantFormat::MXFP4 || f == QuantFormat::MXFP8 ||
+            f == QuantFormat::F8_E4M3) {
+            check(device_support_level(*dev, f, TensorRole::Dense) != SupportLevel::Native,
+                  "NVFP4/MXFP4/MXFP8/E4M3 never hardware Native on Turing");
+            check(device_support_level(*dev, f, TensorRole::Head) == SupportLevel::Decode,
+                  "head NVFP4/MXFP4/MXFP8/E4M3 Decode (software)");
+        }
+    }
+    const QuantFormat unsupported[] = {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS,
+                                       QuantFormat::IQ2_XS, QuantFormat::IQ3_S, QuantFormat::IQ3_XXS,
+                                       QuantFormat::EXL3_1, QuantFormat::EXL3R_1, QuantFormat::STQ_P1_N32,
+                                       QuantFormat::Q8P, QuantFormat::NVFP4_PLANES, QuantFormat::TQ1_0,
+                                       QuantFormat::TQ2_0, QuantFormat::Q1_0, QuantFormat::Q8_1, QuantFormat::Q8_K,
+                                       QuantFormat::Unknown};
+    for (QuantFormat f : unsupported) {
+        check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::None, "unsupported format None");
+    }
+    check(device_support_level(*dev, QuantFormat::F32, TensorRole::Norm) == SupportLevel::Native, "norm F32");
+    check(device_support_level(*dev, QuantFormat::F16, TensorRole::Norm) == SupportLevel::Native, "norm F16");
+    check(device_support_level(*dev, QuantFormat::BF16, TensorRole::Norm) == SupportLevel::Native, "norm BF16");
+    for (QuantFormat f : {QuantFormat::Q8_0, QuantFormat::I8, QuantFormat::NVFP4, QuantFormat::MXFP8,
+                          QuantFormat::F8_E4M3, QuantFormat::Q4_K}) {
+        check(device_support_level(*dev, f, TensorRole::Norm) == SupportLevel::None,
+              "quantized norm weight refused");
+    }
+    check(device_support_level(*dev, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None, "vision none");
+    check(device_support_level(*dev, QuantFormat::F32, TensorRole::Embedding) == SupportLevel::Native,
+          "embedding F32 native");
+
+    check(device_supports_kv(*dev, KvFormat::F32) && device_supports_kv(*dev, KvFormat::F16) &&
+              device_supports_kv(*dev, KvFormat::INT8),
+          "KV F32/F16/INT8 supported");
+    check(!device_supports_kv(*dev, KvFormat::FP8) && !device_supports_kv(*dev, KvFormat::NVFP4) &&
+              !device_supports_kv(*dev, KvFormat::K8V4) && !device_supports_kv(*dev, KvFormat::K8V5),
+          "KV FP8/NVFP4/K8V4/K8V5 refused");
+
+    // Unsupported format refused by resolver before any allocation (host-safe).
+    {
+        uint8_t dummy[64] = {};
+        FormRequest req;
+        req.source.data = dummy;
+        req.source.fmt = QuantFormat::IQ1_S;
+        req.source.rows = 1;
+        req.source.cols = 256;
+        req.role = TensorRole::Dense;
+        FormChoice ch;
+        Result rr = resolve_weight(*dev, req, ch);
+        check(rr.status == Status::Refused && ch.action == FormAction::Refuse, "IQ1_S resolve refused");
+    }
+    // Repack action explicitly not implemented in this backend-local codec (returns before any allocation).
+    {
+        uint8_t dummy[64] = {};
+        FormRequest req;
+        req.source.data = dummy;
+        req.source.fmt = QuantFormat::Q8_0;
+        req.source.rows = 1;
+        req.source.cols = 32;
+        WeightPlan plan;
+        Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::NotImplemented, "resolve_weight Repack NotImplemented");
+        Result rr2 = dev->ops().codec.resolve_weight(*dev, req, FormAction::Refuse, plan);
+        check(rr2.status == Status::Refused, "resolve_weight Refuse action refused");
+    }
+    // Null data error without touching CUDA.
+    {
+        FormRequest req;
+        req.source.fmt = QuantFormat::Q8_0;
+        req.source.rows = 1;
+        req.source.cols = 32;
+        WeightPlan plan;
+        Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Native, plan);
+        check(rr.status == Status::Error, "resolve_weight null data error");
+    }
+}
+
+void test_prepare_stage_plan() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    Result r = create_device(tb::make_backend(), caps, dev);
+    check(r.ok() && dev != nullptr, "device for prepare tests");
+    if (dev == nullptr) return;
+
+    // Ffn plan with resident dummy weights.
+    FfnPlan ffn;
+    ffn.n_embd = 4;
+    ffn.n_ff = 8;
+    ffn.gate = fake_weight(8, 4);
+    ffn.up = fake_weight(8, 4);
+    ffn.down = fake_weight(4, 8);
+    ffn.ops = &dev->ops().ffn;
+    StagePlan sp;
+    sp.ffn = &ffn;
+    check(prepare_stage_plan(*dev, sp, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "ffn prepare ok");
+    check(ffn.backend_tag == 0, "ffn split backend_tag 0");
+
+    FfnPlan bad = ffn;
+    bad.down = fake_weight(8, 8);
+    StagePlan sp_bad;
+    sp_bad.ffn = &bad;
+    check(!prepare_stage_plan(*dev, sp_bad, CapturePolicy{}, Stream{}).ok(), "ffn wrong weight shape refused");
+
+    FfnPlan fused;
+    fused.n_embd = 4;
+    fused.n_ff = 8;
+    fused.gate_up = fake_weight(16, 4);
+    fused.down = fake_weight(4, 8);
+    fused.ops = &dev->ops().ffn;
+    StagePlan sp_fused;
+    sp_fused.ffn = &fused;
+    check(prepare_stage_plan(*dev, sp_fused, CapturePolicy{}, Stream{}).ok() && fused.backend_tag == 1,
+          "ffn fused gate_up prepare");
+
+    // F16 fused gate_up also uses the shape check (F16 native on Turing).
+    FfnPlan fused_f16;
+    fused_f16.n_embd = 4;
+    fused_f16.n_ff = 8;
+    fused_f16.gate_up = fake_weight(16, 4, QuantFormat::F16);
+    fused_f16.down = fake_weight(4, 8, QuantFormat::F16);
+    fused_f16.ops = &dev->ops().ffn;
+    StagePlan sp_fused16;
+    sp_fused16.ffn = &fused_f16;
+    check(prepare_stage_plan(*dev, sp_fused16, CapturePolicy{}, Stream{}).ok(), "ffn F16 fused prepare ok");
+
+    // Attention with gated q|gate rows.
+    AttentionPlan attn;
+    attn.shape.n_embd = 4;
+    attn.shape.n_head = 2;
+    attn.shape.n_kv = 1;
+    attn.shape.head_dim = 2;
+    attn.shape.gated_output = true;
+    attn.shape.rope.rot_dim = 2;
+    attn.shape.rope.theta = 10000.0f;
+    attn.q = fake_weight(8, 4);
+    attn.k = fake_weight(2, 4);
+    attn.v = fake_weight(2, 4);
+    attn.o = fake_weight(4, 4);
+    attn.ops = &dev->ops().attention;
+    StagePlan sp_a;
+    sp_a.attention = &attn;
+    check(prepare_stage_plan(*dev, sp_a, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
+          "attention prepare ok");
+    check((attn.flags & tb::kAttentionQHasGate) != 0 && near(attn.shape.scale, 1.0f / std::sqrt(2.0f)),
+          "attention flags/scale resolved");
+    AttentionPlan attn_bad = attn;
+    attn_bad.q = fake_weight(4, 4);  // gated output requires 2x rows
+    StagePlan sp_ab;
+    sp_ab.attention = &attn_bad;
+    check(!prepare_stage_plan(*dev, sp_ab, CapturePolicy{}, Stream{}).ok(), "attention wrong q rows refused");
+
+    // Attention with odd rope.rot_dim refused.
+    AttentionPlan attn_rope = attn;
+    attn_rope.shape.rope.rot_dim = 3;
+    StagePlan sp_ar;
+    sp_ar.attention = &attn_rope;
+    check(!prepare_stage_plan(*dev, sp_ar, CapturePolicy{}, Stream{}).ok(), "attention odd rope rot_dim refused");
+
+    // Router
+    RouterPlan router;
+    router.n_embd = 4;
+    router.n_expert = 3;
+    router.top_k = 2;
+    router.router = fake_weight(3, 4);
+    router.ops = &dev->ops().router;
+    StagePlan sp_r;
+    sp_r.router = &router;
+    check(prepare_stage_plan(*dev, sp_r, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "router prepare ok");
+
+    // Head
+    HeadPlan head;
+    head.n_embd = 4;
+    head.n_vocab = 8;
+    head.weight = fake_weight(8, 4);
+    head.ops = &dev->ops().head;
+    StagePlan sp_h;
+    sp_h.head = &head;
+    check(prepare_stage_plan(*dev, sp_h, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "head prepare ok");
+
+    // Mixer GDN (channels 12 = (2*1 + 2)*2)
+    MixerPlan mix;
+    mix.shape.kind = MixerKind::Gdn;
+    mix.shape.n_embd = 4;
+    mix.shape.n_head = 2;
+    mix.shape.head_dim = 2;
+    mix.shape.conv_width = 4;
+    mix.shape.inner_size = 12;
+    mix.qkv = fake_weight(12, 4);
+    mix.z = fake_weight(4, 4);
+    mix.a = fake_weight(2, 4);
+    mix.b = fake_weight(2, 4);
+    mix.conv = fake_weight(12, 4);
+    mix.out = fake_weight(4, 4);
+    mix.ops = &dev->ops().mixer;
+    StagePlan sp_m;
+    sp_m.mixer = &mix;
+    check(prepare_stage_plan(*dev, sp_m, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "mixer prepare ok");
+    check(mix.state_bytes == (3 * 12 + 2 * 2 * 2) * 4, "mixer state size computed (176)");
+
+    // MixerPlan.norm WeightPlan support (F32/F16/BF16 flat [head_dim] or [1 x head_dim]).
+    {
+        MixerPlan mn = mix;
+        mn.norm = fake_weight(2, 1, QuantFormat::F32);
+        StagePlan spn;
+        spn.mixer = &mn;
+        check(prepare_stage_plan(*dev, spn, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan F32 [head_dim x 1] prepare ok");
+        MixerPlan mn2 = mix;
+        mn2.norm = fake_weight(1, 2, QuantFormat::BF16);
+        StagePlan spn2;
+        spn2.mixer = &mn2;
+        check(prepare_stage_plan(*dev, spn2, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan BF16 [1 x head_dim] prepare ok");
+        MixerPlan mn_bad = mix;
+        mn_bad.norm = fake_weight(2, 2, QuantFormat::F32);
+        StagePlan spnb;
+        spnb.mixer = &mn_bad;
+        check(!prepare_stage_plan(*dev, spnb, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan wrong shape refused");
+        MixerPlan mn_badfmt = mix;
+        mn_badfmt.norm = fake_weight(2, 1, QuantFormat::Q8_0);
+        StagePlan spnf;
+        spnf.mixer = &mn_badfmt;
+        check(!prepare_stage_plan(*dev, spnf, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan quantized format refused");
+        MixerPlan mn_f16 = mix;
+        mn_f16.norm = fake_weight(1, 2, QuantFormat::F16);
+        StagePlan spnf16;
+        spnf16.mixer = &mn_f16;
+        check(prepare_stage_plan(*dev, spnf16, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan F16 prepare ok");
+    }
+
+    // Mixer refuses non-GDN kind / conv_width != 4.
+    MixerPlan mix_bad = mix;
+    mix_bad.shape.conv_width = 3;
+    StagePlan sp_mb;
+    sp_mb.mixer = &mix_bad;
+    check(!prepare_stage_plan(*dev, sp_mb, CapturePolicy{}, Stream{}).ok(), "mixer conv_width!=4 refused");
+
+    // MoE with device-resident expert blobs
+    MoePlan moe;
+    moe.n_embd = 4;
+    moe.n_ff = 4;
+    moe.n_expert = 2;
+    moe.top_k = 1;
+    moe.router.n_embd = 4;
+    moe.router.n_expert = 2;
+    moe.router.top_k = 1;
+    moe.router.router = fake_weight(2, 4);
+    moe.router.ops = &dev->ops().router;
+    moe.experts.n_embd = 4;
+    moe.experts.n_ff = 4;
+    moe.experts.n_expert = 2;
+    moe.experts.top_k = 1;
+    moe.experts.gate_up = DummyView::make(8, 4, QuantFormat::F32);
+    moe.experts.gate_up_fmt = QuantFormat::F32;
+    moe.experts.gate_up_expert_stride = 8 * 16;
+    moe.experts.down = DummyView::make(4, 4, QuantFormat::F32);
+    moe.experts.down_fmt = QuantFormat::F32;
+    moe.experts.down_expert_stride = 4 * 16;
+    moe.experts.flags = tb::kExpertLayerFlagDeviceResident;
+    moe.ops = &dev->ops().moe;
+    StagePlan sp_moe;
+    sp_moe.moe = &moe;
+    check(prepare_stage_plan(*dev, sp_moe, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
+          "moe prepare ok with resident expert blobs");
+    check((moe.backend_tag & tb::kMoePlanPrepared) != 0, "moe prepared tag set");
+    check((moe.backend_tag & tb::kMoePlanUploaded) == 0,
+          "externally device-resident moe plan is not marked uploaded");
+    // Plan-teardown release helper must not clear externally owned device-resident flags.
+    tb::release_moe_uploads(*dev, moe);
+    check((moe.backend_tag & tb::kMoePlanPrepared) != 0 &&
+              (moe.experts.flags & tb::kExpertLayerFlagDeviceResident) != 0,
+          "release_moe_uploads leaves externally resident plan untouched");
+
+    // Unsupported expert format refused.
+    MoePlan moe_bad = moe;
+    moe_bad.experts.gate_up.fmt = QuantFormat::IQ1_S;
+    StagePlan sp_mb2;
+    sp_mb2.moe = &moe_bad;
+    check(!prepare_stage_plan(*dev, sp_mb2, CapturePolicy{}, Stream{}).ok(), "moe unsupported expert format refused");
+
+    // Turing software-decode formats are accepted for expert blobs (Decode, not hardware native).
+    // NVFP4 has 64-value blocks: use n_embd = n_ff = 64 so the expert blob geometry is well-formed.
+    MoePlan moe_nvfp4 = moe;
+    moe_nvfp4.n_embd = 64;
+    moe_nvfp4.n_ff = 64;
+    moe_nvfp4.n_expert = 2;
+    moe_nvfp4.top_k = 1;
+    moe_nvfp4.router.n_embd = 64;
+    moe_nvfp4.router.n_expert = 2;
+    moe_nvfp4.router.top_k = 1;
+    moe_nvfp4.router.router = fake_weight(2, 64);
+    moe_nvfp4.experts.n_embd = 64;
+    moe_nvfp4.experts.n_ff = 64;
+    moe_nvfp4.experts.gate_up = DummyView::make(128, 64, QuantFormat::NVFP4);
+    moe_nvfp4.experts.gate_up_fmt = QuantFormat::NVFP4;
+    moe_nvfp4.experts.gate_up_expert_stride = 128 * tb::tur_format_row_bytes(QuantFormat::NVFP4, 64);
+    moe_nvfp4.experts.down = DummyView::make(64, 64, QuantFormat::NVFP4);
+    moe_nvfp4.experts.down_fmt = QuantFormat::NVFP4;
+    moe_nvfp4.experts.down_expert_stride = 64 * tb::tur_format_row_bytes(QuantFormat::NVFP4, 64);
+    StagePlan sp_nv;
+    sp_nv.moe = &moe_nvfp4;
+    check(prepare_stage_plan(*dev, sp_nv, CapturePolicy{}, Stream{}).ok(),
+          "moe NVFP4 expert blobs accepted as software decode");
+
+    // Unavailable extension stage plans refused by Backend::prepare with a clear message.
+    {
+        const Backend& b = tb::make_backend();
+        PromptPlan prompt_plan;
+        StagePlan sp_p;
+        sp_p.prompt = &prompt_plan;
+        Result pr = b.prepare(*dev, sp_p, Stream{});
+        check(pr.status == Status::Refused && pr.message.find("turing prepare") != std::string::npos,
+              "backend prepare refuses prompt plan");
+        VerifyPlan verify_plan;
+        StagePlan sp_v;
+        sp_v.verify = &verify_plan;
+        Result vr = b.prepare(*dev, sp_v, Stream{});
+        check(vr.status == Status::Refused && vr.message.find("unavailable") != std::string::npos,
+              "backend prepare refuses verify plan");
+        DrafterPlan drafter_plan;
+        StagePlan sp_d;
+        sp_d.drafter = &drafter_plan;
+        Result dr = b.prepare(*dev, sp_d, Stream{});
+        check(dr.status == Status::Refused, "backend prepare refuses drafter plan");
+        VisionPlan vision_plan;
+        StagePlan sp_vis;
+        sp_vis.vision = &vision_plan;
+        Result visr = b.prepare(*dev, sp_vis, Stream{});
+        check(visr.status == Status::Refused, "backend prepare refuses vision plan");
+    }
+}
+
+void test_scratch_helpers_and_early_refusals() {
+    FfnPlan ffn;
+    ffn.n_embd = 4;
+    ffn.n_ff = 8;
+    check(tb::ffn_scratch_bytes(ffn, 3) == 512, "ffn scratch exact 512 without norm");
+    ffn.norm_w = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    check(tb::ffn_scratch_bytes(ffn, 3) == 768, "ffn scratch exact 768 with norm");
+
+    AttentionPlan attn;
+    attn.shape.n_embd = 4;
+    attn.shape.n_head = 2;
+    attn.shape.n_kv = 1;
+    attn.shape.head_dim = 2;
+    attn.shape.gated_output = true;
+    check(tb::attention_scratch_bytes(attn, 2) == 1024, "attention scratch exact 1024");
+
+    RouterPlan router;
+    router.n_expert = 3;
+    check(tb::router_scratch_bytes(router, 2) == 256, "router scratch exact 256");
+    MoePlan moe;
+    moe.n_embd = 4;
+    moe.n_ff = 4;
+    moe.n_expert = 3;
+    moe.top_k = 2;
+    check(tb::moe_scratch_bytes(moe, 2) > 0, "moe scratch positive");
+    HeadPlan head;
+    head.n_embd = 4;
+    check(tb::head_scratch_bytes(head, 3) == 0, "head scratch 0 without norm");
+    head.norm_w = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    check(tb::head_scratch_bytes(head, 3) == 256, "head scratch 256 with norm");
+    SamplePlan sample;
+    sample.n_vocab = 10;
+    check(tb::sample_scratch_bytes(sample, 3) == 256, "sample scratch 256");
+    MixerPlan mix;
+    mix.shape.kind = MixerKind::Gdn;
+    mix.shape.n_embd = 4;
+    mix.shape.n_head = 2;
+    mix.shape.head_dim = 2;
+    mix.shape.conv_width = 4;
+    mix.shape.inner_size = 12;
+    check(tb::mixer_scratch_bytes(mix, 2) > 0, "mixer scratch positive");
+
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    if (!create_device(tb::make_backend(), caps, dev).ok()) return;
+
+    // Early refusal paths that return before any kernel launch (host-safe).
+    AttentionPlan attn_plan;
+    attn_plan.shape.n_embd = 4;
+    attn_plan.shape.n_head = 2;
+    attn_plan.shape.n_kv = 1;
+    attn_plan.shape.head_dim = 2;
+    attn_plan.q = fake_weight(4, 4);
+    attn_plan.k = fake_weight(2, 4);
+    attn_plan.v = fake_weight(2, 4);
+    attn_plan.o = fake_weight(4, 4);
+    attn_plan.ops = &dev->ops().attention;
+    AttentionDecodeArgs dargs;
+    uint32_t mask = 1;
+    dargs.tree_mask = &mask;
+    Result rr = dev->ops().attention.decode(*dev, attn_plan, dargs);
+    check(rr.status == Status::Refused, "attention tree_mask refused before launch");
+    check(rr.message.find("tree_mask") != std::string::npos, "attention tree_mask refusal is explicit");
+
+    AttentionDecodeArgs kvargs;
+    kvargs.x = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    kvargs.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
+    kvargs.rows = 1;
+    kvargs.kv.format = KvFormat::NVFP4;
+    Result kvr = dev->ops().attention.decode(*dev, attn_plan, kvargs);
+    check(kvr.status == Status::Refused, "attention refuses non-F32/F16/INT8 KV format before launch");
+
+    // Attention batch with tree_mask segment refused.
+    AttentionSeg seg;
+    seg.rows = 1;
+    seg.tree_mask = &mask;
+    AttentionBatchArgs bargs;
+    bargs.n_segs = 1;
+    bargs.segs = &seg;
+    bargs.q_or_x = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    bargs.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
+    Result br = dev->ops().attention.batch(*dev, attn_plan, bargs);
+    check(br.status == Status::Refused, "attention batch tree_mask refused before launch");
+
+    // INT8 KV head_dim must be a multiple of 64 (shared per-64-scale layout); refusal happens before launch.
+    {
+        AttentionPlan i8 = attn_plan;
+        i8.shape.head_dim = 32;
+        i8.shape.n_head = 1;
+        i8.shape.n_kv = 1;
+        i8.shape.gated_output = false;
+        i8.q = fake_weight(32, 4);
+        i8.k = fake_weight(32, 4);
+        i8.v = fake_weight(32, 4);
+        i8.o = fake_weight(4, 32);
+        AttentionDecodeArgs ia;
+        static float dummy_buf[64];
+        static uint16_t dummy_scales[8];
+        ia.x = dummy_buf;
+        ia.out = dummy_buf;
+        ia.rows = 1;
+        ia.kv.format = KvFormat::INT8;
+        ia.kv.k = dummy_buf;
+        ia.kv.v = dummy_buf;
+        ia.kv.k_scales = dummy_scales;
+        ia.kv.v_scales = dummy_scales;
+        ia.kv.n_kv = 1;
+        ia.kv.head_dim = 32;
+        ia.scratch.data = dummy_buf;
+        ia.scratch.bytes = 4096;
+        Result ir = dev->ops().attention.decode(*dev, i8, ia);
+        check(ir.status == Status::Refused && ir.message.find("multiple of 64") != std::string::npos,
+              "attention INT8 KV head_dim%64 validation");
+
+        // Same early validation through the codec kv_encode/kv_decode callbacks (no kernel launch).
+        KvCacheView kvi;
+        kvi.format = KvFormat::INT8;
+        kvi.k = dummy_buf;
+        kvi.v = dummy_buf;
+        kvi.k_scales = dummy_scales;
+        kvi.v_scales = dummy_scales;
+        kvi.n_kv = 1;
+        kvi.head_dim = 32;
+        Result ker = dev->ops().codec.kv_encode(*dev, kvi, dummy_buf, 1, Stream{});
+        check(ker.status == Status::Refused && ker.message.find("multiple of 64") != std::string::npos,
+              "codec kv_encode INT8 KV head_dim%64 validation");
+        Result kdr = dev->ops().codec.kv_decode(*dev, kvi, dummy_buf, 1, Stream{});
+        check(kdr.status == Status::Refused && kdr.message.find("multiple of 64") != std::string::npos,
+              "codec kv_decode INT8 KV head_dim%64 validation");
+        // Valid head_dim but missing scales is an early Error.
+        {
+            KvCacheView kvm;
+            kvm.format = KvFormat::INT8;
+            kvm.k = dummy_buf;
+            kvm.v = dummy_buf;
+            kvm.n_kv = 1;
+            kvm.head_dim = 64;
+            Result mer = dev->ops().codec.kv_encode(*dev, kvm, dummy_buf, 1, Stream{});
+            check(mer.status == Status::Error && mer.message.find("k_scales/v_scales") != std::string::npos,
+                  "codec kv_encode INT8 requires scale buffers");
+        }
+    }
+
+    SamplePlan splan;
+    splan.n_vocab = 8;
+    const char* grammar_entry = "root";
+    const char* const* grammar = &grammar_entry;
+    splan.grammar = grammar;
+    SampleArgs sargs;
+    sargs.logits = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    sargs.tokens = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(0x1000));
+    sargs.rows = 1;
+    Result sr = dev->ops().sample.draw(*dev, splan, sargs);
+    check(sr.status == Status::Refused, "sample grammar refused before launch");
+
+    // Unprepared Ffn weights rejected by the stage op before launch.
+    FfnPlan ffn2;
+    ffn2.n_embd = 4;
+    ffn2.n_ff = 8;
+    ffn2.gate = fake_weight(8, 4);
+    ffn2.up = fake_weight(8, 4);
+    ffn2.down = fake_weight(4, 8);
+    ffn2.gate.backend_tag = 0;
+    ffn2.up.backend_tag = 0;
+    ffn2.down.backend_tag = 0;
+    FfnDecodeArgs fargs;
+    fargs.x = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    fargs.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
+    fargs.rows = 1;
+    Result fr = dev->ops().ffn.decode(*dev, ffn2, fargs);
+    check(fr.status == Status::Error, "ffn decode rejects non-device-resident weights");
+
+    // MoE with non-resident experts refused before launch.
+    MoePlan moe2;
+    moe2.n_embd = 4;
+    moe2.n_ff = 4;
+    moe2.n_expert = 2;
+    moe2.top_k = 1;
+    moe2.router.n_embd = 4;
+    moe2.router.n_expert = 2;
+    moe2.router.top_k = 1;
+    moe2.router.router = fake_weight(2, 4);
+    moe2.experts.gate_up = DummyView::make(8, 4, QuantFormat::F32);
+    moe2.experts.down = DummyView::make(4, 4, QuantFormat::F32);
+    moe2.experts.flags = 0;  // not device-resident
+    MoeDecodeArgs margs;
+    margs.x = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    margs.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
+    margs.rows = 1;
+    Result mr = dev->ops().moe.decode(*dev, moe2, margs);
+    check(mr.status == Status::Error, "moe decode rejects unprepared expert layer");
+}
+
+void test_mixed_arch_device() {
+    DeviceCaps c86 = caps_for(cuda::CudaArch::Sm86);
+    c86.name = "RTX 3070";
+    DeviceCaps c75 = caps_for(cuda::CudaArch::Sm75);
+    c75.name = "RTX 2070 SUPER";
+    std::unique_ptr<Device> d86, d75;
+    Result r86 = create_device(ab::make_backend(), c86, d86);
+    Result r75 = create_device(tb::make_backend(), c75, d75);
+    check(r86.ok() && d86 != nullptr, "mixed-arch: sm86 ampere device created");
+    check(r75.ok() && d75 != nullptr, "mixed-arch: sm75 turing device created");
+    if (!r86.ok() || !r75.ok() || d86 == nullptr || d75 == nullptr) return;
+
+    Requirements req;
+    req.stages = stage_bit(StageId::Attention) | stage_bit(StageId::Ffn) | stage_bit(StageId::Moe) |
+                 stage_bit(StageId::Router) | stage_bit(StageId::Mixer) | stage_bit(StageId::Head) |
+                 stage_bit(StageId::Sample);
+    req.capture = CapturePolicy{RunMode::Captured, true};
+    Device* devices[] = {d86.get(), d75.get()};
+    MultiDevicePlan plan;
+    Result pr = plan_multi_device(devices, req, plan);
+    check(pr.ok(), "mixed-arch: plan_multi_device accepts sm86 main + sm75 peer");
+    check(!plan.homogeneous, "mixed-arch: plan_multi_device marks non-homogeneous");
+    check(plan.cards.size() == 2 && plan.cards[0].device == d86.get() && plan.cards[1].device == d75.get(),
+          "mixed-arch: per-card device/ops order preserved");
+    check(plan.summary.find("cuda-ampere") != std::string::npos &&
+              plan.summary.find("cuda-turing") != std::string::npos,
+          "mixed-arch: summary names both backends");
+    // Each card keeps its own op table pointer.
+    check(plan.cards[0].ops == &d86->ops() && plan.cards[1].ops == &d75->ops() &&
+              plan.cards[0].ops != plan.cards[1].ops,
+          "mixed-arch: distinct per-card op tables");
+
+    // Reversed card order still succeeds and stays non-homogeneous.
+    Device* rev[] = {d75.get(), d86.get()};
+    MultiDevicePlan rplan;
+    check(plan_multi_device(rev, req, rplan).ok() && !rplan.homogeneous &&
+              rplan.summary.find("cuda-turing") < rplan.summary.find("cuda-ampere"),
+          "mixed-arch: reversed order supported, summary follows card order");
+
+    // Single-card plan is homogeneous.
+    Device* single[] = {d75.get()};
+    MultiDevicePlan splan;
+    check(plan_multi_device(single, req, splan).ok() && splan.homogeneous,
+          "mixed-arch: single sm75 plan homogeneous");
+
+    // Missing extension stage is refused naming the failing card/backend (verify is unavailable on both).
+    Requirements vreq = req;
+    vreq.stages = stage_bit(StageId::Verify);
+    MultiDevicePlan vplan;
+    Result vr = plan_multi_device(devices, vreq, vplan);
+    check(vr.status == Status::Refused && vr.message.find("card 0") != std::string::npos,
+          "mixed-arch: verify requirement refused on card 0");
+    // With the Ampere card not in the way, the refusal names the Turing card/backend precisely.
+    Device* only_turing[] = {d75.get()};
+    Requirements dreq;
+    dreq.stages = stage_bit(StageId::Drafter);
+    MultiDevicePlan dplan;
+    Result dr = plan_multi_device(only_turing, dreq, dplan);
+    check(dr.status == Status::Refused && dr.message.find("cuda-turing") != std::string::npos,
+          "mixed-arch: drafter requirement refused naming cuda-turing");
+
+    // Per-card codec format support: both older backends report NVFP4 as software Decode (no FP4 tensor cores on
+    // sm_75/sm_86; T4's backend-local codec is truthful here despite T3's profile mismatch), Q8_0 Native.
+    check(device_support_level(*d86, QuantFormat::NVFP4, TensorRole::Dense) == SupportLevel::Decode,
+          "mixed-arch: ampere reports NVFP4 software Decode");
+    check(device_support_level(*d75, QuantFormat::NVFP4, TensorRole::Dense) == SupportLevel::Decode,
+          "mixed-arch: turing reports NVFP4 software Decode");
+    check(device_support_level(*d75, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native &&
+              device_support_level(*d86, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native,
+          "mixed-arch: both report Q8_0 Native");
+    check(device_support_level(*d75, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode,
+          "mixed-arch: turing reports Q4_K software Decode");
+    check(device_supports_kv(*d75, KvFormat::INT8) && device_supports_kv(*d86, KvFormat::INT8),
+          "mixed-arch: both support INT8 KV");
+}
+
+void test_quant_math() {
+    // E4M3 exhaustive / spot checks
+    check(tb::tur_e4m3_to_f32(0x00) == 0.0f, "E4M3 +0");
+    check(tb::tur_e4m3_to_f32(0x80) == 0.0f, "E4M3 -0");
+    check(near(tb::tur_e4m3_to_f32(0x38), 1.0f), "E4M3 0x38 == 1.0");
+    check(near(tb::tur_e4m3_to_f32(0xB8), -1.0f), "E4M3 0xB8 == -1.0");
+    check(near(tb::tur_e4m3_to_f32(0x7E), 448.0f), "E4M3 max 448");
+    check(near(tb::tur_e4m3_to_f32(0x7C), 384.0f), "E4M3 0x7C == 384");
+    check(near(tb::tur_e4m3_to_f32(0x01), 1.0f / 512.0f), "E4M3 min subnormal");
+    check(tb::tur_e4m3_to_f32(0x7F) == 0.0f && tb::tur_e4m3_to_f32(0xFF) == 0.0f, "E4M3 NaN -> 0");
+    check(near(tb::tur_ue4m3_to_f32_half(0x38), 0.5f), "UE4M3 half 0x38 == 0.5");
+    check(tb::tur_ue4m3_to_f32_half(0x7F) == 0.0f, "UE4M3 0x7F -> 0");
+    check(tb::tur_ue4m3_to_f32_half(0xB8) == tb::tur_ue4m3_to_f32_half(0x38), "UE4M3 ignores sign bit");
+
+    // E2M1 values and exact fp16 bit patterns
+    const float e2m1_expected[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    for (int c = 0; c < 16; ++c) {
+        const float want = e2m1_expected[c & 7] * ((c & 8) ? -1.0f : 1.0f);
+        check(tb::tur_e2m1_to_f32(static_cast<uint8_t>(c)) == want, "E2M1 value table");
+        check(tb::tur_e2m1_doubled(static_cast<uint8_t>(c)) == want * 2.0f, "E2M1 doubled table");
+        check(tb::tur_fp16_to_f32(tb::tur_e2m1_f16_bits(static_cast<uint8_t>(c))) == want,
+              "E2M1 fp16 bits exact");
+    }
+    check(tb::tur_fp16_to_f32(0x0000) == 0.0f && tb::tur_fp16_to_f32(0x3C00) == 1.0f &&
+              tb::tur_fp16_to_f32(0xBC00) == -1.0f && tb::tur_fp16_to_f32(0x7C00) == INFINITY,
+          "fp16 decode basics");
+    check(near(tb::tur_fp16_to_f32(0x0001), 5.9604644775390625e-08f), "fp16 min subnormal");
+    check(near(tb::tur_e8m0_half(128), 1.0f), "e8m0 half 128 == 1.0");
+    check(near(tb::tur_ue8m0_to_f32(128), 2.0f), "ue8m0 128 == 2.0");
+    check(tb::tur_ue8m0_to_f32(0xFF) == 0.0f, "ue8m0 0xFF -> 0");
+    check(near(tb::tur_bf16_to_f32(0x3F80), 1.0f), "bf16 0x3F80 == 1.0");
+    check(tb::tur_f32_to_bf16(1.0f) == 0x3F80, "f32->bf16 1.0");
+
+    // block geometry mirrors T0 quant_block_geometry
+    const QuantFormat fmts[] = {
+        QuantFormat::F32,    QuantFormat::F16,    QuantFormat::BF16,   QuantFormat::I8,     QuantFormat::F8_E4M3,
+        QuantFormat::Q4_0,   QuantFormat::Q4_1,   QuantFormat::Q5_0,   QuantFormat::Q5_1,   QuantFormat::Q8_0,
+        QuantFormat::Q8_1,   QuantFormat::Q2_0,   QuantFormat::Q2_K,   QuantFormat::Q3_K,   QuantFormat::Q4_K,
+        QuantFormat::Q5_K,   QuantFormat::Q6_K,   QuantFormat::Q8_K,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS,
+        QuantFormat::NVFP4,  QuantFormat::MXFP4,  QuantFormat::MXFP8,
+    };
+    for (QuantFormat f : fmts) {
+        int te = 0, tb2 = 0;
+        const bool tok = quant_block_geometry(f, te, tb2);
+        int ae = 0, ab2 = 0;
+        const bool aok = tb::tur_format_geometry(f, ae, ab2);
+        check(tok && aok && te == ae && tb2 == ab2, "tur geometry matches T0 quant_block_geometry");
+        check(tb::tur_format_row_bytes(f, 256) > 0, "row bytes positive");
+    }
+
+    // Q8_0 block: d=0.5, q[0]=1, q[31]=-2
+    {
+        uint8_t blk[34] = {};
+        blk[0] = 0x00;
+        blk[1] = 0x38;  // fp16 0.5 little-endian
+        blk[2] = 1;
+        blk[2 + 31] = static_cast<uint8_t>(static_cast<int8_t>(-2));
+        check(near(tb::tur_decode_elem(QuantFormat::Q8_0, blk, 0), 0.5f), "Q8_0 decode 0");
+        check(near(tb::tur_decode_elem(QuantFormat::Q8_0, blk, 31), -1.0f), "Q8_0 decode 31");
+        float row[64];
+        uint8_t two[68] = {};
+        std::memcpy(two, blk, 34);
+        std::memcpy(two + 34, blk, 34);
+        tb::tur_dequant_row(QuantFormat::Q8_0, two, 64, 1.0f, 2.0f, row);
+        check(near(row[0], 1.0f) && near(row[31], -2.0f) && near(row[32], 1.0f),
+              "Q8_0 row decode with global scale");
+    }
+    // Q4_0: d=1, byte0=0x0F -> low 15 (=>7), high nibble 0 => -8
+    {
+        uint8_t blk[18] = {};
+        blk[1] = 0x3C;  // fp16 1.0
+        blk[2] = 0x0F;
+        check(near(tb::tur_decode_elem(QuantFormat::Q4_0, blk, 0), 7.0f), "Q4_0 low nibble");
+        check(near(tb::tur_decode_elem(QuantFormat::Q4_0, blk, 16), -8.0f), "Q4_0 high nibble");
+    }
+    // Q4_1: d=0.5, m=1.0, byte0=0x32 -> low2 => 2, high3 => 2.5
+    {
+        uint8_t blk[20] = {};
+        blk[1] = 0x38;  // 0.5
+        blk[3] = 0x3C;  // 1.0
+        blk[4] = 0x32;
+        check(near(tb::tur_decode_elem(QuantFormat::Q4_1, blk, 0), 2.0f), "Q4_1 low");
+        check(near(tb::tur_decode_elem(QuantFormat::Q4_1, blk, 16), 2.5f), "Q4_1 high");
+    }
+    // Q5_0: d=1, qh bit16 = 1, top nibble 0 -> element16 = (0 | 16) -16 = 0; element0 = -16
+    {
+        uint8_t blk[22] = {};
+        blk[1] = 0x3C;  // 1.0
+        blk[2 + 2] = 0x01;  // qh = 1<<16 at bytes 2..5 -> byte 4 = 1
+        check(near(tb::tur_decode_elem(QuantFormat::Q5_0, blk, 0), -16.0f), "Q5_0 elem0");
+        check(near(tb::tur_decode_elem(QuantFormat::Q5_0, blk, 16), 0.0f), "Q5_0 elem16 high bit");
+    }
+    // Q5_1: d=1, m=0.5, qh bit16 = 1 -> element16 = 16*1+0.5
+    {
+        uint8_t blk[24] = {};
+        blk[1] = 0x3C;  // 1.0
+        blk[3] = 0x38;  // 0.5
+        blk[4 + 2] = 0x01;  // qh at bytes 4..7 -> byte 6 = 1
+        check(near(tb::tur_decode_elem(QuantFormat::Q5_1, blk, 16), 16.5f), "Q5_1 elem16");
+    }
+    // Q2_0: d=1, codes per byte 0,1,2,3 (LSB first) -> -1,0,1,2
+    {
+        uint8_t blk[18] = {};
+        blk[1] = 0x3C;
+        blk[2] = 0xE4;  // 0b11_10_01_00
+        check(near(tb::tur_decode_elem(QuantFormat::Q2_0, blk, 0), -1.0f) &&
+                  near(tb::tur_decode_elem(QuantFormat::Q2_0, blk, 1), 0.0f) &&
+                  near(tb::tur_decode_elem(QuantFormat::Q2_0, blk, 2), 1.0f) &&
+                  near(tb::tur_decode_elem(QuantFormat::Q2_0, blk, 3), 2.0f),
+              "Q2_0 codes -1/0/1/2");
+    }
+    // Q2_K: d=1 (at 80), dmin=0, scales[0]=2 -> group0 dl=2; qs[0]=1 -> code1 => 2
+    {
+        uint8_t blk[84] = {};
+        blk[81] = 0x3C;
+        blk[0] = 2;
+        blk[16] = 1;
+        check(near(tb::tur_decode_elem(QuantFormat::Q2_K, blk, 0), 2.0f), "Q2_K elem0");
+        blk[1] = 3;
+        blk[32] = 1;
+        check(near(tb::tur_decode_elem(QuantFormat::Q2_K, blk, 16), 3.0f), "Q2_K group1");
+    }
+    // Q4_K: d=1, dmin=0; scales[0]=1, scales[1]=3; qs[0]=0x75 -> low5=5, high7 => 3*7=21
+    {
+        uint8_t blk[144] = {};
+        blk[1] = 0x3C;
+        blk[4] = 1;
+        blk[5] = 3;
+        blk[16] = 0x75;
+        check(near(tb::tur_decode_elem(QuantFormat::Q4_K, blk, 0), 5.0f), "Q4_K low group0");
+        check(near(tb::tur_decode_elem(QuantFormat::Q4_K, blk, 32), 21.0f), "Q4_K high group1");
+    }
+    // Q5_K: same scale layout, qh at 16 bit 0 -> low gets +16 => 21; high bit absent => 21
+    {
+        uint8_t blk[176] = {};
+        blk[1] = 0x3C;
+        blk[4] = 1;
+        blk[5] = 3;
+        blk[16] = 1;
+        blk[48] = 0x75;
+        check(near(tb::tur_decode_elem(QuantFormat::Q5_K, blk, 0), 21.0f), "Q5_K low group0 +16");
+        check(near(tb::tur_decode_elem(QuantFormat::Q5_K, blk, 32), 21.0f), "Q5_K high group1");
+    }
+    // Q6_K: d=1 at 208, ql[0]=1 -> q1 = 1-32 = -31, scales[0]=1 -> -31; ql high nibble 0 -> q3=-32, sc[4]=2.
+    {
+        uint8_t blk[210] = {};
+        blk[208] = 0;  // fp16 1.0 at 208: bytes 208=0x00,209=0x3C
+        blk[209] = 0x3C;
+        blk[0] = 0x01;
+        blk[192 + 0] = 1;
+        blk[192 + 4] = 2;
+        check(near(tb::tur_decode_elem(QuantFormat::Q6_K, blk, 0), -31.0f), "Q6_K q1");
+        check(near(tb::tur_decode_elem(QuantFormat::Q6_K, blk, 64), -64.0f), "Q6_K q3");
+    }
+    // Q3_K synthetic zeros -> 128
+    {
+        uint8_t blk[110] = {};
+        blk[109] = 0x3C;
+        check(near(tb::tur_decode_elem(QuantFormat::Q3_K, blk, 0), 128.0f), "Q3_K synthetic zeros");
+    }
+    // IQ4_NL: d=1; qs[0]=0x90 -> low code0=-127, high code9=13
+    {
+        uint8_t blk[18] = {};
+        blk[1] = 0x3C;
+        blk[2] = 0x90;
+        check(near(tb::tur_decode_elem(QuantFormat::IQ4_NL, blk, 0), -127.0f), "IQ4_NL low");
+        check(near(tb::tur_decode_elem(QuantFormat::IQ4_NL, blk, 16), 13.0f), "IQ4_NL high");
+    }
+    // IQ4_XS: d=1; scales_h low 2 bits = 2, scales_l low nibble = 1 -> ls=33 -> factor 1
+    {
+        uint8_t blk[136] = {};
+        blk[1] = 0x3C;
+        blk[2] = 2;
+        blk[4] = 1;
+        blk[8] = 0x90;
+        check(near(tb::tur_decode_elem(QuantFormat::IQ4_XS, blk, 0), -127.0f), "IQ4_XS low");
+        check(near(tb::tur_decode_elem(QuantFormat::IQ4_XS, blk, 16), 13.0f), "IQ4_XS high");
+    }
+    // NVFP4: scale byte 0x38 -> half 0.5; qs[0]=0x21 -> low doubled1=0.5, high doubled2=1
+    {
+        uint8_t blk[36] = {};
+        blk[0] = 0x38;
+        blk[4] = 0x21;
+        check(near(tb::tur_decode_elem(QuantFormat::NVFP4, blk, 0), 0.5f), "NVFP4 low");
+        check(near(tb::tur_decode_elem(QuantFormat::NVFP4, blk, 8), 1.0f), "NVFP4 high");
+    }
+    // MXFP4: e=128 -> half 1.0; qs[0]=0x21 -> low 1, high 2
+    {
+        uint8_t blk[17] = {};
+        blk[0] = 128;
+        blk[1] = 0x21;
+        check(near(tb::tur_decode_elem(QuantFormat::MXFP4, blk, 0), 1.0f), "MXFP4 low");
+        check(near(tb::tur_decode_elem(QuantFormat::MXFP4, blk, 16), 2.0f), "MXFP4 high");
+    }
+    // MXFP8: scale 128 -> 2.0; code 0x38 -> 1.0 => 2.0
+    {
+        uint8_t blk[132] = {};
+        blk[0] = 128;
+        blk[4] = 0x38;
+        check(near(tb::tur_decode_elem(QuantFormat::MXFP8, blk, 0), 2.0f), "MXFP8 elem0");
+    }
+    // element formats
+    {
+        uint8_t f32b[4] = {0xDB, 0x0F, 0x49, 0x40};
+        check(near(tb::tur_decode_elem(QuantFormat::F32, f32b, 0), 3.14159274f), "F32 decode");
+        uint8_t f16b[2] = {0x00, 0x3C};
+        check(tb::tur_decode_elem(QuantFormat::F16, f16b, 0) == 1.0f, "F16 decode");
+        uint8_t bf[2] = {0x80, 0x3F};
+        check(tb::tur_decode_elem(QuantFormat::BF16, bf, 0) == 1.0f, "BF16 decode");
+        uint8_t i8 = static_cast<uint8_t>(-5);
+        check(tb::tur_decode_elem(QuantFormat::I8, &i8, 0) == -5.0f, "I8 decode");
+        uint8_t e4 = 0x38;
+        check(tb::tur_decode_elem(QuantFormat::F8_E4M3, &e4, 0) == 1.0f, "F8_E4M3 decode");
+    }
+    // routing helper
+    {
+        float logits[4] = {1.0f, 3.0f, 2.0f, 0.0f};
+        float work[4];
+        int32_t ids[2];
+        float w[2];
+        tb::tur_route_topk(logits, 4, 2, RouterScore::Softmax, true, 1.0f, 0.0f, work, ids, w);
+        check(ids[0] == 1 && ids[1] == 2, "route top2 ids");
+        check(near(w[0] + w[1], 1.0f, 1e-6f) && w[0] > w[1], "route normalized weights");
+        float logits_tie[3] = {1.0f, 1.0f, 1.0f};
+        tb::tur_route_topk(logits_tie, 3, 1, RouterScore::Softmax, false, 2.0f, 0.0f, work, ids, w);
+        check(ids[0] == 0, "route tie picks lowest index");
+        check(near(w[0], 2.0f / 3.0f, 1e-6f), "route routed_scale applied");
+    }
+    // rope helper: rot_dim=4, theta=10000 -> pair0 angle = pos, pair1 freq = 10000^(-0.5)=0.01
+    {
+        RopeDesc rope;
+        rope.rot_dim = 4;
+        rope.theta = 10000.0f;
+        float c0, s0, c1, s1;
+        tb::tur_rope_cos_sin(rope, 0, 4, 1.0f, c0, s0);
+        check(near(c0, std::cos(1.0f), 1e-5f) && near(s0, std::sin(1.0f), 1e-5f), "rope pair0 angle");
+        tb::tur_rope_cos_sin(rope, 1, 4, 1.0f, c1, s1);
+        check(near(c1, std::cos(0.01f), 1e-5f) && near(s1, std::sin(0.01f), 1e-5f), "rope pair1 freq");
+        rope.scaling = RopeDesc::Scaling::Linear;
+        rope.scale = 2.0f;
+        tb::tur_rope_cos_sin(rope, 0, 4, 4.0f, c0, s0);
+        check(near(c0, std::cos(2.0f), 1e-5f), "rope linear scale pos/scale");
+    }
+    check(std::fabs(tb::tur_activation(ActivationKind::SwiGLU, 1.0f, 2.0f, 0.0f) -
+                    2.0f / (1.0f + std::exp(-1.0f))) < 1e-5f,
+          "SwiGLU activation");
+    check(near(tb::tur_activation(ActivationKind::SwiGLU, 100.0f, 5.0f, 2.0f),
+               (2.0f / (1.0f + std::exp(-2.0f))) * 2.0f),
+          "SwiGLU clamp caps gate and clamps up");
+}
+
+// ---- Host emulation of the Turing MMA fragment lowering math ---------------------------------------------------
+// These tests verify the register/tile mappings documented in kernels/turing_mma.cuh against naive matmul. They do
+// not execute the PTX instructions (no GPU work in host tests), but they catch fragment-layout/grouping mistakes in
+// the lowered m16n8k32 -> 4x m8n8k16 and m16n8k16 -> 2x m16n8k8 helpers used by gemm_kernels.cu.
+
+namespace {
+
+// Emulate one m8n8k16 s8 MMA tile: per-lane A/B registers hold 4 int8 each (tile layout documented in
+// turing_mma.cuh); d[lane][2] is the 2 x int32 accumulator/output fragment. If accumulate is true the existing
+// d values are used as C.
+void emulate_m8n8k16_s8(const int8_t a_reg[32][4], const int8_t b_reg[32][4], int32_t d_reg[32][2], bool accumulate) {
+    int8_t A[8][16] = {};
+    int8_t B[16][8] = {};
+    for (int lane = 0; lane < 32; ++lane) {
+        const int g = lane >> 2;
+        const int t = lane & 3;
+        for (int i = 0; i < 4; ++i) {
+            A[g][4 * t + i] = a_reg[lane][i];
+            B[4 * t + i][g] = b_reg[lane][i];
+        }
+    }
+    int32_t C[32][2] = {};
+    if (accumulate) {
+        for (int lane = 0; lane < 32; ++lane) {
+            C[lane][0] = d_reg[lane][0];
+            C[lane][1] = d_reg[lane][1];
+        }
+    }
+    int32_t D[8][8] = {};
+    for (int m = 0; m < 8; ++m) {
+        for (int n = 0; n < 8; ++n) {
+            int32_t sum = 0;
+            for (int k = 0; k < 16; ++k) sum += static_cast<int32_t>(A[m][k]) * B[k][n];
+            D[m][n] = sum;
+        }
+    }
+    for (int lane = 0; lane < 32; ++lane) {
+        const int g = lane >> 2;
+        const int t = lane & 3;
+        d_reg[lane][0] = C[lane][0] + D[g][2 * t];
+        d_reg[lane][1] = C[lane][1] + D[g][2 * t + 1];
+    }
+}
+
+int8_t clamp_i8(int v) {
+    if (v > 127) v = 127;
+    if (v < -127) v = -127;
+    return static_cast<int8_t>(v);
+}
+
+void test_turing_mma_lowering_host() {
+    // ---- int8: m16n8k32 (-shaped) lowering to four m8n8k16 ----
+    {
+        constexpr int M = 16, N = 8, K = 32;
+        int8_t A[M][K], B[K][N];
+        int32_t C[M][N];
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < K; ++k) A[m][k] = clamp_i8(((m * 7 + k * 3) % 17) - 8);
+        for (int k = 0; k < K; ++k)
+            for (int n = 0; n < N; ++n) B[k][n] = clamp_i8(((k * 5 + n * 11) % 15) - 7);
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) C[m][n] = ((m * 3 + n * 5) % 11) - 5;
+        int32_t Dref[M][N];
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                int32_t s = C[m][n];
+                for (int k = 0; k < K; ++k) s += static_cast<int32_t>(A[m][k]) * B[k][n];
+                Dref[m][n] = s;
+            }
+
+        // Build the m16n8k32-shaped per-lane registers (see turing_mma.cuh layout comments).
+        int8_t a0[32][4], a1[32][4], a2[32][4], a3[32][4], b0[32][4], b1[32][4];
+        for (int lane = 0; lane < 32; ++lane) {
+            const int g = lane >> 2;
+            const int t = lane & 3;
+            for (int i = 0; i < 4; ++i) {
+                a0[lane][i] = A[g][4 * t + i];
+                a1[lane][i] = A[g + 8][4 * t + i];
+                a2[lane][i] = A[g][16 + 4 * t + i];
+                a3[lane][i] = A[g + 8][16 + 4 * t + i];
+                b0[lane][i] = B[4 * t + i][g];
+                b1[lane][i] = B[16 + 4 * t + i][g];
+            }
+        }
+        // Emulate tur_mma_s8_m16n8k32's four m8n8k16 calls:
+        //   d_low  (rows 0..7)  = C_low  + a0*b0 + a2*b1
+        //   d_high (rows 8..15) = C_high + a1*b0 + a3*b1
+        int32_t d_low[32][2] = {}, d_high[32][2] = {};
+        for (int lane = 0; lane < 32; ++lane) {
+            const int g = lane >> 2;
+            const int t = lane & 3;
+            d_low[lane][0] = C[g][2 * t];
+            d_low[lane][1] = C[g][2 * t + 1];
+            d_high[lane][0] = C[g + 8][2 * t];
+            d_high[lane][1] = C[g + 8][2 * t + 1];
+        }
+        emulate_m8n8k16_s8(a0, b0, d_low, true);
+        emulate_m8n8k16_s8(a2, b1, d_low, true);
+        emulate_m8n8k16_s8(a1, b0, d_high, true);
+        emulate_m8n8k16_s8(a3, b1, d_high, true);
+        bool ok = true;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int g = lane >> 2;
+            const int t = lane & 3;
+            if (d_low[lane][0] != Dref[g][2 * t] || d_low[lane][1] != Dref[g][2 * t + 1] ||
+                d_high[lane][0] != Dref[g + 8][2 * t] || d_high[lane][1] != Dref[g + 8][2 * t + 1]) {
+                ok = false;
+            }
+        }
+        check(ok, "Turing m16n8k32 s8 lowering (4x m8n8k16) matches naive 16x8x32 matmul");
+    }
+
+    // ---- f16: m16n8k16 (-shaped) lowering to two m16n8k8 ----
+    {
+        constexpr int M = 16, N = 8, K = 16;
+        float A[M][K], B[K][N], C[M][N];
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < K; ++k) A[m][k] = static_cast<float>(((m + k) % 9) - 4) * 0.25f;
+        for (int k = 0; k < K; ++k)
+            for (int n = 0; n < N; ++n) B[k][n] = static_cast<float>(((k * 3 + n) % 7) - 3) * 0.5f;
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) C[m][n] = static_cast<float>(((m * 2 + n) % 5) - 2) * 0.25f;
+        float Dref[M][N];
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                float s = C[m][n];
+                for (int k = 0; k < K; ++k) s += A[m][k] * B[k][n];
+                Dref[m][n] = s;
+            }
+
+        // Emulate m16n8k8 f16 tile: A 2 float-pairs per lane, B 1 float-pair per lane, D 4 floats per lane.
+        // Fragment layout: lane (g,t): a0 = A[g][2t..2t+1], a1 = A[g+8][2t..2t+1], b0 = B[2t..2t+1][g];
+        // d0/d1 = row g cols 2t/2t+1; d2/d3 = row g+8 cols 2t/2t+1.
+        struct F16Regs {
+            float a0[32][2], a1[32][2], b[32][2];
+            float d[32][4];
+        };
+        auto run_m16n8k8 = [](const F16Regs& in, bool accumulate, F16Regs& out) {
+            float At[16][8] = {}, Bt[8][8] = {};
+            for (int lane = 0; lane < 32; ++lane) {
+                const int g = lane >> 2;
+                const int t = lane & 3;
+                for (int i = 0; i < 2; ++i) {
+                    At[g][2 * t + i] = in.a0[lane][i];
+                    At[g + 8][2 * t + i] = in.a1[lane][i];
+                    Bt[2 * t + i][g] = in.b[lane][i];
+                }
+            }
+            float Dt[16][8] = {};
+            for (int m = 0; m < 16; ++m)
+                for (int n = 0; n < 8; ++n) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 8; ++k) s += At[m][k] * Bt[k][n];
+                    Dt[m][n] = s;
+                }
+            for (int lane = 0; lane < 32; ++lane) {
+                const int g = lane >> 2;
+                const int t = lane & 3;
+                float c0 = accumulate ? in.d[lane][0] : 0.0f;
+                float c1 = accumulate ? in.d[lane][1] : 0.0f;
+                float c2 = accumulate ? in.d[lane][2] : 0.0f;
+                float c3 = accumulate ? in.d[lane][3] : 0.0f;
+                out.d[lane][0] = c0 + Dt[g][2 * t];
+                out.d[lane][1] = c1 + Dt[g][2 * t + 1];
+                out.d[lane][2] = c2 + Dt[g + 8][2 * t];
+                out.d[lane][3] = c3 + Dt[g + 8][2 * t + 1];
+            }
+        };
+
+        // Build m16n8k16 fragment registers: a[0..3], b[0..1] per lane.
+        float a[32][4][2], b[32][2][2];
+        for (int lane = 0; lane < 32; ++lane) {
+            const int g = lane >> 2;
+            const int t = lane & 3;
+            for (int i = 0; i < 2; ++i) {
+                a[lane][0][i] = A[g][2 * t + i];
+                a[lane][1][i] = A[g + 8][2 * t + i];
+                a[lane][2][i] = A[g][8 + 2 * t + i];
+                a[lane][3][i] = A[g + 8][8 + 2 * t + i];
+                b[lane][0][i] = B[2 * t + i][g];
+                b[lane][1][i] = B[8 + 2 * t + i][g];
+            }
+        }
+        // Lowered sequence: m16n8k8(d, a0,a1,b0) then m16n8k8(d, a2,a3,b1), starting from C.
+        F16Regs r1{}, r2{};
+        for (int lane = 0; lane < 32; ++lane) {
+            const int g = lane >> 2;
+            const int t = lane & 3;
+            for (int i = 0; i < 2; ++i) {
+                r1.a0[lane][i] = a[lane][0][i];
+                r1.a1[lane][i] = a[lane][1][i];
+                r1.b[lane][i] = b[lane][0][i];
+                r2.a0[lane][i] = a[lane][2][i];
+                r2.a1[lane][i] = a[lane][3][i];
+                r2.b[lane][i] = b[lane][1][i];
+            }
+            r1.d[lane][0] = C[g][2 * t];
+            r1.d[lane][1] = C[g][2 * t + 1];
+            r1.d[lane][2] = C[g + 8][2 * t];
+            r1.d[lane][3] = C[g + 8][2 * t + 1];
+        }
+        F16Regs out1{}, out2{};
+        run_m16n8k8(r1, true, out1);
+        r2.d[0][0] = 0.0f;  // placeholder; copy accumulator from out1 per lane below
+        for (int lane = 0; lane < 32; ++lane)
+            for (int e = 0; e < 4; ++e) r2.d[lane][e] = out1.d[lane][e];
+        run_m16n8k8(r2, true, out2);
+        bool ok = true;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int g = lane >> 2;
+            const int t = lane & 3;
+            if (std::fabs(out2.d[lane][0] - Dref[g][2 * t]) > 1e-4f ||
+                std::fabs(out2.d[lane][1] - Dref[g][2 * t + 1]) > 1e-4f ||
+                std::fabs(out2.d[lane][2] - Dref[g + 8][2 * t]) > 1e-4f ||
+                std::fabs(out2.d[lane][3] - Dref[g + 8][2 * t + 1]) > 1e-4f) {
+                ok = false;
+            }
+        }
+        check(ok, "Turing m16n8k16 f16 lowering (2x m16n8k8) matches naive 16x8x16 matmul");
+    }
+
+    // ---- dp4a GEMV block math: per-32 quantized activation dot matches dequantized-dot semantics ----
+    {
+        // Q8_0 block: d = 0.5, codes 1..32 pattern; x block of 32 floats; compare dp4a scaling to the fp32 dot of
+        // dequantized weights * quantized activations (the dp4a path itself uses __dp4a on int8 packs).
+        uint8_t blk[34] = {};
+        blk[1] = 0x38;  // d = 0.5
+        float x[32];
+        for (int i = 0; i < 32; ++i) {
+            blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(((i * 7) % 15) - 7));
+            x[i] = static_cast<float>((i * 5) % 13 - 6) * 0.375f;
+        }
+        float amax = 0.0f;
+        for (float v : x) amax = std::max(amax, std::fabs(v));
+        const float xsc = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv = xsc > 0.0f ? 1.0f / xsc : 0.0f;
+        // Group of 8 lanes each handling 4 values (block split across 8 lanes, as in gemm_dp4a_q8_i8_kernel).
+        float lane_result = 0.0f;
+        for (int lane = 0; lane < 8; ++lane) {
+            int32_t dot = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int idx = 4 * lane + i;
+                const int8_t w8 = static_cast<int8_t>(blk[2 + idx]);
+                const float qf = std::max(-127.0f, std::min(127.0f, std::round(x[idx] * inv)));
+                const int8_t x8 = static_cast<int8_t>(qf);
+                dot += static_cast<int32_t>(w8) * x8;
+            }
+            lane_result += static_cast<float>(dot) * (0.5f * xsc);
+        }
+        float ref = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float w = static_cast<float>(static_cast<int8_t>(blk[2 + i])) * 0.5f;
+            const float xq = std::max(-127.0f, std::min(127.0f, std::round(x[i] * inv))) * xsc;
+            ref += w * xq;
+        }
+        check(near(lane_result, ref, 1e-3f), "dp4a GEMV 8-lane block scaling matches dequantized-dot reference");
+    }
+}
+
+}  // namespace
+
+void test_cpu_expert() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    if (!create_device(tb::make_backend(), caps, dev).ok()) {
+        check(false, "device for cpu expert test");
+        return;
+    }
+    CpuBridge bridge;
+    Result r = CpuBridge::open(*dev, bridge);
+    check(r.ok() && bridge.available(), "CpuBridge opens on Turing backend");
+
+    // Tiny F32 experts: n_embd=2, n_ff=2, n_expert=2, top_k=1.
+    const int n_embd = 2, n_ff = 2, n_expert = 2;
+    float gate_up[n_expert * 4 * 2] = {};
+    float down[n_expert * 2 * 2] = {};
+    gate_up[0 * 8 + 0 * 2 + 0] = 1.0f;
+    gate_up[0 * 8 + 1 * 2 + 1] = 1.0f;
+    gate_up[0 * 8 + 2 * 2 + 0] = 1.0f;
+    gate_up[0 * 8 + 2 * 2 + 1] = 1.0f;
+    gate_up[0 * 8 + 3 * 2 + 1] = 2.0f;
+    down[0 * 4 + 0 * 2 + 0] = 1.0f;
+    down[0 * 4 + 1 * 2 + 1] = 1.0f;
+
+    CpuExpertPlan plan;
+    plan.n_embd = n_embd;
+    plan.n_ff = n_ff;
+    plan.n_expert = n_expert;
+    plan.gate_up_fmt = QuantFormat::F32;
+    plan.down_fmt = QuantFormat::F32;
+    plan.gate_up_weights = gate_up;
+    plan.down_weights = down;
+    plan.gate_up_expert_stride = 4 * 2 * sizeof(float);
+    plan.down_expert_stride = 2 * 2 * sizeof(float);
+
+    float x[2 * 2] = {1.0f, 0.0f, 0.0f, 1.0f};
+    float out[2 * 2] = {9.0f, 9.0f, 9.0f, 9.0f};
+    int32_t ids[2] = {0, 0};
+    float weights[2] = {0.5f, 1.0f};
+    CpuExpertArgs args;
+    args.plan = &plan;
+    args.x = x;
+    args.out = out;
+    args.rows = 2;
+    args.ids = ids;
+    args.weights = weights;
+    args.top_k = 1;
+    args.n_threads = 1;
+    Result dr = bridge.decode(args);
+    check(dr.ok(), "cpu expert decode ok");
+    const float silu1 = 1.0f / (1.0f + std::exp(-1.0f));
+    check(near(out[0], 0.5f * silu1, 1e-5f) && near(out[1], 0.0f, 1e-5f), "cpu expert row0 output");
+    check(near(out[2], 0.0f, 1e-5f) && near(out[3], 2.0f * silu1, 1e-5f), "cpu expert row1 output");
+
+    float out2[4] = {};
+    CpuExpertArgs args2 = args;
+    args2.out = out2;
+    args2.expert_start = 1;
+    args2.expert_count = 1;
+    check(bridge.prompt(args2).ok(), "cpu expert prompt ok");
+    check(near(out2[0], 0.0f) && near(out2[1], 0.0f) && near(out2[2], 0.0f) && near(out2[3], 0.0f),
+          "cpu expert range filter skips out-of-range expert");
+
+    // CPU expert activation flags: CpuExpertPlan.flags bits 0..2 = ActivationKind (1 = GELU here).
+    {
+        CpuExpertPlan gp = plan;
+        gp.flags = static_cast<uint32_t>(ActivationKind::GELU);
+        float gout[2 * 2] = {};
+        CpuExpertArgs ga = args;
+        ga.plan = &gp;
+        ga.out = gout;
+        ga.rows = 1;
+        ga.n_threads = 1;
+        Result gr = bridge.decode(ga);
+        check(gr.ok(), "cpu expert GELU flag decode ok");
+        const float gelu1 = 0.5f * 1.0f * (1.0f + std::erff(1.0f / std::sqrt(2.0f)));
+        // row0: gate=[1,0], up=[1,2] -> ff0=gelu(1)*1, ff1=gelu(0)*2=0; out0=0.5*ff0.
+        check(near(gout[0], 0.5f * gelu1, 1e-5f) && near(gout[1], 0.0f, 1e-5f),
+              "cpu expert GELU activation uses flags");
+        CpuExpertPlan badp = plan;
+        badp.flags = 6;  // out of ActivationKind range
+        CpuExpertArgs ba = args;
+        ba.plan = &badp;
+        check(bridge.decode(ba).status == Status::Refused, "cpu expert invalid activation flag refused");
+    }
+
+    // Q8_0 cpu expert decode path: n_embd=32, n_ff=1, one expert, rows [1,0...] (Q8_0 block d=1, q[0]=1).
+    {
+        const int E = 32;
+        const int F = 1;
+        uint8_t gu_q8[(2 * F) * 34] = {};
+        uint8_t dn_q8[E * 34] = {};
+        for (int r = 0; r < 2 * F; ++r) {
+            gu_q8[r * 34 + 1] = 0x3C;  // d = 1.0
+            gu_q8[r * 34 + 2] = 1;
+        }
+        for (int r = 0; r < E; ++r) {
+            dn_q8[r * 34 + 1] = 0x3C;
+            dn_q8[r * 34 + 2] = 1;
+        }
+        CpuExpertPlan qp;
+        qp.n_embd = E;
+        qp.n_ff = F;
+        qp.n_expert = 1;
+        qp.gate_up_fmt = QuantFormat::Q8_0;
+        qp.down_fmt = QuantFormat::Q8_0;
+        qp.gate_up_weights = gu_q8;
+        qp.down_weights = dn_q8;
+        qp.gate_up_expert_stride = 2 * 34;
+        qp.down_expert_stride = E * 34;
+        float qx[E] = {};
+        qx[0] = 2.0f;
+        float qout[E] = {};
+        int32_t qid[1] = {0};
+        float qw[1] = {1.0f};
+        CpuExpertArgs qa;
+        qa.plan = &qp;
+        qa.x = qx;
+        qa.out = qout;
+        qa.rows = 1;
+        qa.ids = qid;
+        qa.weights = qw;
+        qa.top_k = 1;
+        qa.n_threads = 1;
+        check(bridge.decode(qa).ok(), "cpu expert Q8_0 decode ok");
+        const float want = (2.0f / (1.0f + std::exp(-2.0f))) * 2.0f;
+        check(near(qout[0], want, 1e-5f), "cpu expert Q8_0 output value");
+    }
+}
+
+int main() {
+    test_backend_registration();
+    test_runtime_gating();
+    test_extension_registry();
+    test_codec_profile_alignment();
+    test_op_table_metadata();
+    test_codec_queries_and_refusals();
+    test_prepare_stage_plan();
+    test_scratch_helpers_and_early_refusals();
+    test_mixed_arch_device();
+    test_quant_math();
+    test_turing_mma_lowering_host();
+    test_cpu_expert();
+    if (fails == 0) {
+        std::printf("PASS: turing host tests\n");
+        return 0;
+    }
+    std::printf("FAILED: %d turing host checks\n", fails);
+    return 1;
+}
