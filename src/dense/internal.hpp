@@ -91,6 +91,9 @@ struct WindowScratch {
     float *y = nullptr, *hl = nullptr;           // the GDN output rows; the drafter's head rows
     int32_t *iota = nullptr, *bounds = nullptr;  // the products' row map and the window's rows
     int32_t* pos0 = nullptr;                     // the window's first cell (device), read by its attention
+    // INFERRUM-BEGIN: T5 backend mixer scratch region (T4 layout: qkv, z, gate, beta, o_work; 256-byte aligned)
+    float* mixer_scratch = nullptr;              ///< contiguous T4 mixer scratch for the backend stage path (windows)
+    // INFERRUM-END
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta

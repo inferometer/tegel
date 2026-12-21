@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# tests/dense/run_host_tests.sh - build the Ampere backend + dense backend plan host tests (CPU only, no GPU).
+# tests/dense/run_host_tests.sh - build and run the dense backend plan/extension host tests (CPU only, no GPU).
 #
-# T1's cmake/backend_targets.cmake only globs tests/backend/*_test.cpp, and cmake/model_libs.cmake does not yet list
-# this test (T5 reports the CMake hook needed).  This standalone script mirrors tests/backend/arch/ampere/run_host_tests.sh:
-# configure the profile if needed, build basalt_backend_ampere, compile the test against the static backend libs, and run it
-# with device_index = -1 (no CUDA runtime calls).
+# Configure (if needed) the selected old-GPU profile with /usr/bin/cmake, build the CMake target
+# `dense_backend_plan_test` (it links the profile's backend libraries through inferrum_link_backends and compiles
+# the qwen35 dense extension sources), and run it with device_index = -1 (no CUDA runtime/GPU calls).
 # Usage: tests/dense/run_host_tests.sh [modern|legacy]
 set -euo pipefail
 
@@ -34,24 +33,11 @@ else
   exit 2
 fi
 
-cxx="${CXX:-${cxx_default}}"
-
 if [[ ! -f "${build_dir}/build.ninja" ]]; then
   /usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" -G Ninja "${config[@]}"
+else
+  # pick up new source files / CMake hook edits
+  /usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" >/dev/null
 fi
-/usr/bin/cmake --build "${build_dir}" -j 4 --target basalt_backend_ampere
-
-out="${build_dir}/dense_backend_plan_test"
-"${cxx}" -std=c++20 -O2 -Wall -Wextra -Wpedantic \
-  -I "${repo_dir}/include" -I "${repo_dir}/src" -I "${repo_dir}/tests" -I "${repo_dir}/tests/backend" \
-  -I "${build_dir}/generated" \
-  "${repo_dir}/tests/dense/backend_plan_test.cpp" \
-  -Wl,--start-group \
-  "${build_dir}/libbasalt_backend_ampere.a" \
-  "${build_dir}/libbasalt_backend_common.a" \
-  "${build_dir}/libplatform.a" \
-  -Wl,--end-group \
-  -L "${cuda_root}/targets/x86_64-linux/lib" -Wl,-rpath,"${cuda_root}/targets/x86_64-linux/lib" \
-  -lcudart -ldl -lpthread -lrt \
-  -o "${out}"
-"${out}"
+/usr/bin/cmake --build "${build_dir}" -j 4 --target dense_backend_plan_test
+"${build_dir}/dense_backend_plan_test"

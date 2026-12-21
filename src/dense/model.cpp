@@ -158,7 +158,15 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += block_scratch_floats(g, bd, rows);
     size_t wp, wt;
     wgemm_need(g, rows, wp, wt);
-    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
+    // INFERRUM-BEGIN: T5 backend mixer scratch region (T4 layout) bytes, +256 for its arena start alignment
+    size_t backend_mixer_bytes = 0;
+    if (g.gdn_layers() > 0) {
+        const size_t C = (size_t) g.conv_channels(), VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
+        const auto a256 = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+        backend_mixer_bytes = a256(W * C * 4) + a256(W * VD * 4) + 2 * a256(W * HV * 4) + W * VD * 4 + 256;
+    }
+    // INFERRUM-END
+    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256 + backend_mixer_bytes;
 }
 
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
@@ -775,6 +783,15 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
     if (g.gdn_layers() > 0) {
+        // INFERRUM-BEGIN: contiguous T4-layout mixer scratch for the backend stage path (windows); same section order
+        // and 256-byte alignment as the prompt chunk's b.qkv..b.y region and the T4 mixer_partition contract (T5)
+        {
+            const size_t C = (size_t) g.conv_channels(), VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
+            const auto a256 = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+            const size_t bytes = a256(W * C * 4) + a256(W * VD * 4) + 2 * a256(W * HV * 4) + W * VD * 4;
+            b.mixer_scratch = static_cast<float*>(a.take_bytes(bytes));
+        }
+        // INFERRUM-END
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
         const size_t ng = (size_t) m->n_gdn;
         b.rec_qkv = a.take<float>(ng * W * (size_t) g.conv_channels());
