@@ -1,5 +1,8 @@
 # basalt: a local inference engine for one NVIDIA GPU.
 cmake_minimum_required(VERSION 3.24)
+# INFERRUM-BEGIN: old-GPU build profiles (fork-owned cmake/oldgpu.cmake; see docs/oldgpu/BUILD.md)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/oldgpu.cmake)
+# INFERRUM-END
 # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
 # project(): cmake/target_arch.cmake sets it there when the caller named none.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -161,6 +164,9 @@ else()
   set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
+# INFERRUM-BEGIN: per-arch backend libraries, registration include and host tests (fork-owned cmake/backend_targets.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/backend_targets.cmake)
+# INFERRUM-END
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
