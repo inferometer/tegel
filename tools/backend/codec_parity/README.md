@@ -44,16 +44,23 @@ python3 tools/backend/codec_parity/gen_vectors.py > tools/backend/codec_parity/v
 ## Integration for T4/T6/T7
 
 Include `"backend/common/codec/codec.hpp"` (the per-arch backend targets already have `src/` on their
-include path) and call `basalt::backend::codec::install_codec(ops)` while building the `OpTable`. This installs
-`supports_format`, `supports_kv`, `resolve_weight`, `repack_weight`, `release_weight` and host scalar reference
-`quantize_act`/`dequantize_rows`/`kv_encode`/`kv_decode`. Profiling is derived from `DeviceCaps` (`cc_major`/
-`cc_minor`, tensor-core flags, `dp4a`) on each plan-time call, so no `Device::state()` slot is consumed.
+include path). The arch backends currently keep their own device-upload `CodecOps`
+(`src/backend/arch/{ampere,turing,volta,pascal}/codec_*.cpp`) as the canonical paths; `profile.cpp` mirrors their
+truthful support matrices and the exhaustive alignment test in `backend_codec_test.cpp` asserts equality for every
+(arch, format, role) and KV format (the T4 host test asserts the same for Ampere). The scalar reference helpers
+(`repack_to_host`, `dequantize_weight_rows`, `quantize_*_row`, `kv_*_pair_host`) and `install_codec()` remain
+available for host/oracle use and for a future unified codec device interface; `install_codec()` installs host
+scalar references for quantize/dequantize/KV, so a real device backend must replace those callbacks and set
+`ops.codec.info.capturable = true` once they are capture-safe.
 
-Backends that add device kernels should replace the corresponding `CodecOps` function pointers after
-`install_codec(ops)` and may set `ops.codec.info.capturable = true` once their device callbacks are capture-safe.
-A backend with tuned kernels can also wrap/replace `supports_format` to promote a format from `Decode`/`Repack`
-to `Native`.
+C7 extension (fork-owned, no T0 header change): `form_capabilities()` reports decode and repack independently,
+`FormRequestEx::repack_target` overrides the repack target (Q8_0/F16/BF16/F32), `resolve_weight_ex()` repacks
+Decode-level formats when `allow_decode=false && allow_repack=true`, and `release_weight_ex()` frees common host
+repack buffers safely even on backends with high-bit `backend_tag` flags. Common `WeightPlan` tags are low bits
+1..4 (clear of T4/T6/T7 bits 16..19).
 
 Weight layout conventions, `WeightView::flags` scale dtype bits, `WeightPlan::backend_tag` values and known T0
 API gaps (single SupportLevel per format/role, no repack target in `FormRequest`, `DequantizeArgs` lacking
-scales/row_bytes, single K+V pointer in the KV callbacks) are documented at the top of `codec.hpp`.
+scales/row_bytes, `WeightPlan` lacking tensor_scale, single K+V pointer in the KV callbacks) are documented at the
+top of `codec.hpp`. F8_E4M3 global tensor scale is applied by the scalar decoders/repack (row scales take
+precedence when both are present); device-resident F8 global-scale handling is owned by the arch codec (T4/T5).

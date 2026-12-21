@@ -137,6 +137,15 @@ void test_metadata_and_profiles() {
         check(p86.family == codec::ArchFamily::Ampere && p86.dp4a, "sm86 Ampere");
         check(p86.repack_target == QuantFormat::Q8_0, "repack target Q8_0");
         check(std::strcmp(codec::arch_family_name(codec::ArchFamily::Turing), "turing") == 0, "family name");
+        // Common WeightPlan backend tags must stay clear of T4/T6/T7 high-bit flag positions (16..19) so
+        // release_weight/ensure_weight_device never misread a common host repack plan as a device upload.
+        for (uint32_t tag : {codec::kWeightTagNative, codec::kWeightTagAlternative, codec::kWeightTagDecode,
+                             codec::kWeightTagRepack}) {
+            check(tag != 0 && (tag & 0xF0000u) == 0 && codec::is_common_weight_tag(tag),
+                  "common WeightPlan tags avoid backend high flag bits 16..19");
+        }
+        check(!codec::is_common_weight_tag(codec::kWeightTagNone) && !codec::is_common_weight_tag(0x12345678u),
+              "is_common_weight_tag only matches common tags");
     }
 
     // ---- support matrix: Ampere ----
@@ -192,36 +201,68 @@ void test_metadata_and_profiles() {
         check(codec::support_level(p, QuantFormat::Q8P, TensorRole::Dense) == L::None, "Q8P engine-only refused");
         check(codec::support_level(p, QuantFormat::Unknown, TensorRole::Dense) == L::None, "Unknown refused");
     }
-    // ---- Turing / Volta ----
+    // ---- Turing / Volta (aligned with codec_turing.cpp / codec_volta.cpp) ----
     {
-        for (int minor : {0, 2, 5}) {
-            const int major = 7;
-            codec::CodecProfile p = codec::profile_from_caps(caps_for(major, minor));
+        for (int minor : {0, 2}) {  // Volta sm70/sm72
+            codec::CodecProfile p = codec::profile_from_caps(caps_for(7, minor));
             check(codec::support_level(p, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native,
-                  "volta/turing Q8_0 native");
+                  "volta Q8_0 native (dp4a)");
             check(codec::support_level(p, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Native,
-                  "volta/turing I8 native");
+                  "volta I8 native (dp4a)");
+            check(codec::support_level(p, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode,
+                  "volta Q4_K software decode (no packed dp4a block decoder)");
+            check(codec::support_level(p, QuantFormat::IQ4_XS, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+                  "volta IQ4_XS software decode");
             check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode,
-                  "volta/turing NVFP4 decode");
-            check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Decode,
-                  "volta/turing NVFP4_PLANES decode");
+                  "volta NVFP4 decode");
+            check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Repack,
+                  "volta NVFP4_PLANES repack (no whole-matrix decoder)");
             check(codec::support_level(p, QuantFormat::F8_E4M3, TensorRole::Dense) == SupportLevel::Decode,
-                  "volta/turing F8 decode");
+                  "volta F8 decode");
             check(codec::support_level(p, QuantFormat::MXFP8, TensorRole::ExpertGateUp) == SupportLevel::Decode,
-                  "volta/turing MXFP8 decode");
+                  "volta MXFP8 decode");
             check(codec::support_level(p, QuantFormat::MXFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode,
-                  "volta/turing MXFP4 decode");
+                  "volta MXFP4 decode");
+            check(codec::support_level(p, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None,
+                  "volta vision none");
             check(codec::support_level(p, QuantFormat::STQ_P1_N32, TensorRole::ExpertGateUp) == SupportLevel::None,
-                  "volta/turing STQ refused");
+                  "volta STQ refused");
         }
+        codec::CodecProfile p = codec::profile_from_caps(caps_for(7, 5));
+        check(codec::support_level(p, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native,
+              "turing Q8_0 native");
+        check(codec::support_level(p, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Native,
+              "turing I8 native");
+        check(codec::support_level(p, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode,
+              "turing Q4_K software decode");
+        check(codec::support_level(p, QuantFormat::Q6_K, TensorRole::ExpertDown) == SupportLevel::Decode,
+              "turing Q6_K software decode");
+        check(codec::support_level(p, QuantFormat::IQ4_NL, TensorRole::SideTable) == SupportLevel::Decode,
+              "turing IQ4_NL software decode");
+        check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+              "turing NVFP4 decode");
+        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::None,
+              "turing NVFP4_PLANES refused (no whole-matrix decoder)");
+        check(codec::support_level(p, QuantFormat::F8_E4M3, TensorRole::Dense) == SupportLevel::Decode,
+              "turing F8 decode");
+        check(codec::support_level(p, QuantFormat::MXFP8, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+              "turing MXFP8 decode");
+        check(codec::support_level(p, QuantFormat::MXFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+              "turing MXFP4 decode");
+        check(codec::support_level(p, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None,
+              "turing vision none");
+        check(codec::support_level(p, QuantFormat::STQ_P1_N32, TensorRole::ExpertGateUp) == SupportLevel::None,
+              "turing STQ refused");
     }
     // ---- Pascal sm61 vs sm60 ----
     {
         codec::CodecProfile p61 = codec::profile_from_caps(caps_for(6, 1));
         using L = SupportLevel;
         check(codec::support_level(p61, QuantFormat::Q8_0, TensorRole::Dense) == L::Native, "sm61 Q8_0 native");
-        check(codec::support_level(p61, QuantFormat::IQ4_XS, TensorRole::ExpertGateUp) == L::Native,
-              "sm61 IQ4_XS native");
+        check(codec::support_level(p61, QuantFormat::Q4_K, TensorRole::Dense) == L::Decode,
+              "sm61 Q4_K software decode");
+        check(codec::support_level(p61, QuantFormat::IQ4_XS, TensorRole::ExpertGateUp) == L::Decode,
+              "sm61 IQ4_XS software decode");
         check(codec::support_level(p61, QuantFormat::I8, TensorRole::Dense) == L::Native, "sm61 I8 native");
         check(codec::support_level(p61, QuantFormat::F8_E4M3, TensorRole::Dense) == L::Decode, "sm61 F8 decode");
         check(codec::support_level(p61, QuantFormat::MXFP4, TensorRole::ExpertGateUp) == L::Decode,
@@ -232,6 +273,7 @@ void test_metadata_and_profiles() {
               "sm61 NVFP4 repack");
         check(codec::support_level(p61, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == L::Repack,
               "sm61 NVFP4_PLANES repack");
+        check(codec::support_level(p61, QuantFormat::F32, TensorRole::Vision) == L::None, "sm61 vision none");
         check(codec::support_level(p61, QuantFormat::STQ_P1_N24, TensorRole::ExpertGateUp) == L::None,
               "sm61 STQ refused");
 
@@ -244,6 +286,11 @@ void test_metadata_and_profiles() {
         check(codec::support_level(p60, QuantFormat::I8, TensorRole::Dense) == L::Decode, "sm60 I8 decode");
         check(codec::support_level(p60, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == L::Repack,
               "sm60 NVFP4 repack");
+        check(codec::support_level(p60, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == L::Repack,
+              "sm60 NVFP4_PLANES repack");
+        check(codec::support_level(p60, QuantFormat::MXFP8, TensorRole::Dense) == L::Repack,
+              "sm60 MXFP8 repack");
+        check(codec::support_level(p60, QuantFormat::F32, TensorRole::Vision) == L::None, "sm60 vision none");
     }
     // ---- unknown / future caps: capability-driven ----
     {
@@ -269,6 +316,8 @@ void test_metadata_and_profiles() {
               "fp8 caps MXFP8 native");
         check(codec::support_level(p, QuantFormat::MXFP4, TensorRole::Dense) == SupportLevel::Native,
               "fp4 caps MXFP4 native");
+        check(codec::support_level(p, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None,
+              "unknown vision role refused (no GPU vision stage)");
     }
     // ---- matrix invariant: every Native/Decode/Repack non-Norm entry has a scalar reference decoder ----
     {
@@ -643,6 +692,45 @@ void test_weight_views() {
         v.tensor_scale = &ts;
         check(codec::dequantize_weight_rows(v, out).ok() && out[0] == 0.25f && out[1] == -0.25f && out[2] == 112.0f,
               "F8 tensor scale");
+
+        // Row scales take precedence over a global tensor scale when both are present.
+        v.scales = scales;
+        check(codec::dequantize_weight_rows(v, out).ok() && out[0] == 0.5f && out[1] == -0.5f && out[4] == 2.0f,
+              "F8 row scales take precedence over tensor_scale");
+        v.scales = nullptr;
+
+        // F8 global tensor scale is preserved through load-time repack (F32 exact, Q8_0 approximate).
+        {
+            uint8_t f8_codes[32];
+            for (int i = 0; i < 32; ++i) f8_codes[i] = 0x38;  // all 1.0 in E4M3
+            WeightView gv = make_view(QuantFormat::F8_E4M3, 1, 32, f8_codes);
+            gv.tensor_scale = &ts;
+            void* allocated = nullptr;
+            uint64_t bytes = 0;
+            WeightPlan f32_plan;
+            Result rr = codec::repack_to_host(gv, QuantFormat::F32, nullptr, 0, &allocated, &bytes, &f32_plan);
+            check(rr.ok() && f32_plan.device_fmt == QuantFormat::F32 && allocated != nullptr &&
+                      bytes == 32 * 4 && f32_plan.repacked == allocated,
+                  "F8 global scale repack to F32 allocates");
+            bool exact = true;
+            const float* f32 = static_cast<const float*>(allocated);
+            for (int i = 0; i < 32; ++i) exact = exact && f32[i] == 0.25f;
+            check(exact, "F8 global tensor_scale applied by scalar repack to F32");
+            codec::free_repacked(allocated);
+
+            WeightPlan q8_plan;
+            allocated = nullptr;
+            bytes = 0;
+            rr = codec::repack_to_host(gv, QuantFormat::Q8_0, nullptr, 0, &allocated, &bytes, &q8_plan);
+            float qgot[32];
+            WeightView qv = make_view(q8_plan.device_fmt, q8_plan.rows, q8_plan.cols, q8_plan.data);
+            qv.row_bytes = q8_plan.row_bytes;
+            check(rr.ok() && codec::dequantize_weight_rows(qv, qgot).ok(), "F8 global scale repack to Q8_0 decodes");
+            bool ok = true;
+            for (int i = 0; i < 32; ++i) ok = ok && std::fabs(qgot[i] - 0.25f) <= 2e-3f;
+            check(ok, "F8 global tensor_scale preserved in Q8_0 repack");
+            codec::free_repacked(allocated);
+        }
     }
 
     // NVFP4 blocks with external tensor_scale
@@ -730,6 +818,175 @@ void test_weight_views() {
         rv.row_bytes = 0;
         int64_t rb = 0;
         check(codec::weight_row_bytes(rv, rb).ok() && rb == 34, "Q8_0 derived row bytes");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------------------------
+
+/// Independent expected truth table copied from src/backend/arch/{ampere,turing,volta,pascal}/codec_*.cpp
+/// supports_format(). Used by the exhaustive alignment test: any profile.cpp drift from the backend codecs fails here.
+SupportLevel expected_old_backend_support(int major, int minor, QuantFormat fmt, TensorRole role) {
+    if (fmt == QuantFormat::Unknown) return SupportLevel::None;
+    const bool is_float = fmt == QuantFormat::F32 || fmt == QuantFormat::F16 || fmt == QuantFormat::BF16;
+    if (role == TensorRole::Vision) return SupportLevel::None;
+    if (role == TensorRole::Norm) return is_float ? SupportLevel::Native : SupportLevel::None;
+    if (is_float) return SupportLevel::Native;
+
+    const bool ampere = major == 8 && (minor == 0 || minor == 6);
+    const bool turing = major == 7 && minor == 5;
+    const bool volta = major == 7 && (minor == 0 || minor == 2);
+    const bool pascal = major == 6 && (minor == 0 || minor == 1);
+    if (!(ampere || turing || volta || pascal)) return SupportLevel::None;
+
+    // Pascal Repack tier is checked before the format list (NVFP4_PLANES is special-cased there too).
+    if (pascal && (fmt == QuantFormat::NVFP4 || fmt == QuantFormat::NVFP4_PLANES || fmt == QuantFormat::MXFP8))
+        return SupportLevel::Repack;
+    if (volta && fmt == QuantFormat::NVFP4_PLANES) return SupportLevel::Repack;
+    if ((ampere || turing) && fmt == QuantFormat::NVFP4_PLANES) return SupportLevel::None;
+
+    bool supported = false;
+    switch (fmt) {
+        case QuantFormat::Q8_0:
+        case QuantFormat::Q4_0:
+        case QuantFormat::Q4_1:
+        case QuantFormat::Q5_0:
+        case QuantFormat::Q5_1:
+        case QuantFormat::Q2_0:
+        case QuantFormat::Q2_K:
+        case QuantFormat::Q3_K:
+        case QuantFormat::Q4_K:
+        case QuantFormat::Q5_K:
+        case QuantFormat::Q6_K:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::NVFP4:
+        case QuantFormat::MXFP4:
+        case QuantFormat::MXFP8:
+        case QuantFormat::I8:
+        case QuantFormat::F8_E4M3:
+            supported = true;
+            break;
+        default:
+            break;
+    }
+    if (!supported) return SupportLevel::None;
+    if (fmt == QuantFormat::Q8_0 || fmt == QuantFormat::I8) {
+        const bool dp4a = !(major == 6 && minor == 0);  // sm_60 has no dp4a; Volta/Turing/Ampere/sm_61 do
+        return dp4a ? SupportLevel::Native : SupportLevel::Decode;
+    }
+    return SupportLevel::Decode;
+}
+
+void test_truthful_backend_alignment() {
+    const int archs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 2}, {7, 5}, {8, 0}, {8, 6}};
+    const TensorRole roles[] = {TensorRole::Dense,    TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                TensorRole::Router,   TensorRole::Head,         TensorRole::Embedding,
+                                TensorRole::Norm,     TensorRole::SideTable,    TensorRole::Vision};
+    const KvFormat kvs[] = {KvFormat::F32,   KvFormat::F16,   KvFormat::INT8, KvFormat::FP8,
+                            KvFormat::NVFP4, KvFormat::K8V4,  KvFormat::K8V5};
+
+    int mismatches = 0;
+    for (const auto& arch : archs) {
+        const int major = arch[0], minor = arch[1];
+        const codec::CodecProfile profile = codec::profile_from_caps(caps_for(major, minor));
+        for (QuantFormat fmt : codec::all_formats()) {
+            for (TensorRole role : roles) {
+                const SupportLevel expected = expected_old_backend_support(major, minor, fmt, role);
+                const SupportLevel got = codec::support_level(profile, fmt, role);
+                if (got != expected) {
+                    ++mismatches;
+                    if (mismatches <= 16) {
+                        std::printf("  MISMATCH sm%d%d %s/%d: profile=%s backend=%s\n", major, minor,
+                                    quant_format_name(fmt), static_cast<int>(role), support_level_name(got),
+                                    support_level_name(expected));
+                    }
+                }
+                // Separate decode/repack capability invariants (C7 extension).
+                const codec::FormCapabilities caps = codec::form_capabilities(profile, fmt, role);
+                const bool exp_decode = got == SupportLevel::Native || got == SupportLevel::Decode;
+                const bool exp_repack = got != SupportLevel::None && role != TensorRole::Norm &&
+                                        role != TensorRole::Vision && codec::scalar_decoder_available(fmt);
+                if (caps.level != got || caps.native != (got == SupportLevel::Native) ||
+                    caps.decode != exp_decode || caps.repack != exp_repack ||
+                    (caps.repack ? caps.repack_target != QuantFormat::Q8_0 : caps.repack_target != QuantFormat::Unknown)) {
+                    ++mismatches;
+                    if (mismatches <= 16) {
+                        std::printf("  CAP MISMATCH sm%d%d %s/%d level=%s decode=%d repack=%d target=%s\n", major,
+                                    minor, quant_format_name(fmt), static_cast<int>(role), support_level_name(got),
+                                    exp_decode ? 1 : 0, exp_repack ? 1 : 0,
+                                    quant_format_name(caps.repack_target));
+                    }
+                }
+            }
+        }
+        for (KvFormat kv : kvs) {
+            const bool expected = kv == KvFormat::F32 || kv == KvFormat::F16 || kv == KvFormat::INT8;
+            if (codec::supports_kv(profile, kv) != expected) {
+                ++mismatches;
+                if (mismatches <= 16)
+                    std::printf("  KV MISMATCH sm%d%d %s\n", major, minor, kv_format_name(kv));
+            }
+        }
+        // can_repack_to target/role checks
+        if (!codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Dense, QuantFormat::Q8_0) ||
+            !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Dense, QuantFormat::F16) ||
+            !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Dense, QuantFormat::BF16) ||
+            !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Dense, QuantFormat::F32)) {
+            ++mismatches;
+            check(false, "can_repack_to accepts Q8_0/F16/BF16/F32 targets for Q4_K");
+        }
+        check(!codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Dense, QuantFormat::Q4_K) &&
+                  !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Norm, QuantFormat::Q8_0) &&
+                  !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Vision, QuantFormat::Q8_0) &&
+                  !codec::can_repack_to(profile, QuantFormat::STQ_P1_N24, TensorRole::Dense, QuantFormat::Q8_0) &&
+                  !codec::can_repack_to(profile, QuantFormat::IQ1_S, TensorRole::Dense, QuantFormat::Q8_0),
+              "can_repack_to refuses bad target/role/undecodable formats");
+    }
+    check(mismatches == 0, "exhaustive T3 policy/capabilities match T4/T6/T7 truthful backend codecs");
+
+    // Literal spot checks for the exact T4/T6/T7 facts reported (also guard against accidental table edits).
+    {
+        codec::CodecProfile p86 = codec::profile_from_caps(caps_for(8, 6));
+        check(codec::support_level(p86, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode &&
+                  codec::support_level(p86, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode &&
+                  codec::support_level(p86, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::None &&
+                  codec::support_level(p86, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p86, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p86, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None,
+              "Ampere matches T4b canonical codec");
+        codec::CodecProfile p75 = codec::profile_from_caps(caps_for(7, 5));
+        check(codec::support_level(p75, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode &&
+                  codec::support_level(p75, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::None &&
+                  codec::support_level(p75, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None &&
+                  codec::support_level(p75, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p75, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p75, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+              "Turing matches T6 truthful codec");
+        codec::CodecProfile p70 = codec::profile_from_caps(caps_for(7, 0));
+        check(codec::support_level(p70, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode &&
+                  codec::support_level(p70, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Repack &&
+                  codec::support_level(p70, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode &&
+                  codec::support_level(p70, QuantFormat::MXFP8, TensorRole::ExpertGateUp) == SupportLevel::Decode &&
+                  codec::support_level(p70, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p70, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p70, QuantFormat::Q4_K, TensorRole::Vision) == SupportLevel::None,
+              "Volta matches T7 truthful codec");
+        codec::CodecProfile p61 = codec::profile_from_caps(caps_for(6, 1));
+        check(codec::support_level(p61, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode &&
+                  codec::support_level(p61, QuantFormat::IQ4_XS, TensorRole::ExpertGateUp) == SupportLevel::Decode &&
+                  codec::support_level(p61, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Repack &&
+                  codec::support_level(p61, QuantFormat::MXFP8, TensorRole::ExpertGateUp) == SupportLevel::Repack &&
+                  codec::support_level(p61, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Repack &&
+                  codec::support_level(p61, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p61, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Native &&
+                  codec::support_level(p61, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None,
+              "Pascal sm61 matches T7 truthful codec");
+        codec::CodecProfile p60 = codec::profile_from_caps(caps_for(6, 0));
+        check(codec::support_level(p60, QuantFormat::Q8_0, TensorRole::Dense) == SupportLevel::Decode &&
+                  codec::support_level(p60, QuantFormat::I8, TensorRole::Dense) == SupportLevel::Decode &&
+                  codec::support_level(p60, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Repack &&
+                  codec::support_level(p60, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Repack,
+              "Pascal sm60 matches T7 truthful codec");
     }
 }
 
@@ -946,6 +1203,183 @@ void test_form_resolution() {
         req.policy.allow_repack = true;
         r = resolve_weight(*fx.device, req, c);
         check(r.status == Status::Refused, "decode-level format is not auto-repacked by T0 resolver");
+
+        // Turing also refuses NVFP4_PLANES (None): no whole-matrix plane decoder in codec_turing.cpp.
+        std::vector<uint8_t> planes(static_cast<size_t>(128 * 64 / 64 * 36), 0);
+        FormRequest rq;
+        rq.source = make_view(QuantFormat::NVFP4_PLANES, 128, 64, planes.data());
+        rq.role = TensorRole::Dense;
+        rq.policy.allow_repack = true;
+        FormChoice cc;
+        Result rr = resolve_weight(*fx.device, rq, cc);
+        check(rr.status == Status::Refused && contains(cc.reason, "NVFP4_PLANES") && contains(cc.reason, "turing"),
+              "turing NVFP4_PLANES refused (None)");
+        check(device_support_level(*fx.device, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode,
+              "turing Q4_K software decode via device codec");
+    }
+
+    // ---- Volta: NVFP4_PLANES Repack tier (matches codec_volta.cpp) ----
+    {
+        DeviceFixture fx;
+        check(open_fixture(fx, "fake-volta", 7, 0).ok(), "open volta fixture");
+        check(device_support_level(*fx.device, QuantFormat::Q4_K, TensorRole::Dense) == SupportLevel::Decode,
+              "volta Q4_K software decode via device codec");
+        check(device_support_level(*fx.device, QuantFormat::NVFP4_PLANES, TensorRole::Dense) ==
+                  SupportLevel::Repack,
+              "volta NVFP4_PLANES Repack via device codec");
+        constexpr int64_t prows = 128, pcols = 64;
+        std::vector<uint8_t> planes(static_cast<size_t>(prows * pcols / 64 * 36), 0);
+        uint8_t* scales = planes.data() + prows * pcols / 2;
+        for (int64_t r = 0; r < prows; ++r)
+            for (int64_t g = 0; g < pcols / 16; ++g) {
+                const int64_t idx = ((r / 128) * (pcols / 64) + g / 4) * 512 + (r % 32) * 16 +
+                                    ((r % 128) / 32) * 4 + (g % 4);
+                scales[idx] = 0x38;
+            }
+        FormRequest req;
+        req.source = make_view(QuantFormat::NVFP4_PLANES, prows, pcols, planes.data());
+        req.role = TensorRole::Dense;
+        FormChoice c;
+        Result r = resolve_weight(*fx.device, req, c);
+        check(r.status == Status::Refused && contains(c.reason, "NVFP4_PLANES") &&
+                  contains(c.reason, "repack") && contains(c.reason, "allow_repack=false"),
+              "volta NVFP4_PLANES default policy refuses");
+        req.policy.allow_repack = true;
+        r = resolve_weight(*fx.device, req, c);
+        check(r.ok() && c.action == FormAction::Repack && c.plan.device_fmt == QuantFormat::Q8_0 &&
+                  c.plan.repacked != nullptr &&
+                  c.plan.repacked_bytes == static_cast<uint64_t>(prows * (pcols / 32) * 34),
+              "volta NVFP4_PLANES allow_repack resolves Repack to Q8_0");
+        release_weight(*fx.device, c.plan);
+        check(c.plan.repacked == nullptr && c.plan.data == nullptr, "volta repack released");
+    }
+
+    // ---- C7 extension: separate decode/repack capabilities + explicit repack target ----
+    {
+        DeviceFixture fx;
+        check(open_fixture(fx, "fake-ampere", 8, 6).ok(), "open ampere fixture for C7 extension");
+        std::vector<uint8_t> q4k(144);
+        fill_random(q4k.data(), q4k.size());
+        q4k[0] = 0x00;
+        q4k[1] = 0x38;  // d = 0.5
+        q4k[2] = 0x00;
+        q4k[3] = 0x30;  // dmin = 0.125
+        WeightView q4k_view = make_view(QuantFormat::Q4_K, 1, 256, q4k.data());
+        float ref[256];
+        check(codec::dequantize_weight_rows(q4k_view, ref).ok(), "C7 Q4_K source decode");
+        float max_abs = 0.0f;
+        for (float v : ref) max_abs = std::fmax(max_abs, std::fabs(v));
+
+        FormRequest req;
+        req.source = q4k_view;
+        req.role = TensorRole::ExpertGateUp;
+        req.policy.allow_decode = false;
+        req.policy.allow_repack = true;
+
+        // T0 single-level resolver keeps its documented behavior: Decode-level format with allow_decode=false
+        // refuses even when allow_repack=true (C7 gap).
+        FormChoice t0_choice;
+        Result t0 = resolve_weight(*fx.device, req, t0_choice);
+        check(t0.status == Status::Refused && t0_choice.action == FormAction::Refuse &&
+                  contains(t0_choice.reason, "allow_decode=false"),
+              "T0 resolver still refuses Decode-level format with allow_decode=false (unchanged API)");
+
+        // Extended resolver repacks the same source to the profile target (Q8_0).
+        codec::FormRequestEx ex;
+        ex.request = req;
+        FormChoice c;
+        Result r = codec::resolve_weight_ex(*fx.device, ex, c);
+        check(r.ok() && c.action == FormAction::Repack && c.plan.device_fmt == QuantFormat::Q8_0 &&
+                  c.plan.repacked != nullptr && c.plan.row_bytes == 272 &&
+                  c.plan.backend_tag == codec::kWeightTagRepack && (c.plan.flags & codec::kWeightFlagRepacked),
+              "C7 resolve_weight_ex repacks Decode-level Q4_K with allow_decode=false");
+        float got[256];
+        WeightView rv = make_view(c.plan.device_fmt, c.plan.rows, c.plan.cols, c.plan.data);
+        rv.row_bytes = c.plan.row_bytes;
+        check(codec::dequantize_weight_rows(rv, got).ok(), "C7 repacked Q8_0 decodes");
+        bool ok = true;
+        for (int i = 0; i < 256; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.01f * max_abs + 2e-3f;
+        check(ok, "C7 repacked Q8_0 values near source");
+        codec::release_weight_ex(*fx.device, c.plan);
+        check(c.plan.repacked == nullptr && c.plan.device_fmt == QuantFormat::Q8_0, "C7 release_weight_ex frees host plan");
+
+        // Explicit repack target override F16.
+        ex.repack_target = QuantFormat::F16;
+        r = codec::resolve_weight_ex(*fx.device, ex, c);
+        check(r.ok() && c.action == FormAction::Repack && c.plan.device_fmt == QuantFormat::F16 &&
+                  c.plan.repacked != nullptr && c.plan.row_bytes == 512 && c.plan.repacked_bytes == 512,
+              "C7 resolve_weight_ex explicit F16 target");
+        WeightView rvf = make_view(c.plan.device_fmt, c.plan.rows, c.plan.cols, c.plan.data);
+        rvf.row_bytes = c.plan.row_bytes;
+        check(codec::dequantize_weight_rows(rvf, got).ok(), "C7 repacked F16 decodes");
+        ok = true;
+        for (int i = 0; i < 256; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.01f * max_abs + 2e-3f;
+        check(ok, "C7 F16 target values near source");
+        codec::release_weight_ex(*fx.device, c.plan);
+
+        // Explicit repack target override F32 is exact.
+        ex.repack_target = QuantFormat::F32;
+        r = codec::resolve_weight_ex(*fx.device, ex, c);
+        check(r.ok() && c.action == FormAction::Repack && c.plan.device_fmt == QuantFormat::F32 &&
+                  c.plan.repacked != nullptr && c.plan.row_bytes == 1024 && c.plan.repacked_bytes == 1024,
+              "C7 resolve_weight_ex explicit F32 target");
+        WeightView rv32 = make_view(c.plan.device_fmt, c.plan.rows, c.plan.cols, c.plan.data);
+        rv32.row_bytes = c.plan.row_bytes;
+        check(codec::dequantize_weight_rows(rv32, got).ok(), "C7 repacked F32 decodes");
+        ok = true;
+        for (int i = 0; i < 256; ++i) ok = ok && got[i] == ref[i];
+        check(ok, "C7 F32 target exact");
+        codec::release_weight_ex(*fx.device, c.plan);
+
+        // Unsupported target refused with a clear message.
+        ex.repack_target = QuantFormat::Q4_K;
+        r = codec::resolve_weight_ex(*fx.device, ex, c);
+        check(r.status == Status::Refused && c.action == FormAction::Refuse &&
+                  contains(c.reason, "Q4_K") && contains(c.reason, "unsupported repack target"),
+              "C7 unsupported repack target refused clearly");
+
+        // Both fallbacks disabled -> refusal reports separate capabilities and policy.
+        codec::FormRequestEx off;
+        off.request.source = q4k_view;
+        off.request.role = TensorRole::ExpertGateUp;
+        off.request.policy.allow_decode = false;
+        off.request.policy.allow_repack = false;
+        r = codec::resolve_weight_ex(*fx.device, off, c);
+        check(r.status == Status::Refused && c.action == FormAction::Refuse && contains(c.reason, "decode=true") &&
+                  contains(c.reason, "repack=true") && contains(c.reason, "allow_decode=false") &&
+                  contains(c.reason, "allow_repack=false"),
+              "C7 refusal exposes separate decode/repack capability");
+
+        // allow_decode=true still takes the unchanged T0 Decode path.
+        codec::FormRequestEx dec = off;
+        dec.request.policy.allow_decode = true;
+        r = codec::resolve_weight_ex(*fx.device, dec, c);
+        check(r.ok() && c.action == FormAction::Decode && c.plan.backend_tag == codec::kWeightTagDecode,
+              "C7 resolve_weight_ex preserves Decode path");
+        codec::release_weight_ex(*fx.device, c.plan);
+        check(c.plan.backend_tag == codec::kWeightTagDecode, "release_weight_ex delegates non-repack plan to T0");
+
+        // Norm/Vision never repackable; NVFP4_PLANES None on Ampere is not repackable either.
+        req.role = TensorRole::Norm;
+        check(!codec::can_repack_to(codec::profile_from_caps(fx.device->caps()), QuantFormat::Q4_K,
+                                    TensorRole::Norm, QuantFormat::Q8_0),
+              "C7 Norm not repackable");
+        FormRequest nreq;
+        nreq.source = q4k_view;
+        nreq.role = TensorRole::Norm;
+        nreq.policy.allow_repack = true;
+        codec::FormRequestEx nex;
+        nex.request = nreq;
+        r = codec::resolve_weight_ex(*fx.device, nex, c);
+        check(r.status == Status::Refused && c.action == FormAction::Refuse, "C7 Norm Q4_K refused");
+        codec::FormRequestEx pex;
+        pex.request.source = make_view(QuantFormat::NVFP4_PLANES, 128, 64, q4k.data());
+        pex.request.role = TensorRole::Dense;
+        pex.request.policy.allow_repack = true;
+        pex.request.policy.allow_decode = true;
+        r = codec::resolve_weight_ex(*fx.device, pex, c);
+        check(r.status == Status::Refused && c.action == FormAction::Refuse,
+              "C7 Ampere NVFP4_PLANES (None) is not implicitly repacked");
     }
 
     // ---- Pascal sm61: NVFP4 Repack path + release; refusal until allow_repack ----
@@ -1479,6 +1913,7 @@ void test_kv_reference() {
 int run_backend_codec_test() {
     fails = 0;
     test_metadata_and_profiles();
+    test_truthful_backend_alignment();
     test_elements();
     test_block_parity();
     test_weight_views();

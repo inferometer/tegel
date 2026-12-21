@@ -119,12 +119,68 @@ const char* role_name(TensorRole role) {
 
 }  // namespace
 
+namespace {
+
+/// Families whose backends have truthful, fixed support matrices (Pascal/Volta/Turing/Ampere).
+bool is_old_backend_family(ArchFamily family) {
+    switch (family) {
+        case ArchFamily::Pascal:
+        case ArchFamily::Volta:
+        case ArchFamily::Turing:
+        case ArchFamily::Ampere:
+            return true;
+        case ArchFamily::Unknown:
+            return false;
+    }
+    return false;
+}
+
+/// Formats every old-card backend's *_format_is_supported() accepts (excluding activation-only Q8_1/Q8_K and the
+/// family-specific NVFP4_PLANES handled separately). Mirrors src/backend/arch/{ampere,turing,volta,pascal}/
+/// quant_math.hpp exactly.
+bool is_old_backend_supported_format(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::F32:
+        case QuantFormat::F16:
+        case QuantFormat::BF16:
+        case QuantFormat::Q8_0:
+        case QuantFormat::Q4_0:
+        case QuantFormat::Q4_1:
+        case QuantFormat::Q5_0:
+        case QuantFormat::Q5_1:
+        case QuantFormat::Q2_0:
+        case QuantFormat::Q2_K:
+        case QuantFormat::Q3_K:
+        case QuantFormat::Q4_K:
+        case QuantFormat::Q5_K:
+        case QuantFormat::Q6_K:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::NVFP4:
+        case QuantFormat::MXFP4:
+        case QuantFormat::MXFP8:
+        case QuantFormat::I8:
+        case QuantFormat::F8_E4M3:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// True when the backend has the dedicated int8 path (Q8_0/I8 Native) on this profile. True on Ampere/Turing, on
+/// Volta (dp4a, sm_70/sm_72) and Pascal sm_61; false on dp4a-less Pascal sm_60.
+bool old_backend_dp4a(ArchFamily family, bool dp4a) {
+    return family == ArchFamily::Ampere || family == ArchFamily::Turing || dp4a;
+}
+
+}  // namespace
+
 SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorRole role) {
     if (fmt == QuantFormat::Unknown || !valid_role(role)) return SupportLevel::None;
 
-    // Ampere generic backend has no GPU vision encoder/decoder stage (CPU vision only); do not advertise a
-    // support level that no Ampere op can realize.
-    if (role == TensorRole::Vision && profile.family == ArchFamily::Ampere) return SupportLevel::None;
+    // Every old-card backend has no GPU vision encoder/decoder stage (CPU vision only); report None truthfully so
+    // no resolver routes vision weights to a stage that does not exist.
+    if (role == TensorRole::Vision) return SupportLevel::None;
 
     // Element types are consumable on every target (fp32/fp16 compute or conversion in the backend kernels).
     switch (fmt) {
@@ -137,64 +193,49 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
     }
     if (role == TensorRole::Norm) return SupportLevel::None;  // Norm weights must be float; never silently quantize
 
-    // Standard GGUF block formats.
-    // Ampere: only Q8_0 has a dedicated sm86 tensor-core kernel path (rows >= 8 mma.m16n8k32); every other GGUF
-    // block format goes through the generic on-the-fly software decoder in the Ampere backend, so it is Decode
-    // (never Native, matching src/backend/arch/ampere/codec_ampere.cpp). Turing/Volta/sm61 remain Native, sm60
-    // Decode (no dp4a).
-    if (is_standard_gguf_block(fmt)) {
-        if (profile.family == ArchFamily::Ampere)
-            return fmt == QuantFormat::Q8_0 ? SupportLevel::Native : SupportLevel::Decode;
-        const bool native = profile.family != ArchFamily::Pascal || profile.dp4a;
-        if (profile.family == ArchFamily::Unknown) return (profile.dp4a || profile.tensor_i8 || profile.tensor_f16)
-                                                               ? SupportLevel::Native
-                                                               : SupportLevel::Decode;
-        return native ? SupportLevel::Native : SupportLevel::Decode;
+    if (is_old_backend_family(profile.family)) {
+        // Aligned with the four backend-local codecs (codec_{ampere,turing,volta,pascal}.cpp). Their truthful split:
+        //   Native  - F32/F16/BF16 elements, Q8_0 and I8 (only where a dedicated int8 path exists; sm_60 lacks dp4a)
+        //   Decode  - every other supported quantized format (generic on-the-fly software decode), plus Q8_0/I8 on
+        //             sm_60
+        //   Repack  - load-time Q8_0 repack tier: Pascal NVFP4/MXFP8/NVFP4_PLANES; Volta NVFP4_PLANES
+        //   None    - everything else, including NVFP4_PLANES on Ampere/Turing (no whole-matrix plane decoder)
+        // Pascal Repack tier is checked before the supported-format list because NVFP4_PLANES is a whole-matrix
+        // layout not present in the backend's row-block format list (the backends special-case it too).
+        if (profile.family == ArchFamily::Pascal &&
+            (fmt == QuantFormat::NVFP4 || fmt == QuantFormat::NVFP4_PLANES || fmt == QuantFormat::MXFP8)) {
+            return SupportLevel::Repack;
+        }
+        if (profile.family == ArchFamily::Volta && fmt == QuantFormat::NVFP4_PLANES) return SupportLevel::Repack;
+        if (profile.family == ArchFamily::Ampere && fmt == QuantFormat::NVFP4_PLANES) return SupportLevel::None;
+        if (profile.family == ArchFamily::Turing && fmt == QuantFormat::NVFP4_PLANES) return SupportLevel::None;
+
+        if (!is_old_backend_supported_format(fmt)) return SupportLevel::None;
+        if (fmt == QuantFormat::Q8_0 || fmt == QuantFormat::I8) {
+            return old_backend_dp4a(profile.family, profile.dp4a) ? SupportLevel::Native : SupportLevel::Decode;
+        }
+        // Q4_0/Q4_1/Q5_0/Q5_1/Q2_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/NVFP4/MXFP4/MXFP8/F8_E4M3 on non-Pascal
+        // families (Pascal NVFP4/MXFP8 already returned Repack above) are software-decoded on the fly.
+        return SupportLevel::Decode;
     }
 
+    // Unknown family (future/other backend): capability-driven policy from DeviceCaps flags.
+    if (is_standard_gguf_block(fmt)) {
+        return (profile.dp4a || profile.tensor_i8 || profile.tensor_f16) ? SupportLevel::Native : SupportLevel::Decode;
+    }
     switch (fmt) {
-        case QuantFormat::I8: {
-            if (profile.family == ArchFamily::Pascal && !profile.dp4a) return SupportLevel::Decode;
+        case QuantFormat::I8:
             return (profile.tensor_i8 || profile.dp4a) ? SupportLevel::Native : SupportLevel::Decode;
-        }
         case QuantFormat::F8_E4M3:
             return profile.tensor_fp8 ? SupportLevel::Native : SupportLevel::Decode;
         case QuantFormat::MXFP8:
-            if (profile.family == ArchFamily::Pascal) return SupportLevel::Repack;
             return profile.tensor_fp8 ? SupportLevel::Native : SupportLevel::Decode;
         case QuantFormat::MXFP4:
-            if (profile.family == ArchFamily::Pascal) return SupportLevel::Decode;
             return profile.tensor_fp4 ? SupportLevel::Native : SupportLevel::Decode;
         case QuantFormat::NVFP4:
-            switch (profile.family) {
-                case ArchFamily::Ampere:
-                    // Ampere sm_80/sm_86 has tensor_core_fp4=false (no FP4 tensor cores, no hardware E2M1 cvt);
-                    // NVFP4 is consumed only by the generic software decode kernels in the Ampere backend.
-                    return SupportLevel::Decode;
-                case ArchFamily::Turing:
-                case ArchFamily::Volta:
-                    return SupportLevel::Decode;
-                case ArchFamily::Pascal:
-                    return SupportLevel::Repack;
-                case ArchFamily::Unknown:
-                    return profile.tensor_fp4 ? SupportLevel::Native : SupportLevel::Decode;
-            }
-            return SupportLevel::Decode;
+            return profile.tensor_fp4 ? SupportLevel::Native : SupportLevel::Decode;
         case QuantFormat::NVFP4_PLANES:
-            switch (profile.family) {
-                case ArchFamily::Ampere:
-                    // The Ampere backend does not implement the whole-matrix plane layout (NVFP4_PLANES) at all;
-                    // keeping this None matches src/backend/arch/ampere/codec_ampere.cpp (no silent wrong route).
-                    return SupportLevel::None;
-                case ArchFamily::Turing:
-                case ArchFamily::Volta:
-                    return SupportLevel::Decode;
-                case ArchFamily::Pascal:
-                    return SupportLevel::Repack;
-                case ArchFamily::Unknown:
-                    return profile.tensor_fp4 ? SupportLevel::Native : SupportLevel::Decode;
-            }
-            return SupportLevel::Decode;
+            return profile.tensor_fp4 ? SupportLevel::Native : SupportLevel::Decode;
 
         // Activation-only, engine-only, unsupported IQ/TQ/Q1 and tensor-dependent trellis families: clear refusal.
         case QuantFormat::Unknown:
@@ -229,15 +270,41 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
         case QuantFormat::EXL3R_5:
         case QuantFormat::EXL3R_6:
         case QuantFormat::EXL3R_7:
-        case QuantFormat::EXL3R_8: {
-            const uint16_t t = quant_format_type(fmt);
-            if (t >= 192 && t <= 212) return SupportLevel::None;  // STQ_P1_N24 .. N64
-            return SupportLevel::None;
-        }
+        case QuantFormat::EXL3R_8:
         default:
             break;
     }
     return SupportLevel::None;
+}
+
+bool can_repack_to(const CodecProfile& profile, QuantFormat fmt, TensorRole role, QuantFormat target) {
+    if (fmt == QuantFormat::Unknown || !valid_role(role)) return false;
+    if (role == TensorRole::Norm || role == TensorRole::Vision) return false;
+    if (support_level(profile, fmt, role) == SupportLevel::None) return false;
+    if (!scalar_decoder_available(fmt)) return false;
+    switch (target) {
+        case QuantFormat::Q8_0:
+        case QuantFormat::F16:
+        case QuantFormat::BF16:
+        case QuantFormat::F32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+QuantFormat repack_target_for(const CodecProfile& profile, QuantFormat fmt, TensorRole role) {
+    return can_repack_to(profile, fmt, role, profile.repack_target) ? profile.repack_target : QuantFormat::Unknown;
+}
+
+FormCapabilities form_capabilities(const CodecProfile& profile, QuantFormat fmt, TensorRole role) {
+    FormCapabilities c;
+    c.level = support_level(profile, fmt, role);
+    c.native = c.level == SupportLevel::Native;
+    c.decode = c.level == SupportLevel::Native || c.level == SupportLevel::Decode;
+    c.repack_target = repack_target_for(profile, fmt, role);
+    c.repack = c.repack_target != QuantFormat::Unknown;
+    return c;
 }
 
 bool supports_kv(const CodecProfile& profile, KvFormat fmt) {

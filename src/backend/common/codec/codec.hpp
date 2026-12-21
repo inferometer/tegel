@@ -20,7 +20,9 @@
 //     cols % 64 == 0, 36 bytes per 64 values); tensor_scale multiplies the decoded values.
 //   * I8: data is rows x cols signed bytes; scales points at rows row scales (FP32 by default; see the WeightView
 //     scale dtype flags below), or tensor_scale is one scalar for the whole matrix (both null: scale 1).
-//   * F8_E4M3: data is rows x cols E4M3FN codes; scales/tensor_scale as for I8 (both null: scale 1).
+//   * F8_E4M3: data is rows x cols E4M3FN codes; scales/tensor_scale as for I8 (both null: scale 1). When both
+//     are present, per-row scales take precedence; a global tensor_scale alone multiplies all rows (scalar
+//     dequantize_weight_rows and repack_to_host both apply it).
 //   * F32/F16/BF16: element stream, no external scale.
 //
 // QuantFormat enum values and quant_block_geometry live in include/basalt/backend/types.hpp + codec_common.cpp
@@ -29,16 +31,25 @@
 // T0 API gaps documented by T3 (worked around here, no T0 header edits):
 //   1. supports_format has no policy argument and returns one SupportLevel per (fmt, role), so a format that could
 //      be both software-decoded and load-time repacked can only advertise one level. Pascal reports Repack for
-//      NVFP4/NVFP4_PLANES/MXFP8 (explicit policy.allow_repack required; clear refusal otherwise); all other
-//      old-card formats report Decode. The T0 resolve_weight order is Native -> Alternative -> Decode -> Repack ->
-//      Refuse, so a Decode-level format is not auto-repacked when allow_decode=false.
-//   2. FormRequest has no repack target format; the common codec uses CodecProfile::repack_target (Q8_0). Backends
-//      that want another target can override resolve_weight/repack_weight or call repack_to_host directly.
+//      NVFP4/NVFP4_PLANES/MXFP8 (explicit policy.allow_repack required; clear refusal otherwise); Decode-level
+//      formats report Decode. The T0 resolve_weight order is Native -> Alternative -> Decode -> Repack -> Refuse,
+//      so a Decode-level format is not auto-repacked when allow_decode=false. C7 extension: form_capabilities()
+//      reports decode and repack independently, and resolve_weight_ex() accepts an explicit repack target and
+//      falls back to Repack for Decode-level formats. T0 resolve_weight/FormRequest are unchanged.
+//   2. FormRequest has no repack target format; the common codec uses CodecProfile::repack_target (Q8_0). The C7
+//      extension FormRequestEx::repack_target overrides it for resolve_weight_ex/repack_to_host; backends that
+//      want another target in the T0 path can override resolve_weight/repack_weight or call repack_to_host.
 //   3. DequantizeArgs carries only src/fmt/out/rows/cols (no scales, tensor_scale or row_bytes), so common
-//      CodecOps::dequantize_rows handles self-contained packed formats only and refuses I8/F8_E4M3 (scales needed);
-//      use dequantize_weight_rows(WeightView) when row/tensor scales or padded row strides are involved. Its
-//      pointer contract says device pointers, while the common implementation is a host scalar reference: arch
-//      backends replace quantize_act/dequantize_rows/kv_encode/kv_decode with their device kernels when needed.
+//      CodecOps::dequantize_rows handles self-contained packed formats only and refuses I8/F8_E4M3 (row scales
+//      needed; a global F8 tensor_scale cannot be passed either); use dequantize_weight_rows(WeightView) when
+//      row/tensor scales or padded row strides are involved — it applies F8/I8 row scales (view.scales +
+//      scale-dtype flags) and falls back to the single global view.tensor_scale scalar when scales is null, and
+//      repack_to_host preserves that scaling by baking it into the decoded/repacked values. WeightPlan has no
+//      tensor_scale field: common resolve_weight copies data/scales/aux only, so a global tensor_scale is not
+//      carried in a Native/Decode WeightPlan (device backends such as T4/T6/T7 upload it themselves in their
+//      device codecs; T5 currently refuses device-resident F8 global scale rather than dropping it). Its pointer
+//      contract says device pointers, while the common implementation is a host scalar reference: arch backends
+//      replace quantize_act/dequantize_rows/kv_encode/kv_decode with their device kernels when needed.
 //   4. CodecOps kv_encode/kv_decode take one src/dst pointer for both K and V; the common host reference uses the
 //      convention "K cells first, then V cells" (2 * cells * n_kv * head_dim floats) and only supports linear
 //      caches (cell_stride == 0, no far split). Attention backends own the real KV path.
@@ -86,25 +97,79 @@ CodecProfile profile_from_caps(const DeviceCaps& caps);
 inline CodecProfile profile_from_device(const Device& device) { return profile_from_caps(device.caps()); }
 
 /// SupportLevel for (fmt, role) on `profile`. Ordering: Native > Decode > Repack > None.
-/// Policy summary for old cards:
-///   * F32/F16/BF16: Native for every role (including Norm).
-///   * Norm: only F32/F16/BF16; every quantized format is None (refused, never silently dequantized).
-///   * Standard GGUF block formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K, IQ4_NL/IQ4_XS, Q2_0):
-///     Native on Turing/Volta/sm_61; on sm_60 Decode (software fallback); on Ampere only Q8_0 is Native (dedicated
-///     sm86 mma.m16n8k32 prompt path), every other GGUF block is Decode (generic software decoder in the Ampere
-///     backend; matches src/backend/arch/ampere/codec_ampere.cpp).
-///   * I8 (dense_i8/head_i8 rows): Native when int8 tensor cores or dp4a exist, Decode otherwise.
-///   * F8_E4M3: Decode on every old card (software E4M3 LUT; no FP8 tensor cores on sm_60..86).
-///   * MXFP8: Decode on Ampere/Turing/Volta (software decode), Repack to Q8_0 on Pascal (explicit allow_repack).
-///   * MXFP4: Decode on every old card (E2M1/UE8M0 block decode).
-///   * NVFP4: Decode on Ampere/Turing/Volta (no FP4 tensor cores on sm_80/sm_86 — software decode only); Pascal
-///     Repack to Q8_0 (load-time, explicit allow_repack). NVFP4_PLANES: None on Ampere (not implemented by the
-///     Ampere backend), Decode on Turing/Volta, Repack on Pascal.
-///   * Vision role: None on Ampere (generic backend has no GPU vision stage; CPU vision only).
-///   * Not supported on old cards (None -> clear refusal): IQ1_S/IQ1_M, IQ2_XXS/XXS/XS/S, IQ3_XXS/XXS/S, TQ1_0/TQ2_0,
+/// Policy summary for old cards (Pascal through Ampere), aligned exactly with the backend codecs
+/// (src/backend/arch/{ampere,turing,volta,pascal}/codec_*.cpp):
+///   * F32/F16/BF16: Native for every role except Vision.
+///   * Norm: only F32/F16/BF16 -> Native; every quantized format is None (refused, never silently dequantized).
+///   * Vision: None on every old-card family (no GPU vision stage in these generic backends; CPU vision only).
+///   * Q8_0 and I8 (dense_i8/head_i8 rows): Native on Ampere/Turing and on Volta/sm_61 (dedicated int8 paths);
+///     Decode on sm_60 (no dp4a).
+///   * Other supported quantized formats (Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K, IQ4_NL/IQ4_XS, Q2_0,
+///     F8_E4M3, MXFP4): Decode on Ampere/Turing/Volta/Pascal — on-the-fly software decode, never claimed Native.
+///   * NVFP4: Decode on Ampere/Turing/Volta (no FP4 tensor cores on sm_80/sm_86); Repack to Q8_0 on Pascal
+///     (load-time, explicit allow_repack).
+///   * MXFP8: Decode on Ampere/Turing/Volta; Repack to Q8_0 on Pascal (load-time, explicit allow_repack).
+///   * NVFP4_PLANES: None on Ampere/Turing (no whole-matrix plane decoder; refused), Repack to Q8_0 on Volta and
+///     Pascal (explicit allow_repack).
+///   * Unknown family (future/other backends): capability-driven from DeviceCaps flags (F32/F16/BF16 Native,
+///     Norm float Native, Vision None, dp4a/tensor flags may promote formats to Native, FP8/FP4 flags may promote
+///     the corresponding formats).
+///   * Not supported on old cards (None -> clear refusal): IQ1_S/IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, TQ1_0/TQ2_0,
 ///     Q1_0, Q8_1/Q8_K (activation-only formats), Q8P (engine-only planes) and tensor-dependent EXL3*/STQ_PAIR1
 ///     trellis formats (no scalar decoder; convert the pack).
 SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorRole role);
+
+/// ---- C7 extension: separate decode/repack capabilities and explicit repack target -----------------------------
+//
+// T0's SupportLevel returns one level per (fmt, role), and T0's FormRequest has no repack target. A format that is
+// consumed by on-the-fly software decode (Decode level) is still load-time repackable by the common scalar codec,
+// but T0's resolver refuses it when allow_decode=false even if allow_repack=true. These fork-owned helpers expose
+// the two fallback capabilities independently without changing any T0 header or the existing CodecOps policy.
+
+/// True when the common scalar reference codec can repack `fmt` (for `role`) to `target`. Requires a non-None
+/// support level, a scalar decoder for the source format, a non-Norm/non-Vision role and a target supported by
+/// repack_to_host (Q8_0, F16, BF16, F32).
+bool can_repack_to(const CodecProfile& profile, QuantFormat fmt, TensorRole role, QuantFormat target);
+
+/// Chosen repack target for (fmt, role): profile.repack_target when can_repack_to holds, else Unknown.
+QuantFormat repack_target_for(const CodecProfile& profile, QuantFormat fmt, TensorRole role);
+
+/// Independent capability view for one (fmt, role):
+///   native  - level == Native (backend-native kernel path)
+///   decode  - level == Native or Decode (usable with allow_decode; software decode fallback)
+///   repack  - load-time repack to repack_target is available (also true for Decode-level formats, fixing C7)
+struct FormCapabilities {
+    SupportLevel level = SupportLevel::None;
+    bool native = false;
+    bool decode = false;
+    bool repack = false;
+    QuantFormat repack_target = QuantFormat::Unknown;
+};
+FormCapabilities form_capabilities(const CodecProfile& profile, QuantFormat fmt, TensorRole role);
+
+/// Extended form request (fork-owned C7 extension; wraps T0 FormRequest unchanged):
+///   repack_target == Unknown uses CodecProfile::repack_target (Q8_0); otherwise the explicit target
+///   (Q8_0/F16/BF16/F32) is used when the common codec performs the repack.
+struct FormRequestEx {
+    FormRequest request;
+    QuantFormat repack_target = QuantFormat::Unknown;
+};
+
+/// Extended resolver with the separate capabilities above. Policy order:
+///   Native -> Alternative Native -> Decode (allow_decode) -> Repack (allow_repack, independent of whether the
+///   single SupportLevel is Decode or Repack) -> Refuse. Native/Alternative/Decode delegate to T0 resolve_weight
+///   (preserving backend resolve_weight hooks). Repack with the profile-default target calls the device codec's
+///   resolve_weight hook when present (so T7 uploads the Q8_0 device form and T4/T6 report their truthful
+///   NotImplemented); an explicit repack_target override (or a device without resolve_weight) uses the common
+///   scalar repack_to_host, yielding a host-owned WeightPlan (kWeightTagRepack) that a backend must upload.
+Result resolve_weight_ex(Device& device, const FormRequestEx& request, FormChoice& out);
+
+/// Releases a WeightPlan produced by resolve_weight_ex/repack_weight/resolve_weight. Owned common host repack
+/// buffers (backend_tag == kWeightTagRepack with repacked != null and kWeightFlagRepacked) are freed directly even
+/// on backends whose own release_weight expects device allocations; every other plan (including backend device
+/// uploads from resolve_weight/repack_weight) goes through T0 release_weight(device, plan) so the owning backend
+/// frees it (T4/T6/T7 high-bit flags are not disturbed by common tags).
+void release_weight_ex(Device& device, WeightPlan& plan);
 
 /// KV formats consumed by the old-card attention backends: f32/fp16/int8 on every target.
 /// fp8/nvfp4/k8v4/k8v5 are refused on Pascal through Ampere (no old-card backend implements the k8v5 donor layout
@@ -134,12 +199,14 @@ constexpr uint32_t kWeightFlagScaleF16 = 2u;
 constexpr uint32_t kWeightFlagRepacked = 1u << 8;
 inline uint32_t weight_scale_dtype(uint32_t flags) { return (flags >> kWeightFlagScaleShift) & kWeightFlagScaleMask; }
 
-/// WeightPlan::backend_tag values used by the common codec (other tags are backend-private).
+/// WeightPlan::backend_tag values used by the common codec (other tags are backend-private). Kept in the low
+/// bits: T4/T6/T7 use high bits 16..19 of backend_tag for device-resident/uploaded/scale flags, so common tags must
+/// never set those bits (previously 0x434f000x collided with them; fixed to 1..4).
 constexpr uint32_t kWeightTagNone = 0;
-constexpr uint32_t kWeightTagNative = 0x434f0001u;
-constexpr uint32_t kWeightTagAlternative = 0x434f0002u;
-constexpr uint32_t kWeightTagDecode = 0x434f0003u;
-constexpr uint32_t kWeightTagRepack = 0x434f0004u;
+constexpr uint32_t kWeightTagNative = 1u;
+constexpr uint32_t kWeightTagAlternative = 2u;
+constexpr uint32_t kWeightTagDecode = 3u;
+constexpr uint32_t kWeightTagRepack = 4u;
 inline bool is_common_weight_tag(uint32_t tag) { return tag >= kWeightTagNative && tag <= kWeightTagRepack; }
 
 /// Derives the byte stride between rows for a WeightView (view.row_bytes when set and large enough). Validates that
@@ -225,11 +292,13 @@ Result kv_decode_pair_host(const KvCacheView& kv, float* k_dst, float* v_dst, in
 CodecOps make_codec_ops();
 
 /// Replaces ops.codec with make_codec_ops().
-/// NOTE (T4/Ampere): the Ampere backend keeps its own device-upload CodecOps (src/backend/arch/ampere/
-/// codec_ampere.cpp) as the canonical Ampere path; install_codec() is not called on its OpTable. The shared policy in
-/// profile.cpp is kept in lockstep with that codec (the T4 host test asserts format/role/KV parity). Use the scalar
-/// reference helpers here (e.g. repack_to_host) at load time and upload the resulting WeightView through the Ampere
-/// resolve_weight/prepare hook rather than replacing the Ampere codec table.
+/// NOTE (T4/T6/T7 canonical paths): the per-arch backends keep their own device-upload CodecOps (src/backend/arch/
+/// {ampere,turing,volta,pascal}/codec_*.cpp) on their OpTables as the canonical paths; install_codec() is not called
+/// there because the common quantize_act/dequantize_rows/kv_encode/kv_decode callbacks are host scalar references.
+/// profile.cpp is kept in lockstep with those codecs (support_matrix exhaustive host test + per-arch host tests), and
+/// the scalar reference helpers here (e.g. repack_to_host, dequantize_weight_rows) are used by Volta/Pascal load-time
+/// repack. Do not replace a backend's codec table with the host-reference callbacks unless the device kernels are
+/// overridden and proven capture-safe.
 void install_codec(OpTable& ops);
 
 }  // namespace basalt::backend::codec
