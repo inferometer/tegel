@@ -90,21 +90,26 @@ inline CodecProfile profile_from_device(const Device& device) { return profile_f
 ///   * F32/F16/BF16: Native for every role (including Norm).
 ///   * Norm: only F32/F16/BF16; every quantized format is None (refused, never silently dequantized).
 ///   * Standard GGUF block formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K, IQ4_NL/IQ4_XS, Q2_0):
-///     Native on dp4a/tensor-core cards (Ampere/Turing/Volta/sm_61), Decode (software fallback) on sm_60.
+///     Native on Turing/Volta/sm_61; on sm_60 Decode (software fallback); on Ampere only Q8_0 is Native (dedicated
+///     sm86 mma.m16n8k32 prompt path), every other GGUF block is Decode (generic software decoder in the Ampere
+///     backend; matches src/backend/arch/ampere/codec_ampere.cpp).
 ///   * I8 (dense_i8/head_i8 rows): Native when int8 tensor cores or dp4a exist, Decode otherwise.
 ///   * F8_E4M3: Decode on every old card (software E4M3 LUT; no FP8 tensor cores on sm_60..86).
 ///   * MXFP8: Decode on Ampere/Turing/Volta (software decode), Repack to Q8_0 on Pascal (explicit allow_repack).
 ///   * MXFP4: Decode on every old card (E2M1/UE8M0 block decode).
-///   * NVFP4 / NVFP4_PLANES: Ampere Native for roles with dedicated donor kernels (NVFP4: dense/expert gate-up/down/
-///     head/side-table/vision; NVFP4_PLANES: dense/head/vision), Decode for the remaining non-Norm roles; Turing and
-///     Volta Decode; Pascal Repack to Q8_0 (load-time, explicit allow_repack).
+///   * NVFP4: Decode on Ampere/Turing/Volta (no FP4 tensor cores on sm_80/sm_86 — software decode only); Pascal
+///     Repack to Q8_0 (load-time, explicit allow_repack). NVFP4_PLANES: None on Ampere (not implemented by the
+///     Ampere backend), Decode on Turing/Volta, Repack on Pascal.
+///   * Vision role: None on Ampere (generic backend has no GPU vision stage; CPU vision only).
 ///   * Not supported on old cards (None -> clear refusal): IQ1_S/IQ1_M, IQ2_XXS/XXS/XS/S, IQ3_XXS/XXS/S, TQ1_0/TQ2_0,
 ///     Q1_0, Q8_1/Q8_K (activation-only formats), Q8P (engine-only planes) and tensor-dependent EXL3*/STQ_PAIR1
 ///     trellis formats (no scalar decoder; convert the pack).
 SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorRole role);
 
-/// KV formats consumed by the old-card attention backends: f32/fp16/int8 on every target; k8v5 on Ampere only.
-/// fp8/nvfp4/k8v4 are refused on Pascal through Ampere (no hardware FP8/FP4 KV path; use fp16 or int8).
+/// KV formats consumed by the old-card attention backends: f32/fp16/int8 on every target.
+/// fp8/nvfp4/k8v4/k8v5 are refused on Pascal through Ampere (no old-card backend implements the k8v5 donor layout
+/// yet; use fp16 or int8). INT8 layout matches the scalar reference: int8 codes [cell][n_kv][head_dim] with fp16
+/// scales [cell][n_kv][head_dim/64] (one amax/127 scale per 64 values).
 bool supports_kv(const CodecProfile& profile, KvFormat fmt);
 
 /// True when the scalar reference codec has a decoder for `fmt` (fixed-block or whole-matrix layout).
@@ -220,6 +225,11 @@ Result kv_decode_pair_host(const KvCacheView& kv, float* k_dst, float* v_dst, in
 CodecOps make_codec_ops();
 
 /// Replaces ops.codec with make_codec_ops().
+/// NOTE (T4/Ampere): the Ampere backend keeps its own device-upload CodecOps (src/backend/arch/ampere/
+/// codec_ampere.cpp) as the canonical Ampere path; install_codec() is not called on its OpTable. The shared policy in
+/// profile.cpp is kept in lockstep with that codec (the T4 host test asserts format/role/KV parity). Use the scalar
+/// reference helpers here (e.g. repack_to_host) at load time and upload the resulting WeightView through the Ampere
+/// resolve_weight/prepare hook rather than replacing the Ampere codec table.
 void install_codec(OpTable& ops);
 
 }  // namespace basalt::backend::codec

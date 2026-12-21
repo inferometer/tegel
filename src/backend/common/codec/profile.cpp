@@ -102,31 +102,6 @@ bool is_standard_gguf_block(QuantFormat fmt) {
     }
 }
 
-bool ampere_native_nvfp4_role(TensorRole role) {
-    switch (role) {
-        case TensorRole::Dense:
-        case TensorRole::ExpertGateUp:
-        case TensorRole::ExpertDown:
-        case TensorRole::Head:
-        case TensorRole::SideTable:
-        case TensorRole::Vision:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool ampere_native_nvfp4_planes_role(TensorRole role) {
-    switch (role) {
-        case TensorRole::Dense:
-        case TensorRole::Head:
-        case TensorRole::Vision:
-            return true;
-        default:
-            return false;
-    }
-}
-
 const char* role_name(TensorRole role) {
     switch (role) {
         case TensorRole::Dense: return "dense";
@@ -147,6 +122,10 @@ const char* role_name(TensorRole role) {
 SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorRole role) {
     if (fmt == QuantFormat::Unknown || !valid_role(role)) return SupportLevel::None;
 
+    // Ampere generic backend has no GPU vision encoder/decoder stage (CPU vision only); do not advertise a
+    // support level that no Ampere op can realize.
+    if (role == TensorRole::Vision && profile.family == ArchFamily::Ampere) return SupportLevel::None;
+
     // Element types are consumable on every target (fp32/fp16 compute or conversion in the backend kernels).
     switch (fmt) {
         case QuantFormat::F32:
@@ -158,8 +137,14 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
     }
     if (role == TensorRole::Norm) return SupportLevel::None;  // Norm weights must be float; never silently quantize
 
-    // Standard GGUF block formats: native kernels on dp4a / tensor-core cards, software decode on sm_60 (no dp4a).
+    // Standard GGUF block formats.
+    // Ampere: only Q8_0 has a dedicated sm86 tensor-core kernel path (rows >= 8 mma.m16n8k32); every other GGUF
+    // block format goes through the generic on-the-fly software decoder in the Ampere backend, so it is Decode
+    // (never Native, matching src/backend/arch/ampere/codec_ampere.cpp). Turing/Volta/sm61 remain Native, sm60
+    // Decode (no dp4a).
     if (is_standard_gguf_block(fmt)) {
+        if (profile.family == ArchFamily::Ampere)
+            return fmt == QuantFormat::Q8_0 ? SupportLevel::Native : SupportLevel::Decode;
         const bool native = profile.family != ArchFamily::Pascal || profile.dp4a;
         if (profile.family == ArchFamily::Unknown) return (profile.dp4a || profile.tensor_i8 || profile.tensor_f16)
                                                                ? SupportLevel::Native
@@ -183,7 +168,9 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
         case QuantFormat::NVFP4:
             switch (profile.family) {
                 case ArchFamily::Ampere:
-                    return ampere_native_nvfp4_role(role) ? SupportLevel::Native : SupportLevel::Decode;
+                    // Ampere sm_80/sm_86 has tensor_core_fp4=false (no FP4 tensor cores, no hardware E2M1 cvt);
+                    // NVFP4 is consumed only by the generic software decode kernels in the Ampere backend.
+                    return SupportLevel::Decode;
                 case ArchFamily::Turing:
                 case ArchFamily::Volta:
                     return SupportLevel::Decode;
@@ -196,7 +183,9 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
         case QuantFormat::NVFP4_PLANES:
             switch (profile.family) {
                 case ArchFamily::Ampere:
-                    return ampere_native_nvfp4_planes_role(role) ? SupportLevel::Native : SupportLevel::Decode;
+                    // The Ampere backend does not implement the whole-matrix plane layout (NVFP4_PLANES) at all;
+                    // keeping this None matches src/backend/arch/ampere/codec_ampere.cpp (no silent wrong route).
+                    return SupportLevel::None;
                 case ArchFamily::Turing:
                 case ArchFamily::Volta:
                     return SupportLevel::Decode;
@@ -252,13 +241,13 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
 }
 
 bool supports_kv(const CodecProfile& profile, KvFormat fmt) {
+    (void)profile;
     switch (fmt) {
         case KvFormat::F32:
         case KvFormat::F16:
         case KvFormat::INT8:
             return true;
-        case KvFormat::K8V5:
-            return profile.family == ArchFamily::Ampere;
+        case KvFormat::K8V5:  // donor layout; no old-GPU backend implements it yet (T4 refuses it too)
         case KvFormat::FP8:
         case KvFormat::NVFP4:
         case KvFormat::K8V4:

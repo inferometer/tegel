@@ -11,6 +11,8 @@
 #include "basalt/backend/plan.hpp"
 
 #include "backend/arch/ampere/ampere.hpp"
+#include "backend/arch/ampere/ext_ampere.hpp"
+#include "backend/common/codec/codec.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -196,6 +198,87 @@ void test_runtime_gating() {
           "runtime gating rejects non-Ampere cc");
 }
 
+void test_extension_registry() {
+    struct TestExt {
+        int magic;
+    };
+    static const TestExt kExt1{11};
+    static const TestExt kExt2{22};
+    clear_extension_registry();
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm86);
+    std::unique_ptr<Device> dev;
+    check(create_device(make_backend(), caps, dev).ok() && dev != nullptr, "device for extension registry test");
+    if (dev == nullptr) return;
+    check(dev->ops().extension == &extension_lookup, "ampere OpTable has extension hook");
+    check(find_extension(*dev, "test_ext", 1) == nullptr, "empty extension registry returns null");
+    check(extension_lookup(nullptr, 1) == nullptr, "null arch lookup returns null");
+
+    const ExtensionEntry table[] = {
+        {"test_ext", 1, &kExt1},
+        {"test_ext", 2, &kExt2},
+        {"null_abi", 1, nullptr},
+    };
+    check(register_extension_table(table, 3).ok(), "register extension table");
+    check(find_extension(*dev, "test_ext", 1) == &kExt1, "extension v1 found through Device");
+    check(find_extension(*dev, "test_ext", 2) == &kExt2, "extension v2 found through Device");
+    const TestExt* typed = extension_for<TestExt>(*dev, "test_ext", 1);
+    check(typed == &kExt1 && typed->magic == 11, "typed extension_for v1");
+    check(has_extension(*dev, "test_ext", 2) && !has_extension(*dev, "test_ext", 3),
+          "has_extension exact version");
+    check(find_extension(*dev, "null_abi", 1) == nullptr, "null abi table slot skipped");
+    check(register_extension_table(table, 1).ok(), "duplicate identical extension registration is idempotent");
+    check(register_extension("test_ext", 1, &kExt2).status == Status::Refused,
+          "conflicting extension registration refused");
+    check(register_extension(nullptr, 1, &kExt1).status == Status::Error, "null arch registration error");
+    check(register_extension("test_ext", 3, nullptr).status == Status::Error, "null abi registration error");
+    check(register_extension_table(nullptr, 1).status == Status::Error, "null table registration error");
+    check(register_extension("test_ext3", 7, &kExt1).ok() && extension_lookup("test_ext3", 7) == &kExt1,
+          "register_extension single entry");
+    check(has_stage(available_stages(dev->ops()), StageId::Extension),
+          "extension stage available with installed hook");
+    std::string err;
+    check(check_stage_support(dev->ops(), StageId::Extension, CapturePolicy{RunMode::Captured, true}, err).ok(),
+          "extension stage support check passes");
+    clear_extension_registry();
+    check(find_extension(*dev, "test_ext", 1) == nullptr && find_extension(*dev, "test_ext3", 7) == nullptr,
+          "clear_extension_registry empties registry");
+}
+
+void test_codec_profile_alignment() {
+    // T3 shared policy (profile.cpp) and T4 canonical Ampere codec (codec_ampere.cpp) must agree exactly for every
+    // format/role/KV on sm80 and sm86 (prevents duplicate/conflicting codec routes).
+    const TensorRole roles[] = {TensorRole::Dense,    TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                TensorRole::Router,   TensorRole::Head,        TensorRole::Embedding,
+                                TensorRole::Norm,     TensorRole::SideTable,   TensorRole::Vision};
+    const KvFormat kvs[] = {KvFormat::F32,   KvFormat::F16,   KvFormat::INT8, KvFormat::FP8,
+                            KvFormat::NVFP4, KvFormat::K8V4,  KvFormat::K8V5};
+    for (cuda::CudaArch arch : {cuda::CudaArch::Sm80, cuda::CudaArch::Sm86}) {
+        DeviceCaps caps = caps_for(arch);
+        std::unique_ptr<Device> dev;
+        check(create_device(make_backend(), caps, dev).ok() && dev != nullptr, "device for codec alignment");
+        if (dev == nullptr) continue;
+        const codec::CodecProfile profile = codec::profile_from_caps(caps);
+        for (QuantFormat fmt : codec::all_formats()) {
+            for (TensorRole role : roles) {
+                const SupportLevel shared = codec::support_level(profile, fmt, role);
+                const SupportLevel backend = device_support_level(*dev, fmt, role);
+                if (shared != backend) {
+                    std::printf("FORMAT/ROLE MISMATCH %s/%d: shared=%s backend=%s\n", quant_format_name(fmt),
+                                static_cast<int>(role), support_level_name(shared), support_level_name(backend));
+                    check(false, "T3 profile and T4 codec support levels agree");
+                }
+            }
+        }
+        for (KvFormat kv : kvs) {
+            if (codec::supports_kv(profile, kv) != device_supports_kv(*dev, kv)) {
+                std::printf("KV MISMATCH %s: shared=%d backend=%d\n", kv_format_name(kv),
+                            codec::supports_kv(profile, kv) ? 1 : 0, device_supports_kv(*dev, kv) ? 1 : 0);
+                check(false, "T3 profile and T4 codec KV support agree");
+            }
+        }
+    }
+}
+
 void test_op_table_metadata() {
     const Backend& b = make_backend();
     const OpTable& ops = *b.ops;
@@ -216,7 +299,7 @@ void test_op_table_metadata() {
     check(!has_stage(avail, StageId::Verify), "verify stage unavailable (model extension)");
     check(!has_stage(avail, StageId::Drafter), "drafter stage unavailable (model extension)");
     check(!has_stage(avail, StageId::Vision), "vision stage unavailable (CPU vision)");
-    check(!has_stage(avail, StageId::Extension), "no model extension registered yet");
+    check(has_stage(avail, StageId::Extension), "extension hook installed (empty registry still counts available)");
 
     check(!has_stage(cap, StageId::Codec), "codec not capturable (load-time resolve allocates)");
     check(!has_stage(cap, StageId::CpuExpert), "cpu expert not capturable");
@@ -246,7 +329,7 @@ void test_op_table_metadata() {
     check(!ops.drafter.info.available && ops.drafter.step == nullptr && ops.drafter.commit == nullptr,
           "unavailable drafter callbacks null");
     check(!ops.vision.info.available && ops.vision.encode == nullptr, "unavailable vision callbacks null");
-    check(ops.extension == nullptr, "extension hook null");
+    check(ops.extension == &extension_lookup, "extension hook installed");
 
     std::string err;
     CapturePolicy cap_pol{RunMode::Captured, true};
@@ -255,6 +338,8 @@ void test_op_table_metadata() {
           "codec captured support check refused");
     check(check_stage_support(ops, StageId::Verify, CapturePolicy{}, err).status == Status::Refused,
           "verify support check refused");
+    check(check_stage_support(ops, StageId::Extension, CapturePolicy{RunMode::Captured, true}, err).ok(),
+          "extension hook satisfies extension stage support");
 }
 
 void test_codec_queries_and_refusals() {
@@ -451,6 +536,34 @@ void test_prepare_stage_plan() {
     check(prepare_stage_plan(*dev, sp_m, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "mixer prepare ok");
     check(mix.state_bytes == (3 * 12 + 2 * 2 * 2) * 4, "mixer state size computed (176)");
 
+    // MixerPlan.norm WeightPlan support (F32/F16/BF16 flat [head_dim] or [1 x head_dim])
+    {
+        MixerPlan mn = mix;
+        mn.norm = fake_weight(2, 1, QuantFormat::F32);
+        StagePlan sp_n;
+        sp_n.mixer = &mn;
+        check(prepare_stage_plan(*dev, sp_n, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
+              "mixer norm WeightPlan F32 [head_dim x 1] prepare ok");
+        MixerPlan mn2 = mix;
+        mn2.norm = fake_weight(1, 2, QuantFormat::BF16);
+        StagePlan sp_n2;
+        sp_n2.mixer = &mn2;
+        check(prepare_stage_plan(*dev, sp_n2, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan BF16 [1 x head_dim] prepare ok");
+        MixerPlan mn_bad = mix;
+        mn_bad.norm = fake_weight(2, 2, QuantFormat::F32);
+        StagePlan sp_nb;
+        sp_nb.mixer = &mn_bad;
+        check(!prepare_stage_plan(*dev, sp_nb, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan wrong shape refused");
+        MixerPlan mn_badfmt = mix;
+        mn_badfmt.norm = fake_weight(2, 1, QuantFormat::Q8_0);
+        StagePlan sp_nbf;
+        sp_nbf.mixer = &mn_badfmt;
+        check(!prepare_stage_plan(*dev, sp_nbf, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan quantized format refused");
+    }
+
     // MoE with device-resident expert blobs
     MoePlan moe;
     moe.n_embd = 4;
@@ -479,6 +592,11 @@ void test_prepare_stage_plan() {
     check(prepare_stage_plan(*dev, sp_moe, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
           "moe prepare ok with resident expert blobs");
     check((moe.backend_tag & kMoePlanPrepared) != 0, "moe prepared tag set");
+    check((moe.backend_tag & kMoePlanUploaded) == 0, "externally device-resident moe plan is not marked uploaded");
+    // Plan-teardown release helper must not clear externally owned device-resident flags.
+    release_moe_uploads(*dev, moe);
+    check((moe.backend_tag & kMoePlanPrepared) != 0 && (moe.experts.flags & kExpertLayerFlagDeviceResident) != 0,
+          "release_moe_uploads leaves externally resident plan untouched");
 
     // Unsupported expert format refused
     MoePlan moe_bad = moe;
@@ -550,6 +668,37 @@ void test_scratch_helpers_and_early_refusals() {
     dargs.tree_mask = &mask;
     Result rr = dev->ops().attention.decode(*dev, attn_plan, dargs);
     check(rr.status == Status::Refused, "attention tree_mask refused before launch");
+
+    // INT8 KV head_dim must be a multiple of 64 (shared per-64-scale layout); refusal happens before launch.
+    {
+        AttentionPlan i8 = attn_plan;
+        i8.shape.head_dim = 32;
+        i8.shape.n_head = 1;
+        i8.shape.n_kv = 1;
+        i8.shape.gated_output = false;
+        i8.q = fake_weight(32, 4);
+        i8.k = fake_weight(32, 4);
+        i8.v = fake_weight(32, 4);
+        i8.o = fake_weight(4, 32);
+        AttentionDecodeArgs ia;
+        static float dummy_buf[64];
+        static uint16_t dummy_scales[8];
+        ia.x = dummy_buf;
+        ia.out = dummy_buf;
+        ia.rows = 1;
+        ia.kv.format = KvFormat::INT8;
+        ia.kv.k = dummy_buf;
+        ia.kv.v = dummy_buf;
+        ia.kv.k_scales = dummy_scales;
+        ia.kv.v_scales = dummy_scales;
+        ia.kv.n_kv = 1;
+        ia.kv.head_dim = 32;
+        ia.scratch.data = dummy_buf;
+        ia.scratch.bytes = 4096;
+        Result ir = dev->ops().attention.decode(*dev, i8, ia);
+        check(ir.status == Status::Refused && ir.message.find("multiple of 64") != std::string::npos,
+              "attention INT8 KV head_dim%64 validation");
+    }
 
     SamplePlan splan;
     splan.n_vocab = 8;
@@ -916,6 +1065,31 @@ void test_cpu_expert() {
     check(near(out2[0], 0.0f) && near(out2[1], 0.0f) && near(out2[2], 0.0f) && near(out2[3], 0.0f),
           "cpu expert range filter skips out-of-range expert");
 
+    // CPU expert activation flags: CpuExpertPlan.flags bits 0..2 = ActivationKind (1 = GELU here).
+    {
+        float* gu = gate_up;
+        CpuExpertPlan gp = plan;
+        gp.flags = static_cast<uint32_t>(ActivationKind::GELU);
+        float gout[2 * 2] = {};
+        CpuExpertArgs ga = args;
+        ga.plan = &gp;
+        ga.out = gout;
+        ga.rows = 1;
+        ga.n_threads = 1;
+        Result gr = bridge.decode(ga);
+        check(gr.ok(), "cpu expert GELU flag decode ok");
+        const float gelu1 = 0.5f * 1.0f * (1.0f + std::erff(1.0f / std::sqrt(2.0f)));
+        // row0: gate=[1,0], up=[1,2] -> ff0=gelu(1)*1, ff1=gelu(0)*2=0; out0=0.5*ff0.
+        check(near(gout[0], 0.5f * gelu1, 1e-5f) && near(gout[1], 0.0f, 1e-5f),
+              "cpu expert GELU activation uses flags");
+        CpuExpertPlan badp = plan;
+        badp.flags = 6;  // out of ActivationKind range
+        CpuExpertArgs ba = args;
+        ba.plan = &badp;
+        check(bridge.decode(ba).status == Status::Refused, "cpu expert invalid activation flag refused");
+        (void)gu;
+    }
+
     // Q8_0 cpu expert decode path: one block per row with d=1.0 and codes 1/-1 etc. Build simple 1x? Need n_embd
     // multiple of 32 for Q8_0; use n_embd=32, n_ff=1, one expert, all weight rows [1,0,...] (Q8_0 block d=1, q[0]=1).
     {
@@ -966,6 +1140,8 @@ void test_cpu_expert() {
 int main() {
     test_backend_registration();
     test_runtime_gating();
+    test_extension_registry();
+    test_codec_profile_alignment();
     test_op_table_metadata();
     test_codec_queries_and_refusals();
     test_prepare_stage_plan();

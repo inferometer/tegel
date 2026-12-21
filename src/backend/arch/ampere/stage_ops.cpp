@@ -573,6 +573,14 @@ Result build_mixer_args(const MixerPlan& p, const MixerArgs& args, MixerLaunchAr
     a.dt_bias = p.dt_bias;
     a.a_log = p.a_log;
     a.norm_w = p.norm_w;
+    a.norm_data = nullptr;
+    a.norm_fmt = QuantFormat::Unknown;
+    if (p.norm_w == nullptr && p.norm.data != nullptr) {
+        Result nr = weight_resident(p.norm, "mixer norm");
+        if (!nr.ok()) return nr;
+        a.norm_data = p.norm.data;
+        a.norm_fmt = weight_fmt(p.norm);
+    }
     void* state = args.state != nullptr ? args.state : p.state;
     int64_t state_bytes = p.state_bytes;
     const int64_t need_state =
@@ -701,15 +709,35 @@ Result moe_prompt_op(Device& /*device*/, const MoePlan& plan, const MoePromptArg
                    args.stream.handle);
 }
 
+namespace {
+Result validate_attention_kv(const KvCacheView& kv, int head_dim, const char* what) {
+    if (kv.format != KvFormat::F32 && kv.format != KvFormat::F16 && kv.format != KvFormat::INT8) {
+        return refused(std::string("ampere ") + what + ": unsupported KV format (use f32/fp16/int8)");
+    }
+    if (kv.format == KvFormat::INT8) {
+        if (head_dim % 64 != 0) {
+            return refused(std::string("ampere ") + what +
+                           ": INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
+        }
+        if (kv.k_scales == nullptr || kv.v_scales == nullptr) {
+            return error(std::string("ampere ") + what + ": INT8 KV requires k_scales/v_scales buffers");
+        }
+        if (kv.far.from != INT64_MAX && (kv.far.k_scales == nullptr || kv.far.v_scales == nullptr)) {
+            return error(std::string("ampere ") + what + ": INT8 far KV requires far scale buffers");
+        }
+    }
+    return {};
+}
+}  // namespace
+
 Result attention_decode_op(Device& /*device*/, const AttentionPlan& plan, const AttentionDecodeArgs& args) {
     if (args.tree_mask != nullptr) {
         return refused("ampere attention: tree_mask verify windows need a model verify extension (not implemented "
                        "in the generic attention op)");
     }
     if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) return error("ampere attention: invalid args");
-    if (args.kv.format != KvFormat::F32 && args.kv.format != KvFormat::F16 && args.kv.format != KvFormat::INT8) {
-        return refused("ampere attention: unsupported KV format (use f32/fp16/int8)");
-    }
+    Result kvr = validate_attention_kv(args.kv, plan.shape.head_dim, "attention");
+    if (!kvr.ok()) return kvr;
     AttentionScratch sc;
     Result r = partition_attention(plan.shape, args.rows, args.scratch.data, args.scratch.bytes, sc);
     if (!r.ok()) return r;
@@ -727,9 +755,8 @@ Result attention_decode_op(Device& /*device*/, const AttentionPlan& plan, const 
 
 Result attention_prompt_op(Device& /*device*/, const AttentionPlan& plan, const AttentionPromptArgs& args) {
     if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) return error("ampere attention: invalid args");
-    if (args.kv.format != KvFormat::F32 && args.kv.format != KvFormat::F16 && args.kv.format != KvFormat::INT8) {
-        return refused("ampere attention: unsupported KV format (use f32/fp16/int8)");
-    }
+    Result kvr = validate_attention_kv(args.kv, plan.shape.head_dim, "attention");
+    if (!kvr.ok()) return kvr;
     AttentionScratch sc;
     Result r = partition_attention(plan.shape, args.rows, args.scratch.data, args.scratch.bytes, sc);
     if (!r.ok()) return r;
@@ -757,10 +784,8 @@ Result attention_batch_op(Device& /*device*/, const AttentionPlan& plan, const A
         }
         if (args.segs[i].rows > max_rows) max_rows = args.segs[i].rows;
         total_rows += args.segs[i].rows;
-        const KvFormat kf = args.segs[i].kv.format;
-        if (kf != KvFormat::F32 && kf != KvFormat::F16 && kf != KvFormat::INT8) {
-            return refused("ampere attention batch: unsupported KV format");
-        }
+        Result kvr = validate_attention_kv(args.segs[i].kv, plan.shape.head_dim, "attention batch");
+        if (!kvr.ok()) return kvr;
     }
     if (max_rows <= 0) return error("ampere attention batch: no rows");
     AttentionScratch sc;

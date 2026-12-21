@@ -147,16 +147,16 @@ void test_metadata_and_profiles() {
         check(codec::support_level(p, QuantFormat::BF16, TensorRole::Dense) == L::Native, "ampere BF16 dense native");
         check(codec::support_level(p, QuantFormat::Q8_0, TensorRole::Norm) == L::None, "ampere Q8_0 Norm refused");
         check(codec::support_level(p, QuantFormat::Q8_0, TensorRole::Dense) == L::Native, "ampere Q8_0 dense native");
-        check(codec::support_level(p, QuantFormat::Q4_K, TensorRole::ExpertGateUp) == L::Native,
-              "ampere Q4_K expert native");
-        check(codec::support_level(p, QuantFormat::Q6_K, TensorRole::ExpertDown) == L::Native,
-              "ampere Q6_K down native");
-        check(codec::support_level(p, QuantFormat::IQ4_XS, TensorRole::ExpertGateUp) == L::Native,
-              "ampere IQ4_XS expert native");
-        check(codec::support_level(p, QuantFormat::IQ4_NL, TensorRole::SideTable) == L::Native,
-              "ampere IQ4_NL PLE native");
-        check(codec::support_level(p, QuantFormat::Q2_0, TensorRole::ExpertGateUp) == L::Native,
-              "ampere Q2_0 MTP expert native");
+        check(codec::support_level(p, QuantFormat::Q4_K, TensorRole::ExpertGateUp) == L::Decode,
+              "ampere Q4_K software decode");
+        check(codec::support_level(p, QuantFormat::Q6_K, TensorRole::ExpertDown) == L::Decode,
+              "ampere Q6_K software decode");
+        check(codec::support_level(p, QuantFormat::IQ4_XS, TensorRole::ExpertGateUp) == L::Decode,
+              "ampere IQ4_XS software decode");
+        check(codec::support_level(p, QuantFormat::IQ4_NL, TensorRole::SideTable) == L::Decode,
+              "ampere IQ4_NL software decode");
+        check(codec::support_level(p, QuantFormat::Q2_0, TensorRole::ExpertGateUp) == L::Decode,
+              "ampere Q2_0 software decode");
         check(codec::support_level(p, QuantFormat::I8, TensorRole::Dense) == L::Native, "ampere I8 dense native");
         check(codec::support_level(p, QuantFormat::I8, TensorRole::Head) == L::Native, "ampere I8 head native");
         check(codec::support_level(p, QuantFormat::I8, TensorRole::Norm) == L::None, "ampere I8 norm refused");
@@ -166,18 +166,20 @@ void test_metadata_and_profiles() {
               "ampere MXFP8 expert decode");
         check(codec::support_level(p, QuantFormat::MXFP4, TensorRole::ExpertGateUp) == L::Decode,
               "ampere MXFP4 expert decode");
-        check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == L::Native,
-              "ampere NVFP4 expert native");
-        check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::Dense) == L::Native,
-              "ampere NVFP4 dense native");
+        check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == L::Decode,
+              "ampere NVFP4 expert software decode");
+        check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::Dense) == L::Decode,
+              "ampere NVFP4 dense software decode");
         check(codec::support_level(p, QuantFormat::NVFP4, TensorRole::Router) == L::Decode,
               "ampere NVFP4 router decode");
-        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == L::Native,
-              "ampere NVFP4_PLANES dense native");
-        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Head) == L::Native,
-              "ampere NVFP4_PLANES head native");
-        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::ExpertGateUp) == L::Decode,
-              "ampere NVFP4_PLANES expert decode");
+        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == L::None,
+              "ampere NVFP4_PLANES dense refused");
+        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::Head) == L::None,
+              "ampere NVFP4_PLANES head refused");
+        check(codec::support_level(p, QuantFormat::NVFP4_PLANES, TensorRole::ExpertGateUp) == L::None,
+              "ampere NVFP4_PLANES expert refused");
+        check(codec::support_level(p, QuantFormat::F32, TensorRole::Vision) == L::None,
+              "ampere vision role refused (CPU vision only)");
         check(codec::support_level(p, QuantFormat::STQ_P1_N24, TensorRole::ExpertGateUp) == L::None,
               "ampere STQ refused");
         check(codec::support_level(p, QuantFormat::EXL3_2, TensorRole::Dense) == L::None, "ampere EXL3 refused");
@@ -293,7 +295,7 @@ void test_metadata_and_profiles() {
         for (KvFormat kv : {KvFormat::F32, KvFormat::F16, KvFormat::INT8})
             check(codec::supports_kv(amp, kv) && codec::supports_kv(tur, kv) && codec::supports_kv(pas, kv),
                   "f32/fp16/int8 KV supported on all old cards");
-        check(codec::supports_kv(amp, KvFormat::K8V5), "k8v5 KV supported on ampere");
+        check(!codec::supports_kv(amp, KvFormat::K8V5), "k8v5 KV refused on ampere (not implemented)");
         check(!codec::supports_kv(tur, KvFormat::K8V5), "k8v5 KV refused on turing");
         check(!codec::supports_kv(pas, KvFormat::K8V5), "k8v5 KV refused on pascal");
         for (codec::CodecProfile p : {amp, tur, pas}) {
@@ -749,8 +751,8 @@ void test_form_resolution() {
     {
         DeviceFixture fx;
         check(open_fixture(fx, "fake-ampere", 8, 6).ok(), "open ampere fixture");
-        check(device_support_level(*fx.device, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Native,
-              "device_support_level routes common codec");
+        check(device_support_level(*fx.device, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+              "device_support_level routes common codec (NVFP4 software decode)");
         check(device_supports_kv(*fx.device, KvFormat::INT8) && !device_supports_kv(*fx.device, KvFormat::NVFP4),
               "device_supports_kv routes common codec");
         check(!fx.device->ops().codec.info.capturable && fx.device->ops().codec.info.available &&
@@ -769,7 +771,7 @@ void test_form_resolution() {
                       c.plan.cols == cols && c.plan.backend_tag == codec::kWeightTagNative,
                   "ampere Q8_0 plan fields");
         }
-        // native NVFP4 expert
+        // software-decoded NVFP4 expert (no FP4 tensor cores on sm80/sm86)
         {
             FormRequest req;
             req.source = make_view(QuantFormat::NVFP4, 1, 64, nvfp4_data);
@@ -777,8 +779,14 @@ void test_form_resolution() {
             req.role = TensorRole::ExpertGateUp;
             FormChoice c;
             Result r = resolve_weight(*fx.device, req, c);
-            check(r.ok() && c.action == FormAction::Native && c.plan.row_bytes == 36,
-                  "ampere NVFP4 expert resolves Native");
+            check(r.ok() && c.action == FormAction::Decode && c.plan.row_bytes == 36 &&
+                      c.plan.backend_tag == codec::kWeightTagDecode,
+                  "ampere NVFP4 expert resolves Decode");
+            req.policy.allow_decode = false;
+            r = resolve_weight(*fx.device, req, c);
+            check(r.status == Status::Refused && c.action == FormAction::Refuse,
+                  "ampere NVFP4 expert decode disallowed refuses");
+            req.policy.allow_decode = true;
         }
         // F8_E4M3 dense: software decode
         {

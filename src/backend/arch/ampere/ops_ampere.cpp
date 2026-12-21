@@ -4,6 +4,7 @@
 // supported targets; supports_device refuses them. All stage kernels are compiled into basalt_backend_ampere with
 // CUDA_ARCHITECTURES 80-real;86-real by cmake/backend_targets.cmake.
 #include "ampere.hpp"
+#include "ext_ampere.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -248,6 +249,20 @@ Result prepare_mixer(Device& device, MixerPlan& p) {
     r = validate_weight(device, p.out, p.out.device_fmt != QuantFormat::Unknown ? p.out.device_fmt : p.out.source_fmt,
                         s.n_embd, static_cast<int64_t>(h_v) * head_dim, "out weight", "mixer");
     if (!r.ok()) return r;
+    if (p.norm.data != nullptr) {
+        const QuantFormat nfmt = p.norm.device_fmt != QuantFormat::Unknown ? p.norm.device_fmt : p.norm.source_fmt;
+        if (nfmt != QuantFormat::F32 && nfmt != QuantFormat::F16 && nfmt != QuantFormat::BF16) {
+            return refused("ampere mixer: norm WeightPlan format must be F32/F16/BF16 (got " +
+                           std::string(quant_format_name(nfmt)) + ")");
+        }
+        const bool flat_ok = (p.norm.rows == 1 && p.norm.cols == head_dim) ||
+                             (p.norm.cols == 1 && p.norm.rows == head_dim);
+        if (!flat_ok) {
+            return stage_err("mixer", "norm WeightPlan must be [1 x head_dim] or [head_dim x 1]");
+        }
+        r = validate_weight(device, p.norm, nfmt, p.norm.rows, p.norm.cols, "norm weight", "mixer");
+        if (!r.ok()) return r;
+    }
     const int64_t state_floats = static_cast<int64_t>(3) * channels + static_cast<int64_t>(head_dim) * h_v * head_dim;
     if (p.state_bytes > 0 && p.state_bytes < state_floats * 4) {
         return stage_err("mixer", "state_bytes too small (need " + std::to_string(state_floats * 4) + ")");
@@ -340,7 +355,9 @@ OpTable make_table() {
     // Vision runs on CPU in the initial old-GPU release; GPU vision tower is an optional extension.
     t.vision.info = info(false, false, false);
 
-    t.extension = nullptr;
+    // Always installed: model extensions (T5) register entries at plan/startup time through
+    // ext_ampere.hpp; unknown arch/version returns null so models use the generic stage ops.
+    t.extension = &extension_lookup;
     return t;
 }
 

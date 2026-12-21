@@ -152,7 +152,8 @@ __global__ void activation_kernel(const float* __restrict__ gate, const float* _
 }
 
 __global__ void gate_mul_kernel(const float* __restrict__ attn, const float* __restrict__ gate,
-                                float* __restrict__ out, int rows, int n_head, int head_dim, int gate_stride) {
+                                float* __restrict__ out, int rows, int n_head, int head_dim, int gate_stride,
+                                const float* __restrict__ gate_bias) {
     const int64_t total = static_cast<int64_t>(rows) * n_head * head_dim;
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
@@ -160,7 +161,8 @@ __global__ void gate_mul_kernel(const float* __restrict__ attn, const float* __r
     const int64_t t = i / head_dim;
     const int h = static_cast<int>(t % n_head);
     const int64_t r = t / n_head;
-    const float g = gate[r * gate_stride + static_cast<int64_t>(h) * 2 * head_dim + head_dim + d];
+    float g = gate[r * gate_stride + static_cast<int64_t>(h) * 2 * head_dim + head_dim + d];
+    if (gate_bias != nullptr) g += gate_bias[d];
     out[i] = attn[i] * (1.0f / (1.0f + expf(-g)));
 }
 
@@ -442,14 +444,14 @@ Result launch_activation(void* stream, const ActivationLaunchArgs& a) {
 }
 
 Result launch_gate_mul(void* stream, const float* attn, const float* gate, float* out, int rows, int n_head,
-                       int head_dim, int gate_stride) {
+                       int head_dim, int gate_stride, const float* gate_bias) {
     if (attn == nullptr || gate == nullptr || out == nullptr || rows <= 0 || n_head <= 0 || head_dim <= 0) {
         return error("ampere gate_mul: invalid args");
     }
     const int64_t total = static_cast<int64_t>(rows) * n_head * head_dim;
     const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
     gate_mul_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, gate, out, rows, n_head, head_dim,
-                                                                            gate_stride);
+                                                                            gate_stride, gate_bias);
     return check_launch(stream, "gate_mul");
 }
 
