@@ -1,0 +1,951 @@
+// src/backend/arch/volta/stage_ops.cpp - host stage callbacks, scratch sizing, and codec launch wrappers for the
+// Volta backend. Every callback validates the plan, requires device-resident weights (prepare/resolve_weight), sizes
+// and partitions caller-provided device Scratch, and launches the kernels in kernels/*.cu on the given stream.
+#include "volta.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+
+namespace basalt::backend::arch::volta {
+namespace {
+
+Result weight_resident(const WeightPlan& w, const char* what) {
+    if (w.data == nullptr) return error(std::string("volta ") + what + ": weight data is null");
+    const QuantFormat fmt = w.device_fmt != QuantFormat::Unknown ? w.device_fmt : w.source_fmt;
+    if (!vol_format_is_supported(fmt)) {
+        return refused(std::string("volta ") + what + ": unsupported format " + quant_format_name(fmt));
+    }
+    if ((w.backend_tag & kWeightFlagDeviceResident) == 0) {
+        return error(std::string("volta ") + what +
+                     ": weight is not device-resident (call codec resolve_weight or prepare_stage_plan first)");
+    }
+    return {};
+}
+
+QuantFormat weight_fmt(const WeightPlan& w) {
+    return w.device_fmt != QuantFormat::Unknown ? w.device_fmt : w.source_fmt;
+}
+
+int64_t weight_row_bytes(const WeightPlan& w) {
+    const int64_t rb = w.row_bytes > 0 ? w.row_bytes : vol_format_row_bytes(weight_fmt(w), w.cols);
+    return rb;
+}
+
+Result fill_gemm_weight(const WeightPlan& w, const char* what, GemmLaunchArgs& g) {
+    Result r = weight_resident(w, what);
+    if (!r.ok()) return r;
+    const QuantFormat fmt = weight_fmt(w);
+    g.weight = w.data;
+    g.fmt = fmt;
+    g.row_bytes = weight_row_bytes(w);
+    g.scales = static_cast<const float*>(w.scales);
+    g.out_dim = w.rows;
+    g.in_dim = w.cols;
+    return {};
+}
+
+Result fill_attn_weight(const WeightPlan& w, const char* what, const void*& data, QuantFormat& fmt, int64_t& rb,
+                        int64_t& rows, int64_t& cols, const float*& scales) {
+    Result r = weight_resident(w, what);
+    if (!r.ok()) return r;
+    fmt = weight_fmt(w);
+    data = w.data;
+    rb = weight_row_bytes(w);
+    rows = w.rows;
+    cols = w.cols;
+    scales = static_cast<const float*>(w.scales);
+    return {};
+}
+
+// ---- FFN / shared-expert core -------------------------------------------------------------------------------
+
+struct FfnSpec {
+    int n_embd = 0;
+    int n_ff = 0;
+    const float* norm_w = nullptr;
+    float eps = 1e-6f;
+    bool fused = false;
+    const WeightPlan* gate_up = nullptr;
+    const WeightPlan* gate = nullptr;
+    const WeightPlan* up = nullptr;
+    const WeightPlan* down = nullptr;
+    const float* gate_bias = nullptr;
+    const float* up_bias = nullptr;
+    const float* down_bias = nullptr;
+    ActivationKind act = ActivationKind::SwiGLU;
+    float clamp = 0.0f;
+    float gate_softcap = 0.0f;
+    float up_softcap = 0.0f;
+    bool add_residual = true;
+    bool output_bf16 = false;
+};
+
+uint64_t ffn_spec_scratch_bytes(const FfnSpec& s, int rows) {
+    uint64_t off = 0;
+    if (s.norm_w != nullptr) off += vol_align(static_cast<uint64_t>(rows) * s.n_embd * 4);
+    off += vol_align(static_cast<uint64_t>(rows) * s.n_ff * 4);  // gate / intermediate h
+    off += vol_align(static_cast<uint64_t>(rows) * s.n_ff * 4);  // up
+    return off;
+}
+
+Result run_ffn_spec(const FfnSpec& s, const float* x, float* out, const float* residual, int rows, void* scratch_base,
+                    uint64_t scratch_bytes, void* stream) {
+    if (rows <= 0 || x == nullptr || out == nullptr || s.n_embd <= 0 || s.n_ff <= 0) {
+        return error("volta ffn: invalid rows/x/out/shape");
+    }
+    if (s.norm_w != nullptr && s.eps <= 0.0f) return error("volta ffn: norm_w requires eps > 0");
+    const uint64_t need = ffn_spec_scratch_bytes(s, rows);
+    if (scratch_base == nullptr || scratch_bytes < need) {
+        return error("volta ffn: scratch too small (need " + std::to_string(need) + " bytes)");
+    }
+    uint8_t* p = static_cast<uint8_t*>(scratch_base);
+    float* norm_buf = nullptr;
+    if (s.norm_w != nullptr) {
+        norm_buf = reinterpret_cast<float*>(p);
+        p += vol_align(static_cast<uint64_t>(rows) * s.n_embd * 4);
+    }
+    float* gate_buf = reinterpret_cast<float*>(p);
+    p += vol_align(static_cast<uint64_t>(rows) * s.n_ff * 4);
+    float* up_buf = reinterpret_cast<float*>(p);
+
+    const float* in = x;
+    if (s.norm_w != nullptr) {
+        NormLaunchArgs n;
+        n.x = x;
+        n.weight = s.norm_w;
+        n.out = norm_buf;
+        n.rows = rows;
+        n.cols = s.n_embd;
+        n.x_stride = s.n_embd;
+        n.out_stride = s.n_embd;
+        n.eps = s.eps;
+        Result r = launch_rmsnorm(stream, n);
+        if (!r.ok()) return r;
+        in = norm_buf;
+    }
+
+    GemmLaunchArgs gg;
+    if (s.fused) {
+        if (s.gate_up == nullptr) return error("volta ffn: fused spec has no gate_up weight");
+        Result r = fill_gemm_weight(*s.gate_up, "ffn gate_up", gg);
+        if (!r.ok()) return r;
+        const QuantFormat fmt = gg.fmt;
+        const int64_t rb = gg.row_bytes;
+        const bool row_scales = vol_format_uses_row_scales(fmt) && gg.scales != nullptr;
+        const uint8_t* base = static_cast<const uint8_t*>(gg.weight);
+        gg.out_dim = s.n_ff;
+        gg.in_dim = s.n_embd;
+        gg.x = in;
+        gg.x_stride = s.n_embd;
+        gg.out = gate_buf;
+        gg.out_stride = s.n_ff;
+        gg.rows = rows;
+        gg.bias = s.gate_bias;
+        GemmLaunchArgs gate_g = gg;
+        gate_g.weight = base;
+        gate_g.scales = gg.scales;
+        r = launch_gemm(stream, gate_g);
+        if (!r.ok()) return r;
+        GemmLaunchArgs up_g = gg;
+        up_g.weight = base + static_cast<int64_t>(s.n_ff) * rb;
+        up_g.scales = row_scales ? gg.scales + s.n_ff : gg.scales;
+        up_g.out = up_buf;
+        up_g.bias = s.up_bias;
+        r = launch_gemm(stream, up_g);
+        if (!r.ok()) return r;
+    } else {
+        if (s.gate == nullptr || s.up == nullptr) return error("volta ffn: split spec needs gate and up weights");
+        GemmLaunchArgs ggate;
+        Result r = fill_gemm_weight(*s.gate, "ffn gate", ggate);
+        if (!r.ok()) return r;
+        ggate.x = in;
+        ggate.x_stride = s.n_embd;
+        ggate.out = gate_buf;
+        ggate.out_stride = s.n_ff;
+        ggate.rows = rows;
+        ggate.bias = s.gate_bias;
+        r = launch_gemm(stream, ggate);
+        if (!r.ok()) return r;
+        GemmLaunchArgs gup;
+        r = fill_gemm_weight(*s.up, "ffn up", gup);
+        if (!r.ok()) return r;
+        gup.x = in;
+        gup.x_stride = s.n_embd;
+        gup.out = up_buf;
+        gup.out_stride = s.n_ff;
+        gup.rows = rows;
+        gup.bias = s.up_bias;
+        r = launch_gemm(stream, gup);
+        if (!r.ok()) return r;
+    }
+
+    ActivationLaunchArgs act;
+    act.gate = gate_buf;
+    act.up = up_buf;
+    act.out = gate_buf;
+    act.count = static_cast<int64_t>(rows) * s.n_ff;
+    act.act = s.act;
+    act.clamp = s.clamp;
+    act.gate_softcap = s.gate_softcap;
+    act.up_softcap = s.up_softcap;
+    Result r = launch_activation(stream, act);
+    if (!r.ok()) return r;
+
+    if (s.down == nullptr) return error("volta ffn: missing down weight");
+    GemmLaunchArgs gdown;
+    r = fill_gemm_weight(*s.down, "ffn down", gdown);
+    if (!r.ok()) return r;
+    gdown.x = gate_buf;
+    gdown.x_stride = s.n_ff;
+    gdown.out = out;
+    gdown.out_stride = s.n_embd;
+    gdown.rows = rows;
+    gdown.bias = s.down_bias;
+    gdown.out_bf16 = s.output_bf16;
+    gdown.residual = s.add_residual ? (residual != nullptr ? residual : x) : nullptr;
+    return launch_gemm(stream, gdown);
+}
+
+FfnSpec ffn_spec_from_plan(const FfnPlan& p) {
+    FfnSpec s;
+    s.n_embd = p.n_embd;
+    s.n_ff = p.n_ff;
+    s.norm_w = p.norm_w;
+    s.eps = p.eps > 0.0f ? p.eps : 1e-6f;
+    s.fused = p.gate_up.data != nullptr && (p.gate.data == nullptr || p.up.data == nullptr);
+    s.gate_up = &p.gate_up;
+    s.gate = &p.gate;
+    s.up = &p.up;
+    s.down = &p.down;
+    s.gate_bias = p.gate_bias;
+    s.up_bias = p.up_bias;
+    s.down_bias = p.down_bias;
+    s.act = p.act;
+    s.clamp = p.swiglu_clamp;
+    s.add_residual = p.add_residual;
+    s.output_bf16 = p.output_bf16;
+    return s;
+}
+
+// ---- attention scratch --------------------------------------------------------------------------------------
+
+struct AttentionScratch {
+    float* q = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* out = nullptr;
+};
+
+uint64_t attention_layout(const AttentionShape& s, int rows, AttentionScratch* out) {
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t nembd = static_cast<uint64_t>(s.n_embd);
+    (void)nembd;
+    const uint64_t qw = static_cast<uint64_t>(s.n_head) * s.head_dim * (s.gated_output ? 2 : 1);
+    const uint64_t kvw = static_cast<uint64_t>(s.n_kv) * s.head_dim;
+    const uint64_t outw = static_cast<uint64_t>(s.n_head) * s.head_dim;
+    const uint64_t q_bytes = vol_align(r * qw * 4);
+    const uint64_t k_bytes = vol_align(r * kvw * 4);
+    const uint64_t v_bytes = vol_align(r * kvw * 4);
+    const uint64_t o_bytes = vol_align(r * outw * 4);
+    if (out != nullptr) {
+        out->q = nullptr;
+        out->k = nullptr;
+        out->v = nullptr;
+        out->out = nullptr;
+    }
+    return q_bytes + k_bytes + v_bytes + o_bytes;
+}
+
+Result partition_attention(const AttentionShape& s, int rows, void* base, uint64_t bytes, AttentionScratch& sc) {
+    const uint64_t need = attention_layout(s, rows, nullptr);
+    if (base == nullptr || bytes < need) {
+        return error("volta attention: scratch too small (need " + std::to_string(need) + " bytes)");
+    }
+    uint8_t* p = static_cast<uint8_t*>(base);
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t qw = static_cast<uint64_t>(s.n_head) * s.head_dim * (s.gated_output ? 2 : 1);
+    const uint64_t kvw = static_cast<uint64_t>(s.n_kv) * s.head_dim;
+    const uint64_t outw = static_cast<uint64_t>(s.n_head) * s.head_dim;
+    sc.q = reinterpret_cast<float*>(p);
+    p += vol_align(r * qw * 4);
+    sc.k = reinterpret_cast<float*>(p);
+    p += vol_align(r * kvw * 4);
+    sc.v = reinterpret_cast<float*>(p);
+    p += vol_align(r * kvw * 4);
+    sc.out = reinterpret_cast<float*>(p);
+    p += vol_align(r * outw * 4);
+    return {};
+}
+
+Result build_attention_args(const AttentionPlan& plan, AttentionKernelArgs& a, const AttentionScratch& sc) {
+    const AttentionShape& s = plan.shape;
+    a.n_embd = s.n_embd;
+    a.n_head = s.n_head;
+    a.n_kv = s.n_kv;
+    a.head_dim = s.head_dim;
+    a.scale = s.scale;
+    a.sliding_window = s.sliding_window;
+    a.gated_output = s.gated_output;
+    a.output_bf16 = s.output_bf16;
+    a.rope = s.rope;
+    a.q_norm = plan.q_norm;
+    a.k_norm = plan.k_norm;
+    a.out_gate_bias = plan.out_gate_bias;
+    Result r = fill_attn_weight(plan.q, "attention q", a.q_w, a.q_fmt, a.q_row_bytes, a.q_rows, a.q_cols, a.q_scales);
+    if (!r.ok()) return r;
+    r = fill_attn_weight(plan.k, "attention k", a.k_w, a.k_fmt, a.k_row_bytes, a.k_rows, a.k_cols, a.k_scales);
+    if (!r.ok()) return r;
+    r = fill_attn_weight(plan.v, "attention v", a.v_w, a.v_fmt, a.v_row_bytes, a.v_rows, a.v_cols, a.v_scales);
+    if (!r.ok()) return r;
+    r = fill_attn_weight(plan.o, "attention o", a.o_w, a.o_fmt, a.o_row_bytes, a.o_rows, a.o_cols, a.o_scales);
+    if (!r.ok()) return r;
+    a.q_work = sc.q;
+    a.k_work = sc.k;
+    a.v_work = sc.v;
+    a.attn_out = sc.out;
+    return {};
+}
+
+// ---- MoE scratch layout --------------------------------------------------------------------------------------
+
+struct MoeOffsets {
+    uint64_t logits = 0;
+    uint64_t scores = 0;
+    uint64_t ids = 0;
+    uint64_t weights = 0;
+    uint64_t inter = 0;
+    uint64_t shared = 0;
+    uint64_t total = 0;
+    bool use_shared_scores = false;
+    int shared_ff = 0;
+};
+
+MoeOffsets moe_layout(const MoePlan& p, int rows) {
+    MoeOffsets o;
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t n_exp = static_cast<uint64_t>(p.n_expert);
+    const uint64_t topk = static_cast<uint64_t>(p.top_k);
+    uint64_t off = 0;
+    o.logits = off;
+    off += vol_align(r * n_exp * 4);
+    o.use_shared_scores = n_exp * 4 <= 48000;
+    o.scores = off;
+    if (!o.use_shared_scores) off += vol_align(n_exp * 4);
+    o.ids = off;
+    off += vol_align(r * topk * 4);
+    o.weights = off;
+    off += vol_align(r * topk * 4);
+    o.inter = off;
+    off += vol_align(r * static_cast<uint64_t>(p.n_ff) * 4);
+    o.shared_ff = p.has_shared && p.shared.gate.rows > 0 ? static_cast<int>(p.shared.gate.rows) : 0;
+    o.shared = off;
+    if (o.shared_ff > 0) off += vol_align(r * static_cast<uint64_t>(o.shared_ff) * 4) * 2;
+    o.total = off;
+    return o;
+}
+
+ExpertMatLaunch make_expert_mat(const WeightView& v, int64_t role_rows, int64_t role_cols, int64_t explicit_stride) {
+    ExpertMatLaunch m;
+    m.data = v.data;
+    m.fmt = v.fmt;
+    int elems = 0, bytes = 0;
+    vol_format_geometry(v.fmt, elems, bytes);
+    m.row_bytes = v.row_bytes > 0 ? v.row_bytes : vol_format_row_bytes(v.fmt, v.cols > 0 ? v.cols : role_cols);
+    const int64_t rows = v.rows > 0 ? v.rows : role_rows;
+    m.expert_stride = explicit_stride > 0 ? explicit_stride : m.row_bytes * rows;
+    m.scales = static_cast<const float*>(v.scales);
+    return m;
+}
+
+Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut* router_io, bool routing_precomputed,
+               const RouterOut* precomputed, ExpertTierHooks* tier, Scratch scratch, void* stream) {
+    if (x == nullptr || out == nullptr || rows <= 0) return error("volta moe: invalid x/out/rows");
+    if (p.n_embd <= 0 || p.n_ff <= 0 || p.n_expert <= 0 || p.top_k <= 0) {
+        return error("volta moe: invalid plan geometry");
+    }
+    if ((p.backend_tag & kMoePlanPrepared) == 0 && (p.experts.flags & kExpertLayerFlagDeviceResident) == 0) {
+        return error("volta moe: experts are not device-resident (run prepare_stage_plan first)");
+    }
+    const MoeOffsets off = moe_layout(p, rows);
+    if (scratch.data == nullptr || scratch.bytes < off.total) {
+        return error("volta moe: scratch too small (need " + std::to_string(off.total) + " bytes)");
+    }
+    uint8_t* base = static_cast<uint8_t*>(scratch.data);
+    float* logits_buf = reinterpret_cast<float*>(base + off.logits);
+    float* scores_buf = off.use_shared_scores ? nullptr : reinterpret_cast<float*>(base + off.scores);
+    int32_t* ids_buf = reinterpret_cast<int32_t*>(base + off.ids);
+    float* weights_buf = reinterpret_cast<float*>(base + off.weights);
+    float* inter_buf = reinterpret_cast<float*>(base + off.inter);
+    uint8_t* shared_base = base + off.shared;
+
+    if (tier != nullptr && tier->prepare_layer != nullptr) {
+        Result hr = tier->prepare_layer(tier->user, p.experts, Stream{stream});
+        if (!hr.ok()) return hr;
+    }
+
+    int32_t* ids = ids_buf;
+    float* weights = weights_buf;
+    if (routing_precomputed) {
+        if (precomputed == nullptr || precomputed->ids == nullptr || precomputed->weights == nullptr) {
+            return error("volta moe prompt: precomputed routing needs ids and weights");
+        }
+        ids = const_cast<int32_t*>(precomputed->ids);
+        weights = const_cast<float*>(precomputed->weights);
+    } else {
+        float* logits_ptr = logits_buf;
+        int32_t* ids_out = router_io != nullptr && router_io->ids != nullptr ? router_io->ids : ids_buf;
+        float* weights_out = router_io != nullptr && router_io->weights != nullptr ? router_io->weights : weights_buf;
+        if (router_io != nullptr && router_io->logits != nullptr) logits_ptr = router_io->logits;
+        ids = ids_out;
+        weights = weights_out;
+        Result wr = weight_resident(p.router.router, "moe router");
+        if (!wr.ok()) return wr;
+        RouterLaunchArgs ra;
+        ra.weight = p.router.router.data;
+        ra.fmt = weight_fmt(p.router.router);
+        ra.row_bytes = weight_row_bytes(p.router.router);
+        ra.scales = static_cast<const float*>(p.router.router.scales);
+        ra.n_embd = p.router.n_embd > 0 ? p.router.n_embd : p.n_embd;
+        ra.n_expert = p.router.n_expert > 0 ? p.router.n_expert : p.n_expert;
+        ra.top_k = p.router.top_k > 0 ? p.router.top_k : p.top_k;
+        ra.score = p.router.score;
+        ra.normalize = p.router.normalize;
+        ra.routed_scale = p.router.routed_scale;
+        ra.softcap = p.router.softcap;
+        ra.bias = p.router.bias;
+        ra.x = x;
+        ra.x_stride = p.n_embd;
+        ra.logits = logits_ptr;
+        ra.scores_work = scores_buf;
+        ra.ids = ids_out;
+        ra.weights = weights_out;
+        ra.rows = rows;
+        ra.shared_scores_bytes = off.use_shared_scores ? static_cast<uint64_t>(p.n_expert) * 4 : 0;
+        Result r = launch_router(stream, ra);
+        if (!r.ok()) return r;
+    }
+
+    // Shared expert or zero output before routed contribution.
+    if (p.has_shared) {
+        FfnSpec spec;
+        spec.n_embd = p.n_embd;
+        spec.n_ff = p.shared.gate.rows > 0 ? static_cast<int>(p.shared.gate.rows) : p.n_ff;
+        spec.fused = false;
+        spec.gate = &p.shared.gate;
+        spec.up = &p.shared.up;
+        spec.down = &p.shared.down;
+        spec.gate_bias = p.shared.gate_bias;
+        spec.up_bias = p.shared.up_bias;
+        spec.down_bias = p.shared.down_bias;
+        spec.act = p.shared.act;
+        spec.clamp = p.shared.swiglu_clamp;
+        spec.add_residual = false;
+        spec.output_bf16 = false;
+        const uint64_t shared_bytes = off.shared_ff > 0
+                                          ? (vol_align(static_cast<uint64_t>(rows) * off.shared_ff * 4) * 2)
+                                          : 0;
+        Result r = run_ffn_spec(spec, x, out, nullptr, rows, shared_base, shared_bytes, stream);
+        if (!r.ok()) return r;
+    } else {
+        Result r = launch_zero(stream, out, static_cast<int64_t>(rows) * p.n_embd * 4);
+        if (!r.ok()) return r;
+    }
+
+    if (tier != nullptr && tier->run_missed != nullptr) {
+        // Shared driver owns routed expert execution (CPU pool / peer / tiering): it adds the weighted routed
+        // contribution into out (which already holds the shared expert or zeros).
+        Result hr = tier->run_missed(tier->user, p.experts, x, out, rows, ids, weights, p.top_k, Stream{stream});
+        if (!hr.ok()) return hr;
+        return {};
+    }
+
+    if ((p.experts.flags & kExpertLayerFlagDeviceResident) == 0) {
+        return error("volta moe: expert blobs are not device-resident");
+    }
+    for (int i = 0; i < 2; ++i) {
+        const WeightView* v = i == 0 ? &p.experts.gate_up : &p.experts.gate;
+        if (v->data != nullptr && !vol_format_is_supported(v->fmt)) {
+            return refused("volta moe: unsupported expert format");
+        }
+    }
+    if (!vol_format_is_supported(p.experts.down.fmt)) {
+        return refused("volta moe: unsupported expert down format");
+    }
+    const bool fused = p.experts.gate_up.data != nullptr &&
+                       (p.experts.gate.data == nullptr || p.experts.up.data == nullptr);
+    MoeExpertLaunchArgs ea;
+    ea.n_embd = p.experts.n_embd > 0 ? p.experts.n_embd : p.n_embd;
+    ea.n_ff = p.experts.n_ff > 0 ? p.experts.n_ff : p.n_ff;
+    ea.n_expert = p.experts.n_expert > 0 ? p.experts.n_expert : p.n_expert;
+    ea.top_k = p.top_k;
+    ea.rows = rows;
+    ea.fused_gate_up = fused;
+    ea.gate_up = make_expert_mat(p.experts.gate_up, 2 * ea.n_ff, ea.n_embd, p.experts.gate_up_expert_stride);
+    ea.gate = make_expert_mat(p.experts.gate, ea.n_ff, ea.n_embd, 0);
+    ea.up = make_expert_mat(p.experts.up, ea.n_ff, ea.n_embd, 0);
+    ea.down = make_expert_mat(p.experts.down, ea.n_embd, ea.n_ff, p.experts.down_expert_stride);
+    ea.act = p.act;
+    ea.clamp = p.swiglu_clamp;
+    ea.gate_softcap = p.gate_softcap;
+    ea.up_softcap = p.up_softcap;
+    ea.x = x;
+    ea.x_stride = p.n_embd;
+    ea.ids = ids;
+    ea.weights = weights;
+    ea.out = out;
+    ea.out_stride = p.n_embd;
+    ea.intermediate = inter_buf;
+    return launch_moe_experts(stream, ea);
+}
+
+// ---- mixer helpers ------------------------------------------------------------------------------------------
+
+int mixer_channels(const MixerPlan& p) {
+    if (p.backend_tag > 0) return static_cast<int>(p.backend_tag);
+    const MixerShape& s = p.shape;
+    return s.inner_size > 0 ? s.inner_size : 3 * s.n_head * s.head_dim;
+}
+
+void mixer_partition(const MixerPlan& p, int rows, void* base, MixerLaunchArgs& a) {
+    const MixerShape& s = p.shape;
+    const int channels = mixer_channels(p);
+    const int value_dim = s.n_head * s.head_dim;
+    uint8_t* ptr = static_cast<uint8_t*>(base);
+    const uint64_t r = static_cast<uint64_t>(rows);
+    a.qkv_work = reinterpret_cast<float*>(ptr);
+    ptr += vol_align(r * channels * 4);
+    a.z_work = reinterpret_cast<float*>(ptr);
+    ptr += vol_align(r * value_dim * 4);
+    a.gate_work = reinterpret_cast<float*>(ptr);
+    ptr += vol_align(r * s.n_head * 4);
+    a.beta_work = reinterpret_cast<float*>(ptr);
+    ptr += vol_align(r * s.n_head * 4);
+    a.o_work = reinterpret_cast<float*>(ptr);
+}
+
+Result fill_mixer_weight(const WeightPlan& w, const char* what, const void*& data, QuantFormat& fmt, int64_t& rb,
+                         int64_t& rows, int64_t& cols, const float*& scales) {
+    Result r = weight_resident(w, what);
+    if (!r.ok()) return r;
+    fmt = weight_fmt(w);
+    data = w.data;
+    rb = weight_row_bytes(w);
+    rows = w.rows;
+    cols = w.cols;
+    scales = static_cast<const float*>(w.scales);
+    return {};
+}
+
+Result build_mixer_args(const MixerPlan& p, const MixerArgs& args, MixerLaunchArgs& a) {
+    const MixerShape& s = p.shape;
+    const int channels = mixer_channels(p);
+    const int value_dim = s.n_head * s.head_dim;
+    if (s.kind != MixerKind::Gdn || s.n_embd <= 0 || s.head_dim <= 0 || s.n_head <= 0 || s.conv_width != 4) {
+        return error("volta mixer: invalid GDN shape");
+    }
+    if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) {
+        return error("volta mixer: invalid rows/x/out");
+    }
+    a.shape = s;
+    if (s.inner_size == 0) a.shape.inner_size = channels;
+    Result r = fill_mixer_weight(p.qkv, "mixer qkv", a.qkv_w, a.qkv_fmt, a.qkv_row_bytes, a.qkv_rows, a.qkv_cols,
+                                 a.qkv_scales);
+    if (!r.ok()) return r;
+    const WeightPlan& zw = p.z.data != nullptr ? p.z : p.gate;
+    r = fill_mixer_weight(zw, "mixer z/gate", a.z_w, a.z_fmt, a.z_row_bytes, a.z_rows, a.z_cols, a.z_scales);
+    if (!r.ok()) return r;
+    r = fill_mixer_weight(p.a, "mixer a", a.a_w, a.a_fmt, a.a_row_bytes, a.a_rows, a.a_cols, a.a_scales);
+    if (!r.ok()) return r;
+    r = fill_mixer_weight(p.b, "mixer b", a.b_w, a.b_fmt, a.b_row_bytes, a.b_rows, a.b_cols, a.b_scales);
+    if (!r.ok()) return r;
+    r = fill_mixer_weight(p.conv, "mixer conv", a.conv_w, a.conv_fmt, a.conv_row_bytes, a.conv_rows, a.conv_cols,
+                          a.conv_scales);
+    if (!r.ok()) return r;
+    r = fill_mixer_weight(p.out, "mixer out", a.out_w, a.out_fmt, a.out_row_bytes, a.out_rows, a.out_cols,
+                          a.out_scales);
+    if (!r.ok()) return r;
+    if (a.qkv_rows != channels || a.qkv_cols != s.n_embd || a.z_rows != value_dim || a.z_cols != s.n_embd ||
+        a.a_rows != s.n_head || a.a_cols != s.n_embd || a.b_rows != s.n_head || a.b_cols != s.n_embd ||
+        a.conv_rows != channels || a.conv_cols != 4 || a.out_rows != s.n_embd || a.out_cols != value_dim) {
+        return error("volta mixer: weight shape does not match MixerShape");
+    }
+    a.dt_bias = p.dt_bias;
+    a.a_log = p.a_log;
+    a.norm_w = p.norm_w;
+    void* state = args.state != nullptr ? args.state : p.state;
+    int64_t state_bytes = p.state_bytes;
+    const int64_t need_state =
+        (static_cast<int64_t>(3) * channels + static_cast<int64_t>(s.head_dim) * s.n_head * s.head_dim) * 4;
+    if (state == nullptr || state_bytes < need_state) {
+        return refused("volta mixer: state buffer missing or smaller than " + std::to_string(need_state) +
+                       " bytes");
+    }
+    a.state = state;
+    a.state_bytes = state_bytes;
+    const uint64_t need = mixer_scratch_bytes(p, args.rows);
+    if (args.scratch.data == nullptr || args.scratch.bytes < need) {
+        return error("volta mixer: scratch too small (need " + std::to_string(need) + " bytes)");
+    }
+    a.x = args.x;
+    a.out = args.out;
+    a.rows = args.rows;
+    a.pos0 = args.pos0;
+    mixer_partition(p, args.rows, args.scratch.data, a);
+    return {};
+}
+
+}  // namespace
+
+// ---- exported scratch helpers -------------------------------------------------------------------------------
+
+uint64_t ffn_scratch_bytes(const FfnPlan& plan, int rows) {
+    return ffn_spec_scratch_bytes(ffn_spec_from_plan(plan), rows);
+}
+
+uint64_t attention_scratch_bytes(const AttentionPlan& plan, int rows) {
+    return attention_layout(plan.shape, rows, nullptr);
+}
+
+uint64_t router_scratch_bytes(const RouterPlan& plan, int rows) {
+    uint64_t off = vol_align(static_cast<uint64_t>(rows) * plan.n_expert * 4);
+    if (static_cast<uint64_t>(plan.n_expert) * 4 > 48000) off += vol_align(static_cast<uint64_t>(plan.n_expert) * 4);
+    return off;
+}
+
+uint64_t moe_scratch_bytes(const MoePlan& plan, int rows) { return moe_layout(plan, rows).total; }
+
+uint64_t mixer_scratch_bytes(const MixerPlan& plan, int rows) {
+    const MixerShape& s = plan.shape;
+    const int channels = mixer_channels(plan);
+    const int value_dim = s.n_head * s.head_dim;
+    const uint64_t r = static_cast<uint64_t>(rows);
+    return vol_align(r * channels * 4) + vol_align(r * value_dim * 4) + vol_align(r * s.n_head * 4) * 2 +
+           vol_align(r * value_dim * 4);
+}
+
+uint64_t head_scratch_bytes(const HeadPlan& plan, int rows) {
+    if (plan.norm_w == nullptr) return 0;
+    return vol_align(static_cast<uint64_t>(rows) * plan.n_embd * 4);
+}
+
+uint64_t sample_scratch_bytes(const SamplePlan& plan, int rows) {
+    return vol_align(static_cast<uint64_t>(rows) * plan.n_vocab * 4);
+}
+
+// ---- stage op callbacks --------------------------------------------------------------------------------------
+
+Result ffn_decode_op(Device& /*device*/, const FfnPlan& plan, const FfnDecodeArgs& args) {
+    FfnSpec spec = ffn_spec_from_plan(plan);
+    return run_ffn_spec(spec, args.x, args.out, args.residual, args.rows, args.scratch.data, args.scratch.bytes,
+                        args.stream.handle);
+}
+
+Result ffn_prompt_op(Device& /*device*/, const FfnPlan& plan, const FfnPromptArgs& args) {
+    FfnSpec spec = ffn_spec_from_plan(plan);
+    return run_ffn_spec(spec, args.x, args.out, args.residual, args.rows, args.scratch.data, args.scratch.bytes,
+                        args.stream.handle);
+}
+
+Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x, int rows, RouterOut& out,
+                      Scratch scratch, Stream stream) {
+    if (x == nullptr || rows <= 0) return error("volta router: invalid x/rows");
+    if (out.ids == nullptr || out.weights == nullptr) return error("volta router: RouterOut ids/weights are null");
+    Result wr = weight_resident(plan.router, "router weight");
+    if (!wr.ok()) return wr;
+    const uint64_t need_logits = out.logits == nullptr ? vol_align(static_cast<uint64_t>(rows) * plan.n_expert * 4) : 0;
+    const bool shared_scores = static_cast<uint64_t>(plan.n_expert) * 4 <= 48000;
+    const uint64_t need_scores = shared_scores ? 0 : vol_align(static_cast<uint64_t>(plan.n_expert) * 4);
+    if ((need_logits + need_scores) > 0 &&
+        (scratch.data == nullptr || scratch.bytes < need_logits + need_scores)) {
+        return error("volta router: scratch too small (need " + std::to_string(need_logits + need_scores) +
+                     " bytes)");
+    }
+    uint8_t* p = static_cast<uint8_t*>(scratch.data);
+    float* logits = out.logits != nullptr ? out.logits : reinterpret_cast<float*>(p);
+    if (out.logits == nullptr) p += need_logits;
+    float* scores = shared_scores ? nullptr : reinterpret_cast<float*>(p);
+    RouterLaunchArgs ra;
+    ra.weight = plan.router.data;
+    ra.fmt = weight_fmt(plan.router);
+    ra.row_bytes = weight_row_bytes(plan.router);
+    ra.scales = static_cast<const float*>(plan.router.scales);
+    ra.n_embd = plan.n_embd;
+    ra.n_expert = plan.n_expert;
+    ra.top_k = plan.top_k;
+    ra.score = plan.score;
+    ra.normalize = plan.normalize;
+    ra.routed_scale = plan.routed_scale;
+    ra.softcap = plan.softcap;
+    ra.bias = plan.bias;
+    ra.x = x;
+    ra.x_stride = plan.n_embd;
+    ra.logits = logits;
+    ra.scores_work = scores;
+    ra.ids = out.ids;
+    ra.weights = out.weights;
+    ra.rows = rows;
+    ra.shared_scores_bytes = shared_scores ? static_cast<uint64_t>(plan.n_expert) * 4 : 0;
+    return launch_router(stream.handle, ra);
+}
+
+Result moe_decode_op(Device& /*device*/, const MoePlan& plan, const MoeDecodeArgs& args) {
+    return moe_run(plan, args.x, args.out, args.rows, args.router_out, false, nullptr, args.tier, args.scratch,
+                   args.stream.handle);
+}
+
+Result moe_prompt_op(Device& /*device*/, const MoePlan& plan, const MoePromptArgs& args) {
+    const bool precomputed = args.router_out != nullptr && args.router_out->ids != nullptr &&
+                             args.router_out->weights != nullptr;
+    return moe_run(plan, args.x, args.out, args.rows, nullptr, precomputed, args.router_out, args.tier, args.scratch,
+                   args.stream.handle);
+}
+
+Result attention_decode_op(Device& /*device*/, const AttentionPlan& plan, const AttentionDecodeArgs& args) {
+    if (args.tree_mask != nullptr) {
+        return refused("volta attention: tree_mask verify windows need a model verify extension (not implemented "
+                       "in the generic attention op)");
+    }
+    if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) return error("volta attention: invalid args");
+    if (args.kv.format != KvFormat::F32 && args.kv.format != KvFormat::F16 && args.kv.format != KvFormat::INT8) {
+        return refused("volta attention: unsupported KV format (use f32/fp16/int8)");
+    }
+    AttentionScratch sc;
+    Result r = partition_attention(plan.shape, args.rows, args.scratch.data, args.scratch.bytes, sc);
+    if (!r.ok()) return r;
+    AttentionKernelArgs a;
+    r = build_attention_args(plan, a, sc);
+    if (!r.ok()) return r;
+    a.x = args.x;
+    a.out = args.out;
+    a.rows = args.rows;
+    a.pos0 = args.pos0;
+    a.pos_dev = args.pos_dev;
+    a.kv = args.kv;
+    return launch_attention(args.stream.handle, a);
+}
+
+Result attention_prompt_op(Device& /*device*/, const AttentionPlan& plan, const AttentionPromptArgs& args) {
+    if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) return error("volta attention: invalid args");
+    if (args.kv.format != KvFormat::F32 && args.kv.format != KvFormat::F16 && args.kv.format != KvFormat::INT8) {
+        return refused("volta attention: unsupported KV format (use f32/fp16/int8)");
+    }
+    AttentionScratch sc;
+    Result r = partition_attention(plan.shape, args.rows, args.scratch.data, args.scratch.bytes, sc);
+    if (!r.ok()) return r;
+    AttentionKernelArgs a;
+    r = build_attention_args(plan, a, sc);
+    if (!r.ok()) return r;
+    a.x = args.x;
+    a.out = args.out;
+    a.rows = args.rows;
+    a.pos0 = args.pos0;
+    a.kv = args.kv;
+    return launch_attention(args.stream.handle, a);
+}
+
+Result attention_batch_op(Device& /*device*/, const AttentionPlan& plan, const AttentionBatchArgs& args) {
+    if (args.n_segs <= 0 || args.segs == nullptr || args.q_or_x == nullptr || args.out == nullptr) {
+        return error("volta attention batch: invalid args");
+    }
+    int max_rows = 0;
+    int total_rows = 0;
+    for (int i = 0; i < args.n_segs; ++i) {
+        if (args.segs[i].rows < 0) return error("volta attention batch: negative rows");
+        if (args.segs[i].tree_mask != nullptr) {
+            return refused("volta attention batch: tree_mask segments need a verify extension");
+        }
+        if (args.segs[i].rows > max_rows) max_rows = args.segs[i].rows;
+        total_rows += args.segs[i].rows;
+        const KvFormat kf = args.segs[i].kv.format;
+        if (kf != KvFormat::F32 && kf != KvFormat::F16 && kf != KvFormat::INT8) {
+            return refused("volta attention batch: unsupported KV format");
+        }
+    }
+    if (max_rows <= 0) return error("volta attention batch: no rows");
+    AttentionScratch sc;
+    Result r = partition_attention(plan.shape, max_rows, args.scratch.data, args.scratch.bytes, sc);
+    if (!r.ok()) return r;
+    AttentionKernelArgs base;
+    r = build_attention_args(plan, base, sc);
+    if (!r.ok()) return r;
+    int64_t row_off = 0;
+    for (int i = 0; i < args.n_segs; ++i) {
+        const AttentionSeg& seg = args.segs[i];
+        if (seg.rows == 0) continue;
+        AttentionKernelArgs a = base;
+        a.x = args.q_or_x + row_off * plan.shape.n_embd;
+        a.out = args.out + row_off * plan.shape.n_embd;
+        a.rows = seg.rows;
+        a.pos0 = seg.pos0;
+        a.pos_dev = seg.pos_dev;
+        a.kv = seg.kv;
+        r = launch_attention(args.stream.handle, a);
+        if (!r.ok()) return r;
+        row_off += seg.rows;
+    }
+    (void)total_rows;
+    return {};
+}
+
+Result mixer_step_op(Device& /*device*/, const MixerPlan& plan, const MixerArgs& args) {
+    MixerLaunchArgs a;
+    Result r = build_mixer_args(plan, args, a);
+    if (!r.ok()) return r;
+    return launch_gdn_mixer(args.stream.handle, a);
+}
+
+Result mixer_chunk_op(Device& /*device*/, const MixerPlan& plan, const MixerArgs& args) {
+    MixerLaunchArgs a;
+    Result r = build_mixer_args(plan, args, a);
+    if (!r.ok()) return r;
+    return launch_gdn_mixer(args.stream.handle, a);
+}
+
+Result head_logits_op(Device& /*device*/, const HeadPlan& plan, const HeadArgs& args) {
+    if (args.rows <= 0 || args.x == nullptr || args.logits == nullptr) return error("volta head: invalid args");
+    Result r = weight_resident(plan.weight, "head weight");
+    if (!r.ok()) return r;
+    const uint64_t need = head_scratch_bytes(plan, args.rows);
+    if (need > 0 && (args.scratch.data == nullptr || args.scratch.bytes < need)) {
+        return error("volta head: scratch too small (need " + std::to_string(need) + " bytes)");
+    }
+    const float* in = args.x;
+    if (plan.norm_w != nullptr) {
+        float* nbuf = static_cast<float*>(args.scratch.data);
+        NormLaunchArgs n;
+        n.x = args.x;
+        n.weight = plan.norm_w;
+        n.out = nbuf;
+        n.rows = args.rows;
+        n.cols = plan.n_embd;
+        n.x_stride = plan.n_embd;
+        n.out_stride = plan.n_embd;
+        n.eps = plan.norm_eps > 0.0f ? plan.norm_eps : 1e-6f;
+        r = launch_rmsnorm(args.stream.handle, n);
+        if (!r.ok()) return r;
+        in = nbuf;
+    }
+    GemmLaunchArgs g;
+    r = fill_gemm_weight(plan.weight, "head weight", g);
+    if (!r.ok()) return r;
+    g.x = in;
+    g.x_stride = plan.n_embd;
+    g.out = args.logits;
+    g.out_stride = plan.n_vocab;
+    g.rows = args.rows;
+    g.bias = plan.bias;
+    g.out_scale = plan.logit_scale > 0.0f ? plan.logit_scale : 1.0f;
+    g.softcap = plan.softcap;
+    g.out_bf16 = plan.output_bf16;
+    return launch_gemm(args.stream.handle, g);
+}
+
+Result sample_draw_op(Device& /*device*/, const SamplePlan& plan, const SampleArgs& args) {
+    if (args.logits == nullptr || args.tokens == nullptr || args.rows <= 0 || plan.n_vocab <= 0) {
+        return error("volta sample: invalid args");
+    }
+    if (plan.grammar != nullptr) return refused("volta sample: grammar-constrained sampling is not implemented");
+    SampleKernelArgs a;
+    a.logits = args.logits;
+    a.n_vocab = plan.n_vocab;
+    a.rows = args.rows;
+    a.greedy = plan.greedy;
+    a.top_k = plan.top_k;
+    a.top_p = plan.top_p;
+    a.min_p = plan.min_p;
+    a.temperature = plan.temperature;
+    a.repetition_penalty = plan.repetition_penalty;
+    a.penalty_last_n = plan.penalty_last_n;
+    a.seed = plan.seed;
+    a.logit_bias = plan.logit_bias;
+    a.allow_mask = plan.allow_mask;
+    a.tokens = args.tokens;
+    a.history = args.history;
+    a.history_len = args.history_len;
+    a.row_seeds = args.row_seeds;
+    a.row_counters = args.row_counters;
+    a.top_ids = args.top_ids;
+    a.n_top = args.top_ids != nullptr ? args.n_top : 0;
+    a.scratch = static_cast<float*>(args.scratch.data);
+    const bool greedy_mode = a.greedy || a.temperature <= 0.0f;
+    const bool history_penalty =
+        a.history != nullptr && a.repetition_penalty != 1.0f && a.history_len > 0;
+    const bool need_scratch = !greedy_mode || a.top_ids != nullptr || a.n_top > 0 || history_penalty ||
+                              a.top_k > 0 || a.top_p < 1.0f || a.min_p > 0.0f;
+    if (need_scratch) {
+        const uint64_t need = sample_scratch_bytes(plan, args.rows);
+        if (args.scratch.data == nullptr || args.scratch.bytes < need) {
+            return error("volta sample: scratch too small (need " + std::to_string(need) + " bytes)");
+        }
+    }
+    return launch_sample(args.stream.handle, a);
+}
+
+// ---- codec launch callbacks ----------------------------------------------------------------------------------
+
+Result codec_quantize_act(Device& /*device*/, const QuantizeArgs& args) {
+    if (args.x == nullptr || args.out == nullptr || args.rows <= 0 || args.cols <= 0) {
+        return error("volta quantize_act: invalid args");
+    }
+    QuantizeKernelArgs a;
+    a.x = args.x;
+    a.out = args.out;
+    a.rows = args.rows;
+    a.cols = args.cols;
+    a.dst_fmt = args.dst_fmt;
+    a.row_scales = args.row_scales;
+    return launch_quantize_act(args.stream.handle, a, nullptr);
+}
+
+Result codec_dequantize_rows(Device& /*device*/, const DequantizeArgs& args) {
+    if (args.src == nullptr || args.out == nullptr || args.rows <= 0 || args.cols <= 0) {
+        return error("volta dequantize_rows: invalid args");
+    }
+    DequantizeKernelArgs a;
+    a.src = args.src;
+    a.src_fmt = args.src_fmt;
+    a.out = args.out;
+    a.rows = args.rows;
+    a.cols = args.cols;
+    a.scales = nullptr;
+    return launch_dequantize_rows(args.stream.handle, a);
+}
+
+Result codec_kv_encode(Device& /*device*/, const KvCacheView& kv, const float* src, int64_t cells, Stream stream) {
+    if (src == nullptr || cells <= 0) return error("volta kv_encode: invalid args");
+    const int64_t width = static_cast<int64_t>(kv.n_kv) * kv.head_dim;
+    KvEncodeKernelArgs a;
+    a.kv = kv;
+    a.cells = cells;
+    a.cell0 = 0;
+    // Codec layout matches the shared T3 scalar codec: K cells first, then V cells
+    // ([2 * cells * n_kv * head_dim] floats).
+    a.cell_stride_floats = width;
+    a.src = src;
+    a.is_key = true;
+    Result r = launch_kv_encode(stream.handle, a);
+    if (!r.ok()) return r;
+    a.src = src + cells * width;
+    a.is_key = false;
+    return launch_kv_encode(stream.handle, a);
+}
+
+Result codec_kv_decode(Device& /*device*/, const KvCacheView& kv, float* dst, int64_t cells, Stream stream) {
+    if (dst == nullptr || cells <= 0) return error("volta kv_decode: invalid args");
+    const int64_t width = static_cast<int64_t>(kv.n_kv) * kv.head_dim;
+    KvDecodeKernelArgs a;
+    a.kv = kv;
+    a.cells = cells;
+    a.cell0 = 0;
+    a.cell_stride_floats = width;
+    a.dst = dst;
+    a.is_key = true;
+    Result r = launch_kv_decode(stream.handle, a);
+    if (!r.ok()) return r;
+    a.dst = dst + cells * width;
+    a.is_key = false;
+    return launch_kv_decode(stream.handle, a);
+}
+
+}  // namespace basalt::backend::arch::volta
