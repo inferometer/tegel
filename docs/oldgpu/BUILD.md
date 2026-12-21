@@ -121,6 +121,9 @@ Files added/changed by T1:
 - Tests: any top-level `tests/backend/*_test.cpp` becomes executable `backend_<stem>` and ctest
   `backend_<stem>` with label `cpu`, linked against `basalt_backend_common` + backend libs.
   (Arch GPU tests under `tests/backend/arch/**` are left to their owning task/CMake hook.)
+
+The T0 drafter capability/arm descriptors and KV ZHA opt-in contract (D0) are documented in
+[BACKEND-API.md](BACKEND-API.md).
 - `inferrum_arch_probe` (EXCLUDE_FROM_ALL) and custom targets `inferrum_probe_coverage`,
   `inferrum_arch_coverage` (optimistically run the coverage script on the probe or `basalt`).
 

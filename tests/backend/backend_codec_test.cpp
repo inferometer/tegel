@@ -351,7 +351,20 @@ void test_metadata_and_profiles() {
             check(!codec::supports_kv(p, KvFormat::FP8), "fp8 KV refused");
             check(!codec::supports_kv(p, KvFormat::NVFP4), "nvfp4 KV refused");
             check(!codec::supports_kv(p, KvFormat::K8V4), "k8v4 KV refused");
+            check(!codec::supports_kv(p, KvFormat::Zha), "zha KV refused by generic old-GPU policy");
+            check(!p.kv_formats.supports(KvFormat::Zha), "profile kv_formats default excludes zha");
         }
+        // Explicit capability advertisement is the only way Zha becomes accepted by policy.
+        codec::CodecProfile zha_profile = amp;
+        zha_profile.kv_formats.advertise(KvFormat::Zha);
+        check(codec::supports_kv(zha_profile, KvFormat::Zha) &&
+                  zha_profile.kv_formats.supports(KvFormat::Zha) &&
+                  !codec::supports_kv(amp, KvFormat::Zha),
+              "Zha only accepted when explicitly advertised in CodecProfile::kv_formats");
+        zha_profile.kv_formats = KvFormatCaps::none();
+        check(!codec::supports_kv(zha_profile, KvFormat::F16) &&
+                  !codec::supports_kv(zha_profile, KvFormat::Zha),
+              "empty KvFormatCaps refuses all KV formats including legacy ones");
     }
     // ---- matrix diagnostics string ----
     {
@@ -883,7 +896,7 @@ void test_truthful_backend_alignment() {
                                 TensorRole::Router,   TensorRole::Head,         TensorRole::Embedding,
                                 TensorRole::Norm,     TensorRole::SideTable,    TensorRole::Vision};
     const KvFormat kvs[] = {KvFormat::F32,   KvFormat::F16,   KvFormat::INT8, KvFormat::FP8,
-                            KvFormat::NVFP4, KvFormat::K8V4,  KvFormat::K8V5};
+                            KvFormat::NVFP4, KvFormat::K8V4,  KvFormat::K8V5, KvFormat::Zha};
 
     int mismatches = 0;
     for (const auto& arch : archs) {
@@ -1905,6 +1918,9 @@ void test_kv_reference() {
         kv.format = KvFormat::K8V5;
         r = fx.device->ops().codec.kv_encode(*fx.device, kv, dummy, 1, Stream{});
         check(r.status == Status::Refused && contains(r.message, "k8v5"), "KV k8v5 scalar callback refused");
+        kv.format = KvFormat::Zha;
+        r = fx.device->ops().codec.kv_encode(*fx.device, kv, dummy, 1, Stream{});
+        check(r.status == Status::Refused && contains(r.message, "zha"), "KV zha scalar callback refused");
     }
 }
 

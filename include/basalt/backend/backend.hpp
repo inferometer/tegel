@@ -28,7 +28,9 @@ struct StagePlan;
 enum class BackendKind : uint8_t { Cuda = 0 };
 
 constexpr uint32_t kBackendApiVersion = 1;
-constexpr uint32_t kStageApiVersion = 1;
+/// 2: D0 T0 additions (DrafterKind arms, DrafterCaps/DrafterArmDesc/selection, DrafterOps::caps, KvFormat::Zha
+/// and KvFormatCaps; appended fields/values preserve source compatibility for default-initialized plans/ops).
+constexpr uint32_t kStageApiVersion = 2;
 
 /// Stable name of a backend family tag for diagnostics ("cuda", "hip", ...); unknown values return "?".
 const char* backend_kind_name(BackendKind kind);

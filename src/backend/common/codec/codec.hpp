@@ -90,6 +90,10 @@ struct CodecProfile {
     bool tensor_fp8 = false;
     bool tensor_fp4 = false;
     bool dp4a = false;
+    /// Explicit KV format policy (default legacy F32/F16/INT8; opt-in formats such as Zha are absent unless
+    /// advertised by a backend/model extension). supports_kv() consults this set; parsing a name alone never
+    /// enables a format.
+    KvFormatCaps kv_formats = KvFormatCaps::legacy();
     QuantFormat repack_target = QuantFormat::Q8_0;
 };
 
@@ -171,7 +175,9 @@ Result resolve_weight_ex(Device& device, const FormRequestEx& request, FormChoic
 /// frees it (T4/T6/T7 high-bit flags are not disturbed by common tags).
 void release_weight_ex(Device& device, WeightPlan& plan);
 
-/// KV formats consumed by the old-card attention backends: f32/fp16/int8 on every target.
+/// KV formats consumed by the old-card attention backends: f32/fp16/int8 on every target by default (the
+/// CodecProfile::kv_formats capability set). Opt-in formats (KvFormat::Zha) are refused unless a backend/model
+/// explicitly advertises them in that set; name parsing alone never grants support.
 /// fp8/nvfp4/k8v4/k8v5 are refused on Pascal through Ampere (no old-card backend implements the k8v5 donor layout
 /// yet; use fp16 or int8). INT8 layout matches the scalar reference: int8 codes [cell][n_kv][head_dim] with fp16
 /// scales [cell][n_kv][head_dim/64] (one amax/127 scale per 64 values).

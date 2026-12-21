@@ -173,11 +173,52 @@ bool quant_block_geometry(QuantFormat fmt, int& elems, int& bytes);
 // ---- KV cache formats -----------------------------------------------------------------------------------------
 
 /// KV cache storage formats accepted by `--kv` across models; a backend advertises which it consumes via
-/// CodecOps::supports_kv. Names match model::KvFormat strings ("fp16", "int8", ...).
-enum class KvFormat : uint8_t { F32 = 0, F16, FP8, INT8, NVFP4, K8V4, K8V5 };
+/// CodecOps::supports_kv. Names match model::KvFormat strings ("fp16", "int8", ...). Zha (ZHA long-context
+/// layout) is opt-in: generic old-GPU profiles/codecs never advertise it and must explicitly add it through
+/// KvFormatCaps / CodecProfile::kv_formats plus a backend implementation; parsing its name alone never enables it.
+enum class KvFormat : uint8_t { F32 = 0, F16, FP8, INT8, NVFP4, K8V4, K8V5, Zha };
+
+/// One-hot bit for a KV format (KvFormat::F32 bit 0 .. KvFormat::Zha bit 7).
+constexpr uint32_t kv_format_bit(KvFormat fmt) { return uint32_t{1} << static_cast<uint8_t>(fmt); }
+
+/// True for formats that require explicit opt-in advertisement (currently Zha): generic baseline profiles refuse
+/// them, and only a model/backend that explicitly advertises the bit may accept them.
+constexpr bool kv_format_is_opt_in(KvFormat fmt) { return fmt == KvFormat::Zha; }
+
+/// Explicit set of KV formats supported by a model/backend. Default-constructed caps support nothing (default
+/// refusal). `legacy()` is the old-GPU baseline F32/F16/INT8 set and deliberately omits opt-in formats such as Zha.
+/// Parsing a name (`kv_format_from_name`) does not grant support; validate against a KvFormatCaps.
+struct KvFormatCaps {
+    uint32_t supported = 0;
+
+    constexpr bool supports(KvFormat fmt) const { return (supported & kv_format_bit(fmt)) != 0; }
+    constexpr bool any() const { return supported != 0; }
+    constexpr void advertise(KvFormat fmt) { supported |= kv_format_bit(fmt); }
+    constexpr void withdraw(KvFormat fmt) { supported &= ~kv_format_bit(fmt); }
+
+    static constexpr KvFormatCaps none() { return {}; }
+    static constexpr KvFormatCaps legacy() {
+        KvFormatCaps c;
+        c.supported = kv_format_bit(KvFormat::F32) | kv_format_bit(KvFormat::F16) | kv_format_bit(KvFormat::INT8);
+        return c;
+    }
+    static constexpr KvFormatCaps all() {
+        KvFormatCaps c;
+        c.supported = (uint32_t{1} << (static_cast<uint8_t>(KvFormat::Zha) + 1)) - 1u;
+        return c;
+    }
+};
 
 const char* kv_format_name(KvFormat fmt);
 std::optional<KvFormat> kv_format_from_name(std::string_view name);
+
+/// Parses a KV name and requires that `caps` explicitly advertises it. Unknown names and known-but-unadvertised
+/// formats (including Zha under any legacy/default caps) return nullopt.
+inline std::optional<KvFormat> kv_format_from_name_advertised(std::string_view name, const KvFormatCaps& caps) {
+    const std::optional<KvFormat> fmt = kv_format_from_name(name);
+    if (!fmt || !caps.supports(*fmt)) return std::nullopt;
+    return fmt;
+}
 
 // ---- weights --------------------------------------------------------------------------------------------------
 

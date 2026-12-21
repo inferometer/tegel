@@ -283,6 +283,27 @@ bool device_supports_kv(Device& device, KvFormat fmt) {
     return codec.supports_kv(device, fmt);
 }
 
+KvFormatCaps device_kv_format_caps(Device& device) {
+    KvFormatCaps caps;
+    const CodecOps& codec = device.ops().codec;
+    if (!codec.info.available || codec.supports_kv == nullptr) return caps;
+    // Query every known format through the public hook so the mask is exactly the backend's explicit advertisement.
+    const KvFormat formats[] = {KvFormat::F32,  KvFormat::F16,  KvFormat::FP8,  KvFormat::INT8,
+                                KvFormat::NVFP4, KvFormat::K8V4, KvFormat::K8V5, KvFormat::Zha};
+    for (KvFormat fmt : formats) {
+        if (codec.supports_kv(device, fmt)) caps.advertise(fmt);
+    }
+    return caps;
+}
+
+DrafterCaps device_drafter_caps(Device& device) {
+    const DrafterOps& drafter = device.ops().drafter;
+    if (!drafter.info.available || drafter.caps == nullptr) return {};
+    DrafterCaps caps = drafter.caps(device);
+    caps.supported_kinds &= (uint32_t{1} << kDrafterKindCount) - 1u;
+    return caps;
+}
+
 void release_weight(Device& device, WeightPlan& plan) {
     const CodecOps& codec = device.ops().codec;
     if (codec.release_weight != nullptr) codec.release_weight(device, plan);

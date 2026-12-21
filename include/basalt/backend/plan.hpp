@@ -104,6 +104,15 @@ SupportLevel device_support_level(Device& device, QuantFormat fmt, TensorRole ro
 /// True when the codec stage is available and supports_kv reports `fmt`; false when absent/null.
 bool device_supports_kv(Device& device, KvFormat fmt);
 
+/// Explicit KV formats advertised by the device's codec (queried through CodecOps::supports_kv). A missing codec or
+/// null callback yields empty caps (default refusal). Zha is present only if the backend explicitly returns true.
+KvFormatCaps device_kv_format_caps(Device& device);
+
+/// Drafter capability descriptor queried through DrafterOps::caps (plan-time host query; never per token).
+/// Returns default (no supported kinds, max_window=0) caps when the drafter stage is unavailable or no caps callback
+/// is installed (legacy backends/tests). Out-of-range kind bits are masked off.
+DrafterCaps device_drafter_caps(Device& device);
+
 /// Calls CodecOps::release_weight (when provided) and clears the plan's repacked pointers.
 void release_weight(Device& device, WeightPlan& plan);
 

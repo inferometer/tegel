@@ -217,7 +217,7 @@ int run_backend_caps_test() {
               "engine-only/variable-geometry formats return false");
     }
 
-    // ---- KV format names ----
+    // ---- KV format names / capabilities ----
     {
         check(std::strcmp(kv_format_name(KvFormat::F16), "fp16") == 0 &&
                   std::strcmp(kv_format_name(KvFormat::INT8), "int8") == 0 &&
@@ -225,15 +225,52 @@ int run_backend_caps_test() {
                   std::strcmp(kv_format_name(KvFormat::NVFP4), "nvfp4") == 0 &&
                   std::strcmp(kv_format_name(KvFormat::K8V5), "k8v5") == 0 &&
                   std::strcmp(kv_format_name(KvFormat::K8V4), "k8v4") == 0 &&
-                  std::strcmp(kv_format_name(KvFormat::F32), "f32") == 0,
+                  std::strcmp(kv_format_name(KvFormat::F32), "f32") == 0 &&
+                  std::strcmp(kv_format_name(KvFormat::Zha), "zha") == 0,
               "kv_format_name strings");
         check(kv_format_from_name("fp16") == KvFormat::F16 && kv_format_from_name("int8") == KvFormat::INT8 &&
                   kv_format_from_name("fp8") == KvFormat::FP8 && kv_format_from_name("nvfp4") == KvFormat::NVFP4 &&
                   kv_format_from_name("k8v4") == KvFormat::K8V4 && kv_format_from_name("k8v5") == KvFormat::K8V5 &&
-                  kv_format_from_name("f32") == KvFormat::F32,
+                  kv_format_from_name("f32") == KvFormat::F32 && kv_format_from_name("zha") == KvFormat::Zha,
               "kv_format_from_name roundtrip");
-        check(!kv_format_from_name("FP16") && !kv_format_from_name("q4_0") && !kv_format_from_name(""),
+        check(!kv_format_from_name("FP16") && !kv_format_from_name("q4_0") && !kv_format_from_name("") &&
+                  !kv_format_from_name("ZHA") && !kv_format_from_name("zha "),
               "kv_format_from_name rejects unknown/case-mismatched names");
+        check(static_cast<uint8_t>(KvFormat::Zha) == 7 && static_cast<uint8_t>(KvFormat::K8V5) == 6,
+              "KvFormat appended values preserved (Zha after K8V5)");
+        check(kv_format_is_opt_in(KvFormat::Zha) && !kv_format_is_opt_in(KvFormat::F16) &&
+                  !kv_format_is_opt_in(KvFormat::INT8) && !kv_format_is_opt_in(KvFormat::K8V5),
+              "only Zha is opt-in");
+
+        // Default-constructed capability set refuses every format (including Zha); parsing a name never enables it.
+        const KvFormatCaps none;
+        check(!none.any() && !none.supports(KvFormat::F16) && !none.supports(KvFormat::Zha),
+              "default KvFormatCaps refuses all formats");
+        check(!kv_format_from_name_advertised("fp16", none) && !kv_format_from_name_advertised("zha", none),
+              "advertised parse refuses with empty caps");
+        const KvFormatCaps legacy = KvFormatCaps::legacy();
+        check(legacy.any() && legacy.supports(KvFormat::F32) && legacy.supports(KvFormat::F16) &&
+                  legacy.supports(KvFormat::INT8),
+              "legacy caps advertise f32/fp16/int8");
+        check(!legacy.supports(KvFormat::Zha) && !legacy.supports(KvFormat::FP8) &&
+                  !legacy.supports(KvFormat::NVFP4) && !legacy.supports(KvFormat::K8V4) &&
+                  !legacy.supports(KvFormat::K8V5),
+              "legacy caps refuse Zha and other opt-in formats");
+        check(kv_format_from_name_advertised("fp16", legacy) == KvFormat::F16 &&
+                  !kv_format_from_name_advertised("zha", legacy) &&
+                  !kv_format_from_name_advertised("unknown", legacy),
+              "advertised parse requires caps bit (Zha refused by legacy default)");
+        KvFormatCaps zha = KvFormatCaps::legacy();
+        zha.advertise(KvFormat::Zha);
+        check(zha.supports(KvFormat::Zha) && kv_format_from_name_advertised("zha", zha) == KvFormat::Zha,
+              "explicit advertisement enables Zha parsing");
+        zha.withdraw(KvFormat::Zha);
+        check(!zha.supports(KvFormat::Zha) && !kv_format_from_name_advertised("zha", zha),
+              "withdraw restores Zha refusal");
+        check(KvFormatCaps::all().supports(KvFormat::Zha) && KvFormatCaps::all().supports(KvFormat::F32),
+              "all() covers every format including Zha");
+        check(kv_format_bit(KvFormat::Zha) == (1u << 7) && kv_format_bit(KvFormat::F32) == 1u,
+              "kv_format_bit one-hot values");
     }
 
     // ---- status/result helpers ----
