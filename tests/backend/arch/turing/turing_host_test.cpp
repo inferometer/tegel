@@ -263,11 +263,10 @@ void test_extension_registry() {
 }
 
 void test_codec_profile_alignment() {
-    // T3 shared old-GPU policy (profile.cpp) and the Turing backend-local codec (codec_turing.cpp) should agree for
-    // every format/role on sm75 except the documented policy differences: T3 reports standard GGUF blocks Native on
-    // Turing (generic dp4a/IMMA assumption) while codec_turing reports them Decode (on-the-fly software decode), and
-    // T3 reports NVFP4_PLANES Decode while codec_turing reports None (no whole-matrix plane decoder in this backend).
-    // Everything else (elements, Norm, Vision, hardware FP8/FP4 software Decode, activation-only None) must match.
+    // T3 shared old-GPU policy (profile.cpp, aligned with the truthful backend codecs in T3b d0ca4b671) and the
+    // Turing backend-local codec (codec_turing.cpp) must agree exactly for every format/role on sm75, with no
+    // exceptions: elements + Q8_0/I8 Native, everything else supported Decode (software), NVFP4_PLANES None, Norm
+    // only float, Vision None, activation-only/unsupported None, KV F32/F16/INT8 only.
     const TensorRole roles[] = {TensorRole::Dense,    TensorRole::ExpertGateUp, TensorRole::ExpertDown,
                                 TensorRole::Router,   TensorRole::Head,         TensorRole::Embedding,
                                 TensorRole::Norm,     TensorRole::SideTable,    TensorRole::Vision};
@@ -281,26 +280,6 @@ void test_codec_profile_alignment() {
         QuantFormat::Q8P,     QuantFormat::IQ1_S,   QuantFormat::IQ2_XS,     QuantFormat::IQ3_XXS,
         QuantFormat::TQ1_0,   QuantFormat::EXL3_1,  QuantFormat::STQ_P1_N32, QuantFormat::Unknown,
     };
-    auto is_standard = [](QuantFormat f) {
-        switch (f) {
-            case QuantFormat::Q4_0:
-            case QuantFormat::Q4_1:
-            case QuantFormat::Q5_0:
-            case QuantFormat::Q5_1:
-            case QuantFormat::Q8_0:
-            case QuantFormat::Q2_K:
-            case QuantFormat::Q3_K:
-            case QuantFormat::Q4_K:
-            case QuantFormat::Q5_K:
-            case QuantFormat::Q6_K:
-            case QuantFormat::IQ4_NL:
-            case QuantFormat::IQ4_XS:
-            case QuantFormat::Q2_0:
-                return true;
-            default:
-                return false;
-        }
-    };
     const codec::CodecProfile profile = codec::profile_from_caps(caps_for(cuda::CudaArch::Sm75));
     check(profile.family == codec::ArchFamily::Turing, "T3 profile maps sm75 to Turing family");
     DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
@@ -310,27 +289,12 @@ void test_codec_profile_alignment() {
         return;
     }
     bool all_ok = true;
-    bool saw_gguf_difference = false;
-    bool saw_planes_difference = false;
-    bool saw_vision_difference = false;
+    int compared = 0;
     for (TensorRole role : roles) {
         for (QuantFormat f : fmts) {
             const SupportLevel shared_policy = codec::support_level(profile, f, role);
             const SupportLevel backend_level = device_support_level(*dev, f, role);
-            if (role == TensorRole::Vision && backend_level == SupportLevel::None) {
-                // No Turing GPU vision stage: backend is truthful None; T3 only special-cases Ampere Vision so far.
-                saw_vision_difference = true;
-                continue;
-            }
-            if (is_standard(f) && shared_policy == SupportLevel::Native && backend_level == SupportLevel::Decode) {
-                saw_gguf_difference = true;  // T3 assumes native dp4a/IMMA, backend uses software decode
-                continue;
-            }
-            if (f == QuantFormat::NVFP4_PLANES && shared_policy == SupportLevel::Decode &&
-                backend_level == SupportLevel::None) {
-                saw_planes_difference = true;  // no whole-matrix NVFP4 plane decoder in this backend
-                continue;
-            }
+            ++compared;
             if (shared_policy != backend_level) {
                 std::printf("codec mismatch role=%d fmt=%s shared=%s backend=%s\n", static_cast<int>(role),
                             quant_format_name(f), support_level_name(shared_policy),
@@ -339,10 +303,12 @@ void test_codec_profile_alignment() {
             }
         }
     }
-    check(all_ok, "T3 profile and Turing codec agree except documented GGUF Decode / NVFP4_PLANES None / Vision None");
-    check(saw_gguf_difference && saw_planes_difference && saw_vision_difference,
-          "documented T3/Turing policy differences observed");
+    check(compared == static_cast<int>(sizeof(roles) / sizeof(roles[0])) *
+                           static_cast<int>(sizeof(fmts) / sizeof(fmts[0])),
+          "T3/Turing codec alignment covered the full matrix");
+    check(all_ok, "T3 profile and Turing codec agree exactly for every format/role (no exceptions)");
     // KV policy agreement.
+    bool kv_ok = true;
     for (KvFormat kf : {KvFormat::F32, KvFormat::F16, KvFormat::FP8, KvFormat::INT8, KvFormat::NVFP4, KvFormat::K8V4,
                         KvFormat::K8V5}) {
         const bool shared_kv = codec::supports_kv(profile, kf);
@@ -350,10 +316,10 @@ void test_codec_profile_alignment() {
         if (shared_kv != backend_kv) {
             std::printf("kv policy mismatch fmt=%s shared=%d backend=%d\n", kv_format_name(kf),
                         static_cast<int>(shared_kv), static_cast<int>(backend_kv));
-            all_ok = false;
+            kv_ok = false;
         }
     }
-    check(all_ok, "T3 KV policy matches Turing codec");
+    check(kv_ok, "T3 KV policy matches Turing codec exactly");
 }
 
 void test_op_table_metadata() {
@@ -1044,7 +1010,7 @@ void test_mixed_arch_device() {
           "mixed-arch: drafter requirement refused naming cuda-turing");
 
     // Per-card codec format support: both older backends report NVFP4 as software Decode (no FP4 tensor cores on
-    // sm_75/sm_86; T4's backend-local codec is truthful here despite T3's profile mismatch), Q8_0 Native.
+    // sm_75/sm_86; T3 profile matches both truthful codecs), Q8_0 Native.
     check(device_support_level(*d86, QuantFormat::NVFP4, TensorRole::Dense) == SupportLevel::Decode,
           "mixed-arch: ampere reports NVFP4 software Decode");
     check(device_support_level(*d75, QuantFormat::NVFP4, TensorRole::Dense) == SupportLevel::Decode,
