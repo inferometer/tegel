@@ -1,0 +1,372 @@
+// src/backend/arch/pascal/kernels/router_moe_kernels.cu - Pascal router top-k and routed MoE expert kernels.
+#include "../pascal.hpp"
+
+#include "pas_cvt.cuh"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+
+namespace basalt::backend::arch::pascal {
+namespace {
+
+struct RouterDev {
+    const uint8_t* w;
+    QuantFormat fmt;
+    int64_t row_bytes;
+    int block_elems;
+    int block_bytes;
+    int64_t nblocks;
+    bool element;
+    bool row_scales_fmt;
+    const float* scales;
+    int64_t n_embd;
+    int64_t n_expert;
+    int top_k;
+    RouterScore score;
+    bool normalize;
+    float routed_scale;
+    float softcap;
+    const float* bias;
+    const float* x;
+    int64_t x_stride;
+    float* logits;
+    float* scores_work;
+    int32_t* ids;
+    float* weights;
+    int rows;
+};
+
+__device__ __forceinline__ float warp_sum_down(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float warp_sum_bcast(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float warp_dot_row_raw(const uint8_t* row, QuantFormat fmt, int64_t cols, int block_elems,
+                                                  int block_bytes, int64_t nblocks, bool element, const float* x,
+                                                  int lane) {
+    float acc = 0.0f;
+    if (element) {
+        for (int64_t j = lane; j < cols; j += 32) {
+            const float wv = pas_decode_elem(fmt, row + j * block_bytes, 0);
+            acc += wv * x[j];
+        }
+    } else {
+        for (int64_t b = 0; b < nblocks; ++b) {
+            const uint8_t* bp = row + b * block_bytes;
+            const int64_t base = b * block_elems;
+            for (int i = lane; i < block_elems; i += 32) {
+                const int64_t j = base + i;
+                if (j >= cols) break;
+                acc += pas_decode_elem(fmt, bp, i) * x[j];
+            }
+        }
+    }
+    return acc;
+}
+
+__global__ void __launch_bounds__(128) router_topk_kernel(RouterDev r) {
+    extern __shared__ float smem_scores[];
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= r.rows) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* xrow = r.x + static_cast<int64_t>(row) * r.x_stride;
+    float* lrow = r.logits + static_cast<int64_t>(row) * r.n_expert;
+
+    // 1) Logits: each warp computes experts e = warp, warp+4, ... with a warp dot.
+    for (int64_t e = warp; e < r.n_expert; e += 4) {
+        const uint8_t* wrow = r.w + e * r.row_bytes;
+        float s = warp_dot_row_raw(wrow, r.fmt, r.n_embd, r.block_elems, r.block_bytes, r.nblocks, r.element, xrow,
+                                   lane);
+        s = warp_sum_bcast(s);
+        if (lane == 0) {
+            float v = s;
+            if (r.scales != nullptr) {
+                if (r.row_scales_fmt)
+                    v *= r.scales[e];
+                else
+                    v *= r.scales[0];
+            }
+            if (r.bias != nullptr) v += r.bias[e];
+            lrow[e] = v;
+        }
+    }
+    __syncthreads();
+
+    float* work = r.scores_work != nullptr ? r.scores_work : smem_scores;
+    // 2) Softcap + score transform into work.
+    for (int64_t e = tid; e < r.n_expert; e += blockDim.x) {
+        float v = lrow[e];
+        if (r.softcap > 0.0f) v = r.softcap * tanhf(v / r.softcap);
+        work[e] = v;
+    }
+    __syncthreads();
+    __shared__ float red[128];
+    if (r.score == RouterScore::Softmax) {
+        float mx = -3.402823466e+38F;
+        for (int64_t e = tid; e < r.n_expert; e += blockDim.x)
+            if (work[e] > mx) mx = work[e];
+        red[tid] = mx;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s && red[tid + s] > red[tid]) red[tid] = red[tid + s];
+            __syncthreads();
+        }
+        const float maxv = red[0];
+        float sum = 0.0f;
+        for (int64_t e = tid; e < r.n_expert; e += blockDim.x) {
+            const float ex = expf(work[e] - maxv);
+            work[e] = ex;
+            sum += ex;
+        }
+        red[tid] = sum;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s) red[tid] += red[tid + s];
+            __syncthreads();
+        }
+        const float inv = red[0] > 0.0f ? 1.0f / red[0] : 0.0f;
+        for (int64_t e = tid; e < r.n_expert; e += blockDim.x) work[e] *= inv;
+    } else {
+        for (int64_t e = tid; e < r.n_expert; e += blockDim.x) work[e] = pas_router_score(r.score, work[e]);
+    }
+    __syncthreads();
+
+    // 3) Deterministic top-k selection (lowest index on ties), matching pas_route_topk.
+    if (tid == 0) {
+        const float kNeg = -3.402823466e+38F;
+        int32_t* idrow = r.ids + static_cast<int64_t>(row) * r.top_k;
+        float* wrow_out = r.weights + static_cast<int64_t>(row) * r.top_k;
+        float sum = 0.0f;
+        for (int k = 0; k < r.top_k; ++k) {
+            int best = -1;
+            float best_v = kNeg;
+            for (int64_t e = 0; e < r.n_expert; ++e) {
+                if (work[e] > best_v) {
+                    best_v = work[e];
+                    best = static_cast<int>(e);
+                }
+            }
+            if (best < 0) best = 0;
+            idrow[k] = best;
+            wrow_out[k] = best_v;
+            sum += best_v;
+            work[best] = kNeg;
+        }
+        if (r.normalize && sum > 0.0f) {
+            for (int k = 0; k < r.top_k; ++k) wrow_out[k] /= sum;
+        }
+        for (int k = 0; k < r.top_k; ++k) wrow_out[k] *= r.routed_scale;
+    }
+}
+
+struct ExpertMatDev {
+    const uint8_t* data;
+    QuantFormat fmt;
+    int64_t row_bytes;
+    int64_t expert_stride;
+    int block_elems;
+    int block_bytes;
+    int64_t nblocks;
+    bool element;
+};
+
+struct MoeDev {
+    int n_embd;
+    int n_ff;
+    int n_expert;
+    int top_k;
+    int rows;
+    bool fused;
+    ExpertMatDev gate_up;
+    ExpertMatDev gate;
+    ExpertMatDev up;
+    ExpertMatDev down;
+    ActivationKind act;
+    float clamp;
+    float gate_softcap;
+    float up_softcap;
+    const float* x;
+    int64_t x_stride;
+    const int32_t* ids;
+    const float* weights;
+    float* out;
+    int64_t out_stride;
+    float* intermediate;
+};
+
+__device__ __forceinline__ float warp_dot_mat_row(const ExpertMatDev& m, const uint8_t* row_ptr, int64_t cols,
+                                                  const float* x, int lane) {
+    return warp_dot_row_raw(row_ptr, m.fmt, cols, m.block_elems, m.block_bytes, m.nblocks, m.element, x, lane);
+}
+
+__global__ void __launch_bounds__(256) moe_experts_kernel(MoeDev d) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= d.rows) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+    const float* xrow = d.x + static_cast<int64_t>(row) * d.x_stride;
+    float* inter = d.intermediate + static_cast<int64_t>(row) * d.n_ff;
+    const int32_t* idrow = d.ids + static_cast<int64_t>(row) * d.top_k;
+    const float* wrow = d.weights + static_cast<int64_t>(row) * d.top_k;
+
+    for (int k = 0; k < d.top_k; ++k) {
+        const int e = idrow[k];
+        if (e < 0 || e >= d.n_expert) continue;
+        const float route_w = wrow[k];
+        const uint8_t* gubase = d.gate_up.data + static_cast<int64_t>(e) * d.gate_up.expert_stride;
+        const uint8_t* gate_base = d.gate.data + static_cast<int64_t>(e) * d.gate.expert_stride;
+        const uint8_t* up_base = d.up.data + static_cast<int64_t>(e) * d.up.expert_stride;
+        for (int f = warp; f < d.n_ff; f += nwarps) {
+            float gv, uv;
+            if (d.fused) {
+                const uint8_t* grow = gubase + static_cast<int64_t>(f) * d.gate_up.row_bytes;
+                const uint8_t* urow = gubase + static_cast<int64_t>(d.n_ff + f) * d.gate_up.row_bytes;
+                gv = warp_dot_mat_row(d.gate_up, grow, d.n_embd, xrow, lane);
+                uv = warp_dot_mat_row(d.gate_up, urow, d.n_embd, xrow, lane);
+            } else {
+                const uint8_t* grow = gate_base + static_cast<int64_t>(f) * d.gate.row_bytes;
+                const uint8_t* urow = up_base + static_cast<int64_t>(f) * d.up.row_bytes;
+                gv = warp_dot_mat_row(d.gate, grow, d.n_embd, xrow, lane);
+                uv = warp_dot_mat_row(d.up, urow, d.n_embd, xrow, lane);
+            }
+            gv = warp_sum_bcast(gv);
+            uv = warp_sum_bcast(uv);
+            if (lane == 0) {
+                if (d.gate_softcap > 0.0f) gv = d.gate_softcap * tanhf(gv / d.gate_softcap);
+                if (d.up_softcap > 0.0f) uv = d.up_softcap * tanhf(uv / d.up_softcap);
+                inter[f] = pas_activation(d.act, gv, uv, d.clamp);
+            }
+        }
+        __syncthreads();
+        const uint8_t* down_base = d.down.data + static_cast<int64_t>(e) * d.down.expert_stride;
+        for (int o = warp; o < d.n_embd; o += nwarps) {
+            const uint8_t* orow = down_base + static_cast<int64_t>(o) * d.down.row_bytes;
+            float s = warp_dot_mat_row(d.down, orow, d.n_ff, inter, lane);
+            s = warp_sum_down(s);
+            if (lane == 0) d.out[static_cast<int64_t>(row) * d.out_stride + o] += route_w * s;
+        }
+        __syncthreads();
+    }
+}
+
+ExpertMatDev make_expert_dev(const ExpertMatLaunch& m, int64_t in_dim) {
+    ExpertMatDev d{};
+    d.data = static_cast<const uint8_t*>(m.data);
+    d.fmt = m.fmt;
+    int elems = 0, bytes = 0;
+    pas_format_geometry(m.fmt, elems, bytes);
+    d.block_elems = elems;
+    d.block_bytes = bytes;
+    d.element = pas_format_is_element(m.fmt);
+    d.nblocks = d.element ? 0 : (in_dim + elems - 1) / elems;
+    d.row_bytes = m.row_bytes > 0 ? m.row_bytes : pas_format_row_bytes(m.fmt, in_dim);
+    d.expert_stride = m.expert_stride > 0 ? m.expert_stride
+                                          : d.row_bytes * (m.fmt != QuantFormat::Unknown ? 1 : 1);
+    return d;
+}
+
+}  // namespace
+
+Result launch_router(void* stream, const RouterLaunchArgs& a) {
+    if (a.weight == nullptr || a.x == nullptr || a.logits == nullptr || a.ids == nullptr || a.weights == nullptr) {
+        return error("pascal router: null weight/x/logits/ids/weights");
+    }
+    if (a.rows <= 0 || a.n_embd <= 0 || a.n_expert <= 0 || a.top_k <= 0 || a.top_k > a.n_expert) {
+        return error("pascal router: invalid geometry");
+    }
+    if (!pas_format_is_supported(a.fmt)) {
+        return refused(std::string("pascal router: unsupported weight format ") + quant_format_name(a.fmt));
+    }
+    int elems = 0, bytes = 0;
+    if (!pas_format_geometry(a.fmt, elems, bytes)) return error("pascal router: no block geometry");
+    if (a.scores_work == nullptr && a.shared_scores_bytes < static_cast<uint64_t>(a.n_expert) * 4) {
+        return error("pascal router: scores workspace missing (need shared or scratch " +
+                     std::to_string(static_cast<uint64_t>(a.n_expert) * 4) + " bytes)");
+    }
+    RouterDev r{};
+    r.w = static_cast<const uint8_t*>(a.weight);
+    r.fmt = a.fmt;
+    r.row_bytes = a.row_bytes > 0 ? a.row_bytes : pas_format_row_bytes(a.fmt, a.n_embd);
+    r.block_elems = elems;
+    r.block_bytes = bytes;
+    r.element = pas_format_is_element(a.fmt);
+    r.nblocks = r.element ? 0 : (a.n_embd + elems - 1) / elems;
+    r.row_scales_fmt = r.element && pas_format_uses_row_scales(a.fmt);
+    r.scales = a.scales;
+    r.n_embd = a.n_embd;
+    r.n_expert = a.n_expert;
+    r.top_k = a.top_k;
+    r.score = a.score;
+    r.normalize = a.normalize;
+    r.routed_scale = a.routed_scale;
+    r.softcap = a.softcap;
+    r.bias = a.bias;
+    r.x = a.x;
+    r.x_stride = a.x_stride > 0 ? a.x_stride : a.n_embd;
+    r.logits = a.logits;
+    r.scores_work = a.scores_work;
+    r.ids = a.ids;
+    r.weights = a.weights;
+    r.rows = a.rows;
+    const size_t smem = a.scores_work != nullptr ? 0 : static_cast<size_t>(a.n_expert) * sizeof(float);
+    if (smem > 48u * 1024u - 512u) return error("pascal router: shared scores exceed 48 KiB");
+    router_topk_kernel<<<static_cast<unsigned>(a.rows), 128, smem, static_cast<cudaStream_t>(stream)>>>(r);
+    return check_launch(stream, "router");
+}
+
+Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& a) {
+    if (a.x == nullptr || a.out == nullptr || a.ids == nullptr || a.weights == nullptr || a.intermediate == nullptr) {
+        return error("pascal moe: null x/out/ids/weights/intermediate");
+    }
+    if (a.rows <= 0 || a.n_embd <= 0 || a.n_ff <= 0 || a.n_expert <= 0 || a.top_k <= 0) {
+        return error("pascal moe: invalid geometry");
+    }
+    if (a.fused_gate_up) {
+        if (a.gate_up.data == nullptr || !pas_format_is_supported(a.gate_up.fmt)) {
+            return refused("pascal moe: fused gate_up blob missing or unsupported format");
+        }
+    } else if (a.gate.data == nullptr || a.up.data == nullptr || !pas_format_is_supported(a.gate.fmt) ||
+               !pas_format_is_supported(a.up.fmt)) {
+        return refused("pascal moe: split gate/up blob missing or unsupported format");
+    }
+    if (a.down.data == nullptr || !pas_format_is_supported(a.down.fmt)) {
+        return refused("pascal moe: down blob missing or unsupported format");
+    }
+    MoeDev d{};
+    d.n_embd = a.n_embd;
+    d.n_ff = a.n_ff;
+    d.n_expert = a.n_expert;
+    d.top_k = a.top_k;
+    d.rows = a.rows;
+    d.fused = a.fused_gate_up;
+    d.gate_up = make_expert_dev(a.gate_up, a.n_embd);
+    d.gate = make_expert_dev(a.gate, a.n_embd);
+    d.up = make_expert_dev(a.up, a.n_embd);
+    d.down = make_expert_dev(a.down, a.n_ff);
+    d.act = a.act;
+    d.clamp = a.clamp;
+    d.gate_softcap = a.gate_softcap;
+    d.up_softcap = a.up_softcap;
+    d.x = a.x;
+    d.x_stride = a.x_stride > 0 ? a.x_stride : a.n_embd;
+    d.ids = a.ids;
+    d.weights = a.weights;
+    d.out = a.out;
+    d.out_stride = a.out_stride > 0 ? a.out_stride : a.n_embd;
+    d.intermediate = a.intermediate;
+    moe_experts_kernel<<<static_cast<unsigned>(a.rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(d);
+    return check_launch(stream, "moe_experts");
+}
+
+}  // namespace basalt::backend::arch::pascal

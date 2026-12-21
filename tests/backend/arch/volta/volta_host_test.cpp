@@ -1,0 +1,1131 @@
+// tests/backend/arch/volta/volta_host_test.cpp - host-only tests for the Volta (sm_70/sm_72) backend.
+//
+// Covers: registration/support check (cc 7.0/7.2 only), OpTable OpInfo availability/capturability matrix, codec
+// support queries and refusal paths (Q8_0/I8 Native via dp4a, software Decode for GGUF blocks/NVFP4/MXFP8/F8_E4M3,
+// NVFP4_PLANES Repack), load-time repack through the shared T3 scalar codec (host destination, no CUDA), prepare-stage
+// validation with device-resident dummy weights, scratch sizing, scalar codec parity (E4M3/E2M1/BF16 + block
+// decoders), routing/rope helpers, and the CPU expert path. No GPU execution: run via
+// tests/backend/arch/volta/run_host_tests.sh (builds basalt_backend_volta first).
+#include "basalt/backend/backend.hpp"
+#include "backend/common/cpu_bridge.hpp"
+#include "basalt/backend/cuda/arch.hpp"
+#include "basalt/backend/device.hpp"
+#include "basalt/backend/plan.hpp"
+
+#include "backend/arch/volta/volta.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <memory>
+
+using namespace basalt::backend;
+using namespace basalt::backend::arch::volta;
+
+namespace {
+
+int fails = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++fails;
+    }
+}
+
+bool near(float a, float b, float tol = 1e-5f) { return std::fabs(a - b) <= tol; }
+
+DeviceCaps caps_for(cuda::CudaArch a, int dev_index = -1) {
+    DeviceCaps c = cuda::cuda_caps_for(a);
+    c.device_index = dev_index;
+    return c;
+}
+
+WeightPlan fake_weight(int64_t rows, int64_t cols, QuantFormat fmt = QuantFormat::F32) {
+    WeightPlan w;
+    w.source_fmt = fmt;
+    w.device_fmt = fmt;
+    w.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1000));  // dummy device pointer (never read)
+    w.rows = rows;
+    w.cols = cols;
+    w.row_bytes = vol_format_row_bytes(fmt, cols);
+    w.backend_tag = kWeightFlagDeviceResident;
+    return w;
+}
+
+}  // namespace
+
+// A tiny dummy WeightView helper for expert-layer tests.
+namespace {
+struct DummyView {
+    static WeightView make(int64_t rows, int64_t cols, QuantFormat fmt) {
+        WeightView v;
+        v.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x2000));
+        v.fmt = fmt;
+        v.rows = rows;
+        v.cols = cols;
+        v.row_bytes = vol_format_row_bytes(fmt, cols);
+        v.flags = kWeightFlagDeviceResident;
+        return v;
+    }
+};
+
+uint16_t f16_bits(float v) {
+    // Only used for 0.5/1.0/2.0 in test fixtures.
+    if (v == 0.0f) return 0x0000;
+    if (v == 0.5f) return 0x3800;
+    if (v == 1.0f) return 0x3C00;
+    if (v == 2.0f) return 0x4000;
+    if (v == -1.0f) return 0xBC00;
+    return 0x3C00;
+}
+
+void put16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>(v >> 8);
+}
+void put32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+}
+
+void test_backend_registration() {
+    const Backend& b = make_backend();
+    check(valid_backend(b), "make_backend() is a valid backend");
+    check(b.kind == BackendKind::Cuda, "backend kind is Cuda");
+    check(std::string(b.name) == "cuda-volta", "backend name is cuda-volta");
+    check(b.api_version == kBackendApiVersion, "backend api version");
+    check(b.ops != nullptr && b.ops->api_version == kStageApiVersion, "op table api version");
+    check(b.supports_device != nullptr && b.open_device != nullptr && b.close_device != nullptr && b.prepare != nullptr,
+          "backend hooks populated");
+
+    // supports_device matrix: Volta sm_70/sm_72 only.
+    for (int min : {0, 2}) {
+        DeviceCaps c;
+        c.kind = BackendKind::Cuda;
+        c.cc_major = 7;
+        c.cc_minor = min;
+        check(b.supports_device(c), "volta supports cc 7.0/7.2");
+    }
+    {
+        DeviceCaps c;
+        c.kind = BackendKind::Cuda;
+        c.cc_major = 7;
+        c.cc_minor = 1;
+        check(!b.supports_device(c), "volta refuses sm_71");
+        c.cc_major = 7;
+        c.cc_minor = 5;
+        check(!b.supports_device(c), "volta refuses Turing sm_75");
+        c.cc_major = 6;
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "volta refuses Pascal sm_60");
+        c.cc_minor = 1;
+        check(!b.supports_device(c), "volta refuses Pascal sm_61");
+        c.cc_major = 8;
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "volta refuses Ampere sm_80");
+        c.cc_minor = 6;
+        check(!b.supports_device(c), "volta refuses Ampere sm_86");
+        c.cc_minor = 9;
+        check(!b.supports_device(c), "volta refuses Ada sm_89");
+        c.cc_major = 12;
+        c.cc_minor = 0;
+        check(!b.supports_device(c), "volta refuses Blackwell sm_120");
+        c.cc_major = 7;
+        c.cc_minor = 0;
+        c.kind = static_cast<BackendKind>(7);
+        check(!b.supports_device(c), "volta refuses non-CUDA backend kind");
+    }
+
+    // select_backend_from explicit candidate selection
+    {
+        const Backend* candidates[] = {&b};
+        DeviceCaps c70 = caps_for(cuda::CudaArch::Sm70);
+        const Backend* out = nullptr;
+        std::string err;
+        check(select_backend_from(candidates, c70, out, err).ok() && out == &b, "select_backend_from accepts sm70");
+        DeviceCaps c72 = caps_for(cuda::CudaArch::Sm72);
+        out = nullptr;
+        check(select_backend_from(candidates, c72, out, err).ok() && out == &b, "select_backend_from accepts sm72");
+        DeviceCaps c75 = caps_for(cuda::CudaArch::Sm75);
+        out = nullptr;
+        Result r = select_backend_from(candidates, c75, out, err);
+        check(r.status == Status::Refused && out == nullptr, "select_backend_from refuses sm75");
+        check(err.find("does not support") != std::string::npos, "refusal names unsupported device");
+    }
+
+    // create_device + close_device (host-only caps device_index = -1 so no CUDA runtime calls)
+    {
+        DeviceCaps caps = caps_for(cuda::CudaArch::Sm70);
+        std::unique_ptr<Device> dev;
+        Result r = create_device(b, caps, dev);
+        check(r.ok() && dev != nullptr, "create_device succeeds for sm70");
+        if (dev != nullptr) {
+            check(std::string(dev->backend_name()) == "cuda-volta", "device backend name");
+            check(dev->caps().cc_major == 7 && dev->caps().cc_minor == 0, "device caps preserved");
+            check(dev->state() != nullptr, "open_device allocated Volta state");
+        }
+        DeviceCaps caps72 = caps_for(cuda::CudaArch::Sm72);
+        std::unique_ptr<Device> dev72;
+        check(create_device(b, caps72, dev72).ok() && dev72 != nullptr, "create_device succeeds for sm72");
+        DeviceCaps bad = caps_for(cuda::CudaArch::Sm75);
+        std::unique_ptr<Device> dev_bad;
+        Result rb = create_device(b, bad, dev_bad);
+        check(rb.status == Status::Refused && dev_bad == nullptr, "create_device refused for sm75 caps");
+    }
+
+    // builtin registry (generated builtin_backends.inc lists volta once sources exist)
+    {
+        bool found = false;
+        for (const Backend* p : builtin_backends())
+            if (p != nullptr && std::string(p->name) == "cuda-volta") found = true;
+        check(found, "builtin_backends contains cuda-volta when generated inc is linked");
+        DeviceCaps c70 = caps_for(cuda::CudaArch::Sm70);
+        std::unique_ptr<Device> dev;
+        Result r = open_device(c70, dev);
+        check(r.ok() && dev != nullptr && std::string(dev->backend_name()) == "cuda-volta",
+              "open_device via registry selects volta on sm70");
+        DeviceCaps c71;
+        c71.kind = BackendKind::Cuda;
+        c71.cc_major = 7;
+        c71.cc_minor = 1;
+        std::unique_ptr<Device> dev_bad;
+        Result rb = open_device(c71, dev_bad);
+        check(rb.status == Status::Refused && dev_bad == nullptr, "open_device refuses sm71 (no backend)");
+    }
+}
+
+void test_runtime_gating() {
+    DeviceCaps c70 = caps_for(cuda::CudaArch::Sm70);
+    DeviceCaps c72 = caps_for(cuda::CudaArch::Sm72);
+    DeviceCaps c61 = caps_for(cuda::CudaArch::Sm61);
+    for (const DeviceCaps* c : {&c70, &c72}) {
+        check(!fp4_dense_supported(*c) && !moe_fp4_supported(*c) && !mxfp8_prompt_supported(*c) &&
+                  !hc_fp8_mix_supported(*c) && !dense_tc_supported(*c) && !hc_fused_supported(*c) &&
+                  !qsa_block_scores_bf16_ready(*c) && !cluster_kernels_supported(*c),
+              "sm120a/Ada/Blackwell-only fast paths disabled on Volta");
+        check(!warp_reduce_intrinsics_supported(*c) && !q8_i8_mma_supported(*c) && !cp_async_supported(*c) &&
+                  !tensor_core_i8_supported(*c) && !tensor_core_f16_kernels_used(*c),
+              "Volta has no sm80+ warp reduce, cp.async, int8 tensor cores or tensor-core kernels in this backend");
+        check(dp4a_supported(*c) && nanosleep_supported(*c) && tensor_core_f16_supported(*c),
+              "Volta hardware facts: dp4a, __nanosleep, FP16 tensor cores");
+        check(shared_memory_limit_bytes(*c) == 48 * 1024, "volta smem limit default 48 KiB");
+    }
+    check(!dp4a_supported(c61) && !nanosleep_supported(c61) && !tensor_core_f16_supported(c61),
+          "Volta predicates reject non-Volta cc");
+    // Shared memory ceiling: runtime default clamps it; never exceeds 48 KiB even though Volta allows 96 KiB opt-in.
+    {
+        DeviceCaps limited = c70;
+        limited.max_smem_per_block = 32 * 1024;
+        check(shared_memory_limit_bytes(limited) == 32 * 1024, "volta smem limit clamps to runtime default");
+        limited.max_smem_per_block = 96 * 1024;
+        check(shared_memory_limit_bytes(limited) == 48 * 1024, "volta smem limit caps at 48 KiB");
+    }
+}
+
+void test_op_table_metadata() {
+    const Backend& b = make_backend();
+    const OpTable& ops = *b.ops;
+    const StageMask avail = available_stages(ops);
+    const StageMask cap = capturable_stages(ops);
+
+    check(has_stage(avail, StageId::Codec), "codec available");
+    check(has_stage(avail, StageId::Attention), "attention available");
+    check(has_stage(avail, StageId::Router), "router available");
+    check(has_stage(avail, StageId::Moe), "moe available");
+    check(has_stage(avail, StageId::Ffn), "ffn available");
+    check(has_stage(avail, StageId::Mixer), "mixer available");
+    check(has_stage(avail, StageId::Head), "head available");
+    check(has_stage(avail, StageId::Sample), "sample available");
+    check(has_stage(avail, StageId::CpuExpert), "cpu expert available");
+
+    check(!has_stage(avail, StageId::Prompt), "prompt whole-loop stage unavailable");
+    check(!has_stage(avail, StageId::Verify), "verify stage unavailable (model extension)");
+    check(!has_stage(avail, StageId::Drafter), "drafter stage unavailable (model extension)");
+    check(!has_stage(avail, StageId::Vision), "vision stage unavailable (CPU vision)");
+    check(!has_stage(avail, StageId::Extension), "no model extension registered yet");
+
+    check(!has_stage(cap, StageId::Codec), "codec not capturable (load-time resolve allocates)");
+    check(!has_stage(cap, StageId::CpuExpert), "cpu expert not capturable");
+    check(has_stage(cap, StageId::Attention) && has_stage(cap, StageId::Ffn) && has_stage(cap, StageId::Moe) &&
+              has_stage(cap, StageId::Router) && has_stage(cap, StageId::Mixer) && has_stage(cap, StageId::Head) &&
+              has_stage(cap, StageId::Sample),
+          "kernel-only stages capturable");
+
+    check(ops.codec.info.available && ops.codec.supports_format != nullptr && ops.codec.supports_kv != nullptr &&
+              ops.codec.resolve_weight != nullptr && ops.codec.quantize_act != nullptr &&
+              ops.codec.dequantize_rows != nullptr && ops.codec.kv_encode != nullptr &&
+              ops.codec.kv_decode != nullptr && ops.codec.release_weight != nullptr && ops.codec.repack_weight != nullptr,
+          "codec callbacks wired (Volta implements host load-time repack)");
+    check(ops.attention.info.available && ops.attention.decode && ops.attention.prompt && ops.attention.batch,
+          "attention callbacks wired");
+    check(ops.router.info.available && ops.router.topk != nullptr, "router callback wired");
+    check(ops.moe.info.available && ops.moe.decode && ops.moe.prompt, "moe callbacks wired");
+    check(ops.ffn.info.available && ops.ffn.decode && ops.ffn.prompt, "ffn callbacks wired");
+    check(ops.mixer.info.available && ops.mixer.step && ops.mixer.chunk, "mixer callbacks wired");
+    check(ops.head.info.available && ops.head.logits && ops.head.logits_and_sample == nullptr, "head callback wired");
+    check(ops.sample.info.available && ops.sample.draw != nullptr, "sample callback wired");
+    check(ops.cpu.info.available && ops.cpu.decode && ops.cpu.prompt, "cpu expert callbacks wired");
+    check(!ops.prompt.info.available && ops.prompt.plan_chunk == nullptr && ops.prompt.run_chunk == nullptr,
+          "unavailable prompt callbacks null");
+    check(!ops.verify.info.available && ops.verify.prepare == nullptr && ops.verify.run == nullptr,
+          "unavailable verify callbacks null");
+    check(!ops.drafter.info.available && ops.drafter.step == nullptr && ops.drafter.commit == nullptr,
+          "unavailable drafter callbacks null");
+    check(!ops.vision.info.available && ops.vision.encode == nullptr, "unavailable vision callbacks null");
+    check(ops.extension == nullptr, "extension hook null");
+
+    std::string err;
+    CapturePolicy cap_pol{RunMode::Captured, true};
+    check(check_stage_support(ops, StageId::Ffn, cap_pol, err).ok(), "ffn capturable support check passes");
+    check(check_stage_support(ops, StageId::Codec, cap_pol, err).status == Status::Refused,
+          "codec captured support check refused");
+    check(check_stage_support(ops, StageId::Verify, CapturePolicy{}, err).status == Status::Refused,
+          "verify support check refused");
+}
+
+void test_codec_queries_and_refusals() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm70);
+    std::unique_ptr<Device> dev;
+    Result r = create_device(make_backend(), caps, dev);
+    check(r.ok() && dev != nullptr, "device for codec tests");
+    if (dev == nullptr) return;
+    DeviceCaps caps72 = caps_for(cuda::CudaArch::Sm72);
+    std::unique_ptr<Device> dev72;
+    check(create_device(make_backend(), caps72, dev72).ok() && dev72 != nullptr, "sm72 device for codec tests");
+    if (dev72 == nullptr) return;
+
+    // Native on sm70/sm72: element types + Q8_0/I8 (dedicated __dp4a int8 warp GEMV/GEMM fallback).
+    const QuantFormat native_fmts[] = {QuantFormat::F32, QuantFormat::F16, QuantFormat::BF16, QuantFormat::Q8_0,
+                                       QuantFormat::I8};
+    for (QuantFormat f : native_fmts) {
+        for (Device* d : {dev.get(), dev72.get()}) {
+            check(device_support_level(*d, f, TensorRole::Dense) == SupportLevel::Native,
+                  "volta dense format Native");
+            check(device_support_level(*d, f, TensorRole::ExpertGateUp) == SupportLevel::Native,
+                  "volta expert gate_up format Native");
+            check(device_support_level(*d, f, TensorRole::ExpertDown) == SupportLevel::Native,
+                  "volta expert down format Native");
+        }
+    }
+    // Decode (software on-the-fly decode fallback; no hardware BF16/FP8/FP4 conversion; FP16 tensor cores unused).
+    const QuantFormat decode_fmts[] = {
+        QuantFormat::F8_E4M3, QuantFormat::Q4_0, QuantFormat::Q4_1,   QuantFormat::Q5_0,   QuantFormat::Q5_1,
+        QuantFormat::Q2_0,    QuantFormat::Q2_K, QuantFormat::Q3_K,   QuantFormat::Q4_K,   QuantFormat::Q5_K,
+        QuantFormat::Q6_K,    QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::MXFP4, QuantFormat::NVFP4,
+        QuantFormat::MXFP8};
+    for (QuantFormat f : decode_fmts) {
+        for (Device* d : {dev.get(), dev72.get()}) {
+            check(device_support_level(*d, f, TensorRole::Dense) == SupportLevel::Decode,
+                  "volta software-decoded format Decode");
+            check(device_support_level(*d, f, TensorRole::ExpertGateUp) == SupportLevel::Decode,
+                  "volta expert gate_up Decode");
+            check(device_support_level(*d, f, TensorRole::ExpertDown) == SupportLevel::Decode,
+                  "volta expert down Decode");
+        }
+    }
+    // Whole-matrix NVFP4_PLANES has no row-block decoder here: reported Repack (explicit allow_repack) on both cards.
+    for (Device* d : {dev.get(), dev72.get()}) {
+        check(device_support_level(*d, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Repack,
+              "volta NVFP4_PLANES Repack");
+        check(device_support_level(*d, QuantFormat::NVFP4_PLANES, TensorRole::ExpertGateUp) == SupportLevel::Repack,
+              "volta expert gate_up NVFP4_PLANES Repack");
+    }
+    const QuantFormat unsupported[] = {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS,
+                                       QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_S,
+                                       QuantFormat::IQ3_XXS, QuantFormat::EXL3_1, QuantFormat::EXL3R_1,
+                                       QuantFormat::STQ_P1_N32, QuantFormat::Q8P, QuantFormat::TQ1_0,
+                                       QuantFormat::Q8_1, QuantFormat::Q8_K, QuantFormat::Unknown};
+    for (QuantFormat f : unsupported) {
+        check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::None, "unsupported format None");
+    }
+    check(device_support_level(*dev, QuantFormat::NVFP4, TensorRole::Norm) == SupportLevel::None,
+          "NVFP4 norm none (never silently dequantized)");
+    check(device_support_level(*dev, QuantFormat::F32, TensorRole::Norm) == SupportLevel::Native, "norm F32");
+    check(device_support_level(*dev, QuantFormat::BF16, TensorRole::Norm) == SupportLevel::Native, "norm BF16");
+    check(device_support_level(*dev, QuantFormat::Q8_0, TensorRole::Norm) == SupportLevel::None, "norm Q8_0 none");
+    check(device_support_level(*dev, QuantFormat::F32, TensorRole::Vision) == SupportLevel::None, "vision none");
+    check(device_support_level(*dev, QuantFormat::F32, TensorRole::Embedding) == SupportLevel::Native,
+          "embedding F32 native");
+
+    check(device_supports_kv(*dev, KvFormat::F32) && device_supports_kv(*dev, KvFormat::F16) &&
+              device_supports_kv(*dev, KvFormat::INT8),
+          "KV F32/F16/INT8 supported");
+    check(!device_supports_kv(*dev, KvFormat::FP8) && !device_supports_kv(*dev, KvFormat::NVFP4) &&
+              !device_supports_kv(*dev, KvFormat::K8V4) && !device_supports_kv(*dev, KvFormat::K8V5),
+          "KV FP8/NVFP4/K8V4/K8V5 refused (matcher shared old-GPU policy)");
+
+    // Unsupported format refused by resolver before any allocation (host-safe).
+    {
+        uint8_t dummy[64] = {};
+        FormRequest req;
+        req.source.data = dummy;
+        req.source.fmt = QuantFormat::IQ1_S;
+        req.source.rows = 1;
+        req.source.cols = 256;
+        req.role = TensorRole::Dense;
+        FormChoice ch;
+        Result rr = resolve_weight(*dev, req, ch);
+        check(rr.status == Status::Refused && ch.action == FormAction::Refuse, "IQ1_S resolve refused");
+    }
+    // Volta NVFP4_PLANES policy: default policy (allow_decode=true, allow_repack=false) refuses; explicit allow_repack
+    // selects Repack (which on this host-only device stops at the "needs a CUDA device" error before any CUDA call).
+    {
+        uint8_t dummy[64] = {};
+        FormRequest req;
+        req.source.data = dummy;
+        req.source.fmt = QuantFormat::NVFP4_PLANES;
+        req.source.rows = 128;
+        req.source.cols = 64;
+        req.source.bytes = static_cast<int64_t>(128 * 64 / 64 * 36);
+        req.role = TensorRole::Dense;
+        FormChoice ch;
+        Result rr = resolve_weight(*dev, req, ch);
+        check(rr.status == Status::Refused && ch.action == FormAction::Refuse,
+              "NVFP4_PLANES default policy refuses on Volta (needs repack)");
+        check(ch.reason.find("repack") != std::string::npos, "NVFP4_PLANES refusal explains repack requirement");
+        req.policy.allow_repack = true;
+        FormChoice ch2;
+        Result rr2 = resolve_weight(*dev, req, ch2);
+        check(rr2.status == Status::Error && rr2.message.find("CUDA device") != std::string::npos,
+              "NVFP4_PLANES allow_repack resolves Repack then demands a CUDA device for upload (host-only)");
+    }
+    // Host load-time repack callback (no CUDA): repack_weight -> shared T3 scalar reference -> Q8_0 host buffer.
+    {
+        uint8_t src[36] = {};
+        src[0] = 0x38;  // UE4M3 scale 0.5
+        src[4] = 0x21;  // low code 1 (doubled 1 * 0.5), high code 2 (doubled 2 * 0.5 = 1)
+        uint8_t dst[2 * 34] = {};
+        RepackArgs args;
+        args.source.data = src;
+        args.source.fmt = QuantFormat::NVFP4;
+        args.source.rows = 1;
+        args.source.cols = 64;
+        args.dst_fmt = QuantFormat::Q8_0;
+        args.dst = dst;
+        args.dst_bytes = sizeof(dst);
+        WeightPlan out;
+        args.out = &out;
+        Result rr = dev->ops().codec.repack_weight(*dev, args);
+        check(rr.ok(), "repack_weight host NVFP4->Q8_0 ok");
+        check(out.device_fmt == QuantFormat::Q8_0 && out.rows == 1 && out.cols == 64 && out.row_bytes == 68 &&
+                  out.source_fmt == QuantFormat::NVFP4,
+              "repack_weight plan fields Q8_0 68-row-bytes");
+        const float d0 = vol_fp16_to_f32(vol_rd16(dst));
+        check(d0 > 0.0f, "repacked Q8_0 block has a positive fp16 scale");
+    }
+    // repack_weight with dst == null allocates a host buffer through the shared codec and release_weight frees it
+    // (backend_tag == T3 kWeightTagRepack; no CUDA involved).
+    {
+        uint8_t src[36] = {};
+        src[0] = 0x38;
+        src[4] = 0x21;
+        RepackArgs args;
+        args.source.data = src;
+        args.source.fmt = QuantFormat::NVFP4;
+        args.source.rows = 1;
+        args.source.cols = 64;
+        args.dst_fmt = QuantFormat::Q8_0;
+        args.dst = nullptr;
+        WeightPlan out;
+        args.out = &out;
+        Result rr = dev->ops().codec.repack_weight(*dev, args);
+        check(rr.ok() && out.repacked != nullptr && out.data == out.repacked && out.repacked_bytes == 68,
+              "repack_weight allocates host buffer when dst is null");
+        dev->ops().codec.release_weight(*dev, out);
+        check(out.repacked == nullptr && out.data == nullptr, "release_weight frees T3 repack host buffer");
+    }
+    // Device-resident source cannot be repacked from host bytes.
+    {
+        uint8_t dummy[64] = {};
+        FormRequest req;
+        req.source.data = dummy;
+        req.source.flags = kWeightFlagDeviceResident;
+        req.source.fmt = QuantFormat::NVFP4_PLANES;
+        req.source.rows = 128;
+        req.source.cols = 64;
+        req.source.bytes = static_cast<int64_t>(128 * 64 / 64 * 36);
+        WeightPlan plan;
+        Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Refused, "device-resident source refused for Repack");
+    }
+    // Null data error without touching CUDA.
+    {
+        FormRequest req;
+        req.source.fmt = QuantFormat::Q8_0;
+        req.source.rows = 1;
+        req.source.cols = 32;
+        WeightPlan plan;
+        Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Native, plan);
+        check(rr.status == Status::Error, "resolve_weight null data error");
+    }
+}
+
+void test_prepare_stage_plan() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm70);
+    std::unique_ptr<Device> dev;
+    Result r = create_device(make_backend(), caps, dev);
+    check(r.ok() && dev != nullptr, "device for prepare tests");
+    if (dev == nullptr) return;
+
+    // Ffn plan with resident dummy weights.
+    FfnPlan ffn;
+    ffn.n_embd = 4;
+    ffn.n_ff = 8;
+    ffn.gate = fake_weight(8, 4);
+    ffn.up = fake_weight(8, 4);
+    ffn.down = fake_weight(4, 8);
+    ffn.ops = &dev->ops().ffn;
+    StagePlan sp;
+    sp.ffn = &ffn;
+    check(prepare_stage_plan(*dev, sp, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "ffn prepare ok");
+    check(ffn.backend_tag == 0, "ffn split backend_tag 0");
+
+    FfnPlan bad = ffn;
+    bad.down = fake_weight(8, 8);
+    StagePlan sp_bad;
+    sp_bad.ffn = &bad;
+    check(!prepare_stage_plan(*dev, sp_bad, CapturePolicy{}, Stream{}).ok(), "ffn wrong weight shape refused");
+
+    FfnPlan fused;
+    fused.n_embd = 4;
+    fused.n_ff = 8;
+    fused.gate_up = fake_weight(16, 4);
+    fused.down = fake_weight(4, 8);
+    fused.ops = &dev->ops().ffn;
+    StagePlan sp_fused;
+    sp_fused.ffn = &fused;
+    check(prepare_stage_plan(*dev, sp_fused, CapturePolicy{}, Stream{}).ok() && fused.backend_tag == 1,
+          "ffn fused gate_up prepare");
+
+    // Attention with gated q|gate rows.
+    AttentionPlan attn;
+    attn.shape.n_embd = 4;
+    attn.shape.n_head = 2;
+    attn.shape.n_kv = 1;
+    attn.shape.head_dim = 2;
+    attn.shape.gated_output = true;
+    attn.shape.rope.rot_dim = 2;
+    attn.shape.rope.theta = 10000.0f;
+    attn.q = fake_weight(8, 4);
+    attn.k = fake_weight(2, 4);
+    attn.v = fake_weight(2, 4);
+    attn.o = fake_weight(4, 4);
+    attn.ops = &dev->ops().attention;
+    StagePlan sp_a;
+    sp_a.attention = &attn;
+    check(prepare_stage_plan(*dev, sp_a, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
+          "attention prepare ok");
+    check((attn.flags & kAttentionQHasGate) != 0 && near(attn.shape.scale, 1.0f / std::sqrt(2.0f)),
+          "attention flags/scale resolved");
+    AttentionPlan attn_bad = attn;
+    attn_bad.q = fake_weight(4, 4);  // gated output requires 2x rows
+    StagePlan sp_ab;
+    sp_ab.attention = &attn_bad;
+    check(!prepare_stage_plan(*dev, sp_ab, CapturePolicy{}, Stream{}).ok(), "attention wrong q rows refused");
+
+    // Router
+    RouterPlan router;
+    router.n_embd = 4;
+    router.n_expert = 3;
+    router.top_k = 2;
+    router.router = fake_weight(3, 4);
+    router.ops = &dev->ops().router;
+    StagePlan sp_r;
+    sp_r.router = &router;
+    check(prepare_stage_plan(*dev, sp_r, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "router prepare ok");
+
+    // Head
+    HeadPlan head;
+    head.n_embd = 4;
+    head.n_vocab = 8;
+    head.weight = fake_weight(8, 4);
+    head.ops = &dev->ops().head;
+    StagePlan sp_h;
+    sp_h.head = &head;
+    check(prepare_stage_plan(*dev, sp_h, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "head prepare ok");
+
+    // Mixer GDN (channels 12 = (2*1 + 2)*2)
+    MixerPlan mix;
+    mix.shape.kind = MixerKind::Gdn;
+    mix.shape.n_embd = 4;
+    mix.shape.n_head = 2;
+    mix.shape.head_dim = 2;
+    mix.shape.conv_width = 4;
+    mix.shape.inner_size = 12;
+    mix.qkv = fake_weight(12, 4);
+    mix.z = fake_weight(4, 4);
+    mix.a = fake_weight(2, 4);
+    mix.b = fake_weight(2, 4);
+    mix.conv = fake_weight(12, 4);
+    mix.out = fake_weight(4, 4);
+    mix.ops = &dev->ops().mixer;
+    StagePlan sp_m;
+    sp_m.mixer = &mix;
+    check(prepare_stage_plan(*dev, sp_m, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "mixer prepare ok");
+    check(mix.state_bytes == (3 * 12 + 2 * 2 * 2) * 4, "mixer state size computed (176)");
+
+    // MoE with device-resident expert blobs
+    MoePlan moe;
+    moe.n_embd = 4;
+    moe.n_ff = 4;
+    moe.n_expert = 2;
+    moe.top_k = 1;
+    moe.router.n_embd = 4;
+    moe.router.n_expert = 2;
+    moe.router.top_k = 1;
+    moe.router.router = fake_weight(2, 4);
+    moe.router.ops = &dev->ops().router;
+    moe.experts.n_embd = 4;
+    moe.experts.n_ff = 4;
+    moe.experts.n_expert = 2;
+    moe.experts.top_k = 1;
+    moe.experts.gate_up = DummyView::make(8, 4, QuantFormat::F32);
+    moe.experts.gate_up_fmt = QuantFormat::F32;
+    moe.experts.gate_up_expert_stride = 8 * 16;
+    moe.experts.down = DummyView::make(4, 4, QuantFormat::F32);
+    moe.experts.down_fmt = QuantFormat::F32;
+    moe.experts.down_expert_stride = 4 * 16;
+    moe.experts.flags = kExpertLayerFlagDeviceResident;
+    moe.ops = &dev->ops().moe;
+    StagePlan sp_moe;
+    sp_moe.moe = &moe;
+    check(prepare_stage_plan(*dev, sp_moe, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
+          "moe prepare ok with resident expert blobs");
+    check((moe.backend_tag & kMoePlanPrepared) != 0, "moe prepared tag set");
+
+    // Unsupported expert format refused
+    MoePlan moe_bad = moe;
+    moe_bad.experts.gate_up.fmt = QuantFormat::IQ1_S;
+    StagePlan sp_mb;
+    sp_mb.moe = &moe_bad;
+    check(!prepare_stage_plan(*dev, sp_mb, CapturePolicy{}, Stream{}).ok(), "moe unsupported expert format refused");
+
+    // Unavailable op groups are refused clearly when a plan is populated for them (direct prepare call bypasses
+    // validate_stage_plan's OpInfo pre-check to exercise the backend's own refusal).
+    {
+        VerifyPlan vp;
+        StagePlan sp_v;
+        sp_v.verify = &vp;
+        Result pr = make_backend().prepare(*dev, sp_v, Stream{});
+        check(pr.status == Status::Refused && pr.message.find("unavailable") != std::string::npos,
+              "prepare refuses populated verify plan");
+        // Non-GDN mixer kind refused by prepare_mixer before weights are validated.
+        MixerPlan mamba;
+        mamba.shape.kind = MixerKind::Mamba;
+        mamba.shape.n_embd = 4;
+        mamba.shape.n_head = 1;
+        mamba.shape.head_dim = 2;
+        mamba.ops = &dev->ops().mixer;
+        StagePlan sp_mamba;
+        sp_mamba.mixer = &mamba;
+        Result mr = make_backend().prepare(*dev, sp_mamba, Stream{});
+        check(mr.status == Status::Refused && mr.message.find("only MixerKind::Gdn") != std::string::npos,
+              "prepare refuses non-GDN mixer kind");
+    }
+}
+
+void test_scratch_helpers_and_early_refusals() {
+    FfnPlan ffn;
+    ffn.n_embd = 4;
+    ffn.n_ff = 8;
+    check(ffn_scratch_bytes(ffn, 3) == 512, "ffn scratch exact 512 without norm");
+    ffn.norm_w = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    check(ffn_scratch_bytes(ffn, 3) == 768, "ffn scratch exact 768 with norm");
+
+    AttentionPlan attn;
+    attn.shape.n_embd = 4;
+    attn.shape.n_head = 2;
+    attn.shape.n_kv = 1;
+    attn.shape.head_dim = 2;
+    attn.shape.gated_output = true;
+    check(attention_scratch_bytes(attn, 2) == 1024, "attention scratch exact 1024");
+
+    RouterPlan router;
+    router.n_expert = 3;
+    check(router_scratch_bytes(router, 2) == 256, "router scratch exact 256");
+    MoePlan moe;
+    moe.n_embd = 4;
+    moe.n_ff = 4;
+    moe.n_expert = 3;
+    moe.top_k = 2;
+    check(moe_scratch_bytes(moe, 2) > 0, "moe scratch positive");
+    HeadPlan head;
+    head.n_embd = 4;
+    check(head_scratch_bytes(head, 3) == 0, "head scratch 0 without norm");
+    head.norm_w = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    check(head_scratch_bytes(head, 3) == 256, "head scratch 256 with norm");
+    SamplePlan sample;
+    sample.n_vocab = 10;
+    check(sample_scratch_bytes(sample, 3) == 256, "sample scratch 256");
+    MixerPlan mix;
+    mix.shape.kind = MixerKind::Gdn;
+    mix.shape.n_embd = 4;
+    mix.shape.n_head = 2;
+    mix.shape.head_dim = 2;
+    mix.shape.conv_width = 4;
+    mix.shape.inner_size = 12;
+    check(mixer_scratch_bytes(mix, 2) > 0, "mixer scratch positive");
+
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm70);
+    std::unique_ptr<Device> dev;
+    if (!create_device(make_backend(), caps, dev).ok()) return;
+
+    // Early refusal paths that return before any kernel launch (host-safe).
+    AttentionPlan attn_plan;
+    attn_plan.shape.n_embd = 4;
+    attn_plan.shape.n_head = 2;
+    attn_plan.shape.n_kv = 1;
+    attn_plan.shape.head_dim = 2;
+    attn_plan.q = fake_weight(4, 4);
+    attn_plan.k = fake_weight(2, 4);
+    attn_plan.v = fake_weight(2, 4);
+    attn_plan.o = fake_weight(4, 4);
+    attn_plan.ops = &dev->ops().attention;
+    AttentionDecodeArgs dargs;
+    uint32_t mask = 1;
+    dargs.tree_mask = &mask;
+    Result rr = dev->ops().attention.decode(*dev, attn_plan, dargs);
+    check(rr.status == Status::Refused, "attention tree_mask refused before launch");
+
+    // Unsupported KV format (FP8/NVFP4/K8V4 are not advertised on Volta) refused before any launch/scratch check.
+    {
+        AttentionDecodeArgs dargs2;
+        dargs2.x = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+        dargs2.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
+        dargs2.rows = 1;
+        dargs2.kv.format = KvFormat::FP8;
+        Result kr = dev->ops().attention.decode(*dev, attn_plan, dargs2);
+        check(kr.status == Status::Refused && kr.message.find("KV format") != std::string::npos,
+              "attention FP8 KV refused before launch");
+    }
+
+    SamplePlan splan;
+    splan.n_vocab = 8;
+    const char* grammar_entry = "root";
+    const char* const* grammar = &grammar_entry;
+    splan.grammar = grammar;
+    SampleArgs sargs;
+    sargs.logits = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    sargs.tokens = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(0x1000));
+    sargs.rows = 1;
+    Result sr = dev->ops().sample.draw(*dev, splan, sargs);
+    check(sr.status == Status::Refused, "sample grammar refused before launch");
+
+    // Unprepared Ffn weights rejected by the stage op before launch.
+    FfnPlan ffn2;
+    ffn2.n_embd = 4;
+    ffn2.n_ff = 8;
+    ffn2.gate = fake_weight(8, 4);
+    ffn2.up = fake_weight(8, 4);
+    ffn2.down = fake_weight(4, 8);
+    ffn2.gate.backend_tag = 0;
+    ffn2.up.backend_tag = 0;
+    ffn2.down.backend_tag = 0;
+    FfnDecodeArgs fargs;
+    fargs.x = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x1000));
+    fargs.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
+    fargs.rows = 1;
+    Result fr = dev->ops().ffn.decode(*dev, ffn2, fargs);
+    check(fr.status == Status::Error, "ffn decode rejects non-device-resident weights");
+}
+
+void test_quant_math() {
+    // E4M3 exhaustive / spot checks
+    check(vol_e4m3_to_f32(0x00) == 0.0f, "E4M3 +0");
+    check(vol_e4m3_to_f32(0x80) == 0.0f, "E4M3 -0");
+    check(near(vol_e4m3_to_f32(0x38), 1.0f), "E4M3 0x38 == 1.0");
+    check(near(vol_e4m3_to_f32(0xB8), -1.0f), "E4M3 0xB8 == -1.0");
+    check(near(vol_e4m3_to_f32(0x7E), 448.0f), "E4M3 max 448");
+    check(near(vol_e4m3_to_f32(0x7C), 384.0f), "E4M3 0x7C == 384");
+    check(near(vol_e4m3_to_f32(0x01), 1.0f / 512.0f), "E4M3 min subnormal");
+    check(vol_e4m3_to_f32(0x7F) == 0.0f && vol_e4m3_to_f32(0xFF) == 0.0f, "E4M3 NaN -> 0");
+    check(near(vol_ue4m3_to_f32_half(0x38), 0.5f), "UE4M3 half 0x38 == 0.5");
+    check(vol_ue4m3_to_f32_half(0x7F) == 0.0f, "UE4M3 0x7F -> 0");
+    check(vol_ue4m3_to_f32_half(0xB8) == vol_ue4m3_to_f32_half(0x38), "UE4M3 ignores sign bit");
+
+    // E2M1 values and exact fp16 bit patterns
+    const float e2m1_expected[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    for (int c = 0; c < 16; ++c) {
+        const float want = e2m1_expected[c & 7] * ((c & 8) ? -1.0f : 1.0f);
+        check(vol_e2m1_to_f32(static_cast<uint8_t>(c)) == want, "E2M1 value table");
+        check(vol_e2m1_doubled(static_cast<uint8_t>(c)) == want * 2.0f, "E2M1 doubled table");
+        check(vol_fp16_to_f32(vol_e2m1_f16_bits(static_cast<uint8_t>(c))) == want, "E2M1 fp16 bits exact");
+    }
+    check(vol_fp16_to_f32(0x0000) == 0.0f && vol_fp16_to_f32(0x3C00) == 1.0f &&
+              vol_fp16_to_f32(0xBC00) == -1.0f && vol_fp16_to_f32(0x7C00) == INFINITY,
+          "fp16 decode basics");
+    check(near(vol_fp16_to_f32(0x0001), 5.9604644775390625e-08f), "fp16 min subnormal");
+    check(near(vol_e8m0_half(128), 1.0f), "e8m0 half 128 == 1.0");
+    check(near(vol_ue8m0_to_f32(128), 2.0f), "ue8m0 128 == 2.0");
+    check(vol_ue8m0_to_f32(0xFF) == 0.0f, "ue8m0 0xFF -> 0");
+    check(near(vol_bf16_to_f32(0x3F80), 1.0f), "bf16 0x3F80 == 1.0");
+    check(vol_f32_to_bf16(1.0f) == 0x3F80, "f32->bf16 1.0");
+
+    // block geometry mirrors T0 quant_block_geometry
+    const QuantFormat fmts[] = {
+        QuantFormat::F32,    QuantFormat::F16,    QuantFormat::BF16,   QuantFormat::I8,     QuantFormat::F8_E4M3,
+        QuantFormat::Q4_0,   QuantFormat::Q4_1,   QuantFormat::Q5_0,   QuantFormat::Q5_1,   QuantFormat::Q8_0,
+        QuantFormat::Q8_1,   QuantFormat::Q2_0,   QuantFormat::Q2_K,   QuantFormat::Q3_K,   QuantFormat::Q4_K,
+        QuantFormat::Q5_K,   QuantFormat::Q6_K,   QuantFormat::Q8_K,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS,
+        QuantFormat::NVFP4,  QuantFormat::MXFP4,  QuantFormat::MXFP8,
+    };
+    for (QuantFormat f : fmts) {
+        int te = 0, tb = 0;
+        const bool tok = quant_block_geometry(f, te, tb);
+        int ae = 0, ab = 0;
+        const bool aok = vol_format_geometry(f, ae, ab);
+        check(tok && aok && te == ae && tb == ab, "amp geometry matches T0 quant_block_geometry");
+        check(vol_format_row_bytes(f, 256) > 0, "row bytes positive");
+    }
+
+    // Q8_0 block: d=0.5, q[0]=1, q[31]=-2
+    {
+        uint8_t blk[34] = {};
+        put16(blk, f16_bits(0.5f));
+        blk[2] = 1;
+        blk[2 + 31] = static_cast<uint8_t>(static_cast<int8_t>(-2));
+        check(near(vol_decode_elem(QuantFormat::Q8_0, blk, 0), 0.5f), "Q8_0 decode 0");
+        check(near(vol_decode_elem(QuantFormat::Q8_0, blk, 31), -1.0f), "Q8_0 decode 31");
+        float row[64];
+        uint8_t two[68] = {};
+        std::memcpy(two, blk, 34);
+        std::memcpy(two + 34, blk, 34);
+        vol_dequant_row(QuantFormat::Q8_0, two, 64, 1.0f, 2.0f, row);
+        check(near(row[0], 1.0f) && near(row[31], -2.0f) && near(row[32], 1.0f), "Q8_0 row decode with global scale");
+    }
+    // Q4_0: d=1, byte0=0x0F -> low 15 (=>7), high -8? high nibble 0 => -8
+    {
+        uint8_t blk[18] = {};
+        put16(blk, f16_bits(1.0f));
+        blk[2] = 0x0F;
+        check(near(vol_decode_elem(QuantFormat::Q4_0, blk, 0), 7.0f), "Q4_0 low nibble");
+        check(near(vol_decode_elem(QuantFormat::Q4_0, blk, 16), -8.0f), "Q4_0 high nibble");
+    }
+    // Q4_1: d=0.5,m=1, byte0=0x32 -> low2 => 2, high3 => 2.5
+    {
+        uint8_t blk[20] = {};
+        put16(blk, f16_bits(0.5f));
+        put16(blk + 2, f16_bits(1.0f) - 0);  // m=1.0 (set below explicitly)
+        // m should be 1.0 encoded at blk+2; f16_bits(1.0)=0x3C00
+        put16(blk + 2, f16_bits(1.0f));
+        blk[4] = 0x32;
+        check(near(vol_decode_elem(QuantFormat::Q4_1, blk, 0), 2.0f), "Q4_1 low");
+        check(near(vol_decode_elem(QuantFormat::Q4_1, blk, 16), 2.5f), "Q4_1 high");
+    }
+    // Q5_0: d=1, qh bit16 = 1, top nibble 0 -> element16 = (0 | 16) -16 = 0; element0 = -16
+    {
+        uint8_t blk[22] = {};
+        put16(blk, f16_bits(1.0f));
+        put32(blk + 2, 1u << 16);
+        check(near(vol_decode_elem(QuantFormat::Q5_0, blk, 0), -16.0f), "Q5_0 elem0");
+        check(near(vol_decode_elem(QuantFormat::Q5_0, blk, 16), 0.0f), "Q5_0 elem16 high bit");
+    }
+    // Q5_1: d=1,m=0.5, qh bit16=1 -> element16 = 16*1+0.5
+    {
+        uint8_t blk[24] = {};
+        put16(blk, f16_bits(1.0f));
+        put16(blk + 2, f16_bits(0.5f));
+        put32(blk + 4, 1u << 16);
+        check(near(vol_decode_elem(QuantFormat::Q5_1, blk, 16), 16.5f), "Q5_1 elem16");
+    }
+    // Q2_0: d=1, codes per byte 0,1,2,3 (LSB first) -> -1,0,1,2
+    {
+        uint8_t blk[18] = {};
+        put16(blk, f16_bits(1.0f));
+        blk[2] = 0xE4;  // 0b11_10_01_00
+        check(near(vol_decode_elem(QuantFormat::Q2_0, blk, 0), -1.0f) &&
+                  near(vol_decode_elem(QuantFormat::Q2_0, blk, 1), 0.0f) &&
+                  near(vol_decode_elem(QuantFormat::Q2_0, blk, 2), 1.0f) &&
+                  near(vol_decode_elem(QuantFormat::Q2_0, blk, 3), 2.0f),
+              "Q2_0 codes -1/0/1/2");
+    }
+    // Q2_K: d=1, dmin=0, scales[0]=2 -> group0 dl=2; qs[0]=1 -> code1 => 2
+    {
+        uint8_t blk[84] = {};
+        put16(blk + 80, f16_bits(1.0f));
+        blk[0] = 2;
+        blk[16] = 1;
+        check(near(vol_decode_elem(QuantFormat::Q2_K, blk, 0), 2.0f), "Q2_K elem0");
+        // scale[1] = 3 -> group1 (idx16) dl=3, code from qs[16] low bits (byte 16 of qs = blk[32])
+        blk[1] = 3;
+        blk[32] = 1;
+        check(near(vol_decode_elem(QuantFormat::Q2_K, blk, 16), 3.0f), "Q2_K group1");
+    }
+    // Q4_K: d=1, dmin=0; scales[0]=1 (sc), scales[4]=0 (m); qs[0]=0x75 -> low5=5, high7=7 but high uses
+    // scales j=1 -> scales[1]&63; set scales[1]=3 => high val=3*7=21.
+    {
+        uint8_t blk[144] = {};
+        put16(blk, f16_bits(1.0f));
+        put16(blk + 2, 0);
+        blk[4] = 1;  // scales[0] -> j=0 d
+        blk[5] = 3;  // scales[1] -> j=1 d
+        blk[8] = 0;  // scales[4] -> j=0 m
+        blk[9] = 0;  // scales[5] -> j=1 m
+        blk[16] = 0x75;
+        check(near(vol_decode_elem(QuantFormat::Q4_K, blk, 0), 5.0f), "Q4_K low group0");
+        check(near(vol_decode_elem(QuantFormat::Q4_K, blk, 32), 21.0f), "Q4_K high group1");
+    }
+    // Q5_K: same scale layout, qh at 16 has bit 0 -> low gets +16 => (5+16)=21; high uses u2=2 -> bit absent
+    {
+        uint8_t blk[176] = {};
+        put16(blk, f16_bits(1.0f));
+        put16(blk + 2, 0);
+        blk[4] = 1;
+        blk[5] = 3;
+        blk[8] = 0;
+        blk[9] = 0;
+        blk[16] = 1;  // qh[0] = 1 -> u1 (low g64=0) high bit set
+        blk[48] = 0x75;
+        check(near(vol_decode_elem(QuantFormat::Q5_K, blk, 0), 21.0f), "Q5_K low group0 +16");
+        check(near(vol_decode_elem(QuantFormat::Q5_K, blk, 32), 21.0f), "Q5_K high group1");
+    }
+    // Q6_K: d=1 at 208, ql[0]=1 -> q1 = 1-32 = -31, scales[0]=1 -> -31; ql[0] high nibble 0 -> q3=-32,
+    // scale index is+4 = 4 -> scales[4]=2 -> -64.
+    {
+        uint8_t blk[210] = {};
+        put16(blk + 208, f16_bits(1.0f));
+        blk[0] = 0x01;
+        blk[192 + 0] = 1;
+        blk[192 + 4] = 2;
+        check(near(vol_decode_elem(QuantFormat::Q6_K, blk, 0), -31.0f), "Q6_K q1");
+        check(near(vol_decode_elem(QuantFormat::Q6_K, blk, 64), -64.0f), "Q6_K q3");
+    }
+    // Q3_K: one element with clean packed scales: use all-zero scales -> packed zero -> sc = 0-32 = -32? aux from
+    // zeros stays zeros -> scale = 0 - 32 = -32. hmask bit missing => -4, code=0 -> code - (-?) formula:
+    // val = d*(sc-32)*(code - (hbit?0:4)) with sc=0 => -32 * (0 - 4) = 128 at d=1.
+    {
+        uint8_t blk[110] = {};
+        put16(blk + 108, f16_bits(1.0f));
+        // hmask[0]=0 => hbit=4; q=0 => 0 - 4 = -4; scale = 0 - 32 = -32; product 128
+        // Wait: code - hbit = 0 - 4 = -4, * -32 = 128.
+        check(near(vol_decode_elem(QuantFormat::Q3_K, blk, 0), 128.0f), "Q3_K synthetic zeros");
+    }
+    // IQ4_NL: d=1; qs[0]=0x91 -> low code1=-127, high code9=13
+    {
+        uint8_t blk[18] = {};
+        put16(blk, f16_bits(1.0f));
+        blk[2] = 0x90;
+        check(near(vol_decode_elem(QuantFormat::IQ4_NL, blk, 0), -127.0f), "IQ4_NL low");
+        check(near(vol_decode_elem(QuantFormat::IQ4_NL, blk, 16), 13.0f), "IQ4_NL high");
+    }
+    // IQ4_XS: d=1; scales_l[0]=33 -> ls=33 -> factor 1; qs[0]=0x91 -> low1=-127, high9=13
+    {
+        uint8_t blk[136] = {};
+        put16(blk, f16_bits(1.0f));
+        put16(blk + 2, 2);  // scales_h low 2 bits = 2 -> (2<<4)|1 = 33
+        blk[4] = 1;         // scales_l low nibble = 1 -> ls = 33 -> factor 1
+        blk[8] = 0x90;
+        check(near(vol_decode_elem(QuantFormat::IQ4_XS, blk, 0), -127.0f), "IQ4_XS low");
+        check(near(vol_decode_elem(QuantFormat::IQ4_XS, blk, 16), 13.0f), "IQ4_XS high");
+    }
+    // NVFP4: scale byte 0x38 -> half 0.5; qs[0]=0x21 -> low doubled1=1*0.5, high doubled2=2*0.5=1
+    {
+        uint8_t blk[36] = {};
+        blk[0] = 0x38;
+        blk[4] = 0x21;
+        check(near(vol_decode_elem(QuantFormat::NVFP4, blk, 0), 0.5f), "NVFP4 low");
+        check(near(vol_decode_elem(QuantFormat::NVFP4, blk, 8), 1.0f), "NVFP4 high");
+    }
+    // MXFP4: e=128 -> half 1.0; qs[0]=0x21 -> low 1, high 2
+    {
+        uint8_t blk[17] = {};
+        blk[0] = 128;
+        blk[1] = 0x21;
+        check(near(vol_decode_elem(QuantFormat::MXFP4, blk, 0), 1.0f), "MXFP4 low");
+        check(near(vol_decode_elem(QuantFormat::MXFP4, blk, 16), 2.0f), "MXFP4 high");
+    }
+    // MXFP8: scale 128 -> 2.0; code 0x38 -> 1.0 => 2.0
+    {
+        uint8_t blk[132] = {};
+        blk[0] = 128;
+        blk[4] = 0x38;
+        check(near(vol_decode_elem(QuantFormat::MXFP8, blk, 0), 2.0f), "MXFP8 elem0");
+    }
+    // element formats
+    {
+        uint8_t f32b[4];
+        put32(f32b, 0x40490FDBu);
+        check(near(vol_decode_elem(QuantFormat::F32, f32b, 0), 3.14159274f), "F32 decode");
+        uint8_t f16b[2];
+        put16(f16b, f16_bits(1.0f));
+        check(vol_decode_elem(QuantFormat::F16, f16b, 0) == 1.0f, "F16 decode");
+        uint8_t bf[2];
+        put16(bf, 0x3F80);
+        check(vol_decode_elem(QuantFormat::BF16, bf, 0) == 1.0f, "BF16 decode");
+        uint8_t i8 = static_cast<uint8_t>(-5);
+        check(vol_decode_elem(QuantFormat::I8, &i8, 0) == -5.0f, "I8 decode");
+        uint8_t e4 = 0x38;
+        check(vol_decode_elem(QuantFormat::F8_E4M3, &e4, 0) == 1.0f, "F8_E4M3 decode");
+    }
+    // routing helper
+    {
+        float logits[4] = {1.0f, 3.0f, 2.0f, 0.0f};
+        float work[4];
+        int32_t ids[2];
+        float w[2];
+        vol_route_topk(logits, 4, 2, RouterScore::Softmax, true, 1.0f, 0.0f, work, ids, w);
+        check(ids[0] == 1 && ids[1] == 2, "route top2 ids");
+        check(near(w[0] + w[1], 1.0f, 1e-6f) && w[0] > w[1], "route normalized weights");
+        float logits_tie[3] = {1.0f, 1.0f, 1.0f};
+        vol_route_topk(logits_tie, 3, 1, RouterScore::Softmax, false, 2.0f, 0.0f, work, ids, w);
+        check(ids[0] == 0, "route tie picks lowest index");
+        check(near(w[0], 2.0f / 3.0f, 1e-6f), "route routed_scale applied");
+    }
+    // rope helper: rot_dim=4, theta=10000 -> pair0 angle = pos, pair1 freq = 10000^(-0.5)=0.01
+    {
+        RopeDesc rope;
+        rope.rot_dim = 4;
+        rope.theta = 10000.0f;
+        float c0, s0, c1, s1;
+        vol_rope_cos_sin(rope, 0, 4, 1.0f, c0, s0);
+        check(near(c0, std::cos(1.0f), 1e-5f) && near(s0, std::sin(1.0f), 1e-5f), "rope pair0 angle");
+        vol_rope_cos_sin(rope, 1, 4, 1.0f, c1, s1);
+        check(near(c1, std::cos(0.01f), 1e-5f) && near(s1, std::sin(0.01f), 1e-5f), "rope pair1 freq");
+        rope.scaling = RopeDesc::Scaling::Linear;
+        rope.scale = 2.0f;
+        vol_rope_cos_sin(rope, 0, 4, 4.0f, c0, s0);
+        check(near(c0, std::cos(2.0f), 1e-5f), "rope linear scale pos/scale");
+    }
+    check(std::fabs(vol_activation(ActivationKind::SwiGLU, 1.0f, 2.0f, 0.0f) - 2.0f / (1.0f + std::exp(-1.0f))) <
+              1e-5f,
+          "SwiGLU activation");
+    check(near(vol_activation(ActivationKind::SwiGLU, 100.0f, 5.0f, 2.0f),
+               std::min(100.0f, 2.0f) * 0.0f + (2.0f / (1.0f + std::exp(-2.0f))) * 2.0f),
+          "SwiGLU clamp caps gate and clamps up");
+}
+
+void test_cpu_expert() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm70);
+    std::unique_ptr<Device> dev;
+    if (!create_device(make_backend(), caps, dev).ok()) {
+        check(false, "device for cpu expert test");
+        return;
+    }
+    CpuBridge bridge;
+    Result r = CpuBridge::open(*dev, bridge);
+    check(r.ok() && bridge.available(), "CpuBridge opens on Volta backend");
+
+    // Tiny F32 experts: n_embd=2, n_ff=2, n_expert=2, top_k=1.
+    // Expert 0 gate_up rows: [1,0], [0,1], [1,1], [2,0]; down rows: [1,0], [0,1].
+    const int n_embd = 2, n_ff = 2, n_expert = 2;
+    float gate_up[n_expert * 4 * 2] = {};
+    float down[n_expert * 2 * 2] = {};
+    // expert 0 (gate rows then up rows)
+    gate_up[0 * 8 + 0 * 2 + 0] = 1.0f;
+    gate_up[0 * 8 + 1 * 2 + 1] = 1.0f;
+    gate_up[0 * 8 + 2 * 2 + 0] = 1.0f;
+    gate_up[0 * 8 + 2 * 2 + 1] = 1.0f;
+    gate_up[0 * 8 + 3 * 2 + 1] = 2.0f;
+    down[0 * 4 + 0 * 2 + 0] = 1.0f;
+    down[0 * 4 + 1 * 2 + 1] = 1.0f;
+    // expert 1: zero weights (output 0)
+
+    CpuExpertPlan plan;
+    plan.n_embd = n_embd;
+    plan.n_ff = n_ff;
+    plan.n_expert = n_expert;
+    plan.gate_up_fmt = QuantFormat::F32;
+    plan.down_fmt = QuantFormat::F32;
+    plan.gate_up_weights = gate_up;
+    plan.down_weights = down;
+    plan.gate_up_expert_stride = 4 * 2 * sizeof(float);
+    plan.down_expert_stride = 2 * 2 * sizeof(float);
+
+    float x[2 * 2] = {1.0f, 0.0f, 0.0f, 1.0f};
+    float out[2 * 2] = {9.0f, 9.0f, 9.0f, 9.0f};
+    int32_t ids[2] = {0, 0};
+    float weights[2] = {0.5f, 1.0f};
+    CpuExpertArgs args;
+    args.plan = &plan;
+    args.x = x;
+    args.out = out;
+    args.rows = 2;
+    args.ids = ids;
+    args.weights = weights;
+    args.top_k = 1;
+    args.n_threads = 1;
+    Result dr = bridge.decode(args);
+    check(dr.ok(), "cpu expert decode ok");
+    const float silu1 = 1.0f / (1.0f + std::exp(-1.0f));
+    // row0: gate = [1*1, 0] -> [1,0]; up = [1,1] (row2 [1,1] dot [1,0]=1, row3 [2,0] dot=2) wait up rows:
+    // up row f=0 is gate_up row 2 ([1,1]) -> dot x=[1,0] => 1; up row f=1 is row3 ([2,0]) -> 2.
+    // ff0 = silu(1)*1; ff1 = silu(0)*2 = 0. down row0 -> ff0; row1 -> ff1 = 0.
+    check(near(out[0], 0.5f * silu1, 1e-5f) && near(out[1], 0.0f, 1e-5f), "cpu expert row0 output");
+    // row1 x=[0,1]: gate [0,1], up [1,2] -> ff0=silu(0)*1=0, ff1=silu(1)*2 -> down0=0, down1=ff1.
+    check(near(out[2], 0.0f, 1e-5f) && near(out[3], 2.0f * silu1, 1e-5f), "cpu expert row1 output");
+
+    // prompt path identical, and expert range filter (expert_count=1 excluding expert 0? start=1 skips expert 0)
+    float out2[4] = {};
+    CpuExpertArgs args2 = args;
+    args2.out = out2;
+    args2.expert_start = 1;
+    args2.expert_count = 1;
+    check(bridge.prompt(args2).ok(), "cpu expert prompt ok");
+    check(near(out2[0], 0.0f) && near(out2[1], 0.0f) && near(out2[2], 0.0f) && near(out2[3], 0.0f),
+          "cpu expert range filter skips out-of-range expert");
+
+    // Q8_0 cpu expert decode path: one block per row with d=1.0 and codes 1/-1 etc. Build simple 1x? Need n_embd
+    // multiple of 32 for Q8_0; use n_embd=32, n_ff=1, one expert, all weight rows [1,0,...] (Q8_0 block d=1, q[0]=1).
+    {
+        const int E = 32;
+        const int F = 1;
+        uint8_t gu_q8[(2 * F) * 34] = {};
+        uint8_t dn_q8[E * 34] = {};
+        for (int r = 0; r < 2 * F; ++r) {
+            put16(gu_q8 + r * 34, f16_bits(1.0f));
+            gu_q8[r * 34 + 2] = 1;
+        }
+        for (int r = 0; r < E; ++r) {
+            put16(dn_q8 + r * 34, f16_bits(1.0f));
+            dn_q8[r * 34 + 2] = 1;  // down row r picks ff[0]
+        }
+        CpuExpertPlan qp;
+        qp.n_embd = E;
+        qp.n_ff = F;
+        qp.n_expert = 1;
+        qp.gate_up_fmt = QuantFormat::Q8_0;
+        qp.down_fmt = QuantFormat::Q8_0;
+        qp.gate_up_weights = gu_q8;
+        qp.down_weights = dn_q8;
+        qp.gate_up_expert_stride = 2 * 34;
+        qp.down_expert_stride = E * 34;
+        float qx[E] = {};
+        qx[0] = 2.0f;  // dot row0 [1,0..] = 2 -> gate=2, up=2 -> silu(2)*2
+        float qout[E] = {};
+        int32_t qid[1] = {0};
+        float qw[1] = {1.0f};
+        CpuExpertArgs qa;
+        qa.plan = &qp;
+        qa.x = qx;
+        qa.out = qout;
+        qa.rows = 1;
+        qa.ids = qid;
+        qa.weights = qw;
+        qa.top_k = 1;
+        qa.n_threads = 1;
+        check(bridge.decode(qa).ok(), "cpu expert Q8_0 decode ok");
+        const float want = (2.0f / (1.0f + std::exp(-2.0f))) * 2.0f;  // silu(2)*2
+        check(near(qout[0], want, 1e-5f), "cpu expert Q8_0 output value");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_backend_registration();
+    test_runtime_gating();
+    test_op_table_metadata();
+    test_codec_queries_and_refusals();
+    test_prepare_stage_plan();
+    test_scratch_helpers_and_early_refusals();
+    test_quant_math();
+    test_cpu_expert();
+    if (fails == 0) {
+        std::printf("PASS: volta host tests\n");
+        return 0;
+    }
+    std::printf("FAILED: %d volta host checks\n", fails);
+    return 1;
+}
