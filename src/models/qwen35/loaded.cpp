@@ -5,6 +5,11 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+// INFERRUM-BEGIN: backend device attachment for the dense stage-op path (T5)
+#include "basalt/backend/cuda/probe.hpp"
+#include "basalt/backend/device.hpp"
+#include "dense/backend_plan.hpp"
+// INFERRUM-END
 
 namespace basalt::models::qwen35 {
 
@@ -139,6 +144,9 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
+    // INFERRUM-BEGIN: backend devices are closed after the model (plans/ops pointers) is gone (T5)
+    owned_backends_.clear();
+    // INFERRUM-END
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
         cudaFree(b.base);
@@ -232,6 +240,45 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     plan_file_ = plan_.file(path);
+    // INFERRUM-BEGIN: attach/open the backend device for the dense stage-op path (T5).  Upstream profile (=!oldgpu)
+    // never opens one; the migrated path is single-card only until mixed-device splits are verified.  The dense
+    // builder applies the compatibility checks and falls back to the upstream dense kernels (or errors in force mode).
+#if defined(BASALT_INFERRUM_OLDGPU)
+    {
+        const auto mode = dense::backend_detail::backend_mode_from_env();
+        if (mode != dense::backend_detail::BackendMode::Off) {
+            if (req.gpus.cards.size() != 1) {
+                if (mode == dense::backend_detail::BackendMode::Force) {
+                    err = "qwen35: INFERRUM_DENSE_BACKEND=force needs a single GPU; multi-card dense models are not migrated yet";
+                    return false;
+                }
+                basalt::log::info("basalt qwen35", "backend stage-op path unavailable (multi-card run); using the upstream dense kernels");
+            } else {
+                backend::Device* dev = req.gpus.cards[0].backend_device;
+                std::string why;
+                if (dev == nullptr) {
+                    std::unique_ptr<backend::Device> opened;
+                    const backend::Result r = backend::cuda::open_cuda_device(req.gpus.cards[0].device, opened, &why);
+                    if (r.ok() && opened != nullptr) {
+                        dev = opened.get();
+                        owned_backends_.push_back(std::move(opened));
+                    } else if (why.empty()) {
+                        why = r.message.empty() ? "backend device could not be opened" : r.message;
+                    }
+                }
+                if (dev != nullptr) {
+                    o.backend_devices.push_back(dev);
+                } else if (mode == dense::backend_detail::BackendMode::Force) {
+                    err = "qwen35: INFERRUM_DENSE_BACKEND=force: " + why;
+                    return false;
+                } else {
+                    basalt::log::info("basalt qwen35", "backend stage-op path unavailable (%s); using the upstream dense kernels", why.c_str());
+                }
+            }
+        }
+    }
+#endif
+    // INFERRUM-END
     if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;

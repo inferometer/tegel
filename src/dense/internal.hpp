@@ -3,6 +3,9 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+// INFERRUM-BEGIN: backend stage-op plan storage (T5)
+#include "backend_plan.hpp"
+// INFERRUM-END
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -226,6 +229,10 @@ public:
     int split_dev = -1;
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
+    // INFERRUM-BEGIN: backend stage-op plans (T5); null = upstream dense path
+    std::unique_ptr<backend_detail::ModelPlans> backend;
+    bool backend_active() const { return backend != nullptr; }
+    // INFERRUM-END
     ~Model();
     bool ensure_chunk(std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
