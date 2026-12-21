@@ -187,31 +187,118 @@ Compatibility guards were also syntax-checked with both toolkits:
   (`-fsyntax-only`).
 - `src/models/qwen4exp/prefill/cpu_experts.cpp` (uses `copy_cpu_inputs`) with CUDA 12.9/g++-13.
 
-## Remaining full-build blockers (not T1; captured for later tasks)
+## Old-GPU full build (wave 3, agent-buildfix)
 
-Building `core`/`kernels`/`basalt` with the legacy multi-arch list currently stops on upstream
-sm_120/kernel assumptions, as expected before the old-GPU backend work:
+The full `basalt` executable links under the old-GPU profiles. The reference upstream/Blackwell
+profile (`INFERRUM_PROFILE=upstream`) is unchanged: every source substitution and arch override
+below is gated on `BASALT_INFERRUM_OLDGPU`.
 
-1. `src/core/region_copy.cu`: `region_copy_kernel(Batch, unsigned char*, bool)` passes a 6160-byte
-   `Batch` by value; nvcc reports `Formal parameter space overflowed (6160 bytes required, max
-   4096 bytes allowed)` for the pre-sm_75 arches (kernel parameter limit 4096 bytes). Shared
-   host/core device code needs the batch descriptor moved off parameter space (or authored
-   per-arch). Owner: T2/T4/T5 pattern; affects everything linking `core`.
-2. `src/kernels/cuda/iq_kernels.cu`: fails on sm_60/61 (and will need guards on sm_75/86):
-   `include/basalt/kernels/dp4a.hpp` uses `__nanosleep` (sm_70+) unguarded and
-   `iq_kernels_vecdot.cuh` uses `__dp4a` (sm_61, not sm_60) unguarded. Per-arch backend kernels
-   must use arch traits/guards.
-3. Blackwell/TMA prompt targets (`cmake/cpu_prefill_libs.cmake` currently assigns
-   `CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A}`, now the old-GPU list): `prefill_fp8`
-   (`src/prefill/fp8_gemm.cu`) and `prefill_q8` (`src/prefill/q8_gemm.cu`) fail in ptxas with
-   `mbarrier.init requires sm_80+`, `cluster scope requires sm_90+`, `.op_restrict`/TMA etc.
-   These files and `kernels_tile`/`window_gemm`/`prefill_fp4`/`prefill_mxfp8`/`prefill_i8` are
-   donor/Blackwell implementations; T4/T6/T7 must replace/stub them behind the backend boundary
-   and exclude sm120-only code from old-GPU builds (the `BASALT_CUDA_ARCH_A` assignment still
-   makes them configure, so a full `basalt` build must not compile them as-is).
-4. `prefill_fp8`/`prefill_q8`/`window_gemm`/`prefill_fp4`/`prefill_mxfp8`/`prefill_i8` and
-   model targets currently compile for all profile arches; only the host/CPU and backend scaffold
-   paths are green in T1. `kernels_tile`'s `moe_tile.cu` itself compiled for the legacy list.
-5. Full upstream `basalt`/models still carry compile-time single-CC checks (`cuda_cc.hpp`,
-   `gpu_select.cpp`, `device.cu`, model gates); T2 owns migrating those to backend capability
-   checks. In old-GPU profiles `BASALT_CUDA_CC` is intentionally not defined to a single value.
+### Blocker fixes
+
+- **`src/core/region_copy.cu`**: `Batch` is a by-value kernel parameter; 256 regions were 6160
+  bytes, above the 4096-byte pre-sm_70 parameter limit. `kLaunchRegions` is now 160 (8 + 160×24 =
+  3848 bytes; `static_assert` guards both `Batch` and `SpanBatch`). Packing offsets and gather /
+  scatter semantics are unchanged; a checkpoint of ~290 regions runs as 2 launches (upstream's
+  `kLaunchSpans = 64` already uses the same parameter-space batching style). Verified
+  `region_copy.cu` and the whole `core` library compile for sm_60/61/70/72/75/80/86 with CUDA 12.9
+  (and sm_60/75/86 directly).
+- **`include/basalt/kernels/dp4a.hpp`**: `DP4A` uses `__dp4a` on sm_61+ and a scalar signed
+  4×int8 multiply-accumulate on sm_60; `spin_pause()` uses `__nanosleep(100)` on sm_70+ and a
+  compiler barrier below. `mxfp4_cpasync.cuh` and `mxfp4_down_sparse.cuh` (included by
+  `iq_kernels.cu`) fall back to synchronous shared-memory copies when `cp.async` is unavailable
+  (< sm_80). `iq_kernels.cu` compiles for sm_60/61/70/72/75/80/86 with CUDA 12.9.
+- **`cp.async.bulk.prefetch` (sm_90+)** falls back to ordinary `prefetch.global.L2` hints below
+  sm_90 via `include/basalt/kernels/prefetch.hpp` (`native_bf16.cu`, qwen4exp
+  `verify_kernels_gdn.cuh` / `attn_chain_kernel.cuh` / `hc_fused_prims.cuh`, inkling2
+  `glue.cu`/`ops.cu`).
+- **`src/kernels/cuda/dense_ops_rows.cuh`**: `gdn_gating_proj_kernel` has a cluster-free
+  `GP_S = 1` path under `BASALT_INFERRUM_OLDGPU` (no `__cluster_dims__` / `cg::this_cluster`);
+  same K order and arithmetic, deterministic.
+- **Stubbed Blackwell/TMA/cluster prompt and model targets** (`src/oldgpu/stubs/`, selected in
+  CMake only for old-GPU profiles; original sources are kept unchanged for upstream builds):
+  - prompt GEMM targets: `prefill_fp8` (`prefill_fp8_stub.cu`), `prefill_q8`
+    (`prefill_q8_stub.cu`), `prefill_fp4` (`prefill_fp4_stub.cu`), `prefill_mxfp8`
+    (`prefill_mxfp8_stub.cu`), `prefill_i8` (`prefill_i8_stub.cu`), `fp8_tma`
+    (`fp8_tma_stub.cu`), `window_gemm` (`window_gemm_stub.cu`). Host size/formula helpers
+    (`act_bytes`, `plane_bytes`, `a4_bytes`, `k_chunk`, mxfp8 `*_fits`→false, …) are kept;
+    launches log an explicit "unavailable in an old-GPU build" error and exit instead of silently
+    launching a missing kernel. `window_gemm::workspace_need` reports 0.
+  - `kernels`: `gdn_window_stub.cu` (`dec_gdn_rec_supported` false; `dec_gdn_rec*` refuse),
+    `gdn_prompt_stub.cu` (`gdn_prompt_supported` false; `gdn_work_bytes` exact; recurrence
+    refuses). `gdn_commit.cu` remains the real implementation.
+  - `qwen4exp`: `qwen4exp_prompt_attn_stub.cu` (replaces `qsa_prompt_attn.cu`,
+    `qsa_dec_attn.cu`, `qsa_prompt_union.cu`; capability queries return false, launches refuse),
+    `qwen4exp_peer_tiles_stub.cu` (null tile kernels; `dec_moe_peer_tile_ok()` sees null and
+    returns false), `qwen4exp_hc_fp8_mix_stub.cu` (`hc_fp8_mix_has` false), and the fused
+    hyper-connection read (`qwen4exp_hc_fused_stub.cu` + `qwen4exp_hc_fused_a3b_stub.cu`;
+    `hc8_enabled`/`hc8_only`/`hc_fused_supported` false, `hc8_register` nullptr so model loading
+    keeps BF16 matrices and callers take the `fused_gr` BF16 fallback). `hc8_gr.cu` and
+    `mid_chain.cu` have small guarded old-GPU branches returning false/refusing;
+    `qwen4exp/prefill/kernels_body_entry.inc` refuses the sm_89+ FP8 `gr_up_mix_f8` /
+    `hc_read_f8` prompt forms so no FP8 MMA is emitted. `qwen4exp_kernel_stack.hpp` generation
+    tolerates the host-only stub archives (`cmake/check_kernel_stack.cmake` skips archives with no
+    kernels; still requires at least one kernel archive).
+  - `museglimmer`: `museglimmer_stq_mxfp8_stub.cu` (`prepare_device` no-op, MXFP8 calls throw),
+    default prompt mode is `Fp16` under old-GPU (`stq_prompt.cu`) and `attn_prompt.cu` is a
+    refusing stub (TMA/mbarrier).
+  - `mistral5`: `sdsa.cu` old-GPU branch refuses (Blackwell FP8 block-scaled MMA); `ops.cu`
+    builds the mbarrier/TMA `gdp_scan_prompt_kernel` only for upstream profiles and the old-GPU
+    entry throws; `streams.cu` excludes the cluster `step_kernel` and uses the cluster-free
+    `step_rows_kernel<false>` path.
+  - `inkling2`: the cluster `attn_fused_kernel` is excluded under old-GPU; `attention_window`
+    uses the existing split decode attention path.
+  - `deepseek41`: `index_key_kernel` has a cluster-free fallback with the same launch geometry and
+    reduction order; MXFP4 tensor-core indexer kernels are excluded and the `Fp8` indexer path
+    refuses on old-GPU (the Fp16 indexer path remains).
+- **CMake arch policy**: `cmake/oldgpu.cmake` derives `INFERRUM_UPSTREAM_CUDA_ARCHS` (the profile's
+  sm_80/86 subset); `cmake/backend_targets.cmake` applies it through a deferred function to
+  upstream CUDA targets (shared kernels, prefill libs, model libs), while per-family backend
+  libraries, `core`, and `inferrum_arch_probe` keep the full profile arch list
+  (`INFERRUM_KEEP_PROFILE_ARCHS`). Upstream/Blackwell single-CC builds are untouched.
+
+### Verified builds and host tests
+
+- **Full executable, modern profile (default arches sm_75/80/86)** (`CUDA 13.0.88`, system
+  g++ 15.2, `-DINFERRUM_PROFILE=modern -DBUILD_TESTING=ON -DBASALT_PYTHON_ENV=OFF`):
+  `ninja basalt` builds all 11 model libraries and links `bin/basalt` (v0.10.0, 260 MB).
+  `qwen4exp_kernel_stack.hpp` is generated (1248-byte stack limit).
+  `bin/basalt --version` and `--list-flags` pass; `check_arch_coverage.py --profile modern`
+  reports `ELF: sm_75,sm_80,sm_86; OK (modern)`. The same tree also links with the narrowed
+  `-DCMAKE_CUDA_ARCHITECTURES=86-real` configure (147 MB binary, 1248-byte stack limit) and
+  passes `--arches 86` coverage.
+- **Host tests** (same build): 13/13 pass (`backend_backend_{caps,codec,ext,plan,registry}_test`,
+  `backend_host_gating_test`, `doctor_test`, `platform_compiler_test`, `spec_tests`,
+  `spec_draft_vocab_test`, `spec_draft_ctx_test`, `program_header_tests`,
+  `kernels_header_tests`), plus `version_flag_test`, `list_flags_test`, 10 `qwen4exp_*_test` host
+  tests, `tokenizer_test`, `flag_rules_test`, `vision_preprocess_test`; `inkling2_tokenizer_test`
+  skips (needs external vocab/pack files).
+- **Legacy toolchain check** (`CUDA 12.9.86`, local g++-13, `-DINFERRUM_PROFILE=legacy`):
+  `core` builds with cubins for sm_60/61/70/72/75/80/86; `region_copy.cu` and `iq_kernels.cu` also
+  verified directly for sm_60 (and region_copy for sm_75/sm_86).
+- **Legacy profile (`CUDA 12.9.86`, local g++-13, default arches `sm_60;61;70;72;75;80;86`)**:
+  configure succeeds; `core` builds with cubins for every legacy arch (verified with
+  `cuobjdump --list-elf`); `region_copy.cu` and `iq_kernels.cu` compile directly for sm_60 (and
+  region_copy for sm_75/sm_86); legacy stubs (`prefill_i8`, `fp8_tma`) and `kernels_tile` compile
+  under the legacy toolchain. The full all-model legacy link was attempted (`ninja -C build-legacy
+  basalt`) and reached 122/711 targets with no compile errors before being stopped to hand off
+  the session; it had not finished linking when this report was written.
+
+### Compromises / known gaps (old-GPU profile)
+
+- Upstream CUDA targets are compiled for the sm_80/86 subset of the profile (`core` carries sm_60..
+  86 for the runtime core; per-family backend libs carry their own archs). On sm_60/61/70/72/75 an
+  old-GPU model path that calls an upstream kernel direct will get a CUDA "no kernel image"
+  error unless routed through a backend/T5/T6/T7 path; no such kernel is silently stubbed without
+  an explicit refusal in the callers listed above.
+- The old-GPU full binary links, but model prompt/decode execution for the Blackwell-heavy models
+  is not yet ported: stubbed prompt GEMMs, `window_gemm`, GDN/QSA/hyper-connection kernels and
+  TMA attention paths refuse at runtime with a clear message. This is a build-unblock deliverable;
+  real old-GPU inference needs T5/T6/T7 backend wiring and GPU parity runs (C3/C13/C15).
+- `region_copy.cu` chooses smaller launch batches rather than a device-buffer descriptor: this
+  avoids adding stream-ordering / capture lifetime hazards to the checkpoint copy path; ~290
+  regions still take only 2 launches.
+- `fused_gr`/dense BF16 fallbacks run on sm_80/86 where upstream code supports them; on Pascal
+  (`sm_60/61`) `fused_gr` uses BF16 MMA (sm_80+), so Pascal inference still requires T7's backend.
+- The old-GPU profile still compiles upstream CUDA targets for the sm_80/86 subset while the
+  runtime `core` covers every profile arch; full old-card runtime support depends on T5/T6/T7
+  backend migration and GPU parity runs.

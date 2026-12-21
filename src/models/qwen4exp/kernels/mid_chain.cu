@@ -1,3 +1,38 @@
+#if defined(BASALT_INFERRUM_OLDGPU)
+// INFERRUM-BEGIN: old-GPU profiles: mid_chain includes the TMA/cluster hc_fused/gdn_window sources; refusing stub
+#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/log.hpp"
+#include <cstdlib>
+namespace basalt::kernels {
+#if defined(MID_VARIANT) && MID_VARIANT == 2
+void mid_chain_init_a3b_tp2() {}
+void mid_chain_ready_a3b_tp2(int, int, int, int, bool) {}
+bool mid_chain_supported_a3b_tp2(const MidChainArgs&) { return false; }
+void mid_chain_a3b_tp2(const MidChainArgs&, void*) {
+    basalt::log::error("basalt", "mid_chain_a3b_tp2 is unavailable in an old-GPU build (needs sm_90 TMA/mbarrier)");
+    std::exit(1);
+}
+#elif defined(MID_VARIANT)
+void mid_chain_init_a3b() {}
+void mid_chain_ready_a3b(int, int, int, int, bool) {}
+bool mid_chain_supported_a3b(const MidChainArgs&) { return false; }
+void mid_chain_a3b(const MidChainArgs&, void*) {
+    basalt::log::error("basalt", "mid_chain_a3b is unavailable in an old-GPU build (needs sm_90 TMA/mbarrier)");
+    std::exit(1);
+}
+#else
+void mid_chain_init() {}
+void mid_chain_ready(int, int, int, int, bool) {}
+bool mid_chain_supported(const MidChainArgs&) { return false; }
+int mid_chain_ring_slots(int, int, int) { return 2; }
+bool mid_chain_out_exact(int, const void*, int, int) { return false; }
+void mid_chain(const MidChainArgs&, void*) {
+    basalt::log::error("basalt", "mid_chain is unavailable in an old-GPU build (needs sm_90 TMA/mbarrier)");
+    std::exit(1);
+}
+#endif
+}  // namespace basalt::kernels
+#else
 // src/models/qwen4exp/kernels/mid_chain.cu - see include/basalt/models/qwen4exp/kernels/mid_chain.hpp.
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
@@ -833,3 +868,5 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 }
 
 }  // namespace basalt::kernels
+
+#endif  // BASALT_INFERRUM_OLDGPU

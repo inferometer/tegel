@@ -28,7 +28,13 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
+// INFERRUM-BEGIN: old-GPU profiles default to the FP16 prompt path (MXFP8 mxf8f6f4 MMA is Blackwell-only)
+#if defined(BASALT_INFERRUM_OLDGPU)
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Fp16)};
+#else
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+#endif
+// INFERRUM-END
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 

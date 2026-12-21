@@ -6,6 +6,7 @@ if(NOT INPUTS)
 endif()
 
 set(maximum 0)
+set(found_kernels FALSE)
 foreach(input IN LISTS INPUTS)
   execute_process(
     COMMAND "${CUOBJDUMP}" -res-usage "${input}"
@@ -16,9 +17,12 @@ foreach(input IN LISTS INPUTS)
     message(FATAL_ERROR "cuobjdump failed for ${input}: ${result} ${diagnostic}")
   endif()
   string(REGEX MATCHALL "STACK:[ \t]*[0-9]+" frames "${usage}")
+  # INFERRUM-BEGIN: old-GPU profile stub archives carry host-only objects with no kernels; skip them
   if(NOT frames)
-    message(FATAL_ERROR "No kernel stack sizes in ${input}")
+    continue()
   endif()
+  # INFERRUM-END
+  set(found_kernels TRUE)
   foreach(frame IN LISTS frames)
     string(REGEX REPLACE "^STACK:[ \t]*" "" bytes "${frame}")
     if(bytes GREATER maximum)
@@ -26,6 +30,9 @@ foreach(input IN LISTS INPUTS)
     endif()
   endforeach()
 endforeach()
+if(NOT found_kernels)
+  message(FATAL_ERROR "No kernel stack sizes in any input archive")
+endif()
 
 if(DEFINED OUTPUT)
   math(EXPR limit "((${maximum} + 15) / 16) * 16")

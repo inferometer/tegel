@@ -259,6 +259,20 @@ function(basalt_oldgpu_target_arch)
   # Upstream target properties that request BASALT_CUDA_ARCH_A get the profile's arch list.
   # (Targets containing Blackwell-only instructions are ported/stubbed/disabled by later tasks.)
   set(BASALT_CUDA_ARCH_A "${CMAKE_CUDA_ARCHITECTURES}" PARENT_SCOPE)
+  # INFERRUM-BEGIN: upstream CUDA targets compile for the Ampere subset (upstream code assumes sm_80
+  # tensor-core/cp.async paths; the per-family backend libs keep the full profile arch list, and T6/T7
+  # port the remaining shared kernels). Targets such as inferrum_arch_probe keep the full list.
+  set(_upstream_archs "")
+  foreach(_n IN LISTS _numbers)
+    if(_n STREQUAL "80" OR _n STREQUAL "86")
+      list(APPEND _upstream_archs "${_n}-real")
+    endif()
+  endforeach()
+  if(NOT _upstream_archs)
+    set(_upstream_archs "86-real")
+  endif()
+  set(INFERRUM_UPSTREAM_CUDA_ARCHS "${_upstream_archs}" CACHE INTERNAL "CUDA architectures for upstream targets in old-GPU profiles")
+  # INFERRUM-END
   add_compile_definitions(BASALT_INFERRUM_OLDGPU=1)
   if(_resolved STREQUAL "legacy")
     add_compile_definitions(BASALT_INFERRUM_PROFILE_LEGACY=1)

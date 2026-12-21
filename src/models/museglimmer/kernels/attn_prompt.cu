@@ -1,3 +1,13 @@
+#if defined(BASALT_INFERRUM_OLDGPU)
+// INFERRUM-BEGIN: old-GPU profiles: the TMA/mbarrier prompt attention is not built; refusing stub
+#include "basalt/models/museglimmer/kernels.hpp"
+#include <stdexcept>
+namespace basalt::models::museglimmer {
+void attn_prompt(const AttnPrompt&, int, void*) {
+    throw std::runtime_error("museglimmer attn_prompt is unavailable in an old-GPU build (needs sm_90 TMA/mbarrier)");
+}
+}  // namespace basalt::models::museglimmer
+#else
 // src/models/museglimmer/kernels/attn_prompt.cu - a prompt chunk's attention on the fp16 tensor cores, flash style, the
 // warps specialized: a producer stages each tile of keys and values with tensor copies (cp.async.bulk.tensor, a tile's
 // rows in a few copies) into a ring of stages, an mbarrier a stage full and one a stage free, and 7 consumer warps compute
@@ -494,3 +504,5 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
 }
 
 }  // namespace basalt::models::museglimmer
+
+#endif  // BASALT_INFERRUM_OLDGPU

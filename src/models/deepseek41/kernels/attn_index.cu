@@ -241,6 +241,21 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (a.format == CacheFormat::Fp8)
+        throw std::runtime_error("deepseek41 Fp8 indexer is unavailable in an old-GPU build (needs sm_120a MXFP4 MMA)");
+    {
+        // INFERRUM-BEGIN: old-GPU profiles use the Fp16 index-score kernel
+        if (a.mode == IndexMode::Level2)
+            mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
+                                                        a.block_size, w.blk_ok);
+        dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
+        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+                                              a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
+                                              w.scores);
+        // INFERRUM-END
+    }
+#else
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
@@ -271,6 +286,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
                                               a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
                                               w.scores);
     }
+#endif
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
         dim3 g((n_blk + 127) / 128, n_tokens);
@@ -361,6 +377,20 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (a.format == CacheFormat::Fp8)
+        throw std::runtime_error("deepseek41 Fp8 indexer is unavailable in an old-GPU build (needs sm_120a MXFP4 MMA)");
+    // INFERRUM-BEGIN: old-GPU profiles use the Fp16 index-score kernel
+    if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
+                                                          a.block_size, w.blk_ok);
+    {
+        dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
+        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
+                                              a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
+                                              w_scale, w.scores);
+    }
+    // INFERRUM-END
+#else
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
@@ -379,6 +409,7 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                               a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
                                               w_scale, w.scores);
     }
+#endif
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
         dim3 g((n_blk + 127) / 128, n_tokens);
