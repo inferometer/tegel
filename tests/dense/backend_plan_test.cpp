@@ -10,7 +10,14 @@
 #include "basalt/backend/cuda/arch.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/plan.hpp"
+#include "basalt/models/qwen35/backend_ext.hpp"
 #include "backend/fake_backend.hpp"
+#include "backend/arch/ampere/ext_ampere.hpp"
+#include "backend/arch/turing/ext_turing.hpp"
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#include "backend/arch/pascal/ext_pascal.hpp"
+#include "backend/arch/volta/ext_volta.hpp"
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -23,12 +30,25 @@
 namespace basalt::backend::arch::ampere {
 const Backend& make_backend();
 }
+namespace basalt::backend::arch::turing {
+const Backend& make_backend();
+}
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+namespace basalt::backend::arch::pascal {
+const Backend& make_backend();
+}
+namespace basalt::backend::arch::volta {
+const Backend& make_backend();
+}
+#endif
 
 using namespace basalt;
 using namespace basalt::backend;
 using namespace basalt::dense;
 using namespace basalt::dense::backend_detail;
 namespace amp = basalt::backend::arch::ampere;
+
+int run_qwen35_host_parity_tests();
 
 namespace {
 
@@ -150,10 +170,10 @@ Options make_options() {
     return o;
 }
 
-Result test_ext_gdn_step(Device&, const MixerPlan&, const MixerArgs&) {
+Result test_ext_gdn_step(Device&, const MixerPlan&, const MixerArgs&, const dense::backend_ext::GdnArgs&) {
     return not_implemented("test extension stub");
 }
-Result test_ext_gdn_chunk(Device&, const MixerPlan&, const MixerArgs&) {
+Result test_ext_gdn_chunk(Device&, const MixerPlan&, const MixerArgs&, const dense::backend_ext::GdnArgs&) {
     return not_implemented("test extension stub");
 }
 dense::backend_ext::Ops g_ext_ops{};
@@ -561,11 +581,260 @@ void test_ampere_cpu_expert_real() {
           "ampere CPU expert output matches SwiGLU reference");
 }
 
+void test_qwen35_extension_registration() {
+    using namespace basalt::models::qwen35::backend_ext;
+    const Result rr = register_extensions();
+    check(rr.ok(), "register qwen35 dense extension in old-GPU backend registries");
+    if (!rr.ok()) std::printf("  register reason: %s\n", rr.message.c_str());
+    check(register_extensions().ok(), "repeated qwen35 extension registration is idempotent");
+    const dense::backend_ext::Ops* ops = extension_ops();
+    check(ops != nullptr && ops->gdn_step != nullptr && ops->gdn_chunk != nullptr &&
+              ops->embed_rows != nullptr && ops->rms_norm != nullptr && ops->add_rows != nullptr,
+          "qwen35 dense extension table callbacks populated");
+
+    auto check_registry = [&](const Backend& b, cuda::CudaArch arch, const char* label) {
+        DeviceCaps c = cuda::cuda_caps_for(arch);
+        c.device_index = -1;
+        std::unique_ptr<Device> dev;
+        const Result cr = create_device(b, c, dev);
+        check(cr.ok() && dev != nullptr, label);
+        if (!dev) return;
+        check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35", dense::backend_ext::kVersion) == ops,
+              "extension_for qwen35 v1 returns qwen35 table");
+        check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35moe", dense::backend_ext::kVersion) == ops,
+              "extension_for qwen35moe v1 returns qwen35 table");
+        check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35", dense::backend_ext::kVersion + 1) == nullptr,
+              "extension_for rejects wrong version");
+        check(extension_for<dense::backend_ext::Ops>(*dev, "other", dense::backend_ext::kVersion) == nullptr,
+              "extension_for rejects unknown arch");
+        check(has_extension(*dev, "qwen35", dense::backend_ext::kVersion), "has_extension qwen35 v1");
+    };
+    check_registry(amp::make_backend(), cuda::CudaArch::Sm86, "ampere sm86 extension registry device");
+    check_registry(backend::arch::turing::make_backend(), cuda::CudaArch::Sm75, "turing sm75 extension registry device");
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+    check_registry(backend::arch::pascal::make_backend(), cuda::CudaArch::Sm61, "pascal sm61 extension registry device");
+    check_registry(backend::arch::volta::make_backend(), cuda::CudaArch::Sm70, "volta sm70 extension registry device");
+#endif
+
+    // Host-safe refusal paths: invalid/empty calls must return an Error before any kernel launch / CUDA call.
+    std::unique_ptr<Device> dev;
+    check(create_device(amp::make_backend(), caps86(), dev).ok() && dev != nullptr, "device for extension guard tests");
+    if (dev) {
+        MixerPlan plan;
+        MixerArgs args;
+        dense::backend_ext::GdnArgs gdn;
+        check(!ops->gdn_step(*dev, plan, args, gdn).ok(), "extension gdn_step refuses empty plan before launch");
+        check(!ops->embed_rows(*dev, nullptr, nullptr, 1, 8, nullptr, Stream{}).ok(),
+              "extension embed_rows refuses null args before launch");
+        check(!ops->rms_norm(*dev, nullptr, nullptr, nullptr, 1, 8, 1e-6f, Stream{}).ok(),
+              "extension rms_norm refuses null args before launch");
+        check(ops->add_rows(*dev, nullptr, nullptr, 0, Stream{}).ok(), "extension add_rows zero count is a no-op");
+
+        // Host-safe Shape/format/scratch validation paths of gdn_step (returns before any kernel launch).
+        static float host_f32[1024];
+        plan = MixerPlan{};
+        args = MixerArgs{};
+        gdn = dense::backend_ext::GdnArgs{1e-6f};
+        plan.shape.kind = MixerKind::Gdn;
+        plan.shape.n_embd = 32;
+        plan.shape.n_head = 2;
+        plan.shape.head_dim = 16;
+        plan.shape.conv_width = 4;
+        plan.shape.state_size = 16;
+        plan.shape.inner_size = 64;
+        auto set_mat = [&](WeightPlan& m, int rows, int cols) {
+            m.source_fmt = QuantFormat::F32;
+            m.device_fmt = QuantFormat::F32;
+            m.data = host_f32;
+            m.rows = rows;
+            m.cols = cols;
+            m.row_bytes = static_cast<int64_t>(cols) * 4;
+        };
+        set_mat(plan.qkv, 64, 32);
+        set_mat(plan.z, 32, 32);
+        set_mat(plan.a, 2, 32);
+        set_mat(plan.b, 2, 32);
+        set_mat(plan.out, 32, 32);
+        set_mat(plan.conv, 64, 4);
+        plan.dt_bias = host_f32;
+        plan.a_log = host_f32;
+        plan.norm_w = host_f32;
+        plan.state_bytes = static_cast<int64_t>((16 * 2 * 16 + 64 * 3) * 4);
+        plan.flags = dense::backend_ext::kMixerFlagGdnGateSilu | dense::backend_ext::kMixerFlagGdnScaleDirect;
+        args.x = host_f32;
+        args.out = host_f32;
+        args.rows = 1;
+        args.state = host_f32;
+        args.scratch = {host_f32, 0};
+        Result vr = ops->gdn_step(*dev, plan, args, gdn);
+        check(!vr.ok() && contains(vr.message, "scratch too small"),
+              "extension gdn_step refuses too-small scratch before launch");
+        plan.conv.device_fmt = QuantFormat::Q4_0;
+        vr = ops->gdn_step(*dev, plan, args, gdn);
+        check(!vr.ok() && contains(vr.message, "conv weight format must be F32/F16/BF16"),
+              "extension gdn_step refuses unsupported conv format before launch");
+        plan.conv.device_fmt = QuantFormat::F32;
+        plan.qkv.rows = 63;
+        vr = ops->gdn_step(*dev, plan, args, gdn);
+        check(!vr.ok() && contains(vr.message, "qkv weight shape mismatch"),
+              "extension gdn_step refuses mismatched weight shape before launch");
+        plan.qkv.rows = 64;
+        plan.state_bytes = 16;
+        vr = ops->gdn_step(*dev, plan, args, gdn);
+        check(!vr.ok() && contains(vr.message, "state_bytes too small"),
+              "extension gdn_step refuses too-small state_bytes before launch");
+    }
+
+    // Auto planning must build on every enabled arch backend's device caps and prepare path, not only Ampere.
+    auto check_plan_for = [&](const Backend& backend, cuda::CudaArch arch, const char* label) {
+        const Geometry g = make_geometry();
+        const Weights w = make_weights(g);
+        Options o = make_options();
+        o.backend_allow_generic_mixer = false;
+        DeviceCaps c = cuda::cuda_caps_for(arch);
+        c.device_index = -1;
+        std::unique_ptr<Device> dev;
+        check(create_device(backend, c, dev).ok() && dev != nullptr, label);
+        if (!dev) return;
+        o.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(r.ok(), "auto extension plan builds on each enabled arch backend");
+        if (!r.ok()) {
+            std::printf("  reason (%s): %s\n", label, why.c_str());
+            return;
+        }
+        check(plans.ext == ops && plans.ext_gdn && !plans.gdn_needs_extension,
+              "arch plan holds registered qwen35 extension GDN ops");
+        bool mismatch = false;
+        for (const std::string& warn : plans.warnings)
+            if (contains(warn, "MixerOps") || contains(warn, "generic")) mismatch = true;
+        check(!mismatch, "arch extension plan has no generic GDN mismatch warning");
+    };
+    check_plan_for(backend::arch::turing::make_backend(), cuda::CudaArch::Sm75, "turing plan device");
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+    check_plan_for(backend::arch::pascal::make_backend(), cuda::CudaArch::Sm61, "pascal plan device");
+    check_plan_for(backend::arch::volta::make_backend(), cuda::CudaArch::Sm70, "volta plan device");
+#endif
+}
+
+void test_qwen35_registry_clear_and_force_paths() {
+    using namespace basalt::models::qwen35::backend_ext;
+    const Geometry g = make_geometry();
+    const Weights w = make_weights(g);
+    std::unique_ptr<Device> dev;
+    check(create_device(amp::make_backend(), caps86(), dev).ok() && dev != nullptr, "device for force/clear tests");
+    if (!dev) return;
+
+    // Force mode's generic-mixer permission must not displace a registered extension (extension preferred; no warning).
+    {
+        Options o = make_options();
+        o.backend_allow_generic_mixer = true;
+        o.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(r.ok() && plans.ext == extension_ops() && plans.ext_gdn && !plans.gdn_needs_extension,
+              "force permission keeps registered qwen35 extension active");
+        bool mismatch = false;
+        for (const std::string& warn : plans.warnings)
+            if (contains(warn, "MixerOps") || contains(warn, "generic")) mismatch = true;
+        check(!mismatch, "force with extension records no generic mismatch warning");
+    }
+
+    // Clear all old-GPU extension registries: strict auto refuses GDN mismatch; force/generic permission builds with
+    // the generic T4 mixer and records its warning.
+    backend::arch::ampere::clear_extension_registry();
+    backend::arch::turing::clear_extension_registry();
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+    backend::arch::pascal::clear_extension_registry();
+    backend::arch::volta::clear_extension_registry();
+#endif
+    {
+        Options strict = make_options();
+        strict.backend_allow_generic_mixer = false;
+        strict.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, strict, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "gdn_step"),
+              "cleared registry strict auto refuses with extension reason");
+    }
+    {
+        Options o = make_options();
+        o.backend_allow_generic_mixer = true;
+        o.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(r.ok() && plans.ext == nullptr && plans.gdn_needs_extension,
+              "cleared registry force/generic path still builds generic mixer");
+        if (r.ok()) {
+            bool warned = false;
+            for (const std::string& warn : plans.warnings)
+                if (contains(warn, "generic T4 MixerOps")) warned = true;
+            check(warned, "cleared registry generic path records mismatch warning");
+        } else {
+            std::printf("  reason: %s\n", why.c_str());
+        }
+    }
+    // Re-register so any later tests see the extension again (idempotent after clear).
+    check(register_extensions().ok(), "re-register qwen35 extension after clear");
+    {
+        Options strict = make_options();
+        strict.backend_allow_generic_mixer = false;
+        strict.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, strict, *dev, plans, &why);
+        check(r.ok() && plans.ext == extension_ops() && plans.ext_gdn,
+              "re-registered extension restores strict auto planning");
+    }
+}
+
+void test_ampere_plan_auto_extension() {
+    const Geometry g = make_geometry();
+    const Weights w = make_weights(g);
+    Options o = make_options();
+    o.backend_allow_generic_mixer = false;   // default auto strictness: extension must carry GDN
+    std::unique_ptr<Device> dev;
+    check(create_device(amp::make_backend(), caps86(), dev).ok() && dev != nullptr, "ampere device for auto extension plan");
+    if (!dev) return;
+    o.backend_devices = {dev.get()};
+    ModelPlans plans;
+    std::string why;
+    const Result r = build_model_plans(g, w, o, *dev, plans, &why);
+    check(r.ok(), "auto plan succeeds with registered qwen35 dense extension");
+    if (!r.ok()) {
+        std::printf("  reason: %s\n", why.c_str());
+        return;
+    }
+    check(plans.ext == basalt::models::qwen35::backend_ext::extension_ops(), "plan holds registered qwen35 extension table");
+    check(plans.ext_gdn && !plans.gdn_needs_extension, "plan reports extension GDN ops active");
+    bool mismatch_warning = false;
+    for (const std::string& warn : plans.warnings)
+        if (contains(warn, "MixerOps") || contains(warn, "generic")) mismatch_warning = true;
+    check(!mismatch_warning, "no generic GDN mismatch warning when extension is active");
+    const LayerPlans& l0 = plans.layers[0];
+    check((l0.mixer.flags & dense::backend_ext::kMixerFlagGdnGateSilu) != 0 &&
+              (l0.mixer.flags & dense::backend_ext::kMixerFlagGdnScaleDirect) != 0,
+          "extension plan records qwen35 SiLU/direct-scale conventions");
+    check(l0.mixer.state_bytes ==
+              static_cast<int64_t>((static_cast<uint64_t>(g.gdn_state) * g.gdn_v_heads * g.gdn_state +
+                                    static_cast<uint64_t>(g.conv_channels()) * 3) * 4),
+          "upstream-layout GDN state size validated by prepare");
+}
+
 }  // namespace
 
 int main() {
     test_env_and_sampler_rules();
-    test_ampere_plan_generic_mixer();
+    test_ampere_plan_generic_mixer();   // registry empty here: verifies auto fallback refusal before qwen35 registration
+    test_qwen35_extension_registration();
+    test_ampere_plan_auto_extension();
+    test_qwen35_registry_clear_and_force_paths();
+    fails += run_qwen35_host_parity_tests();
     test_ampere_extension_path();
     test_f8_and_refusals();
     test_prepare_capture_policy();

@@ -131,22 +131,26 @@ inline backend::Scratch backend_ffn_scratch_chunk(Model& m) {
     return {b.g, end > base ? static_cast<uint64_t>(end - base) : 0};
 }
 
+inline uint64_t backend_mixer_bytes(const Geometry& g, uint64_t rows) {
+    const auto a256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
+    const uint64_t c = static_cast<uint64_t>(g.conv_channels());
+    const uint64_t vd = static_cast<uint64_t>(g.value_width());
+    const uint64_t hv = static_cast<uint64_t>(g.gdn_v_heads);
+    return a256(rows * c * 4) + a256(rows * vd * 4) + 2 * a256(rows * hv * 4) + rows * vd * 4;
+}
+
 inline backend::Scratch backend_mixer_scratch_window(Model& m) {
     WindowScratch& b = m.ws;
-    if (b.rq == nullptr || b.gab == nullptr) return {};
-    const size_t hv = static_cast<size_t>(m.g.gdn_v_heads);
-    const auto* end = static_cast<const uint8_t*>(static_cast<const void*>(b.gab + 2 * static_cast<size_t>(m.rows) * hv));
-    const auto* base = static_cast<const uint8_t*>(static_cast<const void*>(b.rq));
-    return {b.rq, end > base ? static_cast<uint64_t>(end - base) : 0};
+    if (b.mixer_scratch == nullptr) return {};
+    return {b.mixer_scratch, backend_mixer_bytes(m.g, static_cast<uint64_t>(m.rows))};
 }
 
 inline backend::Scratch backend_mixer_scratch_chunk(Model& m) {
     ChunkScratch& b = m.cs;
-    if (b.qkv == nullptr || b.y == nullptr) return {};
-    const size_t vd = static_cast<size_t>(m.g.value_width());
-    const auto* end = static_cast<const uint8_t*>(static_cast<const void*>(b.y + static_cast<size_t>(m.chunk) * vd));
-    const auto* base = static_cast<const uint8_t*>(static_cast<const void*>(b.qkv));
-    return {b.qkv, end > base ? static_cast<uint64_t>(end - base) : 0};
+    if (b.qkv == nullptr) return {};
+    // model.cpp's chunk GDN region (b.qkv..b.y, phase-rewound) is laid out in the T4 mixer scratch order with 256-byte
+    // aligned sections; report the bytes it actually spans (for m.chunk rows, the upper bound of any chunk call).
+    return {b.qkv, backend_mixer_bytes(m.g, static_cast<uint64_t>(m.chunk))};
 }
 
 // ---- stage call helpers ----------------------------------------------------------------------------------------
@@ -155,8 +159,9 @@ inline backend::Result call_mixer(Model& m, const LayerPlans& lp, const backend:
     ModelPlans& plans = *m.backend;
     backend::Device& dev = *plans.device;
     if (plans.ext != nullptr) {
-        if (chunk && plans.ext->gdn_chunk != nullptr) return plans.ext->gdn_chunk(dev, lp.mixer, args);
-        if (!chunk && plans.ext->gdn_step != nullptr) return plans.ext->gdn_step(dev, lp.mixer, args);
+        const dense::backend_ext::GdnArgs gdn{m.g.eps};
+        if (chunk && plans.ext->gdn_chunk != nullptr) return plans.ext->gdn_chunk(dev, lp.mixer, args, gdn);
+        if (!chunk && plans.ext->gdn_step != nullptr) return plans.ext->gdn_step(dev, lp.mixer, args, gdn);
     }
     if (lp.mixer.ops == nullptr) return backend::not_implemented("dense backend: MixerPlan has no ops pointer");
     if (chunk) {

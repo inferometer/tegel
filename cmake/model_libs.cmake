@@ -464,10 +464,32 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
-add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp)
+# INFERRUM-BEGIN: T5 dense stage-op adapter links backend common + per-arch backend libs (resolve_weight/prepare/registries)
+inferrum_link_backends(dense)
+# INFERRUM-END
+add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp
+  # INFERRUM-BEGIN: qwen35 dense extension v1 (registration + host reference + portable CUDA kernels) (T5)
+  src/models/qwen35/backend_ext.cpp src/models/qwen35/backend_ext_kernels.cu
+  # INFERRUM-END
+)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
 if(BUILD_TESTING)
+  # INFERRUM-BEGIN: host-only dense backend plan/extension/dispatch-fallback tests (T5); old-GPU profiles only
+  # because the test links the profile's arch backend libraries and exercises their extension registries.
+  if(BASALT_INFERRUM_OLDGPU)
+  add_executable(dense_backend_plan_test tests/dense/backend_plan_test.cpp tests/dense/qwen35_host_parity_test.cpp
+    src/models/qwen35/backend_ext.cpp src/models/qwen35/backend_ext_kernels.cu)
+  target_include_directories(dense_backend_plan_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend)
+  target_link_libraries(dense_backend_plan_test PRIVATE warnings ${_gpu_runtime_target})
+  list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS dense_backend_plan_test)
+  basalt_cpu_test(NAME dense_backend_plan_test COMMAND dense_backend_plan_test)
+  endif()  # BASALT_INFERRUM_OLDGPU
+  # INFERRUM-END
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
   add_executable(qwen35_checkpoint_round_trip tests/models/qwen35/checkpoint_round_trip.cpp)
