@@ -20,6 +20,11 @@ Result weight_resident(const WeightPlan& w, const char* what) {
         return error(std::string("ampere ") + what +
                      ": weight is not device-resident (call codec resolve_weight or prepare_stage_plan first)");
     }
+    if (amp_format_uses_row_scales(fmt) && w.scales == nullptr &&
+        ((w.flags | w.backend_tag) & kWeightFlagUnitScale) == 0) {
+        return refused(std::string("ampere ") + what + ": " + quant_format_name(fmt) +
+                       " requires per-row scales (set kWeightFlagUnitScale for an explicit unit scale)");
+    }
     return {};
 }
 
@@ -414,6 +419,8 @@ Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut
         ra.routed_scale = p.router.routed_scale;
         ra.softcap = p.router.softcap;
         ra.bias = p.router.bias;
+        ra.route_flags = p.router.route_flags;
+        ra.status = router_io != nullptr ? router_io->status : nullptr;
         ra.x = x;
         ra.x_stride = p.n_embd;
         ra.logits = logits_ptr;
@@ -686,6 +693,8 @@ Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x
     ra.routed_scale = plan.routed_scale;
     ra.softcap = plan.softcap;
     ra.bias = plan.bias;
+    ra.route_flags = plan.route_flags;
+    ra.status = out.status;
     ra.x = x;
     ra.x_stride = plan.n_embd;
     ra.logits = logits;

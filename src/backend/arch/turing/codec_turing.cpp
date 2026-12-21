@@ -93,7 +93,7 @@ Result upload_view(Device& device, const WeightView& view, WeightPlan& plan, boo
                            "resolve from host or pass FP32 row scales");
         }
         plan.scales = view.scales;
-        plan.backend_tag = kWeightFlagDeviceResident;
+        plan.backend_tag = kWeightFlagDeviceResident | (view.flags & kWeightFlagUnitScale);
         if (view.scales != nullptr) {
             if (host_scale_is_per_row(view.fmt)) {
                 plan.backend_tag |= kWeightFlagHasRowScales;
@@ -158,7 +158,7 @@ Result upload_view(Device& device, const WeightView& view, WeightPlan& plan, boo
     plan.data = dev;
     plan.repacked = dev;
     plan.repacked_bytes = total;
-    plan.backend_tag = kWeightFlagUploaded | kWeightFlagDeviceResident;
+    plan.backend_tag = kWeightFlagUploaded | kWeightFlagDeviceResident | (view.flags & kWeightFlagUnitScale);
     if (scales_bytes > 0) {
         plan.scales = static_cast<uint8_t*>(dev) + data_aligned;
         plan.backend_tag |= row_scales ? kWeightFlagHasRowScales : kWeightFlagHasGlobalScale;
@@ -345,7 +345,7 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
     view.rows = plan.rows;
     view.cols = plan.cols;
     view.row_bytes = plan.row_bytes;
-    view.flags = plan.flags;
+    view.flags = plan.flags | (plan.backend_tag & kWeightFlagUnitScale);
     return upload_view(device, view, plan, false);
 }
 

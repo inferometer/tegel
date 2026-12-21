@@ -35,7 +35,7 @@ sm_80 + sm_86 cubins only in both profiles.
 |---|---|---|
 | `codec` | true / false (load-time `resolve_weight` allocates/uploads) | **Canonical Ampere codec path** (T3 `install_codec` is not installed on this table; T3 `profile.cpp` kept in lockstep — see below): truthful `supports_format`/`supports_kv` F32/F16/INT8, host upload resolve/prepare, release, repack not implemented here (use T3 `repack_to_host` + T4 upload); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM, optional q/k RMSNorm + RoPE, KV cache write/read (F32/F16/INT8 with shared per-64 fp16 INT8 scales; `pos_dev` + `cell0_dev`), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating (+ optional `out_gate_bias[head_dim]`), output projection; decode/prompt/batch |
-| `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale |
+| `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale; `RouterPlan.route_flags` bit 0 `kRouteBiasSelectionOnly` (selection-only bias: ids=top-k(score+bias), unbiased weights/logits; default preserves legacy bias-before-score), optional device `RouterOut.status` per row (`kRouterStatusDegenerate` + poisoned ids=-1/weights=0 on NaN/non-finite/fewer-than-k finite candidates) |
 | `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
 | `ffn` | true / true | optional pre-RMSNorm + gate/up/gate_up + activation + down + residual + optional BF16 output |
 | `mixer` | true / true | generic Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; `step`/`chunk` share the same per-row sequential kernels |
@@ -87,7 +87,9 @@ Ampere has **no FP4 or FP8 tensor cores** (`tensor_core_fp4 = false`, `tensor_co
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
 for I8/F8 row scales; host upload converts BF16/FP16 row scales to device FP32. Backend-private flags live in high
-bits (`kWeightFlag* = 1<<16..`, documented in `ampere.hpp`). `WeightView.flags & kWeightFlagDeviceResident` (bit 16)
+bits (`kWeightFlag* = 1<<16..`, documented in `ampere.hpp`; bit 20 `kWeightFlagUnitScale` is an explicit opt-in
+for unit row scales on I8/F8_E4M3 weights with null `scales`; `prepare`/stage ops refuse missing row scales
+otherwise). `WeightView.flags & kWeightFlagDeviceResident` (bit 16)
 means pointers are already device memory; otherwise `resolve_weight`/`prepare` uploads one device allocation
 (`plan.repacked`, freed by `release_weight`). `NVFP4`/block tensor scales are uploaded as a device FP32 scalar and
 applied by the generic GEMM/router paths.

@@ -29,12 +29,14 @@ struct RouterDev {
     float routed_scale;
     float softcap;
     const float* bias;
+    uint32_t route_flags;
     const float* x;
     int64_t x_stride;
     float* logits;
     float* scores_work;
     int32_t* ids;
     float* weights;
+    uint32_t* status;
     int rows;
 };
 
@@ -80,6 +82,7 @@ __global__ void __launch_bounds__(128) router_topk_kernel(RouterDev r) {
     const int lane = tid & 31;
     const float* xrow = r.x + static_cast<int64_t>(row) * r.x_stride;
     float* lrow = r.logits + static_cast<int64_t>(row) * r.n_expert;
+    const bool selection_only = (r.route_flags & kRouteBiasSelectionOnly) != 0;
 
     // 1) Logits: each warp computes experts e = warp, warp+4, ... with a warp dot.
     for (int64_t e = warp; e < r.n_expert; e += 4) {
@@ -95,7 +98,7 @@ __global__ void __launch_bounds__(128) router_topk_kernel(RouterDev r) {
                 else
                     v *= r.scales[0];
             }
-            if (r.bias != nullptr) v += r.bias[e];
+            if (!selection_only && r.bias != nullptr) v += r.bias[e];
             lrow[e] = v;
         }
     }
@@ -142,29 +145,80 @@ __global__ void __launch_bounds__(128) router_topk_kernel(RouterDev r) {
 
     // 3) Deterministic top-k selection (lowest index on ties), matching amp_route_topk.
     if (tid == 0) {
-        const float kNeg = -3.402823466e+38F;
         int32_t* idrow = r.ids + static_cast<int64_t>(row) * r.top_k;
         float* wrow_out = r.weights + static_cast<int64_t>(row) * r.top_k;
-        float sum = 0.0f;
-        for (int k = 0; k < r.top_k; ++k) {
-            int best = -1;
-            float best_v = kNeg;
-            for (int64_t e = 0; e < r.n_expert; ++e) {
-                if (work[e] > best_v) {
-                    best_v = work[e];
-                    best = static_cast<int>(e);
+        bool bad = (r.route_flags & ~kRouteBiasSelectionOnly) != 0;
+        // Reject any non-finite logit / score / bias / selection key before selecting (deterministic poison).
+        for (int64_t e = 0; e < r.n_expert; ++e) {
+            if (!amp_f32_finite(lrow[e]) || !amp_f32_finite(work[e])) bad = true;
+            float key;
+            if (!selection_only) {
+                key = work[e];
+            } else {
+                if (r.bias != nullptr && !amp_f32_finite(r.bias[e])) bad = true;
+                if (r.score == RouterScore::Softmax) {
+                    float v = lrow[e];
+                    if (r.softcap > 0.0f) v = r.softcap * tanhf(v / r.softcap);
+                    key = v + (r.bias != nullptr ? r.bias[e] : 0.0f);
+                } else {
+                    key = work[e] + (r.bias != nullptr ? r.bias[e] : 0.0f);
                 }
             }
-            if (best < 0) best = 0;
-            idrow[k] = best;
-            wrow_out[k] = best_v;
-            sum += best_v;
-            work[best] = kNeg;
+            if (!amp_f32_finite(key)) bad = true;
+        }
+        float sum = 0.0f;
+        if (!bad) {
+            for (int k = 0; k < r.top_k; ++k) {
+                int best = -1;
+                float best_v = 0.0f;
+                float best_w = 0.0f;
+                for (int64_t e = 0; e < r.n_expert; ++e) {
+                    bool taken = false;
+                    for (int j = 0; j < k; ++j)
+                        if (idrow[j] == static_cast<int32_t>(e)) {
+                            taken = true;
+                            break;
+                        }
+                    if (taken) continue;
+                    float key;
+                    if (!selection_only) {
+                        key = work[e];
+                    } else if (r.score == RouterScore::Softmax) {
+                        float v = lrow[e];
+                        if (r.softcap > 0.0f) v = r.softcap * tanhf(v / r.softcap);
+                        key = v + (r.bias != nullptr ? r.bias[e] : 0.0f);
+                    } else {
+                        key = work[e] + (r.bias != nullptr ? r.bias[e] : 0.0f);
+                    }
+                    if (!amp_f32_finite(key)) bad = true;
+                    if (best < 0 || key > best_v) {
+                        best_v = key;
+                        best = static_cast<int>(e);
+                        best_w = work[e];
+                    }
+                }
+                if (bad || best < 0 || !amp_f32_finite(best_w)) {
+                    bad = true;
+                    break;
+                }
+                idrow[k] = best;
+                wrow_out[k] = best_w;
+                sum += best_w;
+            }
+        }
+        if (bad || (r.normalize && !amp_f32_finite(sum))) {
+            for (int k = 0; k < r.top_k; ++k) {
+                idrow[k] = -1;
+                wrow_out[k] = 0.0f;
+            }
+            if (r.status != nullptr) r.status[row] = kRouterStatusDegenerate;
+            return;
         }
         if (r.normalize && sum > 0.0f) {
             for (int k = 0; k < r.top_k; ++k) wrow_out[k] /= sum;
         }
         for (int k = 0; k < r.top_k; ++k) wrow_out[k] *= r.routed_scale;
+        if (r.status != nullptr) r.status[row] = kRouterStatusOk;
     }
 }
 
@@ -260,7 +314,7 @@ __global__ void __launch_bounds__(256) moe_experts_kernel(MoeDev d) {
     }
 }
 
-ExpertMatDev make_expert_dev(const ExpertMatLaunch& m, int64_t in_dim) {
+ExpertMatDev make_expert_dev(const ExpertMatLaunch& m, int64_t in_dim, int64_t rows) {
     ExpertMatDev d{};
     d.data = static_cast<const uint8_t*>(m.data);
     d.fmt = m.fmt;
@@ -272,7 +326,7 @@ ExpertMatDev make_expert_dev(const ExpertMatLaunch& m, int64_t in_dim) {
     d.nblocks = d.element ? 0 : (in_dim + elems - 1) / elems;
     d.row_bytes = m.row_bytes > 0 ? m.row_bytes : amp_format_row_bytes(m.fmt, in_dim);
     d.expert_stride = m.expert_stride > 0 ? m.expert_stride
-                                          : d.row_bytes * (m.fmt != QuantFormat::Unknown ? 1 : 1);
+                                          : amp_expert_default_stride(d.row_bytes, rows);
     return d;
 }
 
@@ -284,6 +338,9 @@ Result launch_router(void* stream, const RouterLaunchArgs& a) {
     }
     if (a.rows <= 0 || a.n_embd <= 0 || a.n_expert <= 0 || a.top_k <= 0 || a.top_k > a.n_expert) {
         return error("ampere router: invalid geometry");
+    }
+    if ((a.route_flags & ~kRouteBiasSelectionOnly) != 0) {
+        return error("ampere router: unknown route_flags bits");
     }
     if (!amp_format_is_supported(a.fmt)) {
         return refused(std::string("ampere router: unsupported weight format ") + quant_format_name(a.fmt));
@@ -312,12 +369,14 @@ Result launch_router(void* stream, const RouterLaunchArgs& a) {
     r.routed_scale = a.routed_scale;
     r.softcap = a.softcap;
     r.bias = a.bias;
+    r.route_flags = a.route_flags;
     r.x = a.x;
     r.x_stride = a.x_stride > 0 ? a.x_stride : a.n_embd;
     r.logits = a.logits;
     r.scores_work = a.scores_work;
     r.ids = a.ids;
     r.weights = a.weights;
+    r.status = a.status;
     r.rows = a.rows;
     const size_t smem = a.scores_work != nullptr ? 0 : static_cast<size_t>(a.n_expert) * sizeof(float);
     if (smem > 48u * 1024u - 512u) return error("ampere router: shared scores exceed 48 KiB");
@@ -350,10 +409,16 @@ Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& a) {
     d.top_k = a.top_k;
     d.rows = a.rows;
     d.fused = a.fused_gate_up;
-    d.gate_up = make_expert_dev(a.gate_up, a.n_embd);
-    d.gate = make_expert_dev(a.gate, a.n_embd);
-    d.up = make_expert_dev(a.up, a.n_embd);
-    d.down = make_expert_dev(a.down, a.n_ff);
+    d.gate_up = make_expert_dev(a.gate_up, a.n_embd, 2 * static_cast<int64_t>(a.n_ff));
+    d.gate = make_expert_dev(a.gate, a.n_embd, a.n_ff);
+    d.up = make_expert_dev(a.up, a.n_embd, a.n_ff);
+    d.down = make_expert_dev(a.down, a.n_ff, a.n_embd);
+    if (a.fused_gate_up) {
+        if (d.gate_up.expert_stride <= 0) return error("ampere moe: fused gate_up expert stride unresolved");
+    } else if (d.gate.expert_stride <= 0 || d.up.expert_stride <= 0) {
+        return error("ampere moe: split gate/up expert stride unresolved");
+    }
+    if (d.down.expert_stride <= 0) return error("ampere moe: down expert stride unresolved");
     d.act = a.act;
     d.clamp = a.clamp;
     d.gate_softcap = a.gate_softcap;

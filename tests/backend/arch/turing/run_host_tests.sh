@@ -41,7 +41,20 @@ cxx="${CXX:-${cxx_default}}"
 if [[ ! -f "${build_dir}/build.ninja" ]]; then
   /usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" -G Ninja "${config[@]}"
 fi
-/usr/bin/cmake --build "${build_dir}" -j 4 --target basalt_backend_turing basalt_backend_ampere
+# Build every backend library listed in the generated registration include so registry.cpp's builtin table links
+# (legacy lists ampere/turing/pascal/volta; modern lists ampere/turing).
+mapfile -t families < <(sed -n 's/^BASALT_BUILT_BACKEND(\(.*\))$/\1/p' "${build_dir}/generated/builtin_backends.inc" 2>/dev/null || true)
+targets=()
+backend_libs=()
+for fam in "${families[@]}"; do
+  targets+=("basalt_backend_${fam}")
+  backend_libs+=("${build_dir}/libbasalt_backend_${fam}.a")
+done
+if [[ ${#targets[@]} -eq 0 ]]; then
+  echo "no builtin backend entries found in ${build_dir}/generated/builtin_backends.inc" >&2
+  exit 1
+fi
+/usr/bin/cmake --build "${build_dir}" -j 4 --target "${targets[@]}"
 
 # Verify basalt_backend_turing contains sm_75 cubins and nothing else (no sm_60/61/70/72/80/86 cubins).
 if command -v python3 >/dev/null 2>&1 && [[ -f "${cuda_root}/bin/cuobjdump" ]]; then
@@ -55,8 +68,7 @@ out="${build_dir}/turing_host_test"
   -I "${repo_dir}/include" -I "${repo_dir}/src" -I "${build_dir}/generated" \
   "${repo_dir}/tests/backend/arch/turing/turing_host_test.cpp" \
   -Wl,--start-group \
-  "${build_dir}/libbasalt_backend_turing.a" \
-  "${build_dir}/libbasalt_backend_ampere.a" \
+  "${backend_libs[@]}" \
   "${build_dir}/libbasalt_backend_common.a" \
   "${build_dir}/libplatform.a" \
   -Wl,--end-group \
