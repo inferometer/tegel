@@ -14,6 +14,8 @@
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/common/codec/codec.hpp"
 
+#include "../../../../tools/backend/codec_parity/iq_vectors.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +25,7 @@
 
 using namespace basalt::backend;
 using namespace basalt::backend::arch::ampere;
+namespace iqv = basalt::backend::codec::iq_parity_vectors;
 
 namespace {
 
@@ -311,8 +314,9 @@ void test_op_table_metadata() {
     check(ops.codec.info.available && ops.codec.supports_format != nullptr && ops.codec.supports_kv != nullptr &&
               ops.codec.resolve_weight != nullptr && ops.codec.quantize_act != nullptr &&
               ops.codec.dequantize_rows != nullptr && ops.codec.kv_encode != nullptr &&
-              ops.codec.kv_decode != nullptr && ops.codec.release_weight != nullptr && ops.codec.repack_weight == nullptr,
-          "codec callbacks wired");
+              ops.codec.kv_decode != nullptr && ops.codec.release_weight != nullptr &&
+              ops.codec.repack_weight != nullptr,
+          "codec callbacks wired (Ampere implements host load-time repack)");
     check(ops.attention.info.available && ops.attention.decode && ops.attention.prompt && ops.attention.batch,
           "attention callbacks wired");
     check(ops.router.info.available && ops.router.topk != nullptr, "router callback wired");
@@ -373,9 +377,20 @@ void test_codec_queries_and_refusals() {
         check(device_support_level(*dev, f, TensorRole::ExpertDown) == SupportLevel::Decode,
               "expert down Decode");
     }
-    const QuantFormat unsupported[] = {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS,
-                                       QuantFormat::IQ2_XS, QuantFormat::IQ3_S, QuantFormat::IQ3_XXS,
-                                       QuantFormat::EXL3_1, QuantFormat::EXL3R_1, QuantFormat::STQ_P1_N32,
+    const QuantFormat iq_repack_fmts[] = {QuantFormat::IQ1_S,  QuantFormat::IQ1_M,  QuantFormat::IQ2_XXS,
+                                          QuantFormat::IQ3_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,
+                                          QuantFormat::IQ3_S};
+    for (QuantFormat f : iq_repack_fmts) {
+        check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Repack,
+              "IQ format Repack (Dense)");
+        check(device_support_level(*dev, f, TensorRole::ExpertGateUp) == SupportLevel::Repack,
+              "IQ format Repack (ExpertGateUp)");
+        check(device_support_level(*dev, f, TensorRole::ExpertDown) == SupportLevel::Repack,
+              "IQ format Repack (ExpertDown)");
+        check(device_support_level(*dev, f, TensorRole::Norm) == SupportLevel::None, "IQ norm none");
+        check(device_support_level(*dev, f, TensorRole::Vision) == SupportLevel::None, "IQ vision none");
+    }
+    const QuantFormat unsupported[] = {QuantFormat::EXL3_1, QuantFormat::EXL3R_1, QuantFormat::STQ_P1_N32,
                                        QuantFormat::Q8P, QuantFormat::NVFP4_PLANES, QuantFormat::TQ1_0,
                                        QuantFormat::Q8_1, QuantFormat::Q8_K, QuantFormat::Unknown};
     for (QuantFormat f : unsupported) {
@@ -395,7 +410,8 @@ void test_codec_queries_and_refusals() {
               !device_supports_kv(*dev, KvFormat::K8V4) && !device_supports_kv(*dev, KvFormat::K8V5),
           "KV FP8/NVFP4/K8V4/K8V5 refused (matcher shared old-GPU policy)");
 
-    // Unsupported format refused by resolver before any allocation (host-safe).
+    // IQ repack policy: default policy refuses; explicit allow_repack selects Repack which on this host-only device
+    // stops at the CUDA-device upload guard before any CUDA call.
     {
         uint8_t dummy[64] = {};
         FormRequest req;
@@ -407,18 +423,36 @@ void test_codec_queries_and_refusals() {
         FormChoice ch;
         Result rr = resolve_weight(*dev, req, ch);
         check(rr.status == Status::Refused && ch.action == FormAction::Refuse, "IQ1_S resolve refused");
+        check(ch.reason.find("repack") != std::string::npos,
+              "IQ1_S refusal explains repack requirement");
+        req.policy.allow_repack = true;
+        FormChoice ch2;
+        Result rr2 = resolve_weight(*dev, req, ch2);
+        check(rr2.status == Status::Error && rr2.message.find("CUDA device") != std::string::npos,
+              "IQ1_S allow_repack resolves Repack then demands a CUDA device for upload (host-only)");
     }
-    // Repack action explicitly not implemented in this backend-local codec.
+    // Repack action selected directly goes through the same CUDA-device guard; device-resident/Norm source refused.
     {
         uint8_t dummy[64] = {};
         FormRequest req;
         req.source.data = dummy;
-        req.source.fmt = QuantFormat::Q8_0;
+        req.source.fmt = QuantFormat::IQ3_S;
         req.source.rows = 1;
-        req.source.cols = 32;
+        req.source.cols = 256;
+        req.role = TensorRole::ExpertGateUp;
         WeightPlan plan;
         Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
-        check(rr.status == Status::NotImplemented, "resolve_weight Repack NotImplemented");
+        check(rr.status == Status::Error && rr.message.find("CUDA device") != std::string::npos,
+              "resolve_weight Repack upload needs a CUDA device (host-only)");
+        req.source.flags = kWeightFlagDeviceResident;
+        rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Refused, "device-resident source refused for Repack");
+        req.source.flags = 0;
+        req.role = TensorRole::Norm;
+        rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Refused, "Norm role refused for Repack");
+        Result rr2 = dev->ops().codec.resolve_weight(*dev, req, FormAction::Refuse, plan);
+        check(rr2.status == Status::Refused, "resolve_weight Refuse action refused");
     }
     // Null data error without touching CUDA.
     {
@@ -429,6 +463,172 @@ void test_codec_queries_and_refusals() {
         WeightPlan plan;
         Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Native, plan);
         check(rr.status == Status::Error, "resolve_weight null data error");
+    }
+}
+
+void test_iq_scalar_repack_policy() {
+    struct IqCase {
+        const char* name;
+        QuantFormat fmt;
+        const uint8_t* block;
+        const uint32_t* bits;
+    };
+    const IqCase cases[] = {
+        {"IQ1_S", QuantFormat::IQ1_S, iqv::kIQ1SBlock, iqv::kIQ1SExpectedBits},
+        {"IQ1_M", QuantFormat::IQ1_M, iqv::kIQ1MBlock, iqv::kIQ1MExpectedBits},
+        {"IQ2_XXS", QuantFormat::IQ2_XXS, iqv::kIQ2XXSBlock, iqv::kIQ2XXSExpectedBits},
+        {"IQ2_XS", QuantFormat::IQ2_XS, iqv::kIQ2XSBlock, iqv::kIQ2XSExpectedBits},
+        {"IQ2_S", QuantFormat::IQ2_S, iqv::kIQ2SBlock, iqv::kIQ2SExpectedBits},
+        {"IQ3_XXS", QuantFormat::IQ3_XXS, iqv::kIQ3XXSBlock, iqv::kIQ3XXSExpectedBits},
+        {"IQ3_S", QuantFormat::IQ3_S, iqv::kIQ3SBlock, iqv::kIQ3SExpectedBits},
+    };
+
+    for (cuda::CudaArch arch : {cuda::CudaArch::Sm80, cuda::CudaArch::Sm86}) {
+        DeviceCaps caps = caps_for(arch);
+        std::unique_ptr<Device> dev;
+        Result r = create_device(make_backend(), caps, dev);
+        check(r.ok() && dev != nullptr, "device for IQ repack policy test");
+        if (dev == nullptr) continue;
+        const codec::CodecProfile profile = codec::profile_from_caps(caps);
+
+        // Truthful classification: every IQ format is Repack on non-Norm/non-Vision roles and None on Norm/Vision.
+        for (const IqCase& c : cases) {
+            for (TensorRole role : {TensorRole::Dense, TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                    TensorRole::Router, TensorRole::Head, TensorRole::Embedding,
+                                    TensorRole::SideTable}) {
+                check(device_support_level(*dev, c.fmt, role) == SupportLevel::Repack &&
+                          codec::support_level(profile, c.fmt, role) == SupportLevel::Repack,
+                      "Ampere IQ format Repack for all weight roles");
+                const codec::FormCapabilities fc = codec::form_capabilities(profile, c.fmt, role);
+                check(fc.level == SupportLevel::Repack && !fc.native && !fc.decode && fc.repack &&
+                          fc.repack_target == QuantFormat::Q8_0,
+                      "Ampere IQ FormCapabilities truthful Repack");
+            }
+            for (TensorRole role : {TensorRole::Norm, TensorRole::Vision}) {
+                check(device_support_level(*dev, c.fmt, role) == SupportLevel::None &&
+                          !codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q8_0),
+                      "Ampere IQ Norm/Vision refused");
+            }
+
+            // Host repack_weight callback (no CUDA): IQ -> Q8_0 through the shared scalar reference decoder.
+            WeightView src;
+            src.data = c.block;
+            src.fmt = c.fmt;
+            src.rows = 1;
+            src.cols = 256;
+            float ref[256];
+            check(codec::dequantize_weight_rows(src, ref).ok(), "Ampere IQ source decode");
+            float max_abs = 0.0f;
+            for (int i = 0; i < 256; ++i) max_abs = std::fmax(max_abs, std::fabs(ref[i]));
+            RepackArgs args;
+            args.source = src;
+            args.dst_fmt = QuantFormat::Q8_0;
+            args.dst = nullptr;
+            WeightPlan out;
+            args.out = &out;
+            Result rr = dev->ops().codec.repack_weight(*dev, args);
+            bool fields_ok = rr.ok() && out.device_fmt == QuantFormat::Q8_0 && out.source_fmt == c.fmt &&
+                             out.rows == 1 && out.cols == 256 && out.row_bytes == 272 &&
+                             out.repacked != nullptr && out.repacked_bytes == 272 &&
+                             out.backend_tag == codec::kWeightTagRepack &&
+                             (out.flags & codec::kWeightFlagRepacked);
+            check(fields_ok, "Ampere repack_weight IQ->Q8_0 plan fields");
+            if (fields_ok) {
+                float got[256];
+                WeightView rv;
+                rv.data = out.data;
+                rv.fmt = out.device_fmt;
+                rv.rows = out.rows;
+                rv.cols = out.cols;
+                rv.row_bytes = out.row_bytes;
+                check(codec::dequantize_weight_rows(rv, got).ok(), "Ampere IQ repacked Q8_0 decodes");
+                bool ok = true;
+                for (int i = 0; i < 256; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.02f * max_abs + 2e-3f;
+                check(ok, "Ampere IQ->Q8_0 repack values within quantization error");
+            }
+            dev->ops().codec.release_weight(*dev, out);
+            check(out.repacked == nullptr && out.data == nullptr, "Ampere repack_weight host buffer freed");
+        }
+
+        // C7 explicit target override bypasses the device upload and returns a common host repack plan.
+        {
+            WeightView src;
+            src.data = iqv::kIQ3SBlock;
+            src.fmt = QuantFormat::IQ3_S;
+            src.rows = 1;
+            src.cols = 256;
+            codec::FormRequestEx ex;
+            ex.request.source = src;
+            ex.request.role = TensorRole::ExpertGateUp;
+            ex.request.policy.allow_repack = true;
+            ex.repack_target = QuantFormat::F16;
+            FormChoice choice;
+            Result rr = codec::resolve_weight_ex(*dev, ex, choice);
+            check(rr.ok() && choice.action == FormAction::Repack && choice.plan.device_fmt == QuantFormat::F16 &&
+                      choice.plan.row_bytes == 512 && choice.plan.repacked != nullptr &&
+                      choice.plan.source_fmt == QuantFormat::IQ3_S &&
+                      choice.plan.backend_tag == codec::kWeightTagRepack &&
+                      (choice.plan.flags & codec::kWeightFlagRepacked),
+                  "Ampere C7 explicit F16 repack target returns host plan");
+            codec::release_weight_ex(*dev, choice.plan);
+            check(choice.plan.repacked == nullptr && choice.plan.data == nullptr,
+                  "Ampere C7 host repack plan released");
+            // Default target goes through the backend resolve_weight hook and stops at the CUDA upload guard.
+            codec::FormRequestEx exd = ex;
+            exd.repack_target = QuantFormat::Unknown;
+            FormChoice chd;
+            Result rd = codec::resolve_weight_ex(*dev, exd, chd);
+            check(rd.status == Status::Error && rd.message.find("CUDA device") != std::string::npos,
+                  "Ampere C7 default target reaches backend Repack upload");
+        }
+
+        // prepare/ensure_weight_device accepts an uploaded Q8_0 plan produced by IQ Repack (source IQ, device Q8_0).
+        {
+            WeightPlan w;
+            w.source_fmt = QuantFormat::IQ3_S;
+            w.device_fmt = QuantFormat::Q8_0;
+            w.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1000));
+            w.repacked = const_cast<void*>(w.data);
+            w.repacked_bytes = 32 * 34;
+            w.rows = 32;
+            w.cols = 32;
+            w.row_bytes = 34;
+            w.backend_tag = kWeightFlagUploaded | kWeightFlagDeviceResident;
+            w.flags = codec::kWeightFlagRepacked;
+            check(ensure_weight_device(*dev, w).ok() &&
+                      w.backend_tag == (kWeightFlagUploaded | kWeightFlagDeviceResident) &&
+                      w.device_fmt == QuantFormat::Q8_0 && w.source_fmt == QuantFormat::IQ3_S,
+                  "Ampere ensure_weight_device accepts uploaded Q8_0 repack plan");
+
+            FfnPlan ffn;
+            ffn.n_embd = 32;
+            ffn.n_ff = 32;
+            ffn.gate = w;
+            ffn.up = w;
+            ffn.down = w;
+            ffn.ops = &dev->ops().ffn;
+            StagePlan sp;
+            sp.ffn = &ffn;
+            check(prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{}).ok(),
+                  "Ampere prepare accepts uploaded Q8_0 repack plan");
+
+            WeightPlan bad = w;
+            bad.source_fmt = QuantFormat::IQ3_S;
+            bad.device_fmt = QuantFormat::Unknown;
+            bad.flags = 0;
+            bad.backend_tag = kWeightFlagDeviceResident;
+            FfnPlan fbad;
+            fbad.n_embd = 32;
+            fbad.n_ff = 32;
+            fbad.gate = bad;
+            fbad.up = bad;
+            fbad.down = bad;
+            fbad.ops = &dev->ops().ffn;
+            StagePlan spb;
+            spb.ffn = &fbad;
+            check(!prepare_stage_plan(*dev, spb, CapturePolicy{}, Stream{}).ok(),
+                  "Ampere prepare refuses unrepacked IQ source weight plan");
+        }
     }
 }
 
@@ -1144,6 +1344,7 @@ int main() {
     test_codec_profile_alignment();
     test_op_table_metadata();
     test_codec_queries_and_refusals();
+    test_iq_scalar_repack_policy();
     test_prepare_stage_plan();
     test_scratch_helpers_and_early_refusals();
     test_quant_math();

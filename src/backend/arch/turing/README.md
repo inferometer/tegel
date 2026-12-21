@@ -52,7 +52,7 @@ instructions (no `LDGSTS`/TMA/cluster/REDUX). No GPU parity has been run yet (th
 
 | Op group | OpInfo available / capturable | Implementation status |
 |---|---|---|
-| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | `supports_format` truthful levels (below), `supports_kv` F32/F16/INT8 (INT8 uses shared per-64-value fp16 scales, head_dim % 64 == 0), host upload resolve/prepare, release; device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode`; no load-time repack in this backend (T3 common codec can supply host repack; see integration notes) |
+| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | `supports_format` truthful levels (below), `supports_kv` F32/F16/INT8 (INT8 uses shared per-64-value fp16 scales, head_dim % 64 == 0), host upload resolve/prepare, release, load-time **Repack** to Q8_0 for scalar-only `IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S` via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM (routing through Turing Q8_0/I8/F16 fast paths when shapes qualify), optional q/k RMSNorm + RoPE, KV cache write (F32/F16/INT8), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating, output projection; decode/prompt/batch |
 | `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale |
 | `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
@@ -84,16 +84,21 @@ stage_plan)` free expert blobs uploaded for one plan at teardown (externally dev
   These are consumed by the generic warp-dot GEMM / per-expert / router kernels, which decode quant blocks per element
   on the fly (correctness-first scalar decode, not a tuned fused kernel). NVFP4/MXFP4/MXFP8/F8_E4M3 are purely software
   decode; none is hardware-native on sm_75 (no FP8/FP4 tensor cores or conversion instructions, no BF16 tensor cores).
-- **None**: `IQ1/IQ2/IQ3`, `TQ1/TQ2`, `Q1_0`, `Q8P`, `NVFP4_PLANES`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation
-  helper formats; our `quantize_act` still produces Q8_1), Unknown, and all quantized formats for `Norm`/`Vision`.
+- **Repack** (`FormPolicy::allow_repack` required): scalar-only `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
+  `IQ3_XXS`, `IQ3_S`. `resolve_weight` uses the shared T3 exact scalar reference decoder (`codec::repack_to_host`)
+  to repack to Q8_0 at load time and uploads the Q8_0 device form; `repack_weight` exposes the same host repack
+  callback. Without `allow_repack` these are refused. They have **no device decoder** and are never Native/Decode.
+- **None**: `TQ1/TQ2`, `Q1_0`, `Q8P`, `NVFP4_PLANES`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation helper
+  formats; our `quantize_act` still produces Q8_1), Unknown, and all quantized formats for `Norm`/`Vision`.
 
-T3 codec policy alignment: T3b (`src/backend/common/codec/profile.cpp`, commit `d0ca4b671`) now mirrors the
-truthful old-GPU codec matrices exactly, so the shared T3 policy and `codec_turing.cpp` agree for every format,
-role and KV format on sm75 with no exceptions: elements + `Q8_0`/`I8` Native, every other supported quantized
-format Decode (software), `NVFP4_PLANES` None, `Norm` float-only, `Vision` None, activation-only/unsupported None,
+T3 codec policy alignment: `src/backend/common/codec/profile.cpp` mirrors the truthful old-GPU codec matrices exactly,
+so the shared T3 policy and `codec_turing.cpp` agree for every format, role and KV format on sm75 with no exceptions:
+elements + `Q8_0`/`I8` Native, every other supported quantized format Decode (software), scalar-only IQ1/IQ2/IQ3
+Repack (load-time Q8_0), `NVFP4_PLANES` None, `Norm` float-only, `Vision` None, activation-only/unsupported None,
 KV F32/F16/INT8 only. The host test enforces this exact matrix equality (all roles × formats, plus KV). The
-backend-local codec remains the canonical Turing path (`install_codec`/T3 C7 `resolve_weight_ex` are not wired
-here; C7 only matters if a caller opts into the T3 common host repack/refusal API). `hmma_f16_supported` and
+backend-local codec remains the canonical Turing path; Ampere/Turing `resolve_weight` implements `FormAction::Repack`
+(load-time upload), so C7 `resolve_weight_ex` with the default target routes through it, while an explicit
+`FormRequestEx::repack_target` override returns the common scalar host repack plan. `hmma_f16_supported` and
 `dp4a_supported` are Turing-specific fast-path predicates layered on top of the same Native/Decode levels.
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
@@ -208,7 +213,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | High | No GPU execution/parity has been run (port :8085 rules); all kernels compile for sm_75 and show only HMMA/IMMA/dp4a tensor instructions, but numerical correctness vs CPU oracle (especially the Turing IMMA/HMMA/dp4a lowering tiles, GDN equations, attention/KV incl. the T4b-aligned per-64 INT8 fp16 scale layout, MoE accumulation, sample RNG, NVFP4/MXFP8 software decode, mixer norm plan, CPU activation flags) is unvalidated | GPU parity suite under `tests/backend/arch/turing/` (once GPUs free): per-op vs scalar/CPU oracle, KV roundtrip, end-to-end greedy parity, graph capture identity; compute-sanitizer check |
 | High | Performance fallback: most formats use scalar on-the-fly decode inside warp-dot GEMM/MoE/router/attention; only Q8_0/I8 `rows>=8` has the lowered m8n8k16 IMMA tile, Q8_0/I8 `rows<8` has the dp4a GEMV, and F16 `rows>=8` has the lowered m16n8k8 HMMA tile; no tuned Turing MMQ/iq_kernels/native_mmvq/Sandstone tiles, no ldmatrix/register double-buffering/software prefetch; attention/GDN/router/sampler loops are serial per row/head | Port tuned sm_75 kernels behind format/row thresholds (Sandstone/turing-PR MMQ, Turing MoE/attention/GDN extensions), benchmark with required metadata |
 | High | Model extensions absent: `prompt`/`verify`/`drafter`/`vision` unavailable, no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; extension hook is installed (`ext_turing.hpp`) but no model extension is registered; prepare refuses populated stage plans for those ops | T5 defines model extension ABIs and migrates Qwen4/Qwen35; register extensions through `ext_turing.hpp` and add verify/drafter/vision extensions or maintain clear refusals |
-| Medium | T3 shared policy (`profile.cpp`, T3b `d0ca4b671`) now matches `codec_turing.cpp` exactly (host test asserts full matrix + KV equality), but Turing still ships its own backend-local codec implementation and does not call `install_codec` / the T3 C7 `resolve_weight_ex` host-repack API (duplicate codec logic; C7 repack path unused here) | Keep the exact-policy host test as a gate until T4b/T6/T7 converge on one codec implementation; either wire the T3 common codec behind the same device kernels or keep documenting the backend-local codec as canonical for Turing |
+| Medium | T3 shared policy (`profile.cpp`) now matches `codec_turing.cpp` exactly including the IQ1/IQ2/IQ3 Repack tier (host test asserts full matrix + KV equality), but Turing still ships its own backend-local codec implementation (duplicate policy logic); load-time Repack to Q8_0 for IQ1/IQ2/IQ3 is implemented in `resolve_weight`/`repack_weight` with scalar host decode and a larger Q8_0 device form | Keep the exact-policy host test as a gate until T4b/T6/T7 converge on one codec implementation; benchmark load-time repack and device IQ decode only if a real need appears |
 | High | GDN mixer gate/`a_log`/state/head-mapping, attention q/k-norm eps/head map, MoE tier hook semantics and YaRN are inferred from upstream source, not runtime-validated | Validate against upstream Qwen4/Qwen35 parity on sm75; add unit tests for conv/state/gate; exact YaRN tables |
 | Medium | MoE expert external/per-expert tensor scales (NVFP4 tail scales, I8/F8 row scales) not applied; expert views ignore `scales`; per-expert mixed type tables refused | Add per-expert scale upload/application in MoE/CPU expert paths; add tests with NVFP4/I8 expert blobs |
 | Medium | Expert blob uploads now have per-plan teardown helpers (`release_moe_uploads` / `release_stage_plan_uploads`, `kMoePlanUploaded`), but T0 has no automatic lifecycle hook, so a driver that never calls them still holds uploads until `close_device` | T5 calls the helper on plan teardown; add an automatic T0 lifecycle hook if the API grows one |

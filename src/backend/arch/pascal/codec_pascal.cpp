@@ -10,11 +10,12 @@
 //   * Native: F32/F16/BF16 element formats; Q8_0 and I8 on sm_61 only (dedicated __dp4a warp GEMV/GEMM path).
 //   * Decode: software on-the-fly block decode in the generic kernels (FFN/attention/router/MoE/head reader/sample):
 //     Q4_0/Q4_1/Q5_0/Q5_1/Q2_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/MXFP4/F8_E4M3, Q8_0/I8 on sm_60 (no dp4a).
-//   * Repack: NVFP4, MXFP8 and NVFP4_PLANES (matches the shared T3 Pascal profile): they require explicit
-//     FormPolicy::allow_repack and are repacked at load time to Q8_0 through the shared T3 scalar reference decoder,
-//     then uploaded as Q8_0. The kernels can still software-decode NVFP4/MXFP8 if a caller forces FormAction::Decode
-//     or passes a device-resident plan, but the default resolver refuses them without allow_repack.
-//   * None: IQ1/IQ2/IQ3, TQ, Q1_0, Q8_1/Q8_K/Q8P, EXL3*/STQ*, Unknown; all quantized Norm/Vision roles.
+//   * Repack: NVFP4, MXFP8, NVFP4_PLANES and the scalar-only IQ families IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/
+//     IQ3_XXS/IQ3_S (matches the shared T3 Pascal profile): they require explicit FormPolicy::allow_repack and are
+//     repacked at load time to Q8_0 through the shared T3 scalar reference decoder, then uploaded as Q8_0. The
+//     kernels can still software-decode NVFP4/MXFP8 if a caller forces FormAction::Decode or passes a device-resident
+//     plan, but the default resolver refuses them without allow_repack; IQ1/IQ2/IQ3 have no device decoder at all.
+//   * None: TQ, Q1_0, Q8_1/Q8_K/Q8P, EXL3*/STQ*, Unknown; all quantized Norm/Vision roles.
 // KV: F32/F16/INT8 only (no FP8/NVFP4/K8V4/K8V5).
 #include "pascal.hpp"
 
@@ -260,7 +261,8 @@ SupportLevel supports_format(Device& device, QuantFormat fmt, TensorRole role) {
     }
     if (fmt == QuantFormat::F32 || fmt == QuantFormat::F16 || fmt == QuantFormat::BF16) return SupportLevel::Native;
     // Pascal Repack tier (shared T3 old-GPU profile): software-decodable at load time to Q8_0 only with allow_repack.
-    if (fmt == QuantFormat::NVFP4 || fmt == QuantFormat::NVFP4_PLANES || fmt == QuantFormat::MXFP8) {
+    if (codec::scalar_repack_fallback_format(fmt) || fmt == QuantFormat::NVFP4 ||
+        fmt == QuantFormat::NVFP4_PLANES || fmt == QuantFormat::MXFP8) {
         return SupportLevel::Repack;
     }
     // Q8_0/I8 have a dedicated int8 warp-dot kernel: __dp4a on sm_61, scalar byte products (no int8 dot hardware) on
@@ -289,6 +291,9 @@ bool supports_kv(Device&, KvFormat fmt) {
 Result resolve_weight(Device& device, const FormRequest& req, FormAction action, WeightPlan& plan) {
     if (action == FormAction::Refuse) return refused("pascal resolve_weight called with Refuse action");
     if (action == FormAction::Repack) {
+        if (req.role == TensorRole::Norm || req.role == TensorRole::Vision) {
+            return refused("pascal resolve_weight: role cannot repack weights");
+        }
         if ((req.source.flags & kWeightFlagDeviceResident) != 0) {
             return refused("pascal resolve_weight: load-time Repack needs host-accessible pack bytes, not a "
                            "device-resident weight view");
@@ -363,6 +368,11 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
         plan.backend_tag |= kWeightFlagDeviceResident;
         return {};
     }
+    const bool common_host_repack = plan.backend_tag == codec::kWeightTagRepack;
+    void* old_host_repacked = (common_host_repack && plan.repacked != nullptr) ? plan.repacked : nullptr;
+    const QuantFormat original_source_fmt = plan.source_fmt;
+    const uint32_t original_flags = plan.flags;
+    const WeightPlan saved = plan;
     WeightView view;
     view.data = plan.data;
     view.scales = plan.scales;
@@ -372,7 +382,17 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
     view.cols = plan.cols;
     view.row_bytes = plan.row_bytes;
     view.flags = plan.flags;
-    return upload_view(device, view, plan, false);
+    Result r = upload_view(device, view, plan, false);
+    if (!r.ok()) {
+        plan = saved;
+        return r;
+    }
+    if (common_host_repack) {
+        if (original_source_fmt != QuantFormat::Unknown) plan.source_fmt = original_source_fmt;
+        plan.flags = original_flags | codec::kWeightFlagRepacked;
+        if (old_host_repacked != nullptr) codec::free_repacked(old_host_repacked);
+    }
+    return {};
 }
 
 Result ensure_expert_layer_device(Device& device, MoePlan& plan) {

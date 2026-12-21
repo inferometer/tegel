@@ -70,12 +70,19 @@ Decode-level formats when `allow_decode=false && allow_repack=true`, and `releas
 repack buffers safely even on backends with high-bit `backend_tag` flags. Common `WeightPlan` tags are low bits
 1..4 (clear of T4/T6/T7 bits 16..19).
 
-IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S now have exact scalar decoders in `reference.cpp` and are exposed
-as explicit load-time Repack-only fallback through `form_capabilities()`/`FormRequestEx`/`resolve_weight_ex()`
-(`scalar_repack_fallback_format`). Their `SupportLevel` remains `None` on all old-card profiles because the T4/T6/T7
-`codec_*.cpp` device codecs do not list them yet (truthful policy, profile stays aligned with backend codecs); the
-T0 `resolve_weight` path therefore still refuses them until the backend codecs add them to their supports_format
-Repack tier (T4/T6 also need a Repack device upload; T7's Repack path already calls the shared `repack_to_host`).
+IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S have exact scalar decoders in `reference.cpp` and are reported as
+`SupportLevel::Repack` on all seven old-card profiles (Pascal sm60/sm61, Volta sm70/sm72, Turing sm75, Ampere
+sm80/sm86) and by the four backend codec files (`codec_{ampere,turing,volta,pascal}.cpp`), never Native/Decode. Each
+backend's `resolve_weight` implements `FormAction::Repack` by calling the shared `codec::repack_to_host` to Q8_0 and
+uploading the Q8_0 device form; each also exposes `repack_weight` as the host scalar repack callback. T0
+`resolve_weight` therefore accepts the IQ formats when `FormPolicy::allow_repack` is set (and refuses them without
+it); `form_capabilities()` reports `level=Repack, decode=false, repack=true`; `resolve_weight_ex()` with the default
+target routes through the backend upload hook, while an explicit `FormRequestEx::repack_target` override returns the
+common scalar host repack plan; `release_weight_ex()` frees common host repack buffers safely even on backends with
+high-bit `backend_tag` flags. Norm and Vision roles are refused for IQ on every profile. Arch host tests verify the
+policy alignment, `repack_weight` values against the IQ reference vectors, `resolve_weight` Repack refusal/device
+guard paths, C7 host repack, and that `prepare`/`ensure_weight_device` accept uploaded Q8_0 repack plans while
+refusing an unrepacked IQ source plan.
 
 Weight layout conventions, `WeightView::flags` scale dtype bits, `WeightPlan::backend_tag` values and known T0
 API gaps (single SupportLevel per format/role, no repack target in `FormRequest`, `DequantizeArgs` lacking

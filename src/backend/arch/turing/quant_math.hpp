@@ -12,9 +12,9 @@
 // is exactly what sm_75 needs: NVFP4/MXFP4/MXFP8/F8_E4M3 are SupportLevel::Decode fallbacks on Turing, never
 // hardware Native.
 //
-// Supported natural formats on the Turing backend are the ones decoded here. Formats not implemented here (IQ1/IQ2/
-// IQ3, TQ, EXL3, STQ, Q8P planes) report SupportLevel::None from the backend codec; T3's shared codec can layer
-// repack/alternative forms later.
+// Supported natural formats on the Turing backend are the ones decoded here. Formats not implemented here (TQ, EXL3,
+// STQ, Q8P planes, NVFP4_PLANES whole-matrix planes) report SupportLevel::None; the scalar-only IQ1/IQ2/IQ3 families
+// are load-time Repack to Q8_0 through the shared T3 scalar codec (see codec_turing.cpp).
 #pragma once
 
 #include "basalt/backend/stages/moe.hpp"

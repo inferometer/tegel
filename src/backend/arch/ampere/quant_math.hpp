@@ -7,9 +7,9 @@
 // ggml authors). Software E2M1/E4M3/BF16 conversion helpers follow 2TimesMeta/basalt-sm86-port's sm86 patch
 // (patches/basalt-sm86-upstream-main.patch, MIT) and dunkman/Basalt-Ampere (MIT); see THIRD_PARTY_LICENSES.
 //
-// Supported natural formats on the Ampere backend are the ones decoded here. Formats not implemented here (IQ1/IQ2/
-// IQ3, TQ, EXL3, STQ, Q8P planes) report SupportLevel::None from the backend codec; T3's shared codec can layer
-// repack/alternative forms later.
+// Supported natural formats on the Ampere backend are the ones decoded here. Formats not implemented here (TQ, EXL3,
+// STQ, Q8P planes, NVFP4_PLANES whole-matrix planes) report SupportLevel::None; the scalar-only IQ1/IQ2/IQ3 families
+// are load-time Repack to Q8_0 through the shared T3 scalar codec (see codec_ampere.cpp).
 #pragma once
 
 #include "basalt/backend/stages/moe.hpp"

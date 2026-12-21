@@ -194,10 +194,14 @@ void test_metadata_and_profiles() {
         check(codec::support_level(p, QuantFormat::STQ_P1_N24, TensorRole::ExpertGateUp) == L::None,
               "ampere STQ refused");
         check(codec::support_level(p, QuantFormat::EXL3_2, TensorRole::Dense) == L::None, "ampere EXL3 refused");
-        check(codec::support_level(p, QuantFormat::IQ1_S, TensorRole::ExpertGateUp) == L::None,
-              "ampere IQ1_S refused");
-        check(codec::support_level(p, QuantFormat::IQ2_XXS, TensorRole::ExpertGateUp) == L::None,
-              "ampere IQ2_XXS refused");
+        check(codec::support_level(p, QuantFormat::IQ1_S, TensorRole::ExpertGateUp) == L::Repack,
+              "ampere IQ1_S load-time Repack only");
+        check(codec::support_level(p, QuantFormat::IQ2_XXS, TensorRole::ExpertGateUp) == L::Repack,
+              "ampere IQ2_XXS load-time Repack only");
+        check(codec::support_level(p, QuantFormat::IQ3_S, TensorRole::Dense) == L::Repack,
+              "ampere IQ3_S load-time Repack only");
+        check(codec::support_level(p, QuantFormat::IQ1_S, TensorRole::Norm) == L::None,
+              "ampere IQ1_S Norm refused");
         check(codec::support_level(p, QuantFormat::Q8_1, TensorRole::Dense) == L::None, "Q8_1 not a weight format");
         check(codec::support_level(p, QuantFormat::Q8_K, TensorRole::Dense) == L::None, "Q8_K not a weight format");
         check(codec::support_level(p, QuantFormat::Q8P, TensorRole::Dense) == L::None, "Q8P engine-only refused");
@@ -855,6 +859,9 @@ SupportLevel expected_old_backend_support(int major, int minor, QuantFormat fmt,
     const bool pascal = major == 6 && (minor == 0 || minor == 1);
     if (!(ampere || turing || volta || pascal)) return SupportLevel::None;
 
+    // IQ1/IQ2/IQ3 are scalar-only: every old-card profile reports truthful load-time Repack (never Native/Decode).
+    if (codec::scalar_repack_fallback_format(fmt)) return SupportLevel::Repack;
+
     // Pascal Repack tier is checked before the format list (NVFP4_PLANES is special-cased there too).
     if (pascal && (fmt == QuantFormat::NVFP4 || fmt == QuantFormat::NVFP4_PLANES || fmt == QuantFormat::MXFP8))
         return SupportLevel::Repack;
@@ -1104,8 +1111,8 @@ void test_iq_codecs() {
               "IQ CodecOps::dequantize_rows matches reference");
     }
 
-    // ---- truthful policy: SupportLevel stays None (device backends do not decode IQ1/IQ2/IQ3), while the C7
-    // FormCapabilities/repack extension exposes explicit load-time Repack to Q8_0 on every old-card profile ----
+    // ---- truthful policy: SupportLevel is load-time Repack (device backends never decode IQ1/IQ2/IQ3 fields
+    // themselves), and the C7 FormCapabilities/repack extension exposes the same Repack to Q8_0 on every profile ----
     const int archs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 2}, {7, 5}, {8, 0}, {8, 6}};
     for (const auto& arch : archs) {
         const codec::CodecProfile profile = codec::profile_from_caps(caps_for(arch[0], arch[1]));
@@ -1113,12 +1120,12 @@ void test_iq_codecs() {
             for (TensorRole role : {TensorRole::Dense, TensorRole::ExpertGateUp, TensorRole::ExpertDown,
                                     TensorRole::Router, TensorRole::Head, TensorRole::Embedding,
                                     TensorRole::SideTable}) {
-                check(codec::support_level(profile, c.fmt, role) == SupportLevel::None,
-                      "IQ SupportLevel truthfully None (no device decoder)");
+                check(codec::support_level(profile, c.fmt, role) == SupportLevel::Repack,
+                      "IQ SupportLevel truthfully Repack (load-time scalar fallback, never Native/Decode)");
                 const codec::FormCapabilities fc = codec::form_capabilities(profile, c.fmt, role);
-                check(fc.level == SupportLevel::None && !fc.native && !fc.decode && fc.repack &&
+                check(fc.level == SupportLevel::Repack && !fc.native && !fc.decode && fc.repack &&
                           fc.repack_target == QuantFormat::Q8_0,
-                      "IQ FormCapabilities: None/native=false/decode=false/repack=true Q8_0");
+                      "IQ FormCapabilities: Repack/native=false/decode=false/repack=true Q8_0");
                 check(codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q8_0) &&
                           codec::can_repack_to(profile, c.fmt, role, QuantFormat::F16) &&
                           codec::can_repack_to(profile, c.fmt, role, QuantFormat::BF16) &&
@@ -1144,15 +1151,23 @@ void test_iq_codecs() {
         float max_abs = 0.0f;
         for (int i = 0; i < c.elems; ++i) max_abs = std::fmax(max_abs, std::fabs(ref[i]));
 
-        // T0 single-level resolver still refuses (SupportLevel None) even with allow_repack=true.
+        // T0 single-level resolver refuses by default (allow_repack=false) and resolves Repack when allowed.
         FormRequest req;
         req.source = src;
         req.role = TensorRole::ExpertGateUp;
-        req.policy.allow_repack = true;
         FormChoice t0;
         Result rt0 = resolve_weight(*fx.device, req, t0);
-        check(rt0.status == Status::Refused && t0.action == FormAction::Refuse,
-              "T0 resolve_weight refuses IQ (level None; use resolve_weight_ex)");
+        check(rt0.status == Status::Refused && t0.action == FormAction::Refuse &&
+                  contains(t0.reason, "repack") && contains(t0.reason, "allow_repack=false"),
+              "T0 resolve_weight refuses IQ without allow_repack");
+        req.policy.allow_repack = true;
+        rt0 = resolve_weight(*fx.device, req, t0);
+        check(rt0.ok() && t0.action == FormAction::Repack && t0.plan.device_fmt == QuantFormat::Q8_0 &&
+                  t0.plan.repacked != nullptr && t0.plan.row_bytes == 272 &&
+                  t0.plan.backend_tag == codec::kWeightTagRepack && (t0.plan.flags & codec::kWeightFlagRepacked),
+              "T0 resolve_weight repacks IQ to Q8_0 with allow_repack");
+        release_weight(*fx.device, t0.plan);
+        check(t0.plan.repacked == nullptr && t0.plan.data == nullptr, "T0 IQ repack plan released");
 
         // FormRequestEx repacks to the profile default target Q8_0.
         codec::FormRequestEx ex;

@@ -33,7 +33,7 @@ sm_80 + sm_86 cubins only in both profiles.
 
 | Op group | OpInfo available / capturable | Implementation status |
 |---|---|---|
-| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | **Canonical Ampere codec path** (T3 `install_codec` is not installed on this table; T3 `profile.cpp` kept in lockstep — see below): truthful `supports_format`/`supports_kv` F32/F16/INT8, host upload resolve/prepare, release, repack not implemented here (use T3 `repack_to_host` + T4 upload); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
+| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | **Canonical Ampere codec path** (T3 `install_codec` is not installed on this table; T3 `profile.cpp` kept in lockstep — see below): truthful `supports_format`/`supports_kv` F32/F16/INT8, host upload resolve/prepare, release, load-time **Repack** to Q8_0 for scalar-only `IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S` via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM, optional q/k RMSNorm + RoPE, KV cache write/read (F32/F16/INT8 with shared per-64 fp16 INT8 scales; `pos_dev` + `cell0_dev`), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating (+ optional `out_gate_bias[head_dim]`), output projection; decode/prompt/batch |
 | `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale |
 | `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
@@ -67,23 +67,27 @@ Ampere has **no FP4 or FP8 tensor cores** (`tensor_core_fp4 = false`, `tensor_co
   These are consumed by the generic warp-dot GEMM / per-expert / router kernels, which decode quant blocks per element
   on the fly (correctness-first scalar decode, not a tuned fused kernel). NVFP4/MXFP4/MXFP8/F8_E4M3 are purely software
   decode; none is hardware-native on sm80/86.
-- **None**: `IQ1/IQ2/IQ3`, `TQ1/TQ2`, `Q1_0`, `Q8P`, `NVFP4_PLANES`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation
-  helper formats; our `quantize_act` still produces Q8_1), Unknown, and all quantized formats for `Norm`/`Vision`.
+- **Repack** (`FormPolicy::allow_repack` required): scalar-only `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
+  `IQ3_XXS`, `IQ3_S`. `resolve_weight` uses the shared T3 exact scalar reference decoder (`codec::repack_to_host`)
+  to repack to Q8_0 at load time and uploads the Q8_0 device form; `repack_weight` exposes the same host repack
+  callback. Without `allow_repack` these are refused. They have **no device decoder** and are never Native/Decode.
+- **None**: `TQ1/TQ2`, `Q1_0`, `Q8P`, `NVFP4_PLANES`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation helper
+  formats; our `quantize_act` still produces Q8_1), Unknown, and all quantized formats for `Norm`/`Vision`.
 
 ### Codec ownership / T3 reconciliation (follow-up fix)
 
 - **T4's `codec_ampere.cpp` is the canonical codec path for Ampere.** `ops_ampere.cpp` does not call T3's
   `install_codec()`; the shared T3 codec remains the host scalar reference/repack helper and policy source for
-  diagnostics/other archs. To use T3 repack on Ampere, call `codec::repack_to_host` at load time and pass the
-  repacked `WeightView` through T4 `resolve_weight`/`prepare` (which uploads it); do not replace the Ampere
-  `OpTable.codec` with `install_codec()` (T3's device-callback pointers are host scalar references and do not
-  upload device weights).
+  diagnostics/other archs. Ampere `resolve_weight` calls `codec::repack_to_host` for the IQ Repack tier and uploads
+  the resulting Q8_0 device form; do not replace the Ampere `OpTable.codec` with `install_codec()` (T3's
+  device-callback pointers are host scalar references and do not upload device weights).
 - **Policy is aligned in `src/backend/common/codec/profile.cpp`:** Ampere NVFP4 is `Decode` for every valid non-Norm
-  role (no FP4 tensor cores on sm80/86), NVFP4_PLANES is `None` (not implemented by this backend), standard GGUF
-  blocks are `Decode` on Ampere except `Q8_0` `Native` (dedicated sm86 mma path) and `I8` `Native`, Vision role is
-  `None` (CPU vision only), and KV support is F32/F16/INT8 only (k8v5 false until implemented). The T4 host test
-  `test_codec_profile_alignment` asserts exact format/role/KV parity between T3 `profile.cpp` and T4
-  `supports_format`/`supports_kv` for every `QuantFormat`/`TensorRole`/`KvFormat` on sm80 and sm86.
+  role (no FP4 tensor cores on sm80/86), NVFP4_PLANES is `None` (not implemented by this backend), the seven IQ1/IQ2/
+  IQ3 formats are `Repack` on every valid non-Norm role, standard GGUF blocks are `Decode` on Ampere except `Q8_0`
+  `Native` (dedicated sm86 mma path) and `I8` `Native`, Vision role is `None` (CPU vision only), and KV support is
+  F32/F16/INT8 only (k8v5 false until implemented). The T4 host test `test_codec_profile_alignment` asserts exact
+  format/role/KV parity between T3 `profile.cpp` and T4 `supports_format`/`supports_kv` for every
+  `QuantFormat`/`TensorRole`/`KvFormat` on sm80 and sm86.
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
 for I8/F8 row scales; host upload converts BF16/FP16 row scales to device FP32. Backend-private flags live in high
@@ -200,7 +204,7 @@ See also the final report in this task's summary. Summary:
 | High | No GPU execution/parity has been run (port :8085 rules); all kernels compile for sm80/86 but numerical correctness vs CPU oracle, especially GDN equations, MoE expert accumulation, attention/KV, sample RNG, and NVFP4/MXFP8 software decode, is unvalidated | GPU parity suite under `tests/backend/arch/ampere/` (once GPUs free): per-op vs scalar/CPU oracle, KV roundtrip, end-to-end greedy parity, graph capture identity |
 | High | Model-specific op implementations absent: verify windows (`tree_mask` refused), drafter (MTP/DFlash2/DSpark), vision GPU, Qwen4 QSA/hc/PLE sparse paths, `PromptOps` whole-loop; attention gating conventions/eps/head map are our assumptions. **Extension hook is now wired and tested** (`ext_ampere.hpp`), so T5 can register these without editing Ampere files | T5 registers model extension tables and migrates Qwen4/Qwen35; add verify/drafter ops and validate conventions against upstream |
 | High | GDN mixer gate/`a_log`/state/head-mapping semantics are inferred from upstream comments, not measured; chunk recurrence is serial per row. **`MixerPlan.norm` WeightPlan handling fixed** (F32/F16/BF16 flat `[head_dim]`, `norm_w` precedence, host prepare tests) | Validate against upstream Qwen4/Qwen35 GDN parity; add conv/state/gate unit tests; optimize chunk scan (parallel scan/WMMA) |
-| **Fixed** (was High) | T3/T4 codec mismatch: Ampere NVFP4/NVFP4_PLANES policy, GGUF-block/Vision/KV alignment, and codec ownership were reconciled (T4 codec canonical; T3 profile in lockstep; host parity test over all formats/roles/KV). `install_codec` remains unused on Ampere intentionally (documented above) | Remaining: T4 has no load-time repack callback; use T3 `repack_to_host` + T4 upload; if a unified codec device interface is wanted later, extend T0/T3 API rather than installing host scalar callbacks |
+| **Fixed** (was High) | T3/T4 codec mismatch: Ampere NVFP4/NVFP4_PLANES policy, GGUF-block/Vision/KV alignment, IQ1/IQ2/IQ3 Repack tier, and codec ownership were reconciled (T4 codec canonical; T3 profile in lockstep; host parity test over all formats/roles/KV). `install_codec` remains unused on Ampere intentionally (documented above). Load-time Repack to Q8_0 for IQ1/IQ2/IQ3 is implemented in `codec_ampere.cpp` (`resolve_weight`/`repack_weight`); scalar IQ decode runs on the host at load time and the Q8_0 device form is larger than the source IQ pack | Remaining: tuned dense IQ repack/runtime decode would need real device IQ kernels (not planned here); benchmark load-time repack and Q8_0 memory cost on hardware when :8085 frees |
 | Medium | MoE expert external/per-expert tensor scales (NVFP4 tail scales, I8/F8 row scales) not applied; expert views ignore `scales`; per-expert mixed type tables refused | Add per-expert scale upload/application in MoE kernels (and CPU expert path); add tests with NVFP4/I8 expert blobs |
 | Medium | Expert blob upload ownership: `release_moe_uploads`/`release_stage_plan_uploads` now free per-plan uploads and clear/sanitize plan tags (host test covers no-op for externally resident plans); T0 still has no plan destructor hook, so T5 must call the helper at teardown or blobs live until `close_device` | T5 calls release helpers in plan/session teardown; consider a T0 plan-teardown callback later |
 | Medium | Sampler top-k/top-p/top_ids selection is single-thread O(K*V)/O(selected*V) in `sample_general_kernel`; no grammar support; RNG splitmix64 not Philox | Parallel/radix top-k, verify callback/grammar seam, Philox or parity-checked RNG; benchmark proper shapes |

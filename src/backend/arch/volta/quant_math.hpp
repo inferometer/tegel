@@ -12,9 +12,10 @@
 // kernels/gemm_kernels.cu for Q8_0/I8.
 //
 // Supported natural formats on the Volta backend are the ones decoded here (software on-the-fly decode in kernels;
-// NVFP4/MXFP8 are Decode on Volta per the shared T3 profile; NVFP4_PLANES whole-matrix planes are Repack-only).
-// Formats not implemented here (IQ1/IQ2/IQ3, TQ, EXL3, STQ, Q8P planes, NVFP4_PLANES whole-matrix planes) report
-// SupportLevel::None / Repack from the backend codec; see codec_volta.cpp.
+// NVFP4/MXFP8 are Decode on Volta per the shared T3 profile; NVFP4_PLANES whole-matrix planes are Repack-only;
+// scalar-only IQ1/IQ2/IQ3 formats are load-time Repack to Q8_0). Formats not implemented here (TQ, EXL3, STQ,
+// Q8P planes, NVFP4_PLANES whole-matrix planes) report SupportLevel::None / Repack from the backend codec; see
+// codec_volta.cpp.
 #pragma once
 
 #include "basalt/backend/stages/moe.hpp"
