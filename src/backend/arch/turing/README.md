@@ -87,15 +87,14 @@ stage_plan)` free expert blobs uploaded for one plan at teardown (externally dev
 - **None**: `IQ1/IQ2/IQ3`, `TQ1/TQ2`, `Q1_0`, `Q8P`, `NVFP4_PLANES`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation
   helper formats; our `quantize_act` still produces Q8_1), Unknown, and all quantized formats for `Norm`/`Vision`.
 
-Notes / discrepancies with the shared T3 codec profile (not edited here — T3/T4b own it): T3's
-`src/backend/common/codec/profile.cpp` (after T4b's Ampere alignment) marks standard GGUF block formats `Native`
-on Turing (because Turing has dp4a/IMMA), `NVFP4`/`MXFP4`/`MXFP8`/`F8_E4M3` as `Decode`, and `NVFP4_PLANES` as
-`Decode`; Vision roles are only special-cased to `None` for Ampere. Our backend reports the GGUF/IQ formats as
-`Decode` too until tuned Turing kernels are ported, reports `NVFP4_PLANES` as `None` (no whole-matrix plane decoder
-here), and reports every `Vision` role as `None` (no GPU vision tower). `hmma_f16_supported`/`dp4a_supported` are
-Turing-specific predicates; the T3 profile has no equivalent separate level. The backend-local codec is not wired
-through the T3 common codec (`install_codec` unused), same as T4/T4b. The host test asserts T3/Turing agreement
-except exactly these three documented differences plus KV (which matches).
+T3 codec policy alignment: T3b (`src/backend/common/codec/profile.cpp`, commit `d0ca4b671`) now mirrors the
+truthful old-GPU codec matrices exactly, so the shared T3 policy and `codec_turing.cpp` agree for every format,
+role and KV format on sm75 with no exceptions: elements + `Q8_0`/`I8` Native, every other supported quantized
+format Decode (software), `NVFP4_PLANES` None, `Norm` float-only, `Vision` None, activation-only/unsupported None,
+KV F32/F16/INT8 only. The host test enforces this exact matrix equality (all roles × formats, plus KV). The
+backend-local codec remains the canonical Turing path (`install_codec`/T3 C7 `resolve_weight_ex` are not wired
+here; C7 only matters if a caller opts into the T3 common host repack/refusal API). `hmma_f16_supported` and
+`dp4a_supported` are Turing-specific fast-path predicates layered on top of the same Native/Decode levels.
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
 for I8/F8 row scales; host upload converts BF16/FP16 row scales to device FP32. Backend-private flags live in high
@@ -209,7 +208,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | High | No GPU execution/parity has been run (port :8085 rules); all kernels compile for sm_75 and show only HMMA/IMMA/dp4a tensor instructions, but numerical correctness vs CPU oracle (especially the Turing IMMA/HMMA/dp4a lowering tiles, GDN equations, attention/KV incl. the T4b-aligned per-64 INT8 fp16 scale layout, MoE accumulation, sample RNG, NVFP4/MXFP8 software decode, mixer norm plan, CPU activation flags) is unvalidated | GPU parity suite under `tests/backend/arch/turing/` (once GPUs free): per-op vs scalar/CPU oracle, KV roundtrip, end-to-end greedy parity, graph capture identity; compute-sanitizer check |
 | High | Performance fallback: most formats use scalar on-the-fly decode inside warp-dot GEMM/MoE/router/attention; only Q8_0/I8 `rows>=8` has the lowered m8n8k16 IMMA tile, Q8_0/I8 `rows<8` has the dp4a GEMV, and F16 `rows>=8` has the lowered m16n8k8 HMMA tile; no tuned Turing MMQ/iq_kernels/native_mmvq/Sandstone tiles, no ldmatrix/register double-buffering/software prefetch; attention/GDN/router/sampler loops are serial per row/head | Port tuned sm_75 kernels behind format/row thresholds (Sandstone/turing-PR MMQ, Turing MoE/attention/GDN extensions), benchmark with required metadata |
 | High | Model extensions absent: `prompt`/`verify`/`drafter`/`vision` unavailable, no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; extension hook is installed (`ext_turing.hpp`) but no model extension is registered; prepare refuses populated stage plans for those ops | T5 defines model extension ABIs and migrates Qwen4/Qwen35; register extensions through `ext_turing.hpp` and add verify/drafter/vision extensions or maintain clear refusals |
-| High | Shared T3 codec profile (aligned for Ampere by T4b) still marks GGUF block formats Native and NVFP4_PLANES Decode on Turing, while codec_turing reports GGUF Decode, NVFP4_PLANES None and all Vision roles None; T3/Turing codec parity is only asserted for the non-exception matrix in the host test, and `install_codec` is unused (duplicate backend-local codec path) | Reconcile Turing policy in `src/backend/common/codec/profile.cpp` (GGUF Decode except Q8_0, NVFP4_PLANES None, Vision None on Turing) with T3/T4b; wire common codec or document one canonical path; keep `NVFP4`/`MXFP4`/`MXFP8`/`F8_E4M3` Decode (never claim hardware native) |
+| Medium | T3 shared policy (`profile.cpp`, T3b `d0ca4b671`) now matches `codec_turing.cpp` exactly (host test asserts full matrix + KV equality), but Turing still ships its own backend-local codec implementation and does not call `install_codec` / the T3 C7 `resolve_weight_ex` host-repack API (duplicate codec logic; C7 repack path unused here) | Keep the exact-policy host test as a gate until T4b/T6/T7 converge on one codec implementation; either wire the T3 common codec behind the same device kernels or keep documenting the backend-local codec as canonical for Turing |
 | High | GDN mixer gate/`a_log`/state/head-mapping, attention q/k-norm eps/head map, MoE tier hook semantics and YaRN are inferred from upstream source, not runtime-validated | Validate against upstream Qwen4/Qwen35 parity on sm75; add unit tests for conv/state/gate; exact YaRN tables |
 | Medium | MoE expert external/per-expert tensor scales (NVFP4 tail scales, I8/F8 row scales) not applied; expert views ignore `scales`; per-expert mixed type tables refused | Add per-expert scale upload/application in MoE/CPU expert paths; add tests with NVFP4/I8 expert blobs |
 | Medium | Expert blob uploads now have per-plan teardown helpers (`release_moe_uploads` / `release_stage_plan_uploads`, `kMoePlanUploaded`), but T0 has no automatic lifecycle hook, so a driver that never calls them still holds uploads until `close_device` | T5 calls the helper on plan teardown; add an automatic T0 lifecycle hook if the API grows one |

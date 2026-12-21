@@ -1,10 +1,10 @@
 // src/backend/arch/turing/codec_turing.cpp - Turing codec stage: format support, weight upload/resolve, release.
 //
 // Implements the T0 CodecOps interface for the Turing backend over quant_math.hpp's scalar decoders. T3's shared
-// codec (src/backend/common/codec/**) is not modified; this backend-local implementation answers supports_format /
-// supports_kv for its own kernels and performs the device upload in resolve_weight so stage plans hold device-ready
-// weights. The activation/KV conversion callbacks live in kernels/quant_kernels.cu and are launched through the
-// wrappers in stage_ops.cpp.
+// codec policy (src/backend/common/codec/profile.cpp, aligned by T3b d0ca4b671) matches this backend's matrix
+// exactly for every format/role/KV (asserted by the Turing host test); this backend-local implementation is the
+// canonical device-upload path and answers supports_format / supports_kv for its own kernels. The activation/KV
+// conversion callbacks live in kernels/quant_kernels.cu and are launched through the wrappers in stage_ops.cpp.
 #include "turing.hpp"
 
 #include <cuda_runtime_api.h>
