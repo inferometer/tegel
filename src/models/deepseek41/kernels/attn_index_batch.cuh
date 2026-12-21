@@ -236,6 +236,19 @@ int device_sms() {
     return 128;
 }
 
+#if defined(BASALT_INFERRUM_OLDGPU)
+// INFERRUM-BEGIN: old-GPU profiles: the MXFP4 TC score helpers refuse (see attn_index_score.cuh)
+template <int kTok>
+void launch_idx_score_tc(dim3, cudaStream_t, const float*, const float*, const int32_t*, int, const uint8_t*, int, int, float,
+                         float*) {
+    throw std::runtime_error("deepseek41 MXFP4 indexer is unavailable in an old-GPU build (needs sm_120a MXFP4 MMA)");
+}
+void run_level2_tc(const IndexerArgs&, const float*, const float*, const int32_t*, int, float, float*, cudaStream_t) {
+    throw std::runtime_error("deepseek41 MXFP4 indexer is unavailable in an old-GPU build (needs sm_120a MXFP4 MMA)");
+}
+}  // namespace
+}  // namespace basalt::models::deepseek41
+#else
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
@@ -261,3 +274,5 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
 
 }  // namespace
 }  // namespace basalt::models::deepseek41
+#endif  // BASALT_INFERRUM_OLDGPU
+// INFERRUM-END

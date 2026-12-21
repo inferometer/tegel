@@ -107,7 +107,13 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                   void* stream) {
+#if defined(BASALT_INFERRUM_OLDGPU)
+    // INFERRUM-BEGIN: FP8 tensor-core MMA is sm_89+; old-GPU profiles refuse this prompt form
+    basalt::log::error("basalt", "prefill gr_up_mix_f8 is unavailable in an old-GPU build (needs sm_89+ FP8 MMA)");
+    std::exit(1);
+#else
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+#endif
 }
 template <bool F8>
 void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
@@ -128,7 +134,15 @@ void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, c
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
                 float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+#if defined(BASALT_INFERRUM_OLDGPU)
+    // INFERRUM-BEGIN: FP8 tensor-core MMA is sm_89+; old-GPU profiles refuse this prompt form
+    (void) R; (void) bo; (void) inj; (void) w_norm; (void) w_inj; (void) eps; (void) rs; (void) xq; (void) xs; (void) T;
+    (void) stream; (void) cb;
+    basalt::log::error("basalt", "prefill hc_read_f8 is unavailable in an old-GPU build (needs sm_89+ FP8 MMA)");
+    std::exit(1);
+#else
     hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
+#endif
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);

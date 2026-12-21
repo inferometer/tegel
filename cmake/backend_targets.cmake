@@ -91,7 +91,7 @@ else()
 endif()
 
 add_library(basalt_backend_common STATIC ${_common_sources})
-set_target_properties(basalt_backend_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(basalt_backend_common PROPERTIES POSITION_INDEPENDENT_CODE ON INFERRUM_KEEP_PROFILE_ARCHS TRUE)
 if(BASALT_INFERRUM_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(basalt_backend_common PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
@@ -128,7 +128,8 @@ function(basalt_add_backend name arch_list)
   add_library(basalt_backend_${name} STATIC ${_sources})
   set_target_properties(basalt_backend_${name} PROPERTIES
     POSITION_INDEPENDENT_CODE ON
-    CUDA_RUNTIME_LIBRARY Static)
+    CUDA_RUNTIME_LIBRARY Static
+    INFERRUM_KEEP_PROFILE_ARCHS TRUE)
   if(NOT "${arch_list}" STREQUAL "")
     set_target_properties(basalt_backend_${name} PROPERTIES CUDA_ARCHITECTURES "${arch_list}")
   endif()
@@ -237,9 +238,52 @@ if(BASALT_INFERRUM_OLDGPU AND EXISTS "${BASALT_BACKEND_ROOT}/tools/backend/arch_
   add_executable(inferrum_arch_probe EXCLUDE_FROM_ALL "${BASALT_BACKEND_ROOT}/tools/backend/arch_probe.cu")
   set_target_properties(inferrum_arch_probe PROPERTIES
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
-    CUDA_RUNTIME_LIBRARY Static)
+    CUDA_RUNTIME_LIBRARY Static
+    INFERRUM_KEEP_PROFILE_ARCHS TRUE)
   target_link_libraries(inferrum_arch_probe PRIVATE ${_gpu_runtime_target})
 endif()
+
+# ---- old-GPU upstream target architecture subset ---------------------
+# INFERRUM-BEGIN: compile upstream CUDA targets (models, kernels, prefill libraries) for the
+# profile's Ampere subset (INFERRUM_UPSTREAM_CUDA_ARCHS, sm_80/86) while the per-family backend
+# libraries and the arch probe keep the full profile arch list. Blackwell/TMA/prompt targets are
+# replaced by refusing stubs for these profiles (see docs/oldgpu/BUILD.md).
+function(_inferrum_restrict_upstream_archs dir)
+  if(NOT BASALT_INFERRUM_OLDGPU OR NOT INFERRUM_UPSTREAM_CUDA_ARCHS)
+    return()
+  endif()
+  get_property(_targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_target IN LISTS _targets)
+    get_target_property(_keep "${_target}" INFERRUM_KEEP_PROFILE_ARCHS)
+    if(_keep)
+      continue()
+    endif()
+    get_target_property(_type "${_target}" TYPE)
+    if(NOT _type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
+      continue()
+    endif()
+    get_target_property(_sources "${_target}" SOURCES)
+    if(NOT _sources)
+      continue()
+    endif()
+    set(_has_cuda FALSE)
+    foreach(_src IN LISTS _sources)
+      if(_src MATCHES "\\.cu$")
+        set(_has_cuda TRUE)
+        break()
+      endif()
+    endforeach()
+    if(_has_cuda)
+      set_target_properties("${_target}" PROPERTIES CUDA_ARCHITECTURES "${INFERRUM_UPSTREAM_CUDA_ARCHS}")
+    endif()
+  endforeach()
+  get_property(_subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+  foreach(_sub IN LISTS _subdirs)
+    _inferrum_restrict_upstream_archs("${_sub}")
+  endforeach()
+endfunction()
+cmake_language(DEFER CALL _inferrum_restrict_upstream_archs "${CMAKE_SOURCE_DIR}")
+# INFERRUM-END
 
 # ---- final wiring after all targets exist ----------------------------
 function(inferrum_finalize_backends)

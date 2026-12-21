@@ -299,10 +299,14 @@ static bool dm_peer_tile_prepare(const void* fn) {
 }
 
 bool dec_moe_peer_tile_ok() {
+    // INFERRUM-BEGIN: nullable tile kernel pointer (old-GPU profile stubs return null -> capability check false)
+    const void* fn = dm_peer_fn_t_m0();
+    if (fn == nullptr) return false;
     cudaFuncAttributes at;
-    const bool ok = cudaFuncGetAttributes(&at, dm_peer_fn_t_m0()) == cudaSuccess;
+    const bool ok = cudaFuncGetAttributes(&at, fn) == cudaSuccess;
     cudaGetLastError();
     return ok;
+    // INFERRUM-END
 }
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }

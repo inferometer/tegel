@@ -1,3 +1,35 @@
+#if defined(BASALT_INFERRUM_OLDGPU)
+// INFERRUM-BEGIN: old-GPU profiles: the SDSA indexer/attention kernels use Blackwell block-scaled FP8 MMA; refusing stubs
+#include "basalt/models/mistral5/kernels.hpp"
+#include <stdexcept>
+namespace basalt::models::mistral5 {
+namespace {
+[[noreturn]] void sdsa_unavailable(const char* what) {
+    throw std::runtime_error(std::string("mistral5 ") + what + " is unavailable in an old-GPU build (needs sm_120a FP8 MMA)");
+}
+}  // namespace
+void kv_store(const float*, const float*, int64_t, const int32_t*, int, const SdsaCache&, void*) { sdsa_unavailable("kv_store"); }
+void idx_prepare(const float*, const float*, int64_t, const float*, const float*, float, const int32_t*, int, int, float,
+                 const SdsaCache&, float*, float*, void*) { sdsa_unavailable("idx_prepare"); }
+void idx_panels(const SdsaCache&, int, const float*, int, uint32_t*, float*, void*) { sdsa_unavailable("idx_panels"); }
+void idx_panel_scores(const float*, const float*, const int32_t*, int, int, const uint32_t*, int, float*, int64_t, void*) {
+    sdsa_unavailable("idx_panel_scores");
+}
+void idx_scores(const float*, const float*, const int32_t*, int, int, int, const SdsaCache&, int64_t, float*, int64_t, void*) {
+    sdsa_unavailable("idx_scores");
+}
+void idx_topk(const float*, int64_t, const int32_t*, int, int, int64_t, int32_t*, void*, void*) { sdsa_unavailable("idx_topk"); }
+size_t idx_topk_scratch_bytes(int, int, int64_t) { return 0; }
+size_t attn_scratch_bytes(int, int, int, int64_t) { return 0; }
+void sdsa_attend(const float*, int64_t, const int32_t*, const int32_t*, int, int, int, float, const SdsaCache&, int64_t, void*,
+                 float*, void*, const uint8_t* const*) { sdsa_unavailable("sdsa_attend"); }
+void sdsa_attend_q8_1(const float*, int64_t, const int32_t*, const int32_t*, int, int, int, float, const SdsaCache&, int64_t,
+                      void*, void*, void*, const uint8_t* const*) { sdsa_unavailable("sdsa_attend_q8_1"); }
+int sdsa_pass_rows(int limit, void*) { return limit; }
+void sdsa_attend_rows(const float*, int64_t, const int32_t*, const int32_t*, int, int, int, float, const SdsaCache&, float*,
+                      void*) { sdsa_unavailable("sdsa_attend_rows"); }
+}  // namespace basalt::models::mistral5
+#else
 // src/models/mistral5/kernels/sdsa.cu - the sparse MQA (basalt/models/mistral5/kernels.hpp): cache rows, the FP8
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
@@ -987,3 +1019,5 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
 }
 
 }  // namespace basalt::models::mistral5
+
+#endif  // BASALT_INFERRUM_OLDGPU

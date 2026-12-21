@@ -18,6 +18,9 @@ endif()
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+# INFERRUM-BEGIN: the runtime core is arch-neutral and keeps every profile architecture (sm_60..86)
+set_target_properties(core PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
+# INFERRUM-END
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -100,7 +103,8 @@ endif()
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
-add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
+set(_kernels_sources
+                        src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
@@ -131,6 +135,17 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
+# INFERRUM-BEGIN: old-GPU profiles replace the cluster/TMA GDN kernel TUs with refusing stubs
+if(BASALT_INFERRUM_OLDGPU)
+  list(REMOVE_ITEM _kernels_sources
+    src/kernels/cuda/gdn_window.cu
+    src/kernels/cuda/gdn_prompt.cu)
+  list(APPEND _kernels_sources
+    src/oldgpu/stubs/gdn_window_stub.cu
+    src/oldgpu/stubs/gdn_prompt_stub.cu)
+endif()
+# INFERRUM-END
+add_library(kernels STATIC ${_kernels_sources})
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

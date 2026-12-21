@@ -1,3 +1,4 @@
+#include "basalt/kernels/prefetch.hpp"  // INFERRUM
 namespace mkc {
 
 // the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
@@ -99,7 +100,9 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
+        // INFERRUM-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
+        basalt::kernels::bulk_prefetch_l2(c + o, sz);
+        // INFERRUM-END
     }
 }
 

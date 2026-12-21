@@ -21,6 +21,8 @@
 namespace basalt::models::inkling2 {
 namespace {
 
+#if !defined(BASALT_INFERRUM_OLDGPU)
+// INFERRUM-BEGIN: old-GPU profiles have no thread-block clusters; attention_window takes the decode split path
 // ---- the fused window attention ----------------------------------------------------------------------------------------
 //
 // A window of up to kFusedRows rows whose keys split in at most kClusterSplits slices of kUnit keys (every sliding-window
@@ -365,6 +367,8 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
 }
 
+#endif  // !BASALT_INFERRUM_OLDGPU
+// INFERRUM-END
 int launch_splits(int64_t max_keys, int slices) {
     return (int) std::min<int64_t>(slices, std::max<int64_t>(kWindowMmaSplits, (max_keys + 63) / 64));
 }
