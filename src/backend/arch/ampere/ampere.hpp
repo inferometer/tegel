@@ -1,0 +1,426 @@
+// src/backend/arch/ampere/ampere.hpp - internal contract of the Inferrum Ampere (sm_80/sm_86) backend.
+//
+// Fork-owned. Everything here is private to src/backend/arch/ampere/*; models interact only through the T0 backend
+// API (include/basalt/backend/**). No CUDA headers are included here so host-side callbacks and host tests can include
+// this header; CUDA launchers are declared with plain pointers/stream handles and implemented in kernels/*.cu.
+#pragma once
+
+#include "basalt/backend/backend.hpp"
+#include "basalt/backend/compat.hpp"
+#include "basalt/backend/device.hpp"
+#include "basalt/backend/ops.hpp"
+#include "basalt/backend/plan.hpp"
+#include "basalt/backend/stages/attention.hpp"
+#include "basalt/backend/stages/cpu.hpp"
+#include "basalt/backend/stages/ffn.hpp"
+#include "basalt/backend/stages/head.hpp"
+#include "basalt/backend/stages/mixer.hpp"
+#include "basalt/backend/stages/moe.hpp"
+#include "basalt/backend/stages/quant.hpp"
+
+#include "quant_math.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace basalt::backend::arch::ampere {
+
+/// Per-arch backend factory expanded by the T0 registry (BASALT_BUILT_BACKEND(ampere)).
+const Backend& make_backend();
+
+// ---- stable flags shared with T5 model migration --------------------------------------------------------------
+//
+// WeightView.flags / WeightPlan.flags / backend_tag bits (high bits so they never collide with the shared T3
+// codec's WeightView.flags scale-dtype bits 0..1 or repacked bit 8; see t3 codec.hpp):
+//   kWeightFlagDeviceResident - data (and scales, if any) already point at device memory; skip upload in
+//                               resolve_weight/prepare.
+//   kWeightFlagUploaded       - WeightPlan.repacked owns the device allocation (set by resolve_weight/prepare;
+//                               release_weight frees it).
+//   kWeightFlagHasRowScales   - plan.scales points at a device fp32 array [rows] (I8/F8_E4M3).
+//   kWeightFlagHasGlobalScale - plan.scales points at a device fp32 scalar (block formats with a tensor scale).
+// ExpertLayerView.flags bit:
+//   kExpertLayerFlagDeviceResident - all expert blob pointers already device memory.
+// Shared T3 scale dtype bits 0..1 (WeightView.flags): 0=FP32, 1=BF16, 2=FP16 row scales; host uploads convert
+// BF16/FP16 row scales to device FP32 so the kernels always read float scales.
+constexpr uint32_t kWeightFlagDeviceResident = 1u << 16;
+constexpr uint32_t kWeightFlagUploaded = 1u << 17;
+constexpr uint32_t kWeightFlagHasRowScales = 1u << 18;
+constexpr uint32_t kWeightFlagHasGlobalScale = 1u << 19;
+constexpr uint32_t kExpertLayerFlagDeviceResident = 1u << 16;
+
+// MoePlan.backend_tag bits (set by prepare): bit 0 = expert blobs device-resident.
+constexpr uint32_t kMoePlanPrepared = 1u << 0;
+
+// AttentionPlan.flags bit: the q projection weight has [n_head][2*head_dim] rows (q followed by gate per head).
+constexpr uint32_t kAttentionQHasGate = 1u << 0;
+
+// KV cache contract used by the Ampere attention/codec kernels:
+//   * F32: cell = float[n_kv * head_dim], F16: half[n_kv * head_dim], INT8: int8[...];
+//     cell_stride defaults to n_kv*head_dim*element_size bytes. FP8/NVFP4/K8V4/K8V5 are refused (not advertised).
+//   * INT8 scales: fp32 [cell_slot * n_kv + kv_head] in kv.k_scales / kv.v_scales.
+//   * A logical token position p maps to cell slot = (capacity>0 ? (cell0 + p) % capacity : cell0 + p); cell0 is
+//     the per-slot base (0 for a full-history linear cache). Far buffers are used when p >= kv.far.from.
+//   * AttentionShape has no head-map field: query head h uses kv head h / (n_head/n_kv) when n_head % n_kv == 0,
+//     else h % n_kv. Qwen4 q|gate layout (gated_output): q weight rows = n_head * 2 * head_dim with each head's
+//     [q(head_dim) | gate(head_dim)] contiguous; gated output multiplies attn_out by sigmoid(gate).
+//   * Attention q_norm/k_norm are direct RMSNorm weights (no +1 offset), eps = 1e-6 in the generic kernel.
+
+struct AmpereDeviceState {
+    int cc = 0;
+    int sms = 0;
+    int max_smem_optin = 0;
+    bool warm_done = false;
+    // Expert blob uploads made in Backend::prepare (MoePlan has no per-plan ownership field in the T0 API).
+    // Freed on close_device; lifetimes span the Device (documented lifecycle gap).
+    std::vector<void*> expert_uploads;
+};
+
+AmpereDeviceState* device_state(Device& device);
+void release_device_allocations(Device& device, AmpereDeviceState* st);
+
+// ---- host helpers (codec_ampere.cpp / ops_ampere.cpp) -------------------------------------------------------
+Result resolve_weight(Device& device, const FormRequest& req, FormAction action, WeightPlan& plan);
+void release_weight(Device& device, WeightPlan& plan);
+/// Ensures a WeightPlan backed by host pack bytes is uploaded to device memory (called from Backend::prepare).
+Result ensure_weight_device(Device& device, WeightPlan& plan);
+/// Uploads ExpertLayerView blobs/tables when not already device-resident.
+Result ensure_expert_layer_device(Device& device, MoePlan& plan);
+
+SupportLevel supports_format(Device& device, QuantFormat fmt, TensorRole role);
+bool supports_kv(Device& device, KvFormat fmt);
+
+// ---- launch argument PODs (filled by stage_ops.cpp, consumed by kernels/*.cu) --------------------------------
+
+struct GemmLaunchArgs {
+    const void* weight = nullptr;      // device row blocks [out_dim][in_dim]
+    QuantFormat fmt = QuantFormat::Unknown;
+    int64_t out_dim = 0;
+    int64_t in_dim = 0;
+    int64_t row_bytes = 0;             // bytes per weight row (0: amp_format_row_bytes)
+    const float* scales = nullptr;     // device: row scales [out_dim] for I8/F8, else optional global scale [1]
+    const float* x = nullptr;          // device [rows][x_stride]
+    int64_t x_stride = 0;              // elements (0: in_dim)
+    float* out = nullptr;              // device [rows][out_stride] float or bf16 bits when out_bf16
+    int64_t out_stride = 0;            // elements (0: out_dim)
+    const float* bias = nullptr;       // device [out_dim]
+    const float* residual = nullptr;   // device [rows][out_stride] added before epilogue (optional)
+    float out_scale = 1.0f;
+    float softcap = 0.0f;
+    bool out_bf16 = false;
+    int rows = 0;
+};
+
+struct NormLaunchArgs {
+    const float* x = nullptr;
+    const float* weight = nullptr;     // device [cols]
+    float* out = nullptr;              // may alias x when in_place
+    int64_t rows = 0;
+    int64_t cols = 0;
+    int64_t x_stride = 0;
+    int64_t out_stride = 0;
+    float eps = 1e-6f;
+};
+
+struct ActivationLaunchArgs {
+    const float* gate = nullptr;       // device [rows][n_ff] (stride n_ff)
+    const float* up = nullptr;         // device [rows][n_ff]
+    float* out = nullptr;              // device [rows][n_ff] (may alias gate)
+    int64_t count = 0;
+    ActivationKind act = ActivationKind::SwiGLU;
+    float clamp = 0.0f;
+    float gate_softcap = 0.0f;
+    float up_softcap = 0.0f;
+};
+
+struct RouterLaunchArgs {
+    const void* weight = nullptr;
+    QuantFormat fmt = QuantFormat::Unknown;
+    int64_t row_bytes = 0;
+    const float* scales = nullptr;
+    int64_t n_embd = 0;
+    int64_t n_expert = 0;
+    int top_k = 0;
+    RouterScore score = RouterScore::Softmax;
+    bool normalize = true;
+    float routed_scale = 1.0f;
+    float softcap = 0.0f;
+    const float* bias = nullptr;
+    const float* x = nullptr;
+    int64_t x_stride = 0;
+    float* logits = nullptr;           // device [rows][n_expert] raw logits (provided by caller/scratch)
+    float* scores_work = nullptr;      // device [n_expert] scratch for scores; null => kernel uses dynamic shared
+    int32_t* ids = nullptr;            // device [rows][top_k]
+    float* weights = nullptr;          // device [rows][top_k]
+    int rows = 0;
+    uint64_t shared_scores_bytes = 0;  // dynamic shared bytes when scores_work == null
+};
+
+// One routed-expert matrix blob view (per-expert stride in bytes).
+struct ExpertMatLaunch {
+    const void* data = nullptr;        // device blob base
+    QuantFormat fmt = QuantFormat::Unknown;
+    int64_t row_bytes = 0;             // per-row bytes inside one expert matrix
+    int64_t expert_stride = 0;         // bytes between experts
+    const float* scales = nullptr;     // I8/F8 row scales [n_expert * rows] or block global? per-expert null/1
+};
+
+struct MoeExpertLaunchArgs {
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_expert = 0;
+    int top_k = 0;
+    int rows = 0;
+    bool fused_gate_up = false;
+    ExpertMatLaunch gate_up;
+    ExpertMatLaunch gate;
+    ExpertMatLaunch up;
+    ExpertMatLaunch down;
+    ActivationKind act = ActivationKind::SwiGLU;
+    float clamp = 0.0f;
+    float gate_softcap = 0.0f;
+    float up_softcap = 0.0f;
+    const float* x = nullptr;
+    int64_t x_stride = 0;
+    const int32_t* ids = nullptr;
+    const float* weights = nullptr;
+    float* out = nullptr;              // device [rows][out_stride], accumulated into
+    int64_t out_stride = 0;
+    float* intermediate = nullptr;     // device [rows][n_ff]
+};
+
+struct AttentionKernelArgs {
+    // shape
+    int n_embd = 0;
+    int n_head = 0;
+    int n_kv = 0;
+    int head_dim = 0;
+    float scale = 0.0f;
+    int64_t sliding_window = 0;
+    bool gated_output = false;
+    bool output_bf16 = false;
+    RopeDesc rope;
+    // weights (device-resident)
+    const void* q_w = nullptr;
+    QuantFormat q_fmt = QuantFormat::Unknown;
+    int64_t q_row_bytes = 0;
+    int64_t q_rows = 0;
+    int64_t q_cols = 0;
+    const float* q_scales = nullptr;
+    const void* k_w = nullptr;
+    QuantFormat k_fmt = QuantFormat::Unknown;
+    int64_t k_row_bytes = 0;
+    int64_t k_rows = 0;
+    int64_t k_cols = 0;
+    const float* k_scales = nullptr;
+    const void* v_w = nullptr;
+    QuantFormat v_fmt = QuantFormat::Unknown;
+    int64_t v_row_bytes = 0;
+    int64_t v_rows = 0;
+    int64_t v_cols = 0;
+    const float* v_scales = nullptr;
+    const void* o_w = nullptr;
+    QuantFormat o_fmt = QuantFormat::Unknown;
+    int64_t o_row_bytes = 0;
+    int64_t o_rows = 0;
+    int64_t o_cols = 0;
+    const float* o_scales = nullptr;
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    const float* out_gate_bias = nullptr;
+    // call
+    const float* x = nullptr;          // [rows][n_embd]
+    float* out = nullptr;              // [rows][n_embd] float or bf16 bits
+    int rows = 0;
+    int64_t pos0 = 0;
+    const int32_t* pos_dev = nullptr;
+    KvCacheView kv;
+    // scratch partitions (device pointers, sized by stage_ops.cpp)
+    float* q_work = nullptr;           // rows * n_head * (gated?2:1) * head_dim
+    float* k_work = nullptr;           // rows * n_kv * head_dim
+    float* v_work = nullptr;           // rows * n_kv * head_dim
+    float* attn_out = nullptr;         // rows * n_head * head_dim
+};
+
+struct MixerLaunchArgs {
+    MixerShape shape;
+    // weights
+    const void* qkv_w = nullptr;
+    QuantFormat qkv_fmt = QuantFormat::Unknown;
+    int64_t qkv_row_bytes = 0;
+    int64_t qkv_rows = 0;
+    int64_t qkv_cols = 0;
+    const float* qkv_scales = nullptr;
+    const void* z_w = nullptr;         // gate projection (z) weight
+    QuantFormat z_fmt = QuantFormat::Unknown;
+    int64_t z_row_bytes = 0;
+    int64_t z_rows = 0;
+    int64_t z_cols = 0;
+    const float* z_scales = nullptr;
+    const void* a_w = nullptr;         // alpha weight [n_head][n_embd]
+    QuantFormat a_fmt = QuantFormat::Unknown;
+    int64_t a_row_bytes = 0;
+    int64_t a_rows = 0;
+    int64_t a_cols = 0;
+    const float* a_scales = nullptr;
+    const void* b_w = nullptr;         // beta weight [n_head][n_embd]
+    QuantFormat b_fmt = QuantFormat::Unknown;
+    int64_t b_row_bytes = 0;
+    int64_t b_rows = 0;
+    int64_t b_cols = 0;
+    const float* b_scales = nullptr;
+    const void* conv_w = nullptr;      // device [channels][conv_width]
+    QuantFormat conv_fmt = QuantFormat::Unknown;
+    int64_t conv_row_bytes = 0;
+    int64_t conv_rows = 0;
+    int64_t conv_cols = 0;
+    const float* conv_scales = nullptr;
+    const void* out_w = nullptr;       // out projection [n_embd][value_dim]
+    QuantFormat out_fmt = QuantFormat::Unknown;
+    int64_t out_row_bytes = 0;
+    int64_t out_rows = 0;
+    int64_t out_cols = 0;
+    const float* out_scales = nullptr;
+    const float* dt_bias = nullptr;    // device [h_v]
+    const float* a_log = nullptr;      // device [h_v]
+    const float* norm_w = nullptr;     // device [head_dim] (per-head RMS norm weight)
+    // state and IO
+    void* state = nullptr;             // device state region: conv_state then recurrence state
+    int64_t state_bytes = 0;
+    const float* x = nullptr;
+    float* out = nullptr;
+    int rows = 0;
+    int64_t pos0 = 0;
+    float* qkv_work = nullptr;         // rows * channels
+    float* z_work = nullptr;           // rows * value_dim
+    float* gate_work = nullptr;        // rows * h_v
+    float* beta_work = nullptr;        // rows * h_v
+    float* o_work = nullptr;           // rows * value_dim
+};
+
+struct SampleKernelArgs {
+    const float* logits = nullptr;     // device [rows][n_vocab]
+    int n_vocab = 0;
+    int rows = 0;
+    bool greedy = true;
+    int top_k = 0;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float temperature = 0.0f;
+    float repetition_penalty = 1.0f;
+    int penalty_last_n = 0;
+    uint64_t seed = 0;
+    const float* logit_bias = nullptr;
+    const uint32_t* allow_mask = nullptr;
+    int32_t* tokens = nullptr;
+    const int32_t* history = nullptr;
+    int history_len = 0;
+    const uint64_t* row_seeds = nullptr;
+    const uint64_t* row_counters = nullptr;
+    int* top_ids = nullptr;
+    int n_top = 0;
+    float* scratch = nullptr;          // rows * n_vocab floats (optional for pure greedy)
+};
+
+struct QuantizeKernelArgs {
+    const float* x = nullptr;
+    void* out = nullptr;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    QuantFormat dst_fmt = QuantFormat::Q8_0;
+    float* row_scales = nullptr;
+};
+
+struct DequantizeKernelArgs {
+    const void* src = nullptr;
+    QuantFormat src_fmt = QuantFormat::Unknown;
+    float* out = nullptr;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    const float* scales = nullptr;     // optional device scales (row/global) applied by the kernel
+};
+
+struct KvEncodeKernelArgs {
+    KvCacheView kv;
+    const float* src = nullptr;        // [cells][cell_stride_floats] float rows (n_kv*head_dim values per tensor)
+    int64_t cells = 0;
+    bool is_key = true;
+    int64_t cell0 = 0;                 // logical first position
+    int64_t cell_stride_floats = 0;    // 0 => n_kv*head_dim
+};
+
+struct KvDecodeKernelArgs {
+    KvCacheView kv;
+    float* dst = nullptr;              // [cells][cell_stride_floats]
+    int64_t cells = 0;
+    bool is_key = true;
+    int64_t cell0 = 0;
+    int64_t cell_stride_floats = 0;    // 0 => n_kv*head_dim
+};
+
+// ---- runtime *_supported gating / sm120a-only target stubs (capabilities.cpp) --------------------------------
+bool fp4_dense_supported(const DeviceCaps& caps);
+bool moe_fp4_supported(const DeviceCaps& caps);
+bool mxfp8_prompt_supported(const DeviceCaps& caps);
+bool hc_fp8_mix_supported(const DeviceCaps& caps);
+bool dense_tc_supported(const DeviceCaps& caps);
+bool hc_fused_supported(const DeviceCaps& caps);
+bool qsa_block_scores_bf16_ready(const DeviceCaps& caps);
+bool cluster_kernels_supported(const DeviceCaps& caps);
+bool warp_reduce_intrinsics_supported(const DeviceCaps& caps);
+bool q8_i8_mma_supported(const DeviceCaps& caps);
+
+// ---- CUDA launchers (implemented in kernels/*.cu) ------------------------------------------------------------
+Result launch_gemm(void* stream, const GemmLaunchArgs& args);
+Result launch_rmsnorm(void* stream, const NormLaunchArgs& args);
+Result launch_activation(void* stream, const ActivationLaunchArgs& args);
+Result launch_gate_mul(void* stream, const float* attn, const float* gate, float* out, int rows, int n_head,
+                       int head_dim, int gate_stride);
+Result warm_kernels(Device& device);
+Result launch_zero(void* stream, void* ptr, int64_t bytes);
+Result launch_router(void* stream, const RouterLaunchArgs& args);
+Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& args);
+Result launch_attention(void* stream, const AttentionKernelArgs& args);
+Result launch_gdn_mixer(void* stream, const MixerLaunchArgs& args);
+Result launch_sample(void* stream, const SampleKernelArgs& args);
+Result launch_quantize_act(void* stream, const QuantizeKernelArgs& args, float* scratch);
+Result launch_dequantize_rows(void* stream, const DequantizeKernelArgs& args);
+Result launch_kv_encode(void* stream, const KvEncodeKernelArgs& args);
+Result launch_kv_decode(void* stream, const KvDecodeKernelArgs& args);
+
+// Kernel-launch helper used by host callbacks: records/getlast error without synchronising.
+Result check_launch(void* stream, const char* what);
+
+// ---- host-side ops (stage_ops.cpp / cpu_expert.cpp) ----------------------------------------------------------
+Result attention_decode_op(Device& device, const AttentionPlan& plan, const AttentionDecodeArgs& args);
+Result attention_prompt_op(Device& device, const AttentionPlan& plan, const AttentionPromptArgs& args);
+Result attention_batch_op(Device& device, const AttentionPlan& plan, const AttentionBatchArgs& args);
+Result router_topk_op(Device& device, const RouterPlan& plan, const float* x, int rows, RouterOut& out, Scratch scratch,
+                      Stream stream);
+Result moe_decode_op(Device& device, const MoePlan& plan, const MoeDecodeArgs& args);
+Result moe_prompt_op(Device& device, const MoePlan& plan, const MoePromptArgs& args);
+Result ffn_decode_op(Device& device, const FfnPlan& plan, const FfnDecodeArgs& args);
+Result ffn_prompt_op(Device& device, const FfnPlan& plan, const FfnPromptArgs& args);
+Result mixer_step_op(Device& device, const MixerPlan& plan, const MixerArgs& args);
+Result mixer_chunk_op(Device& device, const MixerPlan& plan, const MixerArgs& args);
+Result head_logits_op(Device& device, const HeadPlan& plan, const HeadArgs& args);
+Result sample_draw_op(Device& device, const SamplePlan& plan, const SampleArgs& args);
+Result cpu_expert_decode_op(Device& device, const CpuExpertArgs& args);
+Result cpu_expert_prompt_op(Device& device, const CpuExpertArgs& args);
+Result codec_quantize_act(Device& device, const QuantizeArgs& args);
+Result codec_dequantize_rows(Device& device, const DequantizeArgs& args);
+Result codec_kv_encode(Device& device, const KvCacheView& kv, const float* src, int64_t cells, Stream stream);
+Result codec_kv_decode(Device& device, const KvCacheView& kv, float* dst, int64_t cells, Stream stream);
+
+// ---- scratch requirement helpers (bytes; host-visible for T5 planning and tests) -----------------------------
+
+inline uint64_t amp_align(uint64_t v, uint64_t a = 256) { return (v + a - 1) / a * a; }
+
+uint64_t ffn_scratch_bytes(const FfnPlan& plan, int rows);
+uint64_t attention_scratch_bytes(const AttentionPlan& plan, int rows);
+uint64_t router_scratch_bytes(const RouterPlan& plan, int rows);
+uint64_t moe_scratch_bytes(const MoePlan& plan, int rows);
+uint64_t mixer_scratch_bytes(const MixerPlan& plan, int rows);
+uint64_t head_scratch_bytes(const HeadPlan& plan, int rows);
+uint64_t sample_scratch_bytes(const SamplePlan& plan, int rows);
+
+}  // namespace basalt::backend::arch::ampere
