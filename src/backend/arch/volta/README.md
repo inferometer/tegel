@@ -11,8 +11,9 @@ their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported t
 - Factory: `basalt::backend::arch::volta::make_backend()` (`name = "cuda-volta"`)
 - Sources: `volta.hpp` (internal contract/POD launch args), `ops_volta.cpp` (descriptor/table/prepare),
   `codec_volta.cpp` (codec host + load-time repack), `stage_ops.cpp` (stage callbacks/scratch),
-  `cpu_expert.cpp` (host CPU expert bridge), `capabilities.cpp` (runtime predicates), `quant_math.hpp` (shared scalar
-  codec math), `kernels/*.cu|cuh` (device kernels).
+  `cpu_expert.cpp` (host CPU expert bridge), `ext_volta.*` (model extension registration / `OpTable::extension`
+  hook), `capabilities.cpp` (runtime predicates), `quant_math.hpp` (shared scalar codec math), `kernels/*.cu|cuh`
+  (device kernels).
 - Host tests: `tests/backend/arch/volta/volta_host_test.cpp` via `tests/backend/arch/volta/run_host_tests.sh legacy`.
 
 ## Build / test (CPU only, no GPU execution)
@@ -64,12 +65,12 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 | `mixer` | true / true | generic Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; `step`/`chunk` share the same per-row sequential kernels |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | scalar host SwiGLU expert implementation over host pack blobs (no AVX2/AVX-512 yet), multi-threaded over rows; supports all formats in `quant_math.hpp` |
+| `cpu` (CPU experts) | true / false (host blocking) | scalar host expert implementation over host pack blobs (no AVX2/AVX-512 yet), multi-threaded over rows; activation from `CpuExpertPlan.flags` bits 0..2 (`ActivationKind`; 0=SwiGLU default, GELU/GELUApprox/ReLU2/SiLU/Identity supported; values > 5 refused); supports all formats in `quant_math.hpp` |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls |
 | `verify` | false | model-specific verify/window extension not implemented; attention `tree_mask` refuses |
 | `drafter` | false | MTP/DFlash2/DSpark extension not implemented |
 | `vision` | false | use CPU vision; GPU vision tower not implemented |
-| `extension` | null | no model extensions registered yet |
+| `extension` | installed hook / plan-time lookup | `OpTable::extension = extension_lookup`; T5 registers model-owned `ExtensionEntry` tables via `ext_volta.hpp` (`register_extension_table`/`register_extension`, `clear_extension_registry` for tests; thread-safe, idempotent identical duplicate, conflicting abi refused). No model extensions are built in; unknown arch/version returns null so models use the generic stage ops. |
 | `*_supported` gating | host helpers | `fp4_dense_supported`, `moe_fp4_supported`, `mxfp8_prompt_supported`, `hc_fp8_mix_supported`, `dense_tc_supported`, `hc_fused_supported`, `qsa_block_scores_bf16_ready`, `cluster_kernels_supported`, `warp_reduce_intrinsics_supported`, `q8_i8_mma_supported`, `tensor_core_i8_supported`, `tensor_core_f16_kernels_used` all return false; `dp4a_supported`/`nanosleep_supported`/`tensor_core_f16_supported` true on sm_70/sm_72 only (hardware facts; the last is not a promise of a kernel path); `cp_async_supported` false; `shared_memory_limit_bytes` returns min(runtime default, 48 KiB) |
 
 `prepare_stage_plan` (`Backend::prepare`) validates every populated stage plan's weight formats/shapes, uploads
@@ -158,7 +159,9 @@ applied by the generic GEMM/router paths.
   the backend computes all experts on GPU. This is our interpretation of the underspecified T0 hook contract.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; **scalar** (no AVX2/AVX-512 yet)
-  implementation over all `quant_math.hpp` formats; SwiGLU only; external per-expert scales not applied.
+  implementation over all `quant_math.hpp` formats; activation from `CpuExpertPlan.flags` bits 0..2
+  (`static_cast<uint32_t>(ActivationKind)`, 0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields;
+  external per-expert scales not applied.
 
 ## GDN mixer assumptions (validate with Qwen4/Qwen35 before trusting)
 
@@ -181,6 +184,26 @@ parity-checked on hardware yet; T5 should treat GDN as needing a parity gate.
   FP32-decoded generic kernel should be checked with tolerance, not bitwise.
 - `gemm_generic_kernel` decodes any other format on the fly; F16 weights go through `__half2float`, BF16/FP8/FP4
   through exact software tables. Accumulation and outputs are FP32 (optional BF16 store via software rounding).
+
+## Model extension registry (`ext_volta.hpp`)
+
+`OpTable::extension` is always installed (`extension_lookup`); `volta.hpp` includes `ext_volta.hpp` so
+model code can register extensions through the backend contract header:
+
+```cpp
+static const basalt::backend::ExtensionEntry kMyModelExt[] = {
+    {"qwen4exp", 1, &my_qwen4_ops},
+};
+basalt::backend::arch::volta::register_extension_table(kMyModelExt, 1);
+```
+
+- Registration is plan/startup-time only (mutex-protected); lookups through the T0 `find_extension`/`extension_for`/
+  `has_extension` helpers work per `Device`. Unknown `(model_arch, version)` returns null so models fall back to the
+  generic stage ops; `StageId::Extension` counts available as soon as the hook is installed (empty registry included).
+- `register_extension_table` skips entries with null arch/abi, treats identical duplicate registration as idempotent,
+  and refuses a conflicting abi for the same `(model_arch, version)` (`Status::Refused`, existing table unchanged).
+  `register_extension` registers one entry; null arch/abi and null table with count > 0 are `Status::Error`;
+  `clear_extension_registry()` is for tests/teardown. Capacity is 256 entries. Mirrors `ext_ampere.hpp`/`ext_turing.hpp`.
 
 ## Donor attribution / licenses
 
@@ -212,7 +235,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 |---|---|---|
 | High | **No Volta GPU hardware locally and no GPU execution/parity**: verified only by CPU compile (CUDA 12.9 sm_70/72), host tests and cuobjdump coverage; all kernel/runtime semantics (dp4a int8 path, attention/KV, MoE, GDN, sampler, software NVFP4/MXFP8/E4M3 decode) unvalidated on V100/Xavier | Run GPU parity suite under `tests/backend/arch/volta/` when a Volta machine is available: per-op vs CPU/scalar oracle, KV roundtrip, greedy identity, captured-vs-eager |
 | High | **Generic scalar-fallback performance only**: no FP16 HMMA/WMMA (`tensor_core_f16_kernels_used=false`), no int8 tensor cores on Volta (IMMA is sm_75+), GEMM/MoE/router/attention decode elements scalar/on-the-fly; dp4a only for Q8_0/I8; sampler/attention/GDN serial per row; CPU expert bridge scalar | Port measured Volta HMMA/WMMA FP16 tiles and dp4a block kernels from Lapilli / donor experiments only after hardware validation; benchmark with full shape metadata |
-| High | **Model extensions absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions inferred; GDN equations inferred | T5 defines model extension ABIs and migrates Qwen4/Qwen35; add verify/drafter extensions; validate conventions on hardware |
+| High | **Model-specific op implementations absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions inferred; GDN equations inferred. **Extension hook is wired and tested** (`ext_volta.hpp`, `OpTable::extension = extension_lookup`) so T5 can register model tables without editing Volta files | T5 registers model extension tables through `ext_volta.hpp` and migrates Qwen4/Qwen35; add verify/drafter extension ops; validate conventions on hardware |
 | Medium | **Shared T3 Volta profile mismatch**: T3 says standard GGUF blocks/I8 Native and NVFP4/NVFP4_PLANES/MXFP8 Decode; this backend reports GGUF blocks Decode (no packed dp4a block kernel), Q8_0/I8 Native (dp4a), NVFP4/MXFP8 Decode, NVFP4_PLANES Repack (no row-block plane decoder); T3 `install_codec` not wired over this backend (same split as T4 ampere, C16) | Orchestrator/T4b reconcile codec ownership/policy; if plane Decode is required implement an NVFP4_PLANES device decoder; add cross-backend codec integration test |
 | Medium | **Repack only from host bytes to Q8_0**; `NVFP4_PLANES` only usable via Repack; device-resident NVFP4_PLANES refused | Add device plane decoder or repack target policy if a real pack needs it; extend repack tests on GPU |
 | Medium | **sm_72 (Xavier) shares the sm_70 cubin family only**; no dedicated sm_72 tuning/probe; shared-memory 48 KiB default though Volta allows 96 KiB opt-in | Keep family compile coverage; if a Jetson/Xavier user appears, measure and tune with real hardware |
