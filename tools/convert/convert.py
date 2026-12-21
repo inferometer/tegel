@@ -271,6 +271,11 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    if arch.name == "qwen35":
+        # qwen35 packs carry every tensor in gguf/meta.tensors in the forms its loader reads (not the dense pool or
+        # mtp/* sections); the rule renames and re-encodes the source tensors itself.
+        from arch import qwen35 as Q35
+        return Q35.build(a, paths, out, dry)
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -607,7 +612,8 @@ def main():
     ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
                     help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
                          "is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, ...; one section over it is an error")
-    ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
+    ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch "
+                    "(qwen35: the standalone MTP GGUF file instead)")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
     ap.add_argument("--name")

@@ -217,6 +217,9 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
+    if meta.get("arch") == "qwen35":
+        from arch import qwen35 as Q35
+        return Q35.verify(pack, first_gguf, workers)
     with _working_set_cap(max_ram):
         return _verify(pack, first_gguf, workers, max_ram, m, meta)
 
