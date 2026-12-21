@@ -110,7 +110,11 @@ Result codec_resolve_weight(Device& device, const FormRequest& req, FormAction a
     }
 
     if (action == FormAction::Repack) {
-        if (level == SupportLevel::None) {
+        if (req.role == TensorRole::Norm || req.role == TensorRole::Vision) {
+            return refused(std::string("resolve_weight: role ") +
+                           std::to_string(static_cast<int>(req.role)) + " cannot repack weights");
+        }
+        if (level == SupportLevel::None && !scalar_repack_fallback_format(src.fmt)) {
             return refused(std::string("resolve_weight: ") + quant_format_name(src.fmt) +
                            " is not supported for repack on " + arch_family_name(profile.family));
         }
@@ -324,9 +328,10 @@ Result resolve_weight_ex(Device& device, const FormRequestEx& request, FormChoic
         request.repack_target == QuantFormat::Unknown ? profile.repack_target : request.repack_target;
     const bool target_ok = repack_target_supported(requested_target);
     auto repackable = [&](const WeightView& v, SupportLevel level) -> bool {
-        if (level == SupportLevel::None || v.fmt == QuantFormat::Unknown) return false;
+        if (v.fmt == QuantFormat::Unknown) return false;
         if (req.role == TensorRole::Norm || req.role == TensorRole::Vision) return false;
-        if (!scalar_decoder_available(v.fmt)) return false;
+        if (!scalar_weight_decoder_available(v.fmt)) return false;
+        if (level == SupportLevel::None && !scalar_repack_fallback_format(v.fmt)) return false;
         return target_ok;
     };
     const bool can_src = req.policy.allow_repack && repackable(req.source, src_level);

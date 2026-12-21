@@ -8,6 +8,13 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
+// ggml block layouts, codebooks and sign/grid tables (llama.cpp 3cf03257f219, MIT) for the IQ formats. Defined in
+// this translation unit only (static const tables in C++ mode); the scalar decoders below transcribe
+// src/kernels/cpu/ggml/ggml_quants.c and read through byte-safe helpers.
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "basalt/ggml/ggml_common.h"
+
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -343,6 +350,197 @@ Result dec_mxfp8(const uint8_t* block, float* out) {
     return {};
 }
 
+// ---- IQ1/IQ2/IQ3 formats (decoders transcribed from dequantize_row_iq* in src/kernels/cpu/ggml/ggml_quants.c) ----
+
+inline float grid_u8(uint64_t grid, int j) {
+    return static_cast<float>(static_cast<uint8_t>((grid >> (8 * j)) & 0xFFu));
+}
+inline float grid_u8_32(uint32_t grid, int j) {
+    return static_cast<float>(static_cast<uint8_t>((grid >> (8 * j)) & 0xFFu));
+}
+inline float grid_i8(uint64_t grid, int j) {
+    return static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>((grid >> (8 * j)) & 0xFFu)));
+}
+inline float sign_f(uint8_t signs, int j) { return (signs & kmask_iq2xs[j]) ? -1.0f : 1.0f; }
+
+Result dec_iq2_xxs(const uint8_t* block, float* out) {
+    // block_iq2_xxs { fp16 d; uint16_t qs[32] } = 66 bytes; 8 x 32 values (4 sub-groups of 8 per ib32).
+    const float d = fp16_to_f32(rd16(block));
+    const uint8_t* qs = block + 2;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t* p = qs + 8 * ib32;
+        const uint32_t aux0 = rd32(p);
+        const uint32_t aux1 = rd32(p + 4);
+        const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t idx = static_cast<uint8_t>((aux0 >> (8 * l)) & 0xFFu);
+            const uint64_t grid = iq2xxs_grid[idx];
+            const uint8_t signs = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            for (int j = 0; j < 8; ++j) {
+                out[ib32 * 32 + l * 8 + j] = db * grid_u8(grid, j) * sign_f(signs, j);
+            }
+        }
+    }
+    return {};
+}
+
+Result dec_iq2_xs(const uint8_t* block, float* out) {
+    // block_iq2_xs { fp16 d; uint16_t qs[32]; uint8_t scales[8] } = 74 bytes.
+    const float d = fp16_to_f32(rd16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* scales = block + 66;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0x0F)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q = rd16(qs + 8 * ib32 + 2 * l);
+            const uint64_t grid = iq2xs_grid[q & 511u];
+            const uint8_t signs = ksigns_iq2xs[q >> 9];
+            const float dl = l < 2 ? db0 : db1;
+            for (int j = 0; j < 8; ++j) {
+                out[ib32 * 32 + l * 8 + j] = dl * grid_u8(grid, j) * sign_f(signs, j);
+            }
+        }
+    }
+    return {};
+}
+
+Result dec_iq2_s(const uint8_t* block, float* out) {
+    // block_iq2_s { fp16 d; uint8_t qs[64] (32 codes + 32 signs); uint8_t qh[8]; uint8_t scales[8] } = 82 bytes.
+    const float d = fp16_to_f32(rd16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* qh = block + 66;
+    const uint8_t* scales = block + 74;
+    const uint8_t* signs_base = qs + 32;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0x0F)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
+        const uint8_t* q = qs + 4 * ib32;
+        const uint8_t* sg = signs_base + 4 * ib32;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = static_cast<uint32_t>(q[l]) |
+                                 (static_cast<uint32_t>(qh[ib32] << (8 - 2 * l)) & 0x300u);
+            const uint64_t grid = iq2s_grid[idx];
+            const float dl = l < 2 ? db0 : db1;
+            for (int j = 0; j < 8; ++j) {
+                out[ib32 * 32 + l * 8 + j] = dl * grid_u8(grid, j) * sign_f(sg[l], j);
+            }
+        }
+    }
+    return {};
+}
+
+Result dec_iq3_xxs(const uint8_t* block, float* out) {
+    // block_iq3_xxs { fp16 d; uint8_t qs[96] (64 codes + 32 scales/signs) } = 98 bytes.
+    const float d = fp16_to_f32(rd16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* scales_and_signs = qs + 64;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint32_t aux = rd32(scales_and_signs + 4 * ib32);
+        const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint8_t* q = qs + 8 * ib32;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            const uint32_t g1 = iq3xxs_grid[q[2 * l + 0]];
+            const uint32_t g2 = iq3xxs_grid[q[2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                out[ib32 * 32 + l * 8 + j + 0] = db * grid_u8_32(g1, j) * sign_f(signs, j + 0);
+                out[ib32 * 32 + l * 8 + j + 4] = db * grid_u8_32(g2, j) * sign_f(signs, j + 4);
+            }
+        }
+    }
+    return {};
+}
+
+Result dec_iq3_s(const uint8_t* block, float* out) {
+    // block_iq3_s { fp16 d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4] } = 110 bytes.
+    const float d = fp16_to_f32(rd16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* qh = block + 66;
+    const uint8_t* signs = block + 74;
+    const uint8_t* scales = block + 106;
+    for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+        const int sc_idx = ib32 / 2;
+        const float db1 = d * static_cast<float>(1 + 2 * (scales[sc_idx] & 0x0F));
+        const float db2 = d * static_cast<float>(1 + 2 * (scales[sc_idx] >> 4));
+        for (int half = 0; half < 2; ++half) {
+            const float db = half == 0 ? db1 : db2;
+            const uint8_t* q = qs + 16 * sc_idx + 8 * half;
+            const uint8_t* sg = signs + 8 * sc_idx + 4 * half;
+            const uint8_t qhv = qh[2 * sc_idx + half];
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx1 = static_cast<uint32_t>(q[2 * l + 0]) |
+                                      (static_cast<uint32_t>(qhv << (8 - 2 * l)) & 256u);
+                const uint32_t idx2 = static_cast<uint32_t>(q[2 * l + 1]) |
+                                      (static_cast<uint32_t>(qhv << (7 - 2 * l)) & 256u);
+                const uint32_t g1 = iq3s_grid[idx1];
+                const uint32_t g2 = iq3s_grid[idx2];
+                for (int j = 0; j < 4; ++j) {
+                    out[sc_idx * 64 + half * 32 + l * 8 + j + 0] =
+                        db * grid_u8_32(g1, j) * sign_f(sg[l], j + 0);
+                    out[sc_idx * 64 + half * 32 + l * 8 + j + 4] =
+                        db * grid_u8_32(g2, j) * sign_f(sg[l], j + 4);
+                }
+            }
+        }
+    }
+    return {};
+}
+
+Result dec_iq1_s(const uint8_t* block, float* out) {
+    // block_iq1_s { fp16 d; uint8_t qs[32]; uint16_t qh[8] } = 50 bytes.
+    const float d = fp16_to_f32(rd16(block));
+    const uint8_t* qs = block + 2;
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t qhv = rd16(block + 34 + 2 * ib);
+        const float dl = d * static_cast<float>(2 * ((qhv >> 12) & 7) + 1);
+        const float delta = (qhv & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + l]) |
+                                 (static_cast<uint32_t>((qhv >> (3 * l)) & 7) << 8);
+            const uint64_t grid = iq1s_grid[idx];
+            for (int j = 0; j < 8; ++j) {
+                out[ib * 32 + l * 8 + j] = dl * (grid_i8(grid, j) + delta);
+            }
+        }
+    }
+    return {};
+}
+
+Result dec_iq1_m(const uint8_t* block, float* out) {
+    // block_iq1_m { uint8_t qs[32]; uint8_t qh[16]; uint8_t scales[8] } = 56 bytes; the fp16 super-scale is packed
+    // into the high nibbles of the four little-endian uint16 scale words.
+    uint16_t sc[4];
+    for (int k = 0; k < 4; ++k) sc[k] = rd16(block + 48 + 2 * k);
+    const uint16_t scale_u16 = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                                    ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+    const float d = fp16_to_f32(scale_u16);
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t scv = sc[ib / 2];
+        const float dl1 = d * static_cast<float>(2 * ((scv >> (6 * (ib % 2) + 0)) & 7) + 1);
+        const float dl2 = d * static_cast<float>(2 * ((scv >> (6 * (ib % 2) + 3)) & 7) + 1);
+        const uint8_t* qs = block + 4 * ib;
+        const uint8_t* qh = block + 32 + 2 * ib;
+        uint16_t idx[4];
+        idx[0] = static_cast<uint16_t>(qs[0] | ((qh[0] << 8) & 0x700));
+        idx[1] = static_cast<uint16_t>(qs[1] | ((qh[0] << 4) & 0x700));
+        idx[2] = static_cast<uint16_t>(qs[2] | ((qh[1] << 8) & 0x700));
+        idx[3] = static_cast<uint16_t>(qs[3] | ((qh[1] << 4) & 0x700));
+        const float delta[4] = {(qh[0] & 0x08) ? -IQ1M_DELTA : IQ1M_DELTA,
+                                (qh[0] & 0x80) ? -IQ1M_DELTA : IQ1M_DELTA,
+                                (qh[1] & 0x08) ? -IQ1M_DELTA : IQ1M_DELTA,
+                                (qh[1] & 0x80) ? -IQ1M_DELTA : IQ1M_DELTA};
+        for (int l = 0; l < 4; ++l) {
+            const float dl = l < 2 ? dl1 : dl2;
+            const uint64_t grid = iq1s_grid[idx[l]];
+            for (int j = 0; j < 8; ++j) {
+                out[ib * 32 + l * 8 + j] = dl * (grid_i8(grid, j) + delta[l]);
+            }
+        }
+    }
+    return {};
+}
+
 // Reads one row scale for I8/F8_E4M3 from view.scales (or tensor_scale / 1.0 when scales is null).
 float row_scale_for(const WeightView& view, int64_t row) {
     if (view.scales == nullptr) return view.tensor_scale != nullptr ? *view.tensor_scale : 1.0f;
@@ -555,6 +753,13 @@ Result dequantize_block(QuantFormat fmt, const uint8_t* block, float* out) {
         case QuantFormat::MXFP4: return dec_mxfp4(block, out);
         case QuantFormat::NVFP4: return dec_nvfp4(block, out);
         case QuantFormat::MXFP8: return dec_mxfp8(block, out);
+        case QuantFormat::IQ1_S: return dec_iq1_s(block, out);
+        case QuantFormat::IQ1_M: return dec_iq1_m(block, out);
+        case QuantFormat::IQ2_XXS: return dec_iq2_xxs(block, out);
+        case QuantFormat::IQ2_XS: return dec_iq2_xs(block, out);
+        case QuantFormat::IQ2_S: return dec_iq2_s(block, out);
+        case QuantFormat::IQ3_XXS: return dec_iq3_xxs(block, out);
+        case QuantFormat::IQ3_S: return dec_iq3_s(block, out);
         default:
             return refused(std::string("dequantize_block: no scalar block decoder for ") + quant_format_name(fmt));
     }

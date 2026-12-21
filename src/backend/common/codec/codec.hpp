@@ -114,9 +114,12 @@ inline CodecProfile profile_from_device(const Device& device) { return profile_f
 ///   * Unknown family (future/other backends): capability-driven from DeviceCaps flags (F32/F16/BF16 Native,
 ///     Norm float Native, Vision None, dp4a/tensor flags may promote formats to Native, FP8/FP4 flags may promote
 ///     the corresponding formats).
-///   * Not supported on old cards (None -> clear refusal): IQ1_S/IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, TQ1_0/TQ2_0,
-///     Q1_0, Q8_1/Q8_K (activation-only formats), Q8P (engine-only planes) and tensor-dependent EXL3*/STQ_PAIR1
-///     trellis formats (no scalar decoder; convert the pack).
+///   * None (device backends do not decode/consume them; clear refusal on the T0 path): IQ1_S/IQ1_M, IQ2_XXS/XS/S,
+///     IQ3_XXS/S, TQ1_0/TQ2_0, Q1_0, Q8_1/Q8_K (activation-only formats), Q8P (engine-only planes) and
+///     tensor-dependent EXL3*/STQ_PAIR1 trellis formats. IQ1/IQ2/IQ3 have exact scalar reference decoders and are
+///     exposed as explicit load-time Repack-only fallback through form_capabilities()/FormRequestEx/resolve_weight_ex
+///     (see scalar_repack_fallback_format()); the regular T0 resolve_weight still refuses them until the per-arch
+///     codec_*.cpp adds them to its supports_format Repack tier (T4/T6/T7 follow-up).
 SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorRole role);
 
 /// ---- C7 extension: separate decode/repack capabilities and explicit repack target -----------------------------
@@ -126,9 +129,10 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
 // but T0's resolver refuses it when allow_decode=false even if allow_repack=true. These fork-owned helpers expose
 // the two fallback capabilities independently without changing any T0 header or the existing CodecOps policy.
 
-/// True when the common scalar reference codec can repack `fmt` (for `role`) to `target`. Requires a non-None
-/// support level, a scalar decoder for the source format, a non-Norm/non-Vision role and a target supported by
-/// repack_to_host (Q8_0, F16, BF16, F32).
+/// True when the common scalar reference codec can repack `fmt` (for `role`) to `target`. Requires a
+/// non-Norm/non-Vision role, a scalar weight decoder for the source format, a target supported by repack_to_host
+/// (Q8_0, F16, BF16, F32), and either a non-None SupportLevel or scalar_repack_fallback_format(fmt) (IQ1/IQ2/IQ3
+/// Repack-only load path even though the device SupportLevel is None).
 bool can_repack_to(const CodecProfile& profile, QuantFormat fmt, TensorRole role, QuantFormat target);
 
 /// Chosen repack target for (fmt, role): profile.repack_target when can_repack_to holds, else Unknown.
@@ -137,7 +141,8 @@ QuantFormat repack_target_for(const CodecProfile& profile, QuantFormat fmt, Tens
 /// Independent capability view for one (fmt, role):
 ///   native  - level == Native (backend-native kernel path)
 ///   decode  - level == Native or Decode (usable with allow_decode; software decode fallback)
-///   repack  - load-time repack to repack_target is available (also true for Decode-level formats, fixing C7)
+///   repack  - load-time scalar repack to repack_target is available: true for Decode/Repack levels, and for the
+///             IQ1/IQ2/IQ3 scalar-repack fallback formats even when level == None (explicit allow_repack required)
 struct FormCapabilities {
     SupportLevel level = SupportLevel::None;
     bool native = false;
@@ -177,8 +182,16 @@ void release_weight_ex(Device& device, WeightPlan& plan);
 /// scales [cell][n_kv][head_dim/64] (one amax/127 scale per 64 values).
 bool supports_kv(const CodecProfile& profile, KvFormat fmt);
 
-/// True when the scalar reference codec has a decoder for `fmt` (fixed-block or whole-matrix layout).
+/// True when the common scalar reference codec has a decoder for `fmt` (fixed-block or whole-matrix layout).
+/// Includes the activation-only Q8_1/Q8_K and the IQ1/IQ2/IQ3 families.
 bool scalar_decoder_available(QuantFormat fmt);
+/// True for a weight format the scalar codec can decode (scalar_decoder_available minus activation-only Q8_1/Q8_K;
+/// Q8P has no decoder). Repack/dequantize paths use this instead of accepting activation-only formats as weights.
+bool scalar_weight_decoder_available(QuantFormat fmt);
+/// True for IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S: device backends report SupportLevel None (no device
+/// decoder), but the common scalar codec can decode and load-time repack them to a supported form when the caller
+/// explicitly allows repack through FormRequestEx/resolve_weight_ex (or calls repack_to_host directly).
+bool scalar_repack_fallback_format(QuantFormat fmt);
 
 /// Human-readable per-role support matrix for diagnostics (`basalt doctor`, `--gpu-plan --print-forms`).
 std::string matrix_string(const CodecProfile& profile);
