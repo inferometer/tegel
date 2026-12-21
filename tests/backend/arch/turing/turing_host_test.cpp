@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -588,6 +589,53 @@ void test_prepare_stage_plan() {
     StagePlan sp_r;
     sp_r.router = &router;
     check(prepare_stage_plan(*dev, sp_r, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "router prepare ok");
+
+    // Router route_flags validation: selection-only bit accepted, unknown bits refused.
+    {
+        RouterPlan rf = router;
+        rf.route_flags = kRouteBiasSelectionOnly;
+        StagePlan spf;
+        spf.router = &rf;
+        check(prepare_stage_plan(*dev, spf, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
+              "router selection-only bias flag accepted");
+        RouterPlan rbad = router;
+        rbad.route_flags = 0x80000000u;
+        StagePlan spb;
+        spb.router = &rbad;
+        check(!prepare_stage_plan(*dev, spb, CapturePolicy{}, Stream{}).ok(),
+              "router unknown route_flags bits refused");
+    }
+    // Row-scale weights (I8/F8_E4M3) with null scales must be refused unless kWeightFlagUnitScale is explicit.
+    {
+        RouterPlan ri;
+        ri.n_embd = 8;
+        ri.n_expert = 2;
+        ri.top_k = 1;
+        ri.router = fake_weight(2, 8, QuantFormat::I8);
+        ri.ops = &dev->ops().router;
+        StagePlan spi;
+        spi.router = &ri;
+        Result rr = prepare_stage_plan(*dev, spi, CapturePolicy{}, Stream{});
+        check(rr.status == Status::Refused && rr.message.find("requires per-row scales") != std::string::npos,
+              "I8 weight without row scales refused");
+        ri.router.backend_tag |= tb::kWeightFlagUnitScale;
+        rr = prepare_stage_plan(*dev, spi, CapturePolicy{}, Stream{});
+        check(rr.ok(), "I8 weight with explicit kWeightFlagUnitScale accepted");
+        RouterPlan rif8;
+        rif8.n_embd = 8;
+        rif8.n_expert = 2;
+        rif8.top_k = 1;
+        rif8.router = fake_weight(2, 8, QuantFormat::F8_E4M3);
+        rif8.ops = &dev->ops().router;
+        StagePlan sp8;
+        sp8.router = &rif8;
+        rr = prepare_stage_plan(*dev, sp8, CapturePolicy{}, Stream{});
+        check(rr.status == Status::Refused, "F8_E4M3 weight without row scales refused");
+        static const float row_scales[2] = {1.0f, 1.0f};
+        rif8.router.scales = row_scales;
+        rr = prepare_stage_plan(*dev, sp8, CapturePolicy{}, Stream{});
+        check(rr.ok(), "F8_E4M3 weight with row scales accepted");
+    }
 
     // Head
     HeadPlan head;
@@ -1244,13 +1292,95 @@ void test_quant_math() {
         float work[4];
         int32_t ids[2];
         float w[2];
-        tb::tur_route_topk(logits, 4, 2, RouterScore::Softmax, true, 1.0f, 0.0f, work, ids, w);
-        check(ids[0] == 1 && ids[1] == 2, "route top2 ids");
+        uint32_t status = 0xFFFFFFFFu;
+        check(tb::tur_route_topk(logits, 4, 2, RouterScore::Softmax, true, 1.0f, 0.0f, work, ids, w, nullptr, 0, &status) &&
+                  ids[0] == 1 && ids[1] == 2 && status == kRouterStatusOk,
+              "route top2 ids");
         check(near(w[0] + w[1], 1.0f, 1e-6f) && w[0] > w[1], "route normalized weights");
         float logits_tie[3] = {1.0f, 1.0f, 1.0f};
-        tb::tur_route_topk(logits_tie, 3, 1, RouterScore::Softmax, false, 2.0f, 0.0f, work, ids, w);
-        check(ids[0] == 0, "route tie picks lowest index");
+        check(tb::tur_route_topk(logits_tie, 3, 1, RouterScore::Softmax, false, 2.0f, 0.0f, work, ids, w) && ids[0] == 0,
+              "route tie picks lowest index");
         check(near(w[0], 2.0f / 3.0f, 1e-6f), "route routed_scale applied");
+
+        // Independent Python-derived oracle (HF sigmoid router / upstream Basalt selection-only semantics).
+        // logits [0.2,-0.4,0.1,0.7,-0.3], bias [0.1,0.9,-0.2,0.05,0.4], top3, normalize, scale 2.5.
+        float lg[5] = {0.2f, -0.4f, 0.1f, 0.7f, -0.3f};
+        float bi[5] = {0.1f, 0.9f, -0.2f, 0.05f, 0.4f};
+        int32_t si[3];
+        float sw[3];
+        float wk[5];
+        uint32_t st = 0xFFFFFFFFu;
+        bool ok = tb::tur_route_topk(lg, 5, 3, RouterScore::Sigmoid, true, 2.5f, 0.0f, wk, si, sw, bi, kRouteBiasSelectionOnly, &st);
+        check(ok && st == kRouterStatusOk, "route selection-only sigmoid valid");
+        check(si[0] == 1 && si[1] == 4 && si[2] == 3, "route selection-only sigmoid ids");
+        check(near(sw[0], 0.671065016f, 1e-5f) && near(sw[1], 0.711607172f, 1e-5f) &&
+                  near(sw[2], 1.11732781f, 1e-5f),
+              "route selection-only sigmoid unbiased weights");
+        // Legacy default (bit clear): bias is added before sigmoid and affects weights/logits.
+        ok = tb::tur_route_topk(lg, 5, 3, RouterScore::Sigmoid, true, 2.5f, 0.0f, wk, si, sw, bi, 0, &st);
+        check(ok && st == kRouterStatusOk, "route legacy bias valid");
+        check(si[0] == 3 && si[1] == 1 && si[2] == 0, "route legacy bias ids");
+        check(near(sw[0], 0.905050026f, 1e-5f) && near(sw[1], 0.829467759f, 1e-5f) &&
+                  near(sw[2], 0.765482215f, 1e-5f),
+              "route legacy bias weights");
+
+        // Selection-only Softmax: logit+bias picks experts, weights are softmax over the chosen unbiased logits.
+        float lsm[4] = {1.0f, 3.0f, 2.0f, 0.0f};
+        float bsm[4] = {0.0f, 0.0f, 2.0f, -1.0f};
+        int32_t smi[2];
+        float smw[2];
+        float wsm[4];
+        st = 0xFFFFFFFFu;
+        ok = tb::tur_route_topk(lsm, 4, 2, RouterScore::Softmax, true, 1.0f, 0.0f, wsm, smi, smw, bsm, kRouteBiasSelectionOnly, &st);
+        check(ok && st == kRouterStatusOk && smi[0] == 2 && smi[1] == 1,
+              "route selection-only softmax ids from logit+bias");
+        check(near(smw[0], 0.268941421f, 1e-5f) && near(smw[1], 0.731058579f, 1e-5f),
+              "route selection-only softmax unbiased weights");
+        ok = tb::tur_route_topk(lsm, 4, 2, RouterScore::Softmax, true, 1.0f, 0.0f, wsm, smi, smw, bsm, 0, &st);
+        check(ok && st == kRouterStatusOk && smi[0] == 2 && smi[1] == 1 && near(smw[0], 0.731058579f, 1e-5f) &&
+                  near(smw[1], 0.268941421f, 1e-5f),
+              "route legacy softmax bias in logits and weights");
+
+        // NaN / non-finite / too-few-finite-candidate rows are deterministically poisoned + degenerate status.
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+        int32_t bad_ids[2] = {7, 7};
+        float bad_w[2] = {9.0f, 9.0f};
+        st = kRouterStatusOk;
+        float lg_nan[3] = {1.0f, nan_v, 2.0f};
+        ok = tb::tur_route_topk(lg_nan, 3, 2, RouterScore::Sigmoid, true, 1.0f, 0.0f, wk, bad_ids, bad_w, nullptr, 0, &st);
+        check(!ok && st == kRouterStatusDegenerate && bad_ids[0] == -1 && bad_ids[1] == -1 && bad_w[0] == 0.0f &&
+                  bad_w[1] == 0.0f,
+              "route NaN logit poisons row and sets degenerate status");
+        float lg_inf[3] = {1.0f, inf_v, 2.0f};
+        ok = tb::tur_route_topk(lg_inf, 3, 2, RouterScore::Sigmoid, true, 1.0f, 0.0f, wk, bad_ids, bad_w, nullptr, 0, &st);
+        check(!ok && st == kRouterStatusDegenerate && bad_ids[0] == -1 && bad_w[1] == 0.0f,
+              "route inf logit poisons row");
+        float lg_none[3] = {-inf_v, -inf_v, -inf_v};
+        ok = tb::tur_route_topk(lg_none, 3, 1, RouterScore::Sigmoid, true, 1.0f, 0.0f, wk, bad_ids, bad_w, nullptr, 0, &st);
+        check(!ok && st == kRouterStatusDegenerate && bad_ids[0] == -1 && bad_w[0] == 0.0f,
+              "route all -inf logits poisons row (no finite candidates)");
+        float lg_short[3] = {1.0f, -inf_v, -inf_v};
+        ok = tb::tur_route_topk(lg_short, 3, 2, RouterScore::Sigmoid, true, 1.0f, 0.0f, wk, bad_ids, bad_w, nullptr, 0, &st);
+        check(!ok && st == kRouterStatusDegenerate && bad_ids[0] == -1 && bad_ids[1] == -1,
+              "route fewer than top_k finite candidates poisons row");
+        float lg_ok[3] = {0.1f, 0.2f, 0.3f};
+        float bias_nan[3] = {0.0f, nan_v, 0.0f};
+        ok = tb::tur_route_topk(lg_ok, 3, 1, RouterScore::Sigmoid, true, 1.0f, 0.0f, wk, bad_ids, bad_w, bias_nan,
+                    kRouteBiasSelectionOnly, &st);
+        check(!ok && st == kRouterStatusDegenerate && bad_ids[0] == -1 && bad_w[0] == 0.0f,
+              "route NaN selection bias poisons selection-only row");
+        int32_t all_ids[3];
+        float all_w[3];
+        float lg_all[3] = {-3.0f, -1.0f, -2.0f};
+        ok = tb::tur_route_topk(lg_all, 3, 3, RouterScore::Softmax, true, 1.0f, 0.0f, wk, all_ids, all_w, nullptr, 0, &st);
+        check(ok && st == kRouterStatusOk && all_ids[0] == 1 && all_ids[1] == 2 && all_ids[2] == 0,
+              "route top_k==n_expert selects distinct ids");
+
+        // Expert default stride helper (make_expert_dev uses this when expert_stride <= 0): rows * row_bytes.
+        check(tb::tur_expert_default_stride(34, 4) == 136 && tb::tur_expert_default_stride(136, 2) == 272 && tb::tur_expert_default_stride(0, 4) == 0 &&
+                  tb::tur_expert_default_stride(34, 0) == 0,
+              "expert default stride is rows * row_bytes");
     }
     // rope helper: rot_dim=4, theta=10000 -> pair0 angle = pos, pair1 freq = 10000^(-0.5)=0.01
     {

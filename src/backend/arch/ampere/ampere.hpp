@@ -46,6 +46,10 @@ constexpr uint32_t kWeightFlagDeviceResident = 1u << 16;
 constexpr uint32_t kWeightFlagUploaded = 1u << 17;
 constexpr uint32_t kWeightFlagHasRowScales = 1u << 18;
 constexpr uint32_t kWeightFlagHasGlobalScale = 1u << 19;
+//   kWeightFlagUnitScale     - explicit declaration that I8/F8_E4M3 weights intentionally use unit row
+//                               scales with null scales (synthetic tests only; validate_weight/stage ops
+//                               refuse missing row scales without it).
+constexpr uint32_t kWeightFlagUnitScale = 1u << 20;
 constexpr uint32_t kExpertLayerFlagDeviceResident = 1u << 16;
 
 // MoePlan.backend_tag bits (set by prepare): bit 0 = expert blobs device-resident.
@@ -162,12 +166,14 @@ struct RouterLaunchArgs {
     float routed_scale = 1.0f;
     float softcap = 0.0f;
     const float* bias = nullptr;
+    uint32_t route_flags = 0;          // RouterPlan.route_flags (kRouteBiasSelectionOnly)
     const float* x = nullptr;
     int64_t x_stride = 0;
     float* logits = nullptr;           // device [rows][n_expert] raw logits (provided by caller/scratch)
     float* scores_work = nullptr;      // device [n_expert] scratch for scores; null => kernel uses dynamic shared
     int32_t* ids = nullptr;            // device [rows][top_k]
     float* weights = nullptr;          // device [rows][top_k]
+    uint32_t* status = nullptr;        // optional device [rows]: kRouterStatusOk / kRouterStatusDegenerate
     int rows = 0;
     uint64_t shared_scores_bytes = 0;  // dynamic shared bytes when scores_work == null
 };

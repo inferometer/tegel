@@ -662,44 +662,133 @@ BASALT_TUR_HD inline void tur_rope_cos_sin(const RopeDesc& rope, int pair, int h
 
 // ---- router top-k host/device pageable helper ---------------------------------------------------------------
 
-/// Compute router scores from logits [n_expert] into `scores_out`, apply softcap/score function/softmax (or sigmoid),
-/// pick top_k ids/weights with deterministic lowest-index tie-breaking, optional normalize and routed_scale.
-/// Pure host/device scalar implementation; the device kernel uses the same ordering.
-BASALT_TUR_HD inline void tur_route_topk(const float* logits, int n_expert, int top_k, RouterScore score,
-                                         bool normalize, float routed_scale, float softcap, float* scores_work,
-                                         int32_t* ids_out, float* weights_out) {
+/// Non-finite test using the raw IEEE-754 exponent bits (NaN and +/-Inf are non-finite; host and device agree
+/// without relying on compiler math macros).
+BASALT_TUR_HD inline bool tur_f32_finite(float v) {
+    return (tur_f32_bits(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+/// Default per-expert byte stride for an ExpertMatLaunch whose expert_stride was left <= 0: the whole
+/// [rows][row_bytes] matrix (never a single row). Returns 0 when either factor is non-positive (invalid geometry).
+BASALT_TUR_HD inline int64_t tur_expert_default_stride(int64_t row_bytes, int64_t rows) {
+    return row_bytes > 0 && rows > 0 ? row_bytes * rows : 0;
+}
+
+/// Scalar router top-k oracle matching the turing device kernel.
+///
+/// Computes gate scores from `logits[0..n_expert-1]`, applies softcap and the score function / softmax, then picks
+/// top_k ids/weights with deterministic lowest-index tie-breaking, optional normalize and routed_scale.
+///
+/// `bias` (optional [n_expert]) and `route_flags` select the semantics:
+///   * default (bit clear, legacy): bias is added to the logits before softcap/score and affects both selection and
+///     weights (the same work[] value drives both).
+///   * kRouteBiasSelectionOnly set: ids = top-k of (unbiased gate score + bias) (Softmax: capped unbiased logit +
+///     bias), while weights are the unbiased gate scores / unbiased softmax probabilities of the chosen experts,
+///     normalized over the chosen unbiased weights when `normalize` is set, times `routed_scale`. Matches upstream
+///     Basalt kernels::router_select semantics.
+///
+/// Deterministic degenerate handling: if any expert's logit/bias/score is non-finite or fewer than top_k finite
+/// candidates exist, all ids_out[k] are set to -1 and all weights_out[k] to 0.0f, *status_out (when given) is
+/// kRouterStatusDegenerate, and the function returns false. A valid row sets kRouterStatusOk and returns true.
+BASALT_TUR_HD inline bool tur_route_topk(const float* logits, int n_expert, int top_k, RouterScore score, bool normalize,
+                          float routed_scale, float softcap, float* scores_work, int32_t* ids_out, float* weights_out,
+                          const float* bias = nullptr, uint32_t route_flags = 0, uint32_t* status_out = nullptr) {
+    const bool selection_only = (route_flags & kRouteBiasSelectionOnly) != 0;
+    bool bad = (route_flags & ~kRouteBiasSelectionOnly) != 0;
     for (int e = 0; e < n_expert; ++e) {
-        float v = logits[e];
-        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
-        scores_work[e] = v;
+        if (selection_only) {
+            const float raw = logits[e];
+            if (!tur_f32_finite(raw)) bad = true;
+            float v = raw;
+            if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+            if (!tur_f32_finite(v)) bad = true;
+            if (bias != nullptr && !tur_f32_finite(bias[e])) bad = true;
+            if (score == RouterScore::Softmax) {
+                scores_work[e] = v;
+            } else {
+                scores_work[e] = tur_router_score(score, v);
+                if (!tur_f32_finite(scores_work[e])) bad = true;
+            }
+        } else {
+            float v = logits[e];
+            if (bias != nullptr) v += bias[e];
+            if (!tur_f32_finite(v)) bad = true;
+            if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+            if (!tur_f32_finite(v)) bad = true;
+            scores_work[e] = v;
+        }
     }
     if (score == RouterScore::Softmax) {
         tur_softmax_inplace(scores_work, n_expert);
-    } else {
-        for (int e = 0; e < n_expert; ++e) scores_work[e] = tur_router_score(score, scores_work[e]);
+        for (int e = 0; e < n_expert; ++e)
+            if (!tur_f32_finite(scores_work[e])) bad = true;
+    } else if (!selection_only) {
+        for (int e = 0; e < n_expert; ++e) {
+            scores_work[e] = tur_router_score(score, scores_work[e]);
+            if (!tur_f32_finite(scores_work[e])) bad = true;
+        }
     }
-    // Repeated argmax with lowest-index tie break; selected entries are masked with -FLT_MAX.
-    const float kNeg = -3.402823466e+38F;
+    if (bad) {
+        for (int k = 0; k < top_k; ++k) {
+            ids_out[k] = -1;
+            weights_out[k] = 0.0f;
+        }
+        if (status_out != nullptr) *status_out = kRouterStatusDegenerate;
+        return false;
+    }
+    // Repeated argmax with lowest-index tie break; selected ids are skipped on later rounds.
     float sum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         int best = -1;
-        float best_v = kNeg;
+        float best_v = 0.0f;
+        float best_w = 0.0f;
         for (int e = 0; e < n_expert; ++e) {
-            if (scores_work[e] > best_v) {
-                best_v = scores_work[e];
+            bool taken = false;
+            for (int j = 0; j < k; ++j)
+                if (ids_out[j] == e) {
+                    taken = true;
+                    break;
+                }
+            if (taken) continue;
+            float key;
+            if (!selection_only) {
+                key = scores_work[e];
+            } else if (score == RouterScore::Softmax) {
+                float v = logits[e];
+                if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                key = v + (bias != nullptr ? bias[e] : 0.0f);
+            } else {
+                key = scores_work[e] + (bias != nullptr ? bias[e] : 0.0f);
+            }
+            if (!tur_f32_finite(key)) bad = true;
+            if (best < 0 || key > best_v) {
+                best_v = key;
                 best = e;
+                best_w = scores_work[e];
             }
         }
-        if (best < 0) best = 0;
+        if (bad || best < 0 || !tur_f32_finite(best_w)) {
+            bad = true;
+            break;
+        }
         ids_out[k] = best;
-        weights_out[k] = best_v;
-        sum += best_v;
-        scores_work[best] = kNeg;
+        weights_out[k] = best_w;
+        sum += best_w;
+    }
+    if (bad || (normalize && !tur_f32_finite(sum))) {
+        for (int k = 0; k < top_k; ++k) {
+            ids_out[k] = -1;
+            weights_out[k] = 0.0f;
+        }
+        if (status_out != nullptr) *status_out = kRouterStatusDegenerate;
+        return false;
     }
     if (normalize && sum > 0.0f) {
         for (int k = 0; k < top_k; ++k) weights_out[k] /= sum;
     }
     for (int k = 0; k < top_k; ++k) weights_out[k] *= routed_scale;
+    if (status_out != nullptr) *status_out = kRouterStatusOk;
+    return true;
 }
 
 }  // namespace basalt::backend::arch::turing

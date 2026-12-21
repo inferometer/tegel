@@ -17,9 +17,30 @@ struct MoeOps;
 
 enum class RouterScore : uint8_t { Softmax = 0, Sigmoid, SqrtSoftplus };
 
+/// RouterPlan.route_flags bits.
+///
+/// kRouteBiasSelectionOnly (bit 0): RouterPlan::bias affects only the top-k expert choice, matching upstream Basalt
+/// kernels::router / router_select semantics ("a bias for the choice, the unbiased scores of the chosen normalised"):
+///   * ids = top-k of (gate_score + bias), lowest index on ties. For Softmax the selection key is the capped unbiased
+///     logit + bias; for Sigmoid/SqrtSoftplus it is the unbiased gate score + bias.
+///   * weights = the unbiased gate score (Softmax: the unbiased softmax probability) of the chosen experts, divided
+///     by the sum of those unbiased weights when normalize is set, times routed_scale.
+///   * RouterOut::logits stores the unbiased raw logits (no bias).
+/// With the bit clear (default, legacy backend behavior preserved) bias is added to the logits before softcap/score and
+/// is stored in RouterOut::logits and reflected in the routing weights.
+constexpr uint32_t kRouteBiasSelectionOnly = 1u << 0;
+
+/// RouterOut::status per-row word (optional device [rows]; the router op overwrites one word per row):
+///   kRouterStatusOk (0)         - ids/weights are valid finite selections.
+///   kRouterStatusDegenerate (1) - the row had a non-finite logit/bias/score/selection key or fewer than top_k finite
+///                                 candidates; its ids are all -1 and its weights are all 0.0f (deterministic poison,
+///                                 never a repeated expert 0 with bogus weights).
+constexpr uint32_t kRouterStatusOk = 0;
+constexpr uint32_t kRouterStatusDegenerate = 1u << 0;
+
 struct RouterPlan {
     WeightPlan router;                 ///< [n_expert][n_embd] gate matrix
-    const float* bias = nullptr;       ///< optional device [n_expert] routing bias
+    const float* bias = nullptr;       ///< optional device [n_expert] routing bias (semantics: route_flags above)
     int n_embd = 0;
     int n_expert = 0;
     int top_k = 0;
@@ -27,7 +48,7 @@ struct RouterPlan {
     bool normalize = true;
     float routed_scale = 1.0f;
     float softcap = 0.0f;
-    uint32_t route_flags = 0;
+    uint32_t route_flags = 0;          ///< kRouteBiasSelectionOnly etc.; see above
     const RouterOps* ops = nullptr;
     uint32_t backend_tag = 0;
 };
@@ -37,6 +58,7 @@ struct RouterOut {
     int32_t* ids = nullptr;
     float* weights = nullptr;
     float* logits = nullptr;
+    uint32_t* status = nullptr;        ///< optional device [rows]: kRouterStatusOk / kRouterStatusDegenerate
 };
 
 struct RouterOps {

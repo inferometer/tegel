@@ -40,14 +40,15 @@ Result validate_weight(Device& device, WeightPlan& w, QuantFormat expected_fmt, 
     }
     if (w.row_bytes <= 0) w.row_bytes = amp_format_row_bytes(fmt, w.cols);
     if (w.row_bytes <= 0) return stage_err(stage, std::string(role) + " has no block geometry");
+    if (amp_format_uses_row_scales(fmt) && w.scales == nullptr &&
+        ((w.flags | w.backend_tag) & kWeightFlagUnitScale) == 0) {
+        return refused(std::string("ampere ") + stage + ": " + role + " " + quant_format_name(fmt) +
+                       " requires per-row scales (set kWeightFlagUnitScale for an explicit unit scale)");
+    }
     Result r = ensure_weight_device(device, w);
     if (!r.ok()) return stage_err(stage, std::string(role) + ": " + r.message);
     if ((w.backend_tag & kWeightFlagDeviceResident) == 0) {
         return stage_err(stage, std::string(role) + ": weight was not resolved to device memory");
-    }
-    if (amp_format_uses_row_scales(fmt) && w.scales != nullptr) {
-        // Per-row scales are mandatory only for the formats whose kernels read them; null means scale 1.0 (allowed
-        // for F8_E4M3 raw but I8 with unit row scale is only meaningful for synthetic tests).
     }
     return {};
 }
@@ -115,6 +116,9 @@ Result prepare_ffn(Device& device, FfnPlan& p) {
 Result prepare_router(Device& device, RouterPlan& p) {
     if (p.n_embd <= 0 || p.n_expert <= 0 || p.top_k <= 0 || p.top_k > p.n_expert) {
         return stage_err("router", "n_embd/n_expert/top_k invalid");
+    }
+    if ((p.route_flags & ~kRouteBiasSelectionOnly) != 0) {
+        return stage_err("router", "unknown route_flags bits");
     }
     return validate_weight(device, p.router,
                            p.router.device_fmt != QuantFormat::Unknown ? p.router.device_fmt
