@@ -84,6 +84,18 @@ GLM4_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# `pixtral` (Nemotron 3 / Nemotron Cascade 3): o200k's cased-letter split without contractions, one digit a piece, the
+# one regex of the checkpoint's tokenizer.json (llama.cpp's pre-type for `pixtral`/`tekken`; `tekken-num3` is the
+# right-aligned 3-digit variant in MISTRAL5_PATTERNS below). It uses ignore_merges.
+PIXTRAL_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
 # `mistral5` (Tekken v15, tekken.json's own pattern): the GPT-4o letter classes, digits in right-aligned runs of three,
 # applied by tiktoken (a piece that is an entry is that token)
 MISTRAL5_PATTERNS = [
@@ -97,12 +109,23 @@ MISTRAL5_PATTERNS = [
     r"|\s+",
 ]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "ernie55": ERNIE55_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "tekken": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS,
-                "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "museglimmer": INKLING2_PATTERNS}
+                "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS,
+                "museglimmer": INKLING2_PATTERNS, "pixtral": PIXTRAL_PATTERNS}
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "tekken": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O",
-               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O"}
+               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O", "pixtral": "PIXTRAL"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tekken", "museglimmer"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tekken", "museglimmer", "pixtral"}   # qwen4: the qwen35 split, tiktoken-encoded
+# GGUFs of these architectures name the pixtral split `tekken` (the source tokenizer.json has the pixtral regex);
+# normalize that label so the pack's tokenizer.json names the split it was built with.
+ARCH_PRE_ALIASES = {"nemotron_h_moe": {"tekken": "pixtral"}, "nemotron_h": {"tekken": "pixtral"},
+                    "nemotronh": {"tekken": "pixtral"}}
+
+
+def pre_name(md: dict) -> str:
+    """`tokenizer.ggml.pre`, normalized for architectures whose GGUFs use llama.cpp's older `tekken` label for pixtral."""
+    pre = md.get("tokenizer.ggml.pre", "qwen35")
+    return ARCH_PRE_ALIASES.get(md.get("general.architecture"), {}).get(pre, pre)
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -194,8 +217,7 @@ class Tokenizer:
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   list(md.get("tokenizer.ggml.token_type") or []) or None, pre_name(md), special)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
