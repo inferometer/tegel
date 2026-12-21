@@ -218,6 +218,46 @@ class PreTokenizer(unittest.TestCase):
         self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
         self.assertIn("GPT4O", cfg["pre_pattern_source"])
 
+    def test_pixtral_split(self):
+        tk = self.make("pixtral")
+        self.assertTrue(tk.ignore_merges)
+        self.assertEqual(tk._split("1234567890"), list("1234567890"))          # one digit a piece
+        self.assertEqual(tk._split("100.86.208.53"), ["1", "0", "0", ".", "8", "6", ".", "2", "0", "8", ".", "5", "3"])
+        self.assertEqual(tk._split("2026-12-19"), ["2", "0", "2", "6", "-", "1", "2", "-", "1", "9"])
+        self.assertEqual(tk._split("it's here"), ["it", "'s", " here"])
+        self.assertEqual(tk._split("  blank  "), [" ", " blank", "  "])
+        # the same text is grouped in threes by the 3-digit tekken/mistral5 pre-tokenizer
+        self.assertEqual(self.make("mistral5")._split("1234567890"), ["1", "234", "567", "890"])
+
+    def test_pixtral_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "pixtral"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "pixtral")
+        self.assertEqual(cfg["pre_patterns"], T.PIXTRAL_PATTERNS)
+        self.assertIn("PIXTRAL", cfg["pre_pattern_source"])
+
+    def test_nemotron_tekken_label_is_normalized_to_pixtral(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "tekken",
+              "general.architecture": "nemotron_h_moe"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "pixtral")
+        self.assertEqual(cfg["pre_patterns"], T.PIXTRAL_PATTERNS)
+        self.assertIn("PIXTRAL", cfg["pre_pattern_source"])
+        tk = T.Tokenizer.from_metadata(md)
+        self.assertEqual(tk.pre, "pixtral")
+        self.assertTrue(tk.ignore_merges)
+        # other architectures keep the Mistral 5/tekken mapping
+        with tempfile.TemporaryDirectory() as d:
+            cfg2 = T.extract_metadata({**md, "general.architecture": "mistral5"}, d)
+        self.assertEqual(cfg2["pre"], "tekken")
+        self.assertEqual(cfg2["pre_patterns"], T.MISTRAL5_PATTERNS)
+
     def test_ernie55_split(self):
         tk = self.make("ernie55")
         self.assertFalse(tk.ignore_merges)

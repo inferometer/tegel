@@ -36,7 +36,6 @@ from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
 CHUNK = 64 << 20
 CMP_CHUNK = 8 << 20
 ROLES = ("gate", "up", "down")
-EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 
 
 def sha(view: np.ndarray) -> str:
@@ -241,6 +240,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
     # sizes its tensors, so this cannot wait for src.
     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
+    roles = tuple(getattr(arch, "expert_roles", ROLES))
+    expert_re = re.compile(r"^blk\.(\d+)\.ffn_(" + "|".join(re.escape(r) for r in roles) + r")_exps\.weight$")
     # A pack built with --sections-from may carry an own-section tensor whose source shard stops after its header;
     # that absence is described, and those tensors' bytes are reported rather than compared. Only the sections the
     # build recorded as copied may be short: without that record (a build that did not use --sections-from) a short
@@ -287,21 +288,27 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             if total != m.section(pre + "experts")[1]:
                 bad(f"{pre}experts.layout totals {total} bytes, the section is {m.section(pre + 'experts')[1]}")
             for l, (gt, ut, dt, off, blob) in layers.items():
-                names = [f"blk.{l}.ffn_{r}_exps.weight" for r in ROLES]
+                names = [f"blk.{l}.ffn_{r}_exps.weight" for r in roles]
                 if any(n not in src.where for n in names):
                     bad(f"{pre}experts layer {l}: the source lacks {names}")
                     continue
                 ts = [src.where[n][1] for n in names]
                 per = [t.expected_bytes() // n_exp for t in ts]
-                if sum(per) != blob or (ts[0].type_id, ts[1].type_id, ts[2].type_id) != (gt, ut, dt) \
+                if len(roles) == 3:
+                    want_types = (ts[0].type_id, ts[1].type_id, ts[2].type_id)
+                    role_off = [0, per[0], per[0] + per[1]]
+                else:
+                    # an ungated expert is [up | down]: the layout's gu_type column holds the up type
+                    want_types = (ts[0].type_id, ts[0].type_id, ts[-1].type_id)
+                    role_off = [0, per[0]]
+                if sum(per) != blob or want_types != (gt, ut, dt) \
                         or off < 0 or off + blob * n_exp > total:
                     bad(f"{pre}experts layer {l}: layout {gt}/{ut}/{dt}/{blob} does not match the source tensors")
-                role_off = [0, per[0], per[0] + per[1]]
                 for n, ro, p in zip(names, role_off, per):
                     place(n, (pre + "experts", off, blob, n_exp, ro, p))
-            n_in = sum(1 for n in src.where if EXPERT.match(n) and int(EXPERT.match(n).group(1)) in
+            n_in = sum(1 for n in src.where if expert_re.match(n) and int(expert_re.match(n).group(1)) in
                        {l for l in layers})
-            if n_in != 3 * len(layers):
+            if n_in != len(roles) * len(layers):
                 bad(f"{pre}experts: {len(layers)} layers listed, {n_in} source expert tensors of those layers")
     for pre in ("", "mtp/"):
         if pre + "dense.index" in m.sections:
