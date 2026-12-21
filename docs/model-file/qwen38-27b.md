@@ -38,6 +38,25 @@ python3 tools/convert/convert.py --checkpoint nvidia --drafter dflash2 --out Qwe
   `<name>.scale`; its GDN and attention projections are FP8 and keep their E4M3 codes as `F8_E4M3` with each matrix's FP32
   `weight_scale` as `<name>.scale`. Everything else as above.
 
+## From a GGUF
+
+`--gguf` converts llama.cpp's `qwen35` Qwen3.8-27B GGUF (the next-n block embedded in the main file, or the
+standalone MTP GGUF via `--mtp-source FILE`):
+
+```sh
+python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-Q4_K_XL.gguf --compat-bf16 --out Qwen3.8-27B-UD-Q4_K_XL.basalt
+```
+
+The qwen35 loader reads every tensor from the pack's `gguf` section with the forms in `meta.tensors` (no `dense`,
+`experts` or `hc8` section): dense projections as `Q8_0`, the GDN a / b projections and token embedding as BF16, and
+the norms, `ssm_a`, `ssm_dt.bias`, `ssm_conv1d` and `ssm_norm` as F32. A GGUF whose projections are Q8_0 with BF16
+embedding and a / b copies them byte for byte; K-quant / IQ projections and Q8_0 embedding / a / b are dequantized and
+rounded once to those forms, which `--compat-bf16` enables (local UD quants need it). The next-n block is renamed to
+the engine's `mtp.*` tensors, `qwen35.block_count` is trimmed to the main layers, and the standalone MTP GGUF's
+duplicated `token_embd` / `output` / `output_norm` are ignored. `--mmproj` adds a `qwen3vl_merger` projector as
+`vision/mmproj` plus `vision/text_vocab`. `--dry-run` prints the section plan; `--verify` checks the pack against a
+repeat of the conversion.
+
 ## UBTree drafter
 
 `--drafter` also accepts [inclusionAI/Qwen3.8-27B-UBTree](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree):
