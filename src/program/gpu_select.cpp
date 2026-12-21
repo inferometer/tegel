@@ -204,6 +204,16 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 // The main GPU runs the model's decode kernels (NVFP4 tensor cores, Blackwell instructions) — this build's compute capability only.
 // A peer GPU runs only the expert tier's standard CUDA kernels (Q8_1/Q2_0 rows, shared-memory rings,
 // doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada).
+// INFERRUM-BEGIN: old-GPU profiles gate by per-device capability/profile target set instead of one sm_120
+#if defined(BASALT_INFERRUM_OLDGPU)
+// Main and peer cards are accepted when their compute capability is part of this build's old-GPU profile
+// (legacy: sm_60/61/70/72/75/80/86, modern: sm_75/80/86; Ada/Blackwell are not targets). Model-level stage support
+// is checked by backend capability requirements at plan time.
+bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
+bool gpu_peer_supported(const GpuCard& c) {
+    return c.cc_major == 0 || core::cuda_cc_peer_compiled(c.cc_major, c.cc_minor);
+}
+#else
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
 // sm_89 (Ada, -DPEER_ADA=ON) and sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON) are the older architectures the peer
 // kernels can be compiled for; a peer card of any other pre-Blackwell arch, or one whose option is off,
@@ -212,6 +222,8 @@ bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda
 bool gpu_peer_supported(const GpuCard& c) {
     return c.cc_major == 0 || core::cuda_cc_peer_compiled(c.cc_major, c.cc_minor);
 }
+#endif
+// INFERRUM-END
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
     std::string s = "GPU " + std::to_string(index);
@@ -253,9 +265,16 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     // the main card runs the model's own kernels: this build's compute capability only
     if (known && !gpu_main_supported(visible[(size_t) c.cards[0]])) {
         const GpuCard& g = visible[(size_t) c.cards[0]];
+        // INFERRUM-BEGIN: old-GPU profile refusal names the unsupported card and this profile's target set
+#if defined(BASALT_INFERRUM_OLDGPU)
+        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(g) + "; " +
+                      core::cuda_cc_unsupported_reason(g.cc_major, g.cc_minor));
+#else
         const std::string hint = core::cuda_cc_package_hint(g.cc_major, g.cc_minor, core::kCudaCC);
         return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " +
                       (hint.empty() ? arch_name(g) + "; the main card must be " + core::cuda_cc_name() : hint));
+#endif
+        // INFERRUM-END
     }
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
@@ -295,6 +314,27 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
+        // INFERRUM-BEGIN: old-GPU profile gating allows mixed-arch peer/split; tensor stays homogeneous-family
+#if defined(BASALT_INFERRUM_OLDGPU)
+        if (mode == GpuMode::Peer) {
+            if (!gpu_peer_supported(g))
+                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) + "; " +
+                              core::cuda_cc_unsupported_reason(g.cc_major, g.cc_minor));
+        } else if (!gpu_main_supported(g)) {
+            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; " +
+                          core::cuda_cc_unsupported_reason(g.cc_major, g.cc_minor));
+        } else if (mode == GpuMode::Tensor) {
+            const GpuCard& main = visible[(size_t) c.cards[0]];
+            if (main.cc_major > 0 && g.cc_major > 0 &&
+                !core::cuda_cc_tensor_compatible(main.cc_major, main.cc_minor, g.cc_major, g.cc_minor)) {
+                const char* mf = core::cuda_cc_backend_family(main.cc_major, main.cc_minor);
+                const char* gf = core::cuda_cc_backend_family(g.cc_major, g.cc_minor);
+                return refuse("gpu-mode tensor: " + who + " is " + arch_name(g) + " (" + (gf ? gf : "?") + "); tensor "
+                              "needs cards of the same backend family as " + gpu_label(visible, c.cards[0]) + " (" +
+                              arch_name(main) + ", " + (mf ? mf : "?") + "); mixed-arch tensor is not supported");
+            }
+        }
+#else
         // the build flag that would cover this card as a peer, if one would
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
@@ -308,6 +348,8 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
                           (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
         }
+#endif
+        // INFERRUM-END
     }
     return c;
 }
@@ -333,12 +375,25 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
                "; gpu names " + std::to_string(c.cards.size());
     // an older peer (sm_89 in a -DPEER_ADA=ON build, sm_86 / sm_80 in a -DPEER_AMPERE=ON one) runs only the peer kernels
     // those builds compile for it
+    // INFERRUM-BEGIN: old-GPU profile peers are gated per-device by profile capability, not by legacy PEER_ADA flags
+#if defined(BASALT_INFERRUM_OLDGPU)
+    (void) m;
+    for (size_t i = 1; c.mode == GpuMode::Peer && i < c.cards.size(); ++i) {
+        const int k = c.cards[i];
+        if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
+            !core::cuda_cc_peer_compiled(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
+            return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " +
+                   core::cuda_cc_unsupported_reason(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor);
+    }
+#else
     for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
         if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
             !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
             return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
     }
+#endif
+    // INFERRUM-END
     return {};
 }
 

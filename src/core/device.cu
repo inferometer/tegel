@@ -2,6 +2,11 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
+// INFERRUM-BEGIN: old-GPU backend capability probe (T2)
+#if defined(BASALT_INFERRUM_OLDGPU)
+#include "basalt/backend/cuda/probe.hpp"
+#endif
+// INFERRUM-END
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
@@ -271,7 +276,15 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
+        // INFERRUM-BEGIN: profile-aware diagnostics (old-GPU profiles have no single compute capability)
+#if defined(BASALT_INFERRUM_OLDGPU)
+        throw CudaError("no CUDA device is present; this " + cuda_cc_profile_name() +
+                            " Inferrum build supports NVIDIA compute capability " + cuda_cc_dotted(),
+                        -1);
+#else
         throw CudaError("no CUDA device is present; this build needs an NVIDIA GPU of compute capability " + cuda_cc_dotted(), -1);
+#endif
+        // INFERRUM-END
     }
     if (ordinal < 0 || ordinal >= count) {
         throw CudaError("device ordinal " + std::to_string(ordinal) + " is out of range (have " +
@@ -299,6 +312,28 @@ DeviceInfo device_info(int ordinal) {
 
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
+    // INFERRUM-BEGIN: old-GPU profiles check the device against the backend capability mapping/profile target set
+#if defined(BASALT_INFERRUM_OLDGPU)
+    {
+        basalt::backend::cuda::CudaDeviceProps props;
+        props.ordinal = ordinal;
+        props.name = d.name;
+        props.cc_major = d.cc_major;
+        props.cc_minor = d.cc_minor;
+        props.sms = p.multiProcessorCount;
+        props.max_threads_per_block = p.maxThreadsPerBlock;
+        props.max_smem_per_block = (int) p.sharedMemPerBlock;
+        props.max_smem_optin = (int) p.sharedMemPerBlockOptin;
+        props.l2_bytes = (int) p.l2CacheSize;
+        props.mem_bytes = total_b;
+        props.integrated = p.integrated != 0;
+        basalt::backend::DeviceCaps caps;
+        std::string why;
+        if (const basalt::backend::Result caps_result = basalt::backend::cuda::cuda_caps_from_props(props, caps, &why);
+            !caps_result.ok())
+            throw CudaError(why, -1);
+    }
+#else
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
         const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
         if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
@@ -307,6 +342,8 @@ DeviceInfo device_info(int ordinal) {
                             cuda_cc_dotted(),
                         -1);
     }
+#endif
+    // INFERRUM-END
     return d;
 }
 

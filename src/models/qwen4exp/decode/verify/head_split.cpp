@@ -28,7 +28,9 @@ static bool peer_head_compiled(int dev) {
         cudaGetLastError();
         return false;
     }
+    // INFERRUM-BEGIN: per-device check; old-GPU profiles compile peer/head kernels for every profile target
     return basalt::core::cuda_cc_peer_compiled(ccx, ccy);
+    // INFERRUM-END
 }
 
 static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1) {
