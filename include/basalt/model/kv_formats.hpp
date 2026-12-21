@@ -1,7 +1,9 @@
 // include/basalt/model/kv_formats.hpp - the KV cache formats a model accepts for --kv, declared once in its adapter.
 //
 // The list is in order, the default first. The adapter's flag validation, the engine's --gpu-plan answer (which the server
-// lists on the model's /v1/models row) and the bench's choice of a community format all read it.
+// lists on the model's /v1/models row) and the bench's choice of a community format all read it. Listing an opt-in
+// format such as "zha" is an explicit model advertisement only; the backend CodecOps/KvFormatCaps must also advertise
+// it (generic old-GPU codecs refuse Zha).
 #pragma once
 
 #include <optional>

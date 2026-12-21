@@ -334,19 +334,9 @@ FormCapabilities form_capabilities(const CodecProfile& profile, QuantFormat fmt,
 }
 
 bool supports_kv(const CodecProfile& profile, KvFormat fmt) {
-    (void)profile;
-    switch (fmt) {
-        case KvFormat::F32:
-        case KvFormat::F16:
-        case KvFormat::INT8:
-            return true;
-        case KvFormat::K8V5:  // donor layout; no old-GPU backend implements it yet (T4 refuses it too)
-        case KvFormat::FP8:
-        case KvFormat::NVFP4:
-        case KvFormat::K8V4:
-            return false;
-    }
-    return false;
+    // Opt-in capability set: legacy/default profiles advertise only F32/F16/INT8; Zha (and FP8/NVFP4/K8V4/K8V5)
+    // require an explicit KvFormatCaps advertisement by a model/backend extension (no generic path acceptance).
+    return profile.kv_formats.supports(fmt);
 }
 
 bool scalar_decoder_available(QuantFormat fmt) {

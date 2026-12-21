@@ -285,6 +285,7 @@ const char* kv_format_name(KvFormat fmt) {
         case KvFormat::NVFP4: return "nvfp4";
         case KvFormat::K8V4: return "k8v4";
         case KvFormat::K8V5: return "k8v5";
+        case KvFormat::Zha: return "zha";
     }
     return "?";
 }
@@ -297,6 +298,8 @@ std::optional<KvFormat> kv_format_from_name(std::string_view name) {
     static constexpr Entry kEntries[] = {
         {"f32", KvFormat::F32},   {"fp16", KvFormat::F16},   {"fp8", KvFormat::FP8},   {"int8", KvFormat::INT8},
         {"nvfp4", KvFormat::NVFP4}, {"k8v4", KvFormat::K8V4}, {"k8v5", KvFormat::K8V5},
+        // Parsing is not acceptance: callers must check an explicit KvFormatCaps (Zha is opt-in).
+        {"zha", KvFormat::Zha},
     };
     for (const Entry& e : kEntries) {
         if (name == e.name) return e.fmt;

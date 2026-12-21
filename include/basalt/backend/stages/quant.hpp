@@ -5,6 +5,8 @@
 // implements the policy order Native -> pack Alternative -> on-the-fly Decode -> load-time Repack -> Refuse using the
 // SupportLevel returned by supports_format; a backend's optional resolve_weight/repack_weight refines the chosen form
 // and records its variant in WeightPlan. T3 implements the codec concrete under src/backend/common/codec/.
+// KV support (CodecOps::supports_kv) is opt-in capability based: legacy old-GPU codecs advertise only F32/F16/INT8
+// and refuse KvFormat::Zha unless a model/backend explicitly advertises it via KvFormatCaps (no generic path).
 #pragma once
 
 #include "basalt/backend/op_info.hpp"
@@ -104,7 +106,9 @@ struct CodecOps {
     OpInfo info;
     /// Support level for `fmt` in `role`. Required when the codec stage is available; null means no format support.
     SupportLevel (*supports_format)(Device& device, QuantFormat fmt, TensorRole role) = nullptr;
-    /// True when the backend consumes KV cache format `fmt` in its attention stage (null: none).
+    /// True when the backend consumes KV cache format `fmt` in its attention stage (null: none). Supports is opt-in:
+    /// legacy old-GPU codecs advertise only F32/F16/INT8; KvFormat::Zha requires an explicit backend override /
+    /// KvFormatCaps advertisement (never accepted by generic codec policy or by name parsing alone).
     bool (*supports_kv)(Device& device, KvFormat fmt) = nullptr;
     /// Optional refinement after the host resolver selects an action: fills plan.device_fmt/repacked/backend_tag and
     /// returns an error when the chosen form cannot be realized on this device.

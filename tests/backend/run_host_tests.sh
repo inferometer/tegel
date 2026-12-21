@@ -2,7 +2,7 @@
 # tests/backend/run_host_tests.sh - standalone host build+run of the backend core boundary tests (no CMake/GPU needed).
 #
 # T1's cmake/backend_targets.cmake compiles each tests/backend/*_test.cpp as its own executable linked against
-# basalt_backend_common; the four host tests below follow that convention (each owns main()). The generated-registry
+# basalt_backend_common; the host tests below follow that convention (each owns main()). The generated-registry
 # link check is intentionally named *_link.cpp (not *_test.cpp) because it defines fake arch::*::make_backend
 # factories and needs a generated builtin_backends.inc on the include path.
 # Usage: tests/backend/run_host_tests.sh [--filter <name>]
@@ -31,7 +31,7 @@ for src in "${common_sources[@]}"; do
   common_objs+=("${obj}")
 done
 
-for test in registry caps plan ext; do
+for test in registry caps plan ext drafter; do
   src="${repo_dir}/tests/backend/backend_${test}_test.cpp"
   bin="${build_dir}/backend_${test}_test"
   "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"
