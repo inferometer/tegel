@@ -1,0 +1,22 @@
+{
+  // Inferrum canonical dev container (C1). Public/private repo is mounted at /workspaces/inferrum;
+  // the host CUDA toolkits are mounted read-only and overlaid with pristine headers by the
+  // postCreateCommand script (see docs/oldgpu/TOOLCHAIN.md).
+  "name": "inferrum",
+  "build": { "dockerfile": "Dockerfile" },
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/inferrum,type=bind",
+  "workspaceFolder": "/workspaces/inferrum",
+  "remoteUser": "vscode",
+  "mounts": [
+    // Host CUDA 12.9 (legacy profile: sm_60/61/70/72/75/80/86) and CUDA 13.0 (modern profile: sm_75/80/86).
+    // Read-only: the container never modifies the host toolkits.
+    "source=/home/shogo/opt/cuda-12.9,target=/opt/cuda-12.9,type=bind,readonly",
+    "source=/home/shogo/opt/cuda-13.0,target=/opt/cuda-13.0,type=bind,readonly"
+  ],
+  "postCreateCommand": "bash tools/oldgpu/setup-cuda-overlays.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-vscode.cpptools", "ms-vscode.cmake-tools", "ms-python.python"]
+    }
+  }
+}
