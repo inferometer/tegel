@@ -1,11 +1,22 @@
 // src/backend/arch/ampere/codec_ampere.cpp - Ampere codec stage: format support, weight upload/resolve, release.
 //
-// Implements the T0 CodecOps interface for the Ampere backend over quant_math.hpp's scalar decoders. T3's shared
-// codec (src/backend/common/codec/**) is not modified; this backend-local implementation answers supports_format /
-// supports_kv for its own kernels and performs the device upload in resolve_weight so stage plans hold device-ready
-// weights. The activation/KV conversion callbacks live in codec_kernels.cu and are launched through the wrappers in
-// stage_ops.cpp / kernels/codec_kernels.cu.
+// Implements the T0 CodecOps interface for the Ampere backend over quant_math.hpp's scalar decoders and the shared
+// T3 scalar reference codec (src/backend/common/codec/**) for load-time repack. The backend-local implementation
+// answers supports_format / supports_kv for its own kernels and performs the device upload in resolve_weight so stage
+// plans hold device-ready weights. The activation/KV conversion callbacks live in codec_kernels.cu and are launched
+// through the wrappers in stage_ops.cpp / kernels/codec_kernels.cu.
+//
+// Format support policy (honest levels; no hardware BF16/FP8/FP4 tensor cores on sm_80/sm_86):
+//   * Native: F32/F16/BF16; Q8_0 and I8 (dedicated sm86 mma.m16n8k32 prompt path).
+//   * Decode: software on-the-fly block decode (Q4_*/Q5_*/Q2_*/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/NVFP4/MXFP4/MXFP8/
+//     F8_E4M3).
+//   * Repack: scalar-only IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S -> Q8_0 at load time through the shared T3
+//     scalar codec (explicit FormPolicy::allow_repack required; never Native/Decode on device).
+//   * None: TQ, Q1_0, Q8P, NVFP4_PLANES, EXL3*/STQ*, Q8_1/Q8_K, Unknown; all quantized Norm/Vision roles.
+// KV: F32/F16/INT8 only (no FP8/NVFP4/K8V4/K8V5).
 #include "ampere.hpp"
+
+#include "backend/common/codec/codec.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -262,7 +273,6 @@ AmpereDeviceState* device_state(Device& device) { return static_cast<AmpereDevic
 
 SupportLevel supports_format(Device&, QuantFormat fmt, TensorRole role) {
     if (fmt == QuantFormat::Unknown) return SupportLevel::None;
-    if (!amp_format_is_supported(fmt)) return SupportLevel::None;
     // Activation-only helper formats are not weight formats (matches the shared T3 codec policy).
     if (fmt == QuantFormat::Q8_1 || fmt == QuantFormat::Q8_K) return SupportLevel::None;
     switch (role) {
@@ -282,7 +292,11 @@ SupportLevel supports_format(Device&, QuantFormat fmt, TensorRole role) {
     //             the warp-dot GEMM/MoE/attention fallback kernels. Ampere has no hardware FP4/FP8 tensor cores;
     //             NVFP4/MXFP4/MXFP8/F8_E4M3 (and the GGUF K-quants/IQ4 blocks until a tuned kernel is ported) are
     //             software decode fallbacks, never hardware-native. Policy allow_decode=false refuses them.
+    //   Repack  - scalar-only IQ1/IQ2/IQ3 families: load-time repack to Q8_0 through the shared T3 scalar decoder
+    //             (explicit allow_repack); no device decoder, never Native/Decode.
     if (fmt == QuantFormat::F32 || fmt == QuantFormat::F16 || fmt == QuantFormat::BF16) return SupportLevel::Native;
+    if (codec::scalar_repack_fallback_format(fmt)) return SupportLevel::Repack;
+    if (!amp_format_is_supported(fmt)) return SupportLevel::None;
     if (fmt == QuantFormat::Q8_0 || fmt == QuantFormat::I8) return SupportLevel::Native;
     return SupportLevel::Decode;
 }
@@ -303,8 +317,34 @@ bool supports_kv(Device&, KvFormat fmt) {
 Result resolve_weight(Device& device, const FormRequest& req, FormAction action, WeightPlan& plan) {
     if (action == FormAction::Refuse) return refused("ampere resolve_weight called with Refuse action");
     if (action == FormAction::Repack) {
-        return not_implemented(
-            "ampere backend decodes its supported formats directly; load-time repack is not implemented here");
+        if (req.role == TensorRole::Norm || req.role == TensorRole::Vision) {
+            return refused("ampere resolve_weight: role cannot repack weights");
+        }
+        if ((req.source.flags & kWeightFlagDeviceResident) != 0) {
+            return refused("ampere resolve_weight: load-time Repack needs host-accessible pack bytes, not a "
+                           "device-resident weight view");
+        }
+        if (device.caps().device_index < 0) {
+            return error("ampere resolve_weight: Repack needs a CUDA device to upload the repacked Q8_0 form");
+        }
+        void* allocated = nullptr;
+        uint64_t bytes = 0;
+        WeightPlan rp;
+        Result r = codec::repack_to_host(req.source, QuantFormat::Q8_0, nullptr, 0, &allocated, &bytes, &rp);
+        if (!r.ok()) return r;
+        WeightView host_view;
+        host_view.data = rp.data;
+        host_view.fmt = rp.device_fmt;
+        host_view.rows = rp.rows;
+        host_view.cols = rp.cols;
+        host_view.row_bytes = rp.row_bytes;
+        host_view.flags = 0;
+        Result u = upload_view(device, host_view, plan, false);
+        codec::free_repacked(allocated);
+        if (!u.ok()) return u;
+        plan.source_fmt = req.source.fmt;  // keep the original pack format for diagnostics
+        plan.flags = req.source.flags | codec::kWeightFlagRepacked;
+        return {};
     }
     if (!amp_format_is_supported(req.source.fmt)) {
         return refused("ampere backend cannot consume format " + std::string(quant_format_name(req.source.fmt)));
@@ -313,10 +353,29 @@ Result resolve_weight(Device& device, const FormRequest& req, FormAction action,
     return upload_view(device, req.source, plan, resident);
 }
 
+Result repack_weight(Device&, const RepackArgs& args) {
+    const QuantFormat dst_fmt = args.dst_fmt == QuantFormat::Unknown ? QuantFormat::Q8_0 : args.dst_fmt;
+    if (args.dst == nullptr && args.out == nullptr) {
+        return error("ampere repack_weight: out is required when dst is null (the caller needs the allocated buffer)");
+    }
+    void* allocated = nullptr;
+    uint64_t bytes = 0;
+    WeightPlan plan;
+    Result r = codec::repack_to_host(args.source, dst_fmt, args.dst, args.dst_bytes, &allocated, &bytes,
+                                     args.out != nullptr ? &plan : nullptr);
+    if (!r.ok()) return r;
+    if (args.out != nullptr) *args.out = plan;
+    return {};
+}
+
 void release_weight(Device& device, WeightPlan& plan) {
-    if (plan.repacked != nullptr && (plan.backend_tag & kWeightFlagUploaded) != 0) {
-        DeviceGuard guard(device);
-        cudaFree(plan.repacked);
+    if (plan.repacked != nullptr) {
+        if ((plan.backend_tag & kWeightFlagUploaded) != 0) {
+            DeviceGuard guard(device);
+            cudaFree(plan.repacked);
+        } else if (plan.backend_tag == codec::kWeightTagRepack) {
+            codec::free_repacked(plan.repacked);
+        }
     }
     plan.data = nullptr;
     plan.scales = nullptr;
@@ -335,6 +394,11 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
         plan.backend_tag |= kWeightFlagDeviceResident;
         return {};
     }
+    const bool common_host_repack = plan.backend_tag == codec::kWeightTagRepack;
+    void* old_host_repacked = (common_host_repack && plan.repacked != nullptr) ? plan.repacked : nullptr;
+    const QuantFormat original_source_fmt = plan.source_fmt;
+    const uint32_t original_flags = plan.flags;
+    const WeightPlan saved = plan;
     WeightView view;
     view.data = plan.data;
     view.scales = plan.scales;
@@ -344,7 +408,17 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
     view.cols = plan.cols;
     view.row_bytes = plan.row_bytes;
     view.flags = plan.flags | (plan.backend_tag & kWeightFlagUnitScale);
-    return upload_view(device, view, plan, false);
+    Result r = upload_view(device, view, plan, false);
+    if (!r.ok()) {
+        plan = saved;
+        return r;
+    }
+    if (common_host_repack) {
+        if (original_source_fmt != QuantFormat::Unknown) plan.source_fmt = original_source_fmt;
+        plan.flags = original_flags | codec::kWeightFlagRepacked;
+        if (old_host_repacked != nullptr) codec::free_repacked(old_host_repacked);
+    }
+    return {};
 }
 
 Result ensure_expert_layer_device(Device& device, MoePlan& plan) {

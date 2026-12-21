@@ -198,10 +198,13 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
         //   Native  - F32/F16/BF16 elements, Q8_0 and I8 (only where a dedicated int8 path exists; sm_60 lacks dp4a)
         //   Decode  - every other supported quantized format (generic on-the-fly software decode), plus Q8_0/I8 on
         //             sm_60
-        //   Repack  - load-time Q8_0 repack tier: Pascal NVFP4/MXFP8/NVFP4_PLANES; Volta NVFP4_PLANES
+        //   Repack  - load-time Q8_0 repack tier: Pascal NVFP4/MXFP8/NVFP4_PLANES; Volta NVFP4_PLANES; and the
+        //             scalar-only IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S families on every old-card family
+        //             (exact scalar decoders in reference.cpp, never Native/Decode on device)
         //   None    - everything else, including NVFP4_PLANES on Ampere/Turing (no whole-matrix plane decoder)
-        // Pascal Repack tier is checked before the supported-format list because NVFP4_PLANES is a whole-matrix
-        // layout not present in the backend's row-block format list (the backends special-case it too).
+        // The IQ Repack tier and Pascal NVFP4 tier are checked before the supported-format list because these
+        // formats are not device-decodable row-block formats (the backends special-case them too).
+        if (scalar_repack_fallback_format(fmt)) return SupportLevel::Repack;
         if (profile.family == ArchFamily::Pascal &&
             (fmt == QuantFormat::NVFP4 || fmt == QuantFormat::NVFP4_PLANES || fmt == QuantFormat::MXFP8)) {
             return SupportLevel::Repack;

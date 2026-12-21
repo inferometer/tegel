@@ -36,6 +36,9 @@ const Backend& make_backend();
 //                               resolve_weight/prepare.
 //   kWeightFlagUploaded       - WeightPlan.repacked owns the device allocation (set by resolve_weight/prepare;
 //                               release_weight frees it).
+//   kWeightFlagRepacked       - shared T3 bit 8: a load-time repack (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/
+//                               IQ3_S -> Q8_0 on Ampere) was resolved through the common codec's scalar reference
+//                               decoder before upload.
 //   kWeightFlagHasRowScales   - plan.scales points at a device fp32 array [rows] (I8/F8_E4M3).
 //   kWeightFlagHasGlobalScale - plan.scales points at a device fp32 scalar (block formats with a tensor scale).
 // ExpertLayerView.flags bit:
@@ -101,6 +104,7 @@ void release_stage_plan_uploads(Device& device, StagePlan& plan);
 
 // ---- host helpers (codec_ampere.cpp / ops_ampere.cpp) -------------------------------------------------------
 Result resolve_weight(Device& device, const FormRequest& req, FormAction action, WeightPlan& plan);
+Result repack_weight(Device& device, const RepackArgs& args);
 void release_weight(Device& device, WeightPlan& plan);
 /// Ensures a WeightPlan backed by host pack bytes is uploaded to device memory (called from Backend::prepare).
 Result ensure_weight_device(Device& device, WeightPlan& plan);

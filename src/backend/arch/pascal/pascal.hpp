@@ -49,7 +49,8 @@ const Backend& make_backend();
 //                               resolve_weight/prepare.
 //   kWeightFlagUploaded       - WeightPlan.repacked owns the device allocation (set by resolve_weight/prepare;
 //                               release_weight frees it with cudaFree).
-//   kWeightFlagRepacked       - shared T3 bit 8: a load-time repack (NVFP4/MXFP8/NVFP4_PLANES -> Q8_0 on Pascal) was
+//   kWeightFlagRepacked       - shared T3 bit 8: a load-time repack (NVFP4/MXFP8/NVFP4_PLANES and
+//                               IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S -> Q8_0 on Pascal) was
 //                               resolved through the common codec's scalar reference decoder before upload.
 //   kWeightFlagHasRowScales   - plan.scales points at a device fp32 array [rows] (I8/F8_E4M3).
 //   kWeightFlagHasGlobalScale - plan.scales points at a device fp32 scalar (block formats with a tensor scale).

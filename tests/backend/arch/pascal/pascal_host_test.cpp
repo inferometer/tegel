@@ -1,11 +1,11 @@
 // tests/backend/arch/pascal/pascal_host_test.cpp - host-only tests for the Pascal (sm_60/sm_61) backend.
 //
 // Covers: registration/support check (cc 6.0/6.1 only), OpTable OpInfo availability/capturability matrix, codec
-// support queries and refusal paths (sm_61 dp4a Native Q8_0/I8 vs sm_60 Decode, NVFP4/MXFP8/NVFP4_PLANES Repack),
-// load-time repack through the shared T3 scalar codec (host destination, no CUDA), prepare-stage validation with
-// device-resident dummy weights, scratch sizing, scalar codec parity (E4M3/E2M1/BF16 + block decoders), routing/rope
-// helpers, and the CPU expert path. No GPU execution: run via tests/backend/arch/pascal/run_host_tests.sh
-// (builds basalt_backend_pascal first).
+// support queries and refusal paths (sm_61 dp4a Native Q8_0/I8 vs sm_60 Decode, NVFP4/MXFP8/NVFP4_PLANES and
+// scalar-only IQ1/IQ2/IQ3 Repack), load-time repack through the shared T3 scalar codec (host destination, no CUDA),
+// prepare-stage validation with device-resident dummy weights, scratch sizing, scalar codec parity (E4M3/E2M1/BF16
+// + block decoders), routing/rope helpers, and the CPU expert path. No GPU execution: run via
+// tests/backend/arch/pascal/run_host_tests.sh (builds basalt_backend_pascal first).
 #include "basalt/backend/backend.hpp"
 #include "backend/common/cpu_bridge.hpp"
 #include "basalt/backend/cuda/arch.hpp"
@@ -14,6 +14,9 @@
 
 #include "backend/arch/pascal/pascal.hpp"
 #include "backend/arch/pascal/ext_pascal.hpp"
+#include "backend/common/codec/codec.hpp"
+
+#include "../../../../tools/backend/codec_parity/iq_vectors.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -25,6 +28,7 @@
 
 using namespace basalt::backend;
 using namespace basalt::backend::arch::pascal;
+namespace iqv = basalt::backend::codec::iq_parity_vectors;
 
 namespace {
 
@@ -379,7 +383,8 @@ void test_codec_queries_and_refusals() {
         check(device_support_level(*dev60, f, TensorRole::Dense) == SupportLevel::Decode,
               "sm60 software-decoded format Decode");
     }
-    // Pascal Repack tier (shared T3 Pascal profile): NVFP4 / MXFP8 / NVFP4_PLANES require explicit allow_repack.
+    // Pascal Repack tier (shared T3 Pascal profile): NVFP4 / MXFP8 / NVFP4_PLANES and scalar-only IQ1/IQ2/IQ3 require
+    // explicit allow_repack.
     for (QuantFormat f : {QuantFormat::NVFP4, QuantFormat::MXFP8, QuantFormat::NVFP4_PLANES}) {
         check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Repack,
               "sm61 NVFP4/MXFP8/NVFP4_PLANES Repack");
@@ -388,9 +393,18 @@ void test_codec_queries_and_refusals() {
         check(device_support_level(*dev60, f, TensorRole::Dense) == SupportLevel::Repack,
               "sm60 NVFP4/MXFP8/NVFP4_PLANES Repack");
     }
-    const QuantFormat unsupported[] = {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS,
-                                       QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_S,
-                                       QuantFormat::IQ3_XXS, QuantFormat::EXL3_1, QuantFormat::EXL3R_1,
+    for (QuantFormat f : {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
+                          QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S}) {
+        check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Repack,
+              "sm61 IQ format Repack");
+        check(device_support_level(*dev, f, TensorRole::ExpertGateUp) == SupportLevel::Repack,
+              "sm61 IQ expert gate_up Repack");
+        check(device_support_level(*dev60, f, TensorRole::Dense) == SupportLevel::Repack,
+              "sm60 IQ format Repack");
+        check(device_support_level(*dev, f, TensorRole::Norm) == SupportLevel::None, "IQ norm none");
+        check(device_support_level(*dev, f, TensorRole::Vision) == SupportLevel::None, "IQ vision none");
+    }
+    const QuantFormat unsupported[] = {QuantFormat::EXL3_1, QuantFormat::EXL3R_1,
                                        QuantFormat::STQ_P1_N32, QuantFormat::Q8P, QuantFormat::TQ1_0,
                                        QuantFormat::Q8_1, QuantFormat::Q8_K, QuantFormat::Unknown};
     for (QuantFormat f : unsupported) {
@@ -417,13 +431,13 @@ void test_codec_queries_and_refusals() {
         uint8_t dummy[64] = {};
         FormRequest req;
         req.source.data = dummy;
-        req.source.fmt = QuantFormat::IQ1_S;
+        req.source.fmt = QuantFormat::EXL3_2;
         req.source.rows = 1;
-        req.source.cols = 256;
+        req.source.cols = 64;
         req.role = TensorRole::Dense;
         FormChoice ch;
         Result rr = resolve_weight(*dev, req, ch);
-        check(rr.status == Status::Refused && ch.action == FormAction::Refuse, "IQ1_S resolve refused");
+        check(rr.status == Status::Refused && ch.action == FormAction::Refuse, "EXL3_2 resolve refused");
     }
     // Pascal NVFP4 policy: default policy (allow_decode=true, allow_repack=false) refuses; explicit allow_repack
     // selects Repack (which on this host-only device stops at the "needs a CUDA device" error before any CUDA call).
@@ -514,6 +528,238 @@ void test_codec_queries_and_refusals() {
         WeightPlan plan;
         Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Native, plan);
         check(rr.status == Status::Error, "resolve_weight null data error");
+    }
+}
+
+void test_codec_profile_alignment() {
+    const TensorRole roles[] = {TensorRole::Dense,    TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                TensorRole::Router,   TensorRole::Head,         TensorRole::Embedding,
+                                TensorRole::Norm,     TensorRole::SideTable,    TensorRole::Vision};
+    const KvFormat kvs[] = {KvFormat::F32,   KvFormat::F16,   KvFormat::INT8, KvFormat::FP8,
+                            KvFormat::NVFP4, KvFormat::K8V4,  KvFormat::K8V5};
+    for (cuda::CudaArch arch : {cuda::CudaArch::Sm60, cuda::CudaArch::Sm61}) {
+        DeviceCaps caps = caps_for(arch);
+        std::unique_ptr<Device> dev;
+        check(create_device(make_backend(), caps, dev).ok() && dev != nullptr, "device for codec alignment");
+        if (dev == nullptr) continue;
+        const codec::CodecProfile profile = codec::profile_from_caps(caps);
+        for (QuantFormat fmt : codec::all_formats()) {
+            for (TensorRole role : roles) {
+                const SupportLevel shared = codec::support_level(profile, fmt, role);
+                const SupportLevel backend = device_support_level(*dev, fmt, role);
+                if (shared != backend) {
+                    std::printf("FORMAT/ROLE MISMATCH %s/%d: shared=%s backend=%s\n", quant_format_name(fmt),
+                                static_cast<int>(role), support_level_name(shared), support_level_name(backend));
+                    check(false, "T3 profile and Pascal codec support levels agree");
+                }
+            }
+        }
+        for (KvFormat kv : kvs) {
+            if (codec::supports_kv(profile, kv) != device_supports_kv(*dev, kv)) {
+                std::printf("KV MISMATCH %s: shared=%d backend=%d\n", kv_format_name(kv),
+                            codec::supports_kv(profile, kv) ? 1 : 0, device_supports_kv(*dev, kv) ? 1 : 0);
+                check(false, "T3 profile and Pascal codec KV support agree");
+            }
+        }
+    }
+}
+
+void test_iq_scalar_repack_policy() {
+    struct IqCase {
+        const char* name;
+        QuantFormat fmt;
+        const uint8_t* block;
+        const uint32_t* bits;
+    };
+    const IqCase cases[] = {
+        {"IQ1_S", QuantFormat::IQ1_S, iqv::kIQ1SBlock, iqv::kIQ1SExpectedBits},
+        {"IQ1_M", QuantFormat::IQ1_M, iqv::kIQ1MBlock, iqv::kIQ1MExpectedBits},
+        {"IQ2_XXS", QuantFormat::IQ2_XXS, iqv::kIQ2XXSBlock, iqv::kIQ2XXSExpectedBits},
+        {"IQ2_XS", QuantFormat::IQ2_XS, iqv::kIQ2XSBlock, iqv::kIQ2XSExpectedBits},
+        {"IQ2_S", QuantFormat::IQ2_S, iqv::kIQ2SBlock, iqv::kIQ2SExpectedBits},
+        {"IQ3_XXS", QuantFormat::IQ3_XXS, iqv::kIQ3XXSBlock, iqv::kIQ3XXSExpectedBits},
+        {"IQ3_S", QuantFormat::IQ3_S, iqv::kIQ3SBlock, iqv::kIQ3SExpectedBits},
+    };
+
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm61);
+    std::unique_ptr<Device> dev;
+    Result r = create_device(make_backend(), caps, dev);
+    check(r.ok() && dev != nullptr, "device for Pascal IQ repack policy test");
+    if (dev == nullptr) return;
+    const codec::CodecProfile profile = codec::profile_from_caps(caps);
+
+    for (const IqCase& c : cases) {
+        for (TensorRole role : {TensorRole::Dense, TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                TensorRole::Router, TensorRole::Head, TensorRole::Embedding,
+                                TensorRole::SideTable}) {
+            check(device_support_level(*dev, c.fmt, role) == SupportLevel::Repack &&
+                      codec::support_level(profile, c.fmt, role) == SupportLevel::Repack,
+                  "Pascal IQ format Repack for all weight roles");
+            const codec::FormCapabilities fc = codec::form_capabilities(profile, c.fmt, role);
+            check(fc.level == SupportLevel::Repack && !fc.native && !fc.decode && fc.repack &&
+                      fc.repack_target == QuantFormat::Q8_0,
+                  "Pascal IQ FormCapabilities truthful Repack");
+            // Default T0 policy (allow_repack=false) refuses; explicit allow_repack reaches the host-only CUDA guard.
+            WeightView src;
+            src.data = c.block;
+            src.fmt = c.fmt;
+            src.rows = 1;
+            src.cols = 256;
+            FormRequest req;
+            req.source = src;
+            req.role = role;
+            FormChoice ch;
+            Result rr = resolve_weight(*dev, req, ch);
+            check(rr.status == Status::Refused && ch.action == FormAction::Refuse,
+                  "Pascal IQ default policy refuses without allow_repack");
+            req.policy.allow_repack = true;
+            rr = resolve_weight(*dev, req, ch);
+            check(rr.status == Status::Error && rr.message.find("CUDA device") != std::string::npos,
+                  "Pascal IQ allow_repack selects Repack then demands CUDA device (host-only)");
+        }
+        for (TensorRole role : {TensorRole::Norm, TensorRole::Vision}) {
+            check(device_support_level(*dev, c.fmt, role) == SupportLevel::None &&
+                      !codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q8_0),
+                  "Pascal IQ Norm/Vision refused");
+        }
+
+        // Host repack_weight callback (no CUDA): IQ -> Q8_0 through the shared scalar reference decoder.
+        WeightView src;
+        src.data = c.block;
+        src.fmt = c.fmt;
+        src.rows = 1;
+        src.cols = 256;
+        float ref[256];
+        check(codec::dequantize_weight_rows(src, ref).ok(), "Pascal IQ source decode");
+        float max_abs = 0.0f;
+        for (int i = 0; i < 256; ++i) max_abs = std::fmax(max_abs, std::fabs(ref[i]));
+        RepackArgs args;
+        args.source = src;
+        args.dst_fmt = QuantFormat::Q8_0;
+        args.dst = nullptr;
+        WeightPlan out;
+        args.out = &out;
+        Result rr = dev->ops().codec.repack_weight(*dev, args);
+        bool fields_ok = rr.ok() && out.device_fmt == QuantFormat::Q8_0 && out.source_fmt == c.fmt &&
+                         out.rows == 1 && out.cols == 256 && out.row_bytes == 272 &&
+                         out.repacked != nullptr && out.repacked_bytes == 272 &&
+                         out.backend_tag == codec::kWeightTagRepack &&
+                         (out.flags & codec::kWeightFlagRepacked);
+        check(fields_ok, "Pascal repack_weight IQ->Q8_0 plan fields");
+        if (fields_ok) {
+            float got[256];
+            WeightView rv;
+            rv.data = out.data;
+            rv.fmt = out.device_fmt;
+            rv.rows = out.rows;
+            rv.cols = out.cols;
+            rv.row_bytes = out.row_bytes;
+            check(codec::dequantize_weight_rows(rv, got).ok(), "Pascal IQ repacked Q8_0 decodes");
+            bool ok = true;
+            for (int i = 0; i < 256; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.02f * max_abs + 2e-3f;
+            check(ok, "Pascal IQ->Q8_0 repack values within quantization error");
+        }
+        dev->ops().codec.release_weight(*dev, out);
+        check(out.repacked == nullptr && out.data == nullptr, "Pascal repack_weight host buffer freed");
+    }
+
+    // Direct Repack checks: role guard, device-resident refusal, host-only device guard.
+    {
+        WeightView src;
+        src.data = iqv::kIQ3SBlock;
+        src.fmt = QuantFormat::IQ3_S;
+        src.rows = 1;
+        src.cols = 256;
+        FormRequest req;
+        req.source = src;
+        req.role = TensorRole::ExpertGateUp;
+        WeightPlan plan;
+        Result rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Error && rr.message.find("CUDA device") != std::string::npos,
+              "Pascal resolve_weight Repack upload needs CUDA device (host-only)");
+        req.source.flags = kWeightFlagDeviceResident;
+        rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Refused, "Pascal device-resident IQ source refused for Repack");
+        req.source.flags = 0;
+        req.role = TensorRole::Norm;
+        rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Refused, "Pascal Norm role refused for Repack");
+        req.role = TensorRole::Vision;
+        rr = dev->ops().codec.resolve_weight(*dev, req, FormAction::Repack, plan);
+        check(rr.status == Status::Refused, "Pascal Vision role refused for Repack");
+    }
+
+    // C7 explicit target override bypasses the device upload and returns a common host repack plan.
+    {
+        WeightView src;
+        src.data = iqv::kIQ3SBlock;
+        src.fmt = QuantFormat::IQ3_S;
+        src.rows = 1;
+        src.cols = 256;
+        codec::FormRequestEx ex;
+        ex.request.source = src;
+        ex.request.role = TensorRole::ExpertGateUp;
+        ex.request.policy.allow_repack = true;
+        ex.repack_target = QuantFormat::F16;
+        FormChoice choice;
+        Result rr = codec::resolve_weight_ex(*dev, ex, choice);
+        check(rr.ok() && choice.action == FormAction::Repack && choice.plan.device_fmt == QuantFormat::F16 &&
+                  choice.plan.row_bytes == 512 && choice.plan.repacked != nullptr &&
+                  choice.plan.source_fmt == QuantFormat::IQ3_S &&
+                  choice.plan.backend_tag == codec::kWeightTagRepack &&
+                  (choice.plan.flags & codec::kWeightFlagRepacked),
+              "Pascal C7 explicit F16 repack target returns host plan");
+        codec::release_weight_ex(*dev, choice.plan);
+        check(choice.plan.repacked == nullptr && choice.plan.data == nullptr,
+              "Pascal C7 host repack plan released");
+    }
+
+    // prepare/ensure_weight_device accepts an uploaded Q8_0 plan produced by IQ Repack (source IQ, device Q8_0).
+    {
+        WeightPlan w;
+        w.source_fmt = QuantFormat::IQ3_S;
+        w.device_fmt = QuantFormat::Q8_0;
+        w.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1000));
+        w.repacked = const_cast<void*>(w.data);
+        w.repacked_bytes = 32 * 34;
+        w.rows = 32;
+        w.cols = 32;
+        w.row_bytes = 34;
+        w.backend_tag = kWeightFlagUploaded | kWeightFlagDeviceResident;
+        w.flags = codec::kWeightFlagRepacked;
+        check(ensure_weight_device(*dev, w).ok() &&
+                  w.backend_tag == (kWeightFlagUploaded | kWeightFlagDeviceResident) &&
+                  w.device_fmt == QuantFormat::Q8_0 && w.source_fmt == QuantFormat::IQ3_S,
+              "Pascal ensure_weight_device accepts uploaded Q8_0 repack plan");
+
+        FfnPlan ffn;
+        ffn.n_embd = 32;
+        ffn.n_ff = 32;
+        ffn.gate = w;
+        ffn.up = w;
+        ffn.down = w;
+        ffn.ops = &dev->ops().ffn;
+        StagePlan sp;
+        sp.ffn = &ffn;
+        check(prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{}).ok(),
+              "Pascal prepare accepts uploaded Q8_0 repack plan");
+
+        WeightPlan bad = w;
+        bad.source_fmt = QuantFormat::IQ3_S;
+        bad.device_fmt = QuantFormat::Unknown;
+        bad.flags = 0;
+        bad.backend_tag = kWeightFlagDeviceResident;
+        FfnPlan fbad;
+        fbad.n_embd = 32;
+        fbad.n_ff = 32;
+        fbad.gate = bad;
+        fbad.up = bad;
+        fbad.down = bad;
+        fbad.ops = &dev->ops().ffn;
+        StagePlan spb;
+        spb.ffn = &fbad;
+        check(!prepare_stage_plan(*dev, spb, CapturePolicy{}, Stream{}).ok(),
+              "Pascal prepare refuses unrepacked IQ source weight plan");
     }
 }
 
@@ -1326,6 +1572,8 @@ int main() {
     test_extension_registry();
     test_op_table_metadata();
     test_codec_queries_and_refusals();
+    test_codec_profile_alignment();
+    test_iq_scalar_repack_policy();
     test_prepare_stage_plan();
     test_scratch_helpers_and_early_refusals();
     test_quant_math();

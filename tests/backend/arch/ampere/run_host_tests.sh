@@ -36,8 +36,22 @@ fi
 
 cxx="${CXX:-${cxx_default}}"
 
-if [[ ! -f "${build_dir}/build.ninja" ]]; then
-  /usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" -G Ninja "${config[@]}"
+# Always (re)configure: CMake's CONFIGURE_DEPENDS glob must pick up arch sources before builtin_backends.inc is read
+# below (a cached build dir may predate the pascal/volta/turing directories or list different backend families).
+/usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" -G Ninja "${config[@]}" >/dev/null
+
+# Build every backend library listed in the generated registration include so registry.cpp's builtin table links
+# (modern lists ampere+turing; legacy lists pascal+volta+turing+ampere).
+mapfile -t families < <(sed -n 's/^BASALT_BUILT_BACKEND(\(.*\))$/\1/p' "${build_dir}/generated/builtin_backends.inc" 2>/dev/null || true)
+targets=()
+backend_libs=()
+for fam in "${families[@]}"; do
+  targets+=("basalt_backend_${fam}")
+  backend_libs+=("${build_dir}/libbasalt_backend_${fam}.a")
+done
+if [[ ${#targets[@]} -eq 0 ]]; then
+  echo "no builtin backend entries found in ${build_dir}/generated/builtin_backends.inc" >&2
+  exit 1
 fi
 # Build every backend library listed in the generated registration include so registry.cpp's builtin table links
 # (legacy lists ampere/turing/pascal/volta; modern lists ampere/turing).

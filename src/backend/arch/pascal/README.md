@@ -51,7 +51,7 @@ still hits the upstream blockers documented in `docs/oldgpu/BUILD.md`; that is i
 
 | Op group | OpInfo available / capturable | Implementation status |
 |---|---|---|
-| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | truthful levels (below), `supports_kv` F32/F16/INT8, host upload resolve/prepare/release, load-time **Repack** to Q8_0 for NVFP4/MXFP8/NVFP4_PLANES via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
+| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | truthful levels (below), `supports_kv` F32/F16/INT8, host upload resolve/prepare/release, load-time **Repack** to Q8_0 for NVFP4/MXFP8/NVFP4_PLANES and scalar-only IQ1/IQ2/IQ3 via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM, optional q/k RMSNorm + RoPE, KV cache write (F32/F16/INT8), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating, output projection; decode/prompt/batch |
 | `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale; `RouterPlan.route_flags` bit 0 `kRouteBiasSelectionOnly` (selection-only bias: ids=top-k(score+bias), unbiased weights/logits; default preserves legacy bias-before-score), optional device `RouterOut.status` per row (`kRouterStatusDegenerate` + poisoned ids=-1/weights=0 on NaN/non-finite/fewer-than-k finite candidates) |
 | `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
@@ -85,21 +85,21 @@ Pascal has **no tensor cores, no BF16/FP8/FP4 hardware, no hardware FP4/FP8 conv
   **sm_60** (no dp4a). The generic warp-dot GEMM / per-expert / router kernels decode quant blocks per element on the
   fly; NVFP4/MXFP4/MXFP8/F8_E4M3 are purely software, never hardware-native.
 - **Repack** (`FormPolicy::allow_repack` required, matches the shared T3 Pascal profile): `NVFP4`, `MXFP8`,
-  `NVFP4_PLANES`. `resolve_weight` uses the shared T3 scalar reference decoder (`codec::repack_to_host`) to repack to
-  Q8_0 at load time and uploads the Q8_0 device form; `repack_weight` exposes the same host repack callback. Without
-  `allow_repack` these are refused with a message explaining the repack requirement (they are **not** silently
-  decoded in the default path). Kernels can still software-decode NVFP4/MXFP8 if a caller forces
-  `FormAction::Decode` or passes a device-resident plan (both are included in `quant_math.hpp`); `NVFP4_PLANES`
-  (whole-matrix scale-plane layout) is only usable through Repack.
-- **None**: `IQ1_S/IQ1_M`, `IQ2_*`, `IQ3_*`, `TQ1/TQ2`, `Q1_0`, `Q8P`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K`
-  (activation helper formats; `quantize_act` still produces Q8_1), `Unknown`, and all quantized formats for
-  `Norm`/`Vision`.
+  `NVFP4_PLANES` and scalar-only `IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S`. `resolve_weight` uses the shared
+  T3 scalar reference decoder (`codec::repack_to_host`) to repack to Q8_0 at load time and uploads the Q8_0 device
+  form; `repack_weight` exposes the same host repack callback. Without `allow_repack` these are refused with a
+  message explaining the repack requirement (they are **not** silently decoded in the default path). Kernels can
+  still software-decode NVFP4/MXFP8 if a caller forces `FormAction::Decode` or passes a device-resident plan (both
+  are included in `quant_math.hpp`); `NVFP4_PLANES` (whole-matrix scale-plane layout) and the IQ families have no
+  device decoder and are only usable through Repack.
+- **None**: `TQ1/TQ2`, `Q1_0`, `Q8P`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation helper formats; `quantize_act`
+  still produces Q8_1), `Unknown`, and all quantized formats for `Norm`/`Vision`.
 
 Notes / discrepancies with the shared T3 codec profile (not edited here — T3 owns it): T3's
 `src/backend/common/codec/profile.cpp` marks standard GGUF blocks and I8 Native for sm_61. This backend reports
 `Decode` for GGUF block formats other than Q8_0/I8 because it only has scalar software decoders for them (no packed
 dp4a block kernel); only Q8_0/I8 have the dedicated dp4a instruction path. Q8_0/I8 are `Decode` on sm_60 as required
-by the absence of dp4a. NVFP4/MXFP8/NVFP4_PLANES `Repack` matches T3.
+by the absence of dp4a. NVFP4/MXFP8/NVFP4_PLANES and the scalar-only IQ1/IQ2/IQ3 `Repack` tiers match T3.
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
 for I8/F8 row scales; host upload converts BF16/FP16 row scales to device FP32. Backend-private flags live in high
@@ -232,7 +232,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | High | **No GPU execution/parity**: while the :8085 qbench pipeline owns the GPUs, only host tests + CPU compile + cuobjdump coverage ran. All kernel runtime semantics (dp4a int8 path, attention/KV, MoE accumulation, GDN equations, sampler RNG, software NVFP4/MXFP8/E4M3 decode) are unvalidated on sm_61 (and sm_60 has no local hardware) | After :8085 frees: GPU parity suite under `tests/backend/arch/pascal/` on the GTX 1080 testbench (verify `bad-ram-offline.service` active first): per-op vs CPU/scalar oracle, KV roundtrip, greedy identity, captured-vs-eager; mark sm_60 compile/attrs-only unless hardware appears |
 | High | **Performance is scalar-fallback grade**: generic GEMM/MoE/router/attention decode blocks element-by-element; only Q8_0/I8 use the dp4a warp fallback (and it quantizes activations to int8); no tuned MMQ/dp4a block GEMM/iq_kernels; sampler top-k/top-p single-thread O(K*V); attention online softmax serial per row/head; GDN serial per row; CPU expert path scalar (no AVX2) | Port tuned sm_61 kernels (dp4a Q4_K/IQ4 block GEMM, vectorized dequant, parallel softmax/sampler) behind format/row thresholds; wire shared AVX2 CPU pool (`src/kernels/cpu/**`) for the Ryzen 5 2600 testbench; benchmark only with full shape metadata |
 | High | **Model-specific op implementations absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions are inferred; GDN equations inferred from upstream comments. **Extension hook is wired and tested** (`ext_pascal.hpp`, `OpTable::extension = extension_lookup`) so T5 can register model tables without editing Pascal files | T5 registers model extension tables through `ext_pascal.hpp` and migrates Qwen4/Qwen35; add verify/drafter extension ops; validate conventions against upstream on hardware |
-| Medium | **Repack only from host bytes and only to Q8_0**; `NVFP4_PLANES` has no device row-block decoder (Repack only); repack output is plain Q8_0 (not tuned); device-resident NVFP4/MXFP8 can still be forced to Decode | T3/T4b may add repack target policy/Q8_1/fp16; add NVFP4_PLANES device decoder only if a real model pack needs it without repack |
+| Medium | **Repack reads host bytes and targets plain Q8_0 only**; `NVFP4_PLANES` and scalar-only IQ1/IQ2/IQ3 have no device row-block/block decoder (Repack only); scalar IQ decode runs on the host at load time and the Q8_0 device form is larger than the source IQ pack; device-resident NVFP4/MXFP8 can still be forced to Decode | T3/T4b may add repack target policy/Q8_1/fp16; benchmark load-time IQ repack/Q8_0 memory cost; add device decoders only if a real model pack needs them |
 | Medium | **sm_60 path is compile/attrs-only** (no sm_60 GPU on this box); dp4a kernel's sm_60 branch is scalar emulation; `sm_62` refused deliberately (not a target) | Keep sm_60 as family coverage; verify with a P100/P40 owner if available; consider fast fp16 path for P100 only if needed |
 | Medium | **MoE expert external/per-expert tensor scales not applied**; expert views ignore `scales`; per-expert mixed type tables refused; expert uploads device-lifetime (freed at close_device, no per-plan release) | Add per-expert scale upload/application in MoE kernels/CPU path; add plan/device release hook once T0/T5 lifecycle supports it |
 | Medium | **Attention gaps**: no `tree_mask`; `out_gate_bias` ignored; `kv.cell0_dev` ignored; YaRN approximate; no FP8/NVFP4/K8V4/K8V5 KV | Add tree/verify attention + extension; verify conv parity on Qwen4; implement exact YaRN; optional k8v5 |

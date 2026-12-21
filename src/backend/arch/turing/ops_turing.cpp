@@ -308,7 +308,7 @@ OpTable make_table() {
     t.codec.supports_format = &supports_format;
     t.codec.supports_kv = &supports_kv;
     t.codec.resolve_weight = &resolve_weight;
-    t.codec.repack_weight = nullptr;
+    t.codec.repack_weight = &repack_weight;
     t.codec.release_weight = &release_weight;
     t.codec.quantize_act = &codec_quantize_act;
     t.codec.dequantize_rows = &codec_dequantize_rows;

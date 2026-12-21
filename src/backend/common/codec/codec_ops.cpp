@@ -359,8 +359,8 @@ Result resolve_weight_ex(Device& device, const FormRequestEx& request, FormChoic
 
     const bool override_target = requested_target != profile.repack_target;
     if (!override_target && codec.resolve_weight != nullptr) {
-        // Let a device-owning codec (T7 device upload, common codec host repack, T4/T6 truthful NotImplemented)
-        // realize the profile-default repack.
+        // Let a device-owning codec (T4/T6/T7 device upload, common codec host repack) realize the profile-default
+        // repack.
         FormRequest effective = req;
         effective.source = *chosen;
         effective.alternative = nullptr;

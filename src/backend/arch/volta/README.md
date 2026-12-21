@@ -57,7 +57,7 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 
 | Op group | OpInfo available / capturable | Implementation status |
 |---|---|---|
-| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | truthful levels (below), `supports_kv` F32/F16/INT8, host upload resolve/prepare/release, load-time **Repack** to Q8_0 for NVFP4_PLANES via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
+| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | truthful levels (below), `supports_kv` F32/F16/INT8, host upload resolve/prepare/release, load-time **Repack** to Q8_0 for NVFP4_PLANES and scalar-only IQ1/IQ2/IQ3 via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM, optional q/k RMSNorm + RoPE, KV cache write (F32/F16/INT8), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating, output projection; decode/prompt/batch |
 | `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale; `RouterPlan.route_flags` bit 0 `kRouteBiasSelectionOnly` (selection-only bias: ids=top-k(score+bias), unbiased weights/logits; default preserves legacy bias-before-score), optional device `RouterOut.status` per row (`kRouterStatusDegenerate` + poisoned ids=-1/weights=0 on NaN/non-finite/fewer-than-k finite candidates) |
 | `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
@@ -90,20 +90,22 @@ Volta has no BF16/FP8/FP4 conversion hardware; its FP16 tensor cores are not use
   `Q5_0`, `Q5_1`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, `MXFP8`.
   The generic warp-dot GEMM / per-expert / router kernels decode quant blocks per element on the fly; NVFP4/MXFP4/
   MXFP8/F8_E4M3 are purely software, never hardware-native.
-- **Repack** (`FormPolicy::allow_repack` required): `NVFP4_PLANES` only. `resolve_weight` uses the shared T3 scalar
-  reference decoder (`codec::repack_to_host`) to repack to Q8_0 at load time and uploads the Q8_0 device form;
-  `repack_weight` exposes the same host repack callback. Without `allow_repack` it is refused. The whole-matrix
-  scale-plane layout has no row-block decoder in `quant_math.hpp`, so it is not advertised as Decode.
-- **None**: `IQ1_S/IQ1_M`, `IQ2_*`, `IQ3_*`, `TQ1/TQ2`, `Q1_0`, `Q8P`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K`
-  (activation helper formats; `quantize_act` still produces Q8_1), `Unknown`, and all quantized formats for
-  `Norm`/`Vision`.
+- **Repack** (`FormPolicy::allow_repack` required): `NVFP4_PLANES` and scalar-only
+  `IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S`. `resolve_weight` uses the shared T3 scalar reference decoder
+  (`codec::repack_to_host`) to repack to Q8_0 at load time and uploads the Q8_0 device form; `repack_weight` exposes
+  the same host repack callback. Without `allow_repack` it is refused. The whole-matrix scale-plane layout has no
+  row-block decoder in `quant_math.hpp`, so it is not advertised as Decode; the IQ families have no device decoder
+  and are never advertised Native/Decode.
+- **None**: `TQ1/TQ2`, `Q1_0`, `Q8P`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation helper formats; `quantize_act`
+  still produces Q8_1), `Unknown`, and all quantized formats for `Norm`/`Vision`.
 
 Notes / discrepancies with the shared T3 codec profile (not edited here — T3 owns it): T3's
 `src/backend/common/codec/profile.cpp` marks standard GGUF blocks Native for Volta/turing-style dp4a cards. This
 backend reports `Decode` for GGUF block formats other than Q8_0/I8 because it only has scalar software decoders for
 them (no packed dp4a block kernel); only Q8_0/I8 have the dedicated dp4a instruction path. T3's profile also lists
 `NVFP4_PLANES` as `Decode` on Volta; this backend honestly reports `Repack` because it cannot decode the whole-matrix
-plane layout in place (tracked in the final report/COMPROMISES C16).
+plane layout in place (tracked in the final report/COMPROMISES C16). `NVFP4_PLANES` and scalar-only IQ1/IQ2/IQ3
+`Repack` tiers match T3.
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
 for I8/F8 row scales; host upload converts BF16/FP16 row scales to device FP32. Backend-private flags live in high
@@ -239,7 +241,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | High | **Generic scalar-fallback performance only**: no FP16 HMMA/WMMA (`tensor_core_f16_kernels_used=false`), no int8 tensor cores on Volta (IMMA is sm_75+), GEMM/MoE/router/attention decode elements scalar/on-the-fly; dp4a only for Q8_0/I8; sampler/attention/GDN serial per row; CPU expert bridge scalar | Port measured Volta HMMA/WMMA FP16 tiles and dp4a block kernels from Lapilli / donor experiments only after hardware validation; benchmark with full shape metadata |
 | High | **Model-specific op implementations absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions inferred; GDN equations inferred. **Extension hook is wired and tested** (`ext_volta.hpp`, `OpTable::extension = extension_lookup`) so T5 can register model tables without editing Volta files | T5 registers model extension tables through `ext_volta.hpp` and migrates Qwen4/Qwen35; add verify/drafter extension ops; validate conventions on hardware |
 | Medium | **Shared T3 Volta profile mismatch**: T3 says standard GGUF blocks/I8 Native and NVFP4/NVFP4_PLANES/MXFP8 Decode; this backend reports GGUF blocks Decode (no packed dp4a block kernel), Q8_0/I8 Native (dp4a), NVFP4/MXFP8 Decode, NVFP4_PLANES Repack (no row-block plane decoder); T3 `install_codec` not wired over this backend (same split as T4 ampere, C16) | Orchestrator/T4b reconcile codec ownership/policy; if plane Decode is required implement an NVFP4_PLANES device decoder; add cross-backend codec integration test |
-| Medium | **Repack only from host bytes to Q8_0**; `NVFP4_PLANES` only usable via Repack; device-resident NVFP4_PLANES refused | Add device plane decoder or repack target policy if a real pack needs it; extend repack tests on GPU |
+| Medium | **Repack reads host bytes and targets plain Q8_0 only**; `NVFP4_PLANES` and scalar-only IQ1/IQ2/IQ3 have no device decoder (Repack only); scalar IQ decode runs on the host at load time and the Q8_0 device form is larger than the source IQ pack; device-resident NVFP4_PLANES refused | Benchmark load-time IQ repack/Q8_0 memory cost; add device decoders or repack target policy only if a real pack needs them |
 | Medium | **sm_72 (Xavier) shares the sm_70 cubin family only**; no dedicated sm_72 tuning/probe; shared-memory 48 KiB default though Volta allows 96 KiB opt-in | Keep family compile coverage; if a Jetson/Xavier user appears, measure and tune with real hardware |
 | Medium | **MoE expert external/per-expert scales not applied**; expert views ignore `scales`; per-expert mixed type tables refused; expert uploads device-lifetime (freed at close_device) | Add per-expert scale application; add plan/device release lifecycle hook |
 | Medium | **Attention gaps**: no `tree_mask`; `out_gate_bias` ignored; `kv.cell0_dev` ignored; YaRN approximate; no FP8/NVFP4/K8V4/K8V5 KV | Add tree/verify attention + extension; exact YaRN; optional k8v5 |
