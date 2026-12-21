@@ -7,6 +7,7 @@
 #include "basalt/artifact/dequant.hpp"
 
 #include "../../tools/backend/codec_parity/vectors.hpp"
+#include "../../tools/backend/codec_parity/iq_vectors.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -18,6 +19,7 @@
 using namespace basalt::backend;
 namespace codec = basalt::backend::codec;
 namespace pv = basalt::backend::codec::parity_vectors;
+namespace iqv = basalt::backend::codec::iq_parity_vectors;
 
 namespace {
 
@@ -330,9 +332,24 @@ void test_metadata_and_profiles() {
                     check(codec::scalar_decoder_available(fmt), "matrix-supported format has scalar decoder");
             }
         }
-        check(!codec::scalar_decoder_available(QuantFormat::IQ1_S), "IQ1_S has no scalar decoder");
+        for (QuantFormat iq : {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
+                               QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::IQ4_NL,
+                               QuantFormat::IQ4_XS}) {
+            check(codec::scalar_decoder_available(iq) && codec::scalar_weight_decoder_available(iq),
+                  "IQ format has scalar weight decoder");
+        }
+        check(codec::scalar_repack_fallback_format(QuantFormat::IQ1_S) &&
+                  codec::scalar_repack_fallback_format(QuantFormat::IQ3_S) &&
+                  !codec::scalar_repack_fallback_format(QuantFormat::IQ4_NL) &&
+                  !codec::scalar_repack_fallback_format(QuantFormat::Q4_K),
+              "scalar_repack_fallback_format covers IQ1/IQ2/IQ3 only");
+        check(!codec::scalar_weight_decoder_available(QuantFormat::Q8_1) &&
+                  !codec::scalar_weight_decoder_available(QuantFormat::Q8_K) &&
+                  !codec::scalar_weight_decoder_available(QuantFormat::Q8P),
+              "activation-only/engine-only formats are not weight decodable");
         check(!codec::scalar_decoder_available(QuantFormat::EXL3_2), "EXL3 has no scalar decoder");
         check(!codec::scalar_decoder_available(QuantFormat::STQ_P1_N32), "STQ has no scalar decoder");
+        check(!codec::scalar_decoder_available(QuantFormat::TQ1_0), "TQ1_0 has no scalar decoder");
         check(codec::scalar_decoder_available(QuantFormat::Q4_1), "Q4_1 has scalar decoder");
         check(codec::scalar_decoder_available(QuantFormat::NVFP4_PLANES), "NVFP4_PLANES has scalar decoder");
     }
@@ -590,8 +607,8 @@ void test_block_parity() {
     // dequantize_block refuses formats without scalar decoder
     {
         float out[4];
-        for (QuantFormat fmt : {QuantFormat::Unknown, QuantFormat::IQ1_S, QuantFormat::EXL3_2,
-                                QuantFormat::STQ_P1_N24, QuantFormat::Q8P, QuantFormat::TQ1_0}) {
+        for (QuantFormat fmt : {QuantFormat::Unknown, QuantFormat::EXL3_2, QuantFormat::STQ_P1_N24,
+                                QuantFormat::Q8P, QuantFormat::TQ1_0, QuantFormat::TQ2_0}) {
             Result r = codec::dequantize_block(fmt, block, out);
             check(r.status == Status::Refused, "dequantize_block refuses unsupported format");
         }
@@ -795,8 +812,8 @@ void test_weight_views() {
     // error cases: unsupported formats, null data, geometry, range
     {
         float out[64];
-        for (QuantFormat fmt : {QuantFormat::IQ1_S, QuantFormat::IQ2_XS, QuantFormat::EXL3_2,
-                                QuantFormat::STQ_P1_N24, QuantFormat::Q8P, QuantFormat::Unknown}) {
+        for (QuantFormat fmt : {QuantFormat::EXL3_2, QuantFormat::STQ_P1_N24, QuantFormat::Q8P,
+                                QuantFormat::TQ1_0, QuantFormat::TQ2_0, QuantFormat::Unknown}) {
             float sentinel = 1234.0f;
             out[0] = sentinel;
             WeightView v = make_view(fmt, 1, 64, out);
@@ -904,8 +921,10 @@ void test_truthful_backend_alignment() {
                 // Separate decode/repack capability invariants (C7 extension).
                 const codec::FormCapabilities caps = codec::form_capabilities(profile, fmt, role);
                 const bool exp_decode = got == SupportLevel::Native || got == SupportLevel::Decode;
-                const bool exp_repack = got != SupportLevel::None && role != TensorRole::Norm &&
-                                        role != TensorRole::Vision && codec::scalar_decoder_available(fmt);
+                const bool exp_repack =
+                    role != TensorRole::Norm && role != TensorRole::Vision &&
+                    codec::scalar_weight_decoder_available(fmt) &&
+                    (got != SupportLevel::None || codec::scalar_repack_fallback_format(fmt));
                 if (caps.level != got || caps.native != (got == SupportLevel::Native) ||
                     caps.decode != exp_decode || caps.repack != exp_repack ||
                     (caps.repack ? caps.repack_target != QuantFormat::Q8_0 : caps.repack_target != QuantFormat::Unknown)) {
@@ -939,8 +958,19 @@ void test_truthful_backend_alignment() {
                   !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Norm, QuantFormat::Q8_0) &&
                   !codec::can_repack_to(profile, QuantFormat::Q4_K, TensorRole::Vision, QuantFormat::Q8_0) &&
                   !codec::can_repack_to(profile, QuantFormat::STQ_P1_N24, TensorRole::Dense, QuantFormat::Q8_0) &&
-                  !codec::can_repack_to(profile, QuantFormat::IQ1_S, TensorRole::Dense, QuantFormat::Q8_0),
+                  !codec::can_repack_to(profile, QuantFormat::EXL3_2, TensorRole::Dense, QuantFormat::Q8_0),
               "can_repack_to refuses bad target/role/undecodable formats");
+        for (QuantFormat iq : {QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
+                               QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S}) {
+            if (!codec::can_repack_to(profile, iq, TensorRole::Dense, QuantFormat::Q8_0) ||
+                !codec::can_repack_to(profile, iq, TensorRole::ExpertGateUp, QuantFormat::F16) ||
+                codec::can_repack_to(profile, iq, TensorRole::Norm, QuantFormat::Q8_0) ||
+                codec::can_repack_to(profile, iq, TensorRole::Vision, QuantFormat::Q8_0)) {
+                ++mismatches;
+                if (mismatches <= 16)
+                    std::printf("  IQ REPACK CAP MISMATCH sm%d%d %s\n", major, minor, quant_format_name(iq));
+            }
+        }
     }
     check(mismatches == 0, "exhaustive T3 policy/capabilities match T4/T6/T7 truthful backend codecs");
 
@@ -987,6 +1017,232 @@ void test_truthful_backend_alignment() {
                   codec::support_level(p60, QuantFormat::NVFP4, TensorRole::ExpertGateUp) == SupportLevel::Repack &&
                   codec::support_level(p60, QuantFormat::NVFP4_PLANES, TensorRole::Dense) == SupportLevel::Repack,
               "Pascal sm60 matches T7 truthful codec");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------------------------
+
+void test_iq_codecs() {
+    struct IqCase {
+        const char* name;
+        QuantFormat fmt;
+        int bytes;
+        int elems;
+        const uint8_t* block;
+        const uint32_t* bits;
+    };
+    const IqCase cases[] = {
+        {"IQ1_S", QuantFormat::IQ1_S, 50, 256, iqv::kIQ1SBlock, iqv::kIQ1SExpectedBits},
+        {"IQ1_M", QuantFormat::IQ1_M, 56, 256, iqv::kIQ1MBlock, iqv::kIQ1MExpectedBits},
+        {"IQ2_XXS", QuantFormat::IQ2_XXS, 66, 256, iqv::kIQ2XXSBlock, iqv::kIQ2XXSExpectedBits},
+        {"IQ2_XS", QuantFormat::IQ2_XS, 74, 256, iqv::kIQ2XSBlock, iqv::kIQ2XSExpectedBits},
+        {"IQ2_S", QuantFormat::IQ2_S, 82, 256, iqv::kIQ2SBlock, iqv::kIQ2SExpectedBits},
+        {"IQ3_XXS", QuantFormat::IQ3_XXS, 98, 256, iqv::kIQ3XXSBlock, iqv::kIQ3XXSExpectedBits},
+        {"IQ3_S", QuantFormat::IQ3_S, 110, 256, iqv::kIQ3SBlock, iqv::kIQ3SExpectedBits},
+    };
+
+    auto bits_match = [](const float* got, const uint32_t* want, int n) -> bool {
+        for (int i = 0; i < n; ++i) {
+            uint32_t b = 0;
+            std::memcpy(&b, &got[i], 4);
+            if (b != want[i]) return false;
+        }
+        return true;
+    };
+
+    DeviceFixture fx;
+    check(open_fixture(fx, "fake-ampere", 8, 6).ok(), "open fixture for IQ codec tests");
+    if (fx.device == nullptr) return;
+
+    // ---- exact scalar decoders against upstream ggml reference vectors ----
+    for (const IqCase& c : cases) {
+        int elems = 0, bytes = 0;
+        check(quant_block_geometry(c.fmt, elems, bytes) && elems == c.elems && bytes == c.bytes,
+              "IQ block geometry matches ggml layout");
+        check(codec::scalar_decoder_available(c.fmt) && codec::scalar_weight_decoder_available(c.fmt) &&
+                  codec::scalar_repack_fallback_format(c.fmt),
+              "IQ format capability flags");
+
+        float got[256] = {};
+        Result r = codec::dequantize_block(c.fmt, c.block, got);
+        bool exact = r.ok() && bits_match(got, c.bits, c.elems);
+        if (!exact) {
+            for (int i = 0; i < c.elems; ++i) {
+                uint32_t b = 0;
+                std::memcpy(&b, &got[i], 4);
+                if (b != c.bits[i]) {
+                    std::printf("  IQ MISMATCH %s i=%d got=0x%08x want=0x%08x\n", c.name, i, b, c.bits[i]);
+                    break;
+                }
+            }
+        }
+        check(exact, "IQ block matches upstream ggml reference vector bits");
+        bool nonzero = false;
+        for (int i = 0; i < c.elems; ++i) nonzero = nonzero || got[i] != 0.0f;
+        check(nonzero, "IQ block decodes non-zero values");
+
+        // dequantize_weight_rows on a 2-row matrix (2 blocks) must match the same vectors row by row.
+        std::vector<uint8_t> mat(static_cast<size_t>(2 * c.bytes));
+        std::memcpy(mat.data(), c.block, static_cast<size_t>(c.bytes));
+        std::memcpy(mat.data() + c.bytes, c.block, static_cast<size_t>(c.bytes));
+        WeightView mv = make_view(c.fmt, 2, 256, mat.data());
+        float got_rows[512] = {};
+        check(codec::dequantize_weight_rows(mv, got_rows).ok() && bits_match(got_rows, c.bits, 256) &&
+                  bits_match(got_rows + 256, c.bits, 256),
+              "IQ dequantize_weight_rows matrix parity");
+
+        // CodecOps::dequantize_rows callback path (self-contained block format).
+        float cb_out[256] = {};
+        DequantizeArgs da;
+        da.src = c.block;
+        da.src_fmt = c.fmt;
+        da.out = cb_out;
+        da.rows = 1;
+        da.cols = 256;
+        check(fx.device->ops().codec.dequantize_rows(*fx.device, da).ok() &&
+                  bits_match(cb_out, c.bits, c.elems),
+              "IQ CodecOps::dequantize_rows matches reference");
+    }
+
+    // ---- truthful policy: SupportLevel stays None (device backends do not decode IQ1/IQ2/IQ3), while the C7
+    // FormCapabilities/repack extension exposes explicit load-time Repack to Q8_0 on every old-card profile ----
+    const int archs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 2}, {7, 5}, {8, 0}, {8, 6}};
+    for (const auto& arch : archs) {
+        const codec::CodecProfile profile = codec::profile_from_caps(caps_for(arch[0], arch[1]));
+        for (const IqCase& c : cases) {
+            for (TensorRole role : {TensorRole::Dense, TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                    TensorRole::Router, TensorRole::Head, TensorRole::Embedding,
+                                    TensorRole::SideTable}) {
+                check(codec::support_level(profile, c.fmt, role) == SupportLevel::None,
+                      "IQ SupportLevel truthfully None (no device decoder)");
+                const codec::FormCapabilities fc = codec::form_capabilities(profile, c.fmt, role);
+                check(fc.level == SupportLevel::None && !fc.native && !fc.decode && fc.repack &&
+                          fc.repack_target == QuantFormat::Q8_0,
+                      "IQ FormCapabilities: None/native=false/decode=false/repack=true Q8_0");
+                check(codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q8_0) &&
+                          codec::can_repack_to(profile, c.fmt, role, QuantFormat::F16) &&
+                          codec::can_repack_to(profile, c.fmt, role, QuantFormat::BF16) &&
+                          codec::can_repack_to(profile, c.fmt, role, QuantFormat::F32) &&
+                          !codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q4_K),
+                      "IQ can_repack_to accepts Q8_0/F16/BF16/F32 and rejects other targets");
+            }
+            for (TensorRole role : {TensorRole::Norm, TensorRole::Vision}) {
+                check(codec::support_level(profile, c.fmt, role) == SupportLevel::None,
+                      "IQ Norm/Vision None");
+                check(!codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q8_0) &&
+                          !codec::form_capabilities(profile, c.fmt, role).repack,
+                      "IQ Norm/Vision not repackable");
+            }
+        }
+    }
+
+    // ---- IQ -> Q8_0/F16/F32 repack resolution through FormRequestEx on the common codec ----
+    for (const IqCase& c : cases) {
+        WeightView src = make_view(c.fmt, 1, 256, c.block);
+        float ref[256];
+        check(codec::dequantize_weight_rows(src, ref).ok(), "IQ source decode for repack");
+        float max_abs = 0.0f;
+        for (int i = 0; i < c.elems; ++i) max_abs = std::fmax(max_abs, std::fabs(ref[i]));
+
+        // T0 single-level resolver still refuses (SupportLevel None) even with allow_repack=true.
+        FormRequest req;
+        req.source = src;
+        req.role = TensorRole::ExpertGateUp;
+        req.policy.allow_repack = true;
+        FormChoice t0;
+        Result rt0 = resolve_weight(*fx.device, req, t0);
+        check(rt0.status == Status::Refused && t0.action == FormAction::Refuse,
+              "T0 resolve_weight refuses IQ (level None; use resolve_weight_ex)");
+
+        // FormRequestEx repacks to the profile default target Q8_0.
+        codec::FormRequestEx ex;
+        ex.request = req;
+        FormChoice choice;
+        Result r = codec::resolve_weight_ex(*fx.device, ex, choice);
+        check(r.ok() && choice.action == FormAction::Repack && choice.plan.device_fmt == QuantFormat::Q8_0 &&
+                  choice.plan.repacked != nullptr && choice.plan.row_bytes == 272 &&
+                  choice.plan.repacked_bytes == 272 && choice.plan.backend_tag == codec::kWeightTagRepack &&
+                  (choice.plan.flags & codec::kWeightFlagRepacked),
+              "IQ FormRequestEx repacks to Q8_0 load-time plan");
+        float got[256];
+        WeightView rv = make_view(choice.plan.device_fmt, choice.plan.rows, choice.plan.cols, choice.plan.data);
+        rv.row_bytes = choice.plan.row_bytes;
+        check(codec::dequantize_weight_rows(rv, got).ok(), "IQ repacked Q8_0 decodes");
+        bool ok = true;
+        for (int i = 0; i < c.elems; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.02f * max_abs + 2e-3f;
+        check(ok, "IQ->Q8_0 repacked values within Q8_0 quantization error");
+        codec::release_weight_ex(*fx.device, choice.plan);
+        check(choice.plan.repacked == nullptr && choice.plan.data == nullptr, "IQ repack plan released");
+
+        // allow_repack=false refuses with capability/policy detail.
+        codec::FormRequestEx off = ex;
+        off.request.policy.allow_repack = false;
+        off.request.policy.allow_decode = false;
+        r = codec::resolve_weight_ex(*fx.device, off, choice);
+        check(r.status == Status::Refused && choice.action == FormAction::Refuse &&
+                  contains(choice.reason, "repack=true") && contains(choice.reason, "allow_repack=false"),
+              "IQ repack refusal reports repack capability/policy");
+    }
+
+    // Explicit F16 / F32 target overrides on one IQ format, and direct repack_to_host / repack_weight paths.
+    {
+        const IqCase& c = cases[6];  // IQ3_S
+        WeightView src = make_view(c.fmt, 1, 256, c.block);
+        float ref[256];
+        check(codec::dequantize_weight_rows(src, ref).ok(), "IQ3_S source decode");
+        float max_abs = 0.0f;
+        for (int i = 0; i < c.elems; ++i) max_abs = std::fmax(max_abs, std::fabs(ref[i]));
+
+        codec::FormRequestEx ex;
+        ex.request.source = src;
+        ex.request.role = TensorRole::ExpertGateUp;
+        ex.request.policy.allow_repack = true;
+        ex.repack_target = QuantFormat::F16;
+        FormChoice choice;
+        Result r = codec::resolve_weight_ex(*fx.device, ex, choice);
+        check(r.ok() && choice.action == FormAction::Repack && choice.plan.device_fmt == QuantFormat::F16 &&
+                  choice.plan.repacked != nullptr && choice.plan.row_bytes == 512,
+              "IQ3_S explicit F16 repack target");
+        float got[256];
+        WeightView rv = make_view(choice.plan.device_fmt, choice.plan.rows, choice.plan.cols, choice.plan.data);
+        rv.row_bytes = choice.plan.row_bytes;
+        check(codec::dequantize_weight_rows(rv, got).ok(), "IQ3_S F16 plan decodes");
+        bool ok = true;
+        for (int i = 0; i < c.elems; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.01f * max_abs + 2e-3f;
+        check(ok, "IQ3_S F16 repack values near source");
+        codec::release_weight_ex(*fx.device, choice.plan);
+
+        ex.repack_target = QuantFormat::F32;
+        r = codec::resolve_weight_ex(*fx.device, ex, choice);
+        check(r.ok() && choice.action == FormAction::Repack && choice.plan.device_fmt == QuantFormat::F32 &&
+                  choice.plan.row_bytes == 1024,
+              "IQ3_S explicit F32 repack target");
+        WeightView rv32 = make_view(choice.plan.device_fmt, choice.plan.rows, choice.plan.cols, choice.plan.data);
+        rv32.row_bytes = choice.plan.row_bytes;
+        check(codec::dequantize_weight_rows(rv32, got).ok(), "IQ3_S F32 plan decodes");
+        ok = true;
+        for (int i = 0; i < c.elems; ++i) ok = ok && got[i] == ref[i];
+        check(ok, "IQ3_S F32 repack exact");
+        codec::release_weight_ex(*fx.device, choice.plan);
+
+        // repack_weight callback with preallocated Q8_0 destination (CodecOps direct path).
+        uint8_t dst[272] = {};
+        RepackArgs ra;
+        ra.source = src;
+        ra.dst_fmt = QuantFormat::Q8_0;
+        ra.dst = dst;
+        ra.dst_bytes = sizeof(dst);
+        WeightPlan plan;
+        ra.out = &plan;
+        r = fx.device->ops().codec.repack_weight(*fx.device, ra);
+        WeightView dv = make_view(plan.device_fmt, plan.rows, plan.cols, plan.data);
+        dv.row_bytes = plan.row_bytes;
+        check(r.ok() && plan.device_fmt == QuantFormat::Q8_0 && plan.repacked == nullptr &&
+                  codec::dequantize_weight_rows(dv, got).ok(),
+              "IQ3_S repack_weight callback into caller Q8_0 buffer");
+        ok = true;
+        for (int i = 0; i < c.elems; ++i) ok = ok && std::fabs(got[i] - ref[i]) <= 0.02f * max_abs + 2e-3f;
+        check(ok, "IQ3_S repack_weight callback values within Q8_0 error");
     }
 }
 
@@ -1917,6 +2173,7 @@ int run_backend_codec_test() {
     test_elements();
     test_block_parity();
     test_weight_views();
+    test_iq_codecs();
     test_form_resolution();
     test_quantize_and_dequantize_ops();
     test_kv_reference();

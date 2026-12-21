@@ -277,11 +277,37 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
     return SupportLevel::None;
 }
 
+bool scalar_weight_decoder_available(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::Q8_1:
+        case QuantFormat::Q8_K:
+        case QuantFormat::Q8P:
+            return false;
+        default:
+            return scalar_decoder_available(fmt);
+    }
+}
+
+bool scalar_repack_fallback_format(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool can_repack_to(const CodecProfile& profile, QuantFormat fmt, TensorRole role, QuantFormat target) {
     if (fmt == QuantFormat::Unknown || !valid_role(role)) return false;
     if (role == TensorRole::Norm || role == TensorRole::Vision) return false;
-    if (support_level(profile, fmt, role) == SupportLevel::None) return false;
-    if (!scalar_decoder_available(fmt)) return false;
+    if (!scalar_weight_decoder_available(fmt)) return false;
+    if (support_level(profile, fmt, role) == SupportLevel::None && !scalar_repack_fallback_format(fmt)) return false;
     switch (target) {
         case QuantFormat::Q8_0:
         case QuantFormat::F16:
@@ -344,6 +370,13 @@ bool scalar_decoder_available(QuantFormat fmt) {
         case QuantFormat::Q8_K:
         case QuantFormat::IQ4_NL:
         case QuantFormat::IQ4_XS:
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
         case QuantFormat::Q2_0:
         case QuantFormat::MXFP4:
         case QuantFormat::NVFP4:
