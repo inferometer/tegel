@@ -31,6 +31,7 @@
 #include "basalt/backend/stages/quant.hpp"
 
 #include "quant_math.hpp"
+#include "ext_pascal.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -64,6 +65,11 @@ constexpr uint32_t kExpertLayerFlagDeviceResident = 1u << 16;
 
 // MoePlan.backend_tag bits (set by prepare): bit 0 = expert blobs device-resident.
 constexpr uint32_t kMoePlanPrepared = 1u << 0;
+
+// CpuExpertPlan.flags bits 0..2: activation kind (static_cast<uint32_t>(ActivationKind); 0=SwiGLU default,
+// 1=GELU, 2=GELUApprox, 3=ReLU2, 4=SiLU, 5=Identity). Values > 5 are refused by the CPU expert path.
+constexpr uint32_t kCpuExpertFlagActShift = 0;
+constexpr uint32_t kCpuExpertFlagActMask = 0x7u;
 
 // AttentionPlan.flags bit: the q projection weight has [n_head][2*head_dim] rows (q followed by gate per head).
 constexpr uint32_t kAttentionQHasGate = 1u << 0;

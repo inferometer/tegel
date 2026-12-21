@@ -9,8 +9,9 @@ on the testbench). sm_62, Volta/Turing/Ampere (their own backend families) and A
 - Factory: `basalt::backend::arch::pascal::make_backend()` (`name = "cuda-pascal"`)
 - Sources: `pascal.hpp` (internal contract/POD launch args), `ops_pascal.cpp` (descriptor/table/prepare),
   `codec_pascal.cpp` (codec host + load-time repack), `stage_ops.cpp` (stage callbacks/scratch),
-  `cpu_expert.cpp` (host CPU expert bridge), `capabilities.cpp` (runtime predicates), `quant_math.hpp` (shared scalar
-  codec math), `kernels/*.cu|cuh` (device kernels).
+  `cpu_expert.cpp` (host CPU expert bridge), `ext_pascal.*` (model extension registration / `OpTable::extension`
+  hook), `capabilities.cpp` (runtime predicates), `quant_math.hpp` (shared scalar codec math), `kernels/*.cu|cuh`
+  (device kernels).
 - Host tests: `tests/backend/arch/pascal/pascal_host_test.cpp` via
   `tests/backend/arch/pascal/run_host_tests.sh legacy`.
 
@@ -58,12 +59,12 @@ still hits the upstream blockers documented in `docs/oldgpu/BUILD.md`; that is i
 | `mixer` | true / true | generic Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; `step`/`chunk` share the same per-row sequential kernels |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | scalar host SwiGLU expert implementation over host pack blobs (no AVX2/AVX-512 yet), multi-threaded over rows; supports all formats in `quant_math.hpp` |
+| `cpu` (CPU experts) | true / false (host blocking) | scalar host expert implementation over host pack blobs (no AVX2/AVX-512 yet), multi-threaded over rows; activation from `CpuExpertPlan.flags` bits 0..2 (`ActivationKind`; 0=SwiGLU default, GELU/GELUApprox/ReLU2/SiLU/Identity supported; values > 5 refused); supports all formats in `quant_math.hpp` |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls |
 | `verify` | false | model-specific verify/window extension (T5) not implemented; attention `tree_mask` refuses |
 | `drafter` | false | MTP/DFlash2/DSpark extension not implemented |
 | `vision` | false | use CPU vision; GPU vision tower not implemented |
-| `extension` | null | no model extensions registered yet |
+| `extension` | installed hook / plan-time lookup | `OpTable::extension = extension_lookup`; T5 registers model-owned `ExtensionEntry` tables via `ext_pascal.hpp` (`register_extension_table`/`register_extension`, `clear_extension_registry` for tests; thread-safe, idempotent identical duplicate, conflicting abi refused). No model extensions are built in; unknown arch/version returns null so models use the generic stage ops. |
 | `*_supported` gating | host helpers | `fp4_dense_supported`, `moe_fp4_supported`, `mxfp8_prompt_supported`, `hc_fp8_mix_supported`, `dense_tc_supported`, `hc_fused_supported`, `qsa_block_scores_bf16_ready`, `cluster_kernels_supported`, `warp_reduce_intrinsics_supported`, `q8_i8_mma_supported` all return false; `dp4a_supported` true only for sm_61; `nanosleep_supported`/`cp_async_supported`/`tensor_core_f16_supported`/`tensor_core_i8_supported` false; `shared_memory_limit_bytes` returns min(runtime default, 48 KiB) |
 
 `prepare_stage_plan` (`Backend::prepare`) validates every populated stage plan's weight formats/shapes, uploads
@@ -154,8 +155,9 @@ applied by the generic GEMM/router paths.
   the backend computes all experts on GPU. This is our interpretation of the underspecified T0 hook contract.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; **scalar** (no AVX2/AVX-512 yet;
-  works on any host including the AVX2-only testbench) implementation over all `quant_math.hpp` formats; SwiGLU only;
-  external per-expert scales not applied.
+  works on any host including the AVX2-only testbench) implementation over all `quant_math.hpp` formats; activation
+  from `CpuExpertPlan.flags` bits 0..2 (`static_cast<uint32_t>(ActivationKind)`, 0=SwiGLU default; values > 5
+  refused); no clamp/softcap plan fields; external per-expert scales not applied.
 
 ## GDN mixer assumptions (validate with Qwen4/Qwen35 before trusting)
 
@@ -179,6 +181,26 @@ parity-checked on hardware yet; T5 should treat GDN as needing a parity gate.
   kernel should be checked with tolerance, not bitwise.
 - `gemm_generic_kernel` decodes any other format on the fly; F16 weights go through `__half2float`, BF16/FP8/FP4
   through exact software tables. Accumulation and outputs are FP32 (optional BF16 store via software rounding).
+
+## Model extension registry (`ext_pascal.hpp`)
+
+`OpTable::extension` is always installed (`extension_lookup`); `pascal.hpp` includes `ext_pascal.hpp` so
+model code can register extensions through the backend contract header:
+
+```cpp
+static const basalt::backend::ExtensionEntry kMyModelExt[] = {
+    {"qwen4exp", 1, &my_qwen4_ops},
+};
+basalt::backend::arch::pascal::register_extension_table(kMyModelExt, 1);
+```
+
+- Registration is plan/startup-time only (mutex-protected); lookups through the T0 `find_extension`/`extension_for`/
+  `has_extension` helpers work per `Device`. Unknown `(model_arch, version)` returns null so models fall back to the
+  generic stage ops; `StageId::Extension` counts available as soon as the hook is installed (empty registry included).
+- `register_extension_table` skips entries with null arch/abi, treats identical duplicate registration as idempotent,
+  and refuses a conflicting abi for the same `(model_arch, version)` (`Status::Refused`, existing table unchanged).
+  `register_extension` registers one entry; null arch/abi and null table with count > 0 are `Status::Error`;
+  `clear_extension_registry()` is for tests/teardown. Capacity is 256 entries. Mirrors `ext_ampere.hpp`/`ext_turing.hpp`.
 
 ## Donor attribution / licenses
 
@@ -207,7 +229,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 |---|---|---|
 | High | **No GPU execution/parity**: while the :8085 qbench pipeline owns the GPUs, only host tests + CPU compile + cuobjdump coverage ran. All kernel runtime semantics (dp4a int8 path, attention/KV, MoE accumulation, GDN equations, sampler RNG, software NVFP4/MXFP8/E4M3 decode) are unvalidated on sm_61 (and sm_60 has no local hardware) | After :8085 frees: GPU parity suite under `tests/backend/arch/pascal/` on the GTX 1080 testbench (verify `bad-ram-offline.service` active first): per-op vs CPU/scalar oracle, KV roundtrip, greedy identity, captured-vs-eager; mark sm_60 compile/attrs-only unless hardware appears |
 | High | **Performance is scalar-fallback grade**: generic GEMM/MoE/router/attention decode blocks element-by-element; only Q8_0/I8 use the dp4a warp fallback (and it quantizes activations to int8); no tuned MMQ/dp4a block GEMM/iq_kernels; sampler top-k/top-p single-thread O(K*V); attention online softmax serial per row/head; GDN serial per row; CPU expert path scalar (no AVX2) | Port tuned sm_61 kernels (dp4a Q4_K/IQ4 block GEMM, vectorized dequant, parallel softmax/sampler) behind format/row thresholds; wire shared AVX2 CPU pool (`src/kernels/cpu/**`) for the Ryzen 5 2600 testbench; benchmark only with full shape metadata |
-| High | **Model extensions absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions are inferred; GDN equations inferred from upstream comments | T5 defines model extension ABIs and migrates Qwen4/Qwen35; add verify/drafter extensions; validate conventions against upstream on hardware |
+| High | **Model-specific op implementations absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions are inferred; GDN equations inferred from upstream comments. **Extension hook is wired and tested** (`ext_pascal.hpp`, `OpTable::extension = extension_lookup`) so T5 can register model tables without editing Pascal files | T5 registers model extension tables through `ext_pascal.hpp` and migrates Qwen4/Qwen35; add verify/drafter extension ops; validate conventions against upstream on hardware |
 | Medium | **Repack only from host bytes and only to Q8_0**; `NVFP4_PLANES` has no device row-block decoder (Repack only); repack output is plain Q8_0 (not tuned); device-resident NVFP4/MXFP8 can still be forced to Decode | T3/T4b may add repack target policy/Q8_1/fp16; add NVFP4_PLANES device decoder only if a real model pack needs it without repack |
 | Medium | **sm_60 path is compile/attrs-only** (no sm_60 GPU on this box); dp4a kernel's sm_60 branch is scalar emulation; `sm_62` refused deliberately (not a target) | Keep sm_60 as family coverage; verify with a P100/P40 owner if available; consider fast fp16 path for P100 only if needed |
 | Medium | **MoE expert external/per-expert tensor scales not applied**; expert views ignore `scales`; per-expert mixed type tables refused; expert uploads device-lifetime (freed at close_device, no per-plan release) | Add per-expert scale upload/application in MoE kernels/CPU path; add plan/device release hook once T0/T5 lifecycle supports it |

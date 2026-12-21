@@ -13,6 +13,7 @@
 #include "basalt/backend/plan.hpp"
 
 #include "backend/arch/pascal/pascal.hpp"
+#include "backend/arch/pascal/ext_pascal.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -223,6 +224,53 @@ void test_runtime_gating() {
     }
 }
 
+void test_extension_registry() {
+    struct TestExt {
+        int magic;
+    };
+    static const TestExt kExt1{11};
+    static const TestExt kExt2{22};
+    clear_extension_registry();
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm61);
+    std::unique_ptr<Device> dev;
+    check(create_device(make_backend(), caps, dev).ok() && dev != nullptr,
+          "device for extension registry test");
+    if (dev == nullptr) return;
+    check(dev->ops().extension == &extension_lookup, "pascal OpTable has extension hook");
+    check(find_extension(*dev, "test_ext", 1) == nullptr, "empty extension registry returns null");
+    check(extension_lookup(nullptr, 1) == nullptr, "null arch lookup returns null");
+
+    const ExtensionEntry table[] = {
+        {"test_ext", 1, &kExt1},
+        {"test_ext", 2, &kExt2},
+        {"null_abi", 1, nullptr},
+    };
+    check(register_extension_table(table, 3).ok(), "register extension table");
+    check(find_extension(*dev, "test_ext", 1) == &kExt1, "extension v1 found through Device");
+    check(find_extension(*dev, "test_ext", 2) == &kExt2, "extension v2 found through Device");
+    const TestExt* typed = extension_for<TestExt>(*dev, "test_ext", 1);
+    check(typed == &kExt1 && typed->magic == 11, "typed extension_for v1");
+    check(has_extension(*dev, "test_ext", 2) && !has_extension(*dev, "test_ext", 3),
+          "has_extension exact version");
+    check(find_extension(*dev, "null_abi", 1) == nullptr, "null abi table slot skipped");
+    check(register_extension_table(table, 1).ok(), "duplicate identical extension registration is idempotent");
+    check(register_extension("test_ext", 1, &kExt2).status == Status::Refused,
+          "conflicting extension registration refused");
+    check(register_extension(nullptr, 1, &kExt1).status == Status::Error, "null arch registration error");
+    check(register_extension("test_ext", 3, nullptr).status == Status::Error, "null abi registration error");
+    check(register_extension_table(nullptr, 1).status == Status::Error, "null table registration error");
+    check(register_extension("test_ext3", 7, &kExt1).ok() && extension_lookup("test_ext3", 7) == &kExt1,
+          "register_extension single entry");
+    check(has_stage(available_stages(dev->ops()), StageId::Extension),
+          "extension stage available with installed hook");
+    std::string err;
+    check(check_stage_support(dev->ops(), StageId::Extension, CapturePolicy{RunMode::Captured, true}, err).ok(),
+          "extension stage support check passes");
+    clear_extension_registry();
+    check(find_extension(*dev, "test_ext", 1) == nullptr && find_extension(*dev, "test_ext3", 7) == nullptr,
+          "clear_extension_registry empties registry");
+}
+
 void test_op_table_metadata() {
     const Backend& b = make_backend();
     const OpTable& ops = *b.ops;
@@ -243,7 +291,7 @@ void test_op_table_metadata() {
     check(!has_stage(avail, StageId::Verify), "verify stage unavailable (model extension)");
     check(!has_stage(avail, StageId::Drafter), "drafter stage unavailable (model extension)");
     check(!has_stage(avail, StageId::Vision), "vision stage unavailable (CPU vision)");
-    check(!has_stage(avail, StageId::Extension), "no model extension registered yet");
+    check(has_stage(avail, StageId::Extension), "extension hook installed (empty registry still counts available)");
 
     check(!has_stage(cap, StageId::Codec), "codec not capturable (load-time resolve allocates)");
     check(!has_stage(cap, StageId::CpuExpert), "cpu expert not capturable");
@@ -273,7 +321,7 @@ void test_op_table_metadata() {
     check(!ops.drafter.info.available && ops.drafter.step == nullptr && ops.drafter.commit == nullptr,
           "unavailable drafter callbacks null");
     check(!ops.vision.info.available && ops.vision.encode == nullptr, "unavailable vision callbacks null");
-    check(ops.extension == nullptr, "extension hook null");
+    check(ops.extension == &extension_lookup, "extension hook installed");
 
     std::string err;
     CapturePolicy cap_pol{RunMode::Captured, true};
@@ -282,6 +330,8 @@ void test_op_table_metadata() {
           "codec captured support check refused");
     check(check_stage_support(ops, StageId::Verify, CapturePolicy{}, err).status == Status::Refused,
           "verify support check refused");
+    check(check_stage_support(ops, StageId::Extension, cap_pol, err).ok(),
+          "extension hook satisfies extension stage support");
 }
 
 void test_codec_queries_and_refusals() {
@@ -1070,6 +1120,29 @@ void test_cpu_expert() {
     check(near(out2[0], 0.0f) && near(out2[1], 0.0f) && near(out2[2], 0.0f) && near(out2[3], 0.0f),
           "cpu expert range filter skips out-of-range expert");
 
+    // CPU expert activation flags: CpuExpertPlan.flags bits 0..2 = ActivationKind (1 = GELU here).
+    {
+        CpuExpertPlan gp = plan;
+        gp.flags = static_cast<uint32_t>(ActivationKind::GELU);
+        float gout[2 * 2] = {};
+        CpuExpertArgs ga = args;
+        ga.plan = &gp;
+        ga.out = gout;
+        ga.rows = 1;
+        ga.n_threads = 1;
+        Result gr = bridge.decode(ga);
+        check(gr.ok(), "cpu expert GELU flag decode ok");
+        const float gelu1 = 0.5f * 1.0f * (1.0f + std::erff(1.0f / std::sqrt(2.0f)));
+        // row0: gate=[1,0], up=[1,2] -> ff0=gelu(1)*1, ff1=gelu(0)*2=0; out0=0.5*ff0.
+        check(near(gout[0], 0.5f * gelu1, 1e-5f) && near(gout[1], 0.0f, 1e-5f),
+              "cpu expert GELU activation uses flags");
+        CpuExpertPlan badp = plan;
+        badp.flags = 6;  // out of ActivationKind range
+        CpuExpertArgs ba = args;
+        ba.plan = &badp;
+        check(bridge.decode(ba).status == Status::Refused, "cpu expert invalid activation flag refused");
+    }
+
     // Q8_0 cpu expert decode path: one block per row with d=1.0 and codes 1/-1 etc. Build simple 1x? Need n_embd
     // multiple of 32 for Q8_0; use n_embd=32, n_ff=1, one expert, all weight rows [1,0,...] (Q8_0 block d=1, q[0]=1).
     {
@@ -1120,6 +1193,7 @@ void test_cpu_expert() {
 int main() {
     test_backend_registration();
     test_runtime_gating();
+    test_extension_registry();
     test_op_table_metadata();
     test_codec_queries_and_refusals();
     test_prepare_stage_plan();

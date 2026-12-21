@@ -10,6 +10,8 @@
 // OpInfo::available=false) and are refused clearly; model-specific extensions are not registered here.
 #include "pascal.hpp"
 
+#include "ext_pascal.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -345,7 +347,9 @@ OpTable make_table() {
     // Vision runs on CPU in the initial old-GPU release; GPU vision tower is an optional extension.
     t.vision.info = info(false, false, false);
 
-    t.extension = nullptr;
+    // Always installed: model extensions (T5) register entries at plan/startup time through ext_pascal.hpp;
+    // unknown arch/version returns null so models use the generic stage ops. Mirrors ext_ampere.hpp/ext_turing.hpp.
+    t.extension = &extension_lookup;
     return t;
 }
 
