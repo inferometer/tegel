@@ -4,13 +4,16 @@
 // experts over PCIe; the CPU pool is the fallback). This Turing-local implementation is a scalar correctness fallback
 // using quant_math.hpp's host decoders over host pack blobs:
 //   * x, out, ids, weights are HOST pointers (page-locked/anonymous RAM; the caller copies device rows if needed).
-//   * gate_up blob per expert: fused [2*n_ff][n_embd] with gate rows [0,n_ff) then up rows [n_ff,2*n_ff), SwiGLU.
+//   * gate_up blob per expert: fused [2*n_ff][n_embd] with gate rows [0,n_ff) then up rows [n_ff,2*n_ff).
+//   * activation from CpuExpertPlan.flags bits 0..2 (static_cast<uint32_t>(ActivationKind), 0 = SwiGLU default;
+//     GELU/GELUApprox/ReLU2/SiLU/Identity supported via tur_activation; no clamp/softcap fields in the plan).
 //   * down blob per expert: [n_embd][n_ff].
 //   * expert strides are bytes between experts (0: derived from geometry).
 // A future optimization can route this through src/kernels/cpu/** AVX2/AVX-512 kernels without changing the OpTable.
 #include "turing.hpp"
 
 #include <algorithm>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -57,6 +60,12 @@ Result cpu_expert_run(const CpuExpertArgs& args) {
     if (!tur_format_is_supported(plan->gate_up_fmt) || !tur_format_is_supported(plan->down_fmt)) {
         return refused("turing cpu_expert: unsupported expert quant format");
     }
+    const uint32_t act_code = (plan->flags >> kCpuExpertFlagActShift) & kCpuExpertFlagActMask;
+    if (act_code > static_cast<uint32_t>(ActivationKind::Identity)) {
+        return refused("turing cpu_expert: invalid activation flag " + std::to_string(act_code) +
+                       " in CpuExpertPlan.flags bits 0..2");
+    }
+    const ActivationKind activation = static_cast<ActivationKind>(act_code);
     const int64_t gu_row_bytes = tur_format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = tur_format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gu_row_bytes <= 0 || down_row_bytes <= 0) return error("turing cpu_expert: invalid block geometry");
@@ -99,7 +108,7 @@ Result cpu_expert_run(const CpuExpertArgs& args) {
                     const float u =
                         host_dot_row(plan->gate_up_fmt, gu + static_cast<int64_t>(n_ff + f) * gu_row_bytes, n_embd,
                                      xrow.data());
-                    ff[f] = tur_activation(ActivationKind::SwiGLU, g, u, 0.0f);
+                    ff[f] = tur_activation(activation, g, u, 0.0f);
                 }
                 const uint8_t* dn = down_blob + static_cast<int64_t>(e) * down_stride;
                 for (int d = 0; d < n_embd; ++d) {

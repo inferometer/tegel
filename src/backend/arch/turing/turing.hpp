@@ -62,20 +62,36 @@ constexpr uint32_t kExpertLayerFlagDeviceResident = 1u << 16;
 
 // MoePlan.backend_tag bits (set by prepare): bit 0 = expert blobs device-resident.
 constexpr uint32_t kMoePlanPrepared = 1u << 0;
+constexpr uint32_t kMoePlanUploaded = 1u << 1;  // expert blobs were uploaded by prepare (owner of device allocations)
+
+// CpuExpertPlan.flags bits 0..2: activation kind (static_cast<uint32_t>(ActivationKind); 0=SwiGLU default,
+// 1=GELU, 2=GELUApprox, 3=ReLU2, 4=SiLU, 5=Identity). Values > 5 are refused by the CPU expert path.
+constexpr uint32_t kCpuExpertFlagActShift = 0;
+constexpr uint32_t kCpuExpertFlagActMask = 0x7u;
 
 // AttentionPlan.flags bit: the q projection weight has [n_head][2*head_dim] rows (q followed by gate per head).
 constexpr uint32_t kAttentionQHasGate = 1u << 0;
 
-// KV cache contract used by the Turing attention/codec kernels:
+// KV cache contract used by the Turing attention/codec kernels (aligned with the shared T3 KV reference and the T4b
+// Ampere backend so mixed sm86/sm75 runs share one layout):
 //   * F32: cell = float[n_kv * head_dim], F16: half[n_kv * head_dim], INT8: int8[...];
 //     cell_stride defaults to n_kv*head_dim*element_size bytes. FP8/NVFP4/K8V4/K8V5 are refused (not advertised).
-//   * INT8 scales: fp32 [cell_slot * n_kv + kv_head] in kv.k_scales / kv.v_scales.
-//   * A logical token position p maps to cell slot = (capacity>0 ? (cell0 + p) % capacity : cell0 + p); cell0 is
-//     the per-slot base (0 for a full-history linear cache). Far buffers are used when p >= kv.far.from.
+//   * INT8 scales: little-endian fp16 amax/127 scales, one per 64 values: in kv.k_scales / kv.v_scales at byte
+//     offset ((cell_slot * n_kv + kv_head) * (head_dim / 64) + dim / 64) * 2. head_dim must be a multiple of 64 when
+//     INT8 KV is used; k_scales/v_scales (and far.k_scales/far.v_scales when a far split is active) are required.
+//   * A logical token position p maps to cell slot = (capacity>0 ? (c0 + p) % capacity : c0 + p), where c0 is
+//     *kv.cell0_dev when cell0_dev is non-null (captured windows), else kv.cell0. Far buffers are used when
+//     p >= kv.far.from.
 //   * AttentionShape has no head-map field: query head h uses kv head h / (n_head/n_kv) when n_head % n_kv == 0,
 //     else h % n_kv. Qwen4 q|gate layout (gated_output): q weight rows = n_head * 2 * head_dim with each head's
-//     [q(head_dim) | gate(head_dim)] contiguous; gated output multiplies attn_out by sigmoid(gate).
+//     [q(head_dim) | gate(head_dim)] contiguous; gated output multiplies attn_out by sigmoid(gate + gate_bias[d]).
+//     out_gate_bias (optional device [head_dim]) is added before the sigmoid.
 //   * Attention q_norm/k_norm are direct RMSNorm weights (no +1 offset), eps = 1e-6 in the generic kernel.
+
+struct ExpertUpload {
+    void* ptr = nullptr;
+    const MoePlan* owner = nullptr;  // MoePlan that triggered the upload (for plan-teardown release)
+};
 
 struct TuringDeviceState {
     int cc = 0;
@@ -83,12 +99,19 @@ struct TuringDeviceState {
     int max_smem_optin = 0;
     bool warm_done = false;
     // Expert blob uploads made in Backend::prepare (MoePlan has no per-plan ownership field in the T0 API).
-    // Freed on close_device; lifetimes span the Device (documented lifecycle gap).
-    std::vector<void*> expert_uploads;
+    // T5 can free one plan's blobs at teardown with release_moe_uploads/release_stage_plan_uploads; close_device
+    // remains the fallback that frees everything still owned by the Device.
+    std::vector<ExpertUpload> expert_uploads;
 };
 
 TuringDeviceState* device_state(Device& device);
 void release_device_allocations(Device& device, TuringDeviceState* st);
+/// Frees expert-blob device uploads owned by `plan` (plan teardown helper; idempotent). For uploaded plans clears
+/// kExpertLayerFlagDeviceResident/kMoePlanPrepared/kMoePlanUploaded so accidental reuse fails instead of reading
+/// freed pointers; externally device-resident plans (never uploaded here) are left untouched.
+void release_moe_uploads(Device& device, MoePlan& plan);
+/// Calls release_moe_uploads for plan.moe when populated.
+void release_stage_plan_uploads(Device& device, StagePlan& plan);
 
 // ---- host helpers (codec_turing.cpp / ops_turing.cpp) -------------------------------------------------------
 Result resolve_weight(Device& device, const FormRequest& req, FormAction action, WeightPlan& plan);
@@ -294,7 +317,9 @@ struct MixerLaunchArgs {
     const float* out_scales = nullptr;
     const float* dt_bias = nullptr;    // device [h_v]
     const float* a_log = nullptr;      // device [h_v]
-    const float* norm_w = nullptr;     // device [head_dim] (per-head RMS norm weight)
+    const float* norm_w = nullptr;     // device [head_dim] fp32 (takes precedence when non-null)
+    const void* norm_data = nullptr;   // MixerPlan.norm WeightPlan device buffer (F32/F16/BF16 flat [head_dim])
+    QuantFormat norm_fmt = QuantFormat::Unknown;
     // state and IO
     void* state = nullptr;             // device state region: conv_state then recurrence state
     int64_t state_bytes = 0;
@@ -400,7 +425,7 @@ Result launch_gemm(void* stream, const GemmLaunchArgs& args);
 Result launch_rmsnorm(void* stream, const NormLaunchArgs& args);
 Result launch_activation(void* stream, const ActivationLaunchArgs& args);
 Result launch_gate_mul(void* stream, const float* attn, const float* gate, float* out, int rows, int n_head,
-                       int head_dim, int gate_stride);
+                       int head_dim, int gate_stride, const float* gate_bias = nullptr);
 Result warm_kernels(Device& device);
 Result launch_zero(void* stream, void* ptr, int64_t bytes);
 Result launch_router(void* stream, const RouterLaunchArgs& args);

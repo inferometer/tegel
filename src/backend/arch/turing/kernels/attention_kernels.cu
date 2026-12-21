@@ -26,8 +26,14 @@ struct KvRef {
     const float* vs;
 };
 
+__device__ __forceinline__ int64_t attn_cell0(const KvCacheView& kv) {
+    // T0 captured-window contract: cell0_dev overrides the host cell0 scalar.
+    return kv.cell0_dev != nullptr ? static_cast<int64_t>(*kv.cell0_dev) : kv.cell0;
+}
+
 __device__ __forceinline__ int64_t attn_slot(const KvCacheView& kv, int64_t logical) {
-    return kv.capacity > 0 ? (kv.cell0 + logical) % kv.capacity : kv.cell0 + logical;
+    const int64_t c0 = attn_cell0(kv);
+    return kv.capacity > 0 ? (c0 + logical) % kv.capacity : c0 + logical;
 }
 
 __device__ __forceinline__ KvRef attn_kv_for(const KvCacheView& kv, int64_t logical) {
@@ -60,7 +66,13 @@ __device__ __forceinline__ float attn_kv_load(const KvCacheView& kv, bool is_key
         case KvFormat::F16:
             return tur_fp16_to_f32(reinterpret_cast<const uint16_t*>(base)[off]);
         case KvFormat::INT8: {
-            const float sc = scales != nullptr ? scales[slot * static_cast<int64_t>(kv.n_kv) + kv_head] : 1.0f;
+            // Shared codec INT8 layout: fp16 scale per 64 values, [slot][n_kv][head_dim/64].
+            if (scales == nullptr) return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]);
+            const int groups = kv.head_dim / 64;
+            const uint8_t* sb = reinterpret_cast<const uint8_t*>(scales);
+            const int64_t so = ((slot * static_cast<int64_t>(kv.n_kv) + kv_head) * groups + (dim / 64)) * 2;
+            const uint16_t bits = static_cast<uint16_t>(sb[so] | (static_cast<uint16_t>(sb[so + 1]) << 8));
+            const float sc = tur_fp16_to_f32(bits);
             return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]) * sc;
         }
         default:
@@ -81,31 +93,52 @@ __device__ __forceinline__ float warp_max_xor(float v) {
     return v;
 }
 
-__device__ __forceinline__ void kv_write_elem(const KvCacheView& kv, bool is_key, int64_t logical, int kv_head, int dim,
-                                              int head_dim, float val, float scale) {
+// One warp encodes one (logical cell, kv_head) row slice into the cache (F32/F16 direct, INT8 per-64-values fp16
+// scale `(slot*n_kv + head)*(head_dim/64) + g`). All lanes must call this together (warp_collective for INT8).
+__device__ __forceinline__ void kv_encode_head_warp(const KvCacheView& kv, bool is_key, int64_t logical,
+                                                   int kv_head, const float* row, int head_dim, int lane) {
     const int64_t slot = attn_slot(kv, logical);
     const KvRef c = attn_kv_for(kv, logical);
     uint8_t* base = static_cast<uint8_t*>(is_key ? c.k : c.v);
-    const int64_t off = slot * static_cast<int64_t>(kv.n_kv) * head_dim +
-                        static_cast<int64_t>(kv_head) * head_dim + dim;
-    switch (kv.format) {
-        case KvFormat::F32:
-            reinterpret_cast<float*>(base)[off] = val;
-            break;
-        case KvFormat::F16: {
-            const __half h = __float2half_rn(val);
-            reinterpret_cast<uint16_t*>(base)[off] = *reinterpret_cast<const uint16_t*>(&h);
-            break;
+    const int64_t cell_off = slot * static_cast<int64_t>(kv.n_kv) * head_dim +
+                             static_cast<int64_t>(kv_head) * head_dim;
+    if (kv.format == KvFormat::F32) {
+        for (int i = lane; i < head_dim; i += 32) reinterpret_cast<float*>(base)[cell_off + i] = row[i];
+        return;
+    }
+    if (kv.format == KvFormat::F16) {
+        for (int i = lane; i < head_dim; i += 32) {
+            const __half h = __float2half_rn(row[i]);
+            reinterpret_cast<uint16_t*>(base)[cell_off + i] = *reinterpret_cast<const uint16_t*>(&h);
         }
-        case KvFormat::INT8: {
-            float q = roundf(val / scale);
-            if (q > 127.0f) q = 127.0f;
-            if (q < -127.0f) q = -127.0f;
-            reinterpret_cast<int8_t*>(base)[off] = static_cast<int8_t>(q);
-            break;
+        return;
+    }
+    if (kv.format == KvFormat::INT8) {
+        const int groups = head_dim / 64;
+        uint8_t* sc = reinterpret_cast<uint8_t*>(const_cast<float*>(is_key ? c.ks : c.vs));
+        for (int g = 0; g < groups; ++g) {
+            const int base_i = g * 64;
+            float mx = 0.0f;
+            for (int k = lane; k < 64; k += 32) {
+                const float a = fabsf(row[base_i + k]);
+                if (a > mx) mx = a;
+            }
+            mx = warp_max_xor(mx);
+            const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+            if (lane == 0 && sc != nullptr) {
+                const __half hs = __float2half_rn(scale);
+                const uint16_t bits = *reinterpret_cast<const uint16_t*>(&hs);
+                const int64_t so = ((slot * static_cast<int64_t>(kv.n_kv) + kv_head) * groups + g) * 2;
+                sc[so] = static_cast<uint8_t>(bits & 0xFF);
+                sc[so + 1] = static_cast<uint8_t>(bits >> 8);
+            }
+            for (int k = lane; k < 64; k += 32) {
+                float q = roundf(row[base_i + k] / scale);
+                if (q > 127.0f) q = 127.0f;
+                if (q < -127.0f) q = -127.0f;
+                reinterpret_cast<int8_t*>(base)[cell_off + base_i + k] = static_cast<int8_t>(q);
+            }
         }
-        default:
-            break;
     }
 }
 
@@ -195,40 +228,17 @@ struct AttnKvEncodeDev {
     const int32_t* pos_dev;
 };
 
-// One warp per (row, kv_head): encodes K and V of one row into the cache (INT8/FP8 max scale per head).
+// One warp per (row, kv_head): encodes K and V of one row into the cache (INT8 per-64-values fp16 scales).
 __global__ void __launch_bounds__(32) attention_kv_encode_kernel(AttnKvEncodeDev d) {
     const int row = static_cast<int>(blockIdx.x);
     const int head = static_cast<int>(blockIdx.y);
     if (row >= d.rows || head >= d.n_kv) return;
     const int lane = threadIdx.x & 31;
     const int64_t pos = d.pos_dev != nullptr ? static_cast<int64_t>(d.pos_dev[row]) : d.pos0 + row;
-    const int64_t slot = attn_slot(d.kv, pos);
     const float* krow = d.k_work + static_cast<int64_t>(row) * d.k_width + static_cast<int64_t>(head) * d.head_dim;
     const float* vrow = d.v_work + static_cast<int64_t>(row) * d.k_width + static_cast<int64_t>(head) * d.head_dim;
-    float kmax = 0.0f, vmax = 0.0f;
-    if (d.kv.format == KvFormat::INT8) {
-        for (int i = lane; i < d.head_dim; i += 32) {
-            const float ka = fabsf(krow[i]);
-            const float va = fabsf(vrow[i]);
-            if (ka > kmax) kmax = ka;
-            if (va > vmax) vmax = va;
-        }
-        kmax = warp_max_xor(kmax);
-        vmax = warp_max_xor(vmax);
-    }
-    const float kscale = kmax > 0.0f ? kmax / 127.0f : 1.0f;
-    const float vscale = vmax > 0.0f ? vmax / 127.0f : 1.0f;
-    if (lane == 0 && d.kv.format == KvFormat::INT8) {
-        KvRef c = attn_kv_for(d.kv, pos);
-        float* ks = const_cast<float*>(c.ks);
-        float* vs = const_cast<float*>(c.vs);
-        if (ks != nullptr) ks[slot * static_cast<int64_t>(d.kv.n_kv) + head] = kscale;
-        if (vs != nullptr) vs[slot * static_cast<int64_t>(d.kv.n_kv) + head] = vscale;
-    }
-    for (int i = lane; i < d.head_dim; i += 32) {
-        kv_write_elem(d.kv, true, pos, head, i, d.head_dim, krow[i], kscale);
-        kv_write_elem(d.kv, false, pos, head, i, d.head_dim, vrow[i], vscale);
-    }
+    kv_encode_head_warp(d.kv, true, pos, head, krow, d.head_dim, lane);
+    kv_encode_head_warp(d.kv, false, pos, head, vrow, d.head_dim, lane);
 }
 
 struct AttnScoreDev {
@@ -342,6 +352,17 @@ Result launch_attention(void* stream, const AttentionKernelArgs& a) {
     if (a.kv.format != KvFormat::F32 && a.kv.format != KvFormat::F16 && a.kv.format != KvFormat::INT8) {
         return refused("turing attention: KV format is not supported on sm_75 (use fp16/f32/int8)");
     }
+    if (a.kv.format == KvFormat::INT8) {
+        if (a.head_dim % 64 != 0) {
+            return refused("turing attention: INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
+        }
+        if (a.kv.k_scales == nullptr || a.kv.v_scales == nullptr) {
+            return error("turing attention: INT8 KV requires k_scales/v_scales buffers");
+        }
+        if (a.kv.far.from != INT64_MAX && (a.kv.far.k_scales == nullptr || a.kv.far.v_scales == nullptr)) {
+            return error("turing attention: INT8 far KV requires far.k_scales/far.v_scales buffers");
+        }
+    }
     const int q_width = static_cast<int>(static_cast<int64_t>(a.n_head) * a.head_dim * (a.gated_output ? 2 : 1));
     const int k_width = a.n_kv * a.head_dim;
     const float scale = a.scale > 0.0f ? a.scale : 1.0f / sqrtf(static_cast<float>(a.head_dim));
@@ -407,10 +428,6 @@ Result launch_attention(void* stream, const AttentionKernelArgs& a) {
     enc.head_dim = a.head_dim;
     enc.pos0 = a.pos0;
     enc.pos_dev = a.pos_dev;
-    if (a.kv.format == KvFormat::INT8 &&
-        (a.kv.k_scales == nullptr || a.kv.v_scales == nullptr)) {
-        return error("turing attention: INT8 KV requires k_scales/v_scales buffers");
-    }
     const dim3 enc_grid(static_cast<unsigned>(a.rows), static_cast<unsigned>(a.n_kv));
     attention_kv_encode_kernel<<<enc_grid, 32, 0, s>>>(enc);
     r = check_launch(stream, "attention_kv_encode");
@@ -435,9 +452,11 @@ Result launch_attention(void* stream, const AttentionKernelArgs& a) {
     r = check_launch(stream, "attention_scores");
     if (!r.ok()) return r;
 
-    // 5) gated output (attn * sigmoid(gate) per head, gate stored in the second half of each Qwen4 q head block).
+    // 5) gated output (attn * sigmoid(gate + out_gate_bias) per head, gate stored in the second half of each Qwen4
+    // q head block).
     if (a.gated_output) {
-        r = launch_gate_mul(stream, a.attn_out, a.q_work, a.attn_out, a.rows, a.n_head, a.head_dim, q_width);
+        r = launch_gate_mul(stream, a.attn_out, a.q_work, a.attn_out, a.rows, a.n_head, a.head_dim, q_width,
+                            a.out_gate_bias);
         if (!r.ok()) return r;
     }
 

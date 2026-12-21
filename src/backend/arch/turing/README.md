@@ -8,7 +8,8 @@ the kernel headers `#error` if device code is compiled for any arch other than s
 - Factory: `basalt::backend::arch::turing::make_backend()` (`name = "cuda-turing"`)
 - Sources: `ops_turing.cpp` (descriptor/table/prepare), `codec_turing.cpp` (codec host), `stage_ops.cpp` (stage
   callbacks/scratch), `cpu_expert.cpp` (host CPU expert bridge), `capabilities.cpp` (`*_supported` gating),
-  `turing.hpp` (private contract), `quant_math.hpp` (shared scalar codec math), `kernels/*.cu|cuh` (device kernels).
+  `ext_turing.hpp/.cpp` (OpTable::extension plan-time model-extension registry), `turing.hpp` (private contract),
+  `quant_math.hpp` (shared scalar codec math), `kernels/*.cu|cuh` (device kernels).
 - Host tests: `tests/backend/arch/turing/turing_host_test.cpp` via `tests/backend/arch/turing/run_host_tests.sh`
   (T1's CMake glob only auto-registers `tests/backend/*_test.cpp`, not this arch subdirectory).
 
@@ -51,7 +52,7 @@ instructions (no `LDGSTS`/TMA/cluster/REDUX). No GPU parity has been run yet (th
 
 | Op group | OpInfo available / capturable | Implementation status |
 |---|---|---|
-| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | `supports_format` truthful levels (below), `supports_kv` F32/F16/INT8, host upload resolve/prepare, release; device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode`; no load-time repack in this backend (T3 common codec can supply host repack; see integration notes) |
+| `codec` | true / false (load-time `resolve_weight` allocates/uploads) | `supports_format` truthful levels (below), `supports_kv` F32/F16/INT8 (INT8 uses shared per-64-value fp16 scales, head_dim % 64 == 0), host upload resolve/prepare, release; device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode`; no load-time repack in this backend (T3 common codec can supply host repack; see integration notes) |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM (routing through Turing Q8_0/I8/F16 fast paths when shapes qualify), optional q/k RMSNorm + RoPE, KV cache write (F32/F16/INT8), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating, output projection; decode/prompt/batch |
 | `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale |
 | `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
@@ -64,13 +65,15 @@ instructions (no `LDGSTS`/TMA/cluster/REDUX). No GPU parity has been run yet (th
 | `verify` | false | model-specific verify/window extension (T5) not implemented; attention `tree_mask` refuses; `prepare` refuses a verify plan |
 | `drafter` | false | MTP/DFlash2/DSpark extension (T5/T6 ext) not implemented; `prepare` refuses a drafter plan |
 | `vision` | false | use CPU vision; GPU vision tower not implemented; `prepare` refuses a vision plan |
-| `extension` | null | no model extensions registered yet |
+| `extension` | hook installed (empty registry returns null) | `OpTable::extension = extension_lookup`; `ext_turing.hpp` provides plan-time `register_extension` / `register_extension_table` / `clear_extension_registry` mirroring `ext_ampere.hpp` (thread-safe, idempotent/conflict-checked). No model extensions are registered in this backend yet; unknown arch/version returns null so models use the generic stage ops |
 | `*_supported` gating | host helpers | `fp4_dense_supported`, `moe_fp4_supported`, `mxfp8_prompt_supported`, `hc_fp8_mix_supported`, `dense_tc_supported`, `hc_fused_supported`, `qsa_block_scores_bf16_ready`, `cluster_kernels_supported`, `warp_reduce_intrinsics_supported`, `cp_async_supported`, `bf16_tensor_supported`, `fp8_tensor_supported`, `fp4_tensor_supported` all return false; `q8_i8_mma_supported`, `hmma_f16_supported`, `dp4a_supported` return true only for cc 7.5 |
 
 `prepare_stage_plan` (`Backend::prepare`) validates every populated stage plan's weight formats/shapes, uploads
 host-backed weights, sets plan tags, and calls `warm_kernels` (queries the compiled sentinel kernel image with
 `cudaFuncGetAttributes` before graph capture; no launch/allocation inside capture). It is host-safe when
-`DeviceCaps::device_index < 0`.
+`DeviceCaps::device_index < 0`. `release_moe_uploads(device, moe_plan)` / `release_stage_plan_uploads(device,
+stage_plan)` free expert blobs uploaded for one plan at teardown (externally device-resident plans are left untouched);
+`close_device` remains the fallback that frees remaining uploads.
 
 ## Format support (honest Native vs software Decode)
 
@@ -84,11 +87,15 @@ host-backed weights, sets plan tags, and calls `warm_kernels` (queries the compi
 - **None**: `IQ1/IQ2/IQ3`, `TQ1/TQ2`, `Q1_0`, `Q8P`, `NVFP4_PLANES`, `EXL3*`, `STQ_PAIR1*`, `Q8_1`/`Q8_K` (activation
   helper formats; our `quantize_act` still produces Q8_1), Unknown, and all quantized formats for `Norm`/`Vision`.
 
-Notes / discrepancies with the shared T3 codec profile (not edited here — T3 owns it): T3's
-`src/backend/common/codec/profile.cpp` marks standard GGUF block formats `Native` on Turing (because Turing has
-dp4a/IMMA) and `NVFP4`/`MXFP4`/`MXFP8`/`F8_E4M3` as `Decode`. Our backend reports the GGUF/IQ formats as `Decode`
-too until tuned Turing kernels are ported, and reports NVFP4/NVFP4_PLANES as `Decode`/`None` truthfully (no FP4
-hardware). The backend-local codec is not wired through the T3 common codec (`install_codec` unused), same as T4.
+Notes / discrepancies with the shared T3 codec profile (not edited here — T3/T4b own it): T3's
+`src/backend/common/codec/profile.cpp` (after T4b's Ampere alignment) marks standard GGUF block formats `Native`
+on Turing (because Turing has dp4a/IMMA), `NVFP4`/`MXFP4`/`MXFP8`/`F8_E4M3` as `Decode`, and `NVFP4_PLANES` as
+`Decode`; Vision roles are only special-cased to `None` for Ampere. Our backend reports the GGUF/IQ formats as
+`Decode` too until tuned Turing kernels are ported, reports `NVFP4_PLANES` as `None` (no whole-matrix plane decoder
+here), and reports every `Vision` role as `None` (no GPU vision tower). `hmma_f16_supported`/`dp4a_supported` are
+Turing-specific predicates; the T3 profile has no equivalent separate level. The backend-local codec is not wired
+through the T3 common codec (`install_codec` unused), same as T4/T4b. The host test asserts T3/Turing agreement
+except exactly these three documented differences plus KV (which matches).
 
 Weight conventions: `WeightView.flags` bits 0..1 use the shared T3 scale-dtype convention (0 FP32, 1 BF16, 2 FP16)
 for I8/F8 row scales; host upload converts BF16/FP16 row scales to device FP32. Backend-private flags live in high
@@ -118,13 +125,17 @@ applied by the generic GEMM/router paths.
 ## Attention / KV / Qwen4 conventions and gaps
 
 - Qwen4 `gated_output`: `AttentionPlan.q` has `n_head * 2 * head_dim` rows with each head's
-  `[q(head_dim) | gate(head_dim)]` contiguous; output is `attn * sigmoid(gate)` before the o projection.
+  `[q(head_dim) | gate(head_dim)]` contiguous; output is `attn * sigmoid(gate + out_gate_bias[d])` before the o
+  projection (`out_gate_bias` is an optional device `[head_dim]` tensor).
 - Query head → KV head: `h / (n_head / n_kv)` when divisible, else `h % n_kv` (documented in `turing.hpp`; the T0
   shape has no head-map field).
-- KV cache: F32/F16/INT8 only, slot = `(capacity>0 ? (cell0 + pos) % capacity : cell0 + pos)`, far split when
-  `pos >= kv.far.from`. INT8 scales are FP32 `[slot*n_kv + kv_head]` in `k_scales`/`v_scales`. `pos_dev` supported;
-  `kv.cell0_dev` is not read (slot computed from position). `tree_mask` and codec k8v5/nvfp4 refused.
-- `q_norm`/`k_norm` assumed direct RMSNorm weights (no +1 offset), eps = 1e-6. `out_gate_bias` is ignored.
+- KV cache: F32/F16/INT8 only, slot = `(capacity>0 ? (c0 + pos) % capacity : c0 + pos)` where `c0` is
+  `*kv.cell0_dev` when non-null (captured windows), else `kv.cell0`; far split when `pos >= kv.far.from`. INT8 uses
+  the shared T3/T4b layout: little-endian fp16 amax/127 scales, one per 64 values, in `k_scales`/`v_scales` at byte
+  offset `((slot*n_kv + kv_head) * (head_dim/64) + dim/64) * 2`; `head_dim % 64 == 0` and non-null scale buffers are
+  required (including far scale buffers when a far split is active). `pos_dev` supported. `tree_mask` and codec
+  k8v5/nvfp4 refused.
+- `q_norm`/`k_norm` assumed direct RMSNorm weights (no +1 offset), eps = 1e-6.
 - RoPE implements `(i, i+rot_dim/2)` pair rotation with None/Linear/Dynamic and a simplified YaRN dim-ramp
   (`beta_fast`/`beta_slow`-style approximation; not verified bit-identical to upstream YaRN).
 - Attention scores use online softmax in a per-(row,head) warp; long-context decode is serial over positions
@@ -135,14 +146,18 @@ applied by the generic GEMM/router paths.
 - Expert blob per expert: fused `gate_up` rows `[gate n_ff | up n_ff] × n_embd`, or split gate/up `n_ff × n_embd`,
   down `n_embd × n_ff`; per-expert byte stride `ExpertLayerView.*_expert_stride` (0 derives from geometry). Expert
   views must have per-expert `rows/cols` populated in `prepare`. Non-uniform per-expert STQ/EXL3 type tables are
-  refused. Host-blob uploads are tracked in `TuringDeviceState::expert_uploads` and freed at `close_device`
-  (`MoePlan` has no ownership field in the T0 API).
+  refused. Host-blob uploads are tracked as `ExpertUpload{ptr, owner}` in `TuringDeviceState::expert_uploads` and
+  marked with `kMoePlanUploaded`; `release_moe_uploads(device, plan)` /
+  `release_stage_plan_uploads(device, stage_plan)` free one plan's blobs at teardown (externally device-resident
+  plans are left untouched), and `close_device` remains the fallback (`MoePlan` has no ownership field in the T0 API).
 - `ExpertTierHooks`: `prepare_layer` called first; if `run_missed` is set the backend routes and delegates **all**
   routed expert execution to that hook (out already holds shared/zeros, hook adds weighted contributions); otherwise
   the backend computes all experts on GPU. This is our interpretation of the underspecified T0 hook contract.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; scalar (no AVX2/AVX-512) host
-  implementation over all `quant_math.hpp` formats; SwiGLU only; external per-expert scales not applied.
+  implementation over all `quant_math.hpp` formats; activation from `CpuExpertPlan.flags` bits 0..2
+  (`static_cast<uint32_t>(ActivationKind)`, 0 = SwiGLU default; GELU/GELUApprox/ReLU2/SiLU/Identity supported,
+  values > 5 refused); external per-expert scales not applied.
 
 ## GDN mixer assumptions (validate with Qwen4/Qwen35 before trusting)
 
@@ -151,9 +166,10 @@ applied by the generic GEMM/router paths.
 absolute squared-norm floor `1e-6` and q is scaled by `1/sqrt(S)`; `q` head pairs with KV head `% h_k`. Gates:
 `gate = softplus(a@x + dt_bias) * exp(a_log)` (a_log optional/default 1), `beta = sigmoid(b@x)`; recurrence
 `dec=exp(gate); st=state*dec; ...` (per `include/basalt/models/qwen4exp/kernels/gdn.hpp` comments), closing norm
-`rms_norm(o, S) * norm_w * sigmoid(z)`. `MixerPlan.gate` is used as the z projection when `MixerPlan.z` is empty;
-`MixerPlan.norm` WeightPlan is ignored (only `norm_w` device pointer is read). These equations/layouts have not been
-parity-checked on hardware yet; T5 should treat GDN as needing a parity gate.
+`rms_norm(o, S) * norm * sigmoid(z)`. `MixerPlan.gate` is used as the z projection when `MixerPlan.z` is empty.
+`MixerPlan.norm` WeightPlan is honored when `norm_w == nullptr`: F32/F16/BF16 flat `[head_dim]` or `[1 x head_dim]`
+(prepared/uploaded by `prepare_mixer`; `norm_w` fp32 device pointer takes precedence; quantized norm formats refused).
+These equations/layouts have not been parity-checked on hardware yet; T5 should treat GDN as needing a parity gate.
 
 ## Turing MMA lowering helpers (`kernels/turing_mma.cuh`)
 
@@ -190,21 +206,21 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 
 | Severity | Gap | Cleanup plan |
 |---|---|---|
-| High | No GPU execution/parity has been run (port :8085 rules); all kernels compile for sm_75 and show only HMMA/IMMA/dp4a tensor instructions, but numerical correctness vs CPU oracle (especially the Turing IMMA/HMMA/dp4a lowering tiles, GDN equations, attention/KV, MoE accumulation, sample RNG, NVFP4/MXFP8 software decode) is unvalidated | GPU parity suite under `tests/backend/arch/turing/` (once GPUs free): per-op vs scalar/CPU oracle, KV roundtrip, end-to-end greedy parity, graph capture identity; compute-sanitizer check |
+| High | No GPU execution/parity has been run (port :8085 rules); all kernels compile for sm_75 and show only HMMA/IMMA/dp4a tensor instructions, but numerical correctness vs CPU oracle (especially the Turing IMMA/HMMA/dp4a lowering tiles, GDN equations, attention/KV incl. the T4b-aligned per-64 INT8 fp16 scale layout, MoE accumulation, sample RNG, NVFP4/MXFP8 software decode, mixer norm plan, CPU activation flags) is unvalidated | GPU parity suite under `tests/backend/arch/turing/` (once GPUs free): per-op vs scalar/CPU oracle, KV roundtrip, end-to-end greedy parity, graph capture identity; compute-sanitizer check |
 | High | Performance fallback: most formats use scalar on-the-fly decode inside warp-dot GEMM/MoE/router/attention; only Q8_0/I8 `rows>=8` has the lowered m8n8k16 IMMA tile, Q8_0/I8 `rows<8` has the dp4a GEMV, and F16 `rows>=8` has the lowered m16n8k8 HMMA tile; no tuned Turing MMQ/iq_kernels/native_mmvq/Sandstone tiles, no ldmatrix/register double-buffering/software prefetch; attention/GDN/router/sampler loops are serial per row/head | Port tuned sm_75 kernels behind format/row thresholds (Sandstone/turing-PR MMQ, Turing MoE/attention/GDN extensions), benchmark with required metadata |
-| High | Model extensions absent: `prompt`/`verify`/`drafter`/`vision` unavailable, no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; `extension` null; prepare refuses populated stage plans for those ops | T5 defines model extension ABIs and migrates Qwen4/Qwen35; add verify/drafter/vision extensions or maintain clear refusals |
-| High | Shared T3 codec profile marks GGUF block formats Native on Turing (we report Decode) and T4/T6 do not wire `install_codec`; duplicate backend-local codec path/flag conventions | Reconcile format policy with T3/T4b (same as C16); wire common codec or document one canonical path; keep `NVFP4`/`MXFP4`/`MXFP8`/`F8_E4M3` Decode (never claim hardware native) |
-| High | GDN mixer gate/`a_log`/state/head-mapping, attention q/k-norm eps/head map, MoE tier hook semantics and YaRN are inferred from upstream source, not runtime-validated; `out_gate_bias` ignored; `MixerPlan.norm` WeightPlan ignored | Validate against upstream Qwen4/Qwen35 parity on sm75; add unit tests for conv/state/gate; wire norm plan; exact YaRN tables |
+| High | Model extensions absent: `prompt`/`verify`/`drafter`/`vision` unavailable, no Qwen4 QSA/hc/PLE sparse paths, tree verify, MTP/DFlash2/DSpark, GPU vision; extension hook is installed (`ext_turing.hpp`) but no model extension is registered; prepare refuses populated stage plans for those ops | T5 defines model extension ABIs and migrates Qwen4/Qwen35; register extensions through `ext_turing.hpp` and add verify/drafter/vision extensions or maintain clear refusals |
+| High | Shared T3 codec profile (aligned for Ampere by T4b) still marks GGUF block formats Native and NVFP4_PLANES Decode on Turing, while codec_turing reports GGUF Decode, NVFP4_PLANES None and all Vision roles None; T3/Turing codec parity is only asserted for the non-exception matrix in the host test, and `install_codec` is unused (duplicate backend-local codec path) | Reconcile Turing policy in `src/backend/common/codec/profile.cpp` (GGUF Decode except Q8_0, NVFP4_PLANES None, Vision None on Turing) with T3/T4b; wire common codec or document one canonical path; keep `NVFP4`/`MXFP4`/`MXFP8`/`F8_E4M3` Decode (never claim hardware native) |
+| High | GDN mixer gate/`a_log`/state/head-mapping, attention q/k-norm eps/head map, MoE tier hook semantics and YaRN are inferred from upstream source, not runtime-validated | Validate against upstream Qwen4/Qwen35 parity on sm75; add unit tests for conv/state/gate; exact YaRN tables |
 | Medium | MoE expert external/per-expert tensor scales (NVFP4 tail scales, I8/F8 row scales) not applied; expert views ignore `scales`; per-expert mixed type tables refused | Add per-expert scale upload/application in MoE/CPU expert paths; add tests with NVFP4/I8 expert blobs |
-| Medium | `Backend::prepare` uploads expert blobs into device-lifetime vector; no per-plan release; repeated sessions leak until device close | Add plan/device release hook once T0/T5 lifecycle supports it |
+| Medium | Expert blob uploads now have per-plan teardown helpers (`release_moe_uploads` / `release_stage_plan_uploads`, `kMoePlanUploaded`), but T0 has no automatic lifecycle hook, so a driver that never calls them still holds uploads until `close_device` | T5 calls the helper on plan teardown; add an automatic T0 lifecycle hook if the API grows one |
 | Medium | Sampler top-k/top-p/top_ids selection is single-thread O(K*V)/O(selected*V); no grammar support; RNG splitmix64 not Philox | Parallel/radix top-k, grammar seam, Philox or parity-checked RNG; benchmark proper shapes |
-| Medium | Attention: online softmax warp-serial over context; no tree_mask; `kv.cell0_dev` ignored; no FP8/NVFP4/K8V4/K8V5 KV; Turing attention uses no tensor cores | Add tree/verify attention path + extension; validate conv parity; optional k8v5; port Sandstone Turing attention/GDN kernels as extensions |
-| Medium | CPU expert path is scalar (no AVX2/AVX-512 pool), SwiGLU only, ignores external scales; Tier `run_missed` contract assumption may need adjustment | Route `CpuExpertOps` to shared `src/kernels/cpu/**` pool/AVX2 kernels; add scale support; align hook semantics with T5 |
+| Medium | Attention: online softmax warp-serial over context; no tree_mask; no FP8/NVFP4/K8V4/K8V5 KV; Turing attention uses no tensor cores | Add tree/verify attention path + extension; validate conv parity; optional k8v5; port Sandstone Turing attention/GDN kernels as extensions |
+| Medium | CPU expert path is scalar (no AVX2/AVX-512 pool), ignores external scales; activation flags bits 0..2 are honored but clamp/softcap are not in the plan; Tier `run_missed` contract assumption may need adjustment | Route `CpuExpertOps` to shared `src/kernels/cpu/**` pool/AVX2 kernels; add scale support; align hook semantics with T5 |
 | Medium | Full `basalt` binary still not buildable on legacy profile (upstream region_copy/iq_kernels/Blackwell prefill blockers documented in docs/oldgpu/BUILD.md; owned by buildfix/T7/T8); our lib + host tests are green | T5/T2/T7/buildfix resolve remaining upstream seams; keep per-arch libs isolated until then |
 | Medium | Q8/I8 MMA path requires `rows >= 8`, `in_dim % 32 == 0`; F16 HMMA requires `rows >= 8`, `in_dim % 16 == 0`; dp4a GEMV requires `rows < 8`, `in_dim % 32 == 0`; outside those the generic warp-dot fallback runs. Q8/I8 paths quantize activations to int8 per 32-value block (~0.4% error vs exact fp32 dot, same rule as the sm86 donor tile); F16 HMMA clamps activations to ±65504 | Tune thresholds/tiles on hardware; consider fused datatype paths and exactness gates; document packed-activation error in quality notes |
 | Low | Turing host structure duplicates T4 Ampere host/scalar math (`turing.hpp`, `quant_math.hpp`, `stage_ops.cpp`) in its own namespace to keep strict per-arch isolation | Extract shared host scalar codec/scratch/upload helpers into `src/backend/common/` once T0 API stabilizes; keep arch namespaces for device code |
 | Low | `run_host_tests.sh` builds via standalone script because T1 does not glob `tests/backend/arch/**`; host tests cannot exercise CUDA device kernels (compile + scalar math + host lowering emulation only) | Add CMake hook for arch tests and GPU parity harness in T8; keep script as CPU gate |
 | Low | `close_device`/`release_weight` CUDA frees guarded by device set/restore; `prepare` upload path assumes CUDA context is initialised and uses blocking `cudaMemcpy` at load time (not capture-safe, as intended) | Keep as load-time; add async H2D on given stream if load latency matters |
 | Low | `WeightPlan.output_bf16`/`HeadPlan.output_bf16` write BF16 bits through typed pointers; `MoePlan.gelu/relu2` flags ignored; FFN clamp applies to all activations; row-scale dtype only converted on host upload (device-resident non-FP32 row scales refused) | Clarify pointer contract with T5; honor flags/activation edge cases; add device-side scale convert kernel |
-| Low | Mixed sm86+sm75 support is host-planned only (per-card `Device`/`OpTable`, `plan_multi_device` non-homogeneous); mixed-arch GPU execution (peer expert tier / split layers) is not implemented in the backend and cross-arch numerics are not expected to be bitwise identical | T5/T8 model tiering + split integration use each card's backend; test mixed peer/split on hardware with tolerance/token-agreement gates; keep homogeneous-only tensor/TP mode |
+| Low | Mixed sm86+sm75 support is host-planned only (per-card `Device`/`OpTable`, `plan_multi_device` non-homogeneous, `select_backend_from`; host test covers turing+ampere picks/planning); mixed-arch GPU execution (peer expert tier / split layers) is not implemented in the backend and cross-arch numerics are not expected to be bitwise identical. T4b contracts (INT8 KV per-64 fp16 scales, mixer norm, CPU flags, extension hook, upload release) are mirrored here, but the two kernels implement them independently with no cross-arch GPU parity yet | T5/T8 model tiering + split integration use each card's backend; test mixed peer/split on hardware with tolerance/token-agreement gates; keep homogeneous-only tensor/TP mode; cross-arch parity test for KV codec layout |
 | Low | Device headers `#error` on any `__CUDA_ARCH__ != 750`; the library must always be built with `CUDA_ARCHITECTURES 75-real` (T1 CMake already does) | Keep per-family arch lists; if sm75 code ever needs sharing, move the shared pieces to headers with explicit lowering selection |

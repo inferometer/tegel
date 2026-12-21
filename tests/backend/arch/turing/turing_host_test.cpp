@@ -10,10 +10,13 @@
 #include "basalt/backend/backend.hpp"
 #include "basalt/backend/cuda/arch.hpp"
 #include "basalt/backend/device.hpp"
+#include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
+#include "backend/common/codec/codec.hpp"
 #include "backend/common/cpu_bridge.hpp"
 
 #include "backend/arch/ampere/ampere.hpp"
+#include "backend/arch/turing/ext_turing.hpp"
 #include "backend/arch/turing/turing.hpp"
 
 #include <algorithm>
@@ -212,6 +215,147 @@ void test_runtime_gating() {
     }
 }
 
+void test_extension_registry() {
+    struct TestExt {
+        int magic;
+    };
+    static const TestExt kExt1{11};
+    static const TestExt kExt2{22};
+    tb::clear_extension_registry();
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    check(create_device(tb::make_backend(), caps, dev).ok() && dev != nullptr,
+          "device for extension registry test");
+    if (dev == nullptr) return;
+    check(dev->ops().extension == &tb::extension_lookup, "turing OpTable has extension hook");
+    check(find_extension(*dev, "test_ext", 1) == nullptr, "empty extension registry returns null");
+    check(tb::extension_lookup(nullptr, 1) == nullptr, "null arch lookup returns null");
+
+    const ExtensionEntry table[] = {
+        {"test_ext", 1, &kExt1},
+        {"test_ext", 2, &kExt2},
+        {"null_abi", 1, nullptr},
+    };
+    check(tb::register_extension_table(table, 3).ok(), "register extension table");
+    check(find_extension(*dev, "test_ext", 1) == &kExt1, "extension v1 found through Device");
+    check(find_extension(*dev, "test_ext", 2) == &kExt2, "extension v2 found through Device");
+    const TestExt* typed = extension_for<TestExt>(*dev, "test_ext", 1);
+    check(typed == &kExt1 && typed->magic == 11, "typed extension_for v1");
+    check(has_extension(*dev, "test_ext", 2) && !has_extension(*dev, "test_ext", 3),
+          "has_extension exact version");
+    check(find_extension(*dev, "null_abi", 1) == nullptr, "null abi table slot skipped");
+    check(tb::register_extension_table(table, 1).ok(), "duplicate identical extension registration is idempotent");
+    check(tb::register_extension("test_ext", 1, &kExt2).status == Status::Refused,
+          "conflicting extension registration refused");
+    check(tb::register_extension(nullptr, 1, &kExt1).status == Status::Error, "null arch registration error");
+    check(tb::register_extension("test_ext", 3, nullptr).status == Status::Error, "null abi registration error");
+    check(tb::register_extension_table(nullptr, 1).status == Status::Error, "null table registration error");
+    check(tb::register_extension("test_ext3", 7, &kExt1).ok() && tb::extension_lookup("test_ext3", 7) == &kExt1,
+          "register_extension single entry");
+    check(has_stage(available_stages(dev->ops()), StageId::Extension),
+          "extension stage available with installed hook");
+    std::string err;
+    check(check_stage_support(dev->ops(), StageId::Extension, CapturePolicy{RunMode::Captured, true}, err).ok(),
+          "extension stage support check passes");
+    tb::clear_extension_registry();
+    check(find_extension(*dev, "test_ext", 1) == nullptr && find_extension(*dev, "test_ext3", 7) == nullptr,
+          "clear_extension_registry empties registry");
+}
+
+void test_codec_profile_alignment() {
+    // T3 shared old-GPU policy (profile.cpp) and the Turing backend-local codec (codec_turing.cpp) should agree for
+    // every format/role on sm75 except the documented policy differences: T3 reports standard GGUF blocks Native on
+    // Turing (generic dp4a/IMMA assumption) while codec_turing reports them Decode (on-the-fly software decode), and
+    // T3 reports NVFP4_PLANES Decode while codec_turing reports None (no whole-matrix plane decoder in this backend).
+    // Everything else (elements, Norm, Vision, hardware FP8/FP4 software Decode, activation-only None) must match.
+    const TensorRole roles[] = {TensorRole::Dense,    TensorRole::ExpertGateUp, TensorRole::ExpertDown,
+                                TensorRole::Router,   TensorRole::Head,         TensorRole::Embedding,
+                                TensorRole::Norm,     TensorRole::SideTable,    TensorRole::Vision};
+    const QuantFormat fmts[] = {
+        QuantFormat::F32,     QuantFormat::F16,     QuantFormat::BF16,       QuantFormat::Q8_0,
+        QuantFormat::I8,      QuantFormat::F8_E4M3, QuantFormat::NVFP4,      QuantFormat::NVFP4_PLANES,
+        QuantFormat::MXFP4,   QuantFormat::MXFP8,   QuantFormat::Q4_0,       QuantFormat::Q4_1,
+        QuantFormat::Q5_0,    QuantFormat::Q5_1,    QuantFormat::Q2_0,       QuantFormat::Q2_K,
+        QuantFormat::Q3_K,    QuantFormat::Q4_K,    QuantFormat::Q5_K,       QuantFormat::Q6_K,
+        QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS,  QuantFormat::Q8_1,       QuantFormat::Q8_K,
+        QuantFormat::Q8P,     QuantFormat::IQ1_S,   QuantFormat::IQ2_XS,     QuantFormat::IQ3_XXS,
+        QuantFormat::TQ1_0,   QuantFormat::EXL3_1,  QuantFormat::STQ_P1_N32, QuantFormat::Unknown,
+    };
+    auto is_standard = [](QuantFormat f) {
+        switch (f) {
+            case QuantFormat::Q4_0:
+            case QuantFormat::Q4_1:
+            case QuantFormat::Q5_0:
+            case QuantFormat::Q5_1:
+            case QuantFormat::Q8_0:
+            case QuantFormat::Q2_K:
+            case QuantFormat::Q3_K:
+            case QuantFormat::Q4_K:
+            case QuantFormat::Q5_K:
+            case QuantFormat::Q6_K:
+            case QuantFormat::IQ4_NL:
+            case QuantFormat::IQ4_XS:
+            case QuantFormat::Q2_0:
+                return true;
+            default:
+                return false;
+        }
+    };
+    const codec::CodecProfile profile = codec::profile_from_caps(caps_for(cuda::CudaArch::Sm75));
+    check(profile.family == codec::ArchFamily::Turing, "T3 profile maps sm75 to Turing family");
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm75);
+    std::unique_ptr<Device> dev;
+    if (!create_device(tb::make_backend(), caps, dev).ok() || dev == nullptr) {
+        check(false, "device for codec profile alignment test");
+        return;
+    }
+    bool all_ok = true;
+    bool saw_gguf_difference = false;
+    bool saw_planes_difference = false;
+    bool saw_vision_difference = false;
+    for (TensorRole role : roles) {
+        for (QuantFormat f : fmts) {
+            const SupportLevel shared_policy = codec::support_level(profile, f, role);
+            const SupportLevel backend_level = device_support_level(*dev, f, role);
+            if (role == TensorRole::Vision && backend_level == SupportLevel::None) {
+                // No Turing GPU vision stage: backend is truthful None; T3 only special-cases Ampere Vision so far.
+                saw_vision_difference = true;
+                continue;
+            }
+            if (is_standard(f) && shared_policy == SupportLevel::Native && backend_level == SupportLevel::Decode) {
+                saw_gguf_difference = true;  // T3 assumes native dp4a/IMMA, backend uses software decode
+                continue;
+            }
+            if (f == QuantFormat::NVFP4_PLANES && shared_policy == SupportLevel::Decode &&
+                backend_level == SupportLevel::None) {
+                saw_planes_difference = true;  // no whole-matrix NVFP4 plane decoder in this backend
+                continue;
+            }
+            if (shared_policy != backend_level) {
+                std::printf("codec mismatch role=%d fmt=%s shared=%s backend=%s\n", static_cast<int>(role),
+                            quant_format_name(f), support_level_name(shared_policy),
+                            support_level_name(backend_level));
+                all_ok = false;
+            }
+        }
+    }
+    check(all_ok, "T3 profile and Turing codec agree except documented GGUF Decode / NVFP4_PLANES None / Vision None");
+    check(saw_gguf_difference && saw_planes_difference && saw_vision_difference,
+          "documented T3/Turing policy differences observed");
+    // KV policy agreement.
+    for (KvFormat kf : {KvFormat::F32, KvFormat::F16, KvFormat::FP8, KvFormat::INT8, KvFormat::NVFP4, KvFormat::K8V4,
+                        KvFormat::K8V5}) {
+        const bool shared_kv = codec::supports_kv(profile, kf);
+        const bool backend_kv = device_supports_kv(*dev, kf);
+        if (shared_kv != backend_kv) {
+            std::printf("kv policy mismatch fmt=%s shared=%d backend=%d\n", kv_format_name(kf),
+                        static_cast<int>(shared_kv), static_cast<int>(backend_kv));
+            all_ok = false;
+        }
+    }
+    check(all_ok, "T3 KV policy matches Turing codec");
+}
+
 void test_op_table_metadata() {
     const Backend& b = tb::make_backend();
     const OpTable& ops = *b.ops;
@@ -232,7 +376,7 @@ void test_op_table_metadata() {
     check(!has_stage(avail, StageId::Verify), "verify stage unavailable (model extension)");
     check(!has_stage(avail, StageId::Drafter), "drafter stage unavailable (model extension)");
     check(!has_stage(avail, StageId::Vision), "vision stage unavailable (CPU vision)");
-    check(!has_stage(avail, StageId::Extension), "no model extension registered yet");
+    check(has_stage(avail, StageId::Extension), "extension hook installed (empty registry still counts available)");
 
     check(!has_stage(cap, StageId::Codec), "codec not capturable (load-time resolve allocates)");
     check(!has_stage(cap, StageId::CpuExpert), "cpu expert not capturable");
@@ -262,7 +406,7 @@ void test_op_table_metadata() {
     check(!ops.drafter.info.available && ops.drafter.step == nullptr && ops.drafter.commit == nullptr,
           "unavailable drafter callbacks null");
     check(!ops.vision.info.available && ops.vision.encode == nullptr, "unavailable vision callbacks null");
-    check(ops.extension == nullptr, "extension hook null");
+    check(ops.extension == &tb::extension_lookup, "extension hook installed");
     check(ops.codec.info.version == kStageApiVersion && ops.attention.info.version == kStageApiVersion &&
               ops.moe.info.version == kStageApiVersion && ops.sample.info.version == kStageApiVersion,
           "op info versions match stage api version");
@@ -278,6 +422,8 @@ void test_op_table_metadata() {
           "drafter support check refused");
     check(check_stage_support(ops, StageId::Vision, CapturePolicy{}, err).status == Status::Refused,
           "vision support check refused");
+    check(check_stage_support(ops, StageId::Extension, cap_pol, err).ok(),
+          "extension hook satisfies extension stage support");
 }
 
 void test_codec_queries_and_refusals() {
@@ -507,6 +653,40 @@ void test_prepare_stage_plan() {
     check(prepare_stage_plan(*dev, sp_m, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(), "mixer prepare ok");
     check(mix.state_bytes == (3 * 12 + 2 * 2 * 2) * 4, "mixer state size computed (176)");
 
+    // MixerPlan.norm WeightPlan support (F32/F16/BF16 flat [head_dim] or [1 x head_dim]).
+    {
+        MixerPlan mn = mix;
+        mn.norm = fake_weight(2, 1, QuantFormat::F32);
+        StagePlan spn;
+        spn.mixer = &mn;
+        check(prepare_stage_plan(*dev, spn, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan F32 [head_dim x 1] prepare ok");
+        MixerPlan mn2 = mix;
+        mn2.norm = fake_weight(1, 2, QuantFormat::BF16);
+        StagePlan spn2;
+        spn2.mixer = &mn2;
+        check(prepare_stage_plan(*dev, spn2, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan BF16 [1 x head_dim] prepare ok");
+        MixerPlan mn_bad = mix;
+        mn_bad.norm = fake_weight(2, 2, QuantFormat::F32);
+        StagePlan spnb;
+        spnb.mixer = &mn_bad;
+        check(!prepare_stage_plan(*dev, spnb, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan wrong shape refused");
+        MixerPlan mn_badfmt = mix;
+        mn_badfmt.norm = fake_weight(2, 1, QuantFormat::Q8_0);
+        StagePlan spnf;
+        spnf.mixer = &mn_badfmt;
+        check(!prepare_stage_plan(*dev, spnf, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan quantized format refused");
+        MixerPlan mn_f16 = mix;
+        mn_f16.norm = fake_weight(1, 2, QuantFormat::F16);
+        StagePlan spnf16;
+        spnf16.mixer = &mn_f16;
+        check(prepare_stage_plan(*dev, spnf16, CapturePolicy{}, Stream{}).ok(),
+              "mixer norm WeightPlan F16 prepare ok");
+    }
+
     // Mixer refuses non-GDN kind / conv_width != 4.
     MixerPlan mix_bad = mix;
     mix_bad.shape.conv_width = 3;
@@ -542,6 +722,13 @@ void test_prepare_stage_plan() {
     check(prepare_stage_plan(*dev, sp_moe, CapturePolicy{RunMode::Captured, true}, Stream{}).ok(),
           "moe prepare ok with resident expert blobs");
     check((moe.backend_tag & tb::kMoePlanPrepared) != 0, "moe prepared tag set");
+    check((moe.backend_tag & tb::kMoePlanUploaded) == 0,
+          "externally device-resident moe plan is not marked uploaded");
+    // Plan-teardown release helper must not clear externally owned device-resident flags.
+    tb::release_moe_uploads(*dev, moe);
+    check((moe.backend_tag & tb::kMoePlanPrepared) != 0 &&
+              (moe.experts.flags & tb::kExpertLayerFlagDeviceResident) != 0,
+          "release_moe_uploads leaves externally resident plan untouched");
 
     // Unsupported expert format refused.
     MoePlan moe_bad = moe;
@@ -685,6 +872,65 @@ void test_scratch_helpers_and_early_refusals() {
     bargs.out = reinterpret_cast<float*>(static_cast<uintptr_t>(0x1000));
     Result br = dev->ops().attention.batch(*dev, attn_plan, bargs);
     check(br.status == Status::Refused, "attention batch tree_mask refused before launch");
+
+    // INT8 KV head_dim must be a multiple of 64 (shared per-64-scale layout); refusal happens before launch.
+    {
+        AttentionPlan i8 = attn_plan;
+        i8.shape.head_dim = 32;
+        i8.shape.n_head = 1;
+        i8.shape.n_kv = 1;
+        i8.shape.gated_output = false;
+        i8.q = fake_weight(32, 4);
+        i8.k = fake_weight(32, 4);
+        i8.v = fake_weight(32, 4);
+        i8.o = fake_weight(4, 32);
+        AttentionDecodeArgs ia;
+        static float dummy_buf[64];
+        static uint16_t dummy_scales[8];
+        ia.x = dummy_buf;
+        ia.out = dummy_buf;
+        ia.rows = 1;
+        ia.kv.format = KvFormat::INT8;
+        ia.kv.k = dummy_buf;
+        ia.kv.v = dummy_buf;
+        ia.kv.k_scales = dummy_scales;
+        ia.kv.v_scales = dummy_scales;
+        ia.kv.n_kv = 1;
+        ia.kv.head_dim = 32;
+        ia.scratch.data = dummy_buf;
+        ia.scratch.bytes = 4096;
+        Result ir = dev->ops().attention.decode(*dev, i8, ia);
+        check(ir.status == Status::Refused && ir.message.find("multiple of 64") != std::string::npos,
+              "attention INT8 KV head_dim%64 validation");
+
+        // Same early validation through the codec kv_encode/kv_decode callbacks (no kernel launch).
+        KvCacheView kvi;
+        kvi.format = KvFormat::INT8;
+        kvi.k = dummy_buf;
+        kvi.v = dummy_buf;
+        kvi.k_scales = dummy_scales;
+        kvi.v_scales = dummy_scales;
+        kvi.n_kv = 1;
+        kvi.head_dim = 32;
+        Result ker = dev->ops().codec.kv_encode(*dev, kvi, dummy_buf, 1, Stream{});
+        check(ker.status == Status::Refused && ker.message.find("multiple of 64") != std::string::npos,
+              "codec kv_encode INT8 KV head_dim%64 validation");
+        Result kdr = dev->ops().codec.kv_decode(*dev, kvi, dummy_buf, 1, Stream{});
+        check(kdr.status == Status::Refused && kdr.message.find("multiple of 64") != std::string::npos,
+              "codec kv_decode INT8 KV head_dim%64 validation");
+        // Valid head_dim but missing scales is an early Error.
+        {
+            KvCacheView kvm;
+            kvm.format = KvFormat::INT8;
+            kvm.k = dummy_buf;
+            kvm.v = dummy_buf;
+            kvm.n_kv = 1;
+            kvm.head_dim = 64;
+            Result mer = dev->ops().codec.kv_encode(*dev, kvm, dummy_buf, 1, Stream{});
+            check(mer.status == Status::Error && mer.message.find("k_scales/v_scales") != std::string::npos,
+                  "codec kv_encode INT8 requires scale buffers");
+        }
+    }
 
     SamplePlan splan;
     splan.n_vocab = 8;
@@ -1386,6 +1632,29 @@ void test_cpu_expert() {
     check(near(out2[0], 0.0f) && near(out2[1], 0.0f) && near(out2[2], 0.0f) && near(out2[3], 0.0f),
           "cpu expert range filter skips out-of-range expert");
 
+    // CPU expert activation flags: CpuExpertPlan.flags bits 0..2 = ActivationKind (1 = GELU here).
+    {
+        CpuExpertPlan gp = plan;
+        gp.flags = static_cast<uint32_t>(ActivationKind::GELU);
+        float gout[2 * 2] = {};
+        CpuExpertArgs ga = args;
+        ga.plan = &gp;
+        ga.out = gout;
+        ga.rows = 1;
+        ga.n_threads = 1;
+        Result gr = bridge.decode(ga);
+        check(gr.ok(), "cpu expert GELU flag decode ok");
+        const float gelu1 = 0.5f * 1.0f * (1.0f + std::erff(1.0f / std::sqrt(2.0f)));
+        // row0: gate=[1,0], up=[1,2] -> ff0=gelu(1)*1, ff1=gelu(0)*2=0; out0=0.5*ff0.
+        check(near(gout[0], 0.5f * gelu1, 1e-5f) && near(gout[1], 0.0f, 1e-5f),
+              "cpu expert GELU activation uses flags");
+        CpuExpertPlan badp = plan;
+        badp.flags = 6;  // out of ActivationKind range
+        CpuExpertArgs ba = args;
+        ba.plan = &badp;
+        check(bridge.decode(ba).status == Status::Refused, "cpu expert invalid activation flag refused");
+    }
+
     // Q8_0 cpu expert decode path: n_embd=32, n_ff=1, one expert, rows [1,0...] (Q8_0 block d=1, q[0]=1).
     {
         const int E = 32;
@@ -1433,6 +1702,8 @@ void test_cpu_expert() {
 int main() {
     test_backend_registration();
     test_runtime_gating();
+    test_extension_registry();
+    test_codec_profile_alignment();
     test_op_table_metadata();
     test_codec_queries_and_refusals();
     test_prepare_stage_plan();

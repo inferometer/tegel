@@ -179,8 +179,9 @@ uint64_t expert_view_bytes(int n_expert, const WeightView& view, int64_t role_ro
     return static_cast<uint64_t>(n_expert) * static_cast<uint64_t>(stride);
 }
 
-Result upload_expert_blob(Device& device, TuringDeviceState* st, WeightView& view, int n_expert, int64_t role_rows,
-                          int64_t role_cols, int64_t explicit_stride, const char* what) {
+Result upload_expert_blob(Device& device, TuringDeviceState* st, const MoePlan* owner, WeightView& view,
+                          int n_expert, int64_t role_rows, int64_t role_cols, int64_t explicit_stride,
+                          const char* what) {
     if (view.data == nullptr) return {};
     if (!tur_format_is_supported(view.fmt)) {
         return refused(std::string("turing MoE ") + what + ": unsupported format " +
@@ -208,7 +209,7 @@ Result upload_expert_blob(Device& device, TuringDeviceState* st, WeightView& vie
         cudaFree(dev);
         return error(std::string("turing MoE upload: cudaMemcpy failed: ") + cuda_err(cp));
     }
-    if (st != nullptr) st->expert_uploads.push_back(dev);
+    if (st != nullptr) st->expert_uploads.push_back(ExpertUpload{dev, owner});
     view.data = dev;
     view.scales = nullptr;
     view.row_bytes = row_bytes;
@@ -223,10 +224,38 @@ Result upload_expert_blob(Device& device, TuringDeviceState* st, WeightView& vie
 void release_device_allocations(Device& device, TuringDeviceState* st) {
     if (st == nullptr || st->expert_uploads.empty()) return;
     DeviceGuard guard(device);
-    for (void* p : st->expert_uploads) {
-        if (p != nullptr) cudaFree(p);
+    for (const ExpertUpload& e : st->expert_uploads) {
+        if (e.ptr != nullptr) cudaFree(e.ptr);
     }
     st->expert_uploads.clear();
+}
+
+void release_moe_uploads(Device& device, MoePlan& plan) {
+    TuringDeviceState* st = device_state(device);
+    if (st == nullptr) return;
+    const bool uploaded_here = (plan.backend_tag & kMoePlanUploaded) != 0;
+    if (!uploaded_here) return;  // externally device-resident plan: nothing owned by this backend
+    DeviceGuard guard(device);
+    for (size_t i = 0; i < st->expert_uploads.size();) {
+        if (st->expert_uploads[i].owner == &plan) {
+            if (st->expert_uploads[i].ptr != nullptr) cudaFree(st->expert_uploads[i].ptr);
+            st->expert_uploads.erase(st->expert_uploads.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+    // The host WeightView pointers were overwritten by the device upload; clear them so accidental reuse after
+    // release fails cleanly instead of treating a freed device address as host pack bytes.
+    plan.experts.gate_up.data = nullptr;
+    plan.experts.gate.data = nullptr;
+    plan.experts.up.data = nullptr;
+    plan.experts.down.data = nullptr;
+    plan.experts.flags &= ~kExpertLayerFlagDeviceResident;
+    plan.backend_tag &= ~(kMoePlanPrepared | kMoePlanUploaded);
+}
+
+void release_stage_plan_uploads(Device& device, StagePlan& plan) {
+    if (plan.moe != nullptr) release_moe_uploads(device, *plan.moe);
 }
 
 TuringDeviceState* device_state(Device& device) { return static_cast<TuringDeviceState*>(device.state()); }
@@ -344,17 +373,17 @@ Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     }
     TuringDeviceState* st = device_state(device);
     // Fused gate_up blob is [2*n_ff][n_embd] per expert; split gate/up [n_ff][n_embd]; down [n_embd][n_ff].
-    Result r = upload_expert_blob(device, st, layer.gate_up, layer.n_expert, 2 * layer.n_ff, layer.n_embd,
+    Result r = upload_expert_blob(device, st, &plan, layer.gate_up, layer.n_expert, 2 * layer.n_ff, layer.n_embd,
                                   layer.gate_up_expert_stride, "gate_up");
     if (!r.ok()) return r;
     if (layer.gate_up_expert_stride <= 0 && layer.gate_up.data != nullptr) {
         layer.gate_up_expert_stride = layer.gate_up.row_bytes * 2 * layer.n_ff;
     }
-    r = upload_expert_blob(device, st, layer.gate, layer.n_expert, layer.n_ff, layer.n_embd, 0, "gate");
+    r = upload_expert_blob(device, st, &plan, layer.gate, layer.n_expert, layer.n_ff, layer.n_embd, 0, "gate");
     if (!r.ok()) return r;
-    r = upload_expert_blob(device, st, layer.up, layer.n_expert, layer.n_ff, layer.n_embd, 0, "up");
+    r = upload_expert_blob(device, st, &plan, layer.up, layer.n_expert, layer.n_ff, layer.n_embd, 0, "up");
     if (!r.ok()) return r;
-    r = upload_expert_blob(device, st, layer.down, layer.n_expert, layer.n_embd, layer.n_ff,
+    r = upload_expert_blob(device, st, &plan, layer.down, layer.n_expert, layer.n_embd, layer.n_ff,
                            layer.down_expert_stride, "down");
     if (!r.ok()) return r;
     if (layer.down_expert_stride <= 0 && layer.down.data != nullptr) {
@@ -365,7 +394,7 @@ Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     }
     if (layer.down.data == nullptr) return error("turing MoE plan: missing down expert blob");
     layer.flags |= kExpertLayerFlagDeviceResident;
-    plan.backend_tag |= kMoePlanPrepared;
+    plan.backend_tag |= kMoePlanPrepared | kMoePlanUploaded;
     return {};
 }
 

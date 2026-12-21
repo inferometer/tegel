@@ -135,7 +135,8 @@ struct KvCell {
 };
 
 __device__ __forceinline__ int64_t kv_slot(const KvCacheView& kv, int64_t logical) {
-    return kv.capacity > 0 ? (kv.cell0 + logical) % kv.capacity : kv.cell0 + logical;
+    const int64_t c0 = kv.cell0_dev != nullptr ? static_cast<int64_t>(*kv.cell0_dev) : kv.cell0;
+    return kv.capacity > 0 ? (c0 + logical) % kv.capacity : c0 + logical;
 }
 
 __device__ __forceinline__ KvCell kv_cell_for(const KvCacheView& kv, int64_t logical) {
@@ -162,35 +163,8 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-__device__ __forceinline__ void kv_store_elem(uint8_t* base, float* scales, int64_t slot, int n_kv, int head,
-                                              int dim, int head_dim, KvFormat fmt, float val, bool have_scale,
-                                              float scale) {
-    const int64_t off = slot * static_cast<int64_t>(n_kv) * head_dim + static_cast<int64_t>(head) * head_dim + dim;
-    switch (fmt) {
-        case KvFormat::F32:
-            reinterpret_cast<float*>(base)[off] = val;
-            break;
-        case KvFormat::F16: {
-            const __half h = __float2half_rn(val);
-            reinterpret_cast<uint16_t*>(base)[off] = *reinterpret_cast<const uint16_t*>(&h);
-            break;
-        }
-        case KvFormat::INT8: {
-            float q = roundf(val / scale);
-            if (q > 127.0f) q = 127.0f;
-            if (q < -127.0f) q = -127.0f;
-            reinterpret_cast<int8_t*>(base)[off] = static_cast<int8_t>(q);
-            break;
-        }
-        default:
-            break;
-    }
-    (void)scales;
-    (void)have_scale;
-}
-
 __device__ __forceinline__ float kv_load_elem(const uint8_t* base, const float* scales, int64_t slot, int n_kv,
-                                              int head, int dim, int head_dim, KvFormat fmt, float scale_unused) {
+                                              int head, int dim, int head_dim, KvFormat fmt) {
     const int64_t off = slot * static_cast<int64_t>(n_kv) * head_dim + static_cast<int64_t>(head) * head_dim + dim;
     switch (fmt) {
         case KvFormat::F32:
@@ -198,16 +172,20 @@ __device__ __forceinline__ float kv_load_elem(const uint8_t* base, const float* 
         case KvFormat::F16:
             return tur_fp16_to_f32(reinterpret_cast<const uint16_t*>(base)[off]);
         case KvFormat::INT8: {
-            const float sc = scales != nullptr ? scales[slot * static_cast<int64_t>(n_kv) + head] : 1.0f;
-            return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]) * sc;
+            if (scales == nullptr) return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]);
+            const int groups = head_dim / 64;
+            const uint8_t* sb = reinterpret_cast<const uint8_t*>(scales);
+            const int64_t so = ((slot * static_cast<int64_t>(n_kv) + head) * groups + (dim / 64)) * 2;
+            const uint16_t bits = static_cast<uint16_t>(sb[so] | (static_cast<uint16_t>(sb[so + 1]) << 8));
+            return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]) * tur_fp16_to_f32(bits);
         }
         default:
             return 0.0f;
     }
-    (void)scale_unused;
 }
 
-// One warp per (cell, kv_head): encode the head_dim values of one cell into the cache.
+// One warp per (cell, kv_head): encode the head_dim values of one cell into the cache (F32/F16/INT8; INT8 uses one
+// fp16 amax/127 scale per 64 values, matching the shared codec scalar reference layout).
 __global__ void kv_encode_kernel(const float* __restrict__ src, KvCacheView kv, int64_t cells, bool is_key,
                                  int64_t logical0, int64_t row_stride_floats) {
     const int64_t cell = blockIdx.x;
@@ -218,22 +196,46 @@ __global__ void kv_encode_kernel(const float* __restrict__ src, KvCacheView kv, 
     const int64_t slot = kv_slot(kv, logical);
     KvCell c = kv_cell_for(kv, logical);
     uint8_t* base = static_cast<uint8_t*>(is_key ? c.k : c.v);
-    float* scales = const_cast<float*>(is_key ? c.ks : c.vs);
     const float* row = src + cell * row_stride_floats + static_cast<int64_t>(head) * kv.head_dim;
-    float smax = 0.0f;
-    if (kv.format == KvFormat::INT8) {
+    const int64_t cell_off = slot * static_cast<int64_t>(kv.n_kv) * kv.head_dim +
+                             static_cast<int64_t>(head) * kv.head_dim;
+    if (kv.format == KvFormat::F32) {
+        for (int d = lane; d < kv.head_dim; d += 32) reinterpret_cast<float*>(base)[cell_off + d] = row[d];
+        return;
+    }
+    if (kv.format == KvFormat::F16) {
         for (int d = lane; d < kv.head_dim; d += 32) {
-            const float a = fabsf(row[d]);
-            if (a > smax) smax = a;
+            const __half h = __float2half_rn(row[d]);
+            reinterpret_cast<uint16_t*>(base)[cell_off + d] = *reinterpret_cast<const uint16_t*>(&h);
         }
-        smax = warp_max(smax);
+        return;
     }
-    const float scale = (kv.format == KvFormat::INT8) ? (smax > 0.0f ? smax / 127.0f : 1.0f) : 1.0f;
-    if (lane == 0 && scales != nullptr && kv.format == KvFormat::INT8) {
-        scales[slot * static_cast<int64_t>(kv.n_kv) + head] = scale;
-    }
-    for (int d = lane; d < kv.head_dim; d += 32) {
-        kv_store_elem(base, scales, slot, kv.n_kv, head, d, kv.head_dim, kv.format, row[d], true, scale);
+    if (kv.format == KvFormat::INT8) {
+        const int groups = kv.head_dim / 64;
+        uint8_t* sc = reinterpret_cast<uint8_t*>(const_cast<float*>(is_key ? c.ks : c.vs));
+        for (int g = 0; g < groups; ++g) {
+            const int base_i = g * 64;
+            float mx = 0.0f;
+            for (int k = lane; k < 64; k += 32) {
+                const float a = fabsf(row[base_i + k]);
+                if (a > mx) mx = a;
+            }
+            mx = warp_max(mx);
+            const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+            if (lane == 0 && sc != nullptr) {
+                const __half hs = __float2half_rn(scale);
+                const uint16_t bits = *reinterpret_cast<const uint16_t*>(&hs);
+                const int64_t so = ((slot * static_cast<int64_t>(kv.n_kv) + head) * groups + g) * 2;
+                sc[so] = static_cast<uint8_t>(bits & 0xFF);
+                sc[so + 1] = static_cast<uint8_t>(bits >> 8);
+            }
+            for (int k = lane; k < 64; k += 32) {
+                float q = roundf(row[base_i + k] / scale);
+                if (q > 127.0f) q = 127.0f;
+                if (q < -127.0f) q = -127.0f;
+                reinterpret_cast<int8_t*>(base)[cell_off + base_i + k] = static_cast<int8_t>(q);
+            }
+        }
     }
 }
 
@@ -250,7 +252,7 @@ __global__ void kv_decode_kernel(KvCacheView kv, float* __restrict__ dst, int64_
     const float* scales = is_key ? c.ks : c.vs;
     float* row = dst + cell * row_stride_floats + static_cast<int64_t>(head) * kv.head_dim;
     for (int d = lane; d < kv.head_dim; d += 32) {
-        row[d] = kv_load_elem(base, scales, slot, kv.n_kv, head, d, kv.head_dim, kv.format, 1.0f);
+        row[d] = kv_load_elem(base, scales, slot, kv.n_kv, head, d, kv.head_dim, kv.format);
     }
 }
 
@@ -366,6 +368,18 @@ Result launch_kv_encode(void* stream, const KvEncodeKernelArgs& a) {
     if (a.kv.format != KvFormat::F32 && a.kv.format != KvFormat::F16 && a.kv.format != KvFormat::INT8) {
         return refused("turing kv_encode: unsupported KV format");
     }
+    if (a.kv.format == KvFormat::INT8) {
+        if (a.kv.head_dim % 64 != 0) {
+            return refused("turing kv_encode: INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
+        }
+        if ((a.is_key ? a.kv.k_scales : a.kv.v_scales) == nullptr) {
+            return error("turing kv_encode: INT8 KV requires k_scales/v_scales buffers");
+        }
+        if (a.kv.far.from != INT64_MAX &&
+            (a.is_key ? a.kv.far.k_scales : a.kv.far.v_scales) == nullptr) {
+            return error("turing kv_encode: INT8 far KV requires far scale buffers");
+        }
+    }
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.cells), static_cast<unsigned>(a.kv.n_kv));
     const int64_t stride = a.cell_stride_floats > 0 ? a.cell_stride_floats
@@ -377,6 +391,9 @@ Result launch_kv_encode(void* stream, const KvEncodeKernelArgs& a) {
 Result launch_kv_decode(void* stream, const KvDecodeKernelArgs& a) {
     if (a.dst == nullptr || a.cells <= 0 || a.kv.n_kv <= 0 || a.kv.head_dim <= 0) {
         return error("turing kv_decode: invalid args");
+    }
+    if (a.kv.format == KvFormat::INT8 && a.kv.head_dim % 64 != 0) {
+        return refused("turing kv_decode: INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
     }
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.cells), static_cast<unsigned>(a.kv.n_kv));
