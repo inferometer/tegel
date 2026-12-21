@@ -524,8 +524,15 @@ bool Loaded::plan_stage(const GgufFile& gg, const dense::Geometry& g, const mode
     // here is the prompt split: -DPEER_ADA=ON / -DPEER_AMPERE=ON widen the expert kernels, which this model has
     // none of. An older second card is refused rather than handed layers it has no kernel image for.
     if (!core::cuda_cc_is_ours(gpus.cards[1].info.cc_major, gpus.cards[1].info.cc_minor)) {
+        // INFERRUM-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
+#if defined(BASALT_INFERRUM_OLDGPU)
+        err = "gpu-mode peer: " + gpus.cards[1].label + " reads no prompt layers; " +
+              core::cuda_cc_unsupported_reason(gpus.cards[1].info.cc_major, gpus.cards[1].info.cc_minor);
+#else
         err = "gpu-mode peer: " + gpus.cards[1].label + " reads no prompt layers; they run on " +
               core::cuda_cc_name() + " only";
+#endif
+        // INFERRUM-END
         return false;
     }
     {

@@ -51,10 +51,57 @@ Finding check_driver(int driver_cuda, const std::string& driver_name, int need_m
 }
 
 Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc) {
-    const std::string need = cc_text(build_cc / 10, build_cc % 10);
     if (!known)
         return {true, "the NVIDIA management library (NVML) did not load, so the GPUs cannot be listed: reinstall the "
                       "NVIDIA driver from " + std::string(kDriverUrl)};
+    // INFERRUM-BEGIN: old-GPU multi-arch profile diagnostics (build_cc == 0; upstream passes 120/121)
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (build_cc == 0) {
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+        const char* profile = "legacy";
+        const char* archs = "sm_60/61/70/72/75/80/86";
+        const char* dotted = "6.0/6.1/7.0/7.2/7.5/8.0/8.6";
+        auto supported = [](int major, int minor) {
+            const int cc = major * 10 + minor;
+            return cc == 60 || cc == 61 || cc == 70 || cc == 72 || cc == 75 || cc == 80 || cc == 86;
+        };
+#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+        const char* profile = "modern";
+        const char* archs = "sm_75/80/86";
+        const char* dotted = "7.5/8.0/8.6";
+        auto supported = [](int major, int minor) {
+            const int cc = major * 10 + minor;
+            return cc == 75 || cc == 80 || cc == 86;
+        };
+#else
+        const char* profile = "unknown";
+        const char* archs = "sm_?";
+        const char* dotted = "?";
+        auto supported = [](int major, int minor) { (void) major; (void) minor; return false; };
+#endif
+        std::string found;
+        bool usable = false;
+        for (const DoctorCard& c : cards) {
+            const bool cc_known = c.cc_major > 0;
+            if (cc_known && supported(c.cc_major, c.cc_minor)) usable = true;
+            if (!found.empty()) found += ", ";
+            found += "GPU " + (c.number >= 0 ? std::to_string(c.number) : std::string("?")) + " " +
+                     (c.name.empty() ? std::string("(unnamed)") : c.name) + " (" +
+                     (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
+        }
+        if (cards.empty())
+            return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): this " + std::string(profile) +
+                              " Inferrum build needs an NVIDIA GPU of compute capability " + archs + " (" + dotted + ")"};
+        if (!usable)
+            return {true, "no GPU of a supported compute capability (" + std::string(archs) + ") is visible (found " +
+                              found + "): this " + profile +
+                              " Inferrum build supports Pascal through Ampere only (Ada sm_89 and Blackwell sm_120/121 "
+                              "are not targets)"};
+        return {false, found};
+    }
+#endif
+    // INFERRUM-END
+    const std::string need = cc_text(build_cc / 10, build_cc % 10);
     std::string found;
     bool usable = false;
     for (const DoctorCard& c : cards) {

@@ -1,6 +1,11 @@
 // src/model/multi_gpu.cpp - see include/basalt/model/multi_gpu.hpp.
 #include "basalt/model/multi_gpu.hpp"
 
+// INFERRUM-BEGIN: backend attachment and mixed-arch helpers
+#include "basalt/backend/device.hpp"
+#include "basalt/core/cuda_cc.hpp"
+// INFERRUM-END
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -286,6 +291,59 @@ std::string gpu_start_line(const GpuCards& c) {
         line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : std::string(" ") + mode) + ", share " + share_text(sh.of[i]);
     return line + " (" + sh.from + ")";
 }
+
+// INFERRUM-BEGIN: backend attachment and mixed-arch capability helpers
+bool attach_backend_devices(GpuCards& c, const std::vector<backend::Device*>& devices) {
+    if (c.cards.size() != devices.size()) return false;
+    for (size_t i = 0; i < devices.size(); ++i) c.cards[i].backend_device = devices[i];
+    return true;
+}
+
+std::vector<backend::Device*> card_backend_devices(const GpuCards& c) {
+    std::vector<backend::Device*> out;
+    out.reserve(c.cards.size());
+    for (const GpuCards::Card& card : c.cards) out.push_back(card.backend_device);
+    return out;
+}
+
+std::string card_backend_family(const GpuCards::Card& c) {
+    if (c.info.cc_major <= 0) return {};
+    if (const char* family = core::cuda_cc_backend_family(c.info.cc_major, c.info.cc_minor)) return family;
+    return "sm_" + std::to_string(c.info.cc_major * 10 + c.info.cc_minor);
+}
+
+bool cards_share_backend_family(const GpuCards& c) {
+    if (c.cards.empty()) return false;
+    const std::string first = card_backend_family(c.cards.front());
+    if (first.empty()) return false;
+    for (size_t i = 1; i < c.cards.size(); ++i) {
+        const std::string family = card_backend_family(c.cards[i]);
+        if (family.empty() || family != first) return false;
+    }
+    return true;
+}
+
+bool cards_have_homogeneous_backend(const GpuCards& c) {
+    if (c.cards.empty() || c.cards.front().backend_device == nullptr) return false;
+    const backend::Backend* first = &c.cards.front().backend_device->backend();
+    for (size_t i = 1; i < c.cards.size(); ++i) {
+        if (c.cards[i].backend_device == nullptr) return false;
+        if (&c.cards[i].backend_device->backend() != first) return false;
+    }
+    return true;
+}
+
+bool cards_have_mixed_backends(const GpuCards& c) {
+    if (c.cards.empty() || c.cards.front().backend_device == nullptr) return false;
+    const backend::Backend* first = &c.cards.front().backend_device->backend();
+    bool differs = false;
+    for (size_t i = 1; i < c.cards.size(); ++i) {
+        if (c.cards[i].backend_device == nullptr) return false;
+        if (&c.cards[i].backend_device->backend() != first) differs = true;
+    }
+    return differs;
+}
+// INFERRUM-END
 
 std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& parts) {
     std::string line;

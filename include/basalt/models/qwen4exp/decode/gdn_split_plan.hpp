@@ -15,9 +15,11 @@ bool gdn_peer_supported(int dev, int* major = nullptr, int* minor = nullptr);
 
 // Pure CPU predicate shared by the host planner and the device probe: the GDN commit kernels are
 // compiled for this build's architecture, so a peer only carries the split when it matches.
+// INFERRUM-BEGIN: old-GPU profiles compile for a target set (per-device check, no single sm_120)
 inline constexpr bool gdn_peer_cc_supported(int major, int minor) {
     return basalt::core::cuda_cc_is_ours(major, minor);
 }
+// INFERRUM-END
 
 // The main card's key heads when the peer's bandwidth warrants a split; zero means no split.
 inline int gdn_keep_heads(const ModelGeometry& g, double main_bw, double peer_bw) {

@@ -197,6 +197,34 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         tp.active = true;
         tp.dev = o.gpus.cards[1].device;
         // both halves run the main card's kernels: any two cards of the build's architecture
+        // INFERRUM-BEGIN: old-GPU profiles gate tensor cards per device by profile capability and backend-family equality
+#if defined(BASALT_INFERRUM_OLDGPU)
+        int m0 = 0, n0 = 0, m1 = 0, n1 = 0;
+        auto cc_of = [](int d, int& major, int& minor) {
+            return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
+        };
+        if (!cc_of(0, m0, n0))
+            return fatal_start_error("gpu-mode tensor: CUDA0's compute capability cannot be read");
+        if (!basalt::core::cuda_cc_is_ours(m0, n0))
+            return fatal_start_error("gpu-mode tensor: CUDA0 is sm_" + std::to_string(m0 * 10 + n0) + "; " +
+                                     basalt::core::cuda_cc_unsupported_reason(m0, n0));
+        if (!cc_of(tp.dev, m1, n1))
+            return fatal_start_error("gpu-mode tensor: CUDA" + std::to_string(tp.dev) +
+                                     "'s compute capability cannot be read");
+        if (!basalt::core::cuda_cc_is_ours(m1, n1))
+            return fatal_start_error("gpu-mode tensor: CUDA" + std::to_string(tp.dev) + " is sm_" +
+                                     std::to_string(m1 * 10 + n1) + "; " +
+                                     basalt::core::cuda_cc_unsupported_reason(m1, n1));
+        if (!basalt::core::cuda_cc_tensor_compatible(m0, n0, m1, n1)) {
+            const char* f0 = basalt::core::cuda_cc_backend_family(m0, n0);
+            const char* f1 = basalt::core::cuda_cc_backend_family(m1, n1);
+            return fatal_start_error("gpu-mode tensor: CUDA0 is sm_" + std::to_string(m0 * 10 + n0) + " (" +
+                                     (f0 ? f0 : "?") + ") and CUDA" + std::to_string(tp.dev) + " is sm_" +
+                                     std::to_string(m1 * 10 + n1) + " (" + (f1 ? f1 : "?") +
+                                     "); tensor needs cards of the same backend family (mixed-arch tensor is not supported)");
+        }
+#else
         for (const int d : {0, tp.dev}) {
             int major = 0, minor = 0;
             if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
@@ -206,6 +234,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                          std::to_string(major * 10 + minor) + ", the build's kernels are " +
                                          basalt::core::cuda_cc_name() + " only");
         }
+#endif
+        // INFERRUM-END
         // TP=2 holds 100% of experts across the 2 GPUs (50% each): adaptive swaps are not needed
         o.adapt_every = 0;
         o.adapt_swaps = 0;
@@ -228,10 +258,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (split_want && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
             !basalt::core::cuda_cc_is_ours(major, minor)) {
+            // INFERRUM-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
+#if defined(BASALT_INFERRUM_OLDGPU)
+            basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(d) + " is sm_" +
+                                                                      std::to_string(major * 10 + minor) + "; " +
+                                                                      basalt::core::cuda_cc_unsupported_reason(major, minor));
+#else
             basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(d) + " is sm_" +
                                                                       std::to_string(major * 10 + minor) +
                                                                       ", the prompt layers' kernels are " +
                                                                       basalt::core::cuda_cc_name() + " only");
+#endif
+            // INFERRUM-END
             split_want = false;
         }
     }
