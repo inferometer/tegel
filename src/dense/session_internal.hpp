@@ -78,7 +78,7 @@ protected:
     // session's stream, each session draws from its own logits
 
     const char* batch_name() const override { return m_.o.arch.c_str(); }
-    bool batch_ready() const override { return max_window() <= kernels::kDecMaxT; }
+    bool batch_ready() const override { return max_window() <= kernels::kDecMaxT && !m_.backend_active(); }
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
@@ -173,8 +173,12 @@ private:
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
 
-    void draw(int T) { draw(T, st_.stream); }
-    void draw(int T, cudaStream_t stream);
+    // INFERRUM-BEGIN: backend sample dispatch returns errors from the op; upstream path always succeeds (T5)
+    model::Result draw(int T) { return draw(T, st_.stream); }
+    model::Result draw(int T, cudaStream_t stream);
+    // INFERRUM-END
+    float* be_sample_scratch_ = nullptr;
+    size_t be_sample_scratch_bytes_ = 0;
 
     struct DevFree {
         void operator()(void* p) const { cudaFree(p); }

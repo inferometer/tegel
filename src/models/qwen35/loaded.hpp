@@ -35,6 +35,12 @@
 #include <memory>
 #include <optional>
 
+// INFERRUM-BEGIN: backend device ownership for the migrated dense path (T5)
+namespace basalt::backend {
+class Device;
+}
+// INFERRUM-END
+
 namespace basalt::models::qwen35 {
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
@@ -109,6 +115,9 @@ private:
     uint64_t peer_bytes_ = 0;            // the weights there
     core::PromptStage stage_;         // the prompt split's stage (device -1: none)
     int stage_lo_ = 0;                // its first layer, as the share cut it
+    // INFERRUM-BEGIN: backend Devices opened by this load (process-owned pointers are also handed to dense::Options)
+    std::vector<std::unique_ptr<basalt::backend::Device>> owned_backends_;
+    // INFERRUM-END
     // what the hooks read while a start plans its cards
     const GgufFile* gg_ = nullptr;
     const dense::Geometry* geo_ = nullptr;

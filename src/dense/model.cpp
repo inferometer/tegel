@@ -168,7 +168,9 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t keep = 6 * T * H * 4 + H * 4 +
                         std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
-    const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
+    // INFERRUM-BEGIN: +512 bytes for the 256-byte gate/beta slot rounding of the backend mixer scratch reuse (T5)
+    const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) + 512 : 0;
+    // INFERRUM-END
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
                                         : 0;
@@ -402,15 +404,21 @@ bool Model::ensure_chunk(std::string& err) {
     b.hmax = pre_arena.take<float>(T);
     const size_t phase = pre_arena.mark();
     if (gg.gdn_layers()) {
+        // INFERRUM-BEGIN: allocate in the T4 mixer scratch order (qkv, z, gate, beta, o_work) with gate/beta slots
+        // rounded to 256 bytes so the contiguous span is usable as a backend MixerArgs scratch region (T5); upstream
+        // kernels read the same fields through their pointers and are unaffected.
         b.qkv = pre_arena.take<float>(T * C);
         b.z = pre_arena.take<float>(T * VD);
-        b.y = pre_arena.take<float>(T * VD);
+        const size_t hv_bytes = (T * HV * sizeof(float) + 255) & ~(size_t) 255;
+        uint8_t* gb = static_cast<uint8_t*>(pre_arena.take_bytes(2 * hv_bytes));
+        b.gate = reinterpret_cast<float*>(gb);
+        b.beta = gb != nullptr ? reinterpret_cast<float*>(gb + hv_bytes) : nullptr;
+        b.y = pre_arena.take<float>(T * VD);   // backend mixer o_work tail; upstream raw recurrence output
         b.yn = pre_arena.take<float>(T * VD);
-        b.gate = pre_arena.take<float>(T * HV);
-        b.beta = pre_arena.take<float>(T * HV);
         b.ab = pre_arena.take<float>(T * 2 * HV);
         b.work = pre_arena.take_bytes(kernels::gdn_work_bytes(T, HV));
         pre_arena.rewind(phase);
+        // INFERRUM-END
     }
     if (gg.attn_layers()) {
         b.qfull = pre_arena.take<float>(T * 2 * AQ);
@@ -621,6 +629,48 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
+    // INFERRUM-BEGIN: backend stage-op plan selection (T5)
+    {
+        const backend_detail::BackendMode mode = backend_detail::backend_mode_from_env();
+        Options build_options = o;
+        if (mode == backend_detail::BackendMode::Force) build_options.backend_allow_generic_mixer = true;
+        const bool want_backend = mode != backend_detail::BackendMode::Off && !o.backend_devices.empty();
+        if (want_backend) {
+            backend::Device* dev = backend_detail::select_device(build_options, m->dev);
+            if (dev == nullptr) {
+                const std::string why = "no backend Device attached for CUDA" + std::to_string(m->dev);
+                if (mode == backend_detail::BackendMode::Force) {
+                    err = o.arch + ": " + why;
+                    return nullptr;
+                }
+                basalt::log::info("basalt dense", "%s: %s; using the upstream dense kernels", o.arch.c_str(), why.c_str());
+            } else {
+                auto plans = std::make_unique<backend_detail::ModelPlans>();
+                std::string why;
+                backend::Result r = backend_detail::build_model_plans(g, w, build_options, *dev, *plans, &why);
+                if (r.ok()) {
+                    for (const std::string& warn : plans->warnings)
+                        basalt::log::warn("basalt dense", "%s: backend stage ops: %s", o.arch.c_str(), warn.c_str());
+                    std::string summary = plans->device_summary.empty() ? std::string() : ("; " + plans->device_summary);
+                    basalt::log::info("basalt dense",
+                                      "%s: backend stage ops active on %s (%d layers%s%s%s); decode windows/prompts/head/sample "
+                                      "use the backend OpTable",
+                                      o.arch.c_str(), dev->backend_name(), g.n_layers,
+                                      plans->ext_gdn ? ", dense extension GDN" : ", generic mixer GDN",
+                                      plans->multi_device_homogeneous ? "" : ", mixed-arch cards", summary.c_str());
+                    m->backend = std::move(plans);
+                } else {
+                    if (mode == backend_detail::BackendMode::Force) {
+                        err = o.arch + ": " + (why.empty() ? r.message : why);
+                        return nullptr;
+                    }
+                    basalt::log::info("basalt dense", "%s: backend stage-op path unavailable (%s); using the upstream dense kernels",
+                                      o.arch.c_str(), (why.empty() ? r.message : why).c_str());
+                }
+            }
+        }
+    }
+    // INFERRUM-END
     if (cudaEventCreateWithFlags(&m->ws_done, cudaEventDisableTiming) != cudaSuccess) {
         (void) cudaGetLastError();
         err = o.arch + ": creating the workspace sync event failed";

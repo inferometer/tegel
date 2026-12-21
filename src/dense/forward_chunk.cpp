@@ -1,6 +1,9 @@
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
 #include "forward_ops.hpp"
+// INFERRUM-BEGIN: backend stage-op prompt chunk dispatch (T5)
+#include "backend_run.hpp"
+// INFERRUM-END
 
 namespace basalt::dense {
 
@@ -151,6 +154,9 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
+    // INFERRUM-BEGIN: backend stage-op prompt path (T5)
+    if (m.backend_active()) return backend_detail::backend_forward_chunk(m, st, tokens, rows, T, pos, pos3, err);
+    // INFERRUM-END
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;

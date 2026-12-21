@@ -1,5 +1,8 @@
 // src/dense/forward.cpp - a decode window of the dense stack: its commit, its layers' body, and its launch as a graph.
 #include "forward_ops.hpp"
+// INFERRUM-BEGIN: backend stage-op window dispatch (T5)
+#include "backend_run.hpp"
+// INFERRUM-END
 
 namespace basalt::dense {
 
@@ -80,6 +83,15 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    // INFERRUM-BEGIN: device-resident [T] positions for backend AttentionDecodeArgs::pos_dev (T5).  Reuses b.iota
+    // (the upstream MMQ row map, unused on the migrated path) so captured window graphs replay at any position.
+    if (m.backend_active()) {
+        int32_t backend_pos[kWindow];
+        const int n = std::min(T, kWindow);
+        for (int t = 0; t < n; ++t) backend_pos[t] = pos3 != nullptr ? pos3[t * 3] : (int32_t) (pos + t);
+        cudaMemcpyAsync(b.iota, backend_pos, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    }
+    // INFERRUM-END
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
@@ -91,16 +103,31 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
+    // INFERRUM-BEGIN: backend stage-op body or upstream window_body (T5)
+    auto run_body = [&](std::string& e) -> bool {
+        if (m.backend_active()) return backend_detail::backend_window_body(m, st, T, pos, tree, e);
+        window_body(m, st, T, pos, tree);
+        return true;
+    };
+    // INFERRUM-END
     const bool split = m.hand != nullptr;
     if (!split) {
-        window_body(m, st, T, pos, tree);
-        if (!cuda_ok("dense window", err)) return false;
+        if (!run_body(err)) return false;
+        if (!m.backend_active() && !cuda_ok("dense window", err)) return false;
     }
     cudaGraph_t graph = nullptr;
     if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed); e != cudaSuccess)
         return cuda_fail("dense window capture", e);
-    window_body(m, st, T, pos, tree);
-    const cudaError_t ec = cudaStreamEndCapture(s, &graph);
+    const bool captured_body = run_body(err);
+    cudaError_t ec = cudaSuccess;
+    if (captured_body) ec = cudaStreamEndCapture(s, &graph);
+    if (!captured_body) {
+        cudaGraph_t dropped = nullptr;
+        (void) cudaStreamEndCapture(s, &dropped);
+        if (dropped) cudaGraphDestroy(dropped);
+        (void) cudaGetLastError();
+        return false;
+    }
     const cudaError_t ei = ec == cudaSuccess ? cudaGraphInstantiate(&wg, graph, 0) : ec;
     if (ei != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);

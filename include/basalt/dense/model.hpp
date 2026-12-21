@@ -23,6 +23,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::backend {
+class Device;
+}
+
 namespace basalt::dense {
 
 // the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
@@ -162,6 +166,12 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
+    // INFERRUM-BEGIN: backend stage-op migration (T5).  Per-card process-owned backend devices (matched to a Model's
+    // CUDA ordinal by DeviceCaps::device_index; a single entry with index < 0 matches any card, for host tests).
+    std::vector<backend::Device*> backend_devices;
+    /// Allow the generic T4 MixerOps for upstream-convention GDN (used by INFERRUM_DENSE_BACKEND=force and tests).
+    bool backend_allow_generic_mixer = false;
+    // INFERRUM-END
 };
 
 class Model;
