@@ -1,6 +1,8 @@
 // src/backend/common/codec/codec_ops.cpp - CodecOps callbacks shared by old-GPU arch backends and host tests.
 #include "backend/common/codec/codec.hpp"
 
+#include "basalt/backend/plan.hpp"
+
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -23,6 +25,33 @@ SupportLevel codec_supports_format(Device& device, QuantFormat fmt, TensorRole r
 
 bool codec_supports_kv(Device& device, KvFormat fmt) {
     return supports_kv(profile_from_caps(device.caps()), fmt);
+}
+
+const char* role_label(TensorRole role) {
+    switch (role) {
+        case TensorRole::Dense: return "dense";
+        case TensorRole::ExpertGateUp: return "expert-gate-up";
+        case TensorRole::ExpertDown: return "expert-down";
+        case TensorRole::Router: return "router";
+        case TensorRole::Head: return "head";
+        case TensorRole::Embedding: return "embedding";
+        case TensorRole::Norm: return "norm";
+        case TensorRole::SideTable: return "side-table";
+        case TensorRole::Vision: return "vision";
+    }
+    return "?";
+}
+
+bool repack_target_supported(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::Q8_0:
+        case QuantFormat::F16:
+        case QuantFormat::BF16:
+        case QuantFormat::F32:
+            return true;
+        default:
+            return false;
+    }
 }
 
 Result codec_resolve_weight(Device& device, const FormRequest& req, FormAction action, WeightPlan& plan) {
@@ -246,5 +275,133 @@ CodecOps make_codec_ops() {
 }
 
 void install_codec(OpTable& ops) { ops.codec = make_codec_ops(); }
+
+void release_weight_ex(Device& device, WeightPlan& plan) {
+    if (plan.backend_tag == kWeightTagRepack && plan.repacked != nullptr &&
+        (plan.flags & kWeightFlagRepacked) != 0) {
+        if (plan.data == plan.repacked) plan.data = nullptr;
+        if (plan.scales == plan.repacked) plan.scales = nullptr;
+        free_repacked(plan.repacked);
+        plan.repacked = nullptr;
+        plan.repacked_bytes = 0;
+        plan.backend_tag = kWeightTagNone;
+        return;
+    }
+    basalt::backend::release_weight(device, plan);
+}
+
+Result resolve_weight_ex(Device& device, const FormRequestEx& request, FormChoice& out) {
+    out = FormChoice{};
+    out.action = FormAction::Refuse;
+    const FormRequest& req = request.request;
+    const CodecOps& codec = device.ops().codec;
+    const std::string backend = "backend '" + std::string(device.backend_name() != nullptr ? device.backend_name() : "?") + "'";
+    if (!codec.info.available || codec.supports_format == nullptr) {
+        out.reason = backend + " has no codec format support";
+        return not_implemented(out.reason);
+    }
+    if (req.source.fmt == QuantFormat::Unknown) {
+        out.reason = "weight source format is Unknown for role " + std::string(role_label(req.role));
+        return refused(out.reason);
+    }
+
+    const CodecProfile profile = profile_from_caps(device.caps());
+    const SupportLevel src_level = codec.supports_format(device, req.source.fmt, req.role);
+    SupportLevel alt_level = SupportLevel::None;
+    if (req.alternative != nullptr)
+        alt_level = codec.supports_format(device, req.alternative->fmt, req.role);
+
+    // The T0 resolver already implements Native -> Alternative Native -> Decode and calls the device resolve hook.
+    if (src_level == SupportLevel::Native ||
+        (req.policy.allow_alternative && req.alternative != nullptr && alt_level == SupportLevel::Native) ||
+        (req.policy.allow_decode && src_level == SupportLevel::Decode)) {
+        return basalt::backend::resolve_weight(device, req, out);
+    }
+
+    // C7: repack is a separate fallback from decode. A Decode-level format with allow_decode=false and
+    // allow_repack=true is repacked here instead of refused by the single-level T0 resolver.
+    const QuantFormat requested_target =
+        request.repack_target == QuantFormat::Unknown ? profile.repack_target : request.repack_target;
+    const bool target_ok = repack_target_supported(requested_target);
+    auto repackable = [&](const WeightView& v, SupportLevel level) -> bool {
+        if (level == SupportLevel::None || v.fmt == QuantFormat::Unknown) return false;
+        if (req.role == TensorRole::Norm || req.role == TensorRole::Vision) return false;
+        if (!scalar_decoder_available(v.fmt)) return false;
+        return target_ok;
+    };
+    const bool can_src = req.policy.allow_repack && repackable(req.source, src_level);
+    const bool can_alt =
+        req.policy.allow_repack && req.alternative != nullptr && repackable(*req.alternative, alt_level);
+    const WeightView* chosen = nullptr;
+    if (can_src) chosen = &req.source;
+    else if (can_alt) chosen = req.alternative;
+    if (chosen == nullptr) {
+        const FormCapabilities caps = form_capabilities(profile, req.source.fmt, req.role);
+        std::string reason = "cannot resolve " + std::string(quant_format_name(req.source.fmt)) + " for role " +
+                             role_label(req.role);
+        if (req.alternative != nullptr)
+            reason += " (alternative " + std::string(quant_format_name(req.alternative->fmt)) + " support " +
+                      support_level_name(alt_level) + ")";
+        reason += " on " + backend + ": source support " + support_level_name(src_level) +
+                  ", decode=" + (caps.decode ? "true" : "false") + ", repack=" + (caps.repack ? "true" : "false") +
+                  ", allow_decode=" + (req.policy.allow_decode ? "true" : "false") +
+                  ", allow_repack=" + (req.policy.allow_repack ? "true" : "false") +
+                  ", repack_target=" + std::string(quant_format_name(requested_target));
+        if (!target_ok) reason += " (unsupported repack target)";
+        out.reason = std::move(reason);
+        return refused(out.reason);
+    }
+
+    const bool override_target = requested_target != profile.repack_target;
+    if (!override_target && codec.resolve_weight != nullptr) {
+        // Let a device-owning codec (T7 device upload, common codec host repack, T4/T6 truthful NotImplemented)
+        // realize the profile-default repack.
+        FormRequest effective = req;
+        effective.source = *chosen;
+        effective.alternative = nullptr;
+        WeightPlan base;
+        base.source_fmt = chosen->fmt;
+        base.device_fmt = QuantFormat::Unknown;
+        base.data = chosen->data;
+        base.scales = chosen->scales;
+        base.aux = chosen->aux;
+        base.rows = chosen->rows;
+        base.cols = chosen->cols;
+        base.row_bytes = chosen->row_bytes;
+        base.flags = chosen->flags;
+        Result r = codec.resolve_weight(device, effective, FormAction::Repack, base);
+        if (!r.ok()) {
+            out.action = FormAction::Refuse;
+            out.reason = r.message.empty() ? "resolve_weight_ex: backend repack resolve failed" : r.message;
+            return r;
+        }
+        if (base.source_fmt == QuantFormat::Unknown) base.source_fmt = chosen->fmt;
+        if (base.device_fmt == QuantFormat::Unknown) {
+            out.reason = backend + " chose repack but produced no device form";
+            return refused(out.reason);
+        }
+        out.action = FormAction::Repack;
+        out.plan = base;
+        out.reason.clear();
+        return {};
+    }
+
+    // Explicit repack_target override (or no backend resolve hook): common scalar host repack. The resulting
+    // WeightPlan owns a host buffer (kWeightTagRepack) and the caller/backend uploads it if the device needs one.
+    void* allocated = nullptr;
+    uint64_t bytes = 0;
+    WeightPlan rp;
+    Result r = repack_to_host(*chosen, requested_target, nullptr, 0, &allocated, &bytes, &rp);
+    if (!r.ok()) {
+        out.reason = r.message;
+        return r;
+    }
+    rp.source_fmt = chosen->fmt;
+    rp.backend_tag = kWeightTagRepack;
+    out.action = FormAction::Repack;
+    out.plan = rp;
+    out.reason.clear();
+    return {};
+}
 
 }  // namespace basalt::backend::codec
