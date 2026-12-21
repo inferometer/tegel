@@ -115,3 +115,5 @@ int run_backend_ext_test() {
 
     return fails ? 1 : 0;
 }
+
+int main() { return run_backend_ext_test(); }

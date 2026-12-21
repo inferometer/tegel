@@ -248,3 +248,5 @@ int run_backend_caps_test() {
 
     return fails ? 1 : 0;
 }
+
+int main() { return run_backend_caps_test(); }

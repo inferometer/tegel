@@ -121,6 +121,6 @@ int main() {
     r = open_device(unsupported, device, &err);
     check(r.status == Status::Refused && device == nullptr, "open_device refuses unbuilt arch");
 
-    if (fails == 0) std::printf("backend_builtin_registry_test: ok\n");
+    if (fails == 0) std::printf("backend_builtin_registry_link: ok\n");
     return fails ? 1 : 0;
 }

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # tests/backend/run_host_tests.sh - standalone host build+run of the backend core boundary tests (no CMake/GPU needed).
 #
-# T0 standalone path: compiles the backend core sources and tests with the host compiler (default /usr/bin/g++,
-# C++20). T1 later wires the same files into cmake/backend_targets.cmake / basalt_cpu_test.
+# T1's cmake/backend_targets.cmake compiles each tests/backend/*_test.cpp as its own executable linked against
+# basalt_backend_common; the four host tests below follow that convention (each owns main()). The generated-registry
+# link check is intentionally named *_link.cpp (not *_test.cpp) because it defines fake arch::*::make_backend
+# factories and needs a generated builtin_backends.inc on the include path.
 # Usage: tests/backend/run_host_tests.sh [--filter <name>]
 set -euo pipefail
 
@@ -11,23 +13,30 @@ cxx="${CXX:-/usr/bin/g++}"
 build_dir="${BACKEND_TEST_BUILD_DIR:-/tmp/opencode/inferrum-backend-tests}"
 mkdir -p "${build_dir}"
 
-sources=(
+common_sources=(
   "${repo_dir}/src/backend/registry.cpp"
   "${repo_dir}/src/backend/device.cpp"
   "${repo_dir}/src/backend/plan.cpp"
   "${repo_dir}/src/backend/common/codec_common.cpp"
   "${repo_dir}/src/backend/common/cpu_bridge.cpp"
-  "${repo_dir}/tests/backend/backend_suite_main.cpp"
-  "${repo_dir}/tests/backend/backend_registry_test.cpp"
-  "${repo_dir}/tests/backend/backend_caps_test.cpp"
-  "${repo_dir}/tests/backend/backend_plan_test.cpp"
-  "${repo_dir}/tests/backend/backend_ext_test.cpp"
 )
 
-echo "building backend_core_tests with ${cxx}"
-"${cxx}" -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
-  -I "${repo_dir}/include" -I "${repo_dir}/src" \
-  "${sources[@]}" -o "${build_dir}/backend_core_tests"
+cxxflags=(-std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I "${repo_dir}/include" -I "${repo_dir}/src")
+
+echo "building backend host tests with ${cxx}"
+common_objs=()
+for src in "${common_sources[@]}"; do
+  obj="${build_dir}/$(basename "${src}" .cpp).o"
+  "${cxx}" "${cxxflags[@]}" -c "${src}" -o "${obj}"
+  common_objs+=("${obj}")
+done
+
+for test in registry caps plan ext; do
+  src="${repo_dir}/tests/backend/backend_${test}_test.cpp"
+  bin="${build_dir}/backend_${test}_test"
+  "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"
+  "${bin}" "$@"
+done
 
 # Public backend headers must stay free of CUDA/model headers (D7 / layering rule).
 if grep -rnE '#[[:space:]]*include[[:space:]]*[<"](cuda|cuda_runtime|cublas|cuda_runtime_api)\.h[>"]' \
@@ -62,17 +71,15 @@ printf '#include "backend/common/cpu_bridge.hpp"\n' > "${tmp_dir}/check.cpp"
 "${cxx}" -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -I "${repo_dir}/include" -I "${repo_dir}/src" \
   "${tmp_dir}/check.cpp"
 
-"${build_dir}/backend_core_tests" "$@"
-
 # Generated registration hook check: one BASALT_BUILT_BACKEND(<name>) line per per-arch backend library, expanded
-# explicitly by registry.cpp (the CMake build generates <build>/generated/builtin_backends.inc and puts it on the
-# include path).
+# explicitly by registry.cpp (CMake generates <build>/generated/builtin_backends.inc and puts it on the include path).
 gen_dir="${build_dir}/generated_inc"
 mkdir -p "${gen_dir}"
 printf 'BASALT_BUILT_BACKEND(pascal)\nBASALT_BUILT_BACKEND(ampere)\n' > "${gen_dir}/builtin_backends.inc"
-"${cxx}" -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
-  -I "${repo_dir}/include" -I "${repo_dir}/src" -I "${gen_dir}" \
-  "${repo_dir}/src/backend/registry.cpp" "${repo_dir}/src/backend/device.cpp" \
-  "${repo_dir}/tests/backend/backend_builtin_registry_test.cpp" \
-  -o "${build_dir}/backend_builtin_registry_tests"
-"${build_dir}/backend_builtin_registry_tests"
+"${cxx}" "${cxxflags[@]}" -I "${gen_dir}" -c "${repo_dir}/src/backend/registry.cpp" \
+  -o "${build_dir}/registry_generated_inc.o"
+"${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" \
+  "${repo_dir}/tests/backend/backend_builtin_registry_link.cpp" \
+  "${build_dir}/registry_generated_inc.o" "${build_dir}/device.o" \
+  -o "${build_dir}/backend_builtin_registry_link"
+"${build_dir}/backend_builtin_registry_link"
