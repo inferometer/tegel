@@ -59,6 +59,7 @@ targets=(
   basalt_backend_ampere
   backend_backend_caps_test
   backend_backend_codec_test
+  backend_backend_drafter_test
   backend_backend_ext_test
   backend_backend_plan_test
   backend_backend_registry_test
@@ -68,12 +69,14 @@ targets=(
 if [ "$profile" = legacy ]; then
   targets+=(basalt_backend_pascal basalt_backend_volta)
 fi
+targets+=(dense_backend_plan_test)
 
 "$cmake_bin" --build "$build" -j "$jobs" --target "${targets[@]}"
 
 for test in \
   backend_backend_caps_test \
   backend_backend_codec_test \
+  backend_backend_drafter_test \
   backend_backend_ext_test \
   backend_backend_plan_test \
   backend_backend_registry_test \
@@ -81,6 +84,9 @@ for test in \
   echo "== $test"
   "$build/$test"
 done
+
+echo "== dense_backend_plan_test"
+"$build/dense_backend_plan_test"
 
 python3 "$repo/tools/backend/check_arch_coverage.py" \
   --profile "$profile" --cuobjdump "$cuobjdump" "$build/inferrum_arch_probe"
