@@ -33,6 +33,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -2181,7 +2182,32 @@ int OldGpuQwen4Runtime::run() {
     rng_.seed(o_.seed);
 
     const auto t0 = std::chrono::steady_clock::now();
+    std::FILE* diag_logits = nullptr;
+    struct DiagLogitsGuard {
+        std::FILE* f = nullptr;
+        ~DiagLogitsGuard() {
+            if (f != nullptr) std::fclose(f);
+        }
+    } diag_guard;
+    if (!o_.diag_logits.empty()) {
+        diag_guard.f = basalt::platform::open_file_utf8(o_.diag_logits, "wb");
+        if (diag_guard.f == nullptr) {
+            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: cannot open --diag-logits %s",
+                               o_.diag_logits.c_str());
+            return 1;
+        }
+        diag_logits = diag_guard.f;
+    }
     std::vector<float> logits;
+    auto write_diag_logits = [&]() -> bool {
+        if (diag_logits == nullptr) return true;
+        if (std::fwrite(logits.data(), sizeof(float), static_cast<size_t>(n_vocab_), diag_logits) !=
+            static_cast<size_t>(n_vocab_)) {
+            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: writing --diag-logits failed");
+            return false;
+        }
+        return true;
+    };
     for (int64_t p0 = 0; p0 < n_prompt;) {
         const int rows = static_cast<int>(std::min<int64_t>(chunk_rows_, n_prompt - p0));
         const bool last = (p0 + rows == n_prompt);
@@ -2198,6 +2224,7 @@ int OldGpuQwen4Runtime::run() {
             }
         }
     }
+    if (!write_diag_logits()) return 1;
     const auto t_prompt = std::chrono::steady_clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
 
@@ -2228,6 +2255,7 @@ int OldGpuQwen4Runtime::run() {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
             return 1;
         }
+        if (!write_diag_logits()) return 1;
         next = sample_token_host(logits.data(), static_cast<int>(n_vocab_), o_, rng_, err_);
         if (next < 0) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());

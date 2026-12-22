@@ -4,7 +4,8 @@
 // The generic path decodes supported block formats on the fly inside a warp-dot tile (4 output rows x 4 token rows
 // per 128-thread block) and is the correctness fallback for every stage. Donor-derived plain sm86 Q8/I8 tensor-core
 // prompt paths live below as a dedicated acceleration (from 2TimesMeta/basalt-sm86-port's q8_gemm/i8_gemm patch and
-// giocom/basalt-3060X2, MIT) and are used when eligible.
+// giocom/basalt-3060X2, MIT) and are used when eligible. Small-row Q8_0/I8 GEMV (rows < 8) uses the same per-32
+// int8 activation quantization plus dp4a path as Turing/Pascal/Volta so decode projections match those backends.
 #include "../ampere.hpp"
 
 #include "cvt_ampere.cuh"
@@ -358,6 +359,129 @@ __global__ void __launch_bounds__(128) gemm_mma_q8_i8_kernel(MmaGemmDev g) {
 #endif
 }
 
+
+// ---- Q8_0 / I8 small-row dp4a GEMV (rows < 8) ---------------------------------------------------------------
+//
+// One warp per output row, up to 4 token rows per block. Each warp iteration handles 128 k values = four 32-value
+// Q8_0/I8 blocks: lanes in each 8-lane subgroup (sub = lane/8, w = lane%8) hold 4 consecutive values of block
+// kc*4+sub. Activations are quantized to int8 per 32-value block (amax/127, roundf) and dotted with the 4 int8
+// weight bytes through __dp4a; partial products are scaled by the block's weight scale (Q8_0 fp16 d, plus optional
+// global scale; or I8 row scale) and the activation block scale, then summed across the warp in FP32. This is the
+// same quantized-activation contract as the rows>=8 MMA path and matches llama.cpp Q8_0 matmul.
+
+struct Dp4aGemmDev {
+    const uint8_t* w;
+    QuantFormat fmt;                 // Q8_0 or I8
+    int64_t out_dim;
+    int64_t in_dim;                  // multiple of 32
+    int64_t row_bytes;
+    const float* scales;
+    const float* x;
+    int64_t x_stride;
+    float* out;
+    int64_t out_stride;
+    const float* bias;
+    const float* residual;
+    float out_scale;
+    float softcap;
+    bool out_bf16;
+    int rows;
+};
+
+__global__ void __launch_bounds__(128) gemm_dp4a_q8_i8_kernel(Dp4aGemmDev g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t o = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+    if (o >= g.out_dim) return;
+    const int64_t t0 = static_cast<int64_t>(blockIdx.y) * 4;
+    const int nvalid = static_cast<int>(min(static_cast<int64_t>(4), static_cast<int64_t>(g.rows) - t0));
+    if (nvalid <= 0) return;
+    const bool is_q8 = g.fmt == QuantFormat::Q8_0;
+    const uint8_t* wrow = g.w + static_cast<int64_t>(o) * g.row_bytes;
+    const int nblocks = static_cast<int>(g.in_dim >> 5);
+    const int n_chunks = (nblocks + 3) >> 2;
+    const float row_scale = (!is_q8 && g.scales != nullptr) ? g.scales[o] : 1.0f;
+    const float global_scale = (is_q8 && g.scales != nullptr) ? g.scales[0] : 1.0f;
+    const int sub = lane >> 3;   // 0..3: which of the four 32-value blocks in this chunk
+    const int w = lane & 7;      // 0..7: which 4-value group inside the 32-value block
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* xrow[4];
+    for (int t = 0; t < 4; ++t) xrow[t] = g.x + (t < nvalid ? (t0 + t) : t0) * g.x_stride;
+
+    for (int kc = 0; kc < n_chunks; ++kc) {
+        const int b = kc * 4 + sub;
+        const bool valid = b < nblocks;
+        uint32_t w4 = 0;
+        float wscale = 0.0f;
+        if (valid) {
+            if (is_q8) {
+                const uint8_t* blk = wrow + static_cast<int64_t>(b) * 34;
+                wscale = amp_fp16_to_f32(amp_rd16(blk)) * global_scale;
+                const uint8_t* q = blk + 2 + 4 * w;
+                w4 = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+                     (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+            } else {
+                wscale = row_scale;
+                const uint8_t* q = wrow + static_cast<int64_t>(b) * 32 + 4 * w;
+                w4 = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+                     (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+            }
+        }
+        const int64_t k0 = static_cast<int64_t>(b) * 32 + 4 * w;
+        int dot[4] = {0, 0, 0, 0};
+        float xscale[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        // All 32 lanes execute the shuffles with the full mask; width=8 keeps the per-32-value-block amax inside
+        // each 8-lane subgroup. Lanes whose block is out of range (tail chunk) carry zeros and wscale=0.
+        for (int t = 0; t < nvalid; ++t) {
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (valid) {
+                const float* xp = xrow[t] + k0;
+                v0 = xp[0];
+                v1 = xp[1];
+                v2 = xp[2];
+                v3 = xp[3];
+            }
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float o2 = __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8);
+                if (o2 > amax) amax = o2;
+            }
+            const float sc = amax > 0.0f ? amax / 127.0f : 0.0f;
+            const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            auto quant = [&](float v) -> uint32_t {
+                float q = roundf(v * inv);
+                if (q > 127.0f) q = 127.0f;
+                if (q < -127.0f) q = -127.0f;
+                return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+            };
+            const uint32_t x4 = quant(v0) | (quant(v1) << 8) | (quant(v2) << 16) | (quant(v3) << 24);
+            xscale[t] = sc;
+            if (valid) dot[t] = __dp4a(static_cast<int>(w4), static_cast<int>(x4), 0);
+        }
+        for (int t = 0; t < nvalid; ++t) acc[t] += static_cast<float>(dot[t]) * wscale * xscale[t];
+    }
+
+    for (int t = 0; t < nvalid; ++t) {
+        float total = acc[t];
+        for (int off = 16; off > 0; off >>= 1) total += __shfl_down_sync(0xFFFFFFFFu, total, off);
+        if (lane != 0 || (t0 + t) >= g.rows) continue;
+        const int64_t row = t0 + t;
+        float v = total;
+        if (g.bias != nullptr) v += g.bias[o];
+        if (g.residual != nullptr) v += g.residual[row * g.out_stride + o];
+        v *= g.out_scale;
+        if (g.softcap > 0.0f) v = g.softcap * tanhf(v / g.softcap);
+        if (g.out_bf16) {
+            reinterpret_cast<uint16_t*>(g.out)[row * g.out_stride + o] = amp_f32_to_bf16(v);
+        } else {
+            g.out[row * g.out_stride + o] = v;
+        }
+    }
+#endif
+}
+
 unsigned ceil_div_u(unsigned a, unsigned b) { return (a + b - 1) / b; }
 
 }  // namespace
@@ -424,6 +548,35 @@ Result launch_gemm(void* stream, const GemmLaunchArgs& a) {
         const dim3 grid(static_cast<unsigned>((a.out_dim + 63) / 64), static_cast<unsigned>((a.rows + 63) / 64));
         gemm_mma_q8_i8_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(m);
         return check_launch(stream, "gemm_mma_q8_i8");
+    }
+    if ((a.fmt == QuantFormat::Q8_0 || a.fmt == QuantFormat::I8) && a.rows < 8 && (a.in_dim % 32) == 0 &&
+        a.out_dim >= 1) {
+        Dp4aGemmDev d{};
+        d.w = static_cast<const uint8_t*>(a.weight);
+        d.fmt = a.fmt;
+        d.out_dim = a.out_dim;
+        d.in_dim = a.in_dim;
+        d.row_bytes = g.row_bytes;
+        d.scales = a.scales;
+        d.x = a.x;
+        d.x_stride = g.x_stride;
+        d.out = a.out;
+        d.out_stride = g.out_stride;
+        d.bias = a.bias;
+        d.residual = a.residual;
+        d.out_scale = a.out_scale;
+        d.softcap = a.softcap;
+        d.out_bf16 = a.out_bf16;
+        d.rows = a.rows;
+        if (a.fmt == QuantFormat::Q8_0) {
+            const int64_t expect = (a.in_dim / 32) * 34;
+            if (g.row_bytes < expect) return error("ampere gemm: Q8_0 row_bytes smaller than packed blocks");
+        } else if (g.row_bytes < a.in_dim) {
+            return error("ampere gemm: I8 row_bytes smaller than cols");
+        }
+        const dim3 grid(static_cast<unsigned>((a.out_dim + 3) / 4), static_cast<unsigned>((a.rows + 3) / 4));
+        gemm_dp4a_q8_i8_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(d);
+        return check_launch(stream, "gemm_dp4a_q8_i8");
     }
     const dim3 grid(static_cast<unsigned>((a.out_dim + 3) / 4), static_cast<unsigned>((a.rows + 3) / 4));
     gemm_generic_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(g);
