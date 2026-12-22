@@ -873,7 +873,7 @@ void test_scratch_helpers_and_early_refusals() {
 
     RouterPlan router;
     router.n_expert = 3;
-    check(router_scratch_bytes(router, 2) == 256, "router scratch exact 256");
+    check(router_scratch_bytes(router, 2) == 512, "router scratch exact 512 (logits + status)");
     MoePlan moe;
     moe.n_embd = 4;
     moe.n_ff = 4;
@@ -1303,6 +1303,65 @@ void test_quant_math() {
                   amp_expert_default_stride(34, 0) == 0,
               "expert default stride is rows * row_bytes");
     }
+    // Zero/underflow weight sum with normalize is degenerate; normalize=false defines zero weights as Ok.
+    {
+        const float lg_zero[3] = {-1000.0f, -1001.0f, -1002.0f};
+        float work_z[3];
+        int32_t ids_z[2] = {9, 9};
+        float w_z[2] = {9.0f, 9.0f};
+        uint32_t st_z = kRouterStatusOk;
+        bool ok_z = basalt::backend::arch::ampere::amp_route_topk(lg_zero, 3, 2, RouterScore::Sigmoid, true, 1.0f, 0.0f, work_z, ids_z,
+                                           w_z, nullptr, 0, &st_z);
+        check(!ok_z && st_z == kRouterStatusDegenerate && ids_z[0] == -1 && ids_z[1] == -1 && w_z[0] == 0.0f &&
+                  w_z[1] == 0.0f,
+              "route normalize zero-sum underflow weights are degenerate and poisoned");
+        st_z = kRouterStatusDegenerate;
+        ok_z = basalt::backend::arch::ampere::amp_route_topk(lg_zero, 3, 2, RouterScore::Sigmoid, false, 2.5f, 0.0f, work_z, ids_z, w_z,
+                                      nullptr, 0, &st_z);
+        check(ok_z && st_z == kRouterStatusOk && ids_z[0] == 0 && ids_z[1] == 1 && w_z[0] == 0.0f &&
+                  w_z[1] == 0.0f,
+              "route normalize=false zero weights remain defined Ok row");
+        const float lg_pos[3] = {0.0f, 0.5f, 1.0f};
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        st_z = kRouterStatusOk;
+        ok_z = basalt::backend::arch::ampere::amp_route_topk(lg_pos, 3, 1, RouterScore::Sigmoid, false, nan_v, 0.0f, work_z, ids_z, w_z,
+                                      nullptr, 0, &st_z);
+        check(!ok_z && st_z == kRouterStatusDegenerate && ids_z[0] == -1 && w_z[0] == 0.0f,
+              "route non-finite routed_scale output weight is degenerate");
+    }
+    // Router status propagation helpers: host scan/Result and null-status scratch binding.
+    {
+        const uint32_t good[3] = {kRouterStatusOk, kRouterStatusOk, kRouterStatusOk};
+        const uint32_t mixed[4] = {kRouterStatusOk, kRouterStatusDegenerate, kRouterStatusOk, kRouterStatusDegenerate};
+        int first = 99;
+        check(basalt::backend::arch::ampere::amp_router_status_bad_rows(good, 3, &first) == 0 && first == -1,
+              "status scan all-Ok rows");
+        check(basalt::backend::arch::ampere::amp_router_status_bad_rows(mixed, 4, &first) == 2 && first == 1,
+              "status scan counts degenerate rows and first index");
+        Result sr_ok = basalt::backend::arch::ampere::amp_router_status_result(good, 3, "test router");
+        check(sr_ok.ok(), "status result Ok for all-Ok rows");
+        Result sr_bad = basalt::backend::arch::ampere::amp_router_status_result(mixed, 4, "test router");
+        check(sr_bad.status == Status::Error && sr_bad.message.find("test router") != std::string::npos &&
+                  sr_bad.message.find("2 of 4") != std::string::npos &&
+                  sr_bad.message.find("first row 1") != std::string::npos &&
+                  sr_bad.message.find("degenerate") != std::string::npos,
+              "status result propagates clear degenerate error with row count/index");
+        uint8_t fake_scratch[512] = {};
+        RouterOut bound_out;
+        bound_out.status = nullptr;
+        uint32_t* bound = basalt::backend::arch::ampere::amp_router_status_bind(bound_out, fake_scratch, 256, 2);
+        check(bound != nullptr && bound_out.status == bound &&
+                  bound == reinterpret_cast<uint32_t*>(fake_scratch + 256),
+              "null RouterOut.status binds into scratch status region and persists in RouterOut");
+        uint32_t* given = reinterpret_cast<uint32_t*>(fake_scratch + 64);
+        RouterOut keep_out;
+        keep_out.status = given;
+        check(basalt::backend::arch::ampere::amp_router_status_bind(keep_out, fake_scratch, 256, 2) == given && keep_out.status == given,
+              "caller-supplied RouterOut.status buffer is preserved");
+        check(basalt::backend::arch::ampere::amp_router_status_bytes(2) == 8 && basalt::backend::arch::ampere::amp_router_status_bytes(0) == 0,
+              "router status byte extent");
+    }
+
     // rope helper: rot_dim=4, theta=10000 -> pair0 angle = pos, pair1 freq = 10000^(-0.5)=0.01
     {
         RopeDesc rope;
@@ -1756,6 +1815,185 @@ void test_ungated_relu2_and_tier() {
         Result mr = prepare_stage_plan(*dev, sp2, CapturePolicy{}, Stream{});
         check(!mr.ok() && mr.message.find("mixed quant type") != std::string::npos,
               "non-uniform per-expert type tables refused clearly");
+    }
+
+    // Expert I8/F8_E4M3 scale guard: null scales require explicit unit-scale flag; separate scales are refused.
+    {
+        const uint32_t dev_res = basalt::backend::arch::ampere::kExpertLayerFlagDeviceResident;
+        const uint32_t unit_scale = basalt::backend::arch::ampere::kWeightFlagUnitScale;
+        // Gated fused path: F8_E4M3 gate_up + I8 down, device-resident dummy views.
+        MoePlan g = make_moe(false);
+        g.experts.gate_up = DummyView::make(8, 4, QuantFormat::F8_E4M3);
+        g.experts.gate_up_fmt = QuantFormat::F8_E4M3;
+        g.experts.down = DummyView::make(4, 4, QuantFormat::I8);
+        g.experts.down_fmt = QuantFormat::I8;
+        g.experts.flags = dev_res;
+        StagePlan sp;
+        sp.moe = &g;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.status == Status::Refused && r.message.find("requires per-row scales") != std::string::npos &&
+                  r.message.find("kWeightFlagUnitScale") != std::string::npos,
+              "gated fused F8/I8 experts null scales refused without unit flag");
+        g.backend_tag = 0;
+        g.experts.gate_up.flags |= unit_scale;
+        g.experts.down.flags |= unit_scale;
+        r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.ok(), "gated fused F8/I8 experts accepted with per-role kWeightFlagUnitScale");
+
+        // Non-null per-expert scales are refused even when unit flag is set.
+        static const float expert_scales[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+        MoePlan gs = make_moe(false);
+        gs.experts.gate_up = DummyView::make(8, 4, QuantFormat::I8);
+        gs.experts.gate_up_fmt = QuantFormat::I8;
+        gs.experts.gate_up.scales = expert_scales;
+        gs.experts.gate_up.flags |= unit_scale;
+        gs.experts.down = DummyView::make(4, 4, QuantFormat::F8_E4M3);
+        gs.experts.down_fmt = QuantFormat::F8_E4M3;
+        gs.experts.down.scales = expert_scales;
+        gs.experts.down.flags |= unit_scale;
+        gs.experts.flags = dev_res;
+        StagePlan sps;
+        sps.moe = &gs;
+        r = prepare_stage_plan(*dev, sps, CapturePolicy{}, Stream{});
+        check(r.status == Status::Refused && r.message.find("separate scales") != std::string::npos &&
+                  r.message.find("per-expert scales") != std::string::npos,
+              "gated fused I8/F8 expert separate scales refused");
+
+        // Gated split path (gate + up + down).
+        MoePlan sg = make_moe(false);
+        sg.experts.gate_up = WeightView{};
+        sg.experts.gate = DummyView::make(4, 4, QuantFormat::I8);
+        sg.experts.up = DummyView::make(4, 4, QuantFormat::F8_E4M3);
+        sg.experts.down = DummyView::make(4, 4, QuantFormat::F32);
+        sg.experts.flags = dev_res;
+        StagePlan spsg;
+        spsg.moe = &sg;
+        r = prepare_stage_plan(*dev, spsg, CapturePolicy{}, Stream{});
+        check(r.status == Status::Refused && r.message.find("requires per-row scales") != std::string::npos,
+              "gated split I8/F8 expert null scales refused without unit flag");
+        sg.backend_tag = 0;
+        sg.experts.gate.flags |= unit_scale;
+        sg.experts.up.flags |= unit_scale;
+        check(prepare_stage_plan(*dev, spsg, CapturePolicy{}, Stream{}).ok(),
+              "gated split I8/F8 experts accepted with unit flags");
+
+        // Ungated path (up + down), layer-level unit flag acceptance and separate-scale refusal.
+        MoePlan u = make_moe(true);
+        u.experts.up = DummyView::make(4, 4, QuantFormat::F8_E4M3);
+        u.experts.down = DummyView::make(4, 4, QuantFormat::I8);
+        u.experts.flags = dev_res;
+        StagePlan spu;
+        spu.moe = &u;
+        r = prepare_stage_plan(*dev, spu, CapturePolicy{}, Stream{});
+        check(r.status == Status::Refused && r.message.find("requires per-row scales") != std::string::npos,
+              "ungated I8/F8 experts null scales refused without unit flag");
+        u.backend_tag = 0;
+        u.experts.flags = dev_res | unit_scale;
+        check(prepare_stage_plan(*dev, spu, CapturePolicy{}, Stream{}).ok(),
+              "ungated I8/F8 experts accepted with layer-level kWeightFlagUnitScale");
+        MoePlan us = make_moe(true);
+        us.experts.up = DummyView::make(4, 4, QuantFormat::I8);
+        us.experts.up.scales = expert_scales;
+        us.experts.up.flags |= unit_scale;
+        us.experts.down = DummyView::make(4, 4, QuantFormat::I8);
+        us.experts.down.scales = expert_scales;
+        us.experts.down.flags |= unit_scale;
+        us.experts.flags = dev_res;
+        StagePlan spus;
+        spus.moe = &us;
+        r = prepare_stage_plan(*dev, spus, CapturePolicy{}, Stream{});
+        check(r.status == Status::Refused && r.message.find("separate scales") != std::string::npos,
+              "ungated I8/F8 expert separate scales refused");
+
+        // ensure_expert_layer_device validates even the device-resident early-return path.
+        MoePlan ens = make_moe(true);
+        ens.experts.up = DummyView::make(4, 4, QuantFormat::I8);
+        ens.experts.down = DummyView::make(4, 4, QuantFormat::I8);
+        ens.experts.flags = dev_res;
+        Result er = basalt::backend::arch::ampere::ensure_expert_layer_device(*dev, ens);
+        check(er.status == Status::Refused && er.message.find("kWeightFlagUnitScale") != std::string::npos,
+              "ensure_expert_layer_device refuses device-resident I8 experts without unit flag");
+        MoePlan upl = make_moe(true);
+        upl.experts.up = DummyView::make(4, 4, QuantFormat::I8);
+        upl.experts.down = DummyView::make(4, 4, QuantFormat::I8);
+        upl.experts.flags = 0;
+        er = basalt::backend::arch::ampere::ensure_expert_layer_device(*dev, upl);
+        check(er.status == Status::Refused && er.message.find("kWeightFlagUnitScale") != std::string::npos,
+              "ensure_expert_layer_device refuses I8 experts on the upload path without unit flag");
+
+        // Host-backed I8 expert: missing unit flag refused at prepare; explicit unit flags accepted (no upload).
+        static float host_blob[1024];
+        auto host_i8 = [&]() {
+            WeightView v;
+            v.data = host_blob;
+            v.fmt = QuantFormat::I8;
+            v.rows = 4;
+            v.cols = 4;
+            v.row_bytes = basalt::backend::arch::ampere::amp_format_row_bytes(QuantFormat::I8, 4);
+            return v;
+        };
+        MoePlan hb = make_moe(true);
+        hb.experts.up = host_i8();
+        hb.experts.down = host_i8();
+        hb.experts.flags = kExpertLayerFlagHostBacked;
+        StagePlan sph;
+        sph.moe = &hb;
+        r = prepare_stage_plan(*dev, sph, CapturePolicy{}, Stream{});
+        check(r.status == Status::Refused && r.message.find("kWeightFlagUnitScale") != std::string::npos,
+              "host-backed I8 experts refused without unit flag");
+        hb.backend_tag = 0;
+        hb.experts.up.flags |= unit_scale;
+        hb.experts.down.flags |= unit_scale;
+        check(prepare_stage_plan(*dev, sph, CapturePolicy{}, Stream{}).ok(),
+              "host-backed I8 experts accepted with explicit unit flags");
+
+        // Runtime moe_run guard refuses before scratch/kernel launch.
+        MoePlan rt = make_moe(true);
+        rt.experts.up = DummyView::make(4, 4, QuantFormat::I8);
+        rt.experts.down = DummyView::make(4, 4, QuantFormat::I8);
+        rt.experts.flags = dev_res;
+        static float rt_buf[8];
+        MoeDecodeArgs da;
+        da.x = rt_buf;
+        da.out = rt_buf;
+        da.rows = 1;
+        Result rr = dev->ops().moe.decode(*dev, rt, da);
+        check(rr.status == Status::Refused && rr.message.find("kWeightFlagUnitScale") != std::string::npos,
+              "moe_run refuses I8 experts without unit flag before launch");
+
+        // Kernel launcher guard (pre-launch): missing unit flag and separate scales both refused.
+        basalt::backend::arch::ampere::ExpertMatLaunch em;
+        em.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x2000));
+        em.fmt = QuantFormat::I8;
+        em.row_bytes = 4;
+        em.expert_stride = 16;
+        basalt::backend::arch::ampere::MoeExpertLaunchArgs la;
+        la.n_embd = 4;
+        la.n_ff = 4;
+        la.n_expert = 2;
+        la.top_k = 1;
+        la.rows = 1;
+        la.gated = false;
+        la.act = ActivationKind::ReLU2;
+        static int32_t ids_dummy[4] = {0, 0, 0, 0};
+        static float w_dummy[4] = {1, 1, 1, 1};
+        la.x = rt_buf;
+        la.out = rt_buf;
+        la.intermediate = rt_buf;
+        la.ids = ids_dummy;
+        la.weights = w_dummy;
+        la.up = em;
+        la.down = em;
+        Result kr = basalt::backend::arch::ampere::launch_moe_experts(nullptr, la);
+        check(kr.status == Status::Refused && kr.message.find("kWeightFlagUnitScale") != std::string::npos,
+              "launch_moe_experts refuses ungated I8 experts without unit flag");
+        la.up.unit_scale = true;
+        la.down.unit_scale = true;
+        la.up.scales = expert_scales;
+        la.down.scales = expert_scales;
+        kr = basalt::backend::arch::ampere::launch_moe_experts(nullptr, la);
+        check(kr.status == Status::Refused && kr.message.find("separate scales") != std::string::npos,
+              "launch_moe_experts refuses I8 experts with separate scales");
     }
 
     // CPU expert op: ungated ReLU2 up/down and gated split; refusals for invalid ungated layouts.

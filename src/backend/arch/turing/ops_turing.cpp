@@ -233,6 +233,8 @@ Result prepare_moe(Device& device, MoePlan& p) {
         if (v.rows <= 0 || v.cols <= 0) {
             return stage_err("moe", std::string(what) + " expert view has invalid rows/cols");
         }
+        Result sr = tur_expert_scale_guard(v, p.experts.flags, what, "turing");
+        if (!sr.ok()) return sr;
         return {};
     };
     if (ungated) {

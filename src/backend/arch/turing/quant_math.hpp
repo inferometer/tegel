@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 #if defined(__CUDACC__)
 #define BASALT_TUR_HD __host__ __device__
@@ -731,9 +732,14 @@ BASALT_TUR_HD inline int64_t tur_expert_default_stride(int64_t row_bytes, int64_
 ///     normalized over the chosen unbiased weights when `normalize` is set, times `routed_scale`. Matches upstream
 ///     Basalt kernels::router_select semantics.
 ///
-/// Deterministic degenerate handling: if any expert's logit/bias/score is non-finite or fewer than top_k finite
-/// candidates exist, all ids_out[k] are set to -1 and all weights_out[k] to 0.0f, *status_out (when given) is
-/// kRouterStatusDegenerate, and the function returns false. A valid row sets kRouterStatusOk and returns true.
+/// Deterministic degenerate handling: if any expert's logit/bias/score/key is non-finite, fewer than top_k finite
+/// candidates exist, normalize is set with a non-finite/non-positive weight sum (zero or underflow), or a normalized/
+/// scaled output weight is non-finite, all ids_out[k] are set to -1 and all weights_out[k] to 0.0f, *status_out (when
+/// given) is kRouterStatusDegenerate, and the function returns false. normalize=false with zero weights remains a
+/// defined Ok row. A valid row sets kRouterStatusOk and returns true.
+/// Deliberate upstream difference: Basalt kernels::router_select masks an individual NaN expert (key -inf, score 0)
+/// and divides normalised weights by sum + 1e-20; here any non-finite logit/bias/key poisons the whole row (strict
+/// visibility) and zero/underflow normalised sums are degenerate, so callers cannot rely on -inf/NaN expert masks.
 BASALT_TUR_HD inline bool tur_route_topk(const float* logits, int n_expert, int top_k, RouterScore score, bool normalize,
                           float routed_scale, float softcap, float* scores_work, int32_t* ids_out, float* weights_out,
                           const float* bias = nullptr, uint32_t route_flags = 0, uint32_t* status_out = nullptr) {
@@ -819,7 +825,7 @@ BASALT_TUR_HD inline bool tur_route_topk(const float* logits, int n_expert, int 
         weights_out[k] = best_w;
         sum += best_w;
     }
-    if (bad || (normalize && !tur_f32_finite(sum))) {
+    if (bad || (normalize && (!tur_f32_finite(sum) || !(sum > 0.0f)))) {
         for (int k = 0; k < top_k; ++k) {
             ids_out[k] = -1;
             weights_out[k] = 0.0f;
@@ -827,12 +833,66 @@ BASALT_TUR_HD inline bool tur_route_topk(const float* logits, int n_expert, int 
         if (status_out != nullptr) *status_out = kRouterStatusDegenerate;
         return false;
     }
-    if (normalize && sum > 0.0f) {
+    if (normalize) {
         for (int k = 0; k < top_k; ++k) weights_out[k] /= sum;
     }
-    for (int k = 0; k < top_k; ++k) weights_out[k] *= routed_scale;
+    for (int k = 0; k < top_k; ++k) {
+        weights_out[k] *= routed_scale;
+        if (!tur_f32_finite(weights_out[k])) bad = true;
+    }
+    if (bad) {
+        for (int k = 0; k < top_k; ++k) {
+            ids_out[k] = -1;
+            weights_out[k] = 0.0f;
+        }
+        if (status_out != nullptr) *status_out = kRouterStatusDegenerate;
+        return false;
+    }
     if (status_out != nullptr) *status_out = kRouterStatusOk;
     return true;
+}
+
+
+// ---- router status helpers (host) and expert I8/F8_E4M3 scale guard --------------------------------------------
+
+/// Device bytes needed for the [rows] router status words (caller aligns the scratch offset as needed).
+inline uint64_t tur_router_status_bytes(int rows) {
+    return rows > 0 ? static_cast<uint64_t>(rows) * sizeof(uint32_t) : 0;
+}
+
+/// RouterOut::status binding: keeps a caller-supplied device status buffer, otherwise points it into scratch at
+/// `offset` (stored back into out.status so callers can inspect the persisted per-row words; lifetime = scratch).
+inline uint32_t* tur_router_status_bind(RouterOut& out, void* scratch_base, uint64_t offset, int rows) {
+    if (out.status == nullptr && scratch_base != nullptr && rows > 0) {
+        out.status = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch_base) + offset);
+    }
+    return out.status;
+}
+
+/// Counts host status words that are not kRouterStatusOk; optionally reports the first offending row index.
+inline int tur_router_status_bad_rows(const uint32_t* host_status, int rows, int* first_bad = nullptr) {
+    if (first_bad != nullptr) *first_bad = -1;
+    if (host_status == nullptr || rows <= 0) return 0;
+    int bad = 0;
+    for (int i = 0; i < rows; ++i) {
+        if (host_status[i] != kRouterStatusOk) {
+            if (first_bad != nullptr && *first_bad < 0) *first_bad = i;
+            ++bad;
+        }
+    }
+    return bad;
+}
+
+/// Converts host-readable RouterOut.status words into a Result: Error (actionable message with row count/index) if
+/// any row is kRouterStatusDegenerate, Ok otherwise.
+inline Result tur_router_status_result(const uint32_t* host_status, int rows, const char* what) {
+    int first = -1;
+    const int bad = tur_router_status_bad_rows(host_status, rows, &first);
+    if (bad == 0) return {};
+    return error(std::string(what != nullptr ? what : "router") + ": degenerate router status in " +
+                 std::to_string(bad) + " of " + std::to_string(rows) + " row(s) (first row " +
+                 std::to_string(first) +
+                 "); ids=-1 and weights=0 were written for degenerate rows (see RouterOut.status)");
 }
 
 }  // namespace basalt::backend::arch::turing

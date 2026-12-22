@@ -32,9 +32,14 @@ constexpr uint32_t kRouteBiasSelectionOnly = 1u << 0;
 
 /// RouterOut::status per-row word (optional device [rows]; the router op overwrites one word per row):
 ///   kRouterStatusOk (0)         - ids/weights are valid finite selections.
-///   kRouterStatusDegenerate (1) - the row had a non-finite logit/bias/score/selection key or fewer than top_k finite
-///                                 candidates; its ids are all -1 and its weights are all 0.0f (deterministic poison,
-///                                 never a repeated expert 0 with bogus weights).
+///   kRouterStatusDegenerate (1) - the row had a non-finite logit/bias/score/selection key, fewer than top_k finite
+///                                 candidates, or normalize with a non-finite/non-positive weight sum (zero or
+///                                 underflowed weights); its ids are all -1 and its weights are all 0.0f (deterministic
+///                                 poison, never a repeated expert 0 with bogus weights).
+/// Deliberate upstream difference: Basalt kernels::router_select masks an individual NaN expert (key -inf, score 0)
+/// and divides normalized weights by sum + 1e-20, whereas the old-GPU backends validate every logit/bias/score/key as
+/// finite, poison the whole row on any non-finite value, and treat a zero/underflowed normalized sum as degenerate
+/// instead of writing silent all-zero weights.
 constexpr uint32_t kRouterStatusOk = 0;
 constexpr uint32_t kRouterStatusDegenerate = 1u << 0;
 
@@ -54,6 +59,11 @@ struct RouterPlan {
 };
 
 /// Outputs of the router stage. `logits` is optional (workspace or requested output); ids/weights are [rows][top_k].
+/// `status` is optional on input: when null, router_topk_op/moe_run bind it into their caller-provided scratch and
+/// store the pointer back here (lifetime is the scratch buffer; the stage op always writes and checks one word per
+/// row). In eager mode the stage op copies status back, synchronises the stream and returns Error if any row is
+/// degenerate; inside stream capture the host check is skipped (capture-safe) and the device status persists for
+/// post-replay inspection.
 struct RouterOut {
     int32_t* ids = nullptr;
     float* weights = nullptr;
@@ -81,6 +91,11 @@ constexpr uint32_t kExpertLayerFlagHostBacked = 1u << 0;
 /// Describes one layer's routed expert blobs. Upstream packs store experts either as per-expert matrices or one blob
 /// with per-expert stride and optional per-expert type overrides (STQ/EXL3); the backend resolves the layout into its
 /// own plan form in prepare.
+///
+/// I8/F8_E4M3 expert blobs need unit row scales: old-GPU MoE/CPU kernels do not apply separate per-expert scales, so
+/// a non-null `scales` (or `tensor_scale`) on any expert role is refused at prepare/upload/run time. Null scales are
+/// accepted only with an explicit kWeightFlagUnitScale (bit 20) on the role WeightView::flags or on this layer's
+/// `flags`, declaring unit row scales; missing scales without that flag are refused with an actionable error.
 ///
 /// Gating/layout modes:
 ///   * gated = true (default, legacy): `gate_up` fused ([2*n_ff][n_embd]) or split `gate` + `up`
@@ -181,7 +196,10 @@ struct MoeDecodeArgs {
     const float* x = nullptr;         ///< [rows][n_embd]
     float* out = nullptr;             ///< [rows][n_embd]
     int rows = 1;
-    RouterOut* router_out = nullptr;  ///< optional: expose ids/weights for host/peer/CPU overlap
+    RouterOut* router_out = nullptr;  ///< optional: expose ids/weights/status for host/peer/CPU overlap. Missing
+                                      ///< ids/weights fall back to scratch; a null status is bound into scratch (the
+                                      ///< pointer is stored here; lifetime = scratch). Degenerate rows return Error in
+                                      ///< eager mode; under capture the status device buffer persists for inspection.
     ExpertTierHooks* tier = nullptr;  ///< optional shared tier/CPU/peer scheduling hook
     Scratch scratch;
     Stream stream;
@@ -192,7 +210,11 @@ struct MoePromptArgs {
     float* out = nullptr;             ///< [rows][n_embd]
     int rows = 0;
     int64_t pos0 = 0;
-    const RouterOut* router_out = nullptr; ///< grouped prompt routing input when precomputed
+    const RouterOut* router_out = nullptr; ///< grouped prompt routing input when precomputed (ids+weights non-null; its
+                                           ///< status, when non-null, is checked for degenerate rows); for internally
+                                           ///< routed prompts a non-null status pointer is used as the output status
+                                           ///< buffer (device [rows]); otherwise status is allocated/checked in scratch
+                                           ///< and degenerate rows return Error eagerly.
     ExpertTierHooks* tier = nullptr;
     Scratch scratch;
     Stream stream;

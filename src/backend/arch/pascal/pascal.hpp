@@ -64,8 +64,32 @@ constexpr uint32_t kWeightFlagHasRowScales = 1u << 18;
 constexpr uint32_t kWeightFlagHasGlobalScale = 1u << 19;
 //   kWeightFlagUnitScale     - explicit declaration that I8/F8_E4M3 weights intentionally use unit row
 //                               scales with null scales (synthetic tests only; validate_weight/stage ops
-//                               refuse missing row scales without it).
+//                               refuse missing row scales without it). For routed experts it may be set on the
+//                               populated role WeightView::flags or on ExpertLayerView::flags; I8/F8_E4M3 expert
+//                               blobs with separate scales are always refused because old-GPU MoE/CPU kernels do
+//                               not apply per-expert scales.
 constexpr uint32_t kWeightFlagUnitScale = 1u << 20;
+
+/// MoE expert I8/F8_E4M3 scale policy shared by prepare/upload/runtime and kernel launcher:
+///   * a populated blob of a row-scaled format with non-null scales (or tensor_scale) is refused because the old-GPU
+///     MoE and CPU expert paths do not apply per-expert scales (silent wrong output otherwise);
+///   * null scales are accepted only with explicit kWeightFlagUnitScale on the role WeightView::flags or layer flags.
+inline Result pas_expert_scale_guard(const WeightView& v, uint32_t layer_flags, const char* role, const char* arch) {
+    if (v.data == nullptr || !pas_format_uses_row_scales(v.fmt)) return {};
+    const std::string where = std::string(arch) + " MoE " + role;
+    if (v.scales != nullptr || v.tensor_scale != nullptr) {
+        return refused(where + ": " + quant_format_name(v.fmt) +
+                       " expert blob carries separate scales, but the old-GPU MoE/CPU expert path does not apply "
+                       "per-expert scales; use unit-scaled I8/F8_E4M3 (null scales + kWeightFlagUnitScale) or an "
+                       "unscaled format");
+    }
+    if (((v.flags | layer_flags) & kWeightFlagUnitScale) == 0) {
+        return refused(where + ": " + quant_format_name(v.fmt) +
+                       " requires per-row scales or an explicit unit scale (set kWeightFlagUnitScale on the role "
+                       "WeightView::flags or ExpertLayerView::flags)");
+    }
+    return {};
+}
 constexpr uint32_t kExpertLayerFlagDeviceResident = 1u << 16;
 
 // MoePlan.backend_tag bits (set by prepare): bit 0 = expert blobs device-resident.
@@ -191,7 +215,8 @@ struct ExpertMatLaunch {
     QuantFormat fmt = QuantFormat::Unknown;
     int64_t row_bytes = 0;             // per-row bytes inside one expert matrix
     int64_t expert_stride = 0;         // bytes between experts
-    const float* scales = nullptr;     // I8/F8 row scales [n_expert * rows] or block global? per-expert null/1
+    const float* scales = nullptr;     // I8/F8_E4M3: must be null (per-expert scales unsupported/refused)
+    bool unit_scale = false;           // explicit kWeightFlagUnitScale declaration for I8/F8_E4M3 expert blobs
 };
 
 struct MoeExpertLaunchArgs {
