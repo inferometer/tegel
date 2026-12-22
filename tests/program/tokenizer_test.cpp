@@ -218,6 +218,63 @@ void cased_digits() {
     CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
 }
 
+void cased_pixtral() {
+    using basalt::program::tokenizer::pretok_pixtral;
+    auto pieces = [](std::string_view s) {
+        std::vector<size_t> ends;
+        pretok_pixtral(s.data(), s.size(), ends);
+        std::vector<std::string> out;
+        size_t start = 0;
+        for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
+        return out;
+    };
+    // Pixtral: o200k cased letters without contractions, one digit code point per piece, punctuation + CRLF as usual.
+    CHECK((pieces("1234567890") == std::vector<std::string>{"1","2","3","4","5","6","7","8","9","0"}));
+    CHECK((pieces("2026-12-22") == std::vector<std::string>{"2","0","2","6","-","1","2","-","2","2"}));
+    CHECK((pieces("Hello, world!") == std::vector<std::string>{"Hello", ",", " world", "!"}));
+    CHECK((pieces("it's") == std::vector<std::string>{"it", "'s"}));
+    CHECK((pieces("12\xD9\xA3" "4567.12345") ==
+           std::vector<std::string>{"1", "2", "\xD9\xA3", "4", "5", "6", "7", ".", "1", "2", "3", "4", "5"}));
+    CHECK((pieces("\xFF\xFE" "abc") == std::vector<std::string>{"\xFF\xFE", "abc"}));
+    // single_digit is the only difference from the unfixed cased split's digit run: compare on the same text.
+    std::vector<size_t> three, one;
+    const std::string digits = "123456";
+    basalt::program::tokenizer::pretok_cased(digits.data(), digits.size(), three, {false, false, false});
+    basalt::program::tokenizer::pretok_pixtral(digits.data(), digits.size(), one);
+    CHECK((three == std::vector<size_t>{3, 6}));
+    CHECK((one == std::vector<size_t>{1, 2, 3, 4, 5, 6}));
+
+    // pixtral + ignore_merges: whole-vocabulary pieces are one token, single digits are separate pieces.
+    std::string vocab = "{", types = "[";
+    for (int b = 0; b < 256; ++b) {
+        const std::string t = spell(std::string(1, (char) b));
+        std::string key;
+        for (char c : t) { if (c == '"' || c == '\\') key += '\\'; key += c; }
+        vocab += (b ? "," : "") + std::string("\"") + key + "\":" + std::to_string(b);
+        types += (b ? "," : "") + std::string("1");
+    }
+    const char* extra[] = {"hello", "12"};
+    for (size_t i = 0; i < std::size(extra); ++i) {
+        const int id = (int)(256 + i);
+        vocab += ",\"" + std::string(extra[i]) + "\":" + std::to_string(id);
+        types += ",1";
+    }
+    vocab += "}";
+    types += "]";
+    Tokenizer t;
+    std::string err;
+    t.set_pretokenize(pretok_pixtral);
+    t.set_ignore_merges(true);
+    CHECK(t.load(vocab, "", types, err));
+    std::vector<int32_t> ids;
+    CHECK(t.encode("hello", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256}));          // ignore_merges: a whole-vocabulary piece is one token
+    CHECK(t.encode("12", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'1', '2'}));      // single_digit: "12" is not one piece, so not id 257
+    CHECK(t.encode("hello12", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, '1', '2'}));
+}
+
 void sentencepiece() {
     auto pretok_whole = [](const char*, size_t size, std::vector<size_t>& ends) {
         ends.clear();
@@ -573,6 +630,7 @@ int parity(const std::string& dir, const std::string& golden) {
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"pixtral\"") != std::string::npos    ? basalt::program::tokenizer::pretok_pixtral
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
@@ -581,7 +639,8 @@ int parity(const std::string& dir, const std::string& golden) {
     t.set_pretokenize(pre);
     t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
                         || cfg.find("\"pre\": \"glm4\"") != std::string::npos
-                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
+                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos
+                        || cfg.find("\"pre\": \"pixtral\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -836,6 +895,7 @@ void memo_and_map_edges() {
 int main(int argc, char** argv) {
     synthetic();
     cased_digits();
+    cased_pixtral();
     sentencepiece();
     glm4_pieces();
     json_scan_edges();

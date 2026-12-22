@@ -8,9 +8,10 @@
 //   \s*[\r\n]+
 //   \s+(?!\S)
 //   \s+
-// The contractions are optional (`contractions`), and the digits may go in groups of three from the run's end
-// (`right_digits`: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))). The letters' case classes are the Unicode categories; letters,
-// numbers, marks and whitespace come from the shared table.
+// The contractions are optional (`contractions`), the digits may go in groups of three from the run's end
+// (`right_digits`: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))) or one code point at a time (`single_digit`: \p{N}, the pixtral
+// pre-tokenizer). The letters' case classes are the Unicode categories; letters, numbers, marks and whitespace come
+// from the shared table.
 #pragma once
 
 #include <cstddef>
@@ -21,9 +22,14 @@ namespace basalt::program::tokenizer {
 struct CasedSplit {
     bool contractions = true;    ///< the (?i:'s|'t|'re|'ve|'m|'ll|'d)? suffix of the letter alternatives
     bool right_digits = false;   ///< digit runs in groups of three from their end
+    bool single_digit = false;   ///< one digit code point a piece (\p{N}); takes precedence over right_digits
 };
 
 /// The byte offsets where the pieces of `text` end.
 void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, const CasedSplit& how);
+
+/// The pixtral pre-tokenizer (llama.cpp's `pixtral` / legacy `tekken` label): the cased split without contractions
+/// and with one digit code point a piece. BPE uses ignore_merges with it.
+void pretok_pixtral(const char* text, size_t size, std::vector<size_t>& ends);
 
 }  // namespace basalt::program::tokenizer

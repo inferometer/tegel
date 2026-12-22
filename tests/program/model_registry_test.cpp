@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
         {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},       {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
+        {"Cascade-3-30B-A3B", "nemotron_h_moe", "nemotron_h_moe", 52, 2688, 128, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;
@@ -89,6 +90,9 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, 128).model == "Unknown", "Gemma 4 12B with experts is Unknown");
     check(identify("glm5-next", "glm5-next", 46, 4096, 288).model == "GLM-5.3-Flash" && identify("glm5next", "glm5-next", 46, 4096, 288).known,
           "GLM-5.3-Flash under both architecture names");
+    check(identify("nemotron_h_moe", "nemotron_h_moe", 52, 2688, 128).model == "Cascade-3-30B-A3B" &&
+              identify("nemotron_h_moe", "nemotron_h_moe", 52, 2688, 128, "# experts v5\n1 8 20 0 4352\n").quant == "Q8_0",
+          "Cascade 3 under nemotron_h_moe with its up|down experts layout");
     check(identify("nonesuch", "nonesuch", 1, 1, 1).model == "Unknown" && identify_pack_meta(parse("{}"), "").model == "Unknown", "unknown architecture and empty meta");
     check(identify("qwen4exp", "qwen4exp", 41, 2048, 256).quant == "Unknown", "no format recorded is Unknown");
 
