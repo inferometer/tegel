@@ -3,7 +3,7 @@
 //
 // Covers:
 //   * backend_ext ABI metadata: op names/masks, required_ops per geometry (MoE+PLE, no-PLE, dense), implemented_ops,
-//     Phase 1 table registration, extension_for lookup through a device OpTable::extension;
+//     Phase 1+2 extension table registration (all 14 ops), extension_for lookup through a device OpTable::extension;
 //   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
 //     header/lines/order/unknown-type/total-mismatch refusals;
 //   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
@@ -307,26 +307,24 @@ void test_abi_metadata() {
     check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
           "implemented_ops derives from non-null pointers");
 
-    const uint32_t qsa_ops = op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
-                             op_bit(OpBit::QsaPromptAttn);
 #if defined(BASALT_INFERRUM_OLDGPU)
-    check(implemented_ops(extension_ops()) == (kAllOps & ~qsa_ops),
-          "Phase 1 extension table implements every op except the four QSA ops");
+    check(implemented_ops(extension_ops()) == kAllOps,
+          "extension table implements all 14 ops (Phase 1 + QSA Phase 2)");
 #else
     check(implemented_ops(extension_ops()) == 0, "upstream profile keeps an empty old-GPU extension table");
 #endif
     const Result reg = register_extensions();
 #if defined(BASALT_INFERRUM_OLDGPU)
-    check(reg.ok(), "register_extensions registers the Phase 1 table");
+    check(reg.ok(), "register_extensions registers the all-ops table");
     check(backend::arch::ampere::extension_lookup("qwen4exp", kVersion) == extension_ops(),
-          "Ampere registry returns the ext-phase1 table");
+          "Ampere registry returns the model extension table");
     check(backend::arch::turing::extension_lookup("qwen4exp", kVersion) == extension_ops(),
-          "Turing registry returns the ext-phase1 table");
+          "Turing registry returns the model extension table");
 #if defined(BASALT_INFERRUM_PROFILE_LEGACY)
     check(backend::arch::pascal::extension_lookup("qwen4exp", kVersion) == extension_ops(),
-          "Pascal registry returns the ext-phase1 table");
+          "Pascal registry returns the model extension table");
     check(backend::arch::volta::extension_lookup("qwen4exp", kVersion) == extension_ops(),
-          "Volta registry returns the ext-phase1 table");
+          "Volta registry returns the model extension table");
 #endif
     check(backend::arch::ampere::extension_lookup("qwen4exp", kVersion + 1) == nullptr,
           "wrong version in registry returns null");
@@ -441,15 +439,16 @@ void test_planner_refusals() {
               "partial extension names exact missing ops");
         check(!contains(p.reason, "no qwen4exp backend extension"), "partial extension is not reported absent");
     }
-    // 2b. The real Phase 1 extension table: present and listed, but the four QSA ops are still missing.
+    // 2b. The real Phase 1+2 extension table registers all 14 ops, so the planner accepts the local pack in both
+    // supported KV modes (runtime wiring is still refused in engine_run, not by the planner).
 #if defined(BASALT_INFERRUM_OLDGPU)
     {
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, extension_ops(), free8)}, text_options());
-        check(!p.supported &&
-                  contains(p.reason,
-                          "qwen4exp backend extension v1 is missing ops: qsa_index_append, qsa_select, "
-                          "qsa_decode_attn, qsa_prompt_attn"),
-              "Phase 1 table reports exactly the four unimplemented QSA ops");
+        check(p.supported, "real all-ops extension table supports the local A3B pack (fp16 KV)");
+        PlanOptions int8_opts = text_options();
+        int8_opts.kv = "int8";
+        const OldGpuPlan p8 = plan_oldgpu(pack, {survey_for(*f.dev, extension_ops(), free8)}, int8_opts);
+        check(p8.supported, "real all-ops extension table supports the local A3B pack (int8 KV)");
     }
 #endif
     // 2c. Phase 1 linear decoder format contract: dense formats outside its supported set are refused up front.

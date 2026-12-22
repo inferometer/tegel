@@ -6,9 +6,15 @@
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 
-/// The Phase 1 portable CUDA op table (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/
-/// ple_block/shared_expert_gated; QSA ops null).  Defined in backend_ext_kernels.cu, compiled only for old-GPU
-/// profiles (INFERRUM_KEEP_PROFILE_ARCHS TRUE).
+/// The model-owned portable CUDA op table (Phase 1 + QSA Phase 2: all 14 ops).  Defined in
+/// backend_ext_kernels.cu (Phase 1 ops) and backend_ext_qsa.cu (QSA entries via the functions below), compiled
+/// only for old-GPU profiles (INFERRUM_KEEP_PROFILE_ARCHS TRUE).
 const Ops& phase1_ops();
+
+// QSA op entry points implemented in backend_ext_qsa.cu.
+backend::Result qsa_index_append_op(backend::Device& device, const QsaIndexPlan& plan, const QsaIndexArgs& args);
+backend::Result qsa_select_op(backend::Device& device, const QsaSelectPlan& plan, const QsaSelectArgs& args);
+backend::Result qsa_decode_attn_op(backend::Device& device, const QsaAttnPlan& plan, const QsaAttnArgs& args);
+backend::Result qsa_prompt_attn_op(backend::Device& device, const QsaAttnPlan& plan, const QsaAttnArgs& args);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

@@ -1,10 +1,10 @@
 // src/models/qwen4exp/backend_ext.cpp - Qwen4 old-GPU extension table metadata, required-op mask and registration.
 //
-// The extension ABI is include/basalt/models/qwen4exp/backend_ext.hpp.  In old-GPU builds the table is the Phase 1
-// portable CUDA implementation in backend_ext_kernels.cu (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/
-// gdn_chunk/ple_block/shared_expert_gated; the four QSA ops stay null until Phase 2) and registration goes through
-// the arch ext_<arch> registries exactly as src/models/qwen35/backend_ext.cpp does.  Upstream builds have no
-// old-GPU backends and keep an empty table so nothing can be registered there.
+// The extension ABI is include/basalt/models/qwen4exp/backend_ext.hpp.  In old-GPU builds the table is the portable
+// CUDA implementation: Phase 1 glue ops in backend_ext_kernels.cu and the four QSA ops in backend_ext_qsa.cu (all
+// 14 v1 ops implemented).  Registration goes through the arch ext_<arch> registries exactly as
+// src/models/qwen35/backend_ext.cpp does.  Upstream builds have no old-GPU backends and keep an empty table so
+// nothing can be registered there.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "basalt/backend/ext.hpp"
@@ -28,8 +28,8 @@
 namespace basalt::models::qwen4exp::backend_ext {
 namespace {
 
-// In old-GPU builds the table is the portable CUDA Phase 1 implementation (backend_ext_kernels.cu); upstream builds
-// have no old-GPU backends and keep an empty table so nothing can be registered there.
+// In old-GPU builds the table is the portable CUDA implementation (backend_ext_kernels.cu + backend_ext_qsa.cu);
+// upstream builds have no old-GPU backends and keep an empty table so nothing can be registered there.
 #if defined(BASALT_INFERRUM_OLDGPU)
 const Ops& kOps() { return cuda::phase1_ops(); }
 #else

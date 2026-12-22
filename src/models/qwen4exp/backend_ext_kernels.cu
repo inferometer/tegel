@@ -4,10 +4,10 @@
 // conversions): every weight is decoded element-wise with backend_ext_math.cuh's format decoders, reductions use
 // __shfl_down_sync/shared memory, and every launch is a pure enqueue on the caller's stream (capture-safe; no
 // allocation, no synchronization, no host readback).  Correctness-first scalar kernels; Phase 3 replaces the hot
-// paths with tuned GEMM/MoE kernels.  QSA ops (qsa_index_append/qsa_select/qsa_decode_attn/qsa_prompt_attn) stay
-// null in this phase and are reported by implemented_ops().
+// paths with tuned GEMM/MoE kernels.  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
+#include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 
 #include <cuda_runtime.h>
@@ -765,15 +765,19 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
 }  // namespace
 
 namespace cuda {
-const Ops& phase1_ops() {
+namespace {
+const Ops& portable_ops() {
     static const Ops ops{
-        &linear_op,    &rms_norm_op,     &add_rows_op, &rope_op,
-        &hc_read_op,   &hc_write_op,     &gdn_step_op, &gdn_chunk_op,
-        nullptr,       nullptr,          nullptr,      nullptr,
+        &linear_op,    &rms_norm_op,     &add_rows_op,    &rope_op,
+        &hc_read_op,   &hc_write_op,     &gdn_step_op,    &gdn_chunk_op,
+        &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
         &ple_block_op, &shared_expert_gated_op,
     };
     return ops;
 }
+}  // namespace
+
+const Ops& phase1_ops() { return portable_ops(); }
 }  // namespace cuda
 
 }  // namespace basalt::models::qwen4exp::backend_ext
