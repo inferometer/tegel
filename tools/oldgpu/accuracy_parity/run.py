@@ -68,8 +68,10 @@ CASES = {
     "nemotron_real16_gpu1": ("nemotron", NEMO_REAL, 16, ["--gpu", "1"], True),
     "nemotron_ctx14_gpu0": ("nemotron", NEMO_CTX14, 1, ["--gpu", "0"], False),
     "nemotron_ctx14_gpu1": ("nemotron", NEMO_CTX14, 1, ["--gpu", "1"], False),
-    "qwen4_tokens12": ("qwen4", [1, 2], 8, ["--gpu", "0"], False),
-    "qwen4_real8": ("qwen4", QWEN_REAL, 8, ["--gpu", "0"], False),
+    "qwen4_tokens12": ("qwen4", [1, 2], 8, ["--gpu", "0"], True),
+    "qwen4_real8": ("qwen4", QWEN_REAL, 8, ["--gpu", "0"], True),
+    "qwen4_real8_int8": ("qwen4", QWEN_REAL, 8, ["--gpu", "0", "--kv", "int8"], True),
+    "qwen4_real8_gpu1": ("qwen4", QWEN_REAL, 8, ["--gpu", "1"], True),
 }
 
 
