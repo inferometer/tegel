@@ -54,8 +54,23 @@ Result cpu_expert_run(const CpuExpertArgs& args) {
     if (plan->n_embd <= 0 || plan->n_ff <= 0 || plan->n_expert <= 0) {
         return error("volta cpu_expert: invalid plan geometry");
     }
-    if (plan->gate_up_weights == nullptr || plan->down_weights == nullptr) {
-        return error("volta cpu_expert: host weights are not populated");
+    const bool gated = plan->gated;
+    if (plan->down_weights == nullptr) {
+        return error("volta cpu_expert: host down weights are not populated");
+    }
+    const bool split_gated = gated && plan->gate_up_weights == nullptr;
+    if (gated) {
+        if (plan->gate_up_weights == nullptr &&
+            (plan->gate_weights == nullptr || plan->up_weights == nullptr)) {
+            return error("volta cpu_expert: gated plan needs gate_up_weights or gate_weights+up_weights");
+        }
+    } else {
+        if (plan->up_weights == nullptr) {
+            return error("volta cpu_expert: ungated plan needs up_weights (gate_up_weights is not used)");
+        }
+        if (plan->gate_up_weights != nullptr || plan->gate_weights != nullptr) {
+            return error("volta cpu_expert: ungated plan must not carry gate/gate_up weights");
+        }
     }
     if (!vol_format_is_supported(plan->gate_up_fmt) || !vol_format_is_supported(plan->down_fmt)) {
         return refused("volta cpu_expert: unsupported expert quant format");
@@ -66,14 +81,22 @@ Result cpu_expert_run(const CpuExpertArgs& args) {
                        " in CpuExpertPlan.flags bits 0..2");
     }
     const ActivationKind activation = static_cast<ActivationKind>(act_code);
+    if (!gated && !vol_activation_ungated_supported(activation)) {
+        return refused("volta cpu_expert: activation kind is gated-only and cannot run on ungated experts");
+    }
     const int64_t gu_row_bytes = vol_format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = vol_format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gu_row_bytes <= 0 || down_row_bytes <= 0) return error("volta cpu_expert: invalid block geometry");
-    const int64_t gu_expert_bytes = 2 * static_cast<int64_t>(plan->n_ff) * gu_row_bytes;
+    const int64_t up_matrix_bytes = static_cast<int64_t>(plan->n_ff) * gu_row_bytes;
+    const int64_t gu_expert_bytes = 2 * up_matrix_bytes;
     const int64_t down_expert_bytes = static_cast<int64_t>(plan->n_embd) * down_row_bytes;
     const int64_t gu_stride = plan->gate_up_expert_stride > 0 ? plan->gate_up_expert_stride : gu_expert_bytes;
+    const int64_t gate_stride = plan->gate_expert_stride > 0 ? plan->gate_expert_stride : up_matrix_bytes;
+    const int64_t up_stride = plan->up_expert_stride > 0 ? plan->up_expert_stride : up_matrix_bytes;
     const int64_t down_stride = plan->down_expert_stride > 0 ? plan->down_expert_stride : down_expert_bytes;
     const uint8_t* gu_blob = static_cast<const uint8_t*>(plan->gate_up_weights);
+    const uint8_t* gate_blob = static_cast<const uint8_t*>(plan->gate_weights);
+    const uint8_t* up_blob = static_cast<const uint8_t*>(plan->up_weights);
     const uint8_t* down_blob = static_cast<const uint8_t*>(plan->down_weights);
     const int n_embd = plan->n_embd;
     const int n_ff = plan->n_ff;
@@ -101,14 +124,36 @@ Result cpu_expert_run(const CpuExpertArgs& args) {
                 if (count > 0 && (e < start || e >= start + count)) continue;
                 const float route_w = wr != nullptr ? wr[k] : 1.0f;
                 if (route_w == 0.0f) continue;
-                const uint8_t* gu = gu_blob + static_cast<int64_t>(e) * gu_stride;
-                for (int f = 0; f < n_ff; ++f) {
-                    const float g = host_dot_row(plan->gate_up_fmt, gu + static_cast<int64_t>(f) * gu_row_bytes,
-                                                 n_embd, xrow.data());
-                    const float u =
-                        host_dot_row(plan->gate_up_fmt, gu + static_cast<int64_t>(n_ff + f) * gu_row_bytes, n_embd,
-                                     xrow.data());
-                    ff[f] = vol_activation(activation, g, u, 0.0f);
+                if (!gated) {
+                    const uint8_t* up = up_blob + static_cast<int64_t>(e) * up_stride;
+                    for (int f = 0; f < n_ff; ++f) {
+                        const float u = host_dot_row(plan->gate_up_fmt, up + static_cast<int64_t>(f) * gu_row_bytes,
+                                                     n_embd, xrow.data());
+                        ff[f] = vol_activation_ungated(activation, u, 0.0f);
+                    }
+                } else if (!split_gated) {
+                    const uint8_t* gu = gu_blob + static_cast<int64_t>(e) * gu_stride;
+                    for (int f = 0; f < n_ff; ++f) {
+                        const float g = host_dot_row(plan->gate_up_fmt,
+                                                     gu + static_cast<int64_t>(f) * gu_row_bytes, n_embd,
+                                                     xrow.data());
+                        const float u = host_dot_row(plan->gate_up_fmt,
+                                                     gu + static_cast<int64_t>(n_ff + f) * gu_row_bytes, n_embd,
+                                                     xrow.data());
+                        ff[f] = vol_activation(activation, g, u, 0.0f);
+                    }
+                } else {
+                    const uint8_t* gate = gate_blob + static_cast<int64_t>(e) * gate_stride;
+                    const uint8_t* up = up_blob + static_cast<int64_t>(e) * up_stride;
+                    for (int f = 0; f < n_ff; ++f) {
+                        const float g = host_dot_row(plan->gate_up_fmt,
+                                                     gate + static_cast<int64_t>(f) * gu_row_bytes, n_embd,
+                                                     xrow.data());
+                        const float u = host_dot_row(plan->gate_up_fmt,
+                                                     up + static_cast<int64_t>(f) * gu_row_bytes, n_embd,
+                                                     xrow.data());
+                        ff[f] = vol_activation(activation, g, u, 0.0f);
+                    }
                 }
                 const uint8_t* dn = down_blob + static_cast<int64_t>(e) * down_stride;
                 for (int d = 0; d < n_embd; ++d) {

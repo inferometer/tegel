@@ -159,12 +159,29 @@ __global__ void __launch_bounds__(128) gdn_recurrence_kernel(GdnRecDev d) {
 struct GdnOutNormDev {
     const float* o;
     const float* z;
-    const float* norm_w;
+    const float* norm_w;      // fp32 [S] (takes precedence)
+    const void* norm_data;    // MixerPlan.norm WeightPlan device buffer (F32/F16/BF16 flat [S])
+    QuantFormat norm_fmt;
     float* y;
     int rows;
     int h_v;
     int S;
 };
+
+__device__ __forceinline__ float gdn_norm_weight(const GdnOutNormDev& d, int j) {
+    if (d.norm_w != nullptr) return d.norm_w[j];
+    if (d.norm_data == nullptr) return 1.0f;
+    switch (d.norm_fmt) {
+        case QuantFormat::F32:
+            return reinterpret_cast<const float*>(d.norm_data)[j];
+        case QuantFormat::F16:
+            return vol_fp16_to_f32(reinterpret_cast<const uint16_t*>(d.norm_data)[j]);
+        case QuantFormat::BF16:
+            return vol_bf16_to_f32(reinterpret_cast<const uint16_t*>(d.norm_data)[j]);
+        default:
+            return 1.0f;
+    }
+}
 
 __global__ void __launch_bounds__(128) gdn_out_norm_kernel(GdnOutNormDev d) {
     const int row = static_cast<int>(blockIdx.x);
@@ -182,7 +199,7 @@ __global__ void __launch_bounds__(128) gdn_out_norm_kernel(GdnOutNormDev d) {
         const float inv = rsqrtf(ss / static_cast<float>(d.S) + 1e-6f);
         for (int j = lane; j < d.S; j += 32) {
             float v = d.o[base + j] * inv;
-            if (d.norm_w != nullptr) v *= d.norm_w[j];
+            v *= gdn_norm_weight(d, j);
             const float zv = d.z[base + j];
             d.y[base + j] = v * (1.0f / (1.0f + expf(-zv)));
         }
@@ -305,7 +322,11 @@ Result launch_gdn_mixer(void* stream, const MixerLaunchArgs& a) {
     if (!r.ok()) return r;
 
     // 6) closing norm * sigmoid(z).
-    GdnOutNormDev on{a.o_work, a.z_work, a.norm_w, a.o_work, a.rows, h_v, S};
+    if (a.norm_data != nullptr && a.norm_fmt != QuantFormat::F32 && a.norm_fmt != QuantFormat::F16 &&
+        a.norm_fmt != QuantFormat::BF16) {{
+        return refused("{arch} mixer: norm WeightPlan format must be F32/F16/BF16");
+    }}
+    GdnOutNormDev on{a.o_work, a.z_work, a.norm_w, a.norm_data, a.norm_fmt, a.o_work, a.rows, h_v, S};
     gdn_out_norm_kernel<<<static_cast<unsigned>(a.rows), 128, 0, st>>>(on);
     r = check_launch(stream, "gdn_out_norm");
     if (!r.ok()) return r;

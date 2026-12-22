@@ -67,9 +67,32 @@ struct RouterOps {
                    Stream stream) = nullptr;
 };
 
+/// ExpertLayerView.flags bits. Low bits are generic T0 semantics; high bits (16+) are backend-private (e.g. the
+/// shared kExpertLayerFlagDeviceResident = 1 << 16 used by the old-GPU backends).
+///
+/// kExpertLayerFlagHostBacked: the routed expert blobs are host pack memory (mmap/RAM tier), not device memory.
+///   prepare_moe validates geometry/formats/quant tables but MUST NOT upload or require device residency. At run time
+///   the MoE stage runs them through ExpertTierHooks (see MoePlan::tier / MoeDecodeArgs::tier) or the backend's default
+///   CPU expert fallback (OpTable::cpu over the same host blobs). This is the all-host placement mode; there is no
+///   per-expert residency map in the T0 ExpertLayerView yet (an API gap for mixed VRAM+host+peer tiers; such drivers
+///   use ExpertTierHooks::run_missed or a model extension until a table is added).
+constexpr uint32_t kExpertLayerFlagHostBacked = 1u << 0;
+
 /// Describes one layer's routed expert blobs. Upstream packs store experts either as per-expert matrices or one blob
 /// with per-expert stride and optional per-expert type overrides (STQ/EXL3); the backend resolves the layout into its
-/// own plan form in prepare. `gate_up` may be fused ([2*n_ff][n_embd]) or split into `gate`/`up`.
+/// own plan form in prepare.
+///
+/// Gating/layout modes:
+///   * gated = true (default, legacy): `gate_up` fused ([2*n_ff][n_embd]) or split `gate` + `up`
+///     ([n_ff][n_embd] each), plus `down` ([n_embd][n_ff]); h = activation(gate, up) e.g. SwiGLU or ReLU2
+///     (relu(gate)^2 * up).
+///   * gated = false (ungated, e.g. Nemotron-H / Mistral 5 ReLU2 experts): only `up` ([n_ff][n_embd]) + `down`
+///     ([n_embd][n_ff]); no gate matrix may be populated. h = activation_single(up) (ReLU2: relu(up)^2; also
+///     GELU/GELUApprox/SiLU/Identity; SwiGLU is gated-only and refused). The activation comes from MoePlan::act.
+/// Per-role expert strides (bytes between consecutive experts in a concatenated per-expert blob) default to
+/// role_rows * row_bytes when <= 0. `up`/`down` for a `[up | down]` per-expert blob usually point into one blob with
+/// `up_expert_stride = down_expert_stride = blob_bytes` (and `down.data` offset by the up bytes), or the model adapter
+/// passes split views with zero strides.
 struct ExpertLayerView {
     WeightView gate_up;
     WeightView gate;
@@ -84,11 +107,18 @@ struct ExpertLayerView {
     const uint32_t* per_expert_gate_up_type = nullptr; ///< optional pack type id per expert (STQ/EXL3 rows)
     const uint32_t* per_expert_down_type = nullptr;
     int64_t gate_up_expert_stride = 0; ///< bytes between experts in a single blob (0: WeightView row_bytes layout)
+    int64_t gate_expert_stride = 0;    ///< bytes between experts for split gate (0: rows*row_bytes)
+    int64_t up_expert_stride = 0;      ///< bytes between experts for up (0: rows*row_bytes; also used ungated)
     int64_t down_expert_stride = 0;
+    bool gated = true;                 ///< true: gate_up or gate+up + down; false: ungated up + down
     uint32_t flags = 0;
 };
 
-/// Optional dense shared expert (gated SwiGLU or plain FFN).
+/// Optional dense shared expert (gated SwiGLU/ReLU2 or ungated FFN).
+///
+/// gated = true (default): gate + up + down; activation(gate, up) (SwiGLU default, ReLU2 => relu(gate)^2 * up).
+/// gated = false: up + down only (gate must be left empty); activation_single(up) (ReLU2 => relu(up)^2; GELU/
+///   GELUApprox/SiLU/Identity also accepted; SwiGLU is gated-only and refused). Used by Nemotron-H's shared expert.
 struct SharedExpertPlan {
     WeightPlan gate;
     WeightPlan up;
@@ -121,12 +151,28 @@ struct MoePlan {
     ExpertLayerView experts;
     SharedExpertPlan shared;
     bool has_shared = false;
-    ActivationKind act = ActivationKind::SwiGLU;
+    /// gated = true (default): routed experts gated (gate_up or gate+up). gated = false: ungated up+down. prepare
+    /// synchronises MoePlan::gated and ExpertLayerView::gated (either set false selects ungated); gate blobs must be
+    /// empty when ungated and the activation must be a single-argument kind (ReLU2/GELU/GELUApprox/SiLU/Identity).
+    bool gated = true;
+    ActivationKind act = ActivationKind::SwiGLU; ///< routed+shared activation; ReLU2 for Nemotron-H
     float swiglu_clamp = 0.0f;
     float gate_softcap = 0.0f;
     float up_softcap = 0.0f;
-    bool gelu = false;
-    bool relu2 = false;
+    bool gelu = false;  ///< legacy convenience: when act is left SwiGLU and gelu is set, prepare selects GELU
+    bool relu2 = false; ///< legacy convenience: when act is left SwiGLU and relu2 is set, prepare selects ReLU2
+    /// Optional plan-level expert tier/CPU/peer hooks. Per-call args.tier overrides this pointer at run time, but only
+    /// plan-level hooks are visible to prepare_stage_plan: to keep experts host-backed a session MUST set this pointer
+    /// with a non-null run_missed (or set kExpertLayerFlagHostBacked on experts.flags) BEFORE prepare; a per-call
+    /// args.tier alone still lets prepare upload every expert blob to the device.
+    /// When tier is non-null and tier->run_missed is set (or experts.flags has kExpertLayerFlagHostBacked), prepare_moe
+    /// validates the expert views but does not upload/require them device-resident; the MoE stage computes
+    /// router+shared on the device then delegates routed experts to run_missed (or the default CPU expert fallback
+    /// over OpTable::cpu when no hooks are given). API gap: ExpertLayerView has no per-expert device pointer/residency
+    /// map, so partial VRAM+host+peer placement inside one layer is expressed by a model/ExpertTier hook owning the
+    /// routed expert execution rather than by generic backend kernels; no core::ExpertTier wiring lives in this
+    /// generic layer (model loaders/sessions own that).
+    ExpertTierHooks* tier = nullptr;
     const MoeOps* ops = nullptr;
     uint32_t backend_tag = 0;
 };

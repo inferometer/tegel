@@ -243,6 +243,7 @@ struct MoeDev {
     int top_k;
     int rows;
     bool fused;
+    bool gated;
     ExpertMatDev gate_up;
     ExpertMatDev gate;
     ExpertMatDev up;
@@ -281,19 +282,31 @@ __global__ void __launch_bounds__(256) moe_experts_kernel(MoeDev d) {
         const int e = idrow[k];
         if (e < 0 || e >= d.n_expert) continue;
         const float route_w = wrow[k];
-        const uint8_t* gubase = d.gate_up.data + static_cast<int64_t>(e) * d.gate_up.expert_stride;
-        const uint8_t* gate_base = d.gate.data + static_cast<int64_t>(e) * d.gate.expert_stride;
-        const uint8_t* up_base = d.up.data + static_cast<int64_t>(e) * d.up.expert_stride;
         for (int f = warp; f < d.n_ff; f += nwarps) {
+            if (!d.gated) {
+                // Ungated expert (e.g. Nemotron-H ReLU2): h = activation_single(up); no gate matrix is read.
+                const uint8_t* urow = d.up.data + static_cast<int64_t>(e) * d.up.expert_stride +
+                                      static_cast<int64_t>(f) * d.up.row_bytes;
+                float uv = warp_dot_mat_row(d.up, urow, d.n_embd, xrow, lane);
+                uv = warp_sum_bcast(uv);
+                if (lane == 0) {
+                    if (d.up_softcap > 0.0f) uv = d.up_softcap * tanhf(uv / d.up_softcap);
+                    inter[f] = tur_activation_ungated(d.act, uv, d.clamp);
+                }
+                continue;
+            }
             float gv, uv;
             if (d.fused) {
+                const uint8_t* gubase = d.gate_up.data + static_cast<int64_t>(e) * d.gate_up.expert_stride;
                 const uint8_t* grow = gubase + static_cast<int64_t>(f) * d.gate_up.row_bytes;
                 const uint8_t* urow = gubase + static_cast<int64_t>(d.n_ff + f) * d.gate_up.row_bytes;
                 gv = warp_dot_mat_row(d.gate_up, grow, d.n_embd, xrow, lane);
                 uv = warp_dot_mat_row(d.gate_up, urow, d.n_embd, xrow, lane);
             } else {
-                const uint8_t* grow = gate_base + static_cast<int64_t>(f) * d.gate.row_bytes;
-                const uint8_t* urow = up_base + static_cast<int64_t>(f) * d.up.row_bytes;
+                const uint8_t* grow = d.gate.data + static_cast<int64_t>(e) * d.gate.expert_stride +
+                                      static_cast<int64_t>(f) * d.gate.row_bytes;
+                const uint8_t* urow = d.up.data + static_cast<int64_t>(e) * d.up.expert_stride +
+                                      static_cast<int64_t>(f) * d.up.row_bytes;
                 gv = warp_dot_mat_row(d.gate, grow, d.n_embd, xrow, lane);
                 uv = warp_dot_mat_row(d.up, urow, d.n_embd, xrow, lane);
             }
@@ -322,7 +335,17 @@ ExpertMatDev make_expert_dev(const ExpertMatLaunch& m, int64_t in_dim, int64_t r
     d.data = static_cast<const uint8_t*>(m.data);
     d.fmt = m.fmt;
     int elems = 0, bytes = 0;
-    tur_format_geometry(m.fmt, elems, bytes);
+    if (!tur_format_geometry(m.fmt, elems, bytes)) {
+        // Role not used by this launch mode (e.g. gate_up in split/ungated expert kernels): leave inert, never divide
+        // by a zero block geometry.
+        d.block_elems = 1;
+        d.block_bytes = 1;
+        d.element = false;
+        d.nblocks = 0;
+        d.row_bytes = 0;
+        d.expert_stride = 0;
+        return d;
+    }
     d.block_elems = elems;
     d.block_bytes = bytes;
     d.element = tur_format_is_element(m.fmt);
@@ -394,7 +417,18 @@ Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& a) {
     if (a.rows <= 0 || a.n_embd <= 0 || a.n_ff <= 0 || a.n_expert <= 0 || a.top_k <= 0) {
         return error("turing moe: invalid geometry");
     }
-    if (a.fused_gate_up) {
+    if (!a.gated) {
+        if (a.gate_up.data != nullptr || a.gate.data != nullptr) {
+            return error("turing moe: ungated experts must not carry gate/gate_up blobs");
+        }
+        if (a.gate_softcap != 0.0f) return error("turing moe: gate_softcap is invalid for ungated experts");
+        if (!tur_activation_ungated_supported(a.act)) {
+            return refused("turing moe: activation kind is gated-only and cannot run on ungated experts");
+        }
+        if (a.up.data == nullptr || !tur_format_is_supported(a.up.fmt)) {
+            return refused("turing moe: ungated up blob missing or unsupported format");
+        }
+    } else if (a.fused_gate_up) {
         if (a.gate_up.data == nullptr || !tur_format_is_supported(a.gate_up.fmt)) {
             return refused("turing moe: fused gate_up blob missing or unsupported format");
         }
@@ -412,11 +446,14 @@ Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& a) {
     d.top_k = a.top_k;
     d.rows = a.rows;
     d.fused = a.fused_gate_up;
+    d.gated = a.gated;
     d.gate_up = make_expert_dev(a.gate_up, a.n_embd, 2 * static_cast<int64_t>(a.n_ff));
     d.gate = make_expert_dev(a.gate, a.n_embd, a.n_ff);
     d.up = make_expert_dev(a.up, a.n_embd, a.n_ff);
     d.down = make_expert_dev(a.down, a.n_ff, a.n_embd);
-    if (a.fused_gate_up) {
+    if (!a.gated) {
+        if (d.up.expert_stride <= 0) return error("turing moe: ungated up expert stride unresolved");
+    } else if (a.fused_gate_up) {
         if (d.gate_up.expert_stride <= 0) return error("turing moe: fused gate_up expert stride unresolved");
     } else if (d.gate.expert_stride <= 0 || d.up.expert_stride <= 0) {
         return error("turing moe: split gate/up expert stride unresolved");

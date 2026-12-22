@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "../../common/cpu_bridge.hpp"
+#include <cuda_runtime_api.h>
 
 namespace basalt::backend::arch::turing {
 namespace {
@@ -71,6 +75,7 @@ struct FfnSpec {
     const float* norm_w = nullptr;
     float eps = 1e-6f;
     bool fused = false;
+    bool gated = true;                 // false: ungated up+down (single-input activation on up)
     const WeightPlan* gate_up = nullptr;
     const WeightPlan* gate = nullptr;
     const WeightPlan* up = nullptr;
@@ -100,6 +105,12 @@ Result run_ffn_spec(const FfnSpec& s, const float* x, float* out, const float* r
         return error("turing ffn: invalid rows/x/out/shape");
     }
     if (s.norm_w != nullptr && s.eps <= 0.0f) return error("turing ffn: norm_w requires eps > 0");
+    if (!s.gated) {
+        if (!tur_activation_ungated_supported(s.act)) {
+            return refused("turing ffn: ungated block requires ReLU2/GELU/GELUApprox/SiLU/Identity activation");
+        }
+        if (s.gate_softcap != 0.0f) return error("turing ffn: gate_softcap is invalid for an ungated block");
+    }
     const uint64_t need = ffn_spec_scratch_bytes(s, rows);
     if (scratch_base == nullptr || scratch_bytes < need) {
         return error("turing ffn: scratch too small (need " + std::to_string(need) + " bytes)");
@@ -131,7 +142,19 @@ Result run_ffn_spec(const FfnSpec& s, const float* x, float* out, const float* r
     }
 
     GemmLaunchArgs gg;
-    if (s.fused) {
+    if (!s.gated) {
+        if (s.up == nullptr) return error("turing ffn: ungated spec has no up weight");
+        Result r = fill_gemm_weight(*s.up, "ffn up", gg);
+        if (!r.ok()) return r;
+        gg.x = in;
+        gg.x_stride = s.n_embd;
+        gg.out = gate_buf;
+        gg.out_stride = s.n_ff;
+        gg.rows = rows;
+        gg.bias = s.up_bias;
+        r = launch_gemm(stream, gg);
+        if (!r.ok()) return r;
+    } else if (s.fused) {
         if (s.gate_up == nullptr) return error("turing ffn: fused spec has no gate_up weight");
         Result r = fill_gemm_weight(*s.gate_up, "ffn gate_up", gg);
         if (!r.ok()) return r;
@@ -187,13 +210,14 @@ Result run_ffn_spec(const FfnSpec& s, const float* x, float* out, const float* r
 
     ActivationLaunchArgs act;
     act.gate = gate_buf;
-    act.up = up_buf;
+    act.up = s.gated ? up_buf : gate_buf;
     act.out = gate_buf;
     act.count = static_cast<int64_t>(rows) * s.n_ff;
     act.act = s.act;
     act.clamp = s.clamp;
-    act.gate_softcap = s.gate_softcap;
+    act.gate_softcap = s.gated ? s.gate_softcap : 0.0f;
     act.up_softcap = s.up_softcap;
+    act.ungated = !s.gated;
     Result r = launch_activation(stream, act);
     if (!r.ok()) return r;
 
@@ -218,7 +242,9 @@ FfnSpec ffn_spec_from_plan(const FfnPlan& p) {
     s.n_ff = p.n_ff;
     s.norm_w = p.norm_w;
     s.eps = p.eps > 0.0f ? p.eps : 1e-6f;
-    s.fused = p.gate_up.data != nullptr && (p.gate.data == nullptr || p.up.data == nullptr);
+    s.gated = !(p.gate_up.data == nullptr && p.gate.data == nullptr && p.up.data != nullptr &&
+                tur_activation_ungated_supported(p.act));
+    s.fused = s.gated && p.gate_up.data != nullptr && (p.gate.data == nullptr || p.up.data == nullptr);
     s.gate_up = &p.gate_up;
     s.gate = &p.gate;
     s.up = &p.up;
@@ -326,6 +352,12 @@ struct MoeOffsets {
     int shared_ff = 0;
 };
 
+int moe_shared_n_ff(const MoePlan& p) {
+    if (!p.has_shared) return 0;
+    const int64_t ff = p.shared.gated ? p.shared.gate.rows : p.shared.up.rows;
+    return ff > 0 ? static_cast<int>(ff) : p.n_ff;
+}
+
 MoeOffsets moe_layout(const MoePlan& p, int rows) {
     MoeOffsets o;
     const uint64_t r = static_cast<uint64_t>(rows);
@@ -343,7 +375,7 @@ MoeOffsets moe_layout(const MoePlan& p, int rows) {
     off += tur_align(r * topk * 4);
     o.inter = off;
     off += tur_align(r * static_cast<uint64_t>(p.n_ff) * 4);
-    o.shared_ff = p.has_shared && p.shared.gate.rows > 0 ? static_cast<int>(p.shared.gate.rows) : 0;
+    o.shared_ff = moe_shared_n_ff(p);
     o.shared = off;
     if (o.shared_ff > 0) off += tur_align(r * static_cast<uint64_t>(o.shared_ff) * 4) * 2;
     o.total = off;
@@ -363,14 +395,118 @@ ExpertMatLaunch make_expert_mat(const WeightView& v, int64_t role_rows, int64_t 
     return m;
 }
 
-Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut* router_io, bool routing_precomputed,
-               const RouterOut* precomputed, ExpertTierHooks* tier, Scratch scratch, void* stream) {
+// Default host CPU expert fallback for host-backed / tier-managed MoE plans with no run_missed hook. Copies the
+// device activation/routing rows to host, runs the shared OpTable::cpu expert path over the host pack blobs, and adds
+// the routed contribution to the existing output (shared expert or zeros). Correctness fallback; no clamp/softcap.
+Result moe_cpu_fallback(Device& device, const MoePlan& p, const float* x, float* out, int rows, const int32_t* ids,
+                        const float* weights, bool prompt, void* stream) {
+    if (device.caps().device_index < 0) {
+        return error("turing moe: host-backed experts need a CUDA device for the default CPU fallback (or supply "
+                     "ExpertTierHooks::run_missed)");
+    }
+    if (p.swiglu_clamp != 0.0f || p.gate_softcap != 0.0f || p.up_softcap != 0.0f) {
+        return refused("turing moe: CPU fallback does not implement clamp/softcap on expert activations");
+    }
+    const ExpertLayerView& e = p.experts;
+    const bool gated = e.gated;
+    const bool fused = gated && e.gate_up.data != nullptr && (e.gate.data == nullptr || e.up.data == nullptr);
+    if (gated && e.gate_up.data == nullptr) {
+        if (e.gate.data == nullptr || e.up.data == nullptr) {
+            return error("turing moe: CPU fallback needs gate+up or gate_up expert blobs");
+        }
+        if (e.gate.fmt != e.up.fmt) {
+            return refused("turing moe: CPU fallback does not support mixed gate/up formats");
+        }
+    }
+    if (!gated && e.up.data == nullptr) return error("turing moe: CPU fallback needs ungated up blob");
+    if (e.down.data == nullptr) return error("turing moe: CPU fallback needs down blob");
+    const QuantFormat up_fmt = gated ? (fused ? e.gate_up.fmt : e.up.fmt) : e.up.fmt;
+    CpuExpertPlan cp;
+    cp.n_embd = e.n_embd > 0 ? e.n_embd : p.n_embd;
+    cp.n_ff = e.n_ff > 0 ? e.n_ff : p.n_ff;
+    cp.n_expert = e.n_expert > 0 ? e.n_expert : p.n_expert;
+    cp.gate_up_fmt = up_fmt;
+    cp.down_fmt = e.down.fmt;
+    cp.gated = gated;
+    if (gated && fused) {
+        cp.gate_up_weights = e.gate_up.data;
+        cp.gate_up_expert_stride = e.gate_up_expert_stride;
+    } else if (gated) {
+        cp.gate_weights = e.gate.data;
+        cp.up_weights = e.up.data;
+        cp.gate_expert_stride = e.gate_expert_stride;
+        cp.up_expert_stride = e.up_expert_stride;
+    } else {
+        cp.up_weights = e.up.data;
+        cp.up_expert_stride = e.up_expert_stride;
+    }
+    cp.down_weights = e.down.data;
+    cp.down_expert_stride = e.down_expert_stride;
+    cp.flags = static_cast<uint32_t>(p.act);
+    CpuBridge bridge;
+    Result br = CpuBridge::open(device, bridge);
+    if (!br.ok()) return br;
+
+    const int n_embd = cp.n_embd;
+    const int top_k = p.top_k;
+    const size_t io_elems = static_cast<size_t>(rows) * static_cast<size_t>(n_embd);
+    const size_t route_elems = static_cast<size_t>(rows) * static_cast<size_t>(top_k);
+    std::vector<float> hx(io_elems), hout(io_elems), hw(route_elems);
+    std::vector<int32_t> hid(route_elems);
+    std::vector<float> delta(io_elems, 0.0f);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    auto copy = [&](void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) -> Result {
+        const cudaError_t err = cudaMemcpyAsync(dst, src, bytes, kind, st);
+        if (err != cudaSuccess) {
+            return error(std::string("turing moe: CPU fallback cudaMemcpyAsync failed: ") +
+                         cudaGetErrorString(err));
+        }
+        return {};
+    };
+    Result cr = copy(hx.data(), x, io_elems * sizeof(float), cudaMemcpyDeviceToHost);
+    if (!cr.ok()) return cr;
+    cr = copy(hout.data(), out, io_elems * sizeof(float), cudaMemcpyDeviceToHost);
+    if (!cr.ok()) return cr;
+    cr = copy(hid.data(), ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    if (!cr.ok()) return cr;
+    if (weights != nullptr) {
+        cr = copy(hw.data(), weights, route_elems * sizeof(float), cudaMemcpyDeviceToHost);
+        if (!cr.ok()) return cr;
+    } else {
+        std::fill(hw.begin(), hw.end(), 1.0f);
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        return error("turing moe: CPU fallback stream sync failed");
+    }
+    CpuExpertArgs ca;
+    ca.plan = &cp;
+    ca.x = hx.data();
+    ca.out = delta.data();
+    ca.rows = rows;
+    ca.ids = hid.data();
+    ca.weights = hw.data();
+    ca.top_k = top_k;
+    ca.n_threads = 0;
+    Result rr = prompt ? bridge.prompt(ca) : bridge.decode(ca);
+    if (!rr.ok()) return rr;
+    for (size_t i = 0; i < io_elems; ++i) hout[i] += delta[i];
+    cr = copy(out, hout.data(), io_elems * sizeof(float), cudaMemcpyHostToDevice);
+    if (!cr.ok()) return cr;
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        return error("turing moe: CPU fallback H2D sync failed");
+    }
+    return {};
+}
+
+Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int rows, RouterOut* router_io,
+               bool routing_precomputed, const RouterOut* precomputed, bool prompt, ExpertTierHooks* tier,
+               Scratch scratch, void* stream) {
     if (x == nullptr || out == nullptr || rows <= 0) return error("turing moe: invalid x/out/rows");
     if (p.n_embd <= 0 || p.n_ff <= 0 || p.n_expert <= 0 || p.top_k <= 0) {
         return error("turing moe: invalid plan geometry");
     }
     if ((p.backend_tag & kMoePlanPrepared) == 0 && (p.experts.flags & kExpertLayerFlagDeviceResident) == 0) {
-        return error("turing moe: experts are not device-resident (run prepare_stage_plan first)");
+        return error("turing moe: experts are not prepared (run prepare_stage_plan first)");
     }
     const MoeOffsets off = moe_layout(p, rows);
     if (scratch.data == nullptr || scratch.bytes < off.total) {
@@ -384,8 +520,9 @@ Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut
     float* inter_buf = reinterpret_cast<float*>(base + off.inter);
     uint8_t* shared_base = base + off.shared;
 
-    if (tier != nullptr && tier->prepare_layer != nullptr) {
-        Result hr = tier->prepare_layer(tier->user, p.experts, Stream{stream});
+    ExpertTierHooks* hooks = tier != nullptr ? tier : p.tier;
+    if (hooks != nullptr && hooks->prepare_layer != nullptr) {
+        Result hr = hooks->prepare_layer(hooks->user, p.experts, Stream{stream});
         if (!hr.ok()) return hr;
     }
 
@@ -437,12 +574,13 @@ Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut
     if (p.has_shared) {
         FfnSpec spec;
         spec.n_embd = p.n_embd;
-        spec.n_ff = p.shared.gate.rows > 0 ? static_cast<int>(p.shared.gate.rows) : p.n_ff;
+        spec.n_ff = off.shared_ff > 0 ? off.shared_ff : p.n_ff;
+        spec.gated = p.shared.gated;
         spec.fused = false;
-        spec.gate = &p.shared.gate;
+        spec.gate = p.shared.gated ? &p.shared.gate : nullptr;
         spec.up = &p.shared.up;
         spec.down = &p.shared.down;
-        spec.gate_bias = p.shared.gate_bias;
+        spec.gate_bias = p.shared.gated ? p.shared.gate_bias : nullptr;
         spec.up_bias = p.shared.up_bias;
         spec.down_bias = p.shared.down_bias;
         spec.act = p.shared.act;
@@ -459,27 +597,33 @@ Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut
         if (!r.ok()) return r;
     }
 
-    if (tier != nullptr && tier->run_missed != nullptr) {
+    if (hooks != nullptr && hooks->run_missed != nullptr) {
         // Shared driver owns routed expert execution (CPU pool / peer / tiering): it adds the weighted routed
         // contribution into out (which already holds the shared expert or zeros).
-        Result hr = tier->run_missed(tier->user, p.experts, x, out, rows, ids, weights, p.top_k, Stream{stream});
+        Result hr = hooks->run_missed(hooks->user, p.experts, x, out, rows, ids, weights, p.top_k, Stream{stream});
         if (!hr.ok()) return hr;
         return {};
     }
 
     if ((p.experts.flags & kExpertLayerFlagDeviceResident) == 0) {
-        return error("turing moe: expert blobs are not device-resident");
+        // Host-backed / tier-managed plan without a run_missed hook: default CPU expert fallback over the host blobs.
+        return moe_cpu_fallback(device, p, x, out, rows, ids, weights, prompt, stream);
     }
-    for (int i = 0; i < 2; ++i) {
-        const WeightView* v = i == 0 ? &p.experts.gate_up : &p.experts.gate;
-        if (v->data != nullptr && !tur_format_is_supported(v->fmt)) {
-            return refused("turing moe: unsupported expert format");
+
+    if (p.experts.gated) {
+        for (int i = 0; i < 2; ++i) {
+            const WeightView* v = i == 0 ? &p.experts.gate_up : &p.experts.gate;
+            if (v->data != nullptr && !tur_format_is_supported(v->fmt)) {
+                return refused("turing moe: unsupported expert format");
+            }
         }
+    } else if (!tur_format_is_supported(p.experts.up.fmt)) {
+        return refused("turing moe: unsupported ungated expert up format");
     }
     if (!tur_format_is_supported(p.experts.down.fmt)) {
         return refused("turing moe: unsupported expert down format");
     }
-    const bool fused = p.experts.gate_up.data != nullptr &&
+    const bool fused = p.experts.gated && p.experts.gate_up.data != nullptr &&
                        (p.experts.gate.data == nullptr || p.experts.up.data == nullptr);
     MoeExpertLaunchArgs ea;
     ea.n_embd = p.experts.n_embd > 0 ? p.experts.n_embd : p.n_embd;
@@ -487,10 +631,14 @@ Result moe_run(const MoePlan& p, const float* x, float* out, int rows, RouterOut
     ea.n_expert = p.experts.n_expert > 0 ? p.experts.n_expert : p.n_expert;
     ea.top_k = p.top_k;
     ea.rows = rows;
+    ea.gated = p.experts.gated;
     ea.fused_gate_up = fused;
-    ea.gate_up = make_expert_mat(p.experts.gate_up, 2 * ea.n_ff, ea.n_embd, p.experts.gate_up_expert_stride);
-    ea.gate = make_expert_mat(p.experts.gate, ea.n_ff, ea.n_embd, 0);
-    ea.up = make_expert_mat(p.experts.up, ea.n_ff, ea.n_embd, 0);
+    if (p.experts.gated) {
+        ea.gate_up = make_expert_mat(p.experts.gate_up, 2 * ea.n_ff, ea.n_embd,
+                                     p.experts.gate_up_expert_stride);
+        ea.gate = make_expert_mat(p.experts.gate, ea.n_ff, ea.n_embd, p.experts.gate_expert_stride);
+    }
+    ea.up = make_expert_mat(p.experts.up, ea.n_ff, ea.n_embd, p.experts.up_expert_stride);
     ea.down = make_expert_mat(p.experts.down, ea.n_embd, ea.n_ff, p.experts.down_expert_stride);
     ea.act = p.act;
     ea.clamp = p.swiglu_clamp;
@@ -531,6 +679,50 @@ void mixer_partition(const MixerPlan& p, int rows, void* base, MixerLaunchArgs& 
     a.o_work = reinterpret_cast<float*>(ptr);
 }
 
+struct MambaDims {
+    int64_t inner = 0;
+    int64_t groups = 0;
+    int64_t state = 0;
+    int64_t dt_width = 0;
+    int64_t conv_dim = 0;
+    int64_t in_proj_width = 0;
+};
+
+bool mamba_dims_from_shape(const MixerShape& s, MambaDims& d, std::string& why) {
+    if (s.n_embd <= 0 || s.n_head <= 0 || s.head_dim <= 0 || s.inner_size <= 0 || s.state_size <= 0 ||
+        s.group_count <= 0) {
+        why = "Mamba shape n_embd/n_head/head_dim/inner_size/state_size/group_count not populated";
+        return false;
+    }
+    if (s.inner_size != s.n_head * s.head_dim) {
+        why = "Mamba inner_size must equal n_head * head_dim";
+        return false;
+    }
+    if (s.n_head % s.group_count != 0) {
+        why = "Mamba n_head must be divisible by group_count";
+        return false;
+    }
+    if (s.time_step_rank > 0 && s.time_step_rank != s.n_head) {
+        why = "Mamba-2 requires per-head dt (time_step_rank must equal n_head)";
+        return false;
+    }
+    if (s.conv_width < 1 || s.conv_width > 8) {
+        why = "Mamba conv_width must be in 1..8";
+        return false;
+    }
+    if (s.state_size > 256) {
+        why = "Mamba state_size > 256 unsupported by portable kernel";
+        return false;
+    }
+    d.inner = s.inner_size;
+    d.groups = s.group_count;
+    d.state = s.state_size;
+    d.dt_width = s.n_head;
+    d.conv_dim = d.inner + 2 * d.groups * d.state;
+    d.in_proj_width = d.inner + d.conv_dim + d.dt_width;
+    return true;
+}
+
 Result fill_mixer_weight(const WeightPlan& w, const char* what, const void*& data, QuantFormat& fmt, int64_t& rb,
                          int64_t& rows, int64_t& cols, const float*& scales) {
     Result r = weight_resident(w, what);
@@ -544,11 +736,103 @@ Result fill_mixer_weight(const WeightPlan& w, const char* what, const void*& dat
     return {};
 }
 
+Result build_mamba_mixer_args(const MixerPlan& p, const MixerArgs& args, MixerLaunchArgs& a) {
+    const MixerShape& s = p.shape;
+    MambaDims d;
+    std::string why;
+    if (!mamba_dims_from_shape(s, d, why)) return error(std::string("turing mixer: ") + why);
+    if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) {
+        return error("turing mixer: invalid rows/x/out");
+    }
+    if (p.dt_bias == nullptr || p.ssm_a == nullptr || p.ssm_d == nullptr) {
+        return error("turing mixer: Mamba dt_bias/ssm_a/ssm_d are null");
+    }
+    if (p.norm_eps <= 0.0f) return error("turing mixer: Mamba norm_eps must be > 0");
+    if ((p.flags & ~kMixerFlagNoDtClamp) != 0) return refused("turing mixer: unknown Mamba plan flags");
+    if (p.backend_tag != 0 && p.backend_tag != static_cast<uint32_t>(d.conv_dim)) {
+        return error("turing mixer: Mamba plan backend_tag does not match conv_dim (was prepare_mixer run?)");
+    }
+    a.shape = s;
+    a.group_count = static_cast<int>(d.groups);
+    a.dt_width = static_cast<int>(d.dt_width);
+    a.conv_dim = static_cast<int>(d.conv_dim);
+    a.in_proj_width = static_cast<int>(d.in_proj_width);
+    a.norm_eps = p.norm_eps;
+    a.flags = p.flags;
+    a.dt_bias = p.dt_bias;
+    a.ssm_a = p.ssm_a;
+    a.ssm_d = p.ssm_d;
+    a.conv_bias = p.conv_bias;
+    Result r = fill_mixer_weight(p.qkv, "mixer ssm_in", a.qkv_w, a.qkv_fmt, a.qkv_row_bytes, a.qkv_rows,
+                                 a.qkv_cols, a.qkv_scales);
+    if (!r.ok()) return r;
+    r = fill_mixer_weight(p.conv, "mixer conv1d", a.conv_w, a.conv_fmt, a.conv_row_bytes, a.conv_rows,
+                          a.conv_cols, a.conv_scales);
+    if (!r.ok()) return r;
+    r = fill_mixer_weight(p.out, "mixer ssm_out", a.out_w, a.out_fmt, a.out_row_bytes, a.out_rows, a.out_cols,
+                          a.out_scales);
+    if (!r.ok()) return r;
+    if (a.qkv_rows != d.in_proj_width || a.qkv_cols != s.n_embd || a.conv_rows != d.conv_dim ||
+        a.conv_cols != s.conv_width || a.out_rows != s.n_embd || a.out_cols != d.inner) {
+        return error("turing mixer: Mamba weight shape does not match MixerShape");
+    }
+    a.ssm_norm = p.ssm_norm;
+    a.norm_data = nullptr;
+    a.norm_fmt = QuantFormat::Unknown;
+    if (p.ssm_norm == nullptr) {
+        if (p.norm.data == nullptr) return error("turing mixer: Mamba ssm_norm is missing");
+        const void* ndata = nullptr;
+        QuantFormat nfmt = QuantFormat::Unknown;
+        int64_t nrb = 0, nrows = 0, ncols = 0;
+        const float* nscales = nullptr;
+        r = fill_mixer_weight(p.norm, "mixer ssm norm", ndata, nfmt, nrb, nrows, ncols, nscales);
+        if (!r.ok()) return r;
+        if (nfmt != QuantFormat::F32 && nfmt != QuantFormat::F16 && nfmt != QuantFormat::BF16) {
+            return refused("turing mixer: Mamba norm WeightPlan format must be F32/F16/BF16");
+        }
+        if (nrows * ncols != d.inner) {
+            return error("turing mixer: Mamba norm WeightPlan must contain inner_size values");
+        }
+        a.norm_data = ndata;
+        a.norm_fmt = nfmt;
+    }
+    void* state = args.state != nullptr ? args.state : p.state;
+    const int64_t state_bytes = p.state_bytes;
+    const int64_t need_state =
+        ((static_cast<int64_t>(s.conv_width) - 1) * d.conv_dim + s.n_head * s.head_dim * d.state) * 4;
+    if (state == nullptr || state_bytes < need_state) {
+        return refused("turing mixer: state buffer missing or smaller than " + std::to_string(need_state) +
+                       " bytes");
+    }
+    a.state = state;
+    a.state_bytes = state_bytes;
+    const uint64_t need = mixer_scratch_bytes(p, args.rows);
+    if (args.scratch.data == nullptr || args.scratch.bytes < need) {
+        return error("turing mixer: scratch too small (need " + std::to_string(need) + " bytes)");
+    }
+    uint8_t* ptr = static_cast<uint8_t*>(args.scratch.data);
+    const uint64_t rows_u = static_cast<uint64_t>(args.rows);
+    a.qkv_work = reinterpret_cast<float*>(ptr);
+    ptr += tur_align(rows_u * static_cast<uint64_t>(d.in_proj_width) * 4);
+    a.xbc_work = reinterpret_cast<float*>(ptr);
+    ptr += tur_align(rows_u * static_cast<uint64_t>(d.conv_dim) * 4);
+    a.y_work = reinterpret_cast<float*>(ptr);
+    a.x = args.x;
+    a.out = args.out;
+    a.rows = args.rows;
+    a.pos0 = args.pos0;
+    return {};
+}
+
 Result build_mixer_args(const MixerPlan& p, const MixerArgs& args, MixerLaunchArgs& a) {
     const MixerShape& s = p.shape;
+    if (s.kind == MixerKind::Mamba) return build_mamba_mixer_args(p, args, a);
+    if (s.kind != MixerKind::Gdn) {
+        return refused("turing mixer: only MixerKind::Gdn and MixerKind::Mamba are implemented");
+    }
     const int channels = mixer_channels(p);
     const int value_dim = s.n_head * s.head_dim;
-    if (s.kind != MixerKind::Gdn || s.n_embd <= 0 || s.head_dim <= 0 || s.n_head <= 0 || s.conv_width != 4) {
+    if (s.n_embd <= 0 || s.head_dim <= 0 || s.n_head <= 0 || s.conv_width != 4) {
         return error("turing mixer: invalid GDN shape");
     }
     if (args.rows <= 0 || args.x == nullptr || args.out == nullptr) {
@@ -579,6 +863,7 @@ Result build_mixer_args(const MixerPlan& p, const MixerArgs& args, MixerLaunchAr
     }
     a.dt_bias = p.dt_bias;
     a.a_log = p.a_log;
+    a.flags = p.flags;
     a.norm_w = p.norm_w;
     a.norm_data = nullptr;
     a.norm_fmt = QuantFormat::Unknown;
@@ -632,9 +917,17 @@ uint64_t moe_scratch_bytes(const MoePlan& plan, int rows) { return moe_layout(pl
 
 uint64_t mixer_scratch_bytes(const MixerPlan& plan, int rows) {
     const MixerShape& s = plan.shape;
+    const uint64_t r = static_cast<uint64_t>(rows);
+    if (s.kind == MixerKind::Mamba) {
+        MambaDims d;
+        std::string why;
+        if (!mamba_dims_from_shape(s, d, why)) return 0;
+        return tur_align(r * static_cast<uint64_t>(d.in_proj_width) * 4) +
+               tur_align(r * static_cast<uint64_t>(d.conv_dim) * 4) +
+               tur_align(r * static_cast<uint64_t>(d.inner) * 4);
+    }
     const int channels = mixer_channels(plan);
     const int value_dim = s.n_head * s.head_dim;
-    const uint64_t r = static_cast<uint64_t>(rows);
     return tur_align(r * channels * 4) + tur_align(r * value_dim * 4) + tur_align(r * s.n_head * 4) * 2 +
            tur_align(r * value_dim * 4);
 }
@@ -706,16 +999,16 @@ Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x
     return launch_router(stream.handle, ra);
 }
 
-Result moe_decode_op(Device& /*device*/, const MoePlan& plan, const MoeDecodeArgs& args) {
-    return moe_run(plan, args.x, args.out, args.rows, args.router_out, false, nullptr, args.tier, args.scratch,
-                   args.stream.handle);
+Result moe_decode_op(Device& device, const MoePlan& plan, const MoeDecodeArgs& args) {
+    return moe_run(device, plan, args.x, args.out, args.rows, args.router_out, false, nullptr, false, args.tier,
+                   args.scratch, args.stream.handle);
 }
 
-Result moe_prompt_op(Device& /*device*/, const MoePlan& plan, const MoePromptArgs& args) {
+Result moe_prompt_op(Device& device, const MoePlan& plan, const MoePromptArgs& args) {
     const bool precomputed = args.router_out != nullptr && args.router_out->ids != nullptr &&
                              args.router_out->weights != nullptr;
-    return moe_run(plan, args.x, args.out, args.rows, nullptr, precomputed, args.router_out, args.tier, args.scratch,
-                   args.stream.handle);
+    return moe_run(device, plan, args.x, args.out, args.rows, nullptr, precomputed, args.router_out, true,
+                   args.tier, args.scratch, args.stream.handle);
 }
 
 namespace {
@@ -826,6 +1119,7 @@ Result mixer_step_op(Device& /*device*/, const MixerPlan& plan, const MixerArgs&
     MixerLaunchArgs a;
     Result r = build_mixer_args(plan, args, a);
     if (!r.ok()) return r;
+    if (plan.shape.kind == MixerKind::Mamba) return launch_mamba_mixer(args.stream.handle, a);
     return launch_gdn_mixer(args.stream.handle, a);
 }
 
@@ -833,6 +1127,7 @@ Result mixer_chunk_op(Device& /*device*/, const MixerPlan& plan, const MixerArgs
     MixerLaunchArgs a;
     Result r = build_mixer_args(plan, args, a);
     if (!r.ok()) return r;
+    if (plan.shape.kind == MixerKind::Mamba) return launch_mamba_mixer(args.stream.handle, a);
     return launch_gdn_mixer(args.stream.handle, a);
 }
 
