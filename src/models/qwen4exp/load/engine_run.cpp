@@ -23,6 +23,20 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
+// INFERRUM-BEGIN: old-GPU Qwen4 capability/format/memory gate (model-owned extension planner)
+#if defined(BASALT_INFERRUM_OLDGPU)
+#include "basalt/backend/cuda/probe.hpp"
+#include "basalt/backend/device.hpp"
+#include "basalt/backend/ext.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "basalt/models/qwen4exp/oldgpu_plan.hpp"
+#include "basalt/platform/memory.hpp"
+#include <algorithm>
+#include <memory>
+#include <set>
+#include <sstream>
+#endif
+// INFERRUM-END
 
 namespace basalt::models::qwen4exp {
 
@@ -35,6 +49,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
+    basalt::core::ModelGeometry gm;
+    int64_t n_vocab = 0;       // the vocabulary: the embedding's rows
+    float model_eps = 1e-6f;   // attention/GDN RMS epsilon from the pack metadata
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -45,14 +62,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.native_shards = {o.model};
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
-            basalt::core::ModelGeometry gm;
-            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
-                const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
-                if (embd != nullptr && embd->shape.size() == 2) n_vocab = (int64_t) embd->shape[1];
+                if (const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
+                    embd != nullptr && embd->shape.size() == 2)
+                    n_vocab = (int64_t) embd->shape[1];
+                if (const auto* epsv = pack_meta.get("qwen4exp.attention.layer_norm_rms_epsilon")) model_eps = (float) epsv->num();
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
@@ -88,6 +105,189 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
+        // INFERRUM-BEGIN: old-GPU Qwen4 capability/format/memory gate
+#if defined(BASALT_INFERRUM_OLDGPU)
+        {
+            using QF = basalt::backend::QuantFormat;
+            oldgpu::PackSurvey survey;
+            survey.geo.n_layers = gm.n_layers;
+            survey.geo.n_embd = gm.n_embd;
+            survey.geo.n_head = gm.n_head;
+            survey.geo.n_head_kv = gm.n_head_kv;
+            survey.geo.head_dim = gm.head_dim;
+            survey.geo.n_rot = gm.n_rot;
+            survey.geo.n_expert = gm.n_expert;
+            survey.geo.n_expert_used = gm.n_expert_used;
+            survey.geo.n_ff = gm.n_ff;
+            survey.geo.shared_ff = gm.shared_ff > 0 ? gm.shared_ff : gm.n_ff;
+            survey.geo.n_vocab = n_vocab;
+            survey.geo.ssm_state_size = gm.ssm_state_size;
+            survey.geo.ssm_k_heads = gm.ssm_k_heads;
+            survey.geo.ssm_v_heads = gm.ssm_v_heads;
+            survey.geo.ssm_d_conv = gm.ssm_d_conv;
+            survey.geo.ssm_conv_channels = gm.ssm_conv_channels;
+            survey.geo.ssm_value_dim = gm.ssm_value_dim;
+            survey.geo.qsa_interval = gm.qsa_interval;
+            survey.geo.idx_q_heads = gm.idx_q_heads;
+            survey.geo.idx_key_dim = gm.idx_key_dim;
+            survey.geo.idx_top_k = gm.idx_top_k;
+            survey.geo.idx_block = gm.idx_block;
+            survey.geo.hc = gm.hc;
+            survey.geo.hc_lr = gm.hc_lr;
+            survey.geo.ple_dim = gm.ple_dim;
+            survey.geo.dense = dense_pack;
+            survey.geo.gdn_gate_silu = gm.gdn_gate_silu;
+            survey.geo.norm_topk = gm.norm_topk;
+            survey.geo.eps = model_eps;
+
+            auto section_bytes = [&](const char* name) -> uint64_t {
+                const basalt::core::ModelFile::Section* sec = model_file.find(name);
+                return sec != nullptr ? sec->bytes : 0;
+            };
+            survey.dense_bytes = section_bytes("dense");
+            survey.gguf_bytes = section_bytes("gguf");
+            survey.experts_bytes = section_bytes("experts");
+            survey.hc8_bytes = section_bytes("hc8");
+            survey.vision_bytes = section_bytes("vision/mmproj") + section_bytes("vision/text_vocab");
+            survey.has_dense_section = !srcs.dense.empty();
+            survey.has_hc8_section = !srcs.hc8.empty();
+            survey.has_vision_pack = !srcs.vision.empty();
+            survey.has_drafter_pack = !srcs.mtp_dense.empty() || !srcs.mtp_dense_index.empty() ||
+                                      !srcs.mtp_experts.empty() || !srcs.dflash2.empty() || !srcs.dmtp.empty();
+            survey.has_hc_fp8_section = model_file.meta().get("hc_fp8") != nullptr;
+            survey.hc_fmt = QF::BF16;
+            survey.router_fmt = QF::BF16;
+            survey.norm_fmt = QF::F32;
+            survey.dense_formats = {QF::BF16, QF::F16, QF::F32};
+
+            if (!srcs.experts_layout.empty()) {
+                std::vector<uint8_t> layout_bytes;
+                std::string lerr;
+                if (!basalt::core::read_range(srcs.experts_layout, layout_bytes, lerr))
+                    return fatal_start_error(o.model + ": experts.layout: " + lerr);
+                if (!oldgpu::parse_experts_layout(std::string(layout_bytes.begin(), layout_bytes.end()),
+                                                 survey.experts_layout, lerr))
+                    return fatal_start_error(o.model + ": " + lerr);
+                survey.expert_count = survey.experts_layout.expert_count();
+                uint64_t uniform_blob = 0;
+                if (survey.experts_layout.uniform(nullptr, nullptr, &uniform_blob)) survey.expert_blob_bytes = uniform_blob;
+            }
+
+            // dense index rows: a row with dst_bytes > 0 lives in the `dense` section (kind: 1/4 BF16, 2 F32,
+            // 3/5 F16); a row with dst_bytes == 0 is a native GGUF tensor served from the `gguf` section (its type
+            // comes from meta.tensors).  PLE table / token_embd / output are classified separately below.
+            std::set<std::string> dense_stored;
+            std::set<std::string> dense_native;
+            std::set<QF> dense_forms;
+            {
+                std::vector<uint8_t> index_bytes;
+                std::string ierr;
+                if (!model_file.read("dense.index", index_bytes, ierr))
+                    return fatal_start_error(o.model + ": dense.index: " + ierr);
+                std::istringstream lines(std::string(index_bytes.begin(), index_bytes.end()));
+                std::string line;
+                while (std::getline(lines, line)) {
+                    if (line.empty() || line[0] == '#') continue;
+                    std::istringstream fields(line);
+                    std::string name;
+                    int file_id = 0, kind = 0;
+                    uint64_t src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
+                    if (!(fields >> name >> file_id >> kind >> src_off >> src_bytes >> dst_off >> dst_bytes)) continue;
+                    (void) file_id;
+                    (void) src_off;
+                    (void) src_bytes;
+                    (void) dst_off;
+                    if (dst_bytes > 0) {
+                        dense_stored.insert(name);
+                        if (kind == 1 || kind == 4) dense_forms.insert(QF::BF16);
+                        else if (kind == 2) dense_forms.insert(QF::F32);
+                        else if (kind == 3 || kind == 5) dense_forms.insert(QF::F16);
+                    } else {
+                        dense_native.insert(name);
+                    }
+                }
+            }
+            if (!dense_forms.empty())
+                survey.dense_formats.assign(dense_forms.begin(), dense_forms.end());
+            if (const basalt::core::Json* tensors = model_file.meta().get("tensors");
+                tensors != nullptr && tensors->is_object()) {
+                for (const auto& [name, t] : tensors->members) {
+                    const basalt::core::Json* tid = t.get("type_id");
+                    if (tid == nullptr) continue;
+                    const QF fmt = basalt::backend::quant_format_from_type(static_cast<uint16_t>(tid->u64()));
+                    if (name == "per_layer_token_embd.weight") {
+                        survey.ple_table_fmt = fmt;
+                        const basalt::core::Json* bytes = t.get("bytes");
+                        survey.ple_table_bytes = bytes != nullptr ? bytes->u64() : 0;
+                        survey.has_ple_table = true;
+                        continue;
+                    }
+                    if (name == "token_embd.weight") {
+                        survey.embedding_fmt = fmt;
+                        continue;
+                    }
+                    if (name == "output.weight") {
+                        survey.head_fmt = fmt;
+                        continue;
+                    }
+                    if (name.find("_exps.") != std::string::npos) continue;
+                    if (dense_stored.count(name) != 0) continue;
+                    if (dense_native.count(name) == 0) continue;
+                    if (fmt != QF::Unknown) survey.gguf_formats.push_back(fmt);
+                }
+            }
+            survey.geo.has_ple = !dense_pack && survey.has_ple_table;
+
+            std::vector<std::unique_ptr<basalt::backend::Device>> opened_devices;
+            std::vector<oldgpu::DeviceSurvey> card_surveys;
+            for (const auto& card : o.gpus.cards) {
+                basalt::backend::Device* dev = card.backend_device;
+                if (dev == nullptr) {
+                    std::unique_ptr<basalt::backend::Device> opened;
+                    std::string why;
+                    const basalt::backend::Result r =
+                        basalt::backend::cuda::open_cuda_device(card.device, opened, &why);
+                    if (r.ok() && opened != nullptr) {
+                        dev = opened.get();
+                        opened_devices.push_back(std::move(opened));
+                    } else {
+                        basalt::log::warn("basalt generate", "old-GPU Qwen4 plan: CUDA%d backend device open failed: %s",
+                                          card.device, why.c_str());
+                    }
+                }
+                oldgpu::DeviceSurvey ds;
+                ds.device = dev;
+                ds.extension = dev != nullptr
+                                   ? basalt::backend::extension_for<backend_ext::Ops>(*dev, "qwen4exp", backend_ext::kVersion)
+                                   : nullptr;
+                ds.free_bytes = card.free;
+                card_surveys.push_back(ds);
+            }
+            oldgpu::PlanOptions popts;
+            popts.kv = o.kv.empty() ? "fp16" : o.kv;
+            popts.vision_requested = o.vision;
+            popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
+            const int default_reserve = a3b_pack ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib;
+            const uint64_t reserve_mib = static_cast<uint64_t>(
+                std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_given ? 0 : default_reserve));
+            popts.vram_reserve_bytes = reserve_mib << 20;
+            bool ram_known = false;
+            const uint64_t ram_budget = basalt::platform::ram_budget(&ram_known);
+            popts.host_ram_bytes = ram_known ? ram_budget : 0;
+            const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
+            if (!plan.supported) {
+                basalt::log::error("basalt generate", "%s", plan.reason.c_str());
+                return 2;
+            }
+            basalt::log::info("basalt generate", "%s", plan.reason.c_str());
+            basalt::log::error("basalt generate",
+                               "old-GPU Qwen4 execution is not wired yet: the capability/memory plan passed, but the "
+                               "model's old-GPU stage-loop dispatch through the qwen4exp extension ops is not "
+                               "implemented; refusing instead of running the upstream Blackwell kernel path");
+            return 2;
+        }
+#endif
+        // INFERRUM-END
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)

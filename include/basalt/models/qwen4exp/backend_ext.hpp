@@ -1,0 +1,584 @@
+// include/basalt/models/qwen4exp/backend_ext.hpp - Qwen4 old-GPU model extension ABI (v1).
+//
+// Qwen4-Exp (Qwen3.8-Flash-Next / Qwen4-35B-A3B) has its own engine and its own Blackwell-oriented CUDA
+// kernels (QSA sparse attention + indexer, hyper-connections, Qwen4's GDN convention, PLE, BF16/GGUF dense
+// projections).  The generic T0 stage table (include/basalt/backend/ops.hpp) cannot express those stages, and
+// the old-GPU builds of the upstream kernels are refusing stubs (see src/oldgpu/stubs/qwen4exp_*).  This
+// header is the model-owned extension contract an old-GPU backend implements so a Qwen4 engine can run on
+// Pascal through Ampere without calling any upstream Blackwell kernel.
+//
+// Split of responsibility with the generic T0 stages:
+//   * generic T0 stages reused by the Qwen4 old-GPU path:
+//       - CodecOps (support levels / form resolution for every weight format),
+//       - RouterOps (Qwen4 router: Softmax over n_expert, top_k, normalize = Geometry::norm_topk, no bias,
+//         no softcap; RouterPlan.route_flags = 0),
+//       - MoeOps (routed experts: gated SwiGLU, gate_up_fused or gate+up + down, mixed formats, ExpertTierHooks/
+//         CPU/RAM tier through MoePlan::tier or kExpertLayerFlagHostBacked),
+//       - CpuExpertOps (expert RAM/host tier when the backend runs missed experts on the CPU),
+//       - HeadOps / SampleOps (logits + sampling; the final RMSNorm can be folded into HeadPlan::norm_w/eps).
+//   * this extension owns the Qwen4-specific stages:
+//       - dense linear projections (BF16 or decoded GGUF/K-quant/IQ4_XS WeightPlans),
+//       - weighted RMSNorm, residual row add and partial NEOX rope,
+//       - hyper-connection read/write (include/basalt/models/qwen4exp/kernels/hc_fused.hpp,
+//         kernels/fused_gr.hpp, prefill/kernels_body_hc.inc),
+//       - Qwen4 GDN step/chunk (upstream convention: conv+SiLU on the whole qkv stream, L2 q/k norm, gate =
+//         softplus(alpha + dt_bias) * ssm_a, closing norm * sigmoid(z) [or silu when Geometry::gdn_gate_silu],
+//         state [S][v_heads][S] FP32 followed by conv history [C][conv_kernel-1] FP32),
+//       - QSA indexer append/select and sparse attention (F16 or INT8 KV pools only; NVFP4/K8V4/K8V5 are not
+//         part of v1),
+//       - PLE block (the host-side n-gram hash and gathered table rows stay in shared host code: kernels/ngram.cpp,
+//         PleTable; only the device block is an op),
+//       - gated shared expert (SwiGLU expert times sigmoid(w_gate . x), added to the routed output by add_rows).
+//
+// Lookup: backend::extension_for<backend_ext::Ops>(device, "qwen4exp", backend_ext::kVersion) once at plan time.
+// The table is a pure POD of function pointers (no CUDA/model headers).  A backend registers its table through
+// its ext_<arch> registry (src/models/qwen4exp/backend_ext.cpp mirrors src/models/qwen35/backend_ext.cpp).
+// Every op returns backend::Result; an op refused/unimplemented must return Status::Refuted/NotImplemented with a
+// clear message rather than silently substituting different math.  A null function pointer means "not
+// implemented"; the planner (oldgpu_plan.hpp) refuses the model before allocation unless every required op is
+// present and every required format/stage is supported.
+//
+// Numerical contract: the boundary rows are FP32, the weights are backend::WeightPlan resolved through the
+// backend's CodecOps (device_fmt Native or Decode).  Upstream Blackwell kernels mix BF16/FP16 fast paths with
+// FP32 accumulation, so an old-GPU implementation may differ in rounding; parity/KLD/identity gates must pass
+// before a plan is considered equivalent.  The planner records this as a general contract, not a per-op promise.
+//
+// Source references for the exact upstream semantics each struct documents:
+//   * decode layer operations: src/models/qwen4exp/decode/layer_ops.cpp (:gdn_layer, :moe_route, :moe_shared,
+//     :moe_finish, :moe_combine_parts), decode/layer_run.cpp (:qsa_layer), decode/layer.cpp (hc blocks).
+//   * prompt operations: src/models/qwen4exp/prefill/{layer.cpp,gdn.cpp,qsa.cpp,ple.cpp,projection.cpp,
+//     shared_expert.cpp,kernels_body_hc.inc}.
+//   * kernels/headers: include/basalt/models/qwen4exp/kernels/{qsa.hpp,qsa_select.hpp,qsa_decode_attn.hpp,
+//     qsa_prompt_attn.hpp,native_qsa_indexer.hpp,ple.hpp,shared_expert.hpp,hc_fused.hpp,fused_gr.hpp,
+//     fused_gdn.hpp,native_rope.hpp,rope.hpp}.
+//   * geometry: src/models/qwen4exp/meta.hpp, include/basalt/models/qwen4exp/shape.hpp,
+//     decode/layout.hpp (ModelGeometry).
+#pragma once
+
+#include "basalt/backend/result.hpp"
+#include "basalt/backend/types.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace basalt::backend {
+class Device;
+}
+
+namespace basalt::models::qwen4exp::backend_ext {
+
+/// Exact ABI version requested with backend::extension_for<Ops>().  Bump on any signature/layout/semantic change.
+inline constexpr uint32_t kVersion = 1;
+
+/// One bit per extension op; used by the planner's refusal diagnostics and by host tests.
+enum class OpBit : uint32_t {
+    Linear = 1u << 0,
+    RmsNorm = 1u << 1,
+    AddRows = 1u << 2,
+    Rope = 1u << 3,
+    HcRead = 1u << 4,
+    HcWrite = 1u << 5,
+    GdnStep = 1u << 6,
+    GdnChunk = 1u << 7,
+    QsaIndexAppend = 1u << 8,
+    QsaSelect = 1u << 9,
+    QsaDecodeAttn = 1u << 10,
+    QsaPromptAttn = 1u << 11,
+    PleBlock = 1u << 12,
+    SharedExpertGated = 1u << 13,
+};
+
+constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
+
+inline constexpr uint32_t kAllOps =
+    op_bit(OpBit::Linear) | op_bit(OpBit::RmsNorm) | op_bit(OpBit::AddRows) | op_bit(OpBit::Rope) |
+    op_bit(OpBit::HcRead) | op_bit(OpBit::HcWrite) | op_bit(OpBit::GdnStep) | op_bit(OpBit::GdnChunk) |
+    op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
+    op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated);
+
+/// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
+/// unknown bit/mask; `op_mask_names` renders a comma-separated list.
+const char* op_name(OpBit bit);
+void append_op_names(uint32_t mask, std::string& out);
+
+/// Geometry Qwen4 kernels are built for (source: ModelGeometry in decode/layout.hpp, shape.hpp, meta.hpp).
+/// The planner checks the pack's metadata against this before asking a backend to plan weights.
+struct Geometry {
+    int64_t n_layers = 0;
+    int64_t n_embd = 0;
+    int64_t n_head = 0;        ///< QSA query heads (16 for Qwen4-35B-A3B, 24 for Flash-Next)
+    int64_t n_head_kv = 0;     ///< QSA KV heads (2)
+    int64_t head_dim = 0;      ///< 256
+    int64_t n_rot = 0;         ///< partial NEOX rope dims (64 of 256; indexer uses the same 64 of idx_dim)
+    int64_t n_expert = 0;      ///< routed experts per layer (256 for Qwen4-35B-A3B); 0 = dense Qwen4
+    int64_t n_expert_used = 0; ///< router top-k (8 for Qwen4-35B-A3B)
+    int64_t n_ff = 0;          ///< routed / shared expert width (512)
+    int64_t shared_ff = 0;     ///< shared expert width (0: n_ff)
+    int64_t n_vocab = 0;
+    int64_t context_length = 0;
+    // GDN
+    int64_t ssm_state_size = 0;      ///< S (128)
+    int64_t ssm_k_heads = 0;         ///< key heads (16)
+    int64_t ssm_v_heads = 0;         ///< value heads (32 for A3B, 48 for Flash-Next)
+    int64_t ssm_d_conv = 0;          ///< conv kernel (4)
+    int64_t ssm_conv_channels = 0;   ///< 2*k_heads*S + v_heads*S (8192 for A3B)
+    int64_t ssm_value_dim = 0;       ///< v_heads*S (4096 for A3B)
+    // QSA
+    int64_t qsa_interval = 4;        ///< every qsa_interval-th layer is QSA (layer % interval == interval - 1)
+    int64_t idx_q_heads = 0;         ///< indexer query heads (4)
+    int64_t idx_key_dim = 0;         ///< indexer key width (128 for A3B)
+    int64_t idx_top_k = 0;           ///< indexer selection budget in cells (2048)
+    int64_t idx_block = 0;           ///< cells pooled per indexer block (4)
+    // hyper-connections
+    int64_t hc = 0;                  ///< streams (4)
+    int64_t hc_lr = 0;               ///< low rank (256 for A3B)
+    // PLE
+    int64_t ple_dim = 0;             ///< row width of the gathered n-gram table rows (128 for A3B)
+    bool has_ple = true;
+    bool dense = false;              ///< true: dense Qwen4 (no routed experts/PLE)
+    bool gdn_gate_silu = false;      ///< false: sigmoid(z) closing gate (Qwen4 default); true: silu(z)
+    bool norm_topk = true;           ///< router normalises the selected weights
+    float eps = 1e-6f;               ///< attention/GDN RMS epsilon (qwen4exp.attention.layer_norm_rms_epsilon)
+
+    int64_t hc_dim() const { return hc * n_embd; }
+    int64_t q_rows() const { return n_head * 2 * head_dim; }   // attn_q holds query + gate halves
+    int64_t kv_rows() const { return n_head_kv * head_dim; }
+    int64_t idx_q_rows() const { return idx_q_heads * idx_key_dim; }
+    int64_t idx_k_rows() const { return idx_key_dim; }
+    bool has_experts() const { return !dense && n_expert > 0; }
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Linear projection / glue ops
+// ---------------------------------------------------------------------------------------------------------------
+
+/// y[rows][out_rows] = x[rows][in_cols] * W^T, W = WeightPlan [out_rows][in_cols] on device.
+/// x and out are FP32 boundary rows.  The weight can be any device_fmt the backend's codec resolved (F32/F16/
+/// BF16 Native, or e.g. Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS Decode).  The op decodes/accumulates in FP32 (rounding may
+/// differ from upstream BF16/FP16 tensor-core fast paths; parity gate required).
+struct LinearPlan {
+    backend::WeightPlan weight;  ///< rows = out_rows, cols = in_cols
+    int in_cols = 0;
+    int out_rows = 0;
+};
+
+struct LinearArgs {
+    const float* x = nullptr;    ///< device [rows][in_cols] FP32
+    float* out = nullptr;        ///< device [rows][out_rows] FP32
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+/// out[r][c] = x[r][c] * rsqrt(mean_c x[r][c]^2 + eps) * gamma[c].
+/// Matches upstream native_qsa_rms_norm_weighted (kernels/native_qsa.hpp) and RMSNorm in prefill/projection.cpp.
+/// gamma is a device FP32 [cols] vector; x/out may alias only exactly (out == x).
+struct RmsNormArgs {
+    const float* x = nullptr;
+    const float* gamma = nullptr;
+    float* out = nullptr;
+    int rows = 0;
+    int cols = 0;
+    float eps = 0.0f;
+    backend::Stream stream;
+};
+
+/// acc[i] += src[i] for count elements (the residual add / adding the gated shared expert to the routed sum).
+struct AddRowsArgs {
+    const float* src = nullptr;
+    float* acc = nullptr;
+    int64_t count = 0;
+    backend::Stream stream;
+};
+
+/// Partial NEOX rope on q/k rows.  `x` is [rows][head_dim] FP32 in place (x may alias out); only the first
+/// `n_rot` dims rotate, with NEOX pairing pair (i, i + n_rot/2) (rope.hpp / rope.cu):
+///   out[i]        = a*cos - b*sin
+///   out[i+n_rot/2]= a*sin + b*cos
+/// `cos_tab`/`sin_tab` are device FP32 [max_pos][n_rot/2] built on the host in float64 with rope scaling folded
+/// in (rope_scaling.hpp); `pos_dev` is device int32 [rows] (capture-safe, never a host scalar).  M-RoPE 3-axis
+/// tables (vision) are outside v1: text positions are equal across all axes.
+struct RopeArgs {
+    float* x = nullptr;            ///< [rows][head_dim]
+    const int32_t* pos_dev = nullptr;  ///< [rows] device positions (cell indices)
+    const float* cos_tab = nullptr;    ///< [max_pos][n_rot/2]
+    const float* sin_tab = nullptr;    ///< [max_pos][n_rot/2]
+    int rows = 0;
+    int head_dim = 0;
+    int n_rot = 0;
+    backend::Stream stream;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hyper-connections (hc_fused.hpp, fused_gr.hpp, prefill/kernels_body_hc.inc)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Weights of one hyper-connection half (`hc_attn_*` or `hc_ffn_*`), all in the pack's dense section (BF16 in
+/// the compat-bf16 pack; hc8 copies may be used internally as an optimization but are not required).
+///   norm   [hc][n_embd] F32 (flat hc*n_embd)
+///   down   [hc_lr][hc*n_embd]
+///   up     [hc*n_embd][hc_lr]
+///   inject [hc][hc*n_embd]
+struct HcPlan {
+    backend::WeightPlan norm;
+    backend::WeightPlan down;
+    backend::WeightPlan up;
+    backend::WeightPlan inject;
+    int hc = 0;
+    int n_embd = 0;
+    int hc_lr = 0;
+    float eps = 0.0f;
+};
+
+/// One hyper-connection read for `rows` tokens (decode window rows or prompt chunk rows):
+///   when apply:  R'[t,c,d] = R[t,c,d] + bo_prev[t,d] * 2 * sigmoid(inj_prev[t,c] / hc)
+///   rs[t,c]     = rsqrt(mean_d R'[t,c,d]^2 + eps)
+///   xn[t,c,d]   = R'[t,c,d] * rs[t,c] * norm[c,d]
+///   lo[t,k]     = silu( (sum_{c,d} down[k,c,d] * xn[t,c,d]) / hc )                       k < hc_lr
+///   inject_out[t,c] = sum_{c',d} inject[c,c',d] * xn[t,c',d]                             (when inject_out)
+///   mixed[t,d]  = (1/hc) * sum_c xn[t,c,d] * sigmoid( sum_j up[c*n_embd + d, j] * lo[t,j] )
+/// R is updated in place to R' when apply (the caller then reads/writes the residual stack in place).
+/// All buffers are device FP32; `scratch` may hold any temporary the backend needs.
+struct HcReadArgs {
+    float* R = nullptr;              ///< device [rows][hc*n_embd] FP32 in/out (R' written when apply)
+    const float* bo_prev = nullptr;  ///< device [rows][n_embd] (previous half's block output), null when !apply
+    const float* inj_prev = nullptr; ///< device [rows][hc] (previous half's injection logits), null when !apply
+    bool apply = false;
+    float* mixed = nullptr;          ///< device [rows][n_embd] output
+    float* lo = nullptr;             ///< device [rows][hc_lr] output
+    float* rs = nullptr;             ///< device [rows][hc] output
+    float* inject_out = nullptr;     ///< optional device [rows][hc] output (null on the final mixer)
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+/// The explicit hyper-connection write (used where the read does not fold it):
+///   R[t,c,d] += bo[t,d] * 2 * sigmoid(inj[t,c] / hc).
+struct HcWriteArgs {
+    float* R = nullptr;             ///< device [rows][hc*n_embd] FP32 in/out
+    const float* bo = nullptr;      ///< device [rows][n_embd]
+    const float* inj = nullptr;     ///< device [rows][hc]
+    int rows = 0;
+    int hc = 0;
+    int n_embd = 0;
+    backend::Stream stream;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Qwen4 GDN (decode layer_ops.cpp :gdn_layer, prefill/gdn.cpp, fused_gdn.hpp, gdn_prompt.hpp)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// GDN weights.  Shapes (WeightPlan rows x cols):
+///   qkv   [C][n_embd]      C = 2*k_heads*S + v_heads*S       (GGUF Q5_K/Q8_0/... decode)
+///   gate  [v_heads*S][n_embd]  `attn_gate.weight` (z)        (GGUF Q8_0/... decode)
+///   out   [n_embd][v_heads*S]  `ssm_out.weight`
+///   alpha [v_heads][n_embd]    `ssm_alpha.weight` (BF16 in pack)
+///   beta  [v_heads][n_embd]    `ssm_beta.weight`
+///   conv  [C][ssm_d_conv] F32  `ssm_conv1d.weight`, row c taps oldest..newest (GGUF shape [4, C], ne0=4)
+///   norm_w device F32 [S]      `ssm_norm.weight`
+///   dt_bias device F32 [v_heads] `ssm_dt.bias`
+///   ssm_a device F32 [v_heads]   `ssm_a` (direct multiplier, NOT log)
+/// Schedule (per row t in order, same math for gdn_step (decode rows) and gdn_chunk (prompt rows); both must be
+/// capturable and process rows sequentially, advancing state):
+///   xq[t] = qkv @ x[t] (C), z[t] = gate @ x[t] (v_heads*S), alpha[t] = alpha @ x[t], beta_raw[t] = beta @ x[t]
+///   h[c] = silu(sum_{j=0}^{K-2} hist[c,j]*conv[c,j] + xq[t,c]*conv[c,K-1]); hist[c] shifts and appends xq[t,c]
+///   q = h[0 : k_heads*S] (k_heads heads of S); k = h[k_heads*S : 2*k_heads*S]; v = h[2*k_heads*S : C]
+///   q,k per-head L2 norm: head /= sqrt(sum_i head[i]^2 + eps)   (v is NOT normed)
+///   gate[t,h] = softplus(alpha[t,h] + dt_bias[h]) * ssm_a[h]; beta[t,h] = sigmoid(beta_raw[t,h])
+///   decay = exp(gate[t,h]); kh = h % k_heads
+///   delta[j] = (v[h,j] - decay * sum_i state[(i*v_heads + h)*S + j] * k[kh,i]) * beta[t,h]
+///   state[(i*v_heads + h)*S + j] = decay*state[...] + k[kh,i]*delta[j]
+///   o[h,j] = (sum_i state[(i*v_heads+h)*S+j] * q[kh,i]) / sqrt(S)
+///   y[h,j] = rms_norm(o head, S, eps) * norm_w[j] * (gate_silu ? silu(z[t,h*S+j]) : sigmoid(z[t,h*S+j]))
+///   out[t] = out_weight @ y (n_embd)
+/// State layout (device FP32): [S][v_heads][S] (index state[(i*v_heads+h)*S+j]) followed by conv history
+/// [C][K-1] row-major channel-major, oldest first (hist[c*(K-1) + j]).  state_bytes =
+/// (S*v_heads*S + C*(K-1))*4.  This matches the upstream Qwen4 gdn_recurrence/gdn_step_norm layout and the
+/// qwen35 dense extension's upstream state layout, with gate = direct ssm_a scale and sigmoid closing gate for
+/// Qwen4.
+struct GdnPlan {
+    backend::WeightPlan qkv;
+    backend::WeightPlan gate;
+    backend::WeightPlan out;
+    backend::WeightPlan alpha;
+    backend::WeightPlan beta;
+    backend::WeightPlan conv;
+    const float* norm_w = nullptr;
+    const float* dt_bias = nullptr;
+    const float* ssm_a = nullptr;
+    int n_embd = 0;
+    int conv_channels = 0;
+    int k_heads = 0;
+    int v_heads = 0;
+    int state_size = 0;
+    int conv_kernel = 0;
+    bool gate_silu = false;
+    float eps = 0.0f;
+};
+
+struct GdnArgs {
+    const float* x = nullptr;    ///< device [rows][n_embd] FP32 (already pre-normed by the caller)
+    float* out = nullptr;        ///< device [rows][n_embd] FP32 (residual is added by the caller's add_rows)
+    float* state = nullptr;      ///< device state region, layout above, in/out
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// QSA sparse attention + indexer (qsa.hpp, qsa_select.hpp, qsa_decode_attn.hpp, qsa_prompt_attn.hpp,
+// native_qsa_indexer.hpp, prefill/qsa.cpp, decode/layer_run.cpp :qsa_layer)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// QSA geometry (source: QsaShapes in kernels/qsa.hpp; Qwen4-35B-A3B: 16 heads / 2 KV / 256, n_rot 64,
+/// indexer 4 heads x 128 dims, block 4, top_k 2048, page_size 4).
+struct QsaShape {
+    int64_t n_head = 0;
+    int64_t n_head_kv = 0;
+    int64_t head_dim = 0;
+    int64_t n_rot = 0;
+    int64_t idx_n_head = 0;
+    int64_t idx_dim = 0;
+    int64_t idx_block = 0;
+    int64_t idx_top_k = 0;
+    int64_t page_size = 0;
+};
+
+/// Per-row step record, device int32 [rows][kQsaStepCount].  Same words as qsa.hpp::QsaStep.
+enum QsaStepWord : int { kQsaStepPos = 0, kQsaStepNKv = 1, kQsaStepNBid = 2, kQsaStepWidth = 3, kQsaStepCount = 4 };
+
+inline int64_t qsa_selection_width(int64_t n_kv, const QsaShape& s) {
+    const int64_t w = s.idx_top_k + s.idx_block - 1;
+    return n_kv < w ? n_kv : w;
+}
+
+/// Per-sequence indexer state for one QSA layer (device pointers; source QsaIndexerBuffers in qsa.hpp):
+///   tail  [idx_block - 1][idx_dim] F32 raw (unnormed/unrotated) keys of the incomplete block, slot pos%idx_block
+///   dead  [idx_dim] F32 spare key = rms_norm(raw cell 0) rotated at position 0
+///   pooled [max_cells/idx_block + 1][pooled_stride] F32 completed block keys then the spare at row n_bid
+///   block_pos [1] i32 scratch: completed block's first-cell position (used by the rotation)
+///   max_cells positive capacity.
+struct QsaIndexerBuffers {
+    float* tail = nullptr;
+    float* dead = nullptr;
+    float* pooled = nullptr;
+    int64_t pooled_stride = 0;
+    int32_t* block_pos = nullptr;
+    int64_t max_cells = 0;
+};
+
+/// Indexer key append + pooling (native_qsa_indexer_append_batch / native_qsa_indexer_append):
+///   raw_k is [rows][idx_dim] FP32, NEVER normed and NEVER rotated.
+///   rows i=0..rows-1 append at cell positions pos_base + pos_dev[i] (pos_dev null: row i is at pos_base + i);
+///   completing block b = pos / idx_block pools the block's mean raw key, RMS-norms it with idx_k_norm gamma
+///   (eps), and rotates it at the block's first cell position with the partial NEOX rope (cos/sin tables),
+///   writing pooled[b]; every append keeps dead/pooled[n_bid] as described in qsa.hpp.  This op is capturable
+///   when pos_dev is a device pointer (never bake a host scalar into a captured kernel).
+struct QsaIndexPlan {
+    QsaShape shape;
+    const float* idx_k_norm = nullptr;  ///< device F32 [idx_dim] `indexer.k_norm.weight`
+    float eps = 0.0f;
+};
+
+struct QsaIndexArgs {
+    const float* raw_k = nullptr;       ///< device [rows][idx_dim] FP32
+    const int32_t* pos_dev = nullptr;   ///< device [rows] absolute cell positions; null => pos_base + i
+    int32_t pos_base = 0;
+    const float* cos_tab = nullptr;     ///< device F32 [max_pos][n_rot/2]
+    const float* sin_tab = nullptr;
+    QsaIndexerBuffers buffers;
+    int rows = 0;
+    backend::Stream stream;
+};
+
+/// Block scores + top-k selection over complete indexer blocks plus the dead key for the tail (upstream
+/// qsa_block_scores + qsa_block_topk / topk_512).  Quiet rows have steps[r] = (pos, n_kv, n_bid, width).
+/// Output ids[r][0..width) are ASCENDING unique selected cells (ties by lowest cell index), identity over
+/// [0, n_kv) when n_kv <= width.  `cap` must be >= max over rows of width (qsa_selection_width(max_cells, s)).
+struct QsaSelectPlan {
+    QsaShape shape;
+};
+
+struct QsaSelectArgs {
+    const float* q_idx = nullptr;       ///< device [rows][idx_n_head][idx_dim] FP32 (normed + rotated)
+    const float* pooled = nullptr;      ///< device pooled block keys (row stride pooled_stride)
+    int64_t pooled_stride = 0;
+    const float* dead = nullptr;        ///< device [idx_dim] FP32
+    const int32_t* steps = nullptr;     ///< device [rows][kQsaStepCount]
+    const float* scores = nullptr;      ///< optional device [rows][max_blocks] scores output/scratch (null: internal)
+    int32_t* ids = nullptr;             ///< device [rows][cap] selection output
+    int64_t cap = 0;
+    int64_t max_blocks = 0;
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+/// QSA KV pool format and views.  v1 supports F16 and INT8 only (upstream NVFP4/K8V4/K8V5 pools are refused):
+///   F16:  k_pool/v_pool uint16 [page][n_head_kv][page_size][head_dim]
+///   INT8: k_q/v_q int8 same layout, k_scale/v_scale uint16 (fp16) [page][n_head_kv][page_size][head_dim/64]
+/// Page mapping: logical cell t, KV head h lives in physical page page_table[t / page_size] at
+/// (page * n_head_kv + h) * page_size + (t % page_size).  See kernels/qsa.hpp and qsa_decode_attn.hpp.
+enum class QsaKvMode : uint8_t { F16 = 0, INT8 = 1 };
+
+struct QsaKvPools {
+    QsaKvMode mode = QsaKvMode::F16;
+    const uint16_t* k_pool = nullptr;   ///< F16: [page][kv][page_size][head_dim]
+    const uint16_t* v_pool = nullptr;
+    const int8_t* k_q = nullptr;        ///< INT8 codes, same layout
+    const int8_t* v_q = nullptr;
+    const uint16_t* k_scale = nullptr;  ///< INT8: fp16 scales [page][kv][page_size][head_dim/64]
+    const uint16_t* v_scale = nullptr;
+    const int32_t* page_table = nullptr;///< device i32 logical page -> physical page
+};
+
+/// QSA attention plan.  `gated_output` = true when q_full carries the per-head gate half (Qwen4 always has the
+/// gate in attn_q's second half; attention output is attn * sigmoid(gate) before attn_output projection).
+struct QsaAttnPlan {
+    QsaShape shape;
+    QsaKvMode kv_mode = QsaKvMode::F16;
+    bool gated_output = true;
+    float eps = 0.0f;
+};
+
+/// QSA attention call.  The model produces q/q_full (normed + rotated), new_k/new_v (normed + rotated), indexer
+/// selection ids/steps and passes the layer's pools; the op appends new_k/new_v at each row's step pos into the
+/// paged pool (updating pools), then runs sparse attention over the selected cells:
+///   * qsa_decode_attn: rows are decode/verify rows (one or a window), each with its own selection ids[r]
+///     (qsa_decode_attn_batch contract).
+///   * qsa_prompt_attn: rows are a prompt chunk (causal/block-causal selection per row built by the model's
+///     selection steps; qsa_prompt_attn contract).  May use any internal tiling; not required to be bitwise equal
+///     to the decode kernel (upstream prompt attention is not bitwise equal either; parity gate required).
+/// Attn output is device FP32 [rows][n_head][head_dim] raw; `attn_gated` optional [rows][n_head][head_dim] FP32
+/// receives attn * sigmoid(gate half of q_full) (same math as native_qsa_gate_apply).  q_full [rows][n_head]
+/// [2*head_dim], the second half per head is the gate.  new_k/new_v [rows][n_head_kv][head_dim] FP32 (already
+/// normed/rotated; appended as F16 or INT8 per pool format using the upstream quantization convention).
+struct QsaAttnArgs {
+    const float* q = nullptr;           ///< device [rows][n_head][head_dim] FP32 (query half, normed+rotated)
+    const float* q_full = nullptr;      ///< optional device [rows][n_head][2*head_dim] (for gate; null if ungated)
+    const float* new_k = nullptr;       ///< device [rows][n_head_kv][head_dim] FP32
+    const float* new_v = nullptr;
+    QsaKvPools pools;
+    const int32_t* ids = nullptr;       ///< device [rows][cap]
+    const int32_t* steps = nullptr;     ///< device [rows][kQsaStepCount]
+    int64_t cap = 0;
+    float* attn = nullptr;              ///< device [rows][n_head][head_dim] FP32 raw attention output
+    float* attn_gated = nullptr;        ///< optional device same shape, gated output
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// PLE (per-layer embeddings; kernels/ple.hpp, prefill/ple.cpp, decode/native_dense.cpp; host gather ngram.cpp)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// PLE layer weights (one layer, `blk.1.*`).  Shapes:
+///   key    [hc*n_embd][n_embd]   `ple_key.weight` (BF16 in compat pack; native GGUF key types also allowed)
+///   value  [n_embd][n_embd]      `ple_value.weight` (BF16)
+///   conv   [hc*n_embd][conv_kernel] F16 `ple_conv1d.weight`, GGML layout flat index k + conv_kernel*c
+///   norm_key/query/conv device F32 [hc*n_embd] (grouped norm gammas; see ple.hpp)
+///   hc, n_embd, conv_kernel: geometry.
+/// The op processes `rows` tokens sequentially, updating `hist_rows` in place (row-fastest normalized history:
+/// NG_HIST = conv_kernel - 1 rows per channel, layout hist[channel*NG_HIST + row], oldest first — see ple.hpp).
+/// For each token: emb = gathered n-gram rows [n_embd] FP32 (host-side PleTable read, passed in), hidden = R
+/// [hc*n_embd] FP32 residual stack of that token:
+///   key = grouped_norm(key @ emb), query = grouped_norm(hidden), value = value @ emb
+///   s[c] = sum_d key[c,d]*query[c,d] / sqrt(n_embd); gate[c] = sigmoid(sign(s)*sqrt(max(|s|,1e-6)))
+///   gated[c,d] = value[d] * gate[c]; normalized = grouped_norm(gated); conv = causal conv on normalized history;
+///   R' = hidden + gated + silu(conv); history advances with normalized.
+/// Exact grouped-norm/gamma layout is the upstream one (kernels/ple.hpp); see also native_ple_postops.cu.
+struct PlePlan {
+    backend::WeightPlan key;
+    backend::WeightPlan value;
+    backend::WeightPlan conv;
+    const float* norm_key = nullptr;
+    const float* norm_query = nullptr;
+    const float* norm_conv = nullptr;
+    int hc = 0;
+    int n_embd = 0;
+    int conv_kernel = 0;
+};
+
+struct PleArgs {
+    const float* emb = nullptr;      ///< device [rows][n_embd] FP32 gathered rows (host table lookup)
+    float* R = nullptr;              ///< device [rows][hc*n_embd] FP32 residual stack in/out
+    float* hist_rows = nullptr;      ///< device [hc*n_embd][conv_kernel-1] FP32 row-fastest, in/out
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gated shared expert (kernels/shared_expert.hpp, prefill/shared_expert.cpp, layer_ops.cpp :moe_shared)
+// ---------------------------------------------------------------------------------------------------------------
+
+///   h = silu(gate @ x) * (up @ x)      gate/up [n_ff][n_embd]
+///   y = down @ h                       down [n_embd][n_ff]
+///   g = sigmoid(gate_vec . x)          gate_vec [1][n_embd] (pack `ffn_gate_inp_shexp.weight`, BF16)
+///   out = y * g                        (rows FP32).  Upstream adds out PLAIN to the routed expert sum.
+struct SharedExpertGatedPlan {
+    backend::WeightPlan gate;
+    backend::WeightPlan up;
+    backend::WeightPlan down;
+    backend::WeightPlan gate_vec;
+    int n_embd = 0;
+    int n_ff = 0;
+};
+
+struct SharedExpertGatedArgs {
+    const float* x = nullptr;    ///< device [rows][n_embd] FP32
+    float* out = nullptr;        ///< device [rows][n_embd] FP32
+    int rows = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// The extension table
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Versioned Qwen4 extension ops.  Every function pointer is nullable (null = not implemented).  All ops take the
+/// per-device backend::Device& first (matching the dense qwen35 extension ABI) and return backend::Result;
+/// refusals must name the op and reason.  Calls enqueue on args.stream only; when called inside stream capture
+/// they must make no allocation, no host synchronization and no host readback.
+struct Ops {
+    backend::Result (*linear)(backend::Device& device, const LinearPlan& plan, const LinearArgs& args) = nullptr;
+    backend::Result (*rms_norm)(backend::Device& device, const RmsNormArgs& args) = nullptr;
+    backend::Result (*add_rows)(backend::Device& device, const AddRowsArgs& args) = nullptr;
+    backend::Result (*rope)(backend::Device& device, const RopeArgs& args) = nullptr;
+    backend::Result (*hc_read)(backend::Device& device, const HcPlan& plan, const HcReadArgs& args) = nullptr;
+    backend::Result (*hc_write)(backend::Device& device, const HcWriteArgs& args) = nullptr;
+    backend::Result (*gdn_step)(backend::Device& device, const GdnPlan& plan, const GdnArgs& args) = nullptr;
+    backend::Result (*gdn_chunk)(backend::Device& device, const GdnPlan& plan, const GdnArgs& args) = nullptr;
+    backend::Result (*qsa_index_append)(backend::Device& device, const QsaIndexPlan& plan,
+                                        const QsaIndexArgs& args) = nullptr;
+    backend::Result (*qsa_select)(backend::Device& device, const QsaSelectPlan& plan, const QsaSelectArgs& args) = nullptr;
+    backend::Result (*qsa_decode_attn)(backend::Device& device, const QsaAttnPlan& plan,
+                                       const QsaAttnArgs& args) = nullptr;
+    backend::Result (*qsa_prompt_attn)(backend::Device& device, const QsaAttnPlan& plan,
+                                       const QsaAttnArgs& args) = nullptr;
+    backend::Result (*ple_block)(backend::Device& device, const PlePlan& plan, const PleArgs& args) = nullptr;
+    backend::Result (*shared_expert_gated)(backend::Device& device, const SharedExpertGatedPlan& plan,
+                                           const SharedExpertGatedArgs& args) = nullptr;
+};
+
+/// Bitmask of non-null function pointers in `ops` (null ops -> 0).
+uint32_t implemented_ops(const Ops* ops);
+
+/// Extension ops a text-only Qwen4 pack needs (PleBlock is omitted when !geometry.has_ple; SharedExpertGated is
+/// omitted for a dense pack).  Every other op is required for both prompt and decode.
+uint32_t required_ops(const Geometry& geometry);
+
+/// Registers this model's extension table with every old-GPU backend registry compiled into this build (legacy:
+/// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
+/// an upstream profile returns NotImplemented without side effects.  This v1 table has no implemented ops yet:
+/// the function returns NotImplemented and registers nothing rather than advertising an unusable table.
+backend::Result register_extensions();
+
+/// The model-owned extension table pointer (currently all-null; implemented ops are added here as backends are
+/// ported).  Exposed for tests and future registration without constructing a Device.
+const Ops* extension_ops();
+
+}  // namespace basalt::models::qwen4exp::backend_ext

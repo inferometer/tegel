@@ -20,6 +20,9 @@ target_link_libraries(model PUBLIC artifact warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
+  # INFERRUM-BEGIN: old-GPU Qwen4 extension table + host capability/format/memory planner
+  src/models/qwen4exp/backend_ext.cpp src/models/qwen4exp/oldgpu_plan.cpp
+  # INFERRUM-END
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
@@ -70,6 +73,11 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
+# INFERRUM-BEGIN: qwen4exp old-GPU extension registration/planner links the old-GPU backend registries
+if(BASALT_INFERRUM_OLDGPU)
+  inferrum_link_backends(model_qwen4exp)
+endif()
+# INFERRUM-END
 find_program(_qwen4exp_cuobjdump NAMES cuobjdump
   HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
 if(_qwen4exp_cuobjdump)
@@ -170,6 +178,15 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
+  # old-GPU Qwen4 extension ABI + host planner: missing-op/stage/format/KV refusals and memory split math (host only)
+  add_executable(qwen4exp_oldgpu_plan_test tests/models/qwen4exp/oldgpu_plan_test.cpp
+    src/models/qwen4exp/oldgpu_plan.cpp src/models/qwen4exp/backend_ext.cpp)
+  target_include_directories(qwen4exp_oldgpu_plan_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend)
+  target_link_libraries(qwen4exp_oldgpu_plan_test PRIVATE basalt_backend_common warnings)
+  list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_plan_test)
+  basalt_cpu_test(NAME qwen4exp_oldgpu_plan_test COMMAND qwen4exp_oldgpu_plan_test)
 
   # which card holds each int8 projection (meta.dense_i8) and where in its block (host only)
   add_executable(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)
