@@ -119,7 +119,11 @@ IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tek
 # GGUFs of these architectures name the pixtral split `tekken` (the source tokenizer.json has the pixtral regex);
 # normalize that label so the pack's tokenizer.json names the split it was built with.
 ARCH_PRE_ALIASES = {"nemotron_h_moe": {"tekken": "pixtral"}, "nemotron_h": {"tekken": "pixtral"},
-                    "nemotronh": {"tekken": "pixtral"}}
+                    "nemotronh": {"tekken": "pixtral"},
+                    # llama.cpp labels Muse Glimmer's GPT4O split `llama4`; the engine's split is `museglimmer`
+                    "muse-glimmer": {"llama4": "museglimmer", "gpt-4o": "museglimmer"},
+                    "muse_glimmer": {"llama4": "museglimmer", "gpt-4o": "museglimmer"},
+                    "museglimmer": {"llama4": "museglimmer", "gpt-4o": "museglimmer"}}
 
 
 def pre_name(md: dict) -> str:
