@@ -1,7 +1,7 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
-// INFERRUM-BEGIN: qwen35 dense extension header (T5 follow-up)
+// INFERRUM-BEGIN: qwen35 dense extension header (T5 follow-up; v2 convention-declared dense extension ABI)
 #include "basalt/models/qwen35/backend_ext.hpp"
 // INFERRUM-END
 #include "basalt/core/alloc_granule.hpp"
@@ -250,16 +250,20 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     {
         const auto mode = dense::backend_detail::backend_mode_from_env();
         if (mode != dense::backend_detail::BackendMode::Off) {
-            // Register the model-owned qwen35 dense extension table (GDN/glue ops v1) in every compiled old-GPU
-            // backend registry before plans are built.  In auto mode a registration failure falls back upstream.
+            // Register the model-owned qwen35 dense extension table (GDN/glue ops v2 + convention declaration) in
+            // every compiled old-GPU backend registry before plans are built.  Registration is process-lifetime and
+            // idempotent (the table is static model data; unloading a model does not invalidate it).  In auto mode a
+            // registration failure makes the plan builder refuse the backend path cleanly and the loader uses the
+            // upstream dense kernels; force mode fails the start with that reason.
             const backend::Result reg = backend_ext::register_extensions();
             if (!reg.ok()) {
                 if (mode == dense::backend_detail::BackendMode::Force) {
                     err = "qwen35: " + reg.message;
                     return false;
                 }
-                basalt::log::info("basalt qwen35", "qwen35 dense extension registration unavailable (%s); backend auto will fall back",
-                                  reg.message.c_str());
+                basalt::log::info("basalt qwen35",
+                                  "qwen35 dense extension registration unavailable (%s); the backend stage-op path "
+                                  "will not be used (upstream dense kernels)", reg.message.c_str());
             }
             if (req.gpus.cards.size() != 1) {
                 if (mode == dense::backend_detail::BackendMode::Force) {

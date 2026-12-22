@@ -1,6 +1,6 @@
 // include/basalt/models/qwen35/backend_ext.hpp - model-owned qwen35 dense extension (T5 follow-up).
 //
-// The shared dense stack (`basalt/dense/**`) looks up `dense::backend_ext::Ops` v1 under the architecture string from
+// The shared dense stack (`basalt/dense/**`) looks up `dense::backend_ext::Ops` v2 under the architecture string from
 // `dense::Options::arch` ("qwen35" / "qwen35moe").  This header declares the qwen35 table registration and the host
 // scalar reference used by parity tests.  Implementation:
 //   * src/models/qwen35/backend_ext.cpp        - registration via the per-arch ext_* registries + host reference
@@ -14,7 +14,8 @@
 
 namespace basalt::models::qwen35::backend_ext {
 
-/// Registers the qwen35 dense extension table (dense::backend_ext::Ops version 1) with every old-GPU backend registry
+/// Registers the qwen35 dense extension table (dense::backend_ext::Ops version 2; declares qwen35 GDN conventions)
+/// with every old-GPU backend registry
 /// compiled into this build (legacy: ampere/turing/pascal/volta; modern: ampere/turing).  Idempotent; call from the
 /// qwen35 loader / model init before plan construction.  In the upstream profile (no old-GPU registries) returns
 /// NotImplemented without side effects.  The same table is registered for "qwen35" and "qwen35moe" (the routed-expert

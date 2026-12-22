@@ -445,6 +445,20 @@ bool Model::ensure_chunk(std::string& err) {
         err = o.arch + ": the prompt workspaces do not fit their arena";
         return false;
     }
+    // Backend scratch spans are reported by computed sizes (backend_run.hpp), so assert here that the reused arena
+    // members form the contiguous T4-layout regions those sizes describe.
+    if (gg.gdn_layers() && !backend_detail::mixer_scratch_contiguous(gg, T, b.qkv, b.z, b.gate, b.beta, b.y)) {
+        err = o.arch + ": prompt scratch GDN mixer region is not contiguous in T4 layout order";
+        return false;
+    }
+    if (gg.attn_layers() && !backend_detail::attention_scratch_contiguous(gg, (int) T, b.qfull, b.k, b.v, b.qo)) {
+        err = o.arch + ": prompt scratch attention region is not contiguous in T4 layout order";
+        return false;
+    }
+    if (!backend_detail::ffn_scratch_contiguous(gg, (int) T, b.g, b.u)) {
+        err = o.arch + ": prompt scratch FFN region is not contiguous in T4 layout order";
+        return false;
+    }
     prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = o.arch + ": preparing the prompt kernels failed";
@@ -640,11 +654,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     // INFERRUM-BEGIN: backend stage-op plan selection (T5)
     {
         const backend_detail::BackendMode mode = backend_detail::backend_mode_from_env();
-        Options build_options = o;
-        if (mode == backend_detail::BackendMode::Force) build_options.backend_allow_generic_mixer = true;
         const bool want_backend = mode != backend_detail::BackendMode::Off && !o.backend_devices.empty();
         if (want_backend) {
-            backend::Device* dev = backend_detail::select_device(build_options, m->dev);
+            backend::Device* dev = backend_detail::select_device(o, m->dev);
             if (dev == nullptr) {
                 const std::string why = "no backend Device attached for CUDA" + std::to_string(m->dev);
                 if (mode == backend_detail::BackendMode::Force) {
@@ -655,17 +667,23 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             } else {
                 auto plans = std::make_unique<backend_detail::ModelPlans>();
                 std::string why;
-                backend::Result r = backend_detail::build_model_plans(g, w, build_options, *dev, *plans, &why);
+                backend::Result r = backend_detail::build_model_plans(g, w, o, *dev, *plans, &why);
                 if (r.ok()) {
                     for (const std::string& warn : plans->warnings)
                         basalt::log::warn("basalt dense", "%s: backend stage ops: %s", o.arch.c_str(), warn.c_str());
                     std::string summary = plans->device_summary.empty() ? std::string() : ("; " + plans->device_summary);
+                    const char* gdn_note = backend_detail::gdn_layer_count(g) == 0
+                                               ? ", no GDN layers"
+                                               : (plans->ext_gdn ? ", dense extension GDN" : ", GDN unavailable");
                     basalt::log::info("basalt dense",
                                       "%s: backend stage ops active on %s (%d layers%s%s%s); decode windows/prompts/head/sample "
                                       "use the backend OpTable",
-                                      o.arch.c_str(), dev->backend_name(), g.n_layers,
-                                      plans->ext_gdn ? ", dense extension GDN" : ", generic mixer GDN",
+                                      o.arch.c_str(), dev->backend_name(), g.n_layers, gdn_note,
                                       plans->multi_device_homogeneous ? "" : ", mixed-arch cards", summary.c_str());
+                    if (backend_detail::gdn_layer_count(g) > 0 && !plans->ext_gdn) {
+                        err = o.arch + ": internal error: active backend plan has GDN layers without extension dispatch";
+                        return nullptr;
+                    }
                     m->backend = std::move(plans);
                 } else {
                     if (mode == backend_detail::BackendMode::Force) {
@@ -819,6 +837,21 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": the decode scratch does not fit its arena";
         return nullptr;
     }
+    // Backend scratch spans are reported by computed sizes (backend_run.hpp), so assert the reused window members
+    // are contiguous in the exact T4 layout order those sizes describe.
+    if (g.attn_layers() > 0 && !backend_detail::attention_scratch_contiguous(g, m->rows, b.qfull, b.k, b.v, b.qo)) {
+        err = o.arch + ": decode scratch attention region is not contiguous in T4 layout order";
+        return nullptr;
+    }
+    if (!backend_detail::ffn_scratch_contiguous(g, m->rows, b.g, b.u)) {
+        err = o.arch + ": decode scratch FFN region is not contiguous in T4 layout order";
+        return nullptr;
+    }
+    if (g.gdn_layers() > 0 && (b.mixer_scratch == nullptr ||
+                               backend_detail::plan_mixer_scratch_bytes(g, static_cast<uint64_t>(m->rows)) == 0)) {
+        err = o.arch + ": decode scratch GDN mixer region is missing";
+        return nullptr;
+    }
     // rows past a window's last stay finite: they are quantized with it
     if (cudaMemset(b.x, 0, a.mark()) != cudaSuccess) {   // b.x is the arena's first buffer
         err = o.arch + ": clearing the decode scratch failed";
@@ -863,7 +896,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->kv8.ks = (uint16_t*) (m->kv8.v + cells);
         m->kv8.vs = m->kv8.ks + cells / 64;
     }
-    if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
+    // The migrated backend path reads the dense `w` weights/forms directly; skip the upstream-path Q8/NVFP4 plane
+    // copies (drafting/MoE that would trigger them is refused by backend compatibility anyway).
+    if (!m->backend_active() && (!decode_drafter(*m, err) || !decode_planes(*m, err))) return nullptr;
     if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = o.arch + ": readying the products failed";
         return nullptr;

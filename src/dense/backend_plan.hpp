@@ -41,8 +41,10 @@ namespace basalt::dense::backend_detail {
 inline constexpr uint32_t kWeightFlagDeviceResident = 1u << 16;
 
 /// Environment switch: INFERRUM_DENSE_BACKEND=off|0 disables the migrated path; =force|on|1 requires it (fails the
-/// start with the refusal reason instead of falling back, and allows the generic T4 mixer for a model whose GDN
-/// conventions differ so the mismatch can be exercised); default "auto" selects it when the plan builds cleanly.
+/// start with the refusal reason instead of falling back); default "auto" selects it when the plan builds cleanly.
+/// force NEVER permits the generic T4 mixer for upstream-convention GDN: a qwen35 GDN model requires a registered
+/// extension declaring the model's conventions in both force and auto mode (Options::backend_allow_generic_mixer is
+/// kept only as a legacy field and is ignored).
 enum class BackendMode : uint8_t { Auto = 0, Off, Force };
 
 inline BackendMode backend_mode_from_env(const char* value) {
@@ -90,7 +92,10 @@ inline Compatibility check_backend_compatibility(const Geometry& g, const Option
     if (o.spec > 1) fail("speculative/verify windows (--spec > 1) are not migrated");
     if (o.vision || !o.mmproj.empty()) fail("vision/mixed image rows need M-RoPE axes and the vision tower (not migrated)");
     if (o.kv_format() != 0)
-        fail("quantized KV cache (--kv int8/nvfp4/k8v5) is not migrated: the backend attention stage consumes fp16 KV");
+        fail("quantized KV cache (--kv int8/nvfp4/k8v5) is not wired into the migrated dense attention path: the path only "
+             "builds fp16 KvCacheView (KvFormat::F16). T4 attention itself supports INT8 KV with fp16 scales per 64 "
+             "values, but upstream dense int8 cells use a different layout (per-32 scales, packed with NVFP4/K8V5 "
+             "variants) and would need an explicit layout conversion; run the upstream dense kernels for quantized KV");
     if (o.kv_resident > 0 && o.kv_resident < o.max_context)
         fail("K/V streaming (--kv-resident < context) needs far-cache staging not provided by the backend attention op");
     if (o.layer_begin != 0 || o.layer_end != 0)
@@ -99,6 +104,8 @@ inline Compatibility check_backend_compatibility(const Geometry& g, const Option
     if (attn_layer_count(g) > 0 && std::fabs(g.eps - 1e-6f) > 1e-9f)
         fail("attention q/k RMSNorm epsilon differs from 1e-6 (the T4 attention kernel hardcodes 1e-6; plan has no eps)");
     if (gdn_layer_count(g) > 0 && g.gdn_conv != 4) fail("GDN conv_width must be 4 for the backend mixer stage");
+    if (gdn_layer_count(g) > 0 && g.gdn_gate != kernels::GdnGate::Silu && g.gdn_gate != kernels::GdnGate::Sigmoid)
+        fail("unsupported GDN closing gate convention (only GdnGate::Silu/GdnGate::Sigmoid are defined)");
     if (attn_layer_count(g) > 0 && g.head_dim != 256) fail("attention head_dim must be 256 (upstream dense geometry)");
     if (o.sessions > 1)
         warn("multi-session batch windows are disabled on the migrated path; sessions decode in turn");
@@ -108,18 +115,15 @@ inline Compatibility check_backend_compatibility(const Geometry& g, const Option
     return c;
 }
 
+/// Maps a dense `Linear` type id to the backend form space.  `Linear::type` uses GGUF/engine type ids, so use the
+/// shared pack-type table (T3): the codec's own per-arch capability policy then decides Native/Decode/Repack/None
+/// instead of a second hard-coded whitelist silently reporting "unsupported type".  The qwen35 loader still only
+/// constructs Q8_0, NVFP4_PLANES and F8_E4M3 linear weights (plus the engine-only Q8P plane form on the upstream
+/// path); NVFP4_PLANES/Q8P are refused by the old-GPU backend codecs today and F8 with a global tensor scale is
+/// refused explicitly in linear_weight_view.
 inline backend::QuantFormat format_for_linear(const Linear& l) {
-    using backend::QuantFormat;
-    switch (l.type) {
-        case 0: return QuantFormat::F32;
-        case 1: return QuantFormat::F16;
-        case 8: return QuantFormat::Q8_0;
-        case 30: return QuantFormat::BF16;
-        case 44: return QuantFormat::F8_E4M3;
-        case 45: return QuantFormat::NVFP4_PLANES;
-        case 108: return QuantFormat::Q8P;
-        default: return QuantFormat::Unknown;
-    }
+    if (l.type < 0 || l.type > 0xFFFF) return backend::QuantFormat::Unknown;
+    return backend::quant_format_from_type(static_cast<uint16_t>(l.type));
 }
 
 /// Builds the WeightView for a dense `Linear` (device-resident weights, optional separate row scales).  Returns false
@@ -127,7 +131,8 @@ inline backend::QuantFormat format_for_linear(const Linear& l) {
 inline bool linear_weight_view(const Linear& l, const char* what, backend::WeightView& v, std::string& err) {
     const backend::QuantFormat fmt = format_for_linear(l);
     if (fmt == backend::QuantFormat::Unknown) {
-        err = std::string(what) + ": unsupported dense linear type " + std::to_string(l.type);
+        err = std::string(what) + ": unknown dense linear weight type " + std::to_string(l.type) +
+              " (no backend QuantFormat mapping; re-convert the pack to Q8_0/F8_E4M3)";
         return false;
     }
     if (l.w == nullptr || l.rows <= 0 || l.cols <= 0) {
@@ -327,9 +332,11 @@ struct ModelPlans {
     bool has_sample = false;
     /// Backend extension ops looked up once at plan time (null when the backend registers none for o.arch).
     const dense::backend_ext::Ops* ext = nullptr;
+    /// Plan-wide GDN dispatch decision: true only when the extension declares both gdn_step/gdn_chunk and covers the
+    /// model's required conventions.  `call_mixer` uses ONLY this flag, so step/chunk can never mix implementations.
     bool ext_gdn = false;
-    bool allow_generic_mixer = false;   ///< Options::backend_allow_generic_mixer (force mode/tests)
-    bool gdn_needs_extension = false;   ///< model has GDN layers and the extension does not provide gdn ops
+    uint32_t gdn_conventions_required = 0;   ///< convention bits required by Geometry (diagnostics/tests)
+    uint32_t gdn_conventions_declared = 0;   ///< convention bits declared by the extension (diagnostics/tests)
     bool multi_device_homogeneous = true;
     std::string device_summary;
     std::vector<std::string> warnings;
@@ -366,6 +373,81 @@ inline backend::Result plan_cards(const Geometry& g, const Options& o, backend::
     return backend::plan_multi_device(devs, dense_requirements(g), out);
 }
 
+inline std::string gdn_convention_names(uint32_t bits) {
+    static constexpr struct { uint32_t bit; const char* name; } kNames[] = {
+        {dense::backend_ext::kGdnConventionGateSigmoid, "gate=sigmoid"},
+        {dense::backend_ext::kGdnConventionGateSilu, "gate=silu"},
+        {dense::backend_ext::kGdnConventionScaleExp, "scale=exp(a_log)"},
+        {dense::backend_ext::kGdnConventionScaleDirect, "scale=ssm_a(direct)"},
+        {dense::backend_ext::kGdnConventionStateConvFirst, "state=conv-first(T4)"},
+        {dense::backend_ext::kGdnConventionStateUpstream, "state=[S][h_v][S]+conv[C][3](upstream)"},
+    };
+    std::string s;
+    for (const auto& n : kNames) {
+        if ((bits & n.bit) == 0) continue;
+        if (!s.empty()) s += ", ";
+        s += n.name;
+    }
+    return s.empty() ? std::string("none") : s;
+}
+
+/// Convention bits the dense model's GDN plan requires.  qwen35 uses the upstream gate formula
+/// (softplus(a@x+dt)*ssm_a directly), the model's GdnGate closing activation and upstream state layout.
+inline uint32_t required_gdn_conventions(const Geometry& g) {
+    uint32_t bits = dense::backend_ext::kGdnConventionScaleDirect |
+                    dense::backend_ext::kGdnConventionStateUpstream;
+    bits |= g.gdn_gate == kernels::GdnGate::Silu ? dense::backend_ext::kGdnConventionGateSilu
+                                                 : dense::backend_ext::kGdnConventionGateSigmoid;
+    return bits;
+}
+
+/// Adapter-side validation for a GDN MixerPlan that is dispatched through the model extension (never through the
+/// generic T4 MixerOps).  The generic arch prepare_mixer ignores the convention flags above and assumes the T4
+/// conv-first state layout, so extension GDN plans are validated here and skipped from generic prepare.
+inline backend::Result validate_extension_gdn_plan(const Geometry& g, const backend::MixerPlan& m) {
+    auto bad = [](std::string msg) { return backend::error(std::move(msg)); };
+    const int h_v = g.gdn_v_heads, S = g.gdn_state, C = g.conv_channels(), VD = g.value_width();
+    if (m.shape.kind != backend::MixerKind::Gdn) return bad("extension GDN plan: MixerShape kind is not Gdn");
+    if (m.shape.n_embd != g.n_embd || m.shape.n_head != h_v || m.shape.head_dim != S ||
+        m.shape.conv_width != 4 || m.shape.state_size != S || m.shape.inner_size != C || !m.shape.gated)
+        return bad("extension GDN plan: MixerShape does not match qwen35 geometry");
+    const uint32_t want_flags = dense::backend_ext::kMixerFlagGdnScaleDirect |
+                                (g.gdn_gate == kernels::GdnGate::Silu
+                                     ? dense::backend_ext::kMixerFlagGdnGateSilu
+                                     : 0u);
+    if (m.flags != want_flags)
+        return bad("extension GDN plan: MixerPlan flags do not record the model's qwen35 conventions");
+    auto shape_ok = [&](const backend::WeightPlan& p, int64_t rows, int64_t cols, const char* what) {
+        if (p.data == nullptr || p.rows != rows || p.cols != cols)
+            return bad(std::string("extension GDN plan: weight ") + what + " is missing or has the wrong shape");
+        return backend::Result{};
+    };
+    backend::Result r = shape_ok(m.qkv, C, g.n_embd, "qkv");
+    if (!r.ok()) return r;
+    r = shape_ok(m.z, VD, g.n_embd, "z");
+    if (!r.ok()) return r;
+    r = shape_ok(m.a, h_v, g.n_embd, "a");
+    if (!r.ok()) return r;
+    r = shape_ok(m.b, h_v, g.n_embd, "b");
+    if (!r.ok()) return r;
+    r = shape_ok(m.conv, C, 4, "conv");
+    if (!r.ok()) return r;
+    r = shape_ok(m.out, g.n_embd, VD, "out");
+    if (!r.ok()) return r;
+    const backend::QuantFormat conv_fmt = m.conv.device_fmt != backend::QuantFormat::Unknown
+                                              ? m.conv.device_fmt
+                                              : m.conv.source_fmt;
+    if (conv_fmt != backend::QuantFormat::F32 && conv_fmt != backend::QuantFormat::F16 &&
+        conv_fmt != backend::QuantFormat::BF16)
+        return backend::refused("extension GDN plan: conv weight format must be F32/F16/BF16");
+    if (m.norm_w == nullptr || m.dt_bias == nullptr || m.a_log == nullptr)
+        return bad("extension GDN plan: dt_bias/a_log(norm ssm_a)/norm_w must be populated");
+    const int64_t state_bytes = (static_cast<int64_t>(S) * h_v * S + static_cast<int64_t>(C) * 3) * 4;
+    if (m.state_bytes != state_bytes)
+        return bad("extension GDN plan: state_bytes is not the upstream GDN state size");
+    return {};
+}
+
 inline backend::Result build_model_plans(const Geometry& g, const Weights& w, const Options& o, backend::Device& dev,
                                          ModelPlans& out, std::string* why = nullptr) {
     auto refuse = [&](std::string msg) {
@@ -382,7 +464,6 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     };
     out = ModelPlans{};
     out.device = &dev;
-    out.allow_generic_mixer = o.backend_allow_generic_mixer;
 
     Compatibility compat = check_backend_compatibility(g, o);
     for (const std::string& s : compat.warnings) out.warnings.push_back(s);
@@ -394,27 +475,48 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     if ((attn_layer_count(g) > 0) && (w.head.cols != g.n_embd || w.head.rows != g.n_vocab))
         return refuse("dense backend unavailable: head shape does not match geometry");
 
-    // Extension lookup happens once (host call, before capture).
+    // Extension lookup happens once (host call, before capture).  GDN dispatch is all-or-nothing at plan level:
+    // an absent extension, a partial step/chunk pair or mismatched declared conventions is a hard refusal in every
+    // mode including INFERRUM_DENSE_BACKEND=force.  The generic T4 mixer is never a silent fallback for qwen35 GDN
+    // (its gate/scale formula and conv-first state layout differ from upstream, and generic prepare_mixer ignores
+    // kMixerFlagGdn* convention flags).
     out.ext = backend::extension_for<dense::backend_ext::Ops>(dev, o.arch.c_str(), dense::backend_ext::kVersion);
-    out.ext_gdn = out.ext != nullptr && out.ext->gdn_step != nullptr && out.ext->gdn_chunk != nullptr;
+    out.ext_gdn = false;
     if (gdn_layer_count(g) > 0) {
-        out.gdn_needs_extension = !out.ext_gdn;
-        if (!out.ext_gdn) {
-            const std::string mismatch =
-                "qwen35 dense GDN uses upstream conventions (gate = softplus(a@x + dt) * ssm_a, closing gate "
-                "GdnGate::" +
-                std::string(g.gdn_gate == kernels::GdnGate::Silu ? "Silu" : "Sigmoid") +
-                ", state layout [S][h_v][S] then conv [C][3]); the T4 generic MixerOps uses exp(a_log), a sigmoid "
-                "closing gate and conv-first state layout, so it is not parity-equivalent";
-            if (o.backend_allow_generic_mixer) {
-                out.warnings.push_back("generic T4 MixerOps will be used despite GDN convention mismatch: " + mismatch);
-            } else {
-                return refuse("dense backend unavailable: " + mismatch +
-                              ". Provide a backend extension for '" + o.arch + "' v" +
-                              std::to_string(dense::backend_ext::kVersion) +
-                              " (gdn_step/gdn_chunk) or set INFERRUM_DENSE_BACKEND=force to test the generic mixer");
-            }
+        const uint32_t required = required_gdn_conventions(g);
+        out.gdn_conventions_required = required;
+        const std::string required_text = gdn_convention_names(required);
+        if (out.ext == nullptr) {
+            return refuse("dense backend unavailable: no matching dense extension registered for '" + o.arch + "' v" +
+                          std::to_string(dense::backend_ext::kVersion) +
+                          " (needs gdn_step/gdn_chunk with conventions: " + required_text +
+                          "); generic T4 MixerOps does not match qwen35 GDN conventions (softplus*exp(a_log), "
+                          "sigmoid closing gate, conv-first state) and is never used as a fallback, including under "
+                          "INFERRUM_DENSE_BACKEND=force. Run with the extension or the upstream dense kernels");
         }
+        const bool have_step = out.ext->gdn_step != nullptr;
+        const bool have_chunk = out.ext->gdn_chunk != nullptr;
+        if (!have_step || !have_chunk) {
+            std::string missing;
+            if (!have_step) missing += "gdn_step";
+            if (!have_chunk) missing += std::string(missing.empty() ? "" : " and ") + "gdn_chunk";
+            return refuse("dense backend unavailable: partial dense extension for '" + o.arch + "' v" +
+                          std::to_string(dense::backend_ext::kVersion) + " provides only " +
+                          (have_step || have_chunk ? "one of gdn_step/gdn_chunk" : "neither gdn_step nor gdn_chunk") +
+                          " (missing " + missing +
+                          "); GDN dispatch is all-or-nothing per model plan (mixed generic/extension step/chunk "
+                          "would corrupt the recurrent state). Provide both callbacks");
+        }
+        const uint32_t declared = out.ext->gdn_conventions;
+        out.gdn_conventions_declared = declared;
+        if ((declared & required) != required) {
+            const uint32_t missing = required & ~declared;
+            return refuse("dense backend unavailable: dense extension for '" + o.arch + "' conventions [" +
+                          gdn_convention_names(declared) + "] do not cover qwen35 GDN requirements [" +
+                          required_text + "] (missing: " + gdn_convention_names(missing) +
+                          "); refusing to run mismatched generic T4 mixer fallback");
+        }
+        out.ext_gdn = true;
     }
 
     // Validate every card's backend family provides the dense stage set (records mixed-arch homogeneous flag).
@@ -475,8 +577,14 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
             m.norm_w = L.gamma;
             m.flags = dense::backend_ext::kMixerFlagGdnScaleDirect;
             if (g.gdn_gate == kernels::GdnGate::Silu) m.flags |= dense::backend_ext::kMixerFlagGdnGateSilu;
+            // Plan-wide extension dispatch was validated above; record the upstream state size explicitly instead of
+            // letting generic prepare_mixer derive the T4 conv-first layout (same byte total, different meaning).
+            m.state_bytes = static_cast<int64_t>((static_cast<uint64_t>(S) * h_v * S +
+                                                   static_cast<uint64_t>(C) * 3) * 4);
             m.ops = &dev.ops().mixer;
             m.backend_tag = 0;
+            backend::Result vr = validate_extension_gdn_plan(g, m);
+            if (!vr.ok()) return fail(pfx + vr.message);
             lp.has_mixer = true;
         } else {
             if (L.q.w == nullptr || L.k.w == nullptr || L.v.w == nullptr || L.o.w == nullptr ||
@@ -563,12 +671,16 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
 
     // Warm / validate every stage plan before any capture (T0 contract).  Decode windows are graph-captured, so the
     // strict Captured policy requires every stage op to advertise capturable (T4 attention/ffn/mixer/head/sample do).
+    // Extension-dispatched GDN mixer plans are validated by validate_extension_gdn_plan above and intentionally NOT
+    // passed to the generic arch prepare_mixer: that prepare ignores kMixerFlagGdn* flags and validates the T4
+    // conv-first boxes, which are the wrong convention for the extension's upstream state layout.  call_mixer uses the
+    // plan-wide ext_gdn decision, so these plans never reach the generic MixerOps at runtime.
     const backend::CapturePolicy cap_policy{backend::RunMode::Captured, true};
     for (int il = 0; il < g.n_layers; ++il) {
         LayerPlans& lp = out.layers[static_cast<size_t>(il)];
         backend::StagePlan sp;
         if (lp.has_attention) sp.attention = &lp.attention;
-        if (lp.has_mixer) sp.mixer = &lp.mixer;
+        if (lp.has_mixer && !out.ext_gdn) sp.mixer = &lp.mixer;
         if (lp.has_ffn) sp.ffn = &lp.ffn;
         backend::Result r = backend::prepare_stage_plan(dev, sp, cap_policy, backend::Stream{});
         if (!r.ok()) return fail("layer " + std::to_string(il) + " prepare: " + r.message);
@@ -584,13 +696,72 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     return {};
 }
 
-/// T0/T4 scratch contracts are not exposed through the stage boundary yet; the dispatch sizes its scratch from the
-/// dense scratch arenas.  These checks assert the reused dense scratch regions are large enough for the backend
-/// layouts (they are exact multiples of 256 bytes for qwen35 geometry).
-inline bool window_workspace_ok(const Geometry& g, int rows) {
-    (void) rows;
-    const int AQ = g.n_head * g.head_dim;
-    return AQ > 0 ? (2 * AQ >= g.n_embd || g.n_ff >= g.n_embd) : true;  // residual uses hl (n_vocab>=n_embd checked)
+/// Scratch span sizes computed from geometry (mirrors the T4 stage layouts) instead of pointer subtraction between
+/// unrelated scratch members.  model.cpp carves the reused dense scratch members in these exact T4-layout orders and
+/// checks contiguity at allocation time; backend_run.hpp reports these computed sizes with the region's base pointer.
+inline constexpr uint64_t scratch_align_256(uint64_t v) { return (v + 255ull) & ~255ull; }
+
+/// T4 AttentionPlan shape for qwen35: gated_output=true (q rows 2*AQ), fp32 scratch q|k|v|out.
+inline uint64_t plan_attention_scratch_bytes(const Geometry& g, int rows) {
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t aq = static_cast<uint64_t>(g.n_head) * static_cast<uint64_t>(g.head_dim);
+    const uint64_t kv = static_cast<uint64_t>(g.n_kv) * static_cast<uint64_t>(g.head_dim);
+    return scratch_align_256(r * 2 * aq * 4) + 2 * scratch_align_256(r * kv * 4) + scratch_align_256(r * aq * 4);
+}
+
+/// T4 FfnPlan scratch for the dense SwiGLU FFN with pre-norm applied outside (gate + up sections only).
+inline uint64_t plan_ffn_scratch_bytes(const Geometry& g, int rows) {
+    return 2 * scratch_align_256(static_cast<uint64_t>(rows) * static_cast<uint64_t>(g.n_ff) * 4);
+}
+
+/// T4 GDN MixerArgs scratch: [rows][C] qkv, [rows][VD] z, [rows][h_v] gate, [rows][h_v] beta, [rows][VD] o_work with
+/// 256-byte aligned section starts (the last section has no trailing padding).
+inline uint64_t plan_mixer_scratch_bytes(const Geometry& g, uint64_t rows) {
+    const uint64_t c = static_cast<uint64_t>(g.conv_channels());
+    const uint64_t vd = static_cast<uint64_t>(g.value_width());
+    const uint64_t hv = static_cast<uint64_t>(g.gdn_v_heads);
+    return scratch_align_256(rows * c * 4) + scratch_align_256(rows * vd * 4) + 2 * scratch_align_256(rows * hv * 4) +
+           rows * vd * 4;
+}
+
+/// T4 HeadPlan scratch (out_norm pre-norm fp32 rows).
+inline uint64_t plan_head_scratch_bytes(const Geometry& g, int rows) {
+    return scratch_align_256(static_cast<uint64_t>(rows) * static_cast<uint64_t>(g.n_embd) * 4);
+}
+
+inline uint64_t ptr_addr(const void* p) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
+
+/// Contiguity checks for the reused dense scratch regions (called by model.cpp after carving them from the arena).
+inline bool attention_scratch_contiguous(const Geometry& g, int rows, const void* qfull, const void* k,
+                                         const void* v, const void* qo) {
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t aq = static_cast<uint64_t>(g.n_head) * static_cast<uint64_t>(g.head_dim);
+    const uint64_t kv = static_cast<uint64_t>(g.n_kv) * static_cast<uint64_t>(g.head_dim);
+    if (qfull == nullptr || k == nullptr || v == nullptr || qo == nullptr) return false;
+    const uint64_t q_bytes = scratch_align_256(r * 2 * aq * 4);
+    const uint64_t k_bytes = scratch_align_256(r * kv * 4);
+    const uint64_t v_bytes = scratch_align_256(r * kv * 4);
+    return ptr_addr(k) == ptr_addr(qfull) + q_bytes && ptr_addr(v) == ptr_addr(k) + k_bytes &&
+           ptr_addr(qo) == ptr_addr(v) + v_bytes;
+}
+
+inline bool ffn_scratch_contiguous(const Geometry& g, int rows, const void* gate, const void* up) {
+    if (gate == nullptr || up == nullptr) return false;
+    const uint64_t bytes = scratch_align_256(static_cast<uint64_t>(rows) * static_cast<uint64_t>(g.n_ff) * 4);
+    return ptr_addr(up) == ptr_addr(gate) + bytes;
+}
+
+inline bool mixer_scratch_contiguous(const Geometry& g, uint64_t rows, const void* qkv, const void* z,
+                                     const void* gate, const void* beta, const void* y) {
+    if (qkv == nullptr || z == nullptr || gate == nullptr || beta == nullptr || y == nullptr) return false;
+    const uint64_t c = static_cast<uint64_t>(g.conv_channels());
+    const uint64_t vd = static_cast<uint64_t>(g.value_width());
+    const uint64_t hv = static_cast<uint64_t>(g.gdn_v_heads);
+    const uint64_t c_bytes = scratch_align_256(rows * c * 4);
+    const uint64_t vd_bytes = scratch_align_256(rows * vd * 4);
+    const uint64_t hv_bytes = scratch_align_256(rows * hv * 4);
+    return ptr_addr(z) == ptr_addr(qkv) + c_bytes && ptr_addr(gate) == ptr_addr(z) + vd_bytes &&
+           ptr_addr(beta) == ptr_addr(gate) + hv_bytes && ptr_addr(y) == ptr_addr(beta) + hv_bytes;
 }
 
 inline backend::Device* select_device(const Options& o, int cuda_dev) {

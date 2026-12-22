@@ -7,15 +7,20 @@
 //     closing norm applies the model's GdnGate (SiLU for qwen35/qwen35moe, sigmoid for qwen4-style models).
 //     T4's generic MixerOps applies `softplus * exp(a_log)` and a sigmoid closing gate, and its state layout is
 //     `conv[3][C]` then `[S][h_v][S]` (upstream dense: `[S][h_v][S]` then `conv[C][3]`).  A model whose GDN needs
-//     upstream semantics asks for this extension; when it is absent the dense adapter either falls back to the
-//     upstream kernels or (with INFERRUM_DENSE_BACKEND=force) runs the generic mixer and records the mismatch.
+//     upstream semantics asks for this extension; when it is absent or its declared conventions do not cover the
+//     model, the adapter refuses the migrated path (in auto mode the model falls back to its upstream kernels).
+//     The generic T4 mixer is NEVER used as a silent convention fallback for qwen35 GDN, including under
+//     INFERRUM_DENSE_BACKEND=force.
 //   * Glue operations between stages: token-embedding row gather (BF16 table -> FP32 rows), weighted RMSNorm
 //     (pre-norm before attention/mixer/ffn; upstream offsets already folded) and residual add `acc += src`.
-//     T0 has no generic Elementwise/Norm/Embedding ops yet; the dense adapter calls the extension when present and
-//     otherwise keeps the shared upstream elementwise kernels behind its adapter (transitional).
+//     T0 has no generic Elementwise/Norm/Embedding ops yet; the dense adapter calls each glue op when present and
+//     otherwise keeps the shared upstream elementwise kernels behind its adapter (transitional).  Glue ops have no
+//     shared state and keep this independent per-op fallback; GDN step/chunk are all-or-nothing at plan level.
 //
 // Looked up once at plan time through OpTable::extension with the model architecture string from Options::arch
 // ("qwen35", "qwen35moe").  Pure POD: no CUDA headers, no model headers; implemented per backend architecture.
+// Registration tables are process-lifetime, plan-time only (backend registry holds the entries; the ops table is
+// model-owned static data, so unloading a model never invalidates a plan's Ops pointer or a later reload).
 #pragma once
 
 #include "basalt/backend/result.hpp"
@@ -30,14 +35,30 @@ class Device;
 
 namespace basalt::dense::backend_ext {
 
-/// Exact ABI version requested with backend::extension_for<Ops>().  Version 1 is finalized here with GdnArgs (no
-/// extension implementation existed before this follow-up); bump on any layout/signature change from now on.
-inline constexpr uint32_t kVersion = 1;
+/// Exact ABI version requested with backend::extension_for<Ops>().  Version 2 adds Ops::gdn_conventions (v1 had no
+/// convention declaration and cannot be matched safely); bump on any layout/signature change from now on.
+inline constexpr uint32_t kVersion = 2;
 
 /// MixerPlan.flags bits describing the dense model's GDN conventions (the generic T4 mixer ignores them; a
-/// model-specific extension reads them and/or implements the conventions directly).
+/// model-specific extension reads them and matches them against its declared gdn_conventions before dispatch).
 inline constexpr uint32_t kMixerFlagGdnGateSilu = 1u << 8;     ///< closing norm gate is SiLU(z), not sigmoid(z)
 inline constexpr uint32_t kMixerFlagGdnScaleDirect = 1u << 9;  ///< alpha scale is softplus(a@x+dt)*ssm_a directly
+inline constexpr uint32_t kMixerFlagGdnConventionMask = kMixerFlagGdnGateSilu | kMixerFlagGdnScaleDirect;
+
+/// Ops::gdn_conventions convention bits (what a gdn_step/gdn_chunk pair implements).  The adapter computes the
+/// model's required bits from Geometry (closing gate from Geometry::gdn_gate, direct alpha scale for qwen35,
+/// upstream state layout) and refuses unless all required bits are declared.
+inline constexpr uint32_t kGdnConventionGateSigmoid = 1u << 0;
+inline constexpr uint32_t kGdnConventionGateSilu = 1u << 1;
+inline constexpr uint32_t kGdnConventionScaleExp = 1u << 2;
+inline constexpr uint32_t kGdnConventionScaleDirect = 1u << 3;
+inline constexpr uint32_t kGdnConventionStateConvFirst = 1u << 4; ///< T4 generic [3][C] conv then rec state
+inline constexpr uint32_t kGdnConventionStateUpstream = 1u << 5;  ///< upstream rec [S][h_v][S] then conv [C][3]
+/// All conventions the qwen35 extension implements (it selects gate/scale by the MixerPlan flags above and uses the
+/// upstream state layout).
+inline constexpr uint32_t kGdnConventionsQwen35All =
+    kGdnConventionGateSigmoid | kGdnConventionGateSilu | kGdnConventionScaleExp | kGdnConventionScaleDirect |
+    kGdnConventionStateUpstream;
 
 /// Extra scalar inputs for the model-specific GDN ops (POD so the ABI can grow without changing T0 types).
 struct GdnArgs {
@@ -46,10 +67,13 @@ struct GdnArgs {
     float eps = 1e-6f;
 };
 
-/// Versioned dense-stack extension ops.  Any member may be null if not provided; the adapter checks each one and
-/// falls back to its documented fallback for that operation (refuse/upstream/glue fallback).
+/// Versioned dense-stack extension ops.  Glue ops may be null individually (documented per-op fallback); the GDN
+/// step/chunk pair is all-or-nothing and is dispatched only as a plan-wide extension decision when gdn_conventions
+/// covers the model's required conventions.
 struct Ops {
-    /// Model-specific GDN step (decode rows) and chunk (prompt rows).  Semantics: upstream dense GDN
+    /// Model-specific GDN step (decode rows) and chunk (prompt rows).  Both must be non-null together; a partial
+    /// pair is a plan-time refusal (never mixed generic/extension dispatch for one model's recurrent state).
+    /// Semantics: upstream dense GDN
     ///   qkv/z/out projections via MixerPlan weights; input x is already pre-normed by the adapter's rms_norm;
     ///   a/b projections from MixerPlan.a/b + dt_bias/ssm_a produce gate and beta (gate = softplus(a@x + dt_bias) *
     ///   ssm_a when kMixerFlagGdnScaleDirect else * exp(a_log), beta = sigmoid(b@x));
@@ -77,6 +101,10 @@ struct Ops {
     /// Residual add: acc[i] += src[i] for count elements.
     backend::Result (*add_rows)(backend::Device& device, const float* src, float* acc, int64_t count,
                                 backend::Stream stream) = nullptr;
+    /// Bitmask of kGdnConvention* bits implemented by gdn_step/gdn_chunk.  Default 0 (no conventions claimed) so an
+    /// extension cannot silently rely on the generic T4 GDN semantics; the qwen35 table declares
+    /// kGdnConventionsQwen35All.
+    uint32_t gdn_conventions = 0;
 };
 
 }  // namespace basalt::dense::backend_ext

@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # tests/dense/run_host_tests.sh - build and run the dense backend plan/extension host tests (CPU only, no GPU).
 #
-# Configure (if needed) the selected old-GPU profile with /usr/bin/cmake, build the CMake target
-# `dense_backend_plan_test` (it links the profile's backend libraries through inferrum_link_backends and compiles
-# the qwen35 dense extension sources), and run it with device_index = -1 (no CUDA runtime/GPU calls).
+# Configures the selected old-GPU profile with /usr/bin/cmake, always refreshes the generated backend registration
+# (CMake's CONFIGURE_DEPENDS glob), builds every generated builtin backend library (modern: turing+ampere; legacy:
+# pascal+volta+turing+ampere) plus the CMake target `dense_backend_plan_test` (which links the profile's backend
+# libraries through inferrum_link_backends), then runs the test both directly and through ctest with device_index = -1
+# (no CUDA runtime/GPU calls).
 # Usage: tests/dense/run_host_tests.sh [modern|legacy]
+# Environment overrides: BUILD_ROOT (default /tmp/opencode/infero-<worktree>-dense-<profile>-build), JOBS.
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 profile="${1:-modern}"
-build_dir="${BUILD_ROOT:-/tmp/opencode/infero-t5-${profile}-build}"
+build_dir="${BUILD_ROOT:-/tmp/opencode/infero-$(basename "${repo_dir}")-dense-${profile}-build}"
 
 if [[ "${profile}" == "modern" ]]; then
   cuda_root="/home/shogo/opt/cuda-13.0"
@@ -33,11 +36,25 @@ else
   exit 2
 fi
 
-if [[ ! -f "${build_dir}/build.ninja" ]]; then
-  /usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" -G Ninja "${config[@]}"
-else
-  # pick up new source files / CMake hook edits
-  /usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" >/dev/null
+# Always (re)configure: CONFIGURE_DEPENDS must regenerate builtin_backends.inc before it is read below (a cached
+# build dir may predate a backend family directory or list different families).
+/usr/bin/cmake -S "${repo_dir}" -B "${build_dir}" -G Ninja "${config[@]}" >/dev/null
+
+# Build every backend library listed in the generated registration include so the registry's builtin table links
+# (modern lists turing+ampere; legacy lists pascal+volta+turing+ampere), then the dense test target itself.
+mapfile -t families < <(sed -n 's/^BASALT_BUILT_BACKEND(\(.*\))$/\1/p' "${build_dir}/generated/builtin_backends.inc" 2>/dev/null || true)
+targets=()
+for fam in "${families[@]}"; do
+  targets+=("basalt_backend_${fam}")
+done
+if [[ ${#targets[@]} -eq 0 ]]; then
+  echo "no builtin backend entries found in ${build_dir}/generated/builtin_backends.inc" >&2
+  exit 1
 fi
-/usr/bin/cmake --build "${build_dir}" -j 4 --target dense_backend_plan_test
+targets+=(dense_backend_plan_test)
+
+/usr/bin/cmake --build "${build_dir}" -j "${JOBS:-4}" --target "${targets[@]}"
+
+# Run directly (explicit failure detail), then through ctest to verify the CMake test registration/label as well.
 "${build_dir}/dense_backend_plan_test"
+/usr/bin/ctest --test-dir "${build_dir}" -R '^dense_backend_plan_test$' --output-on-failure
