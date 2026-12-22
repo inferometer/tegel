@@ -1,13 +1,14 @@
 // include/basalt/models/qwen4exp/backend_ext_host.hpp - host scalar reference for the Qwen4 old-GPU extension ops.
 //
-// Every function here is the same arithmetic as the portable CUDA kernel in backend_ext_kernels.cu (they share
-// backend_ext_math.cuh's format decoders and scalar helpers), operating on plain host buffers.  Used by
-// tests/models/qwen4exp/backend_ext_host_test.cpp and as the parity oracle for future GPU runs; no CUDA headers,
-// no device calls.
+// Every function here mirrors the portable CUDA kernels in backend_ext_kernels.cu (Phase 1) and
+// backend_ext_qsa.cu (QSA Phase 2); they share backend_ext_math.cuh's decoders/helpers, operating on plain host
+// buffers.  Used by tests/models/qwen4exp/backend_ext_*_host_test.cpp and as the parity oracle for future GPU
+// runs; no CUDA headers, no device calls.
 #pragma once
 
 #include "basalt/backend/result.hpp"
 #include "basalt/backend/types.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include <cstdint>
 
@@ -146,5 +147,23 @@ struct SharedExpertWeights {
 
 /// out = sigmoid(gate_vec . x) * down(silu(gate x) * (up x)).
 backend::Result shared_expert_gated(const SharedExpertWeights& w, const float* x, float* out, int rows);
+
+// ---- QSA (Phase 2) host references ------------------------------------------------------------------------------
+// These take the same ABI structs as the CUDA ops, with host-accessible buffers (the "device" comments describe
+// layouts only).  They mirror the portable CUDA kernels' validation and exact Qwen4/QSA arithmetic, including
+// the steps-record validation that a capture-safe CUDA launcher cannot do on the host.
+
+/// Indexer key append/pooling/rotation (rounded raw keys via fp16, block mean norm+rope, dead spare, block_pos).
+backend::Result qsa_index_append(const QsaIndexPlan& plan, const QsaIndexArgs& args);
+
+/// Block scores (RELU per head, tail dead key + 1e9 tail bias) and top-k cell selection (ascending ids, ties by
+/// lowest cell index); quiet rows write no ids.
+backend::Result qsa_select(const QsaSelectPlan& plan, const QsaSelectArgs& args);
+
+/// QSA attention over paged F16/INT8 KV (append active rows' new_k/new_v, then selected-cell GQA attention, optional
+/// sigmoid output gate into attn_gated).  Decode and prompt share the selected-cell arithmetic; the prompt op's
+/// causal selection is carried in its per-row steps/ids exactly like upstream.
+backend::Result qsa_decode_attn(const QsaAttnPlan& plan, const QsaAttnArgs& args);
+backend::Result qsa_prompt_attn(const QsaAttnPlan& plan, const QsaAttnArgs& args);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::host

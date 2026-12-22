@@ -9,6 +9,7 @@
 #pragma once
 
 #include "basalt/backend/types.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -110,6 +111,117 @@ Q4_HD inline float rsqrt_f32(float x) {
 Q4_HD inline float sigmoid(float x) { return 1.0f / (1.0f + exp_f32(-x)); }
 Q4_HD inline float silu(float x) { return x / (1.0f + exp_f32(-x)); }
 Q4_HD inline float softplus(float x) { return x > 20.0f ? x : log1p_f32(exp_f32(x)); }
+
+// ---- QSA shared scalar helpers ---------------------------------------------------------------------------------
+
+Q4_HD inline uint32_t f32_to_bits(float f) {
+#if defined(__CUDA_ARCH__)
+    return __float_as_uint(f);
+#else
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+#endif
+}
+
+/// IEEE round-to-nearest-even f32 -> fp16 bits (the fork's single converter, include/basalt/kernels/f16_bits.hpp).
+Q4_HD inline uint16_t f32_to_fp16(float f) { return basalt::kernels::f16_from_f32(f); }
+Q4_HD inline float fp16_bits_to_f32(uint16_t h) { return basalt::kernels::f32_from_f16(h); }
+
+Q4_HD inline float abs_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return fabsf(x);
+#else
+    return std::fabs(x);
+#endif
+}
+Q4_HD inline float min_f32(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return fminf(a, b);
+#else
+    return a < b ? a : b;
+#endif
+}
+Q4_HD inline float max_f32(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return fmaxf(a, b);
+#else
+    return a > b ? a : b;
+#endif
+}
+Q4_HD inline float floor_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return floorf(x);
+#else
+    return std::floor(x);
+#endif
+}
+Q4_HD inline float copysign_f32(float mag, float sgn) {
+#if defined(__CUDA_ARCH__)
+    return copysignf(mag, sgn);
+#else
+    return std::copysign(mag, sgn);
+#endif
+}
+Q4_HD inline bool finite_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+Q4_HD inline int round_nearest_even_i32(float x) {
+#if defined(__CUDA_ARCH__)
+    return __float2int_rn(x);
+#else
+    return static_cast<int>(std::nearbyint(x));
+#endif
+}
+
+/// The q8_1 finite clamp (basalt/kernels/q8_1_finite.hpp): values past fp16's max are held to +-65504, NaN stays
+/// NaN.  Shared by F16 KV append (f16_from_f32(q8_1_finite(x))) and INT8 KV group quantization.
+Q4_HD inline float clamp_half_finite(float v) {
+    return abs_f32(v) > 65504.0f ? copysign_f32(65504.0f, v) : v;
+}
+
+/// INT8 KV group (KV_Q8_GROUP = 64 values) quantization parameters, transcribed from
+/// basalt/kernels/q8_1_finite.hpp::q8_group_quant: scale = fp16(min(amax / 127, 65504)), codes are rounded to
+/// nearest-even against the stored fp16 scale and clamped to qcap so code*scale stays finite.
+struct Q8Group {
+    uint16_t sbits = 0;
+    float sf = 0.0f;
+    int qcap = 0;
+};
+
+Q4_HD inline Q8Group q8_group_quant(float amax) {
+    const uint16_t sbits = amax > 0.0f ? f32_to_fp16(min_f32(amax / 127.0f, 65504.0f)) : 0;
+    const float sf = fp16_bits_to_f32(sbits);
+    const int qcap = sf > 0.0f ? static_cast<int>(min_f32(127.0f, floor_f32(65504.0f / sf))) : 0;
+    return {sbits, sf, qcap};
+}
+
+Q4_HD inline int8_t q8_group_code(float x, const Q8Group& g) {
+    if (!(g.sf > 0.0f)) return 0;
+    int q = round_nearest_even_i32(x / g.sf);
+    if (q > g.qcap) q = g.qcap;
+    if (q < -g.qcap) q = -g.qcap;
+    return static_cast<int8_t>(q);
+}
+
+/// Total-order key over f32 for the QSA top-k rule (numpy sort order): +0.0 equals -0.0, NaN maps to 0 (below all
+/// finite/infinite keys).  Matches upstream qsa_select_common.cuh::order_key / qsa.cu::order_key.
+Q4_HD inline uint32_t order_key(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    const uint32_t b = f32_to_bits(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+/// One partial NEOX rope pair: (a, b) -> (a*c - b*s, a*s + b*c).
+Q4_HD inline void rope_neox_pair(float a, float b, float c, float s, float& oa, float& ob) {
+    oa = a * c - b * s;
+    ob = a * s + b * c;
+}
 
 /// True for the matrix formats this extension's decoder supports.
 Q4_HD inline bool format_supported(QuantFormat fmt) {

@@ -338,7 +338,7 @@ inline constexpr uint64_t gdn_scratch_bytes(int64_t conv_channels, int64_t v_hea
 
 // ---------------------------------------------------------------------------------------------------------------
 // QSA sparse attention + indexer (qsa.hpp, qsa_select.hpp, qsa_decode_attn.hpp, qsa_prompt_attn.hpp,
-// native_qsa_indexer.hpp, prefill/qsa.cpp, decode/layer_run.cpp :qsa_layer)
+// qsa_prompt_union.hpp, native_qsa_indexer.hpp, kv_q8.hpp, prefill/qsa.cpp, decode/layer_run.cpp :qsa_layer)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// QSA geometry (source: QsaShapes in kernels/qsa.hpp; Qwen4-35B-A3B: 16 heads / 2 KV / 256, n_rot 64,
@@ -363,12 +363,18 @@ inline int64_t qsa_selection_width(int64_t n_kv, const QsaShape& s) {
     return n_kv < w ? n_kv : w;
 }
 
-/// Per-sequence indexer state for one QSA layer (device pointers; source QsaIndexerBuffers in qsa.hpp):
-///   tail  [idx_block - 1][idx_dim] F32 raw (unnormed/unrotated) keys of the incomplete block, slot pos%idx_block
-///   dead  [idx_dim] F32 spare key = rms_norm(raw cell 0) rotated at position 0
-///   pooled [max_cells/idx_block + 1][pooled_stride] F32 completed block keys then the spare at row n_bid
-///   block_pos [1] i32 scratch: completed block's first-cell position (used by the rotation)
-///   max_cells positive capacity.
+/// Per-sequence indexer state for one QSA layer (device pointers; source native_qsa_indexer.hpp / qsa.hpp):
+///   tail  [idx_block - 1][idx_dim] F32 raw keys of the incomplete block, slot cell % idx_block (cells 0..r-2,
+///         each key rounded to IEEE fp16 and expanded back to F32, as native_qsa_indexer_append stores it).
+///         The completing cell (slot r-1) is not stored in tail; it enters the pooled mean directly.
+///   dead  [idx_dim] F32 spare key = rms_norm(raw cell 0, idx_k_norm) rotated at table row 0 (always angle 0 in
+///         every rope scaling); constant for the sequence.
+///   pooled [max_cells/idx_block + 2][pooled_stride] F32 completed block keys (row b = rotated rms_norm(mean of
+///         block b's r raw keys) at rotation position pos_base + b*idx_block), then the spare key at row
+///         b+1 after a completion and at row 0 after cell 0.  pooled_stride is in floats and >= idx_dim.
+///   block_pos [1] i32 scratch: the last completed block's absolute first-cell rotation position
+///         (pos_base + b*idx_block); written only on a block completion.
+///   max_cells positive capacity of the sequence (cells 0..max_cells-1).
 struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;
@@ -378,13 +384,25 @@ struct QsaIndexerBuffers {
     int64_t max_cells = 0;
 };
 
-/// Indexer key append + pooling (native_qsa_indexer_append_batch / native_qsa_indexer_append):
-///   raw_k is [rows][idx_dim] FP32, NEVER normed and NEVER rotated.
-///   rows i=0..rows-1 append at cell positions pos_base + pos_dev[i] (pos_dev null: row i is at pos_base + i);
-///   completing block b = pos / idx_block pools the block's mean raw key, RMS-norms it with idx_k_norm gamma
-///   (eps), and rotates it at the block's first cell position with the partial NEOX rope (cos/sin tables),
-///   writing pooled[b]; every append keeps dead/pooled[n_bid] as described in qsa.hpp.  This op is capturable
-///   when pos_dev is a device pointer (never bake a host scalar into a captured kernel).
+/// Indexer key append + pooling (native_qsa_indexer_append / native_qsa_indexer_append_batch semantics; Qwen4 has
+/// only an indexer KEY cache, no indexer value cache):
+///   raw_k is [rows][idx_dim] FP32, NEVER normed and NEVER rotated.  Every raw key is first rounded through IEEE
+///   fp16 round-to-nearest-even (`f16_from_f32`/`f32_from_f16`, as SET_ROWS + GET_ROWS in the upstream native
+///   indexer) before it is stored in tail/dead or averaged into a pooled block key.
+///   Row i's relative cell index is pos_dev[i] (device int32; 0..max_cells-1) when pos_dev is non-null, else i.
+///   Absolute rotation coordinates add pos_base: cell 0 sits at RoPE position pos_base (text sequences: 0).
+///   Device positions outside [0, max_cells) are ignored defensively (the row has no effect), matching
+///   native_qsa_indexer_append.  Slot = cell % idx_block; block b = cell / idx_block.
+///   - On cell == 0: dead = rotate_0(norm_0(raw cell 0)) and pooled[0] = dead (rotation uses table row 0, which
+///     carries rope scaling's mscale; it is NOT rotated at pos_base).
+///   - On every cell (slot < idx_block - 1): tail[slot] = rounded raw cell.
+///   - On block completion (slot == idx_block - 1): mean over tail rows 0..r-2 and the incoming cell in cell
+///     order, rms_norm(mean, idx_k_norm, eps), partial NEOX rope at table row pos_base + b*idx_block; writes
+///     pooled[b] = rotated row, pooled[b+1] = dead (the moving spare slot), block_pos = pos_base + b*idx_block.
+///   cos_tab/sin_tab are device FP32 [max_pos][n_rot/2] (host built with rope scaling folded in); max_pos must
+///   cover pos_base + max_cells and row 0.  Rows with different blocks are processed in row order; the result is
+///   the same as calling this op once per row in order (and as upstream's batch append).
+///   eps must be finite and > 0.  This op is capture-safe when pos_dev is a device pointer (no host scalars).
 struct QsaIndexPlan {
     QsaShape shape;
     const float* idx_k_norm = nullptr;  ///< device F32 [idx_dim] `indexer.k_norm.weight`
@@ -393,8 +411,8 @@ struct QsaIndexPlan {
 
 struct QsaIndexArgs {
     const float* raw_k = nullptr;       ///< device [rows][idx_dim] FP32
-    const int32_t* pos_dev = nullptr;   ///< device [rows] absolute cell positions; null => pos_base + i
-    int32_t pos_base = 0;
+    const int32_t* pos_dev = nullptr;   ///< device [rows] relative cell indices (0..max_cells-1); null => row i is cell i
+    int32_t pos_base = 0;               ///< RoPE position of relative cell 0 (>= 0; text sequences 0)
     const float* cos_tab = nullptr;     ///< device F32 [max_pos][n_rot/2]
     const float* sin_tab = nullptr;
     QsaIndexerBuffers buffers;
@@ -403,9 +421,19 @@ struct QsaIndexArgs {
 };
 
 /// Block scores + top-k selection over complete indexer blocks plus the dead key for the tail (upstream
-/// qsa_block_scores + qsa_block_topk / topk_512).  Quiet rows have steps[r] = (pos, n_kv, n_bid, width).
-/// Output ids[r][0..width) are ASCENDING unique selected cells (ties by lowest cell index), identity over
-/// [0, n_kv) when n_kv <= width.  `cap` must be >= max over rows of width (qsa_selection_width(max_cells, s)).
+/// qsa_block_scores + qsa_block_topk).  For each row r with steps[r] = (pos, n_kv, n_bid, width):
+///   score(b) = sum_{h=0..idx_n_head-1} ReLU(dot(key_b, q_idx[r,h]))  (dot over idx_dim, FP32)
+///     key_b = pooled[b] for b < n_bid; key_b = dead for b == n_bid (the incomplete tail block; pooled[n_bid]
+///     may already hold a later completed block in a chunk, so it is never read for the tail).
+///     score(n_bid) += 1e9f when n_kv % idx_block != 0 (the tail cells are forced into the selection).
+///   Block b contributes weight idx_block for b < n_bid and weight n_kv - n_bid*idx_block for b == n_bid.
+///   If n_kv <= width the selection is the identity: ids = 0,1,...,n_kv-1 (ascending).  Otherwise the `width`
+///   cells with the largest block scores are selected, ties broken by ASCENDING cell index; ids are emitted
+///   ASCENDING and unique.  A quiet row (n_kv <= 0 or width <= 0) writes no ids.
+///   The optional scores device buffer receives score(b) at [r][b] for 0 <= b <= n_bid (b < max_blocks); when
+///   null, the op uses QsaSelectArgs::scratch sized by qsa_select_scratch_bytes().
+///   cap must be >= the largest width over rows (contract; width is device-resident), max_blocks must cover
+///   n_bid+1 for every active row, pooled_stride >= idx_dim.
 struct QsaSelectPlan {
     QsaShape shape;
 };
@@ -416,35 +444,46 @@ struct QsaSelectArgs {
     int64_t pooled_stride = 0;
     const float* dead = nullptr;        ///< device [idx_dim] FP32
     const int32_t* steps = nullptr;     ///< device [rows][kQsaStepCount]
-    const float* scores = nullptr;      ///< optional device [rows][max_blocks] scores output/scratch (null: internal)
+    const float* scores = nullptr;      ///< optional device [rows][max_blocks] scores output (null: use scratch)
     int32_t* ids = nullptr;             ///< device [rows][cap] selection output
     int64_t cap = 0;
     int64_t max_blocks = 0;
     int rows = 0;
-    backend::Scratch scratch;
+    backend::Scratch scratch;           ///< when scores is null: >= qsa_select_scratch_bytes(rows, max_blocks)
     backend::Stream stream;
 };
+
+/// Scratch bytes QsaSelectArgs::scratch needs when QsaSelectArgs::scores is null: packed block scores
+/// [rows][max_blocks] FP32 (256-byte aligned).
+inline constexpr uint64_t qsa_select_scratch_bytes(int64_t rows, int64_t max_blocks) {
+    if (rows <= 0 || max_blocks <= 0) return 0;
+    return (static_cast<uint64_t>(rows) * static_cast<uint64_t>(max_blocks) * 4ull + 255ull) & ~255ull;
+}
 
 /// QSA KV pool format and views.  v1 supports F16 and INT8 only (upstream NVFP4/K8V4/K8V5 pools are refused):
 ///   F16:  k_pool/v_pool uint16 [page][n_head_kv][page_size][head_dim]
 ///   INT8: k_q/v_q int8 same layout, k_scale/v_scale uint16 (fp16) [page][n_head_kv][page_size][head_dim/64]
 /// Page mapping: logical cell t, KV head h lives in physical page page_table[t / page_size] at
 /// (page * n_head_kv + h) * page_size + (t % page_size).  See kernels/qsa.hpp and qsa_decode_attn.hpp.
+/// The pool pointers are writable because qsa_decode_attn / qsa_prompt_attn append the call's new_k/new_v rows.
+/// pools.mode must equal QsaAttnPlan::kv_mode (a mismatch is refused).
 enum class QsaKvMode : uint8_t { F16 = 0, INT8 = 1 };
 
 struct QsaKvPools {
     QsaKvMode mode = QsaKvMode::F16;
-    const uint16_t* k_pool = nullptr;   ///< F16: [page][kv][page_size][head_dim]
-    const uint16_t* v_pool = nullptr;
-    const int8_t* k_q = nullptr;        ///< INT8 codes, same layout
-    const int8_t* v_q = nullptr;
-    const uint16_t* k_scale = nullptr;  ///< INT8: fp16 scales [page][kv][page_size][head_dim/64]
-    const uint16_t* v_scale = nullptr;
-    const int32_t* page_table = nullptr;///< device i32 logical page -> physical page
+    uint16_t* k_pool = nullptr;         ///< F16: [page][kv][page_size][head_dim]
+    uint16_t* v_pool = nullptr;
+    int8_t* k_q = nullptr;              ///< INT8 codes, same layout
+    int8_t* v_q = nullptr;
+    uint16_t* k_scale = nullptr;        ///< INT8: fp16 scales [page][kv][page_size][head_dim/64]
+    uint16_t* v_scale = nullptr;
+    const int32_t* page_table = nullptr;///< device i32 logical page -> physical page (-1 masks/skips the cell)
 };
 
-/// QSA attention plan.  `gated_output` = true when q_full carries the per-head gate half (Qwen4 always has the
-/// gate in attn_q's second half; attention output is attn * sigmoid(gate) before attn_output projection).
+/// QSA attention plan.  `gated_output` declares whether the model's attention uses the output gate (Qwen4 always
+/// does): when true, q_full may carry the gate half and attn_gated may be requested; when false, q_full and
+/// attn_gated must be null.  `eps` is currently unused by the attention arithmetic (scale is 1/sqrt(head_dim))
+/// and must be finite and >= 0.
 struct QsaAttnPlan {
     QsaShape shape;
     QsaKvMode kv_mode = QsaKvMode::F16;
@@ -453,17 +492,33 @@ struct QsaAttnPlan {
 };
 
 /// QSA attention call.  The model produces q/q_full (normed + rotated), new_k/new_v (normed + rotated), indexer
-/// selection ids/steps and passes the layer's pools; the op appends new_k/new_v at each row's step pos into the
-/// paged pool (updating pools), then runs sparse attention over the selected cells:
-///   * qsa_decode_attn: rows are decode/verify rows (one or a window), each with its own selection ids[r]
-///     (qsa_decode_attn_batch contract).
-///   * qsa_prompt_attn: rows are a prompt chunk (causal/block-causal selection per row built by the model's
-///     selection steps; qsa_prompt_attn contract).  May use any internal tiling; not required to be bitwise equal
-///     to the decode kernel (upstream prompt attention is not bitwise equal either; parity gate required).
-/// Attn output is device FP32 [rows][n_head][head_dim] raw; `attn_gated` optional [rows][n_head][head_dim] FP32
-/// receives attn * sigmoid(gate half of q_full) (same math as native_qsa_gate_apply).  q_full [rows][n_head]
-/// [2*head_dim], the second half per head is the gate.  new_k/new_v [rows][n_head_kv][head_dim] FP32 (already
-/// normed/rotated; appended as F16 or INT8 per pool format using the upstream quantization convention).
+/// selection ids/steps and passes the layer's pools; the op appends new_k/new_v at each active row's step pos
+/// into the paged pool (updating pools), then runs sparse attention over the selected cells:
+///   * append: for each row r with width = steps[r][kQsaStepWidth] > 0, cell = steps[r][kQsaStepPos] (>= 0):
+///       F16:  value = fp16( clamp_half_finite(x) ), stored as uint16 at physical row
+///             (page * n_head_kv + h) * page_size + (cell % page_size), page = page_table[cell / page_size].
+///       INT8: per (row, kv head, 64-value group): x = clamp_half_finite(value), amax = max |x|,
+///             sbits = fp16(min(amax/127, 65504)), sf = float(sbits), qcap = min(127, floor(65504/sf)),
+///             code = clamp(round_nearest_even(x / sf), -qcap, qcap) (0 when sf == 0); codes int8 at the same
+///             physical row * head_dim + d, scale fp16 at physical row * (head_dim/64) + group.
+///             Rows with page < 0 skip the store (no host mirror exists in v1).  Quiet rows (width <= 0) are
+///             skipped entirely (no append; zero output).
+///   * attention: per row r, active cells are ids[r][0..width) (ids is [rows][cap]); width comes from steps.
+///     GQA mapping is kv = h / (n_head / n_head_kv) (integer division, NOT h % n_head_kv).
+///     score(h, j) = (q[r,h] . K(cell_j, kv)) / sqrt(head_dim), softmax over valid selected cells, where a cell
+///     with page_table[cell / page_size] < 0 is masked (weight 0); dequantization is INT8 code * fp16 scale
+///     with a non-finite scale read as 0, or F16 stored values.  attn[r,h] = sum_j p_j * V(cell_j, kv) (FP32).
+///     Output attn is raw attention always; attn_gated, when non-null, receives
+///     attn * sigmoid(q_full[r,h,head_dim + d]) (FP32, same math as native_qsa_gate_apply) and requires
+///     plan.gated_output and q_full non-null.
+///   * qsa_decode_attn: rows are decode/verify rows, each with its own selection ids[r] (qsa_decode_attn_batch
+///     contract).  qsa_prompt_attn: rows are a prompt chunk whose per-row steps/ids already encode the causal /
+///     block-causal selection (the model builds steps with n_kv = pos+1 and the indexer selection); both ops
+///     apply the same selected-cell attention arithmetic (no additional mask beyond per-row width and invalid
+///     pages).  Internal tiling may differ, so outputs are mathematically equal, not promised bitwise equal.
+/// Attn output is device FP32 [rows][n_head][head_dim]; q_full is [rows][n_head][2*head_dim], second half gate.
+/// new_k/new_v are [rows][n_head_kv][head_dim] FP32 (already normed/rotated).  Arithmetic is capture-safe:
+/// no host readback, no allocation, no synchronization.
 struct QsaAttnArgs {
     const float* q = nullptr;           ///< device [rows][n_head][head_dim] FP32 (query half, normed+rotated)
     const float* q_full = nullptr;      ///< optional device [rows][n_head][2*head_dim] (for gate; null if ungated)
@@ -612,14 +667,13 @@ uint32_t required_ops(const Geometry& geometry);
 
 /// Registers this model's extension table with every old-GPU backend registry compiled into this build (legacy:
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
-/// an upstream profile returns NotImplemented without side effects.  The table holds the Phase 1 portable CUDA ops
-/// (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/ple_block/shared_expert_gated); the four QSA
-/// ops stay null until Phase 2, so the planner still refuses a full Qwen4 run naming exactly those ops.
+/// an upstream profile returns NotImplemented without side effects.  The table holds all 14 Phase 1+2 portable CUDA
+/// ops (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
+/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated) in old-GPU builds.
 backend::Result register_extensions();
 
-/// The model-owned extension table pointer (Phase 1 portable CUDA ops in old-GPU builds, all-null in upstream
-/// builds; QSA ops remain null until they are ported).  Exposed for tests and registration without constructing a
-/// Device.
+/// The model-owned extension table pointer (all 14 portable CUDA ops in old-GPU builds, all-null in upstream
+/// builds).  Exposed for tests and registration without constructing a Device.
 const Ops* extension_ops();
 
 }  // namespace basalt::models::qwen4exp::backend_ext
