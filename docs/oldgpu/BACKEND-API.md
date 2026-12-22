@@ -297,6 +297,16 @@ and the new fields are appended to existing tables).
   startup margin. `--spec 0` is needed for a pack that embeds an MTP drafter: drafting/vision/
   quantized KV remain refused by the migrated backend.
 
+### Shape/format validation (round-4 audit fixes)
+
+- The extension GDN planner and launch path validate every weight's format geometry and require whole
+  format blocks per row (`cols % block_elems == 0`), refusing unaligned Q8_0/K-quant/IQ columns and
+  too-small `row_bytes` instead of letting the Q8_0 fast path truncate or block decoders overread.
+- Extension GDN requires a nonzero `MixerPlan.state_bytes` equal to the upstream GDN state size
+  (`(S*h_v*S + C*3)*4`), validated at plan build, in `backend_run.hpp`'s runtime dispatch and in the
+  extension kernel before launch; negative/zero glue row/count arguments are refused while zero
+  counts remain documented no-ops. Loader also refuses unaligned Q8_0 rows and non-2D linear shapes.
+
 ### Remaining gaps
 
 - Drafters (`MTP`/`DFlash2`), vision/M-RoPE rows, quantized KV (`--kv int8/nvfp4/k8v5`) and

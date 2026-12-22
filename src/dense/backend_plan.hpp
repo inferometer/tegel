@@ -22,6 +22,8 @@
 #include "basalt/backend/plan.hpp"
 #include "basalt/kernels/sampler.hpp"
 
+#include "../backend/common/lowbit_geometry.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -401,12 +403,23 @@ inline uint32_t required_gdn_conventions(const Geometry& g) {
     return bits;
 }
 
+/// Upstream qwen35 GDN state size (conv history [C][3] + recurrence [S][h_v][S], FP32).  Geometry must be positive.
+inline int64_t extension_gdn_state_bytes(const Geometry& g) {
+    if (g.gdn_state <= 0 || g.gdn_v_heads <= 0) return 0;
+    const int64_t C = g.conv_channels();
+    if (C <= 0) return 0;
+    return (static_cast<int64_t>(g.gdn_state) * static_cast<int64_t>(g.gdn_v_heads) * g.gdn_state +
+            static_cast<int64_t>(C) * 3) * 4;
+}
+
 /// Adapter-side validation for a GDN MixerPlan that is dispatched through the model extension (never through the
 /// generic T4 MixerOps).  The generic arch prepare_mixer ignores the convention flags above and assumes the T4
 /// conv-first state layout, so extension GDN plans are validated here and skipped from generic prepare.
 inline backend::Result validate_extension_gdn_plan(const Geometry& g, const backend::MixerPlan& m) {
     auto bad = [](std::string msg) { return backend::error(std::move(msg)); };
     const int h_v = g.gdn_v_heads, S = g.gdn_state, C = g.conv_channels(), VD = g.value_width();
+    if (g.n_embd <= 0 || h_v <= 0 || S <= 0 || C <= 0 || VD <= 0 || g.gdn_conv != 4)
+        return bad("extension GDN plan: invalid qwen35 GDN/geometry dimensions");
     if (m.shape.kind != backend::MixerKind::Gdn) return bad("extension GDN plan: MixerShape kind is not Gdn");
     if (m.shape.n_embd != g.n_embd || m.shape.n_head != h_v || m.shape.head_dim != S ||
         m.shape.conv_width != 4 || m.shape.state_size != S || m.shape.inner_size != C || !m.shape.gated)
@@ -422,17 +435,38 @@ inline backend::Result validate_extension_gdn_plan(const Geometry& g, const back
             return bad(std::string("extension GDN plan: weight ") + what + " is missing or has the wrong shape");
         return backend::Result{};
     };
-    backend::Result r = shape_ok(m.qkv, C, g.n_embd, "qkv");
+    // The extension GDN kernel decodes a fixed set of row-block formats.  Validate the format geometry and whole-row
+    // block alignment here (the Q8_0 fast path and block decoders truncate/overread unaligned columns otherwise).
+    auto matrix_ok = [&](const backend::WeightPlan& p, int64_t rows, int64_t cols, const char* what) {
+        backend::Result sr = shape_ok(p, rows, cols, what);
+        if (!sr.ok()) return sr;
+        const backend::QuantFormat fmt =
+            p.device_fmt != backend::QuantFormat::Unknown ? p.device_fmt : p.source_fmt;
+        int elems = 0, bytes = 0;
+        if (!backend::lowbit::geometry(fmt, elems, bytes))
+            return backend::refused(std::string("extension GDN plan: weight ") + what + " format " +
+                                    backend::quant_format_name(fmt) +
+                                    " is not supported by the qwen35 extension GDN kernel");
+        if (cols % elems != 0)
+            return backend::refused(std::string("extension GDN plan: weight ") + what + " columns " +
+                                    std::to_string(cols) + " are not a multiple of the " +
+                                    backend::quant_format_name(fmt) + " block size " + std::to_string(elems));
+        const int64_t expected_rb = (cols / elems) * bytes;
+        if (p.row_bytes < 0 || (p.row_bytes > 0 && p.row_bytes < expected_rb))
+            return bad(std::string("extension GDN plan: weight ") + what + " row_bytes " +
+                       std::to_string(p.row_bytes) + " is smaller than the row width " +
+                       std::to_string(expected_rb));
+        return backend::Result{};
+    };
+    backend::Result r = matrix_ok(m.qkv, C, g.n_embd, "qkv");
     if (!r.ok()) return r;
-    r = shape_ok(m.z, VD, g.n_embd, "z");
+    r = matrix_ok(m.z, VD, g.n_embd, "z");
     if (!r.ok()) return r;
-    r = shape_ok(m.a, h_v, g.n_embd, "a");
+    r = matrix_ok(m.a, h_v, g.n_embd, "a");
     if (!r.ok()) return r;
-    r = shape_ok(m.b, h_v, g.n_embd, "b");
+    r = matrix_ok(m.b, h_v, g.n_embd, "b");
     if (!r.ok()) return r;
     r = shape_ok(m.conv, C, 4, "conv");
-    if (!r.ok()) return r;
-    r = shape_ok(m.out, g.n_embd, VD, "out");
     if (!r.ok()) return r;
     const backend::QuantFormat conv_fmt = m.conv.device_fmt != backend::QuantFormat::Unknown
                                               ? m.conv.device_fmt
@@ -440,9 +474,21 @@ inline backend::Result validate_extension_gdn_plan(const Geometry& g, const back
     if (conv_fmt != backend::QuantFormat::F32 && conv_fmt != backend::QuantFormat::F16 &&
         conv_fmt != backend::QuantFormat::BF16)
         return backend::refused("extension GDN plan: conv weight format must be F32/F16/BF16");
+    {
+        int elems = 0, bytes = 0;
+        backend::quant_block_geometry(conv_fmt, elems, bytes);
+        const int64_t expected_rb = (int64_t) 4 * bytes;
+        if (m.conv.row_bytes < 0 || (m.conv.row_bytes > 0 && m.conv.row_bytes < expected_rb))
+            return bad("extension GDN plan: weight conv row_bytes " + std::to_string(m.conv.row_bytes) +
+                       " is smaller than the row width " + std::to_string(expected_rb));
+    }
+    r = matrix_ok(m.out, g.n_embd, VD, "out");
+    if (!r.ok()) return r;
     if (m.norm_w == nullptr || m.dt_bias == nullptr || m.a_log == nullptr)
         return bad("extension GDN plan: dt_bias/a_log(norm ssm_a)/norm_w must be populated");
-    const int64_t state_bytes = (static_cast<int64_t>(S) * h_v * S + static_cast<int64_t>(C) * 3) * 4;
+    const int64_t state_bytes = extension_gdn_state_bytes(g);
+    if (state_bytes <= 0 || m.state_bytes <= 0)
+        return bad("extension GDN plan: state_bytes must be nonzero and equal the upstream GDN state size");
     if (m.state_bytes != state_bytes)
         return bad("extension GDN plan: state_bytes is not the upstream GDN state size");
     return {};
@@ -591,8 +637,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
             if (g.gdn_gate == kernels::GdnGate::Silu) m.flags |= dense::backend_ext::kMixerFlagGdnGateSilu;
             // Plan-wide extension dispatch was validated above; record the upstream state size explicitly instead of
             // letting generic prepare_mixer derive the T4 conv-first layout (same byte total, different meaning).
-            m.state_bytes = static_cast<int64_t>((static_cast<uint64_t>(S) * h_v * S +
-                                                   static_cast<uint64_t>(C) * 3) * 4);
+            m.state_bytes = extension_gdn_state_bytes(g);
             m.ops = &dev.ops().mixer;
             m.backend_tag = 0;
             backend::Result vr = validate_extension_gdn_plan(g, m);

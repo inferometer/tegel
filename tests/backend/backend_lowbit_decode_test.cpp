@@ -37,6 +37,12 @@ int main() {
         QuantFormat::Q6_K, QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
         QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
     };
+    {
+        int be = 0, bb = 0;
+        check(!lowbit::geometry(QuantFormat::Q8_1, be, bb), "lowbit geometry rejects activation-only Q8_1");
+        check(!lowbit::geometry(QuantFormat::Unknown, be, bb), "lowbit geometry rejects Unknown");
+        check(!lowbit::geometry(QuantFormat::IQ1_S, be, bb), "lowbit geometry rejects repack-only IQ1_S");
+    }
     uint32_t rng = 0x9e3779b9u;
     for (QuantFormat f : fmts) {
         int be = 0, bb = 0;

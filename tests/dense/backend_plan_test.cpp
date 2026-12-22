@@ -761,10 +761,41 @@ void test_extension_gdn_plan_validation() {
     r = validate_extension_gdn_plan(g, m);
     check(!r.ok() && contains(r.message, "state_bytes"), "extension GDN plan validation refuses wrong state size");
     m.state_bytes += 4;
+    const int64_t expected_state = m.state_bytes;
+    m.state_bytes = 0;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && contains(r.message, "state_bytes") && contains(r.message, "nonzero"),
+          "extension GDN plan validation refuses zero state_bytes");
+    m.state_bytes = expected_state;
     m.qkv.rows = C - 1;
     r = validate_extension_gdn_plan(g, m);
     check(!r.ok() && contains(r.message, "weight qkv"), "extension GDN plan validation refuses wrong weight shape");
     m.qkv.rows = C;
+    m.qkv.source_fmt = m.qkv.device_fmt = QuantFormat::Q8_1;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && r.status == Status::Refused && contains(r.message, "not supported"),
+          "extension GDN plan validation refuses unsupported weight format");
+    m.qkv.source_fmt = m.qkv.device_fmt = QuantFormat::Q8_0;
+    m.qkv.row_bytes = -1;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && contains(r.message, "row_bytes"), "extension GDN plan validation refuses negative row_bytes");
+    m.qkv.row_bytes = 0;
+    {
+        // Q8_0 columns of 48 are not whole 32-value blocks: the Q8_0 fast path would truncate.
+        Geometry g48 = g;
+        g48.n_embd = 48;
+        MixerPlan m48 = m;
+        m48.shape.n_embd = 48;
+        m48.qkv.cols = 48;
+        m48.z.cols = 48;
+        m48.a.cols = 48;
+        m48.b.cols = 48;
+        m48.out.rows = 48;
+        r = validate_extension_gdn_plan(g48, m48);
+        check(!r.ok() && r.status == Status::Refused && contains(r.message, "multiple") &&
+                  contains(r.message, "block size"),
+              "extension GDN plan validation refuses unaligned Q8_0 columns");
+    }
     m.conv.device_fmt = QuantFormat::Q8_0;
     r = validate_extension_gdn_plan(g, m);
     check(!r.ok() && r.status == Status::Refused && contains(r.message, "conv weight format"),
@@ -1028,10 +1059,51 @@ void test_qwen35_extension_registration() {
         check(!vr.ok() && contains(vr.message, "qkv weight shape mismatch"),
               "extension gdn_step refuses mismatched weight shape before launch");
         plan.qkv.rows = 64;
+        const int64_t exact_state = static_cast<int64_t>((16 * 2 * 16 + 64 * 3) * 4);
         plan.state_bytes = 16;
         vr = ops->gdn_step(*dev, plan, args, gdn);
         check(!vr.ok() && contains(vr.message, "state_bytes too small"),
               "extension gdn_step refuses too-small state_bytes before launch");
+        plan.state_bytes = 0;
+        vr = ops->gdn_step(*dev, plan, args, gdn);
+        check(!vr.ok() && contains(vr.message, "state_bytes") && contains(vr.message, "nonzero"),
+              "extension gdn_step refuses zero state_bytes before launch");
+        plan.state_bytes = exact_state + 4;
+        vr = ops->gdn_step(*dev, plan, args, gdn);
+        check(!vr.ok() && contains(vr.message, "state_bytes") && contains(vr.message, "equal"),
+              "extension gdn_step refuses oversized state_bytes before launch");
+        plan.state_bytes = exact_state;
+
+        MixerPlan bad = plan;
+        bad.shape.n_embd = 33;
+        set_mat(bad.qkv, 64, 33);
+        bad.qkv.source_fmt = bad.qkv.device_fmt = QuantFormat::Q8_0;
+        bad.qkv.row_bytes = 0;
+        vr = ops->gdn_step(*dev, bad, args, gdn);
+        check(!vr.ok() && vr.status == Status::Refused && contains(vr.message, "multiple") &&
+                  contains(vr.message, "block size"),
+              "extension gdn_step refuses unaligned Q8_0 columns before launch");
+        bad = plan;
+        set_mat(bad.qkv, 64, 32);
+        bad.qkv.row_bytes = 16;
+        vr = ops->gdn_step(*dev, bad, args, gdn);
+        check(!vr.ok() && contains(vr.message, "row_bytes"),
+              "extension gdn_step refuses too-small row_bytes before launch");
+        bad = plan;
+        bad.shape.conv_width = 3;
+        vr = ops->gdn_step(*dev, bad, args, gdn);
+        check(!vr.ok() && contains(vr.message, "conv_width"),
+              "extension gdn_step refuses invalid conv_width before launch");
+        check(!ops->add_rows(*dev, nullptr, nullptr, -1, Stream{}).ok(),
+              "extension add_rows refuses negative count before launch");
+        check(!ops->load_mapped(*dev, nullptr, nullptr, -1, Stream{}).ok(),
+              "extension load_mapped refuses negative count before launch");
+        check(!ops->store_mapped(*dev, nullptr, nullptr, -1, Stream{}).ok(),
+              "extension store_mapped refuses negative count before launch");
+        check(!ops->embed_rows(*dev, nullptr, nullptr, -1, 8, nullptr, Stream{}).ok(),
+              "extension embed_rows refuses negative rows before launch");
+        check(!ops->rms_norm(*dev, nullptr, nullptr, nullptr, -1, 8, 1e-6f, Stream{}).ok(),
+              "extension rms_norm refuses negative rows before launch");
     }
 
     // Auto planning must build on every enabled arch backend's device caps and prepare path, not only Ampere.

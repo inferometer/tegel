@@ -36,6 +36,9 @@ inline std::string linear_type_error(const std::string& base, uint32_t type, int
     if (type == kTypeNvfp4)
         return "qwen35: " + base + ".weight is NVFP4 in ggml blocks, from a pack older than NVFP4_PLANES: re-convert the "
                "pack (tools/convert/convert.py --checkpoint, docs/model-file.md)";
+    if (type == kTypeQ8_0 && cols % 32 != 0)
+        return "qwen35: " + base + ".weight: Q8_0 rows of " + std::to_string(cols) +
+               " values must be whole 32-value blocks";
 #if defined(BASALT_INFERRUM_OLDGPU)
     if (const int be = lowbit_block_values(type); be > 0) {
         if (cols % be != 0)
