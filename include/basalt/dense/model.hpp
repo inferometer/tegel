@@ -118,8 +118,9 @@ struct Geometry {
     int attn_layers() const;
     int conv_channels() const { return 2 * gdn_k_heads * gdn_state + gdn_v_heads * gdn_state; }
     int value_width() const { return gdn_v_heads * gdn_state; }
-    /// Empty when the shared kernels take this geometry, else why not.
-    std::string check() const;
+    /// Empty when the shared kernels take this geometry, else why not.  With backend_gdn the
+    /// upstream GDN kernel capability checks are deferred until backend plan selection falls back.
+    std::string check(bool backend_gdn = false) const;
 };
 
 struct Weights {

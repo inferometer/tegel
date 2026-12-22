@@ -62,7 +62,7 @@ void* Arena::take_bytes(size_t n) {
 int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Gdn); }
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
 
-std::string Geometry::check() const {
+std::string Geometry::check(bool backend_gdn) const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
@@ -72,7 +72,9 @@ std::string Geometry::check() const {
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
         return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
-    if (gdn_layers() > 0) {
+    if (gdn_layers() > 0 && !backend_gdn) {
+        // INFERRUM: old-GPU builds replace the upstream sm_90 prompt/window GDN kernels with refusing
+        // stubs; when a backend Device is attached the plan builder validates those layers itself.
         if (!kernels::gdn_prompt_supported(gdn_state, gdn_k_heads, gdn_v_heads, gdn_conv)) return "GDN geometry not supported";
         if (!kernels::dec_gdn_rec_supported(n_embd)) return "GDN window kernel not built for this width";
     }
@@ -636,10 +638,15 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->o = o;
     m->rows = window_rows(o.sessions);
     m->batch.set_slots(o.sessions);
-    if (const std::string e = g.check(); !e.empty()) {
+    // INFERRUM-BEGIN: an attached backend Device may supply the GDN path when the old-GPU
+    // upstream prompt/window kernels are refusing stubs (T5), so defer the upstream GDN check.
+    const bool backend_requested = backend_detail::backend_mode_from_env() != backend_detail::BackendMode::Off &&
+                                   !o.backend_devices.empty();
+    if (const std::string e = g.check(backend_requested); !e.empty()) {
         err = o.arch + ": " + e;
         return nullptr;
     }
+    // INFERRUM-END
     // the adapter refuses these at its flags; a caller of this stack that skips them gets the reason here, not cells
     // misread: the write's Hadamard transform and kv4_to_int8 take a head as one transform's width, the format lives in
     // the int8 buffers, and streamed cells are only ever read as int8
@@ -694,6 +701,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                                       o.arch.c_str(), (why.empty() ? r.message : why).c_str());
                 }
             }
+        }
+    }
+    // INFERRUM-BEGIN: if backend planning fell back, the upstream dense kernels must accept the geometry.
+    if (!m->backend && backend_requested) {
+        if (const std::string e = g.check(false); !e.empty()) {
+            err = o.arch + ": " + e + " (backend GDN path unavailable)";
+            return nullptr;
         }
     }
     // INFERRUM-END
