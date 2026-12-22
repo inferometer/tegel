@@ -109,7 +109,10 @@ std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
 }
 
 // What a split keeps free on card `card`: a margin on every card, and the reserve beside it on the main card.
-uint64_t split_keep(size_t card, int reserve_mib) { return ((card == 0 ? (uint64_t) std::max(reserve_mib, 0) : 0) + 512) << 20; }
+// INFERRUM-BEGIN: 128 MiB plan margin (the split scratch already counts 512 MiB of unallocated headroom per card; 512 MiB
+// here too kept a 14.1 GiB Q3_K_XL pack from fitting two 8 GiB cards) (T1/T2)
+uint64_t split_keep(size_t card, int reserve_mib) { return ((card == 0 ? (uint64_t) std::max(reserve_mib, 0) : 0) + 128) << 20; }
+// INFERRUM-END
 
 // What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: its free memory
 // (`free`, per card), less the reserve on the main card and a margin on every card.
@@ -119,7 +122,7 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     uint64_t main_weights = 0;
     for (const TensorInfo& t : gg.tensors())
         if (!t.name.starts_with("blk.") && on_card(t.name, o, 0, 0)) main_weights += weight_bytes(t);
-    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) free.size());
+    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) free.size(), !o.backend_devices.empty());
     for (size_t i = 0; i < free.size(); ++i) {
         const uint64_t keep = split_keep(i, reserve_mib);
         s.room.push_back(free[i] > keep ? free[i] - keep : 0);
@@ -228,6 +231,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     moe_ = is_moe(gg);
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    // INFERRUM-BEGIN: layer-split runs read smaller prompt chunks so both cards' prompt scratch fits 8 GiB (T2)
+    if (req.gpus.mode == program::GpuMode::Split) o.prompt_chunk = dense::kSplitChunk;
+    // INFERRUM-END
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
@@ -265,31 +271,44 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                                   "qwen35 dense extension registration unavailable (%s); the backend stage-op path "
                                   "will not be used (upstream dense kernels)", reg.message.c_str());
             }
-            if (req.gpus.cards.size() != 1) {
+            if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Split) {
                 if (mode == dense::backend_detail::BackendMode::Force) {
-                    err = "qwen35: INFERRUM_DENSE_BACKEND=force needs a single GPU; multi-card dense models are not migrated yet";
+                    err = "qwen35: INFERRUM_DENSE_BACKEND=force supports one card or gpu-mode split; "
+                          "multi-card peer/tensor dense runs are not migrated yet";
                     return false;
                 }
-                basalt::log::info("basalt qwen35", "backend stage-op path unavailable (multi-card run); using the upstream dense kernels");
+                basalt::log::info("basalt qwen35", "backend stage-op path unavailable (multi-card mode other than split); "
+                                  "using the upstream dense kernels");
             } else {
-                backend::Device* dev = req.gpus.cards[0].backend_device;
+                // One backend Device per card (mixed-arch split: the main card's and each later card's own Device are
+                // matched to the Model's CUDA ordinal by select_device).  A failure falls back (auto) or fails (force).
                 std::string why;
-                if (dev == nullptr) {
-                    std::unique_ptr<backend::Device> opened;
-                    const backend::Result r = backend::cuda::open_cuda_device(req.gpus.cards[0].device, opened, &why);
-                    if (r.ok() && opened != nullptr) {
-                        dev = opened.get();
-                        owned_backends_.push_back(std::move(opened));
-                    } else if (why.empty()) {
-                        why = r.message.empty() ? "backend device could not be opened" : r.message;
+                bool all_ok = true;
+                for (const model::GpuCards::Card& card : req.gpus.cards) {
+                    backend::Device* dev = card.backend_device;
+                    if (dev == nullptr) {
+                        std::unique_ptr<backend::Device> opened;
+                        why.clear();
+                        const backend::Result r = backend::cuda::open_cuda_device(card.device, opened, &why);
+                        if (r.ok() && opened != nullptr) {
+                            dev = opened.get();
+                            owned_backends_.push_back(std::move(opened));
+                        } else if (why.empty()) {
+                            why = r.message.empty() ? "backend device could not be opened" : r.message;
+                        }
                     }
-                }
-                if (dev != nullptr) {
+                    if (dev == nullptr) {
+                        all_ok = false;
+                        break;
+                    }
                     o.backend_devices.push_back(dev);
-                } else if (mode == dense::backend_detail::BackendMode::Force) {
-                    err = "qwen35: INFERRUM_DENSE_BACKEND=force: " + why;
-                    return false;
-                } else {
+                }
+                if (!all_ok) {
+                    o.backend_devices.clear();
+                    if (mode == dense::backend_detail::BackendMode::Force) {
+                        err = "qwen35: INFERRUM_DENSE_BACKEND=force: " + why;
+                        return false;
+                    }
                     basalt::log::info("basalt qwen35", "backend stage-op path unavailable (%s); using the upstream dense kernels", why.c_str());
                 }
             }
@@ -454,11 +473,16 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // dense::size_kv_pool alone: the count its refusal names is the one a start with it holds
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
-                            (req.gpus.cards.size() < 2 ? 0
-                             : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
-                                                       : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
+    const size_t pchunk = o.prompt_chunk > 0 ? (size_t) o.prompt_chunk : 0;
+    uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident, pchunk) +
+                      (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
+                      (req.gpus.cards.size() < 2 ? 0
+                       : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash, o.backend_devices.empty() ? 2 : 4, pchunk)
+                                                 : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
+    // INFERRUM-BEGIN: on a layer split shared_bytes' 512 MiB plan spare and session_refusal's 512 MiB startup margin are
+    // the same headroom counted twice; the split's own room check already held the spare, so keep one margin here (T2)
+    if (split_at_ > 0) need_b -= (uint64_t) 512 << 20;
+    // INFERRUM-END
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
@@ -871,8 +895,9 @@ const uint16_t* Loaded::bf16_pair(const GgufFile& gg, const std::string& a, cons
     return (const uint16_t*) d;
 }
 
-// `<base>.weight` (Q8_0, NVFP4_PLANES or F8_E4M3, rows x cols) and, for the last two, its tensor scale `<base>.scale`
-// (F32 [1]; the F8 head's may be F32 [rows], a scale per row)
+// `<base>.weight` (Q8_0, NVFP4_PLANES or F8_E4M3, rows x cols; old-GPU builds also accept the low-bit K/IQ dense
+// types linear_type_error lists) and, for the last two, its tensor scale `<base>.scale` (F32 [1]; the F8 head's may
+// be F32 [rows], a scale per row)
 bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err) {
     auto it = tensors_.find(base + ".weight");
     if (it == tensors_.end()) {

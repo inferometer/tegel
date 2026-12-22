@@ -116,8 +116,10 @@ inline CodecProfile profile_from_device(const Device& device) { return profile_f
 ///   * MXFP8: Decode on Ampere/Turing/Volta; Repack to Q8_0 on Pascal (load-time, explicit allow_repack).
 ///   * NVFP4_PLANES: None on Ampere/Turing (no whole-matrix plane decoder; refused), Repack to Q8_0 on Volta and
 ///     Pascal (explicit allow_repack).
-///   * IQ1_S/IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S: Repack to Q8_0 on every old-card family through the exact scalar
-///     decoders in reference.cpp (load-time, explicit allow_repack required); never Native or Decode on device.
+///   * IQ2_XXS/XS/S, IQ3_XXS/S: Decode on every old-card family (scalar on-the-fly device decoder in
+///     src/backend/common/lowbit_decode.hpp); see the legacy Q8_0 repack tier below.
+///   * IQ1_S/IQ1_M: Repack to Q8_0 on every old-card family through the exact scalar decoders in reference.cpp
+///     (load-time, explicit allow_repack required); never Native or Decode on device.
 ///   * Unknown family (future/other backends): capability-driven from DeviceCaps flags (F32/F16/BF16 Native,
 ///     Norm float Native, Vision None, dp4a/tensor flags may promote formats to Native, FP8/FP4 flags may promote
 ///     the corresponding formats).
@@ -195,7 +197,7 @@ bool scalar_decoder_available(QuantFormat fmt);
 /// True for a weight format the scalar codec can decode (scalar_decoder_available minus activation-only Q8_1/Q8_K;
 /// Q8P has no decoder). Repack/dequantize paths use this instead of accepting activation-only formats as weights.
 bool scalar_weight_decoder_available(QuantFormat fmt);
-/// True for IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S: scalar-only formats with no device decoder, reported as
+/// True for IQ1_S/IQ1_M: scalar-only formats with no device decoder, reported as
 /// SupportLevel::Repack on old-card profiles and load-time repackable through the exact scalar codec when the
 /// caller explicitly allows repack (FormRequestEx/resolve_weight_ex or repack_to_host directly).
 bool scalar_repack_fallback_format(QuantFormat fmt);

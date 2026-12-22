@@ -219,10 +219,10 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
     return kv_resident > 0 && kv_resident < max_context ? kv_resident : max_context;
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident, size_t prompt_chunk) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, prompt_chunk > 0 ? prompt_chunk : kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -253,7 +253,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 }
 
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights, int n_cards) {
+                            uint64_t main_weights, int n_cards, bool backend_fp32) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
     // with the KV pool one conversation of the whole context counts: the slots beside it are made as the pool allows
@@ -266,10 +266,12 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     }
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
-    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
-    const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
+    const size_t pchunk = (size_t) prompt_chunk_rows(o);
+    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident, pchunk);
+    const uint64_t res_bytes = backend_fp32 ? 4 : 2;
+    const uint64_t later = scratch + 2ull * pchunk * g.n_embd * res_bytes;   // a later card: its scratch and the landing residuals
     s.fixed.assign((size_t) std::max(n_cards, 2), later);
-    s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd);
+    s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd, (size_t) res_bytes, pchunk);
     return s;
 }
 
@@ -378,8 +380,9 @@ bool Model::ensure_chunk(std::string& err) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
-    // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
-    int rows = kChunk;
+    // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by their chunk.
+    const int want_chunk = prompt_chunk_rows(o);
+    int rows = want_chunk;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
@@ -392,9 +395,9 @@ bool Model::ensure_chunk(std::string& err) {
         pre_arena.reserve(0);
         rows /= 2;
     }
-    if (rows < kChunk)
+    if (rows < want_chunk)
         basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
-                          rows, kChunk);
+                          rows, want_chunk);
     chunk = rows;
     const size_t T = (size_t) rows, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
     const size_t VD = (size_t) gg.value_width(), HV = (size_t) gg.gdn_v_heads, KV = (size_t) gg.n_kv * gg.head_dim;

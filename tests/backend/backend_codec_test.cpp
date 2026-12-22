@@ -196,10 +196,10 @@ void test_metadata_and_profiles() {
         check(codec::support_level(p, QuantFormat::EXL3_2, TensorRole::Dense) == L::None, "ampere EXL3 refused");
         check(codec::support_level(p, QuantFormat::IQ1_S, TensorRole::ExpertGateUp) == L::Repack,
               "ampere IQ1_S load-time Repack only");
-        check(codec::support_level(p, QuantFormat::IQ2_XXS, TensorRole::ExpertGateUp) == L::Repack,
-              "ampere IQ2_XXS load-time Repack only");
-        check(codec::support_level(p, QuantFormat::IQ3_S, TensorRole::Dense) == L::Repack,
-              "ampere IQ3_S load-time Repack only");
+        check(codec::support_level(p, QuantFormat::IQ2_XXS, TensorRole::ExpertGateUp) == L::Decode,
+              "ampere IQ2_XXS software decode");
+        check(codec::support_level(p, QuantFormat::IQ3_S, TensorRole::Dense) == L::Decode,
+              "ampere IQ3_S software decode");
         check(codec::support_level(p, QuantFormat::IQ1_S, TensorRole::Norm) == L::None,
               "ampere IQ1_S Norm refused");
         check(codec::support_level(p, QuantFormat::Q8_1, TensorRole::Dense) == L::None, "Q8_1 not a weight format");
@@ -343,10 +343,12 @@ void test_metadata_and_profiles() {
                   "IQ format has scalar weight decoder");
         }
         check(codec::scalar_repack_fallback_format(QuantFormat::IQ1_S) &&
-                  codec::scalar_repack_fallback_format(QuantFormat::IQ3_S) &&
+                  codec::scalar_repack_fallback_format(QuantFormat::IQ1_M) &&
+                  !codec::scalar_repack_fallback_format(QuantFormat::IQ2_XXS) &&
+                  !codec::scalar_repack_fallback_format(QuantFormat::IQ3_S) &&
                   !codec::scalar_repack_fallback_format(QuantFormat::IQ4_NL) &&
                   !codec::scalar_repack_fallback_format(QuantFormat::Q4_K),
-              "scalar_repack_fallback_format covers IQ1/IQ2/IQ3 only");
+              "scalar_repack_fallback_format covers IQ1 only");
         check(!codec::scalar_weight_decoder_available(QuantFormat::Q8_1) &&
                   !codec::scalar_weight_decoder_available(QuantFormat::Q8_K) &&
                   !codec::scalar_weight_decoder_available(QuantFormat::Q8P),
@@ -896,6 +898,11 @@ SupportLevel expected_old_backend_support(int major, int minor, QuantFormat fmt,
         case QuantFormat::Q6_K:
         case QuantFormat::IQ4_NL:
         case QuantFormat::IQ4_XS:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
         case QuantFormat::NVFP4:
         case QuantFormat::MXFP4:
         case QuantFormat::MXFP8:
@@ -1080,7 +1087,8 @@ void test_iq_codecs() {
         check(quant_block_geometry(c.fmt, elems, bytes) && elems == c.elems && bytes == c.bytes,
               "IQ block geometry matches ggml layout");
         check(codec::scalar_decoder_available(c.fmt) && codec::scalar_weight_decoder_available(c.fmt) &&
-                  codec::scalar_repack_fallback_format(c.fmt),
+                  codec::scalar_repack_fallback_format(c.fmt) ==
+                      (c.fmt == QuantFormat::IQ1_S || c.fmt == QuantFormat::IQ1_M),
               "IQ format capability flags");
 
         float got[256] = {};
@@ -1130,15 +1138,18 @@ void test_iq_codecs() {
     for (const auto& arch : archs) {
         const codec::CodecProfile profile = codec::profile_from_caps(caps_for(arch[0], arch[1]));
         for (const IqCase& c : cases) {
+            const bool repack_only = c.fmt == QuantFormat::IQ1_S || c.fmt == QuantFormat::IQ1_M;
+            const SupportLevel want = repack_only ? SupportLevel::Repack : SupportLevel::Decode;
             for (TensorRole role : {TensorRole::Dense, TensorRole::ExpertGateUp, TensorRole::ExpertDown,
                                     TensorRole::Router, TensorRole::Head, TensorRole::Embedding,
                                     TensorRole::SideTable}) {
-                check(codec::support_level(profile, c.fmt, role) == SupportLevel::Repack,
-                      "IQ SupportLevel truthfully Repack (load-time scalar fallback, never Native/Decode)");
+                check(codec::support_level(profile, c.fmt, role) == want,
+                      repack_only ? "IQ1 SupportLevel truthfully Repack (load-time scalar fallback)"
+                                  : "IQ2/IQ3 SupportLevel truthfully Decode (scalar device decoder)");
                 const codec::FormCapabilities fc = codec::form_capabilities(profile, c.fmt, role);
-                check(fc.level == SupportLevel::Repack && !fc.native && !fc.decode && fc.repack &&
+                check(fc.level == want && !fc.native && fc.decode == !repack_only && fc.repack &&
                           fc.repack_target == QuantFormat::Q8_0,
-                      "IQ FormCapabilities: Repack/native=false/decode=false/repack=true Q8_0");
+                      "IQ FormCapabilities truthful level + repack Q8_0");
                 check(codec::can_repack_to(profile, c.fmt, role, QuantFormat::Q8_0) &&
                           codec::can_repack_to(profile, c.fmt, role, QuantFormat::F16) &&
                           codec::can_repack_to(profile, c.fmt, role, QuantFormat::BF16) &&
@@ -1157,7 +1168,8 @@ void test_iq_codecs() {
     }
 
     // ---- IQ -> Q8_0/F16/F32 repack resolution through FormRequestEx on the common codec ----
-    for (const IqCase& c : cases) {
+    for (size_t ci = 0; ci < 2; ++ci) {
+        const IqCase& c = cases[ci];   // IQ1_S/IQ1_M: Repack-only load path
         WeightView src = make_view(c.fmt, 1, 256, c.block);
         float ref[256];
         check(codec::dequantize_weight_rows(src, ref).ok(), "IQ source decode for repack");
@@ -1224,6 +1236,7 @@ void test_iq_codecs() {
         codec::FormRequestEx ex;
         ex.request.source = src;
         ex.request.role = TensorRole::ExpertGateUp;
+        ex.request.policy.allow_decode = false;   // IQ3_S is Decode by default; force the explicit Repack target
         ex.request.policy.allow_repack = true;
         ex.repack_target = QuantFormat::F16;
         FormChoice choice;

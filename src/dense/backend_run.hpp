@@ -206,7 +206,21 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
     // Residual buffer: reuse WindowScratch::hl (allocated rows * n_vocab floats; compatibility requires n_vocab >= n_embd
     // and batch windows, which also use hl, are disabled on the migrated path).
     float* resid = reinterpret_cast<float*>(static_cast<void*>(b.hl));
-    if (!backend_glue_embed(m, b.tok, T, resid, s, err)) return false;
+    const SplitHand* hand = m.hand;
+    const bool split = hand != nullptr;
+    const auto op_ok = [&](const backend::Result& r, const char* what) -> bool { return backend_ok(r, what, err); };
+    if (m.lb > 0) {
+        // A later card of a layer split: wait for the residual from the previous card and load its FP32 rows.
+        if (!split) return backend_fail("dense backend: a later card has no split hand-off", err);
+        if (plans.ext == nullptr || plans.ext->wait_flag == nullptr || plans.ext->load_mapped == nullptr)
+            return backend_fail("dense backend: extension lacks cross-card hand-off ops", err);
+        if (!op_ok(plans.ext->wait_flag(dev, hand->flag, 1, backend_stream(s)), "split wait fwd")) return false;
+        if (!op_ok(plans.ext->load_mapped(dev, resid, hand->fwd32, static_cast<int64_t>(T) * H, backend_stream(s)),
+                   "split load fwd"))
+            return false;
+    } else {
+        if (!backend_glue_embed(m, b.tok, T, resid, s, err)) return false;
+    }
     for (int il = m.lb; il < m.le; ++il) {
         const LayerPlans& lp = plans.layers[static_cast<size_t>(il)];
         const Layer& L = m.w.layers[static_cast<size_t>(il)];
@@ -261,7 +275,43 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
             return backend_fail("dense backend: FfnPlan decode callback missing", err);
         if (!backend_ok(lp.ffn.ops->decode(dev, lp.ffn, fa), "dense backend ffn decode", err)) return false;
     }
-    if (m.lb > 0) return true;
+    if (m.lb > 0) {
+        if (split) {
+            const int64_t count = static_cast<int64_t>(T) * H;
+            if (m.split) {   // a middle card: hand to the next card and take its rows back
+                if (m.split_model == nullptr || m.split_model->hand == nullptr ||
+                    plans.ext == nullptr || plans.ext->store_mapped == nullptr || plans.ext->signal_flag == nullptr ||
+                    plans.ext->wait_flag == nullptr || plans.ext->load_mapped == nullptr)
+                    return backend_fail("dense backend: chain split hand-off is not configured", err);
+                SplitHand* down = m.split_model->hand;
+                if (!op_ok(plans.ext->store_mapped(dev, down->fwd32, resid, count, backend_stream(s)), "split store fwd"))
+                    return false;
+                if (!op_ok(plans.ext->signal_flag(dev, down->flag, 1, backend_stream(s)), "split signal fwd")) return false;
+                if (!op_ok(plans.ext->wait_flag(dev, down->flag + 1, 1, backend_stream(s)), "split wait ret")) return false;
+                if (!op_ok(plans.ext->load_mapped(dev, resid, down->ret32, count, backend_stream(s)), "split load ret"))
+                    return false;
+            }
+            if (plans.ext == nullptr || plans.ext->store_mapped == nullptr || plans.ext->signal_flag == nullptr)
+                return backend_fail("dense backend: extension lacks cross-card hand-off ops", err);
+            if (!op_ok(plans.ext->store_mapped(dev, hand->ret32, resid, count, backend_stream(s)), "split store ret"))
+                return false;
+            if (!op_ok(plans.ext->signal_flag(dev, hand->flag + 1, 1, backend_stream(s)), "split signal ret"))
+                return false;
+        }
+        return true;
+    }
+    if (split) {
+        const int64_t count = static_cast<int64_t>(T) * H;
+        if (plans.ext == nullptr || plans.ext->store_mapped == nullptr || plans.ext->signal_flag == nullptr ||
+            plans.ext->wait_flag == nullptr || plans.ext->load_mapped == nullptr)
+            return backend_fail("dense backend: extension lacks cross-card hand-off ops", err);
+        if (!op_ok(plans.ext->store_mapped(dev, m.hand->fwd32, resid, count, backend_stream(s)), "split store fwd"))
+            return false;
+        if (!op_ok(plans.ext->signal_flag(dev, m.hand->flag, 1, backend_stream(s)), "split signal fwd")) return false;
+        if (!op_ok(plans.ext->wait_flag(dev, m.hand->flag + 1, 1, backend_stream(s)), "split wait ret")) return false;
+        if (!op_ok(plans.ext->load_mapped(dev, resid, m.hand->ret32, count, backend_stream(s)), "split load ret"))
+            return false;
+    }
     // Head: HeadPlan applies the final norm (out_norm, eps) and writes float logits rows [T][n_vocab].
     if (!plans.has_head || plans.head.ops == nullptr || plans.head.ops->logits == nullptr)
         return backend_fail("dense backend: HeadPlan logits callback missing", err);

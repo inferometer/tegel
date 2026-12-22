@@ -7,16 +7,44 @@
 
 namespace basalt::dense {
 
-void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
-                 const int32_t* bounds) {
+bool chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
+                 const int32_t* bounds, std::string* err) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
     const int32_t own[2] = {0, T};
     cudaMemcpyAsync(b.bounds, bounds ? bounds : own, sizeof own, cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    if (tokens == nullptr && rows == nullptr) return;   // the residual is placed by the caller
+    if (pos3 != nullptr)
+        cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (tokens == nullptr && rows == nullptr) return true;   // the residual is placed by the caller
+    if (m.backend_active()) {
+        // Migrated dense path: FP32 residual rows in ChunkScratch::x; GPU embed through the extension glue op (the
+        // upstream embed/to_bf16 kernels have no old-GPU profile cubins).
+        backend_detail::ModelPlans& plans = *m.backend;
+        if (rows != nullptr) {
+            if (cudaMemcpyAsync(b.x, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                if (err != nullptr) *err = std::string("dense backend chunk rows copy: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        }
+        if (cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (err != nullptr) *err = std::string("dense backend chunk tokens copy: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        if (plans.ext == nullptr || plans.ext->embed_rows == nullptr) {
+            if (err != nullptr) *err = "dense backend: extension embed_rows is missing";
+            return false;
+        }
+        const backend::Result r = plans.ext->embed_rows(*plans.device, b.tok, m.w.embd, T, H, b.x,
+                                                        backend_detail::backend_stream(s));
+        if (!r.ok()) {
+            if (err != nullptr) *err = std::string("backend embed_rows: ") + r.message;
+            return false;
+        }
+        return true;
+    }
     // the chunk's input rows in FP32 (tmp), then the BF16 residual (the BF16 embedding rows exactly)
     if (rows != nullptr) {
         cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
@@ -27,9 +55,19 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
     if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    return true;
 }
 
-void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last) {
+bool chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps,
+                  bool read_last, std::string* err) {
+    if (m.backend_active()) {
+        std::string e;
+        if (!backend_detail::backend_chunk_layers(m, st, T, pos, l0, l1, read_last, e)) {
+            if (err != nullptr) *err = e;
+            return false;
+        }
+        return true;
+    }
     const Geometry& g = m.g;
     const Weights& w = m.w;
     const cudaStream_t s = st.stream;
@@ -68,6 +106,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }
+    return true;
 }
 
 void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j) {

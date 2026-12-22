@@ -39,7 +39,8 @@ Default location (`/mnt/models/inferrum-models/tiny-qwen35/`):
   logits buffer as the FP32 residual), so a 32-64 token vocabulary cannot be used with `n_embd=256`. The fixture uses
   261 tokens (>= 256).
 - The same compatibility check requires attention RMSNorm `eps` to equal `1e-6f` (the T4 attention kernel hardcodes
-  it) and GDN `conv_kernel == 4`; it also refuses quantized KV, vision, drafters and multi-card layer splits.
+  it) and GDN `conv_kernel == 4`; on the T5 backend path it also refuses quantized KV, vision and drafters; a
+  two-card layer split is supported (`--gpu 0,1 --gpu-mode split`, see below).
 - Upstream GDN kernels do not accept tiny dimensions:
   `gdn_prompt_supported(state, k_heads, v_heads, conv)` requires `state == 128`, `conv == 4`, and
   `(k_heads=16, v_heads=48|32)` or `(k_heads=8, v_heads=16)`; `dec_gdn_rec_supported(n_embd)` accepts only
@@ -92,3 +93,16 @@ BASALT=/path/to/oldgpu/basalt /mnt/models/inferrum-models/tiny-qwen35/tiny-qwen3
 Set `INFERRUM_DENSE_BACKEND=force` to require the migrated T5b dense backend instead of falling back. Expected startup
 logging includes the dense backend line (`qwen35: backend stage ops active on ... dense extension GDN`); the command
 prints one `T <token-id>` line per generated token.
+
+Two-card layer split (3070 + 2070 SUPER; expected tokens are identical to single-card):
+
+```sh
+LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 INFERRUM_DENSE_BACKEND=force \
+  basalt --model /mnt/models/inferrum-models/tiny-qwen35/tiny-qwen35.basalt \
+         --tokens "104,101,108,108,111" \
+         --gpu 0,1 --gpu-mode split --diag-gpu-cut 1 --max-context 1024 --max-new 8
+```
+
+`--diag-gpu-cut 1` puts layer 0 (GDN) on the main card and layer 1 (attention) on the second card; the default
+memory-share cut refuses this two-layer fixture because its fixed scratch/heap footprint dwarfs the two layers.
+Startup logs show `layer split: CUDA1 runs layers 1-1...` and two backend lines (cuda-ampere + cuda-turing).

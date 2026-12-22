@@ -57,11 +57,12 @@ Stage::~Stage() {
 }
 
 void Stage::send(Model& m, SessionState& st, int k, bool again, float* tail) {
-    const size_t bytes = (size_t) kChunk * m.g.n_embd * 2;
+    const size_t T = (size_t) prompt_chunk_rows(m.o), H = (size_t) m.g.n_embd;
+    const size_t bytes = T * H * (backend_fp32 ? 4 : 2);
     const cudaStream_t ms = st.stream;
     if (again) cudaStreamWaitEvent(ms, handed[k], 0);
     cudaMemcpyAsync(mout[k], m.cs.x, bytes, cudaMemcpyDeviceToDevice, ms);
-    if (tail) cudaMemcpyAsync(tail, m.cs.dacc, bytes * 2, cudaMemcpyDeviceToDevice, ms);
+    if (tail) cudaMemcpyAsync(tail, m.cs.dacc, T * H * 4, cudaMemcpyDeviceToDevice, ms);
     cudaEventRecord(m_done[k], ms);
     cudaStreamWaitEvent(m_out, m_done[k], 0);
     if (again) cudaStreamWaitEvent(m_out, lin_ready[k], 0);
@@ -74,7 +75,7 @@ void Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const in
     const core::OnDevice on(dev);
     Model& lm = *model;
     const int n = lm.le;   // a middle card of a split stops at its own last layer
-    const size_t bytes = (size_t) T * lm.g.n_embd * 2;
+    const size_t bytes = (size_t) T * lm.g.n_embd * (backend_fp32 ? 4 : 2);
     const cudaStream_t ls = ps.stream;
     // lands beside the read of the chunk before
     cudaStreamWaitEvent(l_in, handed[k], 0);
@@ -92,14 +93,22 @@ void Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const in
         for (size_t q = 0; q < tap_layers.size(); ++q) {
             const int tl = tap_layers[q];
             if (tl >= n) break;
-            chunk_layers(lm, ps, T, p, at, tl + 1, nullptr, read_last);
+            std::string lerr;
+            if (!chunk_layers(lm, ps, T, p, at, tl + 1, nullptr, read_last, &lerr) || !lerr.empty()) {
+                if (error.empty()) error = lerr.empty() ? "dense backend chunk layers failed" : lerr;
+                break;
+            }
             cudaMemcpyAsync(tap_rows[(size_t) tail * (size_t) n_taps + q], lm.cs.x, bytes, cudaMemcpyDeviceToHost, ls);
             at = tl + 1;
         }
         cudaEventRecord(taps_ready, ls);
     }
-    chunk_layers(lm, ps, T, p, at, n, nullptr, read_last);
-    if (last) cudaMemcpyAsync(last, lm.cs.x, (size_t) T * lm.g.n_embd * 2, cudaMemcpyDeviceToHost, ls);
+    if (error.empty()) {
+        std::string lerr;
+        if (!chunk_layers(lm, ps, T, p, at, n, nullptr, read_last, &lerr) || !lerr.empty())
+            error = lerr.empty() ? "dense backend chunk layers failed" : lerr;
+    }
+    if (last) cudaMemcpyAsync(last, lm.cs.x, bytes, cudaMemcpyDeviceToHost, ls);
     cudaEventRecord(stage_ev[2 * (size_t) i + 1], ls);
     cudaEventRecord(l_done[k], ls);
 }
@@ -108,9 +117,11 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     cudaGetDevice(&main_dev);
     dev = d;
     lo = l;
+    backend_fp32 = main.backend_active();
+    const size_t res_bytes = backend_fp32 ? 4 : 2;
     max_context = main.o.max_context;
     const Geometry& g = main.g;
-    const size_t T = kChunk, H = (size_t) g.n_embd;
+    const size_t T = split ? (size_t) prompt_chunk_rows(main.o) : (size_t) kChunk, H = (size_t) g.n_embd;
     const bool block = main.o.drafter == Drafter::Block;
     const BlockDrafter& bd = main.w.dflash;
     const int lend = layer_end > 0 ? layer_end : g.n_layers;
@@ -121,7 +132,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     BlockDrafter probe;
     probe.present = block || bd.window > 0;
     probe.window = bd.window;
-    const int n_tail = ring_tails(probe.present ? &probe : nullptr);
+    const int n_tail = ring_tails(probe.present ? &probe : nullptr, (int) T);
     {
         const core::OnDevice on(dev);
         Options o = main.o;
@@ -132,6 +143,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
             o.max_context = kChunk;   // its decode scratch is never used: the stage reads prompt chunks only
             o.sessions = 1;
             o.spec = 0;
+            o.prompt_chunk = 0;
         }
         o.draft = false;
         o.drafter = Drafter::None;
@@ -149,11 +161,11 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         model->w.dflash.target_layers = bd.target_layers.empty() ? targets : bd.target_layers;
         if (!model->ensure_chunk(err)) return false;
         if (split) {   // the landing residuals
-            if (!arena.reserve(kSlots * T * H * 2 + 4096)) {
+            if (!arena.reserve(kSlots * T * H * res_bytes + 4096)) {
                 err = "out of device memory for its landing buffers";
                 return false;
             }
-            for (uint16_t*& b : lin) b = arena.take<uint16_t>(T * H);
+            for (uint16_t*& b : lin) b = reinterpret_cast<uint16_t*>(arena.take_bytes(T * H * res_bytes));
         }
         bool ok = true;
         for (cudaStream_t* s : {&l_in}) ok = ok && cudaStreamCreateWithFlags(s, cudaStreamNonBlocking) == cudaSuccess;
@@ -167,13 +179,13 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     }
     {
         const core::OnDevice on(main_dev);
-        const size_t bytes = stage_main_bytes(g, block ? bd : BlockDrafter{});
+        const size_t bytes = stage_main_bytes(g, block ? bd : BlockDrafter{}, res_bytes, T);
         if (cudaMalloc(&main_mem, bytes) != cudaSuccess) {
             err = "out of device memory for its buffers on the main card";
             return false;
         }
         uint8_t* at = (uint8_t*) main_mem;
-        for (uint16_t*& b : mout) { b = (uint16_t*) at; at += T * H * 2; }
+        for (uint16_t*& b : mout) { b = (uint16_t*) at; at += T * H * res_bytes; }
         for (int j = 0; j < (n_tail ? n_tail + 1 : 0); ++j) { mtail.push_back((float*) at); at += T * H * 4; }
         bool ok = cudaStreamCreateWithFlags(&m_out, cudaStreamNonBlocking) == cudaSuccess;
         for (cudaEvent_t* set : {m_done, handed})
@@ -186,7 +198,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     uint8_t* positions = nullptr;
     bool ok = pin(positions, ((size_t) max_context * 3 + 4) * sizeof(int32_t));
     pos3 = (int32_t*) positions;
-    for (int k = 0; k < kSlots; ++k) ok = ok && pin(hand[k], T * H * 2);
+    for (int k = 0; k < kSlots; ++k) ok = ok && pin(hand[k], T * H * res_bytes);
     tap_rows.assign((size_t) n_tail * n_taps, nullptr);
     for (uint8_t*& t : tap_rows) ok = ok && pin(t, T * H * 2);
     if (!ok) {

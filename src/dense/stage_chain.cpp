@@ -53,12 +53,12 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
         }
         const core::OnDevice on(card_dev(*ss));
         if (!card->ensure_chunk(err)) return false;
-        const size_t bytes = (size_t) T * card->g.n_embd * 2;
+        const size_t bytes = (size_t) T * card->g.n_embd * (card->backend_active() ? 4 : 2);
         const bool main = card->lb == 0;
-        chunk_start(*card, *ss, main ? tokens : nullptr, main ? rows : nullptr, T, pos3, bounds);
+        if (!chunk_start(*card, *ss, main ? tokens : nullptr, main ? rows : nullptr, T, pos3, bounds, &err)) return false;
         if (residual) cudaMemcpyAsync(card->cs.x, residual, bytes, cudaMemcpyHostToDevice, ss->stream);
         if (main) {
-            chunk_layers(*card, *ss, T, pos, 0, card->le, bd);
+            if (!chunk_layers(*card, *ss, T, pos, 0, card->le, bd, false, &err)) return false;
         } else {
             Stage* mine = stage_owning(root, card);
             int at = card->lb;
@@ -67,14 +67,14 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
             if (mine != nullptr) {
                 for (int tl : mine->split_hand.taps) {
                     if (tl >= card->le) break;
-                    chunk_layers(*card, *ss, T, pos, at, tl + 1, nullptr, read_last);
+                    if (!chunk_layers(*card, *ss, T, pos, at, tl + 1, nullptr, read_last, &err)) return false;
                     if (save_taps && q < (int) mine->tap_rows.size() && mine->tap_rows[(size_t) q] != nullptr)
                         cudaMemcpyAsync(mine->tap_rows[(size_t) q], card->cs.x, bytes, cudaMemcpyDeviceToHost, ss->stream);
                     ++q;
                     at = tl + 1;
                 }
             }
-            chunk_layers(*card, *ss, T, pos, at, card->le, nullptr, read_last);
+            if (!chunk_layers(*card, *ss, T, pos, at, card->le, nullptr, read_last, &err)) return false;
         }
         Stage* down = card->split.get();
         if (down != nullptr && down->hand[0] != nullptr) {
@@ -122,7 +122,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
                 const std::function<bool()>& stop, std::string& err) {
     Stage& L = *m.split;
     const Geometry& g = m.g;
-    const int T = kChunk, H = g.n_embd;
+    const int T = prompt_chunk_rows(m.o), H = g.n_embd;
     constexpr int S = Stage::kSlots;
     if (!m.ensure_chunk(err)) return false;
     const bool block = m.o.drafter == Drafter::Block;
@@ -131,7 +131,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     const int64_t cap = block ? st.dctx_cap : 0, b0 = pos + n;
     const int chunks = (n + T - 1) / T;
     const int t_last = n - (chunks - 1) * T;
-    const size_t n_keep = block ? std::min((size_t) ring_tails(&bd), L.mtail.size()) : 0;
+    const size_t n_keep = block ? std::min((size_t) ring_tails(&bd, T), L.mtail.size()) : 0;
     int32_t* bnd = L.pos3;
     int32_t* pos3 = L.pos3 + 4;
     bnd[0] = 0;
@@ -217,8 +217,8 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         const int32_t* p3 = pos3 + (size_t) i * T * 3;
         {
             const core::OnDevice on(card_dev(st));
-            chunk_start(m, st, tokens + (size_t) i * T, nullptr, t, p3, bc);
-            chunk_layers(m, st, t, p, 0, m.le, block ? &bd : nullptr);
+            if (!chunk_start(m, st, tokens + (size_t) i * T, nullptr, t, p3, bc, &err)) return false;
+            if (!chunk_layers(m, st, t, p, 0, m.le, block ? &bd : nullptr, false, &err)) return false;
             L.send(m, st, k, again, tail ? L.mtail[tail_pos.size()] : nullptr);
         }
         for (size_t c = 0; c < hops.size(); ++c) {
@@ -314,12 +314,17 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
     const cudaStream_t ms = st.stream;
     // the main card's layers, the residual across, the second card's layers; the rows of the drafter's target layers there (and
     // with an MTP drafter the last layer's) come back
-    chunk_start(m, st, tokens, rows, T, L.pos3 + 4, bnd);
-    chunk_layers(m, st, T, pos, 0, L.lo, block ? &bd : nullptr);
+    if (!chunk_start(m, st, tokens, rows, T, L.pos3 + 4, bnd, &err)) return false;
+    if (!chunk_layers(m, st, T, pos, 0, L.lo, block ? &bd : nullptr, false, &err)) return false;
+    L.error.clear();
     L.send(m, st, 0, false, nullptr);
     const bool taps = block && !h.taps.empty();
     const bool read_last = mtp || (taps && h.taps.back() == g.n_layers - 1);
     L.read(*st.peer, 0, 0, false, pos, L.pos3 + 4, bnd, L.lo, h.taps, taps ? 0 : -1, read_last, T, mtp ? L.hand[1] : nullptr);
+    if (!L.error.empty()) {
+        err = L.error;
+        return false;
+    }
     cudaStreamWaitEvent(ms, L.l_done[0], 0);
     for (size_t q = 0; taps && q < h.taps.size(); ++q) {   // their features after the main card's, in order
         cudaMemcpyAsync(m.cs.x, L.tap_rows[q], bytes, cudaMemcpyHostToDevice, ms);
@@ -334,7 +339,7 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     if (m.split_model != nullptr && m.split_model->split) return chain_read(m, st, tokens, n, pos, progress, stop, err);
     Stage& L = *m.split;
     const Geometry& g = m.g;
-    const int T = kChunk, H = g.n_embd;
+    const int T = prompt_chunk_rows(m.o), H = g.n_embd;
     constexpr int S = Stage::kSlots;
     if (!m.ensure_chunk(err)) return false;
     const bool block = m.o.drafter == Drafter::Block;
@@ -397,10 +402,15 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         const bool tail = taps && p + t > b0 - cap && tail_pos.size() < n_tail && tail_pos.size() < L.mtail.size();
         const int32_t* p3 = pos3 + (size_t) i * T * 3;
         // the main card's layers, its residual on to the second card, whose layers run beside the main card's next chunk
-        chunk_start(m, st, tokens + (size_t) i * T, nullptr, t, p3, bc);
-        chunk_layers(m, st, t, p, 0, L.lo, block ? &bd : nullptr);
+        if (!chunk_start(m, st, tokens + (size_t) i * T, nullptr, t, p3, bc, &err)) return false;
+        if (!chunk_layers(m, st, t, p, 0, L.lo, block ? &bd : nullptr, false, &err)) return false;
+        L.error.clear();
         L.send(m, st, k, again, tail ? L.mtail[tail_pos.size()] : nullptr);
         L.read(*st.peer, i, k, again, p, p3, bc, L.lo, h.taps, tail ? (int) tail_pos.size() : -1, read_last, t);
+        if (!L.error.empty()) {
+            err = L.error;
+            return false;
+        }
         if (tail) {
             tail_pos.push_back(p);
             tail_rows.push_back(t);

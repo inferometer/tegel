@@ -98,8 +98,8 @@ inline Compatibility check_backend_compatibility(const Geometry& g, const Option
              "variants) and would need an explicit layout conversion; run the upstream dense kernels for quantized KV");
     if (o.kv_resident > 0 && o.kv_resident < o.max_context)
         fail("K/V streaming (--kv-resident < context) needs far-cache staging not provided by the backend attention op");
-    if (o.layer_begin != 0 || o.layer_end != 0)
-        fail("layer-split cards (mixed-device split/prompt split) are not migrated yet; run one card for the backend path");
+    // Layer-split cards (o.layer_begin/layer_end) are supported by the backend path when the model extension provides
+    // the cross-card hand-off glue; build_model_plans validates that below.
     if (g.n_vocab < g.n_embd) fail("geometry n_vocab < n_embd: dense window scratch reuse assumption does not hold");
     if (attn_layer_count(g) > 0 && std::fabs(g.eps - 1e-6f) > 1e-9f)
         fail("attention q/k RMSNorm epsilon differs from 1e-6 (the T4 attention kernel hardcodes 1e-6; plan has no eps)");
@@ -470,10 +470,16 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     if (!compat.ok) return refuse("dense backend unavailable: " + compat.reasons.front());
     if (static_cast<int>(w.layers.size()) != g.n_layers)
         return refuse("dense backend unavailable: weight layers do not match geometry");
-    if (w.head.w == nullptr || w.out_norm == nullptr)
-        return refuse("dense backend unavailable: head/norm weights are not loaded");
-    if ((attn_layer_count(g) > 0) && (w.head.cols != g.n_embd || w.head.rows != g.n_vocab))
-        return refuse("dense backend unavailable: head shape does not match geometry");
+    const int lb = std::clamp(o.layer_begin, 0, g.n_layers);
+    const int le = o.layer_end > 0 ? std::min(o.layer_end, g.n_layers) : g.n_layers;
+    if (lb >= le) return refuse("dense backend unavailable: empty layer range on this card");
+    const bool split_card = o.layer_begin != 0 || o.layer_end != 0;
+    if (lb == 0) {
+        if (w.head.w == nullptr || w.out_norm == nullptr)
+            return refuse("dense backend unavailable: head/norm weights are not loaded");
+        if ((attn_layer_count(g) > 0) && (w.head.cols != g.n_embd || w.head.rows != g.n_vocab))
+            return refuse("dense backend unavailable: head shape does not match geometry");
+    }
 
     // Extension lookup happens once (host call, before capture).  GDN dispatch is all-or-nothing at plan level:
     // an absent extension, a partial step/chunk pair or mismatched declared conventions is a hard refusal in every
@@ -518,6 +524,12 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
         }
         out.ext_gdn = true;
     }
+    if (split_card) {
+        if (out.ext == nullptr || out.ext->load_mapped == nullptr || out.ext->store_mapped == nullptr ||
+            out.ext->wait_flag == nullptr || out.ext->signal_flag == nullptr)
+            return refuse("dense backend unavailable: a layer-split card needs cross-card hand-off ops in the dense "
+                          "extension (load_mapped/store_mapped/wait_flag/signal_flag missing)");
+    }
 
     // Validate every card's backend family provides the dense stage set (records mixed-arch homogeneous flag).
     {
@@ -534,7 +546,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     const int C = g.conv_channels();
     out.layers.resize(static_cast<size_t>(g.n_layers));
 
-    for (int il = 0; il < g.n_layers; ++il) {
+    for (int il = lb; il < le; ++il) {
         const Layer& L = w.layers[static_cast<size_t>(il)];
         LayerPlans& lp = out.layers[static_cast<size_t>(il)];
         const std::string pfx = "layer " + std::to_string(il) + ": ";
@@ -643,8 +655,9 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
         }
     }
 
-    // Head: weight resolved with TensorRole::Head (F8 head row scales are device FP32 and accepted).
-    {
+    // Head: weight resolved with TensorRole::Head (F8 head row scales are device FP32 and accepted).  Only the card
+    // that runs layer 0 holds the head and sampler; later cards of a layer split run their layers only.
+    if (lb == 0) {
         backend::HeadPlan& h = out.head;
         h = backend::HeadPlan{};
         h.n_embd = H;
@@ -661,7 +674,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
         out.has_head = true;
     }
     // Sample plan template (fields filled per request in the dispatch).
-    {
+    if (lb == 0) {
         out.sample = backend::SamplePlan{};
         out.sample.n_vocab = g.n_vocab;
         out.sample.greedy = true;
@@ -676,7 +689,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     // conv-first boxes, which are the wrong convention for the extension's upstream state layout.  call_mixer uses the
     // plan-wide ext_gdn decision, so these plans never reach the generic MixerOps at runtime.
     const backend::CapturePolicy cap_policy{backend::RunMode::Captured, true};
-    for (int il = 0; il < g.n_layers; ++il) {
+    for (int il = lb; il < le; ++il) {
         LayerPlans& lp = out.layers[static_cast<size_t>(il)];
         backend::StagePlan sp;
         if (lp.has_attention) sp.attention = &lp.attention;
@@ -685,7 +698,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
         backend::Result r = backend::prepare_stage_plan(dev, sp, cap_policy, backend::Stream{});
         if (!r.ok()) return fail("layer " + std::to_string(il) + " prepare: " + r.message);
     }
-    {
+    if (lb == 0) {
         backend::StagePlan sp;
         if (out.has_head) sp.head = &out.head;
         if (out.has_sample) sp.sample = &out.sample;

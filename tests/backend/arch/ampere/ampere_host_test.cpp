@@ -370,7 +370,8 @@ void test_codec_queries_and_refusals() {
         QuantFormat::F8_E4M3, QuantFormat::Q4_0, QuantFormat::Q4_1,   QuantFormat::Q5_0,   QuantFormat::Q5_1,
         QuantFormat::Q2_0,    QuantFormat::Q2_K, QuantFormat::Q3_K,   QuantFormat::Q4_K,   QuantFormat::Q5_K,
         QuantFormat::Q6_K,    QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::NVFP4, QuantFormat::MXFP4,
-        QuantFormat::MXFP8};
+        QuantFormat::MXFP8, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS,
+        QuantFormat::IQ3_S};
     for (QuantFormat f : decode_fmts) {
         check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Decode,
               "dense software-decoded format Decode");
@@ -379,9 +380,7 @@ void test_codec_queries_and_refusals() {
         check(device_support_level(*dev, f, TensorRole::ExpertDown) == SupportLevel::Decode,
               "expert down Decode");
     }
-    const QuantFormat iq_repack_fmts[] = {QuantFormat::IQ1_S,  QuantFormat::IQ1_M,  QuantFormat::IQ2_XXS,
-                                          QuantFormat::IQ3_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,
-                                          QuantFormat::IQ3_S};
+    const QuantFormat iq_repack_fmts[] = {QuantFormat::IQ1_S, QuantFormat::IQ1_M};
     for (QuantFormat f : iq_repack_fmts) {
         check(device_support_level(*dev, f, TensorRole::Dense) == SupportLevel::Repack,
               "IQ format Repack (Dense)");
@@ -493,18 +492,20 @@ void test_iq_scalar_repack_policy() {
         if (dev == nullptr) continue;
         const codec::CodecProfile profile = codec::profile_from_caps(caps);
 
-        // Truthful classification: every IQ format is Repack on non-Norm/non-Vision roles and None on Norm/Vision.
+        // Truthful classification: IQ1 is Repack (scalar-only), IQ2/IQ3 are Decode (lowbit_decode.hpp).
         for (const IqCase& c : cases) {
+            const bool repack_only = c.fmt == QuantFormat::IQ1_S || c.fmt == QuantFormat::IQ1_M;
+            const SupportLevel want = repack_only ? SupportLevel::Repack : SupportLevel::Decode;
             for (TensorRole role : {TensorRole::Dense, TensorRole::ExpertGateUp, TensorRole::ExpertDown,
                                     TensorRole::Router, TensorRole::Head, TensorRole::Embedding,
                                     TensorRole::SideTable}) {
-                check(device_support_level(*dev, c.fmt, role) == SupportLevel::Repack &&
-                          codec::support_level(profile, c.fmt, role) == SupportLevel::Repack,
-                      "Ampere IQ format Repack for all weight roles");
+                check(device_support_level(*dev, c.fmt, role) == want &&
+                          codec::support_level(profile, c.fmt, role) == want,
+                      "Ampere IQ format truthful support level");
                 const codec::FormCapabilities fc = codec::form_capabilities(profile, c.fmt, role);
-                check(fc.level == SupportLevel::Repack && !fc.native && !fc.decode && fc.repack &&
+                check(fc.level == want && !fc.native && fc.decode == !repack_only && fc.repack &&
                           fc.repack_target == QuantFormat::Q8_0,
-                      "Ampere IQ FormCapabilities truthful Repack");
+                      "Ampere IQ FormCapabilities truthful level");
             }
             for (TensorRole role : {TensorRole::Norm, TensorRole::Vision}) {
                 check(device_support_level(*dev, c.fmt, role) == SupportLevel::None &&
@@ -562,6 +563,7 @@ void test_iq_scalar_repack_policy() {
             codec::FormRequestEx ex;
             ex.request.source = src;
             ex.request.role = TensorRole::ExpertGateUp;
+            ex.request.policy.allow_decode = false;   // IQ3_S is Decode by default
             ex.request.policy.allow_repack = true;
             ex.repack_target = QuantFormat::F16;
             FormChoice choice;
@@ -615,7 +617,7 @@ void test_iq_scalar_repack_policy() {
                   "Ampere prepare accepts uploaded Q8_0 repack plan");
 
             WeightPlan bad = w;
-            bad.source_fmt = QuantFormat::IQ3_S;
+            bad.source_fmt = QuantFormat::IQ1_S;
             bad.device_fmt = QuantFormat::Unknown;
             bad.flags = 0;
             bad.backend_tag = kWeightFlagDeviceResident;

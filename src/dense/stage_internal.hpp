@@ -20,6 +20,7 @@ class Stage {
 public:
     static constexpr int kSlots = 2;             // hand-off buffers in turn
     int dev = -1, main_dev = 0, lo = 0;          // the stage's card, the main card, the first layer the stage holds
+    bool backend_fp32 = false;                   // the migrated backend dense path hands off FP32 residuals (4 bytes)
     int64_t max_context = 0;
     ModelPtr model;                              // on dev: layers [lo, n) and a chunk's scratch
     Arena arena;                                 // on dev: the landing residuals (and the stage's session)
@@ -33,6 +34,7 @@ public:
     int n_taps = 0;                              // the block drafter's target layers at or past lo
     int32_t* pos3 = nullptr;                     // page-locked: two bounds pairs, then [max_context][3] positions
     core::StagedCopy state_in;                   // a read's starting state, main card to dev
+    std::string error;                           // the first error a Stage::read hit (backend path)
     // main card: m_done (chunk's residual copied out on the main stream), handed (it is in RAM)
     // stage card: lin_ready (landed), lin_free (taken by the read), l_done (read), taps_ready
     cudaEvent_t m_done[kSlots] = {}, handed[kSlots] = {};
@@ -82,10 +84,10 @@ inline bool pin(uint8_t*& at, size_t bytes) {
 }
 
 // the stage's chunks whose drafter features the context ring still holds at the end of a read: at most this many
-inline int ring_tails(const BlockDrafter* bd) {
+inline int ring_tails(const BlockDrafter* bd, int chunk = kChunk) {
     if (!bd || !bd->present) return 0;
     const int64_t cap = (int64_t) bd->window + 256;   // a session's ring (SessionState::dctx_cap)
-    return (int) ((cap + kChunk - 1) / kChunk) + 1;
+    return (int) ((cap + chunk - 1) / chunk) + 1;
 }
 
 }  // namespace stage_detail

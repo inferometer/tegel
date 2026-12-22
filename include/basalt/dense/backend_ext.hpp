@@ -105,6 +105,19 @@ struct Ops {
     /// extension cannot silently rely on the generic T4 GDN semantics; the qwen35 table declares
     /// kGdnConventionsQwen35All.
     uint32_t gdn_conventions = 0;
+    /// Cross-card layer-split hand-off glue (optional; required only when a dense model runs a layer split on the
+    /// backend path).  load_mapped copies `count` floats from device-mapped host memory to device memory (volatile
+    /// reads so a captured graph sees the peer card's latest write); store_mapped copies device floats to
+    /// device-mapped host memory; wait_flag spins until *flag >= value then fences system-wide; signal_flag fences
+    /// system-wide, writes *flag = value and fences again.  All launches are capture-safe.
+    backend::Result (*load_mapped)(backend::Device& device, float* dst, const float* src_mapped, int64_t count,
+                                   backend::Stream stream) = nullptr;
+    backend::Result (*store_mapped)(backend::Device& device, float* dst_mapped, const float* src, int64_t count,
+                                    backend::Stream stream) = nullptr;
+    backend::Result (*wait_flag)(backend::Device& device, const uint32_t* flag, uint32_t value,
+                                 backend::Stream stream) = nullptr;
+    backend::Result (*signal_flag)(backend::Device& device, uint32_t* flag, uint32_t value,
+                                   backend::Stream stream) = nullptr;
 };
 
 }  // namespace basalt::dense::backend_ext

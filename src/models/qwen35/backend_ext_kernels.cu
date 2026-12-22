@@ -17,6 +17,7 @@
 // optional device FP32 row scales (WeightPlan.scales).  Other formats are refused before launch with a clear error.
 #include "models/qwen35/backend_ext_internal.hpp"
 
+#include "backend/common/lowbit_decode.hpp"
 #include "basalt/backend/stages/mixer.hpp"
 #include "basalt/backend/types.hpp"
 
@@ -66,24 +67,14 @@ bool make_mat(const backend::WeightPlan& p, const char* what, MatView& out, Resu
         err = arg_error(std::string("qwen35 gdn: ") + what + " is not populated/device-resident");
         return false;
     }
-    int64_t rb = p.row_bytes;
-    if (fmt == QuantFormat::Q8_0) {
-        if (p.cols % 32 != 0) {
-            err = arg_error(std::string("qwen35 gdn: ") + what + " Q8_0 cols must be a multiple of 32");
-            return false;
-        }
-        if (rb <= 0) rb = (p.cols / 32) * 34;
-    } else if (fmt == QuantFormat::F32) {
-        if (rb <= 0) rb = p.cols * 4;
-    } else if (fmt == QuantFormat::F16 || fmt == QuantFormat::BF16) {
-        if (rb <= 0) rb = p.cols * 2;
-    } else if (fmt == QuantFormat::F8_E4M3) {
-        if (rb <= 0) rb = p.cols;
-    } else {
+    int elems = 0, bytes = 0;
+    if (!backend::lowbit::geometry(fmt, elems, bytes)) {
         err = backend::refused(std::string("qwen35 gdn: unsupported weight format for ") + what + ": " +
                                backend::quant_format_name(fmt));
         return false;
     }
+    int64_t rb = p.row_bytes;
+    if (rb <= 0) rb = ((p.cols + elems - 1) / elems) * bytes;
     out.data = static_cast<const uint8_t*>(p.data);
     out.fmt = fmt;
     out.rows = p.rows;
@@ -153,6 +144,10 @@ struct GemmArgs {
     float* out;
     int64_t out_stride;
     int64_t n_tokens;
+    int block_elems;
+    int block_bytes;
+    bool element;
+    bool row_scales_format;
 };
 
 __device__ __forceinline__ float warp_sum_down(float v) {
@@ -168,21 +163,25 @@ __global__ void __launch_bounds__(128) gdn_gemm_kernel(GemmArgs a) {
     if (o >= a.rows) return;
     const int64_t t0 = static_cast<int64_t>(blockIdx.y) * 4;
     const uint8_t* row = a.w + o * a.row_bytes;
-    // Match the T4 generic mixer/gemm contract: element formats use optional per-row scales only for F8_E4M3; block
-    // formats (Q8_0) use an optional global scale in scales[0]; F32/F16/BF16 carry no scale here.
     float row_scale = 1.0f;
     float global_scale = 1.0f;
     if (a.scales != nullptr) {
-        if (a.fmt == QuantFormat::F8_E4M3 || a.fmt == QuantFormat::I8)
-            row_scale = a.scales[o];
-        else if (a.fmt == QuantFormat::Q8_0)
-            global_scale = a.scales[0];
+        if (a.row_scales_format) row_scale = a.scales[o];
+        else global_scale = a.scales[0];
     }
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const auto load_x = [&](int t, int64_t k) -> float {
         return t < 4 && (t0 + t) < a.n_tokens ? a.x[(t0 + t) * a.x_stride + k] : 0.0f;
     };
-    if (a.fmt == QuantFormat::Q8_0) {
+    if (a.element) {
+        const int eb = a.block_bytes;
+        for (int64_t k = lane; k < a.cols; k += 32) {
+            const float wv = backend::lowbit::decode_elem(a.fmt, row + k * eb, 0) * row_scale * global_scale;
+            for (int t = 0; t < 4; ++t) {
+                if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
+            }
+        }
+    } else if (a.fmt == QuantFormat::Q8_0) {
         const int64_t nblocks = a.cols / 32;
         for (int64_t b = 0; b < nblocks; ++b) {
             const uint8_t* bp = row + b * 34;
@@ -195,35 +194,18 @@ __global__ void __launch_bounds__(128) gdn_gemm_kernel(GemmArgs a) {
                 if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
             }
         }
-    } else if (a.fmt == QuantFormat::F32) {
-        const float* wr = reinterpret_cast<const float*>(row);
-        for (int64_t k = lane; k < a.cols; k += 32) {
-            const float wv = wr[k] * global_scale;
-            for (int t = 0; t < 4; ++t) {
-                if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
-            }
-        }
-    } else if (a.fmt == QuantFormat::F16) {
-        const uint16_t* wr = reinterpret_cast<const uint16_t*>(row);
-        for (int64_t k = lane; k < a.cols; k += 32) {
-            const float wv = fp16_to_f32_dev(wr[k]) * global_scale;
-            for (int t = 0; t < 4; ++t) {
-                if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
-            }
-        }
-    } else if (a.fmt == QuantFormat::BF16) {
-        const uint16_t* wr = reinterpret_cast<const uint16_t*>(row);
-        for (int64_t k = lane; k < a.cols; k += 32) {
-            const float wv = bf16_to_f32_dev(wr[k]) * global_scale;
-            for (int t = 0; t < 4; ++t) {
-                if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
-            }
-        }
-    } else if (a.fmt == QuantFormat::F8_E4M3) {
-        for (int64_t k = lane; k < a.cols; k += 32) {
-            const float wv = e4m3_to_f32_dev(row[k]) * row_scale * global_scale;
-            for (int t = 0; t < 4; ++t) {
-                if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
+    } else {
+        const int64_t nblocks = (a.cols + a.block_elems - 1) / a.block_elems;
+        for (int64_t b = 0; b < nblocks; ++b) {
+            const uint8_t* bp = row + b * a.block_bytes;
+            const int64_t base = b * a.block_elems;
+            for (int i = lane; i < a.block_elems; i += 32) {
+                const int64_t k = base + i;
+                if (k >= a.cols) break;
+                const float wv = backend::lowbit::decode_elem(a.fmt, bp, i) * global_scale;
+                for (int t = 0; t < 4; ++t) {
+                    if ((t0 + t) < a.n_tokens) acc[t] = fmaf(wv, load_x(t, k), acc[t]);
+                }
             }
         }
     }
@@ -238,7 +220,15 @@ Result gemm_launch(const MatView& m, const float* x, int64_t x_stride, float* ou
     if (rows <= 0) return {};
     if (m.data == nullptr || x == nullptr || out == nullptr || m.rows <= 0 || m.cols <= 0)
         return arg_error(std::string("qwen35 gdn: invalid gemm arguments for ") + what);
-    GemmArgs a{m.data, m.fmt, m.rows, m.cols, m.row_bytes, m.scales, x, x_stride, out, out_stride, rows};
+    int elems = 0, bytes = 0;
+    if (!backend::lowbit::geometry(m.fmt, elems, bytes))
+        return backend::refused(std::string("qwen35 gdn: no block geometry for ") + what + " format " +
+                                backend::quant_format_name(m.fmt));
+    const bool element = m.fmt == QuantFormat::F32 || m.fmt == QuantFormat::F16 || m.fmt == QuantFormat::BF16 ||
+                         m.fmt == QuantFormat::F8_E4M3 || m.fmt == QuantFormat::I8;
+    const bool row_scales = m.fmt == QuantFormat::F8_E4M3 || m.fmt == QuantFormat::I8;
+    GemmArgs a{m.data, m.fmt, m.rows, m.cols, m.row_bytes, m.scales, x, x_stride, out, out_stride, rows,
+               elems, bytes, element, row_scales};
     const dim3 grid(static_cast<unsigned>((m.rows + 3) / 4), static_cast<unsigned>((rows + 3) / 4));
     gdn_gemm_kernel<<<grid, 128, 0, s>>>(a);
     return launch_check(what);
@@ -592,6 +582,31 @@ __global__ void __launch_bounds__(256) add_rows_kernel(AddArgs a) {
 
 }  // namespace
 
+// ---- cross-card layer-split hand-off kernels ------------------------------------------------------------------
+
+__global__ void wait_flag_kernel(const volatile uint32_t* flag, uint32_t value) {
+    while (*flag < value) {
+    }
+    __threadfence_system();
+}
+
+__global__ void signal_flag_kernel(volatile uint32_t* flag, uint32_t value) {
+    __threadfence_system();
+    *flag = value;
+    __threadfence_system();
+}
+
+__global__ void load_mapped_kernel(float* __restrict__ dst, const volatile float* __restrict__ src, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+__global__ void store_mapped_kernel(volatile float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+    __threadfence_system();
+}
+
 // ---- exported extension entry points ---------------------------------------------------------------------------
 
 Result cuda_gdn_step(backend::Device& device, const backend::MixerPlan& plan, const backend::MixerArgs& args,
@@ -635,6 +650,42 @@ Result cuda_add_rows(backend::Device& /*device*/, const float* src, float* acc, 
     const unsigned blocks = static_cast<unsigned>((count + 255) / 256);
     add_rows_kernel<<<blocks, 256, 0, s>>>(AddArgs{src, acc, count});
     return launch_check("add_rows");
+}
+
+Result cuda_load_mapped(backend::Device& /*device*/, float* dst, const float* src_mapped, int64_t count,
+                        backend::Stream stream) {
+    if (count <= 0) return {};
+    if (dst == nullptr || src_mapped == nullptr)
+        return arg_error("qwen35 dense extension load_mapped: null arguments");
+    const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
+    const unsigned blocks = static_cast<unsigned>((count + 255) / 256);
+    load_mapped_kernel<<<blocks, 256, 0, s>>>(dst, reinterpret_cast<const volatile float*>(src_mapped), count);
+    return launch_check("load_mapped");
+}
+
+Result cuda_store_mapped(backend::Device& /*device*/, float* dst_mapped, const float* src, int64_t count,
+                         backend::Stream stream) {
+    if (count <= 0) return {};
+    if (dst_mapped == nullptr || src == nullptr)
+        return arg_error("qwen35 dense extension store_mapped: null arguments");
+    const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
+    const unsigned blocks = static_cast<unsigned>((count + 255) / 256);
+    store_mapped_kernel<<<blocks, 256, 0, s>>>(reinterpret_cast<volatile float*>(dst_mapped), src, count);
+    return launch_check("store_mapped");
+}
+
+Result cuda_wait_flag(backend::Device& /*device*/, const uint32_t* flag, uint32_t value, backend::Stream stream) {
+    if (flag == nullptr) return arg_error("qwen35 dense extension wait_flag: null flag");
+    const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
+    wait_flag_kernel<<<1, 1, 0, s>>>(reinterpret_cast<const volatile uint32_t*>(flag), value);
+    return launch_check("wait_flag");
+}
+
+Result cuda_signal_flag(backend::Device& /*device*/, uint32_t* flag, uint32_t value, backend::Stream stream) {
+    if (flag == nullptr) return arg_error("qwen35 dense extension signal_flag: null flag");
+    const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
+    signal_flag_kernel<<<1, 1, 0, s>>>(reinterpret_cast<volatile uint32_t*>(flag), value);
+    return launch_check("signal_flag");
 }
 
 }  // namespace basalt::models::qwen35::backend_ext::detail

@@ -33,6 +33,9 @@ namespace basalt::dense {
 // many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
 constexpr int kWindow = 32;   // rows one session's decode window holds
+// INFERRUM-BEGIN: smaller prompt chunk on a layer split, so both cards' prompt scratch fits 8 GiB cards (T2)
+constexpr int kSplitChunk = 512;   // tokens a layer-split prompt chunk reads at once
+// INFERRUM-END
 /// The rows a batch window of `sessions` sessions holds (model::batch_window_rows): every session's window side by side, at
 /// most kBatch, in whole groups of the window products.
 constexpr int window_rows(int sessions) {
@@ -165,6 +168,9 @@ struct Options {
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
+    // INFERRUM-BEGIN: layer-split prompt chunk rows (0: dense kChunk; layer split sets kSplitChunk) (T2)
+    int prompt_chunk = 0;
+    // INFERRUM-END
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
     // INFERRUM-BEGIN: backend stage-op migration (T5).  Per-card process-owned backend devices (matched to a Model's
@@ -234,7 +240,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
 /// card c (`devs[0]` is the main card), and `ws[c]` holds that card's layers. Card 0 is `m`, already built.
 bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weights* ws, int n_cards, std::string& err);
 /// Main-card bytes a second card's stage keeps (its hand-off buffers and the drafter features it holds back).
-uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter);
+uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter, size_t res_bytes = 2, size_t prompt_chunk = 0);
 /// Main-card bytes a prompt split keeps (its hand-off buffers and the drafter features it holds back); 0 when a context of
 /// `max_context` cells is too short for one.
 uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context);
@@ -250,7 +256,8 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0,
+                      size_t prompt_chunk = 0);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// Device bytes one position of context takes from the KV pool: every attention layer's cell on the card, and the MTP
@@ -272,6 +279,6 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
 /// residuals. The rooms are the caller's.
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights, int n_cards = 2);
+                            uint64_t main_weights, int n_cards = 2, bool backend_fp32 = false);
 
 }  // namespace basalt::dense

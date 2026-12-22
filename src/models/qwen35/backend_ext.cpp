@@ -34,6 +34,10 @@ const dense::backend_ext::Ops kOps{
     // v2: this table implements the qwen35 upstream GDN conventions (both gate/scale modes via MixerPlan flags,
     // upstream state layout [S][h_v][S] then conv history [C][3]).
     dense::backend_ext::kGdnConventionsQwen35All,
+    &detail::cuda_load_mapped,
+    &detail::cuda_store_mapped,
+    &detail::cuda_wait_flag,
+    &detail::cuda_signal_flag,
 };
 
 const backend::ExtensionEntry kEntries[] = {

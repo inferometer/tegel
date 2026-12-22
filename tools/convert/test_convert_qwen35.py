@@ -192,6 +192,21 @@ def write_gguf(path, kind="q8", embedded_mtp=True, drop=(), extra_tensor=None, b
                 add(name, shape, "F32", x.astype("<f4").tobytes())
             else:
                 add(name, shape, "Q8_0", q8_round(x))
+        elif kind == "preserve":
+            # block-32 quant types: projections keep their source type/bytes under --preserve-dense-quants;
+            # token embedding / GDN a,b are Q8_0 (widened to BF16 with --compat-bf16)
+            if is_f32:
+                add(name, shape, "F32", x.astype("<f4").tobytes())
+            elif is_bf16_small:
+                add(name, shape, "Q8_0", q8_round(x))
+            else:
+                ty = ("Q4_0", "Q5_0", "IQ4_NL", "Q8_0")[(len(raw) + sum(name.encode())) % 4]
+                geom = {"Q4_0": 18, "Q5_0": 22, "IQ4_NL": 18, "Q8_0": 34}[ty]
+                if ty == "Q8_0":
+                    raw_bytes = q8_round(x)
+                else:
+                    raw_bytes = rng.integers(0, 256, shape[0] * shape[1] // 32 * geom, dtype=np.uint8).tobytes()
+                add(name, shape, ty, raw_bytes)
         else:
             # lossy forms: projections BF16, token embedding Q8_0, GDN a/b Q8_0, norms F32
             if is_bf16_small:
@@ -398,6 +413,41 @@ class Qwen35Test(unittest.TestCase):
         self.assertIn("Q8_0", kinds["blk.0.ffn_gate.weight"]["method"])
         self.assertEqual(kinds["blk.0.ssm_alpha.weight"]["dst_type"], "BF16")
         self.assertIn("BF16", kinds["blk.0.ssm_alpha.weight"]["method"])
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
+
+    def test_preserve_dense_quants_copies_oldgpu_types(self):
+        gguf, raw = self.gguf("qwen35-preserve.gguf", kind="preserve")
+        # without --compat-bf16 the Q8_0 embedding/a,b still need the flag
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf, preserve_dense_quants=True))
+        self.assertIn("--compat-bf16", str(cm.exception))
+        convert.convert(self.args(gguf, preserve_dense_quants=True, compat_bf16=True))
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        self.assertTrue(meta["conversions"]["preserve_dense_quants"])
+        tens = meta["tensors"]
+        out = self.raw_tensors(m, meta)
+        self.assertIn("Q4_0", {e["type"] for e in tens.values()})
+        self.assertIn("Q5_0", {e["type"] for e in tens.values()})
+        self.assertIn("IQ4_NL", {e["type"] for e in tens.values()})
+        from arch import qwen35 as Q35
+        # every renamed MTP projection kept its source bytes/type; token_embd / a / b still became BF16
+        self.assertIn(tens["mtp.attn_q.weight"]["type"], Q35.PRESERVE_DENSE_TYPES)
+        self.assertEqual(out["mtp.attn_q.weight"], raw["blk.2.attn_q.weight"])
+        self.assertEqual(tens["token_embd.weight"]["type"], "BF16")
+        self.assertEqual(tens["blk.0.ssm_alpha.weight"]["type"], "BF16")
+        # projections keep their source type AND exact bytes (copy, no re-encode)
+        recs = {r["name"]: r for r in meta["conversions"]["tensors"]}
+        for n in ("blk.0.ffn_gate.weight", "blk.1.attn_q.weight", "blk.0.attn_qkv.weight",
+                  "blk.1.ffn_down.weight"):
+            self.assertEqual(out[n], raw[n], n)
+            rec = recs[n]
+            self.assertEqual(rec["method"], "copied as stored")
+            self.assertEqual(rec["src_type"], rec["dst_type"])
+            self.assertIn(rec["dst_type"], Q35.PRESERVE_DENSE_TYPES)
+        # a Q8_0 projection source still copies (same-type path)
+        self.assertIn("Q4_K", Q35.PRESERVE_DENSE_TYPES)
+        self.assertEqual(Q35._final_size("Q4_K", 256 * 3, "x"), 3 * 144)
         self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
 
     def test_separate_mtp_gguf_and_ignored_duplicates(self):

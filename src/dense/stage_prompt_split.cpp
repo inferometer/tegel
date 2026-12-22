@@ -141,10 +141,10 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
     return p;
 }
 
-uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter) {
-    const int n_tail = ring_tails(&drafter);   // and one more: the main card's first chunk's, kept aside
-    const uint64_t T = kChunk, H = (uint64_t) g.n_embd;
-    return Stage::kSlots * T * H * 2 + (uint64_t) (n_tail ? n_tail + 1 : 0) * T * H * 4;
+uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter, size_t res_bytes, size_t prompt_chunk) {
+    const uint64_t T = prompt_chunk > 0 ? prompt_chunk : (uint64_t) kChunk, H = (uint64_t) g.n_embd;
+    const int n_tail = ring_tails(&drafter, (int) T);   // and one more: the main card's first chunk's, kept aside
+    return Stage::kSlots * T * H * res_bytes + (uint64_t) (n_tail ? n_tail + 1 : 0) * T * H * 4;
 }
 
 uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context) {
@@ -422,7 +422,8 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
                 h.taps.push_back(m.hand->taps[j]);
             }
     }
-    const size_t bytes = slot * (2 + h.taps.size()) + 256;
+    const bool backend_fp32 = m.backend_active();
+    const size_t bytes = slot * (2 + h.taps.size()) + 256 + (backend_fp32 ? 4 * slot : 0);
     void* dptr = nullptr;
     if (cudaHostAlloc((void**) &L.hand_mem, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         cudaHostGetDevicePointer(&dptr, L.hand_mem, 0) != cudaSuccess) {
@@ -435,6 +436,10 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
     h.flag = (uint32_t*) at;
     h.fwd = (uint16_t*) (at + 256);
     h.ret = (uint16_t*) (at + 256 + slot);
+    if (backend_fp32) {   // exact FP32 residual hand-off for the migrated backend dense path
+        h.fwd32 = reinterpret_cast<float*>(at + 256 + slot * (2 + h.taps.size()));
+        h.ret32 = h.fwd32 + (size_t) m.rows * (size_t) g.n_embd;
+    }
     if (!m.hand) m.hand = &h;   // a middle card already holds the hand-off from the card before it
     L.model->hand = &h;
     m.split_model = L.model.get();
