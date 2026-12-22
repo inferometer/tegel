@@ -69,8 +69,16 @@ no GPU kernels. Model adapter pack-section detection and arm-list population are
   `KvFormatCaps`/`CodecProfile::kv_formats` or its `CodecOps::supports_kv` callback (and the model's
   `kv_formats()` list) before it is usable. `device_kv_format_caps(Device&)` queries only formats
   the backend explicitly advertises. The scalar KV reference path refuses Zha clearly.
-- ZHA attention/KV layout and its `ZhaOps`/model-extension contract, conversion/flag wiring and
-  accuracy/perf gates remain follow-up Z/D work; no generic path accepts `--kv zha` today.
+- ZHA extension API is implemented in `include/basalt/backend/stages/zha.hpp` +
+  `src/backend/common/zha/` (`ZhaOps` v1, `ZhaCache`/`ZhaLayer`/`ZhaQuery`, `zha::ops()`,
+  `zha::extension_entry()` for model-architecture registration through the per-arch registries).
+  It ships mapped pinned INT8 leaves (Inkling `ink=true` row `heads*144`, Muse `ink=false` row
+  `round_up(heads*132,16)`), summary step formulas, `attend`/`rebuild` kernels compiled for all
+  old-GPU profile arches, explicit `Result` errors (rows 1..8192, config/bind/query checks) and
+  capability flags (opt-in lossy, single GPU/session/slot, spec 0, caller prompt chunking). Host
+  test `backend_zha_test` and GPU test `inferrum_zha_gpu_test` exist; details, exact memory/PCIe
+  formulas, validation results and Z2-Z6 remaining work are in [ZHA.md](ZHA.md). Model adapters
+  are not wired yet; no generic codec/attention path accepts `--kv zha` today.
 
 ## Tests
 
@@ -88,8 +96,9 @@ capability refusal. `tests/backend/run_host_tests.sh` includes the new drafter t
 - D5 first neural arm (MTP for Mistral5/Qwen4/Qwen35moe or dense fallback) as a model extension.
 - D6 block drafters DFlash2/DMTp/DSpark with per-arm parity/memory/bench gates; multi-arm only when
   memory allows. D7 CI/docs/support matrix and benchmark metadata gates.
-- ZHA: `ZhaOps` model-extension ABI/layout, model registration, flags/conversion docs and GPU
-  quality/perf gates (Z0-Z6).
+- ZHA: Z1 extension/API/layout/kernels and synthetic GPU tests are done (`stages/zha.hpp`,
+  `src/backend/common/zha/`, `tests/backend/zha_test.cpp`, `zha_gpu_test.cu`, `docs/oldgpu/ZHA.md`);
+  remaining Z2-Z6 are Inkling/Muse model wiring, flags/conversion docs, accuracy and speed gates.
 
 ## Old-GPU T4/T6/T7 stage additions: ungated ReLU2, Mamba-2 mixer, ExpertTier/CPU spill
 

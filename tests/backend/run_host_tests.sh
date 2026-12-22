@@ -21,6 +21,7 @@ common_sources=(
   "${repo_dir}/src/backend/common/cpu_bridge.cpp"
   "${repo_dir}/src/backend/common/cpu_expert_engine.cpp"
   "${repo_dir}/src/backend/common/cpu_expert_avx2.cpp"
+  "${repo_dir}/src/backend/common/zha/zha_host.cpp"
 )
 
 cxxflags=(-std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I "${repo_dir}/include" -I "${repo_dir}/src")
@@ -45,6 +46,10 @@ for test in registry caps plan ext drafter cpu_expert; do
   "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"
   "${bin}" "$@"
 done
+# ZHA host test (layout/formula/restriction/reference checks; CUDA kernels tested by inferrum_zha_gpu_test)
+"${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${repo_dir}/tests/backend/zha_test.cpp" \
+  "${common_objs[@]}" -o "${build_dir}/backend_zha_test"
+"${build_dir}/backend_zha_test" "$@"
 
 # Public backend headers must stay free of CUDA/model headers (D7 / layering rule).
 if grep -rnE '#[[:space:]]*include[[:space:]]*[<"](cuda|cuda_runtime|cublas|cuda_runtime_api)\.h[>"]' \
@@ -63,7 +68,7 @@ headers=(
   result.hpp types.hpp backend.hpp op_info.hpp device.hpp ops.hpp plan.hpp ext.hpp compat.hpp
   cuda/arch.hpp
   stages/attention.hpp stages/moe.hpp stages/ffn.hpp stages/mixer.hpp stages/prompt.hpp stages/verify.hpp
-  stages/head.hpp stages/drafter.hpp stages/quant.hpp stages/vision.hpp stages/cpu.hpp
+  stages/head.hpp stages/drafter.hpp stages/quant.hpp stages/vision.hpp stages/cpu.hpp stages/zha.hpp
 )
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
