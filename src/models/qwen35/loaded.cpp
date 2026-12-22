@@ -907,7 +907,7 @@ bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, i
     const int type = (int) it->second.type;
     if (err = linear_type_error(base, it->second.type, rows, cols); !err.empty()) return false;
     const TensorInfo* t = need(gg, base + ".weight", type, rows * cols, err);
-    if (!t || (int64_t) t->shape[0] != cols) {
+    if (!t || t->shape.size() != 2 || (int64_t) t->shape[0] != cols || (int64_t) t->shape[1] != rows) {
         if (err.empty()) err = "qwen35: " + base + ".weight has the wrong shape";
         return false;
     }

@@ -18,6 +18,8 @@ int main() {
     using namespace basalt::models::qwen35;
     const std::string w = "blk.0.ffn_gate";
     check(linear_type_error(w, kTypeQ8_0, 17408, 5120).empty(), "Q8_0 runs");
+    check(has(linear_type_error(w, kTypeQ8_0, 17408, 5000), "whole 32-value blocks"),
+          "Q8_0 rows not a multiple of 32 are refused");
     check(linear_type_error(w, kTypeNvfp4Planes, 17408, 5120).empty(), "NVFP4_PLANES of 128-row blocks runs");
     check(linear_type_error(w, kTypeF8, 6144, 5120).empty(), "F8_E4M3 with 256-value rows runs");
 #if defined(BASALT_INFERRUM_OLDGPU)
@@ -31,6 +33,9 @@ int main() {
     check(linear_type_error(w, kTypeIQ3_S, 17408, 5120).empty(), "old-GPU build accepts IQ3_S dense");
     check(has(linear_type_error(w, kTypeQ4_K, 17408, 1000), "whole 256-value blocks"),
           "old-GPU build refuses unaligned K-quant rows");
+    check(linear_type_error(w, kTypeQ4_0, 17408, 5120).empty(), "old-GPU build accepts Q4_0 dense");
+    check(has(linear_type_error(w, kTypeQ4_0, 17408, 5000), "whole 32-value blocks"),
+          "old-GPU build refuses unaligned Q4_0 rows");
 #endif
 
     const std::string old = linear_type_error(w, kTypeNvfp4, 17408, 5120);

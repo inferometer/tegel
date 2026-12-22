@@ -178,6 +178,13 @@ inline backend::Result call_mixer(Model& m, const LayerPlans& lp, const backend:
     if (plans.ext_gdn) {
         if (plans.ext == nullptr || plans.ext->gdn_step == nullptr || plans.ext->gdn_chunk == nullptr)
             return backend::error("dense backend: inconsistent GDN extension plan (all-or-nothing dispatch violated)");
+        // Runtime guard for the upstream-layout GDN state: a zero state_bytes must never skip the size check (the
+        // extension repeats this check; the planner also validates the recorded value against geometry).
+        const int64_t want_state = extension_gdn_state_bytes(m.g);
+        if (want_state <= 0 || lp.mixer.state_bytes <= 0 || lp.mixer.state_bytes != want_state)
+            return backend::error("dense backend: GDN MixerPlan.state_bytes must be nonzero and equal the upstream GDN "
+                                  "state size (" + std::to_string(want_state) + " bytes, got " +
+                                  std::to_string(lp.mixer.state_bytes) + ")");
         const dense::backend_ext::GdnArgs gdn{m.g.eps};
         return chunk ? plans.ext->gdn_chunk(dev, lp.mixer, args, gdn)
                      : plans.ext->gdn_step(dev, lp.mixer, args, gdn);
@@ -197,6 +204,9 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
                                 std::string& err) {
     if (tree != nullptr) return backend_fail("dense backend: tree verify windows are not migrated", err);
     if (m.backend == nullptr || m.ws.hl == nullptr) return backend_fail("dense backend: model has no backend plan", err);
+    if (m.rows <= 0 || T <= 0 || T > m.rows)
+        return backend_fail("dense backend: window rows " + std::to_string(T) + " outside the prepared window workspace (" +
+                                std::to_string(m.rows) + ")", err);
     ModelPlans& plans = *m.backend;
     backend::Device& dev = *plans.device;
     const Geometry& g = m.g;
@@ -212,6 +222,8 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
     if (m.lb > 0) {
         // A later card of a layer split: wait for the residual from the previous card and load its FP32 rows.
         if (!split) return backend_fail("dense backend: a later card has no split hand-off", err);
+        if (hand->fwd32 == nullptr)
+            return backend_fail("dense backend: split hand-off has no FP32 forward buffer", err);
         if (plans.ext == nullptr || plans.ext->wait_flag == nullptr || plans.ext->load_mapped == nullptr)
             return backend_fail("dense backend: extension lacks cross-card hand-off ops", err);
         if (!op_ok(plans.ext->wait_flag(dev, hand->flag, 1, backend_stream(s)), "split wait fwd")) return false;
@@ -284,6 +296,8 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
                     plans.ext->wait_flag == nullptr || plans.ext->load_mapped == nullptr)
                     return backend_fail("dense backend: chain split hand-off is not configured", err);
                 SplitHand* down = m.split_model->hand;
+                if (down->fwd32 == nullptr || down->ret32 == nullptr)
+                    return backend_fail("dense backend: chain split hand-off has no FP32 buffers", err);
                 if (!op_ok(plans.ext->store_mapped(dev, down->fwd32, resid, count, backend_stream(s)), "split store fwd"))
                     return false;
                 if (!op_ok(plans.ext->signal_flag(dev, down->flag, 1, backend_stream(s)), "split signal fwd")) return false;
@@ -291,6 +305,8 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
                 if (!op_ok(plans.ext->load_mapped(dev, resid, down->ret32, count, backend_stream(s)), "split load ret"))
                     return false;
             }
+            if (hand->ret32 == nullptr)
+                return backend_fail("dense backend: split hand-off has no FP32 return buffer", err);
             if (plans.ext == nullptr || plans.ext->store_mapped == nullptr || plans.ext->signal_flag == nullptr)
                 return backend_fail("dense backend: extension lacks cross-card hand-off ops", err);
             if (!op_ok(plans.ext->store_mapped(dev, hand->ret32, resid, count, backend_stream(s)), "split store ret"))
@@ -302,6 +318,8 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
     }
     if (split) {
         const int64_t count = static_cast<int64_t>(T) * H;
+        if (m.hand->fwd32 == nullptr || m.hand->ret32 == nullptr)
+            return backend_fail("dense backend: split hand-off has no FP32 buffers", err);
         if (plans.ext == nullptr || plans.ext->store_mapped == nullptr || plans.ext->signal_flag == nullptr ||
             plans.ext->wait_flag == nullptr || plans.ext->load_mapped == nullptr)
             return backend_fail("dense backend: extension lacks cross-card hand-off ops", err);

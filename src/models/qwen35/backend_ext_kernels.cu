@@ -73,13 +73,27 @@ bool make_mat(const backend::WeightPlan& p, const char* what, MatView& out, Resu
                                backend::quant_format_name(fmt));
         return false;
     }
-    int64_t rb = p.row_bytes;
-    if (rb <= 0) rb = ((p.cols + elems - 1) / elems) * bytes;
+    // Every matrix row must contain whole format blocks: the Q8_0 fast path truncates cols / 32 blocks and the
+    // generic block decoders would read a partial trailing block otherwise.  Planner validation refuses this too;
+    // repeat it here for direct extension callers (T5/backend contract: block formats require cols % elems == 0).
+    if (p.cols % elems != 0) {
+        err = backend::refused(std::string("qwen35 gdn: ") + what + " columns " + std::to_string(p.cols) +
+                               " are not a multiple of the " + backend::quant_format_name(fmt) + " block size " +
+                               std::to_string(elems));
+        return false;
+    }
+    const int64_t expected_rb = (p.cols / elems) * bytes;
+    const int64_t rb = p.row_bytes;
+    if (rb < 0 || (rb > 0 && rb < expected_rb)) {
+        err = arg_error(std::string("qwen35 gdn: ") + what + " row_bytes " + std::to_string(rb) +
+                        " is smaller than the row width " + std::to_string(expected_rb));
+        return false;
+    }
     out.data = static_cast<const uint8_t*>(p.data);
     out.fmt = fmt;
     out.rows = p.rows;
     out.cols = p.cols;
-    out.row_bytes = rb;
+    out.row_bytes = rb > 0 ? rb : expected_rb;
     out.scales = static_cast<const float*>(p.scales);
     return true;
 }
@@ -195,7 +209,7 @@ __global__ void __launch_bounds__(128) gdn_gemm_kernel(GemmArgs a) {
             }
         }
     } else {
-        const int64_t nblocks = (a.cols + a.block_elems - 1) / a.block_elems;
+        const int64_t nblocks = a.cols / a.block_elems;   // launch validation requires whole blocks
         for (int64_t b = 0; b < nblocks; ++b) {
             const uint8_t* bp = row + b * a.block_bytes;
             const int64_t base = b * a.block_elems;
@@ -217,13 +231,23 @@ __global__ void __launch_bounds__(128) gdn_gemm_kernel(GemmArgs a) {
 
 Result gemm_launch(const MatView& m, const float* x, int64_t x_stride, float* out, int64_t out_stride, int rows,
                    cudaStream_t s, const char* what) {
-    if (rows <= 0) return {};
+    if (rows <= 0) return arg_error(std::string("qwen35 gdn: invalid row count for ") + what);
     if (m.data == nullptr || x == nullptr || out == nullptr || m.rows <= 0 || m.cols <= 0)
         return arg_error(std::string("qwen35 gdn: invalid gemm arguments for ") + what);
+    if (x_stride < m.cols || out_stride < m.rows)
+        return arg_error(std::string("qwen35 gdn: gemm strides too small for ") + what);
     int elems = 0, bytes = 0;
     if (!backend::lowbit::geometry(m.fmt, elems, bytes))
         return backend::refused(std::string("qwen35 gdn: no block geometry for ") + what + " format " +
                                 backend::quant_format_name(m.fmt));
+    if (m.cols % elems != 0)
+        return backend::refused(std::string("qwen35 gdn: ") + what + " columns " + std::to_string(m.cols) +
+                                " are not a multiple of the " + backend::quant_format_name(m.fmt) + " block size " +
+                                std::to_string(elems));
+    const int64_t expected_rb = (m.cols / elems) * bytes;
+    if (m.row_bytes < expected_rb)
+        return arg_error(std::string("qwen35 gdn: ") + what + " row_bytes " + std::to_string(m.row_bytes) +
+                         " is smaller than the row width " + std::to_string(expected_rb));
     const bool element = m.fmt == QuantFormat::F32 || m.fmt == QuantFormat::F16 || m.fmt == QuantFormat::BF16 ||
                          m.fmt == QuantFormat::F8_E4M3 || m.fmt == QuantFormat::I8;
     const bool row_scales = m.fmt == QuantFormat::F8_E4M3 || m.fmt == QuantFormat::I8;
@@ -420,8 +444,11 @@ Result gdn_forward_impl(backend::Device& /*device*/, const backend::MixerPlan& p
     const int hv = plan.shape.n_head;
     const int S = plan.shape.head_dim;
     if (H <= 0 || hv <= 0 || S <= 0) return arg_error("qwen35 gdn: invalid MixerShape");
+    if (plan.shape.conv_width != 4) return arg_error("qwen35 gdn: MixerShape.conv_width must be 4");
+    if (plan.shape.state_size != S) return arg_error("qwen35 gdn: MixerShape.state_size must equal head_dim");
+    if (plan.shape.inner_size < 0) return arg_error("qwen35 gdn: MixerShape.inner_size must not be negative");
     const int C = plan.shape.inner_size > 0 ? plan.shape.inner_size : 3 * hv * S;
-    if (C % S != 0) return arg_error("qwen35 gdn: inner_size is not a multiple of head_dim");
+    if (C <= 0 || C % S != 0) return arg_error("qwen35 gdn: inner_size is not a positive multiple of head_dim");
     const int hk = (C / S - hv) / 2;
     if (hk <= 0 || 2 * hk + hv != C / S)
         return arg_error("qwen35 gdn: inner_size must equal (2*h_k + h_v)*head_dim");
@@ -434,8 +461,15 @@ Result gdn_forward_impl(backend::Device& /*device*/, const backend::MixerPlan& p
     float* state = static_cast<float*>(args.state != nullptr ? args.state : plan.state);
     if (state == nullptr) return arg_error("qwen35 gdn: state buffer is null");
     const int64_t state_bytes = (static_cast<int64_t>(S) * hv * S + static_cast<int64_t>(C) * 3) * 4;
-    if (plan.state_bytes > 0 && plan.state_bytes < state_bytes)
-        return arg_error("qwen35 gdn: MixerPlan.state_bytes too small for the upstream GDN state layout");
+    if (plan.state_bytes <= 0)
+        return arg_error("qwen35 gdn: MixerPlan.state_bytes must be nonzero (need " + std::to_string(state_bytes) +
+                         " bytes for the upstream GDN state layout)");
+    if (plan.state_bytes < state_bytes)
+        return arg_error("qwen35 gdn: MixerPlan.state_bytes too small for the upstream GDN state layout (need " +
+                         std::to_string(state_bytes) + " bytes)");
+    if (plan.state_bytes != state_bytes)
+        return arg_error("qwen35 gdn: MixerPlan.state_bytes must equal the upstream GDN state size (" +
+                         std::to_string(state_bytes) + " bytes)");
 
     // Weight views.
     MatView qkv_w, z_w, a_w, b_w, out_w;
@@ -455,8 +489,12 @@ Result gdn_forward_impl(backend::Device& /*device*/, const backend::MixerPlan& p
         plan.conv.device_fmt != QuantFormat::Unknown ? plan.conv.device_fmt : plan.conv.source_fmt;
     if (conv_fmt != QuantFormat::F32 && conv_fmt != QuantFormat::F16 && conv_fmt != QuantFormat::BF16)
         return backend::refused("qwen35 gdn: conv weight format must be F32/F16/BF16");
-    int64_t conv_rb = plan.conv.row_bytes;
-    if (conv_rb <= 0) conv_rb = conv_fmt == QuantFormat::F32 ? 16 : 8;
+    const int64_t conv_expected_rb = conv_fmt == QuantFormat::F32 ? 16 : 8;
+    const int64_t conv_rb = plan.conv.row_bytes;
+    if (conv_rb < 0 || (conv_rb > 0 && conv_rb < conv_expected_rb))
+        return arg_error("qwen35 gdn: conv row_bytes " + std::to_string(conv_rb) +
+                         " is smaller than the row width " + std::to_string(conv_expected_rb));
+    const int64_t conv_stride = conv_rb > 0 ? conv_rb : conv_expected_rb;
 
     // Scratch layout (matches the T4 MixerArgs scratch contract).
     const uint64_t r = static_cast<uint64_t>(args.rows);
@@ -489,7 +527,7 @@ Result gdn_forward_impl(backend::Device& /*device*/, const backend::MixerPlan& p
     if (!pr.ok()) return pr;
 
     float* history = state + static_cast<size_t>(S) * hv * S;
-    ConvArgs ca{qkv, history, static_cast<const uint8_t*>(plan.conv.data), conv_fmt, conv_rb, rows, C};
+    ConvArgs ca{qkv, history, static_cast<const uint8_t*>(plan.conv.data), conv_fmt, conv_stride, rows, C};
     gdn_conv_silu_kernel<<<static_cast<unsigned>((C + 255) / 256), 256, 0, s>>>(ca);
     pr = launch_check("conv_silu");
     if (!pr.ok()) return pr;
@@ -621,7 +659,8 @@ Result cuda_gdn_chunk(backend::Device& device, const backend::MixerPlan& plan, c
 
 Result cuda_embed_rows(backend::Device& /*device*/, const int32_t* tokens_dev, const void* bf16_table, int rows,
                        int cols, float* out, backend::Stream stream) {
-    if (rows <= 0) return {};
+    if (rows < 0 || cols < 0) return arg_error("qwen35 dense extension embed_rows: negative rows/cols");
+    if (rows == 0) return {};
     if (tokens_dev == nullptr || bf16_table == nullptr || out == nullptr || cols <= 0)
         return arg_error("qwen35 dense extension embed_rows: null/invalid arguments");
     const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
@@ -634,9 +673,10 @@ Result cuda_embed_rows(backend::Device& /*device*/, const int32_t* tokens_dev, c
 
 Result cuda_rms_norm(backend::Device& /*device*/, const float* x, const float* w, float* out, int rows, int cols,
                      float eps, backend::Stream stream) {
-    if (rows <= 0 || cols <= 0) return {};
-    if (x == nullptr || w == nullptr || out == nullptr)
-        return arg_error("qwen35 dense extension rms_norm: null arguments");
+    if (rows < 0 || cols < 0) return arg_error("qwen35 dense extension rms_norm: negative rows/cols");
+    if (rows == 0) return {};
+    if (cols == 0 || x == nullptr || w == nullptr || out == nullptr)
+        return arg_error("qwen35 dense extension rms_norm: null/invalid arguments");
     const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
     rms_norm_kernel<<<static_cast<unsigned>(rows), 256, 0, s>>>(NormArgs{x, w, out, rows, cols, eps});
     return launch_check("rms_norm");
@@ -644,7 +684,8 @@ Result cuda_rms_norm(backend::Device& /*device*/, const float* x, const float* w
 
 Result cuda_add_rows(backend::Device& /*device*/, const float* src, float* acc, int64_t count,
                      backend::Stream stream) {
-    if (count <= 0) return {};
+    if (count < 0) return arg_error("qwen35 dense extension add_rows: negative count");
+    if (count == 0) return {};
     if (src == nullptr || acc == nullptr) return arg_error("qwen35 dense extension add_rows: null arguments");
     const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
     const unsigned blocks = static_cast<unsigned>((count + 255) / 256);
@@ -654,7 +695,8 @@ Result cuda_add_rows(backend::Device& /*device*/, const float* src, float* acc, 
 
 Result cuda_load_mapped(backend::Device& /*device*/, float* dst, const float* src_mapped, int64_t count,
                         backend::Stream stream) {
-    if (count <= 0) return {};
+    if (count < 0) return arg_error("qwen35 dense extension load_mapped: negative count");
+    if (count == 0) return {};
     if (dst == nullptr || src_mapped == nullptr)
         return arg_error("qwen35 dense extension load_mapped: null arguments");
     const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
@@ -665,7 +707,8 @@ Result cuda_load_mapped(backend::Device& /*device*/, float* dst, const float* sr
 
 Result cuda_store_mapped(backend::Device& /*device*/, float* dst_mapped, const float* src, int64_t count,
                          backend::Stream stream) {
-    if (count <= 0) return {};
+    if (count < 0) return arg_error("qwen35 dense extension store_mapped: negative count");
+    if (count == 0) return {};
     if (dst_mapped == nullptr || src == nullptr)
         return arg_error("qwen35 dense extension store_mapped: null arguments");
     const cudaStream_t s = static_cast<cudaStream_t>(stream.handle);
