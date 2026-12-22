@@ -25,14 +25,23 @@ bool test_device(const std::unique_ptr<Device>& devp, int ordinal, cudaStream_t 
     expect(caps.kind == BackendKind::Cuda, "device kind is Cuda");
     expect(caps.device_index == ordinal, "device_index matches ordinal");
     expect(caps.sms > 0 && caps.mem_bytes > 0, "caps have SM count and VRAM size");
-    expect(caps.cc_major * 10 + caps.cc_minor == 75 || caps.cc_major * 10 + caps.cc_minor == 86 ||
-               caps.cc_major * 10 + caps.cc_minor == 80,
-           "device cc is an old-GPU profile target");
-    if (caps.cc_major == 8) {
-        expect(std::string(dev.backend_name()) == "cuda-ampere", "sm_8x selects cuda-ampere");
-    } else if (caps.cc_major == 7 && caps.cc_minor == 5) {
-        expect(std::string(dev.backend_name()) == "cuda-turing", "sm_75 selects cuda-turing");
+    expect(cuda::profile_supports_cc(caps.cc_major, caps.cc_minor),
+           "device cc is supported by the compiled old-GPU profile");
+    const auto arch = cuda::cuda_arch_of(caps.cc_major, caps.cc_minor);
+    const char* want_backend = nullptr;
+    if (arch.has_value()) {
+        switch (*arch) {
+            case cuda::CudaArch::Sm60:
+            case cuda::CudaArch::Sm61: want_backend = "cuda-pascal"; break;
+            case cuda::CudaArch::Sm70:
+            case cuda::CudaArch::Sm72: want_backend = "cuda-volta"; break;
+            case cuda::CudaArch::Sm75: want_backend = "cuda-turing"; break;
+            case cuda::CudaArch::Sm80:
+            case cuda::CudaArch::Sm86: want_backend = "cuda-ampere"; break;
+        }
     }
+    expect(want_backend != nullptr && std::string(dev.backend_name()) == want_backend,
+           "compiled backend selected for device cc");
     const OpTable& ops = dev.ops();
     expect(ops.api_version == kStageApiVersion, "op table API version");
     expect(ops.codec.info.available && ops.codec.supports_format != nullptr && ops.codec.resolve_weight != nullptr,
@@ -203,7 +212,10 @@ void test_codec(Device& dev, cudaStream_t stream, DevBuf& scratch) {
 // ---- FFN: gated SwiGLU (F32 split, BF16 fused) + ungated ReLU2 (Q8_0, decode + prompt) ----------------------
 
 void test_ffn(Device& dev, cudaStream_t stream, DevBuf& scratch) {
-    const bool is_turing = std::string(dev.backend_name()) == "cuda-turing";
+    const std::string backend = dev.backend_name();
+    // Q8_0/I8 warp int8 GEMM paths quantize activations to int8 per 32-value block on every row for
+    // Turing, Pascal and Volta (in_dim % 32 == 0); Ampere uses that path only from rows >= 8 (plain sm86 MMA).
+    const bool quant_act_all_rows = backend == "cuda-turing" || backend == "cuda-pascal" || backend == "cuda-volta";
     // 1) Gated SwiGLU, F32 split gate/up + pre-norm + separate residual.
     {
         const int n_embd = 8, n_ff = 8, rows = 2;
@@ -389,9 +401,10 @@ void test_ffn(Device& dev, cudaStream_t stream, DevBuf& scratch) {
                 cu(cudaStreamSynchronize(stream), "ffn ungated sync");
                 Vf got(x.size());
                 download_vec(dout, got);
-                // Turing uses the int8-quantized activation fast path for all rows with cols%32==0; Ampere uses it
-                // only at rows>=8 (MMA path); Ampere rows<8 takes the exact generic decode path.
-                const bool qact = is_turing || rows >= 8;
+                // Mirror whichever public Q8_0 path this backend takes: int8-quantized activations on
+                // Turing/Pascal/Volta for all rows, on Ampere only for the rows>=8 MMA path; Ampere rows<8 takes
+                // the exact generic decode path (no activation quantization).
+                const bool qact = quant_act_all_rows || rows >= 8;
                 Vf xin = qact ? q8_act_quant_ref(x, rows, n_embd) : x;
                 Vf up = matmul_ref(up_dec, n_ff, n_embd, xin, rows);
                 Vf h(up.size());
@@ -462,7 +475,14 @@ bool router_case(Device& dev, cudaStream_t stream, DevBuf& scratch, const char* 
                   static_cast<uint32_t*>(dstatus.p)};
     Result r = dev.ops().router.topk(dev, p, static_cast<const float*>(dx.p), rows, out, as_scratch(scratch),
                                      as_stream(stream));
-    expect(r.ok(), std::string(label) + " launch: " + r.message);
+    if (exp.status == kRouterStatusDegenerate) {
+        // Eager router calls check RouterOut::status and return Error on degenerate rows (captured calls skip the
+        // host check); the device status/ids/weights poison is still valid and checked below.
+        expect(r.status == Status::Error && r.message.find("degenerate") != std::string::npos,
+               std::string(label) + " returns Error on degenerate row: " + r.message);
+    } else {
+        expect(r.ok(), std::string(label) + " launch: " + r.message);
+    }
     cu(cudaStreamSynchronize(stream), "router sync");
     std::vector<int32_t> ids(static_cast<size_t>(rows) * top_k);
     Vf w(static_cast<size_t>(rows) * top_k), logits(static_cast<size_t>(rows) * n_expert);

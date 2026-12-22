@@ -41,3 +41,24 @@
   sampler, GDN generic mixer, host-backed/CPU MoE tier, INT8/F32 KV, attention RoPE/sliding-window/gated output and
   batch window, MoE split gate/up + Q8/I8 experts + clamp/softcap, router SqrtSoftplus, multi-row decode. Test built
   in legacy profile only (modern configure not re-run here); graph capture tested on one call shape per stage.
+
+## 2026-12-22 follow-up — GTX 1080 (sm_61, Pascal) verification
+
+- Merged `oldgpu/main` (`5fc9cca7a`) into `oldgpu/gpu-verify` before the follow-up changes.
+- Device capability check now uses `cuda::profile_supports_cc(caps.cc_major, caps.cc_minor)` so every compiled
+  old-GPU profile arch is accepted (legacy 60/61/70/72/75/80/86, modern 75/80/86) while unsupported CCs are still
+  rejected; the test also maps the selected backend name (`cuda-pascal` / `cuda-volta` / `cuda-turing` /
+  `cuda-ampere`).
+- Root cause of the 1080 `ffn ungated ReLU2 Q8_0 decode rows=1` failure was the test oracle, not a kernel bug:
+  Pascal/Volta/Turing take the int8 warp GEMM path (`in_dim % 32 == 0`) for all row counts and quantize activations
+  per 32-value block; the earlier oracle applied `q8_act_quant_ref` only for Turing or `rows >= 8`. Independent host
+  recomputation of the fixture gives exactly `0.041885376` (unquantized ref reported by the test) and
+  `0.042271162` (quantized-activation ref matching the kernel output `0.042271163`), with the prompt rows=8 case
+  already passing at 1.49e-8 on the 1080 because it used the quantized reference. The test now mirrors quantized
+  activations for `cuda-pascal`, `cuda-volta` and `cuda-turing` on all rows (Ampere rows>=8 only).
+- After the `oldgpu/main` merge, eager router degenerate rows return `Status::Error` (with device status/poison still
+  written); the test now expects that Error for degenerate cases while still checking status=1, ids=-1, weights=0.
+- Rebuilt legacy-profile test binary in the devcontainer (sha256 `6c5d6890b919a731174088cbeb2cc87c5981896ef2bdbafb85e7060fb69c1a33`),
+  copied to `shogo@192.168.11.124:/tmp/inferrum_gpu_parity_test`, ran with `timeout 120`: `RESULT: PASS (cuda-pascal,
+  cc 6.1, 363 checks)` — FFN decode rows=1 max_abs `3.73e-9`, prompt rows=8 `1.49e-8`, all 33 parity lines PASS,
+  0 FAIL. Local RTX 3070 (`cuda-ampere`) and RTX 2070 SUPER (`cuda-turing`) both re-verified PASS 363 checks.
