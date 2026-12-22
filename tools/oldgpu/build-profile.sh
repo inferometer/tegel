@@ -64,6 +64,7 @@ targets=(
   backend_backend_plan_test
   backend_backend_registry_test
   backend_host_gating_test
+  backend_zha_test
   inferrum_arch_probe
 )
 if [ "$profile" = legacy ]; then
@@ -80,7 +81,8 @@ for test in \
   backend_backend_ext_test \
   backend_backend_plan_test \
   backend_backend_registry_test \
-  backend_host_gating_test; do
+  backend_host_gating_test \
+  backend_zha_test; do
   echo "== $test"
   "$build/$test"
 done

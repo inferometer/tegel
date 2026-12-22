@@ -278,6 +278,26 @@ if(BUILD_TESTING)
     inferrum_link_backends(inferrum_gpu_parity_test)
     basalt_gpu_test(NAME inferrum_gpu_parity_test COMMAND inferrum_gpu_parity_test)
   endif()
+
+  # ZHA GPU parity/implementation test (old-GPU profiles): constant-channel donor fixture, random realistic parity,
+  # rebuild/restore, caller-side prompt chunking, extension table lifecycle. Skips cleanly with exit 77 without a GPU.
+  # basalt_backend_common keeps the full profile arch list (legacy sm_60..86, modern sm_75/80/86).
+  if(BASALT_INFERRUM_OLDGPU AND EXISTS "${BASALT_BACKEND_ROOT}/tests/backend/zha_gpu_test.cu")
+    add_executable(inferrum_zha_gpu_test "${BASALT_BACKEND_ROOT}/tests/backend/zha_gpu_test.cu")
+    set_target_properties(inferrum_zha_gpu_test PROPERTIES
+      POSITION_INDEPENDENT_CODE ON
+      CUDA_RUNTIME_LIBRARY Static
+      INFERRUM_KEEP_PROFILE_ARCHS TRUE
+      CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+    target_include_directories(inferrum_zha_gpu_test PRIVATE
+      "${BASALT_BACKEND_ROOT}/include"
+      "${BASALT_BACKEND_ROOT}/src"
+      "${BASALT_BACKEND_ROOT}/tests"
+      ${_gpu_include_directories})
+    target_link_libraries(inferrum_zha_gpu_test PRIVATE basalt_backend_common warnings)
+    basalt_gpu_test(NAME inferrum_zha_gpu_test COMMAND inferrum_zha_gpu_test)
+    set_tests_properties(inferrum_zha_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 
 # ---- old-GPU arch compile probe (EXCLUDE_FROM_ALL) -------------------
