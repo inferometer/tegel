@@ -250,7 +250,11 @@ __global__ void __launch_bounds__(128) gemm_mma_q8_i8_kernel(MmaGemmDev g) {
                 const uint8_t* wrow = g.w + static_cast<int64_t>(orow) * w_row_bytes;
                 if (is_q8) {
                     const uint8_t* blk = wrow + static_cast<int64_t>(kb) * 34;
-                    val = *reinterpret_cast<const int4*>(blk + 2 + half * 16);
+                    // Q8_0 scales are 2-byte fp16 headers, so the int8 payload is not 16-byte aligned;
+                    // assemble the staged tile with byte-safe 4-byte loads.
+                    const uint8_t* q = blk + 2 + half * 16;
+                    val = make_int4(static_cast<int>(tur_rd32(q)), static_cast<int>(tur_rd32(q + 4)),
+                                    static_cast<int>(tur_rd32(q + 8)), static_cast<int>(tur_rd32(q + 12)));
                     ws = tur_fp16_to_f32(tur_rd16(blk));
                     if (g.scales != nullptr) ws *= g.scales[0];
                 } else {
