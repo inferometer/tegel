@@ -588,7 +588,7 @@ void test_planner_success_and_memory_math() {
               "VRAM/host expert slot split");
         check(p.expert_bytes_host == (10240 - expected_slots) * 1703936ull, "host expert spill bytes");
         check(p.ple_table_bytes_host == 21760487424ull, "PLE table host bytes");
-        check(p.host_bytes_required == p.expert_bytes_host + p.ple_table_bytes_host, "host requirement sum");
+        check(p.host_bytes_required == p.expert_bytes_host, "host requirement is expert spill only (PLE lazy mapped)");
         check(contains(p.cards[0].label, "sm_86") && contains(p.cards[0].label, "cuda-ampere"),
               "card label names sm86/ampere");
     }
@@ -624,9 +624,9 @@ void test_planner_success_and_memory_math() {
         o.host_ram_bytes = 45 * kGiB;
         const OldGpuPlan p45 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
         check(p45.supported && p45.host_ram_fits && contains(p45.reason, "fits"), "45 GiB host RAM fits host tier");
-        o.host_ram_bytes = 32 * kGiB;
+        o.host_ram_bytes = 8 * kGiB;
         const OldGpuPlan p32 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
-        check(!p32.supported && !p32.host_ram_fits && contains(p32.reason, "DOES NOT FIT"), "32 GiB host RAM refused");
+        check(!p32.supported && !p32.host_ram_fits && contains(p32.reason, "DOES NOT FIT"), "8 GiB host RAM refused");
     }
 }
 

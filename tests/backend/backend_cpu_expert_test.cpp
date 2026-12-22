@@ -5,6 +5,7 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/lowbit_decode.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 
 #include <algorithm>
@@ -80,6 +81,15 @@ std::vector<uint8_t> make_weights(QuantFormat fmt, int rows, int cols) {
             case QuantFormat::IQ4_XS:
                 put16(out, base, 0x0C00);  // d = 1/4096
                 break;
+            case QuantFormat::IQ4_NL:
+            case QuantFormat::IQ2_XXS:
+            case QuantFormat::IQ2_XS:
+            case QuantFormat::IQ2_S:
+            case QuantFormat::IQ3_XXS:
+            case QuantFormat::IQ3_S:
+            case QuantFormat::Q2_0:
+                put16(out, base, 0x0C00);  // finite fp16 scale
+                break;
             default:
                 break;
         }
@@ -110,6 +120,16 @@ float ref_dot(QuantFormat fmt, const uint8_t* row, int cols, const float* x) {
             case QuantFormat::Q8_0: dequantize_q8_0(bp, tmp.data()); break;
             case QuantFormat::Q4_K: dequantize_q4_K(bp, tmp.data()); break;
             case QuantFormat::IQ4_XS: dequantize_iq4_xs(bp, tmp.data()); break;
+            case QuantFormat::IQ4_NL:
+            case QuantFormat::IQ2_XXS:
+            case QuantFormat::IQ2_XS:
+            case QuantFormat::IQ2_S:
+            case QuantFormat::IQ3_XXS:
+            case QuantFormat::IQ3_S:
+            case QuantFormat::Q2_0:
+                for (int i = 0; i < elems; ++i)
+                    tmp[static_cast<size_t>(i)] = backend::lowbit::decode_elem(fmt, bp, i);
+                break;
             default: return 0.0f;
         }
         for (int i = 0; i < elems; ++i) {
@@ -581,6 +601,37 @@ void test_refusals_and_layout_rules() {
     check(common::run_cpu_expert(bad_args, "test").status == Status::Error, "zero rows refused");
 }
 
+void test_qfn_lowbit_expert_formats() {
+    // QFN routed expert formats: gate_up IQ2/IQ3 families (256-element blocks) and down IQ4_NL / Q2_0.
+    const QuantFormat up_formats[] = {QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,
+                                      QuantFormat::IQ3_XXS, QuantFormat::IQ3_S};
+    for (QuantFormat up : up_formats) {
+        Layout l;
+        l.n_embd = 256;
+        l.n_ff = 64;
+        l.n_expert = 2;
+        l.up_fmt = up;
+        l.down_fmt = (up == QuantFormat::IQ3_XXS) ? QuantFormat::IQ4_NL : QuantFormat::Q2_0;
+        l.gated = true;
+        l.fused = true;
+        l.act = ActivationKind::SwiGLU;
+        run_layout_case("QFN low-bit gated fused SwiGLU rows=2", l, 2, 2, 2, 5e-4f);
+    }
+    {
+        // Real QFN geometry (n_embd 2560, ff 640) mixed IQ3_S gate_up + IQ4_NL down, one expert/row.
+        Layout l;
+        l.n_embd = 2560;
+        l.n_ff = 640;
+        l.n_expert = 1;
+        l.up_fmt = QuantFormat::IQ3_S;
+        l.down_fmt = QuantFormat::IQ4_NL;
+        l.gated = true;
+        l.fused = true;
+        l.act = ActivationKind::SwiGLU;
+        run_layout_case("QFN geometry IQ3_S/IQ4_NL fused rows=1", l, 1, 1, 3, 5e-4f);
+    }
+}
+
 void test_q4_0_64_block_and_multi_row() {
     // Larger realistic-width shape (n_embd=192 = 6 Q4_0 blocks, n_ff=128 = 4 blocks) with many rows/experts to
     // exercise the grouped task schedule, repeated experts, thread pool, and row-block scratch chunking.
@@ -603,6 +654,7 @@ int main() {
     test_scalar_and_activations();
     test_refusals_and_layout_rules();
     test_q4_0_64_block_and_multi_row();
+    test_qfn_lowbit_expert_formats();
     if (failures == 0) {
         std::printf("PASS backend_cpu_expert_test\n");
         return 0;

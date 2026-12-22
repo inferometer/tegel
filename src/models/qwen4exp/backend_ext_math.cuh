@@ -1,15 +1,17 @@
 // src/models/qwen4exp/backend_ext_math.cuh - host/device scalar math shared by the Qwen4 extension host reference
 // (backend_ext_host.cpp) and its portable CUDA kernels (backend_ext_kernels.cu).
 //
-// Supported weight formats for matrix ops: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.  The block decoders are
-// transcribed from ggml (llama.cpp 3cf03257f219, MIT) via the fork's exact scalar codec
-// (src/backend/common/codec/reference.cpp), so the host reference and device kernels decode the same bytes the
-// old-GPU CodecOps uploads for Qwen4's dense/gguf weights (BF16/F32/F16 dense section, Q5_K/Q8_0 gguf rows, Q6_K
-// head).  Unsupported formats are refused by the callers before decoding (never silently skipped).
+// Supported weight formats for matrix ops: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K and the low-bit GGUF row
+// blocks QFN packs use (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0).  The K-quant decoders below
+// are transcribed from ggml (llama.cpp 3cf03257f219, MIT) via the fork's exact scalar codec
+// (src/backend/common/codec/reference.cpp); the low-bit blocks reuse backend/common/lowbit_decode.hpp, the same
+// shared decoders the old-GPU codec stages and host tests verify against that reference.  Unsupported formats are
+// refused by the callers before decoding (never silently skipped).
 #pragma once
 
 #include "basalt/backend/types.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "backend/common/lowbit_decode.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -233,6 +235,14 @@ Q4_HD inline bool format_supported(QuantFormat fmt) {
         case QuantFormat::Q4_K:
         case QuantFormat::Q5_K:
         case QuantFormat::Q6_K:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::Q2_0:
             return true;
         default:
             return false;
@@ -245,10 +255,18 @@ Q4_HD inline int64_t block_elems(QuantFormat fmt) {
         case QuantFormat::F32:
         case QuantFormat::F16:
         case QuantFormat::BF16: return 1;
-        case QuantFormat::Q8_0: return 32;
+        case QuantFormat::Q8_0:
+        case QuantFormat::IQ4_NL: return 32;
+        case QuantFormat::Q2_0: return 64;
         case QuantFormat::Q4_K:
         case QuantFormat::Q5_K:
-        case QuantFormat::Q6_K: return 256;
+        case QuantFormat::Q6_K:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
+        case QuantFormat::IQ4_XS: return 256;
         default: return 0;
     }
 }
@@ -259,9 +277,17 @@ Q4_HD inline int64_t block_bytes(QuantFormat fmt) {
         case QuantFormat::F16:
         case QuantFormat::BF16: return 2;
         case QuantFormat::Q8_0: return 34;
+        case QuantFormat::IQ4_NL: return 18;
+        case QuantFormat::Q2_0: return 18;
         case QuantFormat::Q4_K: return 144;
         case QuantFormat::Q5_K: return 176;
         case QuantFormat::Q6_K: return 210;
+        case QuantFormat::IQ2_XXS: return 66;
+        case QuantFormat::IQ2_XS: return 74;
+        case QuantFormat::IQ2_S: return 82;
+        case QuantFormat::IQ3_XXS: return 98;
+        case QuantFormat::IQ3_S: return 110;
+        case QuantFormat::IQ4_XS: return 136;
         default: return 0;
     }
 }
@@ -365,6 +391,20 @@ Q4_HD inline float load_elem(const uint8_t* row, QuantFormat fmt, int64_t k) {
             const int q = (nib | (((qh[pos] >> shift) & 3) << 4)) - 32;
             const int is = static_cast<int>(pos / 16) + static_cast<int>(qgroup) * 2;
             return d * static_cast<float>(sc[is]) * static_cast<float>(q);
+        }
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::Q2_0: {
+            const int64_t elems = block_elems(fmt);
+            const int64_t bytes = block_bytes(fmt);
+            const int64_t blk_i = k / elems;
+            const int64_t idx = k - blk_i * elems;
+            return backend::lowbit::decode_elem(fmt, row + blk_i * bytes, static_cast<int>(idx));
         }
         default: return 0.0f;
     }

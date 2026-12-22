@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/backend/types.hpp"
+#include "backend/common/lowbit_decode.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -139,6 +140,11 @@ inline bool format_geometry(QuantFormat fmt, int& elems, int& bytes) {
         case QuantFormat::Q8_K: elems = 256; bytes = 292; return true;
         case QuantFormat::IQ4_NL: elems = 32; bytes = 18; return true;
         case QuantFormat::IQ4_XS: elems = 256; bytes = 136; return true;
+        case QuantFormat::IQ2_XXS: elems = 256; bytes = 66; return true;
+        case QuantFormat::IQ2_XS: elems = 256; bytes = 74; return true;
+        case QuantFormat::IQ2_S: elems = 256; bytes = 82; return true;
+        case QuantFormat::IQ3_XXS: elems = 256; bytes = 98; return true;
+        case QuantFormat::IQ3_S: elems = 256; bytes = 110; return true;
         case QuantFormat::MXFP4: elems = 32; bytes = 17; return true;
         case QuantFormat::NVFP4: elems = 64; bytes = 36; return true;
         case QuantFormat::MXFP8: elems = 128; bytes = 132; return true;
@@ -385,6 +391,12 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
             const uint8_t code = (within < 16) ? (b & 0x0F) : (b >> 4);
             return d * static_cast<float>(ls - 32) * iq4nl_value(code);
         }
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
+            return basalt::backend::lowbit::decode_elem(fmt, blk, idx);
         case QuantFormat::NVFP4: {
             const int s = idx >> 4;
             const int within = idx & 15;

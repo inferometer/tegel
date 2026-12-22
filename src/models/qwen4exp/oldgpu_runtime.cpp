@@ -29,6 +29,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "backend/common/lowbit_decode.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -286,9 +287,15 @@ bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int6
         case QuantFormat::Q5_K:
         case QuantFormat::Q6_K:
         case QuantFormat::IQ4_NL:
-        case QuantFormat::IQ4_XS: {
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
+        case QuantFormat::Q2_0: {
             int elems = 0, bbytes = 0;
-            if (!backend::quant_block_geometry(fmt, elems, bbytes) || elems <= 0 || bbytes <= 0) {
+            if (!backend::lowbit::geometry(fmt, elems, bbytes) || elems <= 0 || bbytes <= 0) {
                 err = "unknown quant block geometry";
                 return false;
             }
@@ -304,14 +311,8 @@ bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int6
             for (int64_t b = 0; b < blocks; ++b) {
                 const uint8_t* blk = src + b * bbytes;
                 float* bdst = dst + b * elems;
-                switch (fmt) {
-                    case QuantFormat::Q8_0: basalt::dequantize_q8_0(blk, bdst); break;
-                    case QuantFormat::Q4_K: basalt::dequantize_q4_K(blk, bdst); break;
-                    case QuantFormat::Q5_K: basalt::dequantize_q5_K(blk, bdst); break;
-                    case QuantFormat::Q6_K: basalt::dequantize_q6_K(blk, bdst); break;
-                    case QuantFormat::IQ4_NL: basalt::dequantize_iq4_nl(blk, bdst); break;
-                    case QuantFormat::IQ4_XS: basalt::dequantize_iq4_xs(blk, bdst); break;
-                    default: break;
+                for (int i = 0; i < elems; ++i) {
+                    bdst[i] = backend::lowbit::decode_elem(fmt, blk, i);
                 }
             }
             return true;
