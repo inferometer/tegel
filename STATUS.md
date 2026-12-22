@@ -102,3 +102,61 @@
   NVFP4_PLANES None on Turing/Ampere (Repack on Volta/Pascal), so even the NVFP4 release path is not runnable on
   RTX 3070/2070 SUPER old-GPU without a migrated model path. A future old-GPU museglimmer path must handle GGUF
   conventions (folded `1+w` norms, synthesized q/k norm weights, no MLP input_scale, llama.cpp q/k NORM-rope layout).
+
+## 2026-12-22 follow-up — extended stage parity (head, sample, attention extras, GDN, MoE extras) + kernel fixes
+
+- Merged `oldgpu/main` (`2c0a0f3c8`, then current `539726f39`) first; no servers/qbench started, test runs bounded by
+  `timeout 90`/`timeout 120`.
+- Split the GPU test into files under 1000 lines each: `gpu_parity_test.cu` (device/codec/FFN/router), `gpu_parity_stages.cpp`
+  (MoE/attention/Mamba), new `gpu_parity_headsample.cpp`, `gpu_parity_attention_extra.cpp`,
+  `gpu_parity_mixer_gdn.cpp`, `gpu_parity_moe_extra.cpp`, shared `gpu_parity_common.hpp`; CMake target updated.
+- Added coverage (explicit sync + host max-abs oracle on every op):
+  * `HeadOps`: F32 norm+bias+logit_scale+softcap+capture, BF16 norm+bias, Q8_0 rows=2/rows=8, Q8_0 norm+head
+    (constant input/unit norm to keep int8 quantisation codes stable), I8 per-row fp32 scales.
+  * `SampleOps`: pure greedy fast path distinct argmax, general-kernel greedy with top_ids regression for the
+    token-0 min-reduction fix (n_vocab=131 argmax 77/1/130), bias flip, allow_mask ban, repetition penalty/history,
+    deterministic splitmix64 oracle over temperature/top_k/top_p/min_p/row_seeds/row_counters (tokens + top_ids),
+    softmax([1,0]) 256-draw distribution check (180/76), top_p=0.5 nucleus, graph capture vs eager. Sampler NaN/
+    degenerate behaviour is not documented by the API, so skipped/documented.
+  * Attention extras: RoPE (rot_dim=4, theta=10000, Linear scale=2) + q/k RMSNorm with F16 KV prompt rows=2 +
+    multi-row decode rows=3 (fp16 bits exact), INT8 KV attention prompt/decode + KV codes/scales exact + codec
+    INT8 kv_encode/decode roundtrip, sliding_window=2 + gated q|gate + out_gate_bias prompt + multi-row decode +
+    captured decode. `tree_mask` remains refused by design and RopeDesc has no scalar/axis mapping field.
+  * Generic GDN mixer (n_embd=4, h_v=2, S=2, conv_width=4, rows=3, nonzero initial conv/scan state, z/a_log/norm_w):
+    host scalar reference matches out (`2.5e-7`) and final state (`3.6e-7`) on all 3 cards.
+  * MoE extras: split gated gate+up experts, SqrtSoftplus router + routed_scale + SwiGLU clamp + gate/up softcaps,
+    precomputed-routing `moe.prompt` matches decode, Q8_0 fused gate_up+down experts, I8 ungated ReLU2 experts with
+    explicit `kWeightFlagUnitScale` (and refusal without flag), host-backed default CPU expert fallback on GPU
+    (prepare skips upload, output matches host).
+- Real kernel bugs found and fixed:
+  1. **Double per-row scale in generic element GEMM** (`gemm_kernels.cu` all four archs): I8/F8_E4M3 row scales were
+     multiplied inside the element loop AND again in `store_epilogue` (scale squared; Head I8 row-scales gave 3.375 vs
+     6.75). Removed the inner multiply; scale applied once in the epilogue. Head I8 row-scales now max_abs 0.
+  2. **INT8 KV fp16 scale bits corrupted on Ampere/Turing**: `__float2half_rn` + local `reinterpret_cast` into
+     `uint16_t bits` stored only the high byte of the fp16 scale (codes used full-precision scale; stored scales were
+     wrong, e.g. 0x2300 vs 0x235f), causing ~5% INT8 KV errors. Switched the INT8 KV scale writers in
+     `attention_kernels.cu`/`quant_kernels.cu` to the documented `basalt::kernels::f16_from_f32` helper; scale bits
+     and INT8 parity are now exact (`max_abs=0` for codec roundtrip, attention `4.8e-7`).
+  3. **Pascal/Volta INT8 KV layout was stale FP32 per-head scales** (buffer overflow vs the shared T3/T4b per-64 fp16
+     layout and no head_dim%64 validation): ported Pascal/Volta `attention_kernels.cu` and `quant_kernels.cu` INT8
+     encode/decode to the shared per-64 fp16 layout and added head_dim%64 + scale-buffer validation in both launchers;
+     updated Pascal/Volta README. 1080 INT8 attention/codec parity now passes (`4.8e-7` / `0`, codes/scales 0 mismatch).
+  4. **Pascal/Volta gated attention ignored `out_gate_bias`** (documented gap): added the optional bias to
+     `gate_mul_kernel`/`launch_gate_mul` and passed `a.out_gate_bias`; sliding-window+gated prompt/decode parity now
+     passes (`9.5e-7` / `1.5e-7`) and README updated.
+- Results with final legacy binary sha256 `02b24ced3ddfc9942ad0d95e8adf1c26f246ebab75c705b8c74ecdb989fa7b62`
+  (`inferrum_gpu_parity_test`, `/mnt/models/inferrum-build/gpu-verify`):
+  * GPU0 RTX 3070 `cuda-ampere` cc 8.6: `RESULT: PASS ... 759 checks`, 72 PASS lines, 0 FAIL.
+  * GPU1 RTX 2070 SUPER `cuda-turing` cc 7.5: `RESULT: PASS ... 759 checks`, 72 PASS lines, 0 FAIL.
+  * GTX 1080 (`shogo@192.168.11.124`, `/tmp/inferrum_gpu_parity_test`, timeout 120): `RESULT: PASS (cuda-pascal,
+    cc 6.1, 759 checks)`, 72 PASS lines, 0 FAIL.
+  Key numbers (same/close across all 3): head F32/BF16 `3.6e-7`, Q8 rows=2/8 `2.4e-7`, Q8 norm `4.8e-7`, I8 row-scale
+  `0`; greedy regression tokens_ids mismatches `0`, all stochastic oracle mismatches `0`; attention RoPE/qk-norm
+  `2.4e-7`/`4.8e-7` (fp16 bits 0), INT8 prompt/decode `4.8e-7`/`4.8e-7` (codes/scales 0), window+gated `9.5e-7`/
+  `1.5e-7`, capture `0`; GDN out `2.5e-7`/state `3.6e-7`; MoE split+SqrtSoftplus+clamp/softcap `1.2e-7`, prompt vs
+  decode `0`, Q8 experts `1.5e-8`, I8 unit-scale experts `0`, host-backed CPU fallback `7.2e-7`.
+- Remaining gaps/risks: Legacy-profile build tested; Volta sm_70/72 has no hardware run (fixes compiled sm70/72 only;
+  sm61/75/86 hardware verified). Head output_bf16, attention batch window/tree-mask (refused), RoPE YaRN/scalar-axis
+  (no API field), sample NaN/degenerate (contract undefined), MoE NVFP4/external scales, mixed per-expert type tables,
+  GDN `norm` WeightPlan fallback vs `norm_w`, and I8/F8_E4M3 generic GEMM F8 row-scale path (fix shared with I8) are
+  not individually GPU-tested here.

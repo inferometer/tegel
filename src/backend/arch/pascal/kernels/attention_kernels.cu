@@ -4,6 +4,7 @@
 #include "../pascal.hpp"
 
 #include "pas_cvt.cuh"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -54,7 +55,12 @@ __device__ __forceinline__ float attn_kv_load(const KvCacheView& kv, bool is_key
         case KvFormat::F16:
             return pas_fp16_to_f32(reinterpret_cast<const uint16_t*>(base)[off]);
         case KvFormat::INT8: {
-            const float sc = scales != nullptr ? scales[slot * static_cast<int64_t>(kv.n_kv) + kv_head] : 1.0f;
+            if (scales == nullptr) return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]);
+            const int groups = kv.head_dim / 64;
+            const uint8_t* sb = reinterpret_cast<const uint8_t*>(scales);
+            const int64_t so = ((slot * static_cast<int64_t>(kv.n_kv) + kv_head) * groups + (dim / 64)) * 2;
+            const uint16_t bits = static_cast<uint16_t>(sb[so] | (static_cast<uint16_t>(sb[so + 1]) << 8));
+            const float sc = pas_fp16_to_f32(bits);
             return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]) * sc;
         }
         default:
@@ -189,7 +195,7 @@ struct AttnKvEncodeDev {
     const int32_t* pos_dev;
 };
 
-// One warp per (row, kv_head): encodes K and V of one row into the cache (INT8/FP8 max scale per head).
+// One warp per (row, kv_head): encodes K and V of one row into the cache (INT8 shared per-64 fp16 scales).
 __global__ void __launch_bounds__(32) attention_kv_encode_kernel(AttnKvEncodeDev d) {
     const int row = static_cast<int>(blockIdx.x);
     const int head = static_cast<int>(blockIdx.y);
@@ -199,29 +205,47 @@ __global__ void __launch_bounds__(32) attention_kv_encode_kernel(AttnKvEncodeDev
     const int64_t slot = attn_slot(d.kv, pos);
     const float* krow = d.k_work + static_cast<int64_t>(row) * d.k_width + static_cast<int64_t>(head) * d.head_dim;
     const float* vrow = d.v_work + static_cast<int64_t>(row) * d.k_width + static_cast<int64_t>(head) * d.head_dim;
-    float kmax = 0.0f, vmax = 0.0f;
     if (d.kv.format == KvFormat::INT8) {
-        for (int i = lane; i < d.head_dim; i += 32) {
-            const float ka = fabsf(krow[i]);
-            const float va = fabsf(vrow[i]);
-            if (ka > kmax) kmax = ka;
-            if (va > vmax) vmax = va;
+        const int groups = d.head_dim / 64;
+        const KvRef c = attn_kv_for(d.kv, pos);
+        uint8_t* ksb = reinterpret_cast<uint8_t*>(const_cast<float*>(c.ks));
+        uint8_t* vsb = reinterpret_cast<uint8_t*>(const_cast<float*>(c.vs));
+        for (int g = 0; g < groups; ++g) {
+            const int base_i = g * 64;
+            float kmax = 0.0f, vmax = 0.0f;
+            for (int i = lane; i < 64; i += 32) {
+                const float ka = fabsf(krow[base_i + i]);
+                const float va = fabsf(vrow[base_i + i]);
+                if (ka > kmax) kmax = ka;
+                if (va > vmax) vmax = va;
+            }
+            kmax = warp_max_xor(kmax);
+            vmax = warp_max_xor(vmax);
+            const float kscale = kmax > 0.0f ? kmax / 127.0f : 1.0f;
+            const float vscale = vmax > 0.0f ? vmax / 127.0f : 1.0f;
+            if (lane == 0) {
+                const int64_t so = ((slot * static_cast<int64_t>(d.kv.n_kv) + head) * groups + g) * 2;
+                const uint16_t kb = basalt::kernels::f16_from_f32(kscale);
+                const uint16_t vb = basalt::kernels::f16_from_f32(vscale);
+                if (ksb != nullptr) {
+                    ksb[so] = static_cast<uint8_t>(kb & 0xFFu);
+                    ksb[so + 1] = static_cast<uint8_t>(kb >> 8);
+                }
+                if (vsb != nullptr) {
+                    vsb[so] = static_cast<uint8_t>(vb & 0xFFu);
+                    vsb[so + 1] = static_cast<uint8_t>(vb >> 8);
+                }
+            }
+            for (int i = lane; i < 64; i += 32) {
+                kv_write_elem(d.kv, true, pos, head, base_i + i, d.head_dim, krow[base_i + i], kscale);
+                kv_write_elem(d.kv, false, pos, head, base_i + i, d.head_dim, vrow[base_i + i], vscale);
+            }
         }
-        kmax = warp_max_xor(kmax);
-        vmax = warp_max_xor(vmax);
-    }
-    const float kscale = kmax > 0.0f ? kmax / 127.0f : 1.0f;
-    const float vscale = vmax > 0.0f ? vmax / 127.0f : 1.0f;
-    if (lane == 0 && d.kv.format == KvFormat::INT8) {
-        KvRef c = attn_kv_for(d.kv, pos);
-        float* ks = const_cast<float*>(c.ks);
-        float* vs = const_cast<float*>(c.vs);
-        if (ks != nullptr) ks[slot * static_cast<int64_t>(d.kv.n_kv) + head] = kscale;
-        if (vs != nullptr) vs[slot * static_cast<int64_t>(d.kv.n_kv) + head] = vscale;
+        return;
     }
     for (int i = lane; i < d.head_dim; i += 32) {
-        kv_write_elem(d.kv, true, pos, head, i, d.head_dim, krow[i], kscale);
-        kv_write_elem(d.kv, false, pos, head, i, d.head_dim, vrow[i], vscale);
+        kv_write_elem(d.kv, true, pos, head, i, d.head_dim, krow[i], 1.0f);
+        kv_write_elem(d.kv, false, pos, head, i, d.head_dim, vrow[i], 1.0f);
     }
 }
 
@@ -336,6 +360,17 @@ Result launch_attention(void* stream, const AttentionKernelArgs& a) {
     if (a.kv.format != KvFormat::F32 && a.kv.format != KvFormat::F16 && a.kv.format != KvFormat::INT8) {
         return refused("pascal attention: KV format is not supported on sm_60/sm_61 (use fp16/f32/int8)");
     }
+    if (a.kv.format == KvFormat::INT8) {
+        if (a.head_dim % 64 != 0) {
+            return refused("pascal attention: INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
+        }
+        if (a.kv.k_scales == nullptr || a.kv.v_scales == nullptr) {
+            return error("pascal attention: INT8 KV requires k_scales/v_scales buffers");
+        }
+        if (a.kv.far.from != INT64_MAX && (a.kv.far.k_scales == nullptr || a.kv.far.v_scales == nullptr)) {
+            return error("pascal attention: INT8 far KV requires far.k_scales/far.v_scales buffers");
+        }
+    }
     const int q_width = static_cast<int>(static_cast<int64_t>(a.n_head) * a.head_dim * (a.gated_output ? 2 : 1));
     const int k_width = a.n_kv * a.head_dim;
     const float scale = a.scale > 0.0f ? a.scale : 1.0f / sqrtf(static_cast<float>(a.head_dim));
@@ -401,10 +436,6 @@ Result launch_attention(void* stream, const AttentionKernelArgs& a) {
     enc.head_dim = a.head_dim;
     enc.pos0 = a.pos0;
     enc.pos_dev = a.pos_dev;
-    if (a.kv.format == KvFormat::INT8 &&
-        (a.kv.k_scales == nullptr || a.kv.v_scales == nullptr)) {
-        return error("pascal attention: INT8 KV requires k_scales/v_scales buffers");
-    }
     const dim3 enc_grid(static_cast<unsigned>(a.rows), static_cast<unsigned>(a.n_kv));
     attention_kv_encode_kernel<<<enc_grid, 32, 0, s>>>(enc);
     r = check_launch(stream, "attention_kv_encode");
@@ -431,7 +462,8 @@ Result launch_attention(void* stream, const AttentionKernelArgs& a) {
 
     // 5) gated output (attn * sigmoid(gate) per head, gate stored in the second half of each Qwen4 q head block).
     if (a.gated_output) {
-        r = launch_gate_mul(stream, a.attn_out, a.q_work, a.attn_out, a.rows, a.n_head, a.head_dim, q_width);
+        r = launch_gate_mul(stream, a.attn_out, a.q_work, a.attn_out, a.rows, a.n_head, a.head_dim, q_width,
+                            a.out_gate_bias);
         if (!r.ok()) return r;
     }
 

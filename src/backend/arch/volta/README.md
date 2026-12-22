@@ -141,10 +141,9 @@ applied by the generic GEMM/router paths.
 - Query head → KV head: `h / (n_head / n_kv)` when divisible, else `h % n_kv` (documented in `volta.hpp`; the T0
   shape has no head-map field).
 - KV cache: F32/F16/INT8 only (FP8/NVFP4/K8V4/K8V5 refused). Slot = `(capacity>0 ? (cell0 + pos) % capacity :
-  cell0 + pos)`, far split when `pos >= kv.far.from`. INT8 scales are FP32 `[slot*n_kv + kv_head]` in
-  `k_scales`/`v_scales`. `pos_dev` supported; `kv.cell0_dev` is not read (slot computed from position). `tree_mask`
+  cell0 + pos)`, far split when `pos >= kv.far.from`. INT8 uses the shared T3/T4b layout: little-endian fp16 amax/127 scales, one per 64 values, at byte offset `((slot*n_kv + kv_head) * (head_dim/64) + dim/64) * 2` in `k_scales`/`v_scales` (`head_dim % 64 == 0` required). `pos_dev` supported; `kv.cell0_dev` is not read (slot computed from position). `tree_mask`
   and `codec k8v5/nvfp4` refused.
-- `q_norm`/`k_norm` assumed direct RMSNorm weights (no +1 offset), eps = 1e-6. `out_gate_bias` is ignored.
+- `q_norm`/`k_norm` assumed direct RMSNorm weights (no +1 offset), eps = 1e-6. `out_gate_bias` is applied per head dim before the sigmoid gate (parity with Ampere/Turing).
 - RoPE implements `(i, i+rot_dim/2)` pair rotation with None/Linear/Dynamic and a simplified YaRN dim-ramp
   (approximation; not verified bit-identical to upstream YaRN).
 - Attention scores use online softmax in a per-(row,head) warp; long-context decode is serial over positions
@@ -246,7 +245,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | Medium | **sm_72 (Xavier) shares the sm_70 cubin family only**; no dedicated sm_72 tuning/probe; shared-memory 48 KiB default though Volta allows 96 KiB opt-in | Keep family compile coverage; if a Jetson/Xavier user appears, measure and tune with real hardware |
 | Medium | MoE expert external/per-expert tensor scales are not applied; I8/F8_E4M3 expert blobs are now guarded (separate scales refused; null scales require explicit `kWeightFlagUnitScale`; host-tested for gated/ungated prepare/ensure/upload/runtime/kernel launch), while NVFP4 tail/block-format external scales still remain unapplied; per-expert mixed type tables refused | Add per-expert scale upload/application in MoE kernels (and CPU expert path) for remaining formats; add tests with NVFP4 expert blobs |
 | Low | Router status check is synchronous in eager mode (D2H + stream sync once per router/MoE call); under CUDA graph capture the host check is skipped (capture-safe) and callers inspect the persisted device status after replay | Keep eager check as a correctness gate until GPU parity/perf work; if needed make the check optional/async at step boundaries and test status inspection after capture replay |
-| Medium | **Attention gaps**: no `tree_mask`; `out_gate_bias` ignored; `kv.cell0_dev` ignored; YaRN approximate; no FP8/NVFP4/K8V4/K8V5 KV | Add tree/verify attention + extension; exact YaRN; optional k8v5 |
+| Medium | **Attention gaps**: no `tree_mask`; `kv.cell0_dev` ignored; YaRN approximate; no FP8/NVFP4/K8V4/K8V5 KV | Add tree/verify attention + extension; exact YaRN; optional k8v5 |
 | Low | **`__nanosleep` helper unused** (no spin loops); guarded `vol_sleep_hint()` exists for future use | Use only if a future spin/doorbell path needs it; keep guarded |
 | Low | **Kernel launch paths assume `rows <= 65535` for dp4a** (falls back to generic beyond); router shared scores ≤48 KiB else scratch; `prepare` upload uses blocking `cudaMemcpy`; `close_device`/`release_weight` CUDA frees guarded; `output_bf16` typed-pointer contract; `MoePlan.gelu/relu2` ignored | Tune/verify thresholds on hardware; clarify pointer contract with T5 |
 | Low | **Host tests standalone** (`run_host_tests.sh`), not globbed by T1 CMake; host tests cannot exercise CUDA kernels | Add T8 GPU harness or CMake hook |

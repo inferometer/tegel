@@ -10,6 +10,7 @@
 #include "../turing.hpp"
 
 #include "cvt_turing.cuh"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -126,8 +127,7 @@ __device__ __forceinline__ void kv_encode_head_warp(const KvCacheView& kv, bool 
             mx = warp_max_xor(mx);
             const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
             if (lane == 0 && sc != nullptr) {
-                const __half hs = __float2half_rn(scale);
-                const uint16_t bits = *reinterpret_cast<const uint16_t*>(&hs);
+                const uint16_t bits = basalt::kernels::f16_from_f32(scale);
                 const int64_t so = ((slot * static_cast<int64_t>(kv.n_kv) + kv_head) * groups + g) * 2;
                 sc[so] = static_cast<uint8_t>(bits & 0xFF);
                 sc[so + 1] = static_cast<uint8_t>(bits >> 8);

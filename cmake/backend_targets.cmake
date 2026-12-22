@@ -237,7 +237,11 @@ if(BUILD_TESTING)
   if(BASALT_INFERRUM_OLDGPU AND EXISTS "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_test.cu")
     add_executable(inferrum_gpu_parity_test
       "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_test.cu"
-      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_stages.cpp")
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_stages.cpp"
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_headsample.cpp"
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_attention_extra.cpp"
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_mixer_gdn.cpp"
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_moe_extra.cpp")
     set_target_properties(inferrum_gpu_parity_test PROPERTIES
       POSITION_INDEPENDENT_CODE ON
       CUDA_RUNTIME_LIBRARY Static

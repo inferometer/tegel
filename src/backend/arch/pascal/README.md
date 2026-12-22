@@ -135,10 +135,9 @@ applied by the generic GEMM/router paths.
 - Query head → KV head: `h / (n_head / n_kv)` when divisible, else `h % n_kv` (documented in `pascal.hpp`; the T0
   shape has no head-map field).
 - KV cache: F32/F16/INT8 only (FP8/NVFP4/K8V4/K8V5 refused). Slot = `(capacity>0 ? (cell0 + pos) % capacity :
-  cell0 + pos)`, far split when `pos >= kv.far.from`. INT8 scales are FP32 `[slot*n_kv + kv_head]` in
-  `k_scales`/`v_scales`. `pos_dev` supported; `kv.cell0_dev` is not read (slot computed from position). `tree_mask`
+  cell0 + pos)`, far split when `pos >= kv.far.from`. INT8 uses the shared T3/T4b layout: little-endian fp16 amax/127 scales, one per 64 values, at byte offset `((slot*n_kv + kv_head) * (head_dim/64) + dim/64) * 2` in `k_scales`/`v_scales` (`head_dim % 64 == 0` required). `pos_dev` supported; `kv.cell0_dev` is not read (slot computed from position). `tree_mask`
   and `codec k8v5/nvfp4` refused.
-- `q_norm`/`k_norm` assumed direct RMSNorm weights (no +1 offset), eps = 1e-6. `out_gate_bias` is ignored.
+- `q_norm`/`k_norm` assumed direct RMSNorm weights (no +1 offset), eps = 1e-6. `out_gate_bias` is applied per head dim before the sigmoid gate (parity with Ampere/Turing).
 - RoPE implements `(i, i+rot_dim/2)` pair rotation with None/Linear/Dynamic and a simplified YaRN dim-ramp
   (approximation; not verified bit-identical to upstream YaRN).
 - Attention scores use online softmax in a per-(row,head) warp; long-context decode is serial over positions
@@ -237,7 +236,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | Medium | **sm_60 path is compile/attrs-only** (no sm_60 GPU on this box); dp4a kernel's sm_60 branch is scalar emulation; `sm_62` refused deliberately (not a target) | Keep sm_60 as family coverage; verify with a P100/P40 owner if available; consider fast fp16 path for P100 only if needed |
 | Medium | MoE expert external/per-expert tensor scales are not applied; I8/F8_E4M3 expert blobs are now guarded (separate scales refused; null scales require explicit `kWeightFlagUnitScale`; host-tested for gated/ungated prepare/ensure/upload/runtime/kernel launch), while NVFP4 tail/block-format external scales still remain unapplied; per-expert mixed type tables refused | Add per-expert scale upload/application in MoE kernels (and CPU expert path) for remaining formats; add tests with NVFP4 expert blobs |
 | Low | Router status check is synchronous in eager mode (D2H + stream sync once per router/MoE call); under CUDA graph capture the host check is skipped (capture-safe) and callers inspect the persisted device status after replay | Keep eager check as a correctness gate until GPU parity/perf work; if needed make the check optional/async at step boundaries and test status inspection after capture replay |
-| Medium | **Attention gaps**: no `tree_mask`; `out_gate_bias` ignored; `kv.cell0_dev` ignored; YaRN approximate; no FP8/NVFP4/K8V4/K8V5 KV | Add tree/verify attention + extension; verify conv parity on Qwen4; implement exact YaRN; optional k8v5 |
+| Medium | **Attention gaps**: no `tree_mask`; `kv.cell0_dev` ignored; YaRN approximate; no FP8/NVFP4/K8V4/K8V5 KV | Add tree/verify attention + extension; verify conv parity on Qwen4; implement exact YaRN; optional k8v5 |
 | Medium | **Shared T3 codec policy differs** (T3 labels standard GGUF blocks/I8 Native on sm_61; this backend reports GGUF blocks Decode, only Q8_0/I8 Native); T3 common `install_codec` is not wired over this backend (backend-local codec supersedes it, same as T4 ampere) | Orchestrator/T4b: reconcile codec ownership/policy (C16) and add an integration test across T3/T4/T7; keep high-bit flags |
 | Low | **`public float bit-manip` vs `__half2float`**: host tests validate bit-manip fp16 decode; kernels use native half conversion only in the GEMM F16 wrapper (mathematically identical) | Keep host/device parity tests once GPU available |
 | Low | **Kernel launch paths assume `rows <= 65535` for the dp4a path** (falls back to generic beyond); router shared scores capped at ~48 KiB (else scratch) | Tune/verify thresholds on hardware |

@@ -7,10 +7,15 @@
 using namespace basalt::backend;
 using namespace gp;
 
-// Implemented in gpu_parity_stages.cpp.
+// Implemented in the sibling gpu_parity_*.cpp files.
 void test_moe(Device& dev, cudaStream_t stream, DevBuf& scratch);
 void test_attention(Device& dev, cudaStream_t stream, DevBuf& scratch);
 void test_mamba(Device& dev, cudaStream_t stream, DevBuf& scratch);
+void test_head(Device& dev, cudaStream_t stream, DevBuf& scratch);
+void test_sample(Device& dev, cudaStream_t stream, DevBuf& scratch);
+void test_attention_extra(Device& dev, cudaStream_t stream, DevBuf& scratch);
+void test_gdn(Device& dev, cudaStream_t stream, DevBuf& scratch);
+void test_moe_extra(Device& dev, cudaStream_t stream, DevBuf& scratch);
 
 namespace {
 
@@ -57,7 +62,10 @@ bool test_device(const std::unique_ptr<Device>& devp, int ordinal, cudaStream_t 
            "ffn op available and capturable");
     expect(ops.mixer.info.available && ops.mixer.info.capturable && ops.mixer.step != nullptr,
            "mixer op available and capturable");
-    expect(ops.sample.info.available && ops.sample.draw != nullptr, "sample op available");
+    expect(ops.head.info.available && ops.head.info.capturable && ops.head.logits != nullptr,
+           "head op available and capturable");
+    expect(ops.sample.info.available && ops.sample.info.capturable && ops.sample.draw != nullptr,
+           "sample op available and capturable");
     (void)stream;
     return true;
 }
@@ -650,9 +658,14 @@ int main(int argc, char** argv) {
     test_codec(dev, stream, scratch);
     test_ffn(dev, stream, scratch);
     test_router(dev, stream, scratch);
+    test_head(dev, stream, scratch);
+    test_sample(dev, stream, scratch);
     test_moe(dev, stream, scratch);
     test_attention(dev, stream, scratch);
     test_mamba(dev, stream, scratch);
+    test_attention_extra(dev, stream, scratch);
+    test_gdn(dev, stream, scratch);
+    test_moe_extra(dev, stream, scratch);
     (void)cu(cudaDeviceSynchronize(), "final cudaDeviceSynchronize");
     cu(cudaStreamDestroy(stream), "cudaStreamDestroy");
     if (g_fail == 0) {
