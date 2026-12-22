@@ -62,3 +62,52 @@
   copied to `shogo@192.168.11.124:/tmp/inferrum_gpu_parity_test`, ran with `timeout 120`: `RESULT: PASS (cuda-pascal,
   cc 6.1, 363 checks)` — FFN decode rows=1 max_abs `3.73e-9`, prompt rows=8 `1.49e-8`, all 33 parity lines PASS,
   0 FAIL. Local RTX 3070 (`cuda-ampere`) and RTX 2070 SUPER (`cuda-turing`) both re-verified PASS 363 checks.
+
+## 2026-12-22 — Mistral 5 / NemoChonk GGUF conversion path (`oldgpu/conv-mistral5`)
+
+- Branch `oldgpu/conv-mistral5` from `oldgpu/main` `2c0a0f3c8`; CPU-only conversion work (no GPU jobs, no push).
+- Added `tools/convert/arch/mistral5.py` (registered for `general.architecture = nemochonk` and alias `mistral5`),
+  `tools/convert/mistral5_gguf.py` (metadata geometry, GGUF codecs/readers, MXFP4 quantization, Householder
+  unreordering) and `tools/convert/mistral5_plan.py` (sublayer/tensor plan, expert plan, expert blob streaming);
+  `tools/convert/arch/__init__.py` imports it, `convert.py` dispatches `arch.name == "mistral5"` to its builder, and
+  `verify_pack.py` dispatches `meta.arch == "mistral5"` to its deterministic re-conversion verifier.
+- GGUF -> mistral5 pack mapping: rebuilds the release's 72-character sublayer pattern from the 40-block GGUF's
+  `attention.head_count_kv` / `feed_forward_length` / `expert_feed_forward_length` (real UD-Q4_K_XL pattern
+  `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`: 32 M, 8 *, 28 E, 4 -; 44 tensor
+  sublayers, 28 MoE layers), maps `blk.<gguf block>` tensors to pack `blk.<sublayer>` names, emits `meta.geometry`
+  with the block map, and records `meta.conversions`.
+- Inverse source transforms: `hc_*_read`/`hc_*_write`/`hc_moe_read`/`hc_head_read` inverse sigmoid (with exact 0/1
+  edge clamp), `hc_*_mix` diagonal validation + inverse retention logits with stored `residual.max_forget` (0.1 when
+  the values fit, widened for F16-rounded diagonals below 0.9), `ssm_a` -> `gdp_a_log` via `log(-ssm_a)` (non-negative
+  refused), Householder-major `attn_k`/`attn_v`/`ssm_beta` and conv1d k/v rows restored to release order, conv1d q/k/v
+  split, combined `gdp_in`/`gdp_ab`/`attn_qkv`/`idx_kw` (padded 16 rows). Pack forms: MXFP8 (type 46, own scales per
+  32 values), BF16, F32. Tokenizer metadata normalized `tekken-num3` -> `mistral5`, chat template preserved,
+  license/quantized_by/source records/sampling defaults recorded.
+- Experts: MXFP4 (type 39) GGUF expert slices copied bit-exact into `experts` as `[up | down]` blobs with
+  `experts.layout` v6 (`39 39`, one line per MoE layer); mixed UD expert types are dequantized/re-encoded to MXFP4
+  only under `--compat-bf16` (recorded per layer; without it refused naming tensor/type); other lossy dense conversions
+  also require `--compat-bf16`, exact copies/widenings do not. Unsupported tensors/types, `nextn_predict_layers`/MTP,
+  vision metadata/tensors and separate `--mmproj` are explicitly refused (local Unsloth GGUFs carry no MTP/vision).
+- Tests: `python tools/convert/test_convert_mistral5.py` 14 tests OK (synthetic 4-block GGUF covering GDP+MLP,
+  SDSA+MoE, GDP+MoE, GDP-only; pattern/geometry, transforms, experts native + Q8_0 re-encode, F16 retention edge,
+  dry-run, verify + flipped bytes, CLI dry-run/convert/verify, alias source, refusals). Full converter suite
+  `python -m unittest discover -s tools/convert -p 'test_*.py'` 637 tests OK (7 skipped).
+- Real dry-runs with `--compat-bf16` on `/mnt/models/nemochonk/` (all 3): shard1 auto-resolved shard2 for UD-Q4_K_XL;
+  all 9 sections / 50.370 GiB. Q4_K_XL: tokenizer chat_template 10060, merges 7776198, token_type 786432,
+  tokenizer.json 709, vocab 6513539, experts 47915728896, experts.layout 901, gguf 6127206400 (840 tensors:
+  562 F32 / 153 MXFP8 / 125 BF16), meta 13944701 (default name; 13944705 with --name), total 54084814717 bytes.
+  IQ3_XXS total 54084815598; IQ2_M total 54084805645; all experts 28 layers x 512 x 3,342,336 B. Without
+  `--compat-bf16` real Q4_K_XL refuses at `blk.0.attn_q.weight` (Q8_0 -> MXFP8 requires flag).
+- Full conversion started in background: `/mnt/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-mistral5.basalt`
+  (name `NemoChonk Nano 95B A7B Preview (UD-Q4_K_XL)`), 54,084,814,721 bytes (50.370 GiB), 9 sections, 167.2 s,
+  exit 0 (log `/tmp/opencode/convert-mistral5-q4kxl.log`, done marker `...done`=0). Full `--verify` against shard 1
+  returned OK/exit 0 (`/tmp/opencode/verify-mistral5-q4kxl.log`, `...done`=0). Local pack meta: max_forget
+  0.10000000149, 28 expert layers MXFP4 copied bit-exact, 2 source shards, no MTP, no vision.
+- Docs: `docs/model-file/mistral5.md` gained the `nemochonk` GGUF conversion, verify, and runtime/old-GPU gap sections.
+- Runtime gaps: pack is loader-compatible but old-GPU (`BASALT_INFERRUM_OLDGPU`) builds cannot run it: `sdsa.cu`
+  old-GPU branch throws "unavailable in an old-GPU build (needs sm_120a FP8 MMA)" for all sparse-attention/indexer
+  entry points (`kv_store`, `idx_prepare`, `idx_panels`, `idx_panel_scores`, `idx_scores`, `idx_topk`,
+  `sdsa_attend*`); `ops.cu` old-GPU `gdp_scan_prompt` throws "needs sm_90 mbarrier/TMA"; `streams.cu` keeps the
+  cluster-free row path; docs/oldgpu/BUILD.md also stubs MXFP8/window prompt GEMMs. Running on sm_60..86 needs a real
+  old-GPU sparse-attention/indexer + DeltaProduct prompt scan + MXFP8/window GEMM backend. Local GGUFs lack MTP and
+  vision, so a converted pack is text-only and has no MTP drafter.

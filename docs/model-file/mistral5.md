@@ -74,3 +74,87 @@ two JSON files against `meta`, the tensor table against the converter's plan of 
 repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
 tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
 small synthetic release and shows that a flipped byte in any section kind is refused.
+
+## GGUF conversion (`nemochonk`)
+
+Unsloth's llama.cpp-converted `NemoChonk-Nano-95B-A7B-Preview-*.gguf` files (`general.architecture = nemochonk`)
+convert with the same tool through [`arch/mistral5.py`](../../tools/convert/arch/mistral5.py):
+
+```sh
+python3 tools/convert/convert.py \
+  --gguf NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --out NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-mistral5.basalt --compat-bf16
+```
+
+`--gguf` shard 1 finds its `-00002-of-00002` neighbour by name; `--dry-run` prints the section plan without writing;
+`--name` overrides `general.name` plus the quant tag from the file name. The arch rule is registered for
+`nemochonk` and the `mistral5` alias.
+
+The GGUF folds each block's FFN into the same `blk.N` (40 blocks in the release's quant), while the pack keeps the
+release's sublayer pattern (72 characters: 32 `M` DeltaProduct, 8 `*` sparse attention, 28 `E` after their mixer, 4
+`-` dense MLPs). The converter rebuilds that pattern from `attention.head_count_kv`, `feed_forward_length` and
+`expert_feed_forward_length`, maps each GGUF block's tensors to the mixer and/or MLP sublayer's `blk.<sublayer>` names,
+and records the map in `meta.geometry`. `meta.gguf_kv` carries the pack's `mistral5.*` keys plus the source metadata,
+license id/link/quantizer, sampling defaults, normalized `tokenizer.ggml.pre = mistral5` (from `tekken-num3`), the
+tokenizer arrays, and `tokenizer.chat_template` when present; `tokenizer/*` is extracted from that metadata.
+
+llama.cpp's NemoChonk converter bakes release transforms into the GGUF; this converter reverses them:
+
+- `hc_*_read` / `hc_*_write` / `hc_moe_read` / `hc_head_read` hold `sigmoid(x)` or `2*sigmoid(x)`: inverted to the
+  pack's logits. `hc_*_mix` holds the diagonal `1 - max_forget*sigmoid(-retention_logit)`: off-diagonal entries must
+  be zero and the diagonal is inverted to the pack's three retention logits (the stored `residual.max_forget` is 0.1
+  where possible, widened slightly when an F16 source rounded a diagonal to/below 0.9; the runtime effective value
+  matches the source diagonal).
+- `ssm_a` is `-exp(A_log)`: inverted with `log(-ssm_a)` to `gdp_a_log`; non-negative values are refused.
+- GDP `attn_k`, `attn_v`, `ssm_beta` and the k/v `ssm_conv1d` channels are in house-holder-major row order: restored
+  to head-major order; `ssm_conv1d`'s q/k/v channel concatenation is split and rebuilt as F32.
+- Combined pack tensors are built from their GGUF parts: `gdp_in` (`attn_q | unreordered attn_k | unreordered
+  attn_v | attn_gate`), `gdp_ab` (`ssm_alpha | unreordered ssm_beta`), `attn_qkv`, `idx_kw` (indexer keys + weights,
+  padded to 16 rows), and the pack's `shexp_*`, `ffn_*`, `gdp_out`, `attn_out`, `idx_q`, `token_embd` and `output`.
+- Pack forms: projections are MXFP8 (type 46, own smallest power-of-two scale per 32 values); routers, latent
+  projections, decay/beta, indexer keys/weights and token embedding are BF16; norms, convolutions, residual ports,
+  router biases and decay terms are F32.
+- Routed experts: MXFP4 (ggml type 39) GGUF slices are copied bit-exact into `[up | down]` blobs in `experts`, with
+  `experts.layout` v6 (one line per MoE layer, types `39 39`). A UD quant with mixed per-layer expert types (for
+  example IQ2_S/IQ3_S/Q3_K/Q2_K) keeps its MXFP4 layers bit-exact and dequantizes/re-encodes the others to MXFP4 only
+  with `--compat-bf16` (recorded in `meta.conversions.experts` and `meta.experts.source_types`); without the flag the
+  conversion refuses naming the tensor and type instead of relabelling bytes.
+- Any GGUF type change that rounds or dequantizes (K/IQ/Q8_0 dense -> MXFP8/BF16/F32, float -> MXFP8, non-MXFP4
+  experts) requires `--compat-bf16`. Exact forms (F32 copy/transform, F16/BF16 -> F32 widening, BF16 copy, or
+  F32 -> BF16 when all low 16 bits are zero) do not. Unsupported tensors, `nextn_predict_layers`/MTP blocks, vision
+  tensors and a separate `--mmproj` are refused explicitly.
+
+Local target dry-runs with `--compat-bf16`: the three `/mnt/models/nemochonk/` files (UD-Q4_K_XL shard 1 expands to
+shard 2, UD-IQ3_XXS, IQ2_M) all plan 9 sections / 50.370 GiB: `experts` 47,915,728,896 B (28 layers x 512 experts x
+3,342,336 B), `gguf` 6,127,206,400 B (840 tensors), `meta` 13.9 MB, and five tokenizer sections. The local GGUFs are
+text-only and trunk-only: no `nextn_predict_layers`, no MTP block and no vision (`v.*`) tensors, so the converted pack
+has no MTP drafter and no image encoder (a `--vision` request is refused by the mistral5 adapter; no `--mtp-source`
+path exists for this GGUF rule). A full UD-Q4_K_XL conversion to
+`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-mistral5.basalt` produced 50.370 GiB in 167.2 s (native MXFP4 experts
+copied, dense forms converted with `--compat-bf16`); a full `--verify` of it against shard 1 (which found shard 2)
+returned `OK` (exit 0).
+
+Verify a GGUF-built pack against its source with:
+
+```sh
+python3 tools/convert/convert.py --verify PACK.basalt \
+  --gguf NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
+```
+
+It re-runs the plan (using the `compat_bf16` mode recorded in `meta.conversions`), checks every section's SHA-256 and
+alignment, compares `meta` and every tensor/expert byte with the regenerated conversion, and checks the tokenizer
+sections. `tools/convert/test_convert_mistral5.py` covers a synthetic four-block GGUF end to end.
+
+### Runtime and old-GPU gaps
+
+The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` + `model.cpp`); on a
+Blackwell sm_120/sm_121 card it loads and runs as the existing Mistral 5 pack does. On an old-GPU profile
+(`BASALT_INFERRUM_OLDGPU`, sm_60..86), the model cannot currently run past loading/staging: `sdsa.cu` compiles
+refusing stubs for every sparse-attention/indexer entry point (`kv_store`, `idx_prepare`, `idx_panels`,
+`idx_panel_scores`, `idx_scores`, `idx_topk`, `sdsa_attend*`) because the implementation uses sm_120a FP8
+block-scaled MMA; `ops.cu` compiles the mbarrier/TMA `gdp_scan_prompt` kernel only for upstream profiles and its
+old-GPU entry throws (`needs sm_90 mbarrier/TMA`); `streams.cu` keeps the cluster-free `step_rows_kernel<false>`
+path. Old-GPU builds also stub the MXFP8/window prompt GEMM targets (see `docs/oldgpu/BUILD.md`). Running this pack
+on pre-Blackwell cards therefore needs a real old-GPU backend for the sparse attention/indexer, the DeltaProduct
+prompt scan, and the MXFP8/window products; the converter output itself has no such dependency (the `gguf` tensors
+are the engine's standard MXFP8/BF16/F32 forms and `experts` are standard MXFP4).

@@ -276,6 +276,11 @@ def convert(a) -> None:
         # mtp/* sections); the rule renames and re-encodes the source tensors itself.
         from arch import qwen35 as Q35
         return Q35.build(a, paths, out, dry)
+    if arch.name == "mistral5":
+        # mistral5 packs carry every tensor in gguf/meta.tensors plus the experts section; the arch rule maps the
+        # nemochonk GGUF tensor names and inverse converted forms itself.
+        from arch import mistral5 as M5
+        return M5.build(a, paths, out, dry)
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
