@@ -557,9 +557,14 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
             }
         }
 
-        // \p{N}{1,3}, or with `right_digits` \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the run's leading digits that leave a
-        // multiple of three after them
+        // \p{N}, or \p{N}{1,3}, or with `right_digits` \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the run's leading digits
+        // that leave a multiple of three after them
         if (cur.fl & kNumber) {
+            if (how.single_digit) {
+                pos = cur.next;
+                ends.push_back(pos);
+                continue;
+            }
             const auto next_digit = [&](size_t q) -> size_t {   // the end of the digit at q, or 0
                 if (q >= size) return 0;
                 const uint8_t nb = s[q];
@@ -656,6 +661,10 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
         pos = cur.next;
         ends.push_back(pos);
     }
+}
+
+void pretok_pixtral(const char* text, size_t size, std::vector<size_t>& ends) {
+    pretok_cased(text, size, ends, CasedSplit{/*contractions=*/false, /*right_digits=*/false, /*single_digit=*/true});
 }
 
 }  // namespace basalt::program::tokenizer

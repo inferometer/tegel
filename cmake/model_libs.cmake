@@ -641,6 +641,10 @@ add_library(model_qwen35moe INTERFACE)
 target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
 endif()
 
+if(BASALT_MODEL_NEMOTRONH)
+  include(src/models/nemotronh/nemotronh.cmake)
+endif()
+
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)
