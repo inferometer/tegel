@@ -313,7 +313,8 @@ void run_sample_case(Device& dev, cudaStream_t stream, DevBuf& scratch, const ch
 
 void test_head(Device& dev, cudaStream_t stream, DevBuf& scratch) {
     const std::string backend = dev.backend_name();
-    const bool quant_all_rows = backend == "cuda-turing" || backend == "cuda-pascal" || backend == "cuda-volta";
+    const bool quant_all_rows = backend == "cuda-turing" || backend == "cuda-pascal" || backend == "cuda-volta" ||
+                                backend == "cuda-ampere";
 
     auto run_head = [&](const char* label, WeightPlan& pw, const Vf& W_dec, int n_embd, int n_vocab, int rows,
                         const Vf& x, const Vf* norm_w, float eps, const Vf* bias, float logit_scale, float softcap,
@@ -414,7 +415,7 @@ void test_head(Device& dev, cudaStream_t stream, DevBuf& scratch) {
                  false);
         release_plan(dev, pw);
     }
-    // Q8_0 head weights rows=2 (generic exact on Ampere, quantized activation on Turing/Pascal/Volta) + rows=8.
+    // Q8_0 head weights rows=2 and rows=8 (quantized activation on all old-GPU backends).
     {
         const int n_embd = 32, n_vocab = 16;
         Vf Wdec;

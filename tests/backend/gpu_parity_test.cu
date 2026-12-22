@@ -221,9 +221,10 @@ void test_codec(Device& dev, cudaStream_t stream, DevBuf& scratch) {
 
 void test_ffn(Device& dev, cudaStream_t stream, DevBuf& scratch) {
     const std::string backend = dev.backend_name();
-    // Q8_0/I8 warp int8 GEMM paths quantize activations to int8 per 32-value block on every row for
-    // Turing, Pascal and Volta (in_dim % 32 == 0); Ampere uses that path only from rows >= 8 (plain sm86 MMA).
-    const bool quant_act_all_rows = backend == "cuda-turing" || backend == "cuda-pascal" || backend == "cuda-volta";
+    // Q8_0/I8 GEMM/GEMV paths quantize activations to int8 per 32-value block on every row for all old-GPU
+    // backends (Turing/Pascal/Volta dp4a rows<8, Ampere dp4a rows<8 + sm86 MMA rows>=8; in_dim % 32 == 0).
+    const bool quant_act_all_rows = backend == "cuda-turing" || backend == "cuda-pascal" || backend == "cuda-volta" ||
+                                    backend == "cuda-ampere";
     // 1) Gated SwiGLU, F32 split gate/up + pre-norm + separate residual.
     {
         const int n_embd = 8, n_ff = 8, rows = 2;
@@ -409,9 +410,8 @@ void test_ffn(Device& dev, cudaStream_t stream, DevBuf& scratch) {
                 cu(cudaStreamSynchronize(stream), "ffn ungated sync");
                 Vf got(x.size());
                 download_vec(dout, got);
-                // Mirror whichever public Q8_0 path this backend takes: int8-quantized activations on
-                // Turing/Pascal/Volta for all rows, on Ampere only for the rows>=8 MMA path; Ampere rows<8 takes
-                // the exact generic decode path (no activation quantization).
+                // Mirror whichever public Q8_0 path this backend takes: int8-quantized activations for all
+                // rows on the old-GPU backends (Ampere rows<8 and rows>=8, Turing/Pascal/Volta).
                 const bool qact = quant_act_all_rows || rows >= 8;
                 Vf xin = qact ? q8_act_quant_ref(x, rows, n_embd) : x;
                 Vf up = matmul_ref(up_dec, n_ff, n_embd, xin, rows);
@@ -432,6 +432,7 @@ void test_ffn(Device& dev, cudaStream_t stream, DevBuf& scratch) {
                 compare_f32(label, got, ref, qact ? 2e-3 : 1e-4);
             };
             run_rows(1, false, "ffn ungated ReLU2 Q8_0 decode rows=1");
+            run_rows(7, false, "ffn ungated ReLU2 Q8_0 decode rows=7");
             run_rows(8, true, "ffn ungated ReLU2 Q8_0 prompt rows=8");
         }
         release_plan(dev, pup);
