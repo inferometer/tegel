@@ -159,6 +159,32 @@ void run_restriction_tests() {
         check(validate_rows(1).ok() && validate_rows(kMaxRows).ok(), "rows 1..8192 accepted");
     }
 
+    // device-position validation (host-side bounds/contiguity helper called after readback)
+    {
+        const int32_t good[] = {0, 1, 2, 3};
+        check(validate_positions(good, 4, 1024).ok(), "contiguous positions accepted");
+        const int32_t tail[] = {1020, 1021, 1022, 1023};
+        check(validate_positions(tail, 4, 1024).ok(), "positions ending at context-1 accepted");
+        const int32_t neg[] = {-1};
+        Result r = validate_positions(neg, 1, 1024);
+        check(!r.ok() && contains(r.message, "out of range"), "negative position refused explicitly");
+        const int32_t over[] = {1024};
+        r = validate_positions(over, 1, 1024);
+        check(!r.ok() && contains(r.message, "out of range"), "position >= context refused explicitly");
+        const int32_t span_over[] = {1023, 1024};
+        r = validate_positions(span_over, 2, 1024);
+        check(!r.ok() && contains(r.message, "out of range"), "row run crossing context refused explicitly");
+        const int32_t noncontig[] = {10, 11, 13};
+        r = validate_positions(noncontig, 3, 1024);
+        check(!r.ok() && contains(r.message, "consecutive"), "non-contiguous positions refused explicitly");
+        const int32_t backwards[] = {10, 9};
+        check(!validate_positions(backwards, 2, 1024).ok(), "backwards positions refused");
+        check(!validate_positions(nullptr, 1, 1024).ok(), "null positions refused");
+        check(!validate_positions(good, 0, 1024).ok() && !validate_positions(good, kMaxRows + 1, 1024).ok(),
+              "position rows limit enforced");
+        check(!validate_positions(good, 4, kMinContext - 1).ok(), "invalid position context refused");
+    }
+
     // bind validation: summary_step must match the formula exactly
     {
         alignas(16) uint8_t ks[16], vs[16];
@@ -185,6 +211,7 @@ void run_restriction_tests() {
         alignas(16) uint8_t k[16], v[16], ks[16], vs[16], stage[16], tail[16];
         int32_t tags[4] = {};
         ZhaLayer layer;
+        check(layer.owner_generation == 0, "ZhaLayer default owner_generation is unowned/zero");
         layer.k = k; layer.v = v; layer.ks = ks; layer.vs = vs; layer.stage = stage; layer.tail = tail;
         layer.tags = tags;
         layer.heads = 8;
@@ -264,8 +291,9 @@ void run_restriction_tests() {
         check(caps.has(ZhaCap::Implementation), "caps implementation");
         check(caps.has(ZhaCap::OptIn) && caps.has(ZhaCap::Lossy), "caps opt-in + lossy");
         check(caps.has(ZhaCap::MappedHostRequired), "caps mapped host required");
-        check(!caps.has(ZhaCap::Available) && !caps.has(ZhaCap::MappedHostSupported),
-              "static caps do not claim runtime availability");
+        check(!caps.has(ZhaCap::Available) && !caps.has(ZhaCap::MappedHostSupported) &&
+                  !caps.has(ZhaCap::Portable),
+              "static caps do not claim runtime availability/portability");
         check(caps.has(ZhaCap::SingleGpu) && caps.has(ZhaCap::SingleSession) && caps.has(ZhaCap::SingleSlot) &&
                   caps.has(ZhaCap::RequiresSpecZero),
               "caps single GPU/session/slot/spec0 restrictions");

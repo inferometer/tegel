@@ -505,8 +505,10 @@ void run_lifecycle_tests() {
     ZhaCaps caps;
     Result r = ops->caps(-1, &caps);
     check(r.ok(), "ops caps query");
-    check(caps.has(ZhaCap::Available) && caps.has(ZhaCap::MappedHostSupported),
-          "runtime caps report mapped host/UVA available on GPU");
+    check(caps.has(ZhaCap::Available) && caps.has(ZhaCap::MappedHostSupported) && caps.has(ZhaCap::Portable),
+          "runtime caps report mapped host/UVA/Portable available on GPU");
+    check(!z::base_caps().has(ZhaCap::Portable) && !z::base_caps().has(ZhaCap::Available),
+          "static base caps never claim runtime Portable/Available");
     check(caps.has(ZhaCap::OptIn) && caps.has(ZhaCap::Lossy) && caps.has(ZhaCap::SingleGpu) &&
               caps.has(ZhaCap::SingleSession) && caps.has(ZhaCap::RequiresSpecZero) && caps.max_rows == z::kMaxRows,
           "runtime caps keep restriction flags");
@@ -607,6 +609,231 @@ void run_lifecycle_tests() {
     }
 }
 
+void run_safety_tests() {
+    using namespace zha;
+    const ZhaOps* ops = z::ops();
+    z::ZhaConfig cfg;
+    cfg.ink = true;
+    cfg.heads = 8;
+    cfg.slots = 2;
+    cfg.layers = 2;
+    cfg.context = 1024;
+    cfg.available = UINT64_MAX;
+
+    z::ZhaCache cache;
+    Result r = ops->init(&cache, cfg);
+    check(r.ok(), "safety init");
+    if (!r.ok()) return;
+    std::memset(cache.leaf_host(), 0, static_cast<size_t>(cache.leaf_bytes()));
+    check_cuda(cudaDeviceSynchronize(), "safety leaves sync");
+    const int step = z::summary_step(8);
+    const size_t arr = static_cast<size_t>(1024) * step;
+    uint8_t* pool = nullptr;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&pool), 4ull * arr), "safety summary pool");
+    z::ZhaLayer layer0, layer1;
+    r = ops->bind(&cache, 0, pool, pool + arr, step, &layer0);
+    check(r.ok(), "safety bind layer0");
+    r = ops->bind(&cache, 1, pool + 2 * arr, pool + 3 * arr, step, &layer1);
+    check(r.ok(), "safety bind layer1");
+    check(layer0.owner_generation != 0 && layer0.owner_generation == layer1.owner_generation,
+          "bind populates owner_generation");
+
+    ZhaCaps caps;
+    r = ops->caps(-1, &caps);
+    check(r.ok() && caps.has(ZhaCap::Portable) && caps.has(ZhaCap::Available) &&
+              caps.has(ZhaCap::MappedHostSupported),
+          "runtime caps report Portable with mapped host/UVA");
+    ZhaCaps bad_caps;
+    r = ops->caps(9999, &bad_caps);
+    check(!r.ok(), "caps probe on invalid device refuses without claiming Portable");
+    const ZhaCaps cache_caps = cache.capabilities();
+    check(cache_caps.has(ZhaCap::Portable) && cache_caps.has(ZhaCap::Available),
+          "active cache capabilities include runtime Portable/Available");
+
+    int32_t* dpos = nullptr;
+    float *dq = nullptr, *dout = nullptr;
+    const int qheads = 8;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&dpos), 4 * sizeof(int32_t)), "safety pos alloc");
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&dq), qheads * 128 * sizeof(float)), "safety q alloc");
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&dout), qheads * 128 * sizeof(float)), "safety out alloc");
+    std::vector<float> zero_q(static_cast<size_t>(qheads) * 128, 0.0f);
+    check_cuda(cudaMemcpy(dq, zero_q.data(), zero_q.size() * sizeof(float), cudaMemcpyHostToDevice), "safety q copy");
+    int32_t pos0 = 0;
+    check_cuda(cudaMemcpy(dpos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice), "safety pos copy");
+    z::ZhaQuery query;
+    query.pos = dpos;
+    query.q = dq;
+    query.heads = qheads;
+    query.scale = 1.0f;
+    query.out = dout;
+
+    // Ownership / modified-layer validation.
+    {
+        z::ZhaLayer modified = layer0;
+        modified.ks = layer0.ks + 16;
+        r = cache.attend(modified, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "does not match"), "cache.attend refuses modified layer record");
+        r = ops->attend(modified, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "does not match"), "ops.attend refuses modified layer record");
+        z::ZhaLayer unowned = layer0;
+        unowned.owner_generation = 0;
+        r = cache.attend(unowned, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "not bound"), "cache.attend refuses unowned layer generation");
+        r = ops->attend(unowned, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "active") && contains(r.message, "stale"),
+              "ops.attend refuses unowned layer generation");
+        z::ZhaLayer foreign = layer0;
+        foreign.owner_generation = layer0.owner_generation + 777;
+        r = cache.attend(foreign, query, 1, nullptr);
+        check(!r.ok(), "cache.attend refuses foreign layer generation");
+        r = ops->attend(foreign, query, 1, nullptr);
+        check(!r.ok(), "ops.attend refuses foreign layer generation");
+    }
+
+    // Device position bounds/contiguity validation before kernels.
+    {
+        auto set_pos = [&](const std::vector<int32_t>& values) {
+            check_cuda(cudaMemcpy(dpos, values.data(), values.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
+                       "safety set pos");
+        };
+        set_pos({-1});
+        r = cache.attend(layer0, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "out of range"), "negative device position refused before launch");
+        set_pos({1024});
+        r = cache.attend(layer0, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "out of range"), "position >= context refused before launch");
+        set_pos({10, 11, 13});
+        r = cache.attend(layer0, query, 3, nullptr);
+        check(!r.ok() && contains(r.message, "consecutive"), "non-contiguous device positions refused");
+        set_pos({1023, 1024});
+        r = cache.attend(layer0, query, 2, nullptr);
+        check(!r.ok() && contains(r.message, "out of range"), "row run crossing context refused");
+        set_pos({0, 1, 2, 3});
+        r = ops->attend(layer0, query, 4, nullptr);
+        if (!r.ok()) std::fprintf(stderr, "valid contiguous attend error: %s\n", r.message.c_str());
+        check(r.ok(), "valid contiguous device positions accepted");
+        check_cuda(cudaDeviceSynchronize(), "safety valid attend sync");
+    }
+
+    // Stale layer after release and reuse of the generation.
+    {
+        r = cache.release();
+        check(r.ok() && !cache.initialized(), "safety release");
+        check(!cache.capabilities().has(ZhaCap::Portable), "released cache does not claim Portable");
+        r = ops->attend(layer0, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "active"), "ops.attend refuses stale layer after release");
+        r = cache.attend(layer0, query, 1, nullptr);
+        check(!r.ok() && contains(r.message, "released"), "cache.attend refuses after release");
+        r = cache.rebuild(0, nullptr);
+        check(!r.ok() && contains(r.message, "released"), "cache.rebuild refuses after release");
+        z::ZhaLayer tmp;
+        r = cache.bind(1, pool, pool + arr, step, tmp);
+        check(!r.ok() && contains(r.message, "released"), "cache.bind refuses after release");
+        r = ops->init(&cache, cfg);
+        check(r.ok(), "safety re-init after release");
+        if (r.ok()) {
+            std::memset(cache.leaf_host(), 0, static_cast<size_t>(cache.leaf_bytes()));
+            check_cuda(cudaDeviceSynchronize(), "safety reinit leaves sync");
+            r = ops->attend(layer0, query, 1, nullptr);
+            check(!r.ok() && contains(r.message, "active"), "old layer refused after cache re-init");
+            z::ZhaLayer new_layer;
+            r = cache.bind(0, pool, pool + arr, step, new_layer);
+            check(r.ok(), "bind new layer after re-init");
+            r = cache.attend(layer0, query, 1, nullptr);
+            check(!r.ok() && contains(r.message, "not bound"), "old generation layer refused by re-inited cache");
+            r = cache.attend(new_layer, query, 1, nullptr);
+            check(r.ok(), "new generation layer accepted");
+            check_cuda(cudaDeviceSynchronize(), "safety new generation attend sync");
+            r = cache.release();
+            check(r.ok(), "safety second release");
+        }
+    }
+
+    // Single-stream restriction and release while a kernel is in flight (release must synchronize before free).
+    {
+        z::ZhaCache stream_cache;
+        r = ops->init(&stream_cache, cfg);
+        check(r.ok(), "stream cache init");
+        if (r.ok()) {
+            std::memset(stream_cache.leaf_host(), 0, static_cast<size_t>(stream_cache.leaf_bytes()));
+            check_cuda(cudaDeviceSynchronize(), "stream cache leaves sync");
+            z::ZhaLayer slayer;
+            r = stream_cache.bind(0, pool, pool + arr, step, slayer);
+            check(r.ok(), "stream cache bind");
+            cudaStream_t s1 = nullptr, s2 = nullptr;
+            check_cuda(cudaStreamCreate(&s1), "create stream 1");
+            check_cuda(cudaStreamCreate(&s2), "create stream 2");
+            r = stream_cache.attend(slayer, query, 4, s1);
+            check(r.ok(), "first stream attend accepted");
+            r = stream_cache.attend(slayer, query, 4, s2);
+            check(!r.ok() && contains(r.message, "single-stream"), "second stream attend refused");
+            r = stream_cache.rebuild(0, s2);
+            check(!r.ok() && contains(r.message, "single-stream"), "second stream rebuild refused");
+            r = stream_cache.attend(slayer, query, 4, s1);
+            check(r.ok(), "same stream attend accepted");
+            // No stream/device sync before release: release must synchronize the allocation device itself.
+            r = stream_cache.release();
+            check(r.ok(), "release synchronizes in-flight kernels before free");
+            check(cudaGetLastError() == cudaSuccess, "no CUDA error after in-flight release");
+            if (!stream_cache.initialized()) {
+                r = ops->attend(slayer, query, 4, s1);
+                check(!r.ok(), "stream layer stale after release");
+            }
+            cudaStreamDestroy(s1);
+            cudaStreamDestroy(s2);
+        }
+    }
+
+    // Multi-GPU device mismatch checks when two CUDA devices are visible.
+    {
+        int count = 0;
+        cudaGetDeviceCount(&count);
+        if (count >= 2) {
+            int original = 0;
+            cudaGetDevice(&original);
+            const int d0 = 0, d1 = 1;
+            check_cuda(cudaSetDevice(d0), "set device 0 for mismatch test");
+            z::ZhaCache dev_cache;
+            r = ops->init(&dev_cache, cfg);
+            check(r.ok(), "device cache init on device 0");
+            if (r.ok()) {
+                std::memset(dev_cache.leaf_host(), 0, static_cast<size_t>(dev_cache.leaf_bytes()));
+                check_cuda(cudaDeviceSynchronize(), "device cache leaves sync");
+                z::ZhaLayer d_layer0, d_layer1;
+                r = dev_cache.bind(0, pool, pool + arr, step, d_layer0);
+                check(r.ok(), "device cache bind layer0 on device 0");
+                r = dev_cache.rebuild(0, nullptr);
+                check(r.ok(), "device cache rebuild on device 0");
+                check_cuda(cudaSetDevice(d1), "switch to device 1");
+                r = dev_cache.bind(1, pool + 2 * arr, pool + 3 * arr, step, d_layer1);
+                check(!r.ok() && contains(r.message, "active CUDA device"),
+                      "bind on wrong active device refused with explicit error");
+                r = dev_cache.rebuild(0, nullptr);
+                check(!r.ok() && contains(r.message, "active CUDA device"),
+                      "rebuild on wrong active device refused");
+                r = dev_cache.attend(d_layer0, query, 1, nullptr);
+                check(!r.ok() && contains(r.message, "active CUDA device"),
+                      "attend on wrong active device refused");
+                r = dev_cache.release();
+                check(r.ok(), "release from another active device switches device to sync/free");
+                int after = -1;
+                cudaGetDevice(&after);
+                check(after == d1, "release restores caller active device");
+                check_cuda(cudaSetDevice(original), "restore original CUDA device");
+            } else {
+                check_cuda(cudaSetDevice(original), "restore original CUDA device after failure");
+            }
+        } else {
+            std::printf("zha_gpu device-mismatch check skipped (only %d visible CUDA device)\n", count);
+        }
+    }
+
+    cudaFree(dpos);
+    cudaFree(dq);
+    cudaFree(dout);
+    cudaFree(pool);
+}
+
 }  // namespace
 
 int main() {
@@ -628,6 +855,7 @@ int main() {
     run_random_layout(false);
     run_random_layout(true);
     run_lifecycle_tests();
+    run_safety_tests();
 
     if (fails == 0) {
         std::printf("zha_gpu_test: PASS\n");

@@ -15,11 +15,15 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::backend::zha {
@@ -191,12 +195,13 @@ Result check_launch(const char* what) {
 
 Result check_cuda(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return {};
+    // Consume the sticky CUDA runtime error so a later kernel-launch check does not report this stale error.
+    const cudaError_t cleared = cudaGetLastError();
+    (void)cleared;
     return error(std::string("ZHA ") + what + ": " + cudaGetErrorString(e));
 }
 
-Result launch_attend(const ZhaLayer& layer, const ZhaQuery& query, int rows, void* stream) {
-    Result v = validate_query(layer, query, rows);
-    if (!v.ok()) return v;
+Result launch_attend_kernels(const ZhaLayer& layer, const ZhaQuery& query, int rows, void* stream) {
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     stage_rows_kernel<<<static_cast<unsigned>(rows + kRecent + kChunk), 128, 0, st>>>(layer, query.pos, rows);
     Result r = check_launch("stage_rows launch");
@@ -215,9 +220,34 @@ Result launch_attend(const ZhaLayer& layer, const ZhaQuery& query, int rows, voi
     return {};
 }
 
-}  // namespace
+Result probe_mapped_host(int device, int& can_map, int& uva) {
+    can_map = 0;
+    uva = 0;
+    Result r = check_cuda(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device),
+                          "cudaDeviceGetAttribute(CanMapHostMemory)");
+    if (!r.ok()) return r;
+    r = check_cuda(cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, device),
+                   "cudaDeviceGetAttribute(UnifiedAddressing)");
+    return r;
+}
 
-struct ZhaCache::Impl {
+Result probe_runtime_caps(int device, ZhaCaps& caps) {
+    caps = base_caps();
+    int can_map = 0, uva = 0;
+    Result r = probe_mapped_host(device, can_map, uva);
+    if (!r.ok()) return r;
+    if (can_map && uva) {
+        caps.flags |= zha_cap_bit(ZhaCap::MappedHostSupported) | zha_cap_bit(ZhaCap::Available) |
+                      zha_cap_bit(ZhaCap::Portable);
+    }
+    return {};
+}
+
+struct OwnerState {
+    std::mutex mutex;
+    uint64_t generation = 0;
+    int device = -1;
+    bool active = false;
     void* host = nullptr;
     uint8_t* mapped = nullptr;
     uint8_t* stage = nullptr;
@@ -229,14 +259,152 @@ struct ZhaCache::Impl {
     uint64_t leaf_bytes = 0;
     uint64_t scratch_bytes = 0;
     bool ink = false;
-    bool initialized = false;
+    bool stream_set = false;
+    void* stream = nullptr;
+    ZhaCaps caps{};
+};
+
+std::mutex g_owner_registry_mutex;
+std::unordered_map<uint64_t, std::shared_ptr<OwnerState>> g_owner_registry;
+std::atomic<uint64_t> g_next_generation{1};
+
+uint64_t allocate_generation() {
+    uint64_t g = g_next_generation.fetch_add(1, std::memory_order_relaxed);
+    if (g == 0) g = g_next_generation.fetch_add(1, std::memory_order_relaxed);
+    return g;
+}
+
+bool register_owner(const std::shared_ptr<OwnerState>& owner) {
+    std::lock_guard<std::mutex> lock(g_owner_registry_mutex);
+    try {
+        g_owner_registry.emplace(owner->generation, owner);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+void unregister_owner(uint64_t generation) {
+    if (generation == 0) return;
+    std::lock_guard<std::mutex> lock(g_owner_registry_mutex);
+    g_owner_registry.erase(generation);
+}
+
+std::shared_ptr<OwnerState> lookup_owner(uint64_t generation) {
+    if (generation == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_owner_registry_mutex);
+    const auto it = g_owner_registry.find(generation);
+    return it == g_owner_registry.end() ? nullptr : it->second;
+}
+
+Result check_current_device(const OwnerState& owner, const char* what) {
+    int current = -1;
+    Result r = check_cuda(cudaGetDevice(&current), "cudaGetDevice");
+    if (!r.ok()) return r;
+    if (current != owner.device) {
+        return error(std::string("ZHA ") + what + ": active CUDA device " + std::to_string(current) +
+                     " differs from cache allocation device " + std::to_string(owner.device) +
+                     " (ZHA is single-GPU; switch back or use a cache per device)");
+    }
+    return {};
+}
+
+Result check_stream_locked(const OwnerState& owner, void* stream, const char* what) {
+    if (owner.stream_set && owner.stream != stream) {
+        return error(std::string("ZHA ") + what +
+                     ": single-stream restriction violated (shared staging buffer is owned by the first stream used "
+                     "by this cache; use one stream per cache/session)");
+    }
+    return {};
+}
+
+void commit_stream_locked(OwnerState& owner, void* stream) {
+    if (!owner.stream_set) {
+        owner.stream_set = true;
+        owner.stream = stream;
+    }
+}
+
+bool same_layer(const ZhaLayer& a, const ZhaLayer& b) {
+    return a.owner_generation == b.owner_generation && a.k == b.k && a.v == b.v && a.ks == b.ks &&
+           a.vs == b.vs && a.stage == b.stage && a.tail == b.tail && a.tags == b.tags && a.row == b.row &&
+           a.stride == b.stride && a.summary_stride == b.summary_stride && a.heads == b.heads && a.ink == b.ink;
+}
+
+Result validate_layer_owner_locked(const OwnerState& owner, const ZhaLayer& layer, const char* what) {
+    if (layer.owner_generation == 0 || layer.owner_generation != owner.generation) {
+        return error(std::string("ZHA ") + what +
+                     ": layer is not bound to this cache (unowned/stale/foreign generation)");
+    }
+    for (const ZhaLayer& bound : owner.layers) {
+        if (bound.k != nullptr && same_layer(bound, layer)) return {};
+    }
+    return error(std::string("ZHA ") + what +
+                 ": layer does not match any bound layer of this cache (stale or modified layer fields)");
+}
+
+Result read_and_validate_positions(const OwnerState& owner, const ZhaQuery& query, int rows, void* stream) {
+    std::array<int32_t, kMaxRows> host_positions;
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    cudaError_t e;
+    if (stream == nullptr) {
+        e = cudaMemcpy(host_positions.data(), query.pos, static_cast<size_t>(rows) * sizeof(int32_t),
+                       cudaMemcpyDeviceToHost);
+    } else {
+        e = cudaMemcpyAsync(host_positions.data(), query.pos, static_cast<size_t>(rows) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(st);
+    }
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return error(std::string("ZHA attend position readback failed: ") + cudaGetErrorString(e));
+    }
+    return validate_positions(host_positions.data(), rows, owner.context);
+}
+
+Result attend_locked(OwnerState& owner, const ZhaLayer& layer, const ZhaQuery& query, int rows, void* stream,
+                     const char* what) {
+    Result v = validate_query(layer, query, rows);
+    if (!v.ok()) return v;
+    v = validate_layer_owner_locked(owner, layer, what);
+    if (!v.ok()) return v;
+    v = check_current_device(owner, what);
+    if (!v.ok()) return v;
+    v = check_stream_locked(owner, stream, what);
+    if (!v.ok()) return v;
+    // Device positions are read back (synchronizing the caller stream) and bounds/contiguity validated before any
+    // kernel launch; this prevents out-of-range staged/refined leaf and summary accesses.
+    v = read_and_validate_positions(owner, query, rows, stream);
+    if (!v.ok()) return v;
+    commit_stream_locked(owner, stream);
+    return launch_attend_kernels(layer, query, rows, stream);
+}
+
+}  // namespace
+
+struct ZhaCache::Impl {
+    std::shared_ptr<OwnerState> owner;
 };
 
 ZhaCache::ZhaCache() noexcept = default;
-ZhaCache::~ZhaCache() { (void)release(); }
+ZhaCache::~ZhaCache() {
+    (void)release();
+    delete impl_;
+    impl_ = nullptr;
+}
 
 Result ZhaCache::init(const ZhaConfig& cfg) {
-    if (impl_ != nullptr) return error("ZHA cache already initialized (call release() first)");
+    if (impl_ != nullptr) {
+        bool active = false;
+        if (impl_->owner) {
+            std::lock_guard<std::mutex> lock(impl_->owner->mutex);
+            active = impl_->owner->active;
+        }
+        if (active) return error("ZHA cache already initialized (call release() first)");
+        // Release() keeps the Impl shell so concurrent ops can safely observe active=false; re-init discards it.
+        delete impl_;
+        impl_ = nullptr;
+    }
     Result v = validate_config(cfg);
     if (!v.ok()) return v;
 
@@ -244,11 +412,7 @@ Result ZhaCache::init(const ZhaConfig& cfg) {
     Result r = check_cuda(cudaGetDevice(&device), "cudaGetDevice");
     if (!r.ok()) return r;
     int can_map = 0, uva = 0;
-    r = check_cuda(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device),
-                   "cudaDeviceGetAttribute(CanMapHostMemory)");
-    if (!r.ok()) return r;
-    r = check_cuda(cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, device),
-                   "cudaDeviceGetAttribute(UnifiedAddressing)");
+    r = probe_mapped_host(device, can_map, uva);
     if (!r.ok()) return r;
     if (!can_map || !uva) {
         return refused("ZHA requires mapped pinned host memory and unified addressing (device " +
@@ -257,113 +421,193 @@ Result ZhaCache::init(const ZhaConfig& cfg) {
 
     const uint64_t bytes = zha::leaf_bytes(cfg.ink, cfg.heads, cfg.layers, cfg.context);
     const uint64_t scratch = zha::scratch_bytes(cfg.ink, cfg.heads, cfg.layers);
-    std::unique_ptr<Impl> impl(new (std::nothrow) Impl);
-    if (!impl) return error("ZHA cache allocation failed");
-    impl->leaf_bytes = bytes;
-    impl->scratch_bytes = scratch;
+    std::shared_ptr<OwnerState> owner;
+    try {
+        owner = std::make_shared<OwnerState>();
+    } catch (...) {
+        return error("ZHA cache allocation failed");
+    }
+    owner->device = device;
+    owner->leaf_bytes = bytes;
+    owner->scratch_bytes = scratch;
+    owner->heads = cfg.heads;
+    owner->count = cfg.layers;
+    owner->context = cfg.context;
+    owner->ink = cfg.ink;
+    owner->caps = base_caps();
+    owner->caps.flags |= zha_cap_bit(ZhaCap::MappedHostSupported) | zha_cap_bit(ZhaCap::Available) |
+                         zha_cap_bit(ZhaCap::Portable);
 
-    r = check_cuda(cudaHostAlloc(&impl->host, static_cast<size_t>(bytes), cudaHostAllocMapped), "cudaHostAlloc");
+    auto cleanup = [&]() {
+        owner->active = false;
+        if (owner->stage != nullptr) {
+            cudaFree(owner->stage);
+            owner->stage = nullptr;
+        }
+        if (owner->host != nullptr) {
+            cudaFreeHost(owner->host);
+            owner->host = nullptr;
+        }
+        owner->mapped = nullptr;
+    };
+    r = check_cuda(cudaHostAlloc(&owner->host, static_cast<size_t>(bytes), cudaHostAllocMapped), "cudaHostAlloc");
     if (!r.ok()) {
         r.message += " (" + std::to_string(bytes >> 20) + " MiB mapped pinned leaves)";
+        cleanup();
         return r;
     }
-    cudaError_t e = cudaHostGetDevicePointer(reinterpret_cast<void**>(&impl->mapped), impl->host, 0);
+    cudaError_t e = cudaHostGetDevicePointer(reinterpret_cast<void**>(&owner->mapped), owner->host, 0);
     if (e != cudaSuccess) {
-        cudaFreeHost(impl->host);
+        (void)cudaGetLastError();
+        cleanup();
         return error(std::string("ZHA cudaHostGetDevicePointer: ") + cudaGetErrorString(e));
     }
-    e = cudaMalloc(reinterpret_cast<void**>(&impl->stage), static_cast<size_t>(scratch));
+    e = cudaMalloc(reinterpret_cast<void**>(&owner->stage), static_cast<size_t>(scratch));
     if (e != cudaSuccess) {
-        cudaFreeHost(impl->host);
+        (void)cudaGetLastError();
+        cleanup();
         return error(std::string("ZHA cudaMalloc staging scratch (") + std::to_string(scratch) + " bytes): " +
                      cudaGetErrorString(e));
     }
-    e = cudaMemset(impl->stage, 0xff, static_cast<size_t>(scratch));
+    e = cudaMemset(owner->stage, 0xff, static_cast<size_t>(scratch));
     if (e != cudaSuccess) {
-        cudaFree(impl->stage);
-        cudaFreeHost(impl->host);
+        (void)cudaGetLastError();
+        cleanup();
         return error(std::string("ZHA cudaMemset staging scratch: ") + cudaGetErrorString(e));
     }
     // Allocation/memset are plan-time; sync so tags are initialized before a non-blocking caller stream.
     e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
-        cudaFree(impl->stage);
-        cudaFreeHost(impl->host);
+        (void)cudaGetLastError();
+        cleanup();
         return error(std::string("ZHA staging init sync: ") + cudaGetErrorString(e));
     }
     try {
-        impl->layers.resize(static_cast<size_t>(cfg.slots));
+        owner->layers.resize(static_cast<size_t>(cfg.slots));
     } catch (...) {
-        cudaFree(impl->stage);
-        cudaFreeHost(impl->host);
+        cleanup();
         return error("ZHA slot table allocation failed");
     }
-    impl->heads = cfg.heads;
-    impl->count = cfg.layers;
-    impl->context = cfg.context;
-    impl->ink = cfg.ink;
-    impl->initialized = true;
-    impl_ = impl.release();
+    owner->generation = allocate_generation();
+    owner->active = true;
+    if (!register_owner(owner)) {
+        cleanup();
+        return error("ZHA cache generation registry allocation failed");
+    }
+    Impl* impl = new (std::nothrow) Impl;
+    if (!impl) {
+        owner->active = false;
+        unregister_owner(owner->generation);
+        cleanup();
+        return error("ZHA cache allocation failed");
+    }
+    impl->owner = owner;
+    impl_ = impl;
     return {};
 }
 
 Result ZhaCache::release() {
-    if (impl_ == nullptr) return {};
     Impl* impl = impl_;
-    impl_ = nullptr;
-    cudaError_t free_stage = cudaSuccess, free_host = cudaSuccess;
-    if (impl->stage != nullptr) free_stage = cudaFree(impl->stage);
-    if (impl->host != nullptr) free_host = cudaFreeHost(impl->host);
-    delete impl;
-    if (free_stage != cudaSuccess) {
-        return error(std::string("ZHA cudaFree staging scratch: ") + cudaGetErrorString(free_stage));
+    if (impl == nullptr || !impl->owner) return {};
+    const std::shared_ptr<OwnerState> owner = impl->owner;
+    Result result;
+    {
+        std::lock_guard<std::mutex> lock(owner->mutex);
+        if (!owner->active) return {};
+        int current = -1;
+        Result r = check_cuda(cudaGetDevice(&current), "release cudaGetDevice");
+        if (!r.ok()) return r;
+        const bool switched = current != owner->device;
+        if (switched) {
+            r = check_cuda(cudaSetDevice(owner->device), "release cudaSetDevice");
+            if (!r.ok()) return r;
+        }
+        const cudaError_t sync = cudaDeviceSynchronize();
+        if (sync != cudaSuccess) {
+            if (switched) (void)cudaSetDevice(current);
+            return error(std::string("ZHA release: cudaDeviceSynchronize before free failed: ") +
+                         cudaGetErrorString(sync));
+        }
+        cudaError_t free_stage = cudaSuccess, free_host = cudaSuccess;
+        if (owner->stage != nullptr) free_stage = cudaFree(owner->stage);
+        if (owner->host != nullptr) free_host = cudaFreeHost(owner->host);
+        owner->stage = nullptr;
+        owner->host = nullptr;
+        owner->mapped = nullptr;
+        owner->active = false;
+        if (switched) {
+            const cudaError_t restore = cudaSetDevice(current);
+            if (restore != cudaSuccess) {
+                result = error(std::string("ZHA release: restore CUDA device failed: ") + cudaGetErrorString(restore));
+            }
+        }
+        if (free_stage != cudaSuccess) {
+            result = error(std::string("ZHA cudaFree staging scratch: ") + cudaGetErrorString(free_stage));
+        }
+        if (free_host != cudaSuccess) {
+            result = error(std::string("ZHA cudaFreeHost leaves: ") + cudaGetErrorString(free_host));
+        }
     }
-    if (free_host != cudaSuccess) {
-        return error(std::string("ZHA cudaFreeHost leaves: ") + cudaGetErrorString(free_host));
-    }
-    return {};
+    unregister_owner(owner->generation);
+    return result;
 }
 
 Result ZhaCache::bind(int slot, void* ks, void* vs, int summary_step_bytes, ZhaLayer& out_layer) {
-    if (impl_ == nullptr || !impl_->initialized) return error("ZHA cache is not initialized");
-    if (slot < 0 || static_cast<size_t>(slot) >= impl_->layers.size()) {
-        return error("ZHA bind: slot " + std::to_string(slot) + " out of range 0.." +
-                     std::to_string(impl_->layers.size() ? impl_->layers.size() - 1 : 0));
-    }
-    Result v = validate_bind(impl_->heads, ks, vs, summary_step_bytes);
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return error("ZHA cache is not initialized");
+    const std::shared_ptr<OwnerState> owner = impl->owner;
+    std::lock_guard<std::mutex> lock(owner->mutex);
+    if (!owner->active) return error("ZHA cache has been released");
+    Result v = check_current_device(*owner, "bind");
     if (!v.ok()) return v;
-    ZhaLayer& a = impl_->layers[static_cast<size_t>(slot)];
-    if (a.k != nullptr) return error("ZHA bind: duplicate ZHA slot " + std::to_string(slot));
-    if (impl_->next >= impl_->count) {
-        return error("ZHA bind: all " + std::to_string(impl_->count) + " configured layers are already bound");
+    if (slot < 0 || static_cast<size_t>(slot) >= owner->layers.size()) {
+        return error("ZHA bind: slot " + std::to_string(slot) + " out of range 0.." +
+                     std::to_string(owner->layers.size() ? owner->layers.size() - 1 : 0));
     }
-    const int index = impl_->next++;
-    const LeafLayout layout = leaf_layout(impl_->ink, impl_->heads, impl_->count, impl_->context, index);
+    v = validate_bind(owner->heads, ks, vs, summary_step_bytes);
+    if (!v.ok()) return v;
+    ZhaLayer& a = owner->layers[static_cast<size_t>(slot)];
+    if (a.k != nullptr) return error("ZHA bind: duplicate ZHA slot " + std::to_string(slot));
+    if (owner->next >= owner->count) {
+        return error("ZHA bind: all " + std::to_string(owner->count) + " configured layers are already bound");
+    }
+    const int index = owner->next++;
+    const LeafLayout layout = leaf_layout(owner->ink, owner->heads, owner->count, owner->context, index);
     a = ZhaLayer{};
-    a.k = impl_->mapped + layout.k_offset;
-    a.v = impl_->mapped + layout.v_offset;
+    a.k = owner->mapped + layout.k_offset;
+    a.v = owner->mapped + layout.v_offset;
     a.stride = layout.stride;
     a.row = layout.row;
     a.ks = static_cast<uint8_t*>(ks);
     a.vs = static_cast<uint8_t*>(vs);
     a.summary_stride = summary_step_bytes * kChunk;
-    a.heads = impl_->heads;
-    a.ink = impl_->ink;
-    a.stage = impl_->stage;
+    a.heads = owner->heads;
+    a.ink = owner->ink;
+    a.stage = owner->stage;
     // Per-layer tail block follows the shared staging buffer: scratch_bytes(layers=index) is the start of this
     // layer's ring/tag block (layers=0 is the shared staging size).
-    a.tail = impl_->stage + zha::scratch_bytes(impl_->ink, impl_->heads, index);
+    a.tail = owner->stage + zha::scratch_bytes(owner->ink, owner->heads, index);
     a.tags = reinterpret_cast<int32_t*>(a.tail + 2 * kRing * a.row);
+    a.owner_generation = owner->generation;
     out_layer = a;
     return {};
 }
 
 Result ZhaCache::rebuild(int64_t positions, void* stream) const {
-    if (impl_ == nullptr || !impl_->initialized) return error("ZHA cache is not initialized");
-    Result v = validate_rebuild(positions, impl_->context);
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return error("ZHA cache is not initialized");
+    const std::shared_ptr<OwnerState> owner = impl->owner;
+    std::lock_guard<std::mutex> lock(owner->mutex);
+    if (!owner->active) return error("ZHA cache has been released");
+    Result v = check_current_device(*owner, "rebuild");
     if (!v.ok()) return v;
+    v = validate_rebuild(positions, owner->context);
+    if (!v.ok()) return v;
+    v = check_stream_locked(*owner, stream, "rebuild");
+    if (!v.ok()) return v;
+    commit_stream_locked(*owner, stream);
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    for (const ZhaLayer& a : impl_->layers) {
+    for (const ZhaLayer& a : owner->layers) {
         if (a.k == nullptr) continue;
         Result r = check_cuda(cudaMemsetAsync(a.tags, 0xff, sizeof(int32_t) * kRing, st), "rebuild tag reset");
         if (!r.ok()) return r;
@@ -379,35 +623,116 @@ Result ZhaCache::rebuild(int64_t positions, void* stream) const {
 }
 
 Result ZhaCache::attend(const ZhaLayer& layer, const ZhaQuery& query, int rows, void* stream) const {
-    if (impl_ == nullptr || !impl_->initialized) return error("ZHA cache is not initialized");
-    Result v = validate_query(layer, query, rows);
-    if (!v.ok()) return v;
-    if (layer.stage != impl_->stage || layer.ink != impl_->ink || layer.heads != impl_->heads) {
-        return error("ZHA attend: layer does not match this cache (stage/ink/heads)");
-    }
-    return launch_attend(layer, query, rows, stream);
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return error("ZHA cache is not initialized");
+    const std::shared_ptr<OwnerState> owner = impl->owner;
+    std::lock_guard<std::mutex> lock(owner->mutex);
+    if (!owner->active) return error("ZHA cache has been released");
+    return attend_locked(*owner, layer, query, rows, stream, "attend");
 }
 
-bool ZhaCache::initialized() const { return impl_ != nullptr && impl_->initialized; }
-bool ZhaCache::ink() const { return impl_ != nullptr && impl_->ink; }
-int ZhaCache::heads() const { return impl_ != nullptr ? impl_->heads : 0; }
-int ZhaCache::layers() const { return impl_ != nullptr ? impl_->count : 0; }
-int ZhaCache::slots() const { return impl_ != nullptr ? static_cast<int>(impl_->layers.size()) : 0; }
-int ZhaCache::bound() const { return impl_ != nullptr ? impl_->next : 0; }
-int64_t ZhaCache::context() const { return impl_ != nullptr ? impl_->context : 0; }
-uint64_t ZhaCache::leaf_bytes() const { return impl_ != nullptr ? impl_->leaf_bytes : 0; }
-uint64_t ZhaCache::scratch_bytes() const { return impl_ != nullptr ? impl_->scratch_bytes : 0; }
-uint8_t* ZhaCache::leaf_host() { return impl_ != nullptr ? static_cast<uint8_t*>(impl_->host) : nullptr; }
-const uint8_t* ZhaCache::leaf_host() const {
-    return impl_ != nullptr ? static_cast<const uint8_t*>(impl_->host) : nullptr;
+bool ZhaCache::initialized() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return false;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active;
 }
-uint8_t* ZhaCache::leaf_device() { return impl_ != nullptr ? impl_->mapped : nullptr; }
-const uint8_t* ZhaCache::leaf_device() const { return impl_ != nullptr ? impl_->mapped : nullptr; }
-uint8_t* ZhaCache::scratch_device() { return impl_ != nullptr ? impl_->stage : nullptr; }
-const uint8_t* ZhaCache::scratch_device() const { return impl_ != nullptr ? impl_->stage : nullptr; }
+bool ZhaCache::ink() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return false;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active && impl->owner->ink;
+}
+int ZhaCache::heads() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->heads : 0;
+}
+int ZhaCache::layers() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->count : 0;
+}
+int ZhaCache::slots() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? static_cast<int>(impl->owner->layers.size()) : 0;
+}
+int ZhaCache::bound() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->next : 0;
+}
+int64_t ZhaCache::context() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->context : 0;
+}
+uint64_t ZhaCache::leaf_bytes() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->leaf_bytes : 0;
+}
+uint64_t ZhaCache::scratch_bytes() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return 0;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->scratch_bytes : 0;
+}
+ZhaCaps ZhaCache::capabilities() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return base_caps();
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->caps : base_caps();
+}
+uint8_t* ZhaCache::leaf_host() {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? static_cast<uint8_t*>(impl->owner->host) : nullptr;
+}
+const uint8_t* ZhaCache::leaf_host() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? static_cast<const uint8_t*>(impl->owner->host) : nullptr;
+}
+uint8_t* ZhaCache::leaf_device() {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->mapped : nullptr;
+}
+const uint8_t* ZhaCache::leaf_device() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->mapped : nullptr;
+}
+uint8_t* ZhaCache::scratch_device() {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->stage : nullptr;
+}
+const uint8_t* ZhaCache::scratch_device() const {
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    return impl->owner->active ? impl->owner->stage : nullptr;
+}
 const ZhaLayer* ZhaCache::slot_layer(int slot) const {
-    if (impl_ == nullptr || slot < 0 || static_cast<size_t>(slot) >= impl_->layers.size()) return nullptr;
-    return &impl_->layers[static_cast<size_t>(slot)];
+    Impl* impl = impl_;
+    if (impl == nullptr || !impl->owner) return nullptr;
+    std::lock_guard<std::mutex> lock(impl->owner->mutex);
+    if (!impl->owner->active || slot < 0 || static_cast<size_t>(slot) >= impl->owner->layers.size()) return nullptr;
+    return &impl->owner->layers[static_cast<size_t>(slot)];
 }
 
 namespace {
@@ -419,17 +744,9 @@ Result ops_caps(int device_index, ZhaCaps* out) {
         Result r = check_cuda(cudaGetDevice(&dev), "cudaGetDevice");
         if (!r.ok()) return r;
     }
-    int can_map = 0, uva = 0;
-    Result r = check_cuda(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev),
-                          "cudaDeviceGetAttribute(CanMapHostMemory)");
+    ZhaCaps caps;
+    Result r = probe_runtime_caps(dev, caps);
     if (!r.ok()) return r;
-    r = check_cuda(cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, dev),
-                   "cudaDeviceGetAttribute(UnifiedAddressing)");
-    if (!r.ok()) return r;
-    ZhaCaps caps = base_caps();
-    if (can_map && uva) {
-        caps.flags |= zha_cap_bit(ZhaCap::MappedHostSupported) | zha_cap_bit(ZhaCap::Available);
-    }
     *out = caps;
     return {};
 }
@@ -451,8 +768,13 @@ Result ops_rebuild(const ZhaCache* cache, int64_t positions, void* stream) {
 }
 
 Result ops_attend(const ZhaLayer& layer, const ZhaQuery& query, int rows, void* stream) {
-    // Direct extension call: geometry/pointer validation is identical; ownership was established by bind().
-    return launch_attend(layer, query, rows, stream);
+    const std::shared_ptr<OwnerState> owner = lookup_owner(layer.owner_generation);
+    if (!owner) {
+        return error("ZHA ops.attend: layer is not bound to an active ZHA cache (released, stale or foreign generation)");
+    }
+    std::lock_guard<std::mutex> lock(owner->mutex);
+    if (!owner->active) return error("ZHA ops.attend: ZHA cache has been released");
+    return attend_locked(*owner, layer, query, rows, stream, "ops.attend");
 }
 
 Result ops_release(ZhaCache* cache) {

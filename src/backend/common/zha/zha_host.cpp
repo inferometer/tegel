@@ -87,6 +87,34 @@ Result validate_rebuild(int64_t positions, int64_t context) {
     return {};
 }
 
+Result validate_positions(const int32_t* positions, int rows, int64_t context) {
+    Result r = validate_rows(rows);
+    if (!r.ok()) return r;
+    if (positions == nullptr) return error("ZHA query: positions pointer is null");
+    if (context < kMinContext || context > kMaxContext) {
+        return error("ZHA positions: invalid cache context " + std::to_string(context));
+    }
+    const int64_t base = static_cast<int64_t>(positions[0]);
+    for (int i = 0; i < rows; ++i) {
+        const int64_t pos = static_cast<int64_t>(positions[i]);
+        if (pos < 0 || pos >= context) {
+            return error("ZHA query: position out of range at row " + std::to_string(i) + " (pos=" +
+                         std::to_string(pos) + ", valid 0.." + std::to_string(context - 1) + ")");
+        }
+        const int64_t expected = base + static_cast<int64_t>(i);
+        if (pos != expected) {
+            return error("ZHA query: positions must be consecutive pos[r] == pos[0] + r (row " +
+                         std::to_string(i) + " has " + std::to_string(pos) + ", expected " +
+                         std::to_string(expected) + ")");
+        }
+    }
+    if (base + static_cast<int64_t>(rows) > context) {
+        return error("ZHA query: consecutive rows extend past context (pos[0]=" + std::to_string(base) +
+                     ", rows=" + std::to_string(rows) + ", context=" + std::to_string(context) + ")");
+    }
+    return {};
+}
+
 Result validate_query(const ZhaLayer& layer, const ZhaQuery& query, int rows) {
     Result r = validate_rows(rows);
     if (!r.ok()) return r;
