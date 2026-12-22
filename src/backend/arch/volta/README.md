@@ -60,9 +60,9 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 | `codec` | true / false (load-time `resolve_weight` allocates/uploads) | truthful levels (below), `supports_kv` F32/F16/INT8, host upload resolve/prepare/release, load-time **Repack** to Q8_0 for NVFP4_PLANES via the shared T3 scalar reference codec (`repack_weight` host callback too); device kernels `quantize_act` (Q8_0/Q8_1/I8/F16/BF16), `dequantize_rows`, `kv_encode/decode` |
 | `attention` | true / true | generic GQA attention: q/k/v/o projections via quant GEMM, optional q/k RMSNorm + RoPE, KV cache write (F32/F16/INT8), online-softmax causal/sliding-window scores, Qwen4-style q\|gate output gating, output projection; decode/prompt/batch |
 | `router` | true / true | warp-dot router GEMM + softmax/sigmoid/sqrt-softplus, softcap, deterministic top-k, normalize, routed_scale; `RouterPlan.route_flags` bit 0 `kRouteBiasSelectionOnly` (selection-only bias: ids=top-k(score+bias), unbiased weights/logits; default preserves legacy bias-before-score), optional device `RouterOut.status` per row (`kRouterStatusDegenerate` + poisoned ids=-1/weights=0 on NaN/non-finite/fewer-than-k finite candidates) |
-| `moe` | true / true | router + shared expert (dense FFN core) + routed experts (fused gate_up or split gate/up, SwiGLU/GELU/ReLU2/Identity, softcaps/clamp); optional `ExpertTierHooks::prepare_layer` and `run_missed` delegation |
+| `moe` | true / true | router (selection-only bias flag) + shared expert + routed experts: gated (fused/split gate_up) or **ungated up+down ReLU2** (`gated=false`), SwiGLU/GELU/ReLU2/Identity, softcaps/clamp; `kExpertLayerFlagHostBacked` / plan-level `MoePlan::tier` skip device upload and delegate routed experts to `ExpertTierHooks` or default CPU expert fallback |
 | `ffn` | true / true | optional pre-RMSNorm + gate/up/gate_up + activation + down + residual + optional BF16 output |
-| `mixer` | true / true | generic Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; `step`/`chunk` share the same per-row sequential kernels |
+| `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
 | `cpu` (CPU experts) | true / false (host blocking) | scalar host expert implementation over host pack blobs (no AVX2/AVX-512 yet), multi-threaded over rows; activation from `CpuExpertPlan.flags` bits 0..2 (`ActivationKind`; 0=SwiGLU default, GELU/GELUApprox/ReLU2/SiLU/Identity supported; values > 5 refused); supports all formats in `quant_math.hpp` |
@@ -77,7 +77,7 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 host-backed weights, sets plan tags, and calls `warm_kernels` (queries the compiled sentinel kernel image with
 `cudaFuncGetAttributes`; rejects a kernel binary newer than the device CC before graph capture; no launch/allocation
 inside capture). It is host-safe when `DeviceCaps::device_index < 0` (skips CUDA). Populated stage plans for
-unavailable groups (`prompt`/`verify`/`drafter`/`vision`) and non-GDN mixer plans are refused clearly.
+unavailable groups (`prompt`/`verify`/`drafter`/`vision`) and mixer plans other than GDN/Mamba are refused clearly.
 
 ## Format support (honest Native vs software Decode / Repack)
 

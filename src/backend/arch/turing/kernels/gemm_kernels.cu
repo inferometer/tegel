@@ -150,9 +150,16 @@ __global__ void __launch_bounds__(128) rmsnorm_kernel(const float* __restrict__ 
 
 __global__ void activation_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                   float* __restrict__ out, int64_t count, ActivationKind act, float clamp,
-                                  float gate_softcap, float up_softcap) {
+                                  float gate_softcap, float up_softcap, bool ungated) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
+    if (ungated) {
+        // Gate-less experts/shared expert: activation_single(up); gate and gate_softcap are unused.
+        float u = up[i];
+        if (up_softcap > 0.0f) u = up_softcap * tanhf(u / up_softcap);
+        out[i] = tur_activation_ungated(act, u, clamp);
+        return;
+    }
     float g = gate[i];
     float u = up != nullptr ? up[i] : 1.0f;
     if (gate_softcap > 0.0f) g = gate_softcap * tanhf(g / gate_softcap);
@@ -748,10 +755,19 @@ Result launch_rmsnorm(void* stream, const NormLaunchArgs& a) {
 }
 
 Result launch_activation(void* stream, const ActivationLaunchArgs& a) {
-    if (a.gate == nullptr || a.out == nullptr || a.count <= 0) return error("turing activation: invalid args");
+    if (a.out == nullptr || a.count <= 0) return error("turing activation: invalid args");
+    if (a.ungated) {
+        if (a.up == nullptr || !tur_activation_ungated_supported(a.act)) {
+            return error("turing activation: ungated mode needs up and an ungated activation kind");
+        }
+        if (a.gate_softcap != 0.0f) return error("turing activation: gate_softcap set in ungated mode");
+    } else if (a.gate == nullptr) {
+        return error("turing activation: invalid args");
+    }
     const unsigned blocks = ceil_div_u(static_cast<unsigned>((a.count + 255) / 256), 1);
     activation_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(a.gate, a.up, a.out, a.count, a.act,
-                                                                              a.clamp, a.gate_softcap, a.up_softcap);
+                                                                              a.clamp, a.gate_softcap, a.up_softcap,
+                                                                              a.ungated);
     return check_launch(stream, "activation");
 }
 

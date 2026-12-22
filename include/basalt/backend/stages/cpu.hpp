@@ -16,6 +16,12 @@ namespace basalt::backend {
 class Device;
 
 /// One layer's expert plan for the CPU path. Weights are host-accessible pack blobs (mmap/RAM tier), not device memory.
+///
+/// Layout modes mirror ExpertLayerView:
+///   * gated = true (default, legacy): `gate_up_weights` fused [2*n_ff][n_embd] per expert (gate rows then up rows), or
+///     split `gate_weights` + `up_weights` ([n_ff][n_embd] each), plus `down_weights` [n_embd][n_ff].
+///   * gated = false (ungated, ReLU2 etc): `up_weights` + `down_weights` only; h = activation_single(up).
+/// `flags` bits 0..2 carry ActivationKind (static_cast<uint32_t>(activ)); values > Identity are refused.
 struct CpuExpertPlan {
     int n_embd = 0;
     int n_ff = 0;
@@ -24,8 +30,13 @@ struct CpuExpertPlan {
     QuantFormat down_fmt = QuantFormat::Unknown;
     const void* gate_up_weights = nullptr;
     const void* down_weights = nullptr;
+    const void* gate_weights = nullptr; ///< split gate blob [n_ff][n_embd] per expert (gated only)
+    const void* up_weights = nullptr;   ///< up blob [n_ff][n_embd] per expert (required ungated; split gated)
     int64_t gate_up_expert_stride = 0;
+    int64_t gate_expert_stride = 0;
+    int64_t up_expert_stride = 0;
     int64_t down_expert_stride = 0;
+    bool gated = true;
     uint32_t flags = 0;
 };
 

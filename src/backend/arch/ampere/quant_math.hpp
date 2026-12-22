@@ -588,6 +588,50 @@ BASALT_AMP_HD inline float amp_activation(ActivationKind act, float g, float u, 
     return amp_silu(g) * u;
 }
 
+/// True when `act` can be applied to a single ungated input (rejects SwiGLU, which needs a gate). GELU/GELUApprox/
+/// SiLU/Identity apply their single-input form; ReLU2 is relu(u)^2.
+BASALT_AMP_HD inline bool amp_activation_ungated_supported(ActivationKind act) {
+    return act == ActivationKind::ReLU2 || act == ActivationKind::GELU || act == ActivationKind::GELUApprox ||
+           act == ActivationKind::SiLU || act == ActivationKind::Identity;
+}
+
+/// Single-input activation for ungated experts and shared experts. SwiGLU/gated forms are refused by prepare/launch;
+/// this helper returns 0.0f for them rather than silently inventing a second operand.
+BASALT_AMP_HD inline float amp_activation_ungated(ActivationKind act, float u, float clamp) {
+    if (clamp > 0.0f) {
+        if (u > clamp) u = clamp;
+        if (u < -clamp) u = -clamp;
+    }
+    switch (act) {
+        case ActivationKind::ReLU2: {
+            const float r = u > 0.0f ? u : 0.0f;
+            return r * r;
+        }
+        case ActivationKind::GELU:
+            return amp_gelu(u);
+        case ActivationKind::GELUApprox:
+            return amp_gelu_approx(u);
+        case ActivationKind::SiLU:
+            return amp_silu(u);
+        case ActivationKind::Identity:
+            return u;
+        default:
+            return 0.0f;
+    }
+}
+
+/// Mamba-2 time step: softplus(dt_raw + dt_bias) with NO lower clamp (dt < 0.001 and < 1e-6 are preserved; a
+/// time_step_min clamp breaks long-context recall). Matches kernel mamba_kernels.cu.
+BASALT_AMP_HD inline float amp_mamba2_dt(float dt_raw, float dt_bias) {
+    return amp_softplus(dt_raw + dt_bias);
+}
+
+/// Mamba-2 selective scan single state update for one (head,p,n) element and one token:
+/// s' = s * dA + (dt * x[p]) * B[g,n]. Matches kernel mamba_kernels.cu and the host reference oracle.
+BASALT_AMP_HD inline float amp_mamba2_step(float s, float dA, float dtx, float b) {
+    return fmaf(s, dA, dtx * b);
+}
+
 BASALT_AMP_HD inline float amp_router_score(RouterScore score, float x) {
     switch (score) {
         case RouterScore::Softmax:

@@ -90,3 +90,93 @@ capability refusal. `tests/backend/run_host_tests.sh` includes the new drafter t
   memory allows. D7 CI/docs/support matrix and benchmark metadata gates.
 - ZHA: `ZhaOps` model-extension ABI/layout, model registration, flags/conversion docs and GPU
   quality/perf gates (Z0-Z6).
+
+## Old-GPU T4/T6/T7 stage additions: ungated ReLU2, Mamba-2 mixer, ExpertTier/CPU spill
+
+These additions are implemented identically across the four old-GPU backends
+(`src/backend/arch/{ampere,turing,pascal,volta}/`, API version `kStageApiVersion = 2`).
+All fields are appended/default-initialized so existing plans keep their old behaviour.
+
+### Gated vs ungated experts and shared experts (`stages/moe.hpp`)
+
+- `ExpertLayerView::gated` (default `true`) and `MoePlan::gated` (default `true`) select the
+  routed expert layout. `gated = true` needs `gate_up` (fused `[2*n_ff][n_embd]`) or
+  `gate` + `up` plus `down`; `gated = false` needs only `up` + `down` (gate/gate_up must be
+  null). `prepare_moe` synchronises both gated flags (either set false selects ungated), validates
+  `up`/`down` shapes, and requires an ungated-capable activation (`ReLU2` = `relu(up)^2`, also
+  `GELU`, `GELUApprox`, `SiLU`, `Identity`; `SwiGLU` is refused ungated). Gated models keep
+  `relu(g)^2 * up` and all existing SwiGLU/GELU paths unchanged. `MoePlan.relu2`/`gelu` legacy
+  flags are honoured only when `MoePlan.act` is left at its default `SwiGLU` (conflict refused).
+- `SharedExpertPlan::gated` (default `true`) now has real ungated semantics: `gated=false`
+  requires `up` + `down` and no gate, activation from `SharedExpertPlan::act` (ReLU2 for
+  Nemotron-H); `gated=true` keeps gate+up+down.
+- Per-role expert strides: `ExpertLayerView::gate_expert_stride` and `up_expert_stride` were
+  added next to `gate_up_expert_stride`/`down_expert_stride` (0 = rows*row_bytes) for split and
+  `[up | down]` concatenated per-expert blobs. Mixed up/down formats are supported; non-uniform
+  per-expert type tables (STQ/EXL3) remain refused with a clear error.
+- `FfnPlan` also accepts gate-less `up` + `down` with an ungated activation (`prepare_ffn`
+  backend_tag 2) for the dense `-` layers of dense `nemotron_h` models.
+- Device kernels: MoE ungated path skips the gate matrix and applies the single-input
+  activation; `launch_activation` gained `ungated` mode used by shared/ungated FFN; the CPU
+  expert plan (`stages/cpu.hpp`) gained `gate_weights/up_weights/gate_expert_stride/
+  up_expert_stride/gated` and runs ungated ReLU2 plus split gated layouts on host.
+
+### Router selection-only bias checks
+
+`kRouteBiasSelectionOnly` was already implemented in all four router kernels and host refs
+(`amp_route_topk` etc). Host tests additionally pin sigmoid gate + normalize=false + routed_scale
+(weights are the unbiased gate scores × scale, not normalised) and selection-only ids.
+
+### Mamba-2 mixer (`stages/mixer.hpp`)
+
+- `MixerShape` gained `group_count` (G) and `time_step_rank` (0 => `n_head`; backends require
+  per-head dt, i.e. `time_step_rank == n_head`). `conv_width` is the depthwise conv kernel width
+  from arch (1..8; Cascade 3 = 4), `state_size` N (<= 256 in the portable kernel),
+  `inner_size = n_head * head_dim`.
+- `MixerPlan` gained `conv_bias`, `ssm_a` (raw GGUF `ssm_a` = A = -exp(A_log)), `ssm_d`,
+  `ssm_norm` (device FP32 `[inner_size]` group-major), `norm_eps` (> 0 required) and inherits
+  `flags`. `kMixerFlagNoDtClamp` (bit 0) records the hard guarantee that Mamba-2 `dt =
+  softplus(dt_raw + dt_bias)` is NEVER clamped at a time_step_min floor (prepare always sets
+  it; backends never clamp; host test checks dt(-10) = 4.54e-5 and dt(-20) ~ 2.06e-9).
+- Weight semantics (layout matches GGUF bytes directly, no transpose for conv/norm):
+  `qkv` = ssm_in `[in_proj_width][n_embd]` with rows `z | xBC | dt` widths
+  `[inner_size, conv_dim, n_head]` where `conv_dim = inner_size + 2*group_count*state_size`;
+  `conv` = ssm_conv1d `[conv_dim][conv_width]` (tap 0 oldest .. tap K-1 current, row-major
+  channel × taps); `out` = ssm_out `[n_embd][inner_size]`; `dt_bias`/`ssm_a`/`ssm_d` device
+  FP32 `[n_head]`; `conv_bias` optional device FP32 `[conv_dim]`; `ssm_norm` flattened
+  `[inner_size]` group-major (or `norm` WeightPlan F32/F16/BF16 flat fallback).
+- State layout (FP32, zero-initialised before first use): `(conv_width-1)*conv_dim` conv history
+  rows oldest-first followed by `n_head*head_dim*state_size` scan state `[head][p][n]`;
+  `state_bytes = total*4` (Cascade 3: 2,170,880 bytes/layer). `step` and `chunk` both execute
+  the same portable FP32 kernels (in_proj GEMM, causality/depthwise conv+SiLU, per-head scan
+  with grouped B/C, gated group RMSNorm (gate silu(z) before norm), out GEMM) and advance the
+  state in place; rollback/snapshot is the model/session's job (MixerOps has no commit callback).
+- Unsupported shapes refuse before launch: `time_step_rank != n_head`, `group_count` not dividing
+  `n_head`, `state_size > 256`, `conv_width` outside 1..8, missing vectors/norm, `norm_eps <= 0`,
+  unknown flags, wrong weight shapes, unknown mixer kinds. OpInfo stays available+capturable.
+- Host coverage: each arch host test includes a Python-float64-derived fixture oracle
+  (`tests/backend/arch/mamba_test_common.hpp`) covering conv/history, scan/state, gated norm and
+  out projection, plus the Cascade-3 geometry/state-size prepare case and pre-launch step/chunk
+  dispatch checks. No GPU execution/parity has been run (port :8085 owns the GPUs).
+
+### ExpertTier / CPU spill (`stages/moe.hpp`, `stages/cpu.hpp`)
+
+- `ExpertLayerView.flags` bit `kExpertLayerFlagHostBacked` (low generic bit 0) declares routed
+  expert blobs as host pack memory. `MoePlan::tier` is an optional plan-level `ExpertTierHooks`
+  pointer (per-call `MoeDecodeArgs.tier`/`MoePromptArgs.tier` still overrides it at run time).
+- `prepare_moe` / `ensure_expert_layer_device` validate geometry/formats/per-expert type tables
+  but skip device upload and set `kMoePlanPrepared | kMoePlanHostBacked` when the layer is
+  host-backed OR `plan.tier` has `run_missed` set. No expert blob is cudaMalloc'd in that mode.
+- At run time the router and shared expert execute on device as before, then: `run_missed`
+  (if present) owns the routed contribution; otherwise the backend's default CPU fallback copies
+  x/ids/weights/out to host, runs `OpTable::cpu` over the host expert blobs and adds the routed
+  contribution back to `out`. Host-backed plans without hooks therefore work on the safety CPU
+  path (correctness fallback; rejects clamp/softcap and mixed gate/up formats clearly).
+- API gaps documented in `moe.hpp`: per-call `args.tier` alone cannot prevent prepare's upload
+  (use plan-level `MoePlan::tier` or `kExpertLayerFlagHostBacked`); `ExpertLayerView` still has
+  no per-expert device-pointer/residency map, so partial VRAM + host + peer placement within a
+  layer must be driven by a model/`core::ExpertTier` hook owning `run_missed` rather than the
+  generic MoE kernels; CPU pool kernels remain the scalar host bridge (no AVX2/512 wired here).
+- Host tests cover host-backed prepare without CUDA (device_index=-1), release preservation,
+  plan-level tier skip, gated split/ungated/mixed-type layouts, and CPU expert ungated ReLU2 +
+  gated split values/refusals.

@@ -54,6 +54,7 @@ constexpr uint32_t kExpertLayerFlagDeviceResident = 1u << 16;
 
 // MoePlan.backend_tag bits (set by prepare): bit 0 = expert blobs device-resident.
 constexpr uint32_t kMoePlanPrepared = 1u << 0;
+constexpr uint32_t kMoePlanHostBacked = 1u << 2;  // experts host-backed/tier-managed; not uploaded
 constexpr uint32_t kMoePlanUploaded = 1u << 1;  // expert blobs were uploaded by prepare (owner of device allocations)
 
 // CpuExpertPlan.flags bits 0..2: activation kind (static_cast<uint32_t>(ActivationKind); 0=SwiGLU default,
@@ -151,6 +152,7 @@ struct ActivationLaunchArgs {
     float clamp = 0.0f;
     float gate_softcap = 0.0f;
     float up_softcap = 0.0f;
+    bool ungated = false;              // single-input activation(up): ReLU2 etc.; gate is ignored/not read
 };
 
 struct RouterLaunchArgs {
@@ -194,6 +196,7 @@ struct MoeExpertLaunchArgs {
     int top_k = 0;
     int rows = 0;
     bool fused_gate_up = false;
+    bool gated = true;                 // false: ungated up+down only (ReLU2 etc.), gate/gate_up unused
     ExpertMatLaunch gate_up;
     ExpertMatLaunch gate;
     ExpertMatLaunch up;
@@ -308,8 +311,20 @@ struct MixerLaunchArgs {
     const float* norm_w = nullptr;     // device [head_dim] fp32 (takes precedence when non-null)
     const void* norm_data = nullptr;   // MixerPlan.norm WeightPlan device buffer (F32/F16/BF16 flat [head_dim])
     QuantFormat norm_fmt = QuantFormat::Unknown;
+    // Mamba-2 fields (kind == Mamba): in_proj is qkv_w [in_proj_width][n_embd], conv is conv_w [conv_dim][conv_width],
+    // out is out_w [n_embd][inner_size]
+    const float* conv_bias = nullptr;  // optional device [conv_dim]
+    const float* ssm_a = nullptr;      // device [n_head], raw A = -exp(A_log)
+    const float* ssm_d = nullptr;      // device [n_head]
+    const float* ssm_norm = nullptr;   // device [inner_size] group-major fp32 (takes precedence over norm_data)
+    int group_count = 0;               // Mamba-2 B/C groups G
+    int dt_width = 0;                  // Mamba-2 dt width (== n_head)
+    int conv_dim = 0;                  // Mamba-2 inner_size + 2*group_count*state_size
+    int in_proj_width = 0;             // Mamba-2 inner_size + conv_dim + dt_width
+    float norm_eps = 1e-5f;            // Mamba-2 grouped RMSNorm epsilon
+    uint32_t flags = 0;                // MixerPlan.flags (kMixerFlagNoDtClamp etc.)
     // state and IO
-    void* state = nullptr;             // device state region: conv_state then recurrence state
+    void* state = nullptr;             // device state region: conv history then recurrence state
     int64_t state_bytes = 0;
     const float* x = nullptr;
     float* out = nullptr;
@@ -320,6 +335,8 @@ struct MixerLaunchArgs {
     float* gate_work = nullptr;        // rows * h_v
     float* beta_work = nullptr;        // rows * h_v
     float* o_work = nullptr;           // rows * value_dim
+    float* xbc_work = nullptr;         // Mamba-2: rows * conv_dim (conv+silu output: x | B | C)
+    float* y_work = nullptr;           // Mamba-2: rows * inner_size (scan output, then gated norm output)
 };
 
 struct SampleKernelArgs {
@@ -406,6 +423,7 @@ Result launch_router(void* stream, const RouterLaunchArgs& args);
 Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& args);
 Result launch_attention(void* stream, const AttentionKernelArgs& args);
 Result launch_gdn_mixer(void* stream, const MixerLaunchArgs& args);
+Result launch_mamba_mixer(void* stream, const MixerLaunchArgs& args);
 Result launch_sample(void* stream, const SampleKernelArgs& args);
 Result launch_quantize_act(void* stream, const QuantizeKernelArgs& args, float* scratch);
 Result launch_dequantize_rows(void* stream, const DequantizeKernelArgs& args);

@@ -89,27 +89,39 @@ Result prepare_attention(Device& device, AttentionPlan& p) {
 
 Result prepare_ffn(Device& device, FfnPlan& p) {
     if (p.n_embd <= 0 || p.n_ff <= 0) return stage_err("ffn", "n_embd/n_ff not populated");
-    const bool fused = p.gate_up.data != nullptr && (p.gate.data == nullptr || p.up.data == nullptr);
-    if (fused) {
-        const QuantFormat fmt = p.gate_up.device_fmt != QuantFormat::Unknown ? p.gate_up.device_fmt
-                                                                            : p.gate_up.source_fmt;
-        Result r = validate_weight(device, p.gate_up, fmt, static_cast<int64_t>(2) * p.n_ff, p.n_embd,
-                                   "gate_up weight", "ffn");
+    const bool ungated = p.gate_up.data == nullptr && p.gate.data == nullptr && p.up.data != nullptr &&
+                         pas_activation_ungated_supported(p.act);
+    if (ungated) {
+        Result r = validate_weight(device, p.up,
+                                   p.up.device_fmt != QuantFormat::Unknown ? p.up.device_fmt : p.up.source_fmt,
+                                   p.n_ff, p.n_embd, "up weight", "ffn");
         if (!r.ok()) return r;
-        p.backend_tag = 1;  // fused gate_up layout: gate rows [0,n_ff), up rows [n_ff,2*n_ff)
+        p.backend_tag = 2;  // ungated up+down: single-input activation(up)
     } else {
-        if (p.gate.data == nullptr || p.up.data == nullptr) {
-            return stage_err("ffn", "need gate+up weights (or a fused gate_up weight)");
+        const bool fused = p.gate_up.data != nullptr && (p.gate.data == nullptr || p.up.data == nullptr);
+        if (fused) {
+            const QuantFormat fmt = p.gate_up.device_fmt != QuantFormat::Unknown ? p.gate_up.device_fmt
+                                                                                 : p.gate_up.source_fmt;
+            Result r = validate_weight(device, p.gate_up, fmt, static_cast<int64_t>(2) * p.n_ff, p.n_embd,
+                                       "gate_up weight", "ffn");
+            if (!r.ok()) return r;
+            p.backend_tag = 1;  // fused gate_up layout: gate rows [0,n_ff), up rows [n_ff,2*n_ff)
+        } else {
+            if (p.gate.data == nullptr || p.up.data == nullptr) {
+                return stage_err("ffn", "need gate+up weights, an ungated up weight with an ungated activation, or "
+                                        "a fused gate_up weight");
+            }
+            Result r = validate_weight(device, p.gate,
+                                       p.gate.device_fmt != QuantFormat::Unknown ? p.gate.device_fmt
+                                                                                 : p.gate.source_fmt,
+                                       p.n_ff, p.n_embd, "gate weight", "ffn");
+            if (!r.ok()) return r;
+            r = validate_weight(device, p.up,
+                                p.up.device_fmt != QuantFormat::Unknown ? p.up.device_fmt : p.up.source_fmt,
+                                p.n_ff, p.n_embd, "up weight", "ffn");
+            if (!r.ok()) return r;
+            p.backend_tag = 0;
         }
-        Result r = validate_weight(device, p.gate,
-                                   p.gate.device_fmt != QuantFormat::Unknown ? p.gate.device_fmt : p.gate.source_fmt,
-                                   p.n_ff, p.n_embd, "gate weight", "ffn");
-        if (!r.ok()) return r;
-        r = validate_weight(device, p.up,
-                            p.up.device_fmt != QuantFormat::Unknown ? p.up.device_fmt : p.up.source_fmt, p.n_ff,
-                            p.n_embd, "up weight", "ffn");
-        if (!r.ok()) return r;
-        p.backend_tag = 0;
     }
     Result r = validate_weight(device, p.down,
                                p.down.device_fmt != QuantFormat::Unknown ? p.down.device_fmt : p.down.source_fmt,
@@ -133,6 +145,28 @@ Result prepare_router(Device& device, RouterPlan& p) {
 }
 
 Result prepare_shared(Device& device, SharedExpertPlan& s, int n_embd, const char* where) {
+    if (!s.gated) {
+        if (s.gate.data != nullptr) {
+            return stage_err(where, "ungated shared expert must not provide a gate weight");
+        }
+        if (s.up.data == nullptr || s.down.data == nullptr) {
+            return stage_err(where, "ungated shared expert needs up and down weights");
+        }
+        if (!pas_activation_ungated_supported(s.act)) {
+            return refused(std::string("pascal ") + where +
+                           ": ungated shared expert requires ReLU2/GELU/GELUApprox/SiLU/Identity activation, "
+                           "not SwiGLU");
+        }
+        const int n_ff_sh = static_cast<int>(s.up.rows);
+        if (n_ff_sh <= 0) return stage_err(where, "shared expert up.rows must be n_ff");
+        Result r = validate_weight(device, s.up,
+                                   s.up.device_fmt != QuantFormat::Unknown ? s.up.device_fmt : s.up.source_fmt,
+                                   n_ff_sh, n_embd, "shared up", where);
+        if (!r.ok()) return r;
+        return validate_weight(device, s.down,
+                               s.down.device_fmt != QuantFormat::Unknown ? s.down.device_fmt : s.down.source_fmt,
+                               n_embd, n_ff_sh, "shared down", where);
+    }
     if (s.gate.data == nullptr || s.up.data == nullptr || s.down.data == nullptr) {
         return stage_err(where, "shared expert needs gate, up and down weights");
     }
@@ -160,6 +194,22 @@ Result prepare_moe(Device& device, MoePlan& p) {
     if (p.router.top_k == 0) p.router.top_k = p.top_k;
     Result r = prepare_router(device, p.router);
     if (!r.ok()) return r;
+    if (p.relu2 && p.gelu) return stage_err("moe", "relu2 and gelu activation flags conflict");
+    if (p.act == ActivationKind::SwiGLU) {
+        if (p.relu2) p.act = ActivationKind::ReLU2;
+        else if (p.gelu) p.act = ActivationKind::GELU;
+    }
+    // Either MoePlan.gated or ExpertLayerView.gated set false selects ungated experts (up+down); synchronise both.
+    const bool ungated = !p.gated || !p.experts.gated;
+    p.gated = !ungated;
+    p.experts.gated = !ungated;
+    if (ungated && !pas_activation_ungated_supported(p.act)) {
+        return refused("pascal moe: ungated experts require ReLU2/GELU/GELUApprox/SiLU/Identity activation, "
+                       "not SwiGLU");
+    }
+    if (ungated && p.gate_softcap != 0.0f) {
+        return stage_err("moe", "gate_softcap is invalid for ungated experts");
+    }
     p.experts.n_embd = p.experts.n_embd > 0 ? p.experts.n_embd : p.n_embd;
     p.experts.n_ff = p.experts.n_ff > 0 ? p.experts.n_ff : p.n_ff;
     p.experts.n_expert = p.experts.n_expert > 0 ? p.experts.n_expert : p.n_expert;
@@ -170,7 +220,7 @@ Result prepare_moe(Device& device, MoePlan& p) {
     if (p.experts.down_fmt == QuantFormat::Unknown && p.experts.down.fmt != QuantFormat::Unknown) {
         p.experts.down_fmt = p.experts.down.fmt;
     }
-    // Validate expert blob formats even when the layer is already marked device-resident (prepare is idempotent).
+    // Validate expert blob formats even when the layer is already marked device-resident/host-backed (idempotent).
     auto check_expert_view = [&](const WeightView& v, const char* what, bool required) -> Result {
         if (v.data == nullptr) {
             if (required) return stage_err("moe", std::string("missing ") + what + " expert blob");
@@ -185,23 +235,34 @@ Result prepare_moe(Device& device, MoePlan& p) {
         }
         return {};
     };
-    const bool fused_gu = p.experts.gate_up.data != nullptr &&
-                          (p.experts.gate.data == nullptr || p.experts.up.data == nullptr);
-    if (fused_gu) {
-        r = check_expert_view(p.experts.gate_up, "gate_up", true);
-        if (!r.ok()) return r;
-        if (p.experts.gate_up.rows != static_cast<int64_t>(2) * p.experts.n_ff ||
-            p.experts.gate_up.cols != p.experts.n_embd) {
-            return stage_err("moe", "fused gate_up expert blob must be [2*n_ff x n_embd] per expert");
+    if (ungated) {
+        if (p.experts.gate_up.data != nullptr || p.experts.gate.data != nullptr) {
+            return stage_err("moe", "ungated expert layer must not provide gate_up or gate blobs");
         }
-    } else {
-        r = check_expert_view(p.experts.gate, "gate", true);
-        if (!r.ok()) return r;
         r = check_expert_view(p.experts.up, "up", true);
         if (!r.ok()) return r;
-        if ((p.experts.gate.rows != p.experts.n_ff || p.experts.gate.cols != p.experts.n_embd) ||
-            (p.experts.up.rows != p.experts.n_ff || p.experts.up.cols != p.experts.n_embd)) {
-            return stage_err("moe", "split gate/up expert blobs must be [n_ff x n_embd] per expert");
+        if (p.experts.up.rows != p.experts.n_ff || p.experts.up.cols != p.experts.n_embd) {
+            return stage_err("moe", "ungated up expert blob must be [n_ff x n_embd] per expert");
+        }
+    } else {
+        const bool fused_gu = p.experts.gate_up.data != nullptr &&
+                              (p.experts.gate.data == nullptr || p.experts.up.data == nullptr);
+        if (fused_gu) {
+            r = check_expert_view(p.experts.gate_up, "gate_up", true);
+            if (!r.ok()) return r;
+            if (p.experts.gate_up.rows != static_cast<int64_t>(2) * p.experts.n_ff ||
+                p.experts.gate_up.cols != p.experts.n_embd) {
+                return stage_err("moe", "fused gate_up expert blob must be [2*n_ff x n_embd] per expert");
+            }
+        } else {
+            r = check_expert_view(p.experts.gate, "gate", true);
+            if (!r.ok()) return r;
+            r = check_expert_view(p.experts.up, "up", true);
+            if (!r.ok()) return r;
+            if ((p.experts.gate.rows != p.experts.n_ff || p.experts.gate.cols != p.experts.n_embd) ||
+                (p.experts.up.rows != p.experts.n_ff || p.experts.up.cols != p.experts.n_embd)) {
+                return stage_err("moe", "split gate/up expert blobs must be [n_ff x n_embd] per expert");
+            }
         }
     }
     r = check_expert_view(p.experts.down, "down", true);
@@ -220,8 +281,91 @@ Result prepare_moe(Device& device, MoePlan& p) {
 
 Result prepare_mixer(Device& device, MixerPlan& p) {
     const MixerShape& s = p.shape;
+    if (s.kind == MixerKind::Mamba) {
+        if (s.n_embd <= 0 || s.head_dim <= 0 || s.n_head <= 0) {
+            return stage_err("mixer", "Mamba shape n_embd/n_head/head_dim not populated");
+        }
+        if (s.inner_size <= 0 || s.state_size <= 0 || s.group_count <= 0) {
+            return stage_err("mixer", "Mamba shape inner_size/state_size/group_count not populated");
+        }
+        if (s.inner_size != s.n_head * s.head_dim) {
+            return stage_err("mixer", "Mamba inner_size must equal n_head * head_dim");
+        }
+        if (s.n_head % s.group_count != 0) {
+            return stage_err("mixer", "Mamba n_head must be divisible by group_count");
+        }
+        if (s.time_step_rank > 0 && s.time_step_rank != s.n_head) {
+            return refused("pascal mixer: Mamba-2 requires per-head dt (time_step_rank must equal n_head)");
+        }
+        if (s.conv_width < 1 || s.conv_width > 8) {
+            return refused("pascal mixer: Mamba conv_width " + std::to_string(s.conv_width) +
+                           " unsupported (portable kernel supports 1..8)");
+        }
+        if (s.state_size > 256) {
+            return refused("pascal mixer: Mamba state_size > 256 unsupported by portable kernel");
+        }
+        if ((p.flags & ~kMixerFlagNoDtClamp) != 0) {
+            return refused("pascal mixer: unknown Mamba plan flags");
+        }
+        if (p.dt_bias == nullptr || p.ssm_a == nullptr || p.ssm_d == nullptr) {
+            return stage_err("mixer", "Mamba requires dt_bias, ssm_a and ssm_d device vectors");
+        }
+        if (p.norm_eps <= 0.0f) {
+            return stage_err("mixer", "Mamba requires norm_eps > 0");
+        }
+        const int64_t inner = s.inner_size;
+        const int64_t groups = s.group_count;
+        const int64_t state = s.state_size;
+        const int64_t dt_width = s.n_head;
+        const int64_t conv_dim = inner + 2 * groups * state;
+        const int64_t in_proj_width = inner + conv_dim + dt_width;
+        if (in_proj_width > (1LL << 30) || conv_dim > (1LL << 30)) {
+            return stage_err("mixer", "Mamba geometry overflow");
+        }
+        p.backend_tag = static_cast<uint32_t>(conv_dim);
+        Result r = validate_weight(device, p.qkv,
+                                   p.qkv.device_fmt != QuantFormat::Unknown ? p.qkv.device_fmt : p.qkv.source_fmt,
+                                   in_proj_width, s.n_embd, "ssm_in(in_proj) weight", "mixer");
+        if (!r.ok()) return r;
+        r = validate_weight(device, p.conv,
+                            p.conv.device_fmt != QuantFormat::Unknown ? p.conv.device_fmt : p.conv.source_fmt,
+                            conv_dim, s.conv_width, "conv1d weight", "mixer");
+        if (!r.ok()) return r;
+        r = validate_weight(device, p.out,
+                            p.out.device_fmt != QuantFormat::Unknown ? p.out.device_fmt : p.out.source_fmt,
+                            s.n_embd, inner, "ssm_out weight", "mixer");
+        if (!r.ok()) return r;
+        if (p.ssm_norm == nullptr) {
+            if (p.norm.data == nullptr) {
+                return stage_err("mixer", "Mamba requires ssm_norm or a norm WeightPlan");
+            }
+            const QuantFormat nfmt = p.norm.device_fmt != QuantFormat::Unknown ? p.norm.device_fmt
+                                                                                : p.norm.source_fmt;
+            if (nfmt != QuantFormat::F32 && nfmt != QuantFormat::F16 && nfmt != QuantFormat::BF16) {
+                return refused("pascal mixer: Mamba norm WeightPlan format must be F32/F16/BF16");
+            }
+            const bool flat_ok = (p.norm.rows == 1 && p.norm.cols == inner) ||
+                                 (p.norm.cols == 1 && p.norm.rows == inner);
+            if (!flat_ok) {
+                return stage_err("mixer", "Mamba norm WeightPlan must be [1 x inner_size] or [inner_size x 1]");
+            }
+            r = validate_weight(device, p.norm, nfmt, p.norm.rows, p.norm.cols, "ssm norm weight", "mixer");
+            if (!r.ok()) return r;
+        }
+        const int64_t need_state =
+            ((static_cast<int64_t>(s.conv_width) - 1) * conv_dim + s.n_head * s.head_dim * state) * 4;
+        if (p.state_bytes == 0) {
+            p.state_bytes = need_state;
+        } else if (p.state_bytes < need_state) {
+            return stage_err("mixer", "state_bytes too small (need " + std::to_string(need_state) + ")");
+        }
+        // Mamba-2 never clamps dt at a time_step_min floor (Cascade 3 has ~19% of dt below 0.001).
+        p.flags |= kMixerFlagNoDtClamp;
+        return {};
+    }
     if (s.kind != MixerKind::Gdn) {
-        return refused("pascal mixer: only MixerKind::Gdn is implemented (got a different mixer kind)");
+        return refused("pascal mixer: only MixerKind::Gdn and MixerKind::Mamba are implemented (got a different "
+                       "mixer kind)");
     }
     if (s.n_embd <= 0 || s.head_dim <= 0 || s.n_head <= 0) {
         return stage_err("mixer", "shape n_embd/n_head/head_dim not populated");
@@ -259,6 +403,20 @@ Result prepare_mixer(Device& device, MixerPlan& p) {
     r = validate_weight(device, p.out, p.out.device_fmt != QuantFormat::Unknown ? p.out.device_fmt : p.out.source_fmt,
                         s.n_embd, static_cast<int64_t>(h_v) * head_dim, "out weight", "mixer");
     if (!r.ok()) return r;
+    if (p.norm.data != nullptr) {
+        const QuantFormat nfmt = p.norm.device_fmt != QuantFormat::Unknown ? p.norm.device_fmt : p.norm.source_fmt;
+        if (nfmt != QuantFormat::F32 && nfmt != QuantFormat::F16 && nfmt != QuantFormat::BF16) {
+            return refused("pascal mixer: norm WeightPlan format must be F32/F16/BF16 (got " +
+                           std::string(quant_format_name(nfmt)) + ")");
+        }
+        const bool flat_ok = (p.norm.rows == 1 && p.norm.cols == head_dim) ||
+                             (p.norm.cols == 1 && p.norm.rows == head_dim);
+        if (!flat_ok) {
+            return stage_err("mixer", "norm WeightPlan must be [1 x head_dim] or [head_dim x 1]");
+        }
+        r = validate_weight(device, p.norm, nfmt, p.norm.rows, p.norm.cols, "norm weight", "mixer");
+        if (!r.ok()) return r;
+    }
     const int64_t state_floats = static_cast<int64_t>(3) * channels + static_cast<int64_t>(head_dim) * h_v * head_dim;
     if (p.state_bytes > 0 && p.state_bytes < state_floats * 4) {
         return stage_err("mixer", "state_bytes too small (need " + std::to_string(state_floats * 4) + ")");

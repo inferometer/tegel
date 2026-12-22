@@ -14,6 +14,7 @@
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/common/codec/codec.hpp"
 
+#include "../mamba_test_common.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <memory>
 
 using namespace basalt::backend;
+namespace mamba_test = basalt::backend::arch::mamba_test;
 using namespace basalt::backend::arch::ampere;
 
 namespace {
@@ -1265,6 +1267,522 @@ void test_cpu_expert() {
     }
 }
 
+
+// ---- ungated ReLU2 experts/shared expert, selection-only router scale, and ExpertTier/CPU spill host tests --------
+void test_ungated_relu2_and_tier() {
+    check(basalt::backend::arch::ampere::amp_activation_ungated(ActivationKind::ReLU2, 3.0f, 0.0f) == 9.0f,
+          "ungated ReLU2(3)=9");
+    check(basalt::backend::arch::ampere::amp_activation_ungated(ActivationKind::ReLU2, -2.0f, 0.0f) == 0.0f,
+          "ungated ReLU2(-2)=0");
+    check(basalt::backend::arch::ampere::amp_activation_ungated(ActivationKind::ReLU2, 5.0f, 2.0f) == 4.0f,
+          "ungated ReLU2 clamp applies to up");
+    check(near(basalt::backend::arch::ampere::amp_activation_ungated(ActivationKind::Identity, 1.5f, 0.0f), 1.5f),
+          "ungated Identity");
+    check(basalt::backend::arch::ampere::amp_activation_ungated_supported(ActivationKind::ReLU2) &&
+              basalt::backend::arch::ampere::amp_activation_ungated_supported(ActivationKind::GELU) &&
+              basalt::backend::arch::ampere::amp_activation_ungated_supported(ActivationKind::Identity) &&
+              !basalt::backend::arch::ampere::amp_activation_ungated_supported(ActivationKind::SwiGLU),
+          "ungated activation support set");
+    check(near(basalt::backend::arch::ampere::amp_activation(ActivationKind::ReLU2, 2.0f, 3.0f, 0.0f), 12.0f),
+          "gated ReLU2 relu(G)^2*up unchanged");
+
+    // Selection-only bias with sigmoid gate + normalize=false + routed_scale (Python-derived values).
+    {
+        float lg[4] = {0.1f, -0.2f, 0.4f, 0.0f};
+        float bi[4] = {0.05f, 0.5f, -0.1f, 0.2f};
+        float work[4];
+        int32_t ids[2];
+        float w[2];
+        uint32_t st = kRouterStatusDegenerate;
+        bool ok = basalt::backend::arch::ampere::amp_route_topk(lg, 4, 2, RouterScore::Sigmoid, false, 2.5f, 0.0f, work, ids, w, bi,
+                                         kRouteBiasSelectionOnly, &st);
+        check(ok && st == kRouterStatusOk && ids[0] == 1 && ids[1] == 3,
+              "selection-only sigmoid normalize=false ids");
+        check(near(w[0], 1.1254150067f, 1e-5f) && near(w[1], 1.25f, 1e-5f),
+              "selection-only sigmoid normalize=false weights scale only (unbiased)");
+    }
+
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm86);
+    std::unique_ptr<Device> dev;
+    Result dr = create_device(basalt::backend::arch::ampere::make_backend(), caps, dev);
+    check(dr.ok() && dev != nullptr, "device for ungated/mamba/tier host tests");
+    if (dev == nullptr) return;
+
+    // Gated MoE baseline helper views.
+    auto make_moe = [&](bool ungated) {
+        MoePlan m;
+        m.n_embd = 4;
+        m.n_ff = 4;
+        m.n_expert = 2;
+        m.top_k = 1;
+        m.router.n_embd = 4;
+        m.router.n_expert = 2;
+        m.router.top_k = 1;
+        m.router.router = fake_weight(2, 4);
+        m.router.ops = &dev->ops().router;
+        m.experts.n_embd = 4;
+        m.experts.n_ff = 4;
+        m.experts.n_expert = 2;
+        m.experts.top_k = 1;
+        if (ungated) {
+            m.experts.up = DummyView::make(4, 4, QuantFormat::F32);
+            m.experts.gated = false;
+            m.gated = false;
+            m.act = ActivationKind::ReLU2;
+        } else {
+            m.experts.gate_up = DummyView::make(8, 4, QuantFormat::F32);
+            m.experts.gate_up_fmt = QuantFormat::F32;
+            m.experts.gate_up_expert_stride = 8 * 16;
+        }
+        m.experts.down = DummyView::make(4, 4, QuantFormat::F32);
+        m.experts.down_fmt = QuantFormat::F32;
+        m.experts.down_expert_stride = 4 * 16;
+        m.experts.flags = basalt::backend::arch::ampere::kExpertLayerFlagDeviceResident;
+        m.ops = &dev->ops().moe;
+        return m;
+    };
+
+    // Ungated routed experts + ungated shared expert (ReLU2) prepare path.
+    {
+        MoePlan m = make_moe(true);
+        m.has_shared = true;
+        m.shared.gated = false;
+        m.shared.act = ActivationKind::ReLU2;
+        m.shared.up = fake_weight(8, 4);
+        m.shared.down = fake_weight(4, 8);
+        StagePlan sp;
+        sp.moe = &m;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.ok(), "ungated MoE + ungated ReLU2 shared expert prepare ok");
+        check(!m.gated && !m.experts.gated && !m.shared.gated && m.act == ActivationKind::ReLU2 &&
+                  m.shared.gate.data == nullptr,
+              "ungated flags synchronized");
+        check((m.backend_tag & basalt::backend::arch::ampere::kMoePlanPrepared) != 0, "ungated moe prepared tag");
+    }
+    // MoePlan.gated=false alone selects ungated; relu2 legacy flag selects ReLU2 when act default.
+    {
+        MoePlan m = make_moe(true);
+        m.experts.gated = true;  // left at default true, only MoePlan.gated=false
+        m.gated = false;
+        m.act = ActivationKind::SwiGLU;
+        m.relu2 = true;
+        StagePlan sp;
+        sp.moe = &m;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.ok() && m.act == ActivationKind::ReLU2 && !m.gated && !m.experts.gated,
+              "MoePlan.gated=false + relu2 flag selects ungated ReLU2");
+    }
+    // Mixed-type layouts: gated fused with different down format; ungated up F32 + down Q8_0.
+    {
+        MoePlan g = make_moe(false);
+        g.experts.down = DummyView::make(4, 4, QuantFormat::Q8_0);
+        g.experts.down_fmt = QuantFormat::Q8_0;
+        g.has_shared = true;
+        g.shared.gated = false;
+        g.shared.act = ActivationKind::ReLU2;
+        g.shared.up = fake_weight(8, 4);
+        g.shared.down = fake_weight(4, 8, QuantFormat::Q8_0);
+        StagePlan sp;
+        sp.moe = &g;
+        check(prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{}).ok(),
+              "gated F32 gate_up + Q8_0 down + ungated mixed-format shared prepare");
+        MoePlan u = make_moe(true);
+        u.experts.up = DummyView::make(4, 4, QuantFormat::Q8_0);
+        u.experts.down = DummyView::make(4, 4, QuantFormat::F32);
+        StagePlan spu;
+        spu.moe = &u;
+        check(prepare_stage_plan(*dev, spu, CapturePolicy{}, Stream{}).ok(),
+              "ungated mixed-type up Q8_0 + down F32 prepare");
+    }
+    // Refusals: ungated with gate blob, ungated SwiGLU, ungated missing up, ungated shared with gate/SwiGLU.
+    {
+        MoePlan m = make_moe(true);
+        m.experts.gate = DummyView::make(4, 4, QuantFormat::F32);
+        StagePlan sp;
+        sp.moe = &m;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(!r.ok() && r.message.find("ungated") != std::string::npos, "ungated with gate refused");
+        MoePlan s = make_moe(true);
+        s.act = ActivationKind::SwiGLU;
+        s.gated = false;
+        s.experts.gated = false;
+        StagePlan sps;
+        sps.moe = &s;
+        Result rs = prepare_stage_plan(*dev, sps, CapturePolicy{}, Stream{});
+        check(rs.status == Status::Refused, "ungated SwiGLU refused");
+        MoePlan u = make_moe(true);
+        u.experts.up = WeightView{};
+        StagePlan spu;
+        spu.moe = &u;
+        check(!prepare_stage_plan(*dev, spu, CapturePolicy{}, Stream{}).ok(), "ungated missing up refused");
+        MoePlan sh = make_moe(false);
+        sh.has_shared = true;
+        sh.shared.gated = false;
+        sh.shared.act = ActivationKind::ReLU2;
+        sh.shared.gate = fake_weight(8, 4);
+        sh.shared.up = fake_weight(8, 4);
+        sh.shared.down = fake_weight(4, 8);
+        StagePlan spsh;
+        spsh.moe = &sh;
+        check(!prepare_stage_plan(*dev, spsh, CapturePolicy{}, Stream{}).ok(),
+              "ungated shared expert with gate refused");
+        sh.shared.gate = WeightPlan{};
+        sh.shared.act = ActivationKind::SwiGLU;
+        check(!prepare_stage_plan(*dev, spsh, CapturePolicy{}, Stream{}).ok(),
+              "ungated shared SwiGLU refused");
+    }
+    // Ungated FfnPlan (dense MLP role): prepare accepts up+down ReLU2, refuses default SwiGLU without gate.
+    {
+        FfnPlan f;
+        f.n_embd = 4;
+        f.n_ff = 4;
+        f.up = fake_weight(4, 4);
+        f.down = fake_weight(4, 4);
+        f.act = ActivationKind::ReLU2;
+        f.ops = &dev->ops().ffn;
+        StagePlan sp;
+        sp.ffn = &f;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.ok() && f.backend_tag == 2, "ungated FfnPlan ReLU2 prepare ok");
+        FfnPlan bad = f;
+        bad.act = ActivationKind::SwiGLU;
+        bad.backend_tag = 0;
+        StagePlan spb;
+        spb.ffn = &bad;
+        check(!prepare_stage_plan(*dev, spb, CapturePolicy{}, Stream{}).ok(),
+              "FfnPlan missing gate with SwiGLU refused");
+    }
+
+    // Host-backed experts: prepare must not upload/require device residency, and release must leave host pointers.
+    auto host_view = [](int64_t rows, int64_t cols) {
+        static float host_blob[1024];
+        WeightView v;
+        v.data = host_blob;
+        v.fmt = QuantFormat::F32;
+        v.rows = rows;
+        v.cols = cols;
+        v.row_bytes = basalt::backend::arch::ampere::amp_format_row_bytes(QuantFormat::F32, cols);
+        return v;
+    };
+    {
+        MoePlan hm = make_moe(true);
+        hm.experts.up = host_view(4, 4);
+        hm.experts.down = host_view(4, 4);
+        hm.experts.flags = kExpertLayerFlagHostBacked;
+        StagePlan sp;
+        sp.moe = &hm;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.ok(), "host-backed ungated MoE prepare ok without CUDA upload");
+        check((hm.backend_tag & basalt::backend::arch::ampere::kMoePlanPrepared) != 0 &&
+                  (hm.backend_tag & basalt::backend::arch::ampere::kMoePlanHostBacked) != 0,
+              "host-backed plan marked prepared+host-backed");
+        check((hm.experts.flags & basalt::backend::arch::ampere::kExpertLayerFlagDeviceResident) == 0,
+              "host-backed plan not marked device-resident");
+        check((hm.backend_tag & basalt::backend::arch::ampere::kMoePlanUploaded) == 0, "host-backed plan not marked uploaded");
+        check(hm.experts.up.data == host_view(4, 4).data && hm.experts.down.data == host_view(4, 4).data,
+              "host-backed expert pointers preserved");
+    }
+    // Plan-level ExpertTier hooks with run_missed skip upload; prepare_layer/run_missed callbacks wired.
+    {
+        static bool prep_called = false;
+        static bool miss_called = false;
+        ExpertTierHooks hooks;
+        hooks.prepare_layer = [](void*, const ExpertLayerView&, Stream) -> Result {
+            prep_called = true;
+            return {};
+        };
+        hooks.run_missed = [](void*, const ExpertLayerView&, const float*, float*, int, const int32_t*, const float*,
+                              int, Stream) -> Result {
+            miss_called = true;
+            return {};
+        };
+        MoePlan tm = make_moe(false);
+        tm.experts.gate_up = host_view(8, 4);
+        tm.experts.down = host_view(4, 4);
+        tm.experts.flags = 0;
+        tm.tier = &hooks;
+        StagePlan sp;
+        sp.moe = &tm;
+        Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+        check(r.ok() && (tm.backend_tag & basalt::backend::arch::ampere::kMoePlanHostBacked) != 0 &&
+                  (tm.experts.flags & basalt::backend::arch::ampere::kExpertLayerFlagDeviceResident) == 0,
+              "plan-level tier run_missed skips expert upload");
+        check(!prep_called && !miss_called, "tier hooks are only called at MoE run time, not prepare");
+    }
+    // Gated split host-backed layout (gate + up + down in host memory).
+    {
+        MoePlan hm = make_moe(false);
+        hm.experts.gate_up = WeightView{};
+        hm.experts.gate = host_view(4, 4);
+        hm.experts.up = host_view(4, 4);
+        hm.experts.down = host_view(4, 4);
+        hm.experts.gated = true;
+        hm.experts.flags = kExpertLayerFlagHostBacked;
+        StagePlan sp;
+        sp.moe = &hm;
+        check(prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{}).ok(),
+              "gated split host-backed MoE prepare ok");
+    }
+
+    // Mixed per-expert type tables: uniform accepted for host-backed, non-uniform refused clearly.
+    {
+        static const uint32_t uniform_types[2] = {20, 20};
+        static const uint32_t mixed_types[2] = {20, 8};
+        MoePlan hm = make_moe(true);
+        hm.experts.up = host_view(4, 4);
+        hm.experts.down = host_view(4, 4);
+        hm.experts.flags = kExpertLayerFlagHostBacked;
+        hm.experts.per_expert_gate_up_type = uniform_types;
+        hm.experts.per_expert_down_type = uniform_types;
+        StagePlan sp;
+        sp.moe = &hm;
+        check(prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{}).ok(),
+              "host-backed uniform per-expert type tables accepted");
+        MoePlan hm2 = hm;
+        hm2.backend_tag = 0;
+        hm2.experts.per_expert_down_type = mixed_types;
+        StagePlan sp2;
+        sp2.moe = &hm2;
+        Result mr = prepare_stage_plan(*dev, sp2, CapturePolicy{}, Stream{});
+        check(!mr.ok() && mr.message.find("mixed quant type") != std::string::npos,
+              "non-uniform per-expert type tables refused clearly");
+    }
+
+    // CPU expert op: ungated ReLU2 up/down and gated split; refusals for invalid ungated layouts.
+    CpuBridge bridge;
+    check(CpuBridge::open(*dev, bridge).ok() && bridge.available(), "cpu bridge opens for ungated test");
+    {
+        const float up[4] = {1.0f, 2.0f, 0.0f, 1.0f};      // [n_ff=2][n_embd=2]
+        const float down[4] = {1.0f, 0.0f, 1.0f, 1.0f};    // [n_embd=2][n_ff=2]
+        const float gate[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        float x[2] = {1.0f, 2.0f};
+        float out[2] = {0.0f, 0.0f};
+        int32_t ids[1] = {0};
+        float weights[1] = {1.0f};
+        CpuExpertPlan cp;
+        cp.n_embd = 2;
+        cp.n_ff = 2;
+        cp.n_expert = 1;
+        cp.gate_up_fmt = QuantFormat::F32;
+        cp.down_fmt = QuantFormat::F32;
+        cp.up_weights = up;
+        cp.down_weights = down;
+        cp.gated = false;
+        cp.flags = static_cast<uint32_t>(ActivationKind::ReLU2);
+        CpuExpertArgs ca;
+        ca.plan = &cp;
+        ca.x = x;
+        ca.out = out;
+        ca.rows = 1;
+        ca.ids = ids;
+        ca.weights = weights;
+        ca.top_k = 1;
+        ca.n_threads = 1;
+        Result rr = bridge.decode(ca);
+        check(rr.ok(), "cpu expert ungated ReLU2 decode ok");
+        check(near(out[0], 25.0f, 1e-4f) && near(out[1], 29.0f, 1e-4f),
+              "cpu expert ungated ReLU2 values (relu(up x)^2 down)");
+
+        // Gated split (gate_weights + up_weights) ReLU2: h = relu(gate x)^2 * (up x)
+        CpuExpertPlan gp = cp;
+        gp.gated = true;
+        gp.gate_weights = gate;
+        gp.up_weights = up;
+        out[0] = out[1] = 0.0f;
+        ca.plan = &gp;
+        check(bridge.decode(ca).ok(), "cpu expert gated split decode ok");
+        check(near(out[0], 5.0f, 1e-4f) && near(out[1], 13.0f, 1e-4f),
+              "cpu expert gated split ReLU2 values");
+
+        // Refusals: ungated SwiGLU (flags=0), ungated with gate_up, ungated missing up.
+        CpuExpertPlan bad = cp;
+        bad.flags = 0;
+        ca.plan = &bad;
+        check(bridge.decode(ca).status == Status::Refused, "cpu expert ungated SwiGLU refused");
+        bad = cp;
+        bad.gate_up_weights = up;
+        ca.plan = &bad;
+        check(bridge.decode(ca).status == Status::Error, "cpu expert ungated with gate_up refused");
+        bad = cp;
+        bad.up_weights = nullptr;
+        ca.plan = &bad;
+        check(bridge.decode(ca).status == Status::Error, "cpu expert ungated missing up refused");
+    }
+}
+
+void test_mamba_mixer() {
+    DeviceCaps caps = caps_for(cuda::CudaArch::Sm86);
+    std::unique_ptr<Device> dev;
+    Result dr = create_device(basalt::backend::arch::ampere::make_backend(), caps, dev);
+    check(dr.ok() && dev != nullptr, "device for mamba mixer test");
+    if (dev == nullptr) return;
+
+    auto dummy_f = []() { return reinterpret_cast<const float*>(static_cast<uintptr_t>(0x5000)); };
+    auto make_mamba = [&]() {
+        MixerPlan m;
+        m.shape.kind = MixerKind::Mamba;
+        m.shape.n_embd = 4;
+        m.shape.n_head = 2;
+        m.shape.head_dim = 2;
+        m.shape.inner_size = 4;
+        m.shape.group_count = 2;
+        m.shape.state_size = 4;
+        m.shape.conv_width = 4;
+        m.shape.time_step_rank = 2;
+        m.shape.gated = true;
+        m.qkv = fake_weight(26, 4);
+        m.conv = fake_weight(20, 4);
+        m.out = fake_weight(4, 4);
+        m.dt_bias = dummy_f();
+        m.ssm_a = dummy_f();
+        m.ssm_d = dummy_f();
+        m.ssm_norm = dummy_f();
+        m.conv_bias = dummy_f();
+        m.norm_eps = 1e-5f;
+        m.ops = &dev->ops().mixer;
+        return m;
+    };
+
+    MixerPlan m = make_mamba();
+    StagePlan sp;
+    sp.mixer = &m;
+    Result r = prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{});
+    check(r.ok(), "Mamba-2 mixer prepare ok");
+    check(m.state_bytes == ((3 * 20) + (2 * 2 * 4)) * 4, "Mamba state_bytes exact (304)");
+    check(m.backend_tag == 20, "Mamba backend_tag conv_dim=20");
+    check((m.flags & kMixerFlagNoDtClamp) != 0, "Mamba sets kMixerFlagNoDtClamp");
+    check(mixer_scratch_bytes(m, 3) == 1024, "Mamba scratch bytes exact (1024 at rows=3)");
+    check(mixer_scratch_bytes(m, 1) == 768, "Mamba scratch bytes exact (768 at rows=1)");
+
+    // Cascade-3 geometry (n_embd 2688, H 64, P 64, inner 4096, G 8, N 128, K 4, dt width 64).
+    {
+        MixerPlan c;
+        c.shape.kind = MixerKind::Mamba;
+        c.shape.n_embd = 2688;
+        c.shape.n_head = 64;
+        c.shape.head_dim = 64;
+        c.shape.inner_size = 4096;
+        c.shape.group_count = 8;
+        c.shape.state_size = 128;
+        c.shape.conv_width = 4;
+        c.shape.time_step_rank = 64;
+        c.qkv = fake_weight(10304, 2688);
+        c.conv = fake_weight(6144, 4);
+        c.out = fake_weight(2688, 4096);
+        c.dt_bias = dummy_f();
+        c.ssm_a = dummy_f();
+        c.ssm_d = dummy_f();
+        c.ssm_norm = dummy_f();
+        c.conv_bias = dummy_f();
+        c.norm_eps = 1e-5f;
+        c.ops = &dev->ops().mixer;
+        StagePlan spc;
+        spc.mixer = &c;
+        Result cr = prepare_stage_plan(*dev, spc, CapturePolicy{RunMode::Captured, true}, Stream{});
+        check(cr.ok(), "Mamba Cascade-3 shape prepare ok (in_proj 10304, conv 6144x4, out 2688x4096)");
+        check(c.state_bytes == ((3 * 6144) + (64 * 64 * 128)) * 4, "Cascade-3 Mamba state_bytes = 2,170,880");
+        check(c.backend_tag == 6144 && (c.flags & kMixerFlagNoDtClamp) != 0,
+              "Cascade-3 Mamba conv_dim tag + no-dt-clamp flag");
+        check(dev->ops().mixer.info.available && dev->ops().mixer.info.capturable,
+              "mixer OpInfo available+capturable for capture metadata");
+    }
+    // Norm WeightPlan fallback (ssm_norm null, F32 flat [inner x 1]).
+    {
+        MixerPlan mn = make_mamba();
+        mn.ssm_norm = nullptr;
+        mn.norm = fake_weight(4, 1, QuantFormat::F32);
+        StagePlan spn;
+        spn.mixer = &mn;
+        check(prepare_stage_plan(*dev, spn, CapturePolicy{}, Stream{}).ok(),
+              "Mamba norm WeightPlan F32 fallback prepare ok");
+    }
+    // Refusals / validation (all before any kernel launch).
+    {
+        auto bad_check = [&](const char* what, void (*mut)(MixerPlan&)) {
+            MixerPlan b = make_mamba();
+            mut(b);
+            StagePlan bs;
+            bs.mixer = &b;
+            check(!prepare_stage_plan(*dev, bs, CapturePolicy{}, Stream{}).ok(), what);
+        };
+        bad_check("Mamba time_step_rank != n_head refused", [](MixerPlan& b) { b.shape.time_step_rank = 1; });
+        bad_check("Mamba group_count not dividing n_head refused", [](MixerPlan& b) { b.shape.group_count = 3; });
+        bad_check("Mamba state_size > 256 refused", [](MixerPlan& b) { b.shape.state_size = 300; });
+        bad_check("Mamba conv_width 0 refused", [](MixerPlan& b) { b.shape.conv_width = 0; });
+        bad_check("Mamba conv_width > 8 refused", [](MixerPlan& b) { b.shape.conv_width = 9; });
+        bad_check("Mamba norm_eps <= 0 refused", [](MixerPlan& b) { b.norm_eps = 0.0f; });
+        bad_check("Mamba missing ssm_a refused", [](MixerPlan& b) { b.ssm_a = nullptr; });
+        bad_check("Mamba unknown plan flags refused", [](MixerPlan& b) { b.flags = 1u << 10; });
+        bad_check("Mamba wrong qkv rows refused", [](MixerPlan& b) { b.qkv = fake_weight(25, 4); });
+        bad_check("Mamba missing norm refused", [](MixerPlan& b) { b.ssm_norm = nullptr; });
+        MixerPlan lin;
+        lin.shape.kind = MixerKind::LinearAttention;
+        lin.shape.n_embd = 4;
+        lin.shape.n_head = 2;
+        lin.shape.head_dim = 2;
+        lin.ops = &dev->ops().mixer;
+        StagePlan spl;
+        spl.mixer = &lin;
+        Result lr = prepare_stage_plan(*dev, spl, CapturePolicy{}, Stream{});
+        check(lr.status == Status::Refused &&
+                  lr.message.find("only MixerKind::Gdn and MixerKind::Mamba") != std::string::npos,
+              "unsupported mixer kind refused with updated message");
+    }
+    // Step/chunk dispatch reaches the Mamba argument builder (pre-launch refusal on missing scratch/state).
+    {
+        static float dummy_io[64];
+        MixerArgs ma;
+        ma.x = dummy_io;
+        ma.out = dummy_io;
+        ma.rows = 1;
+        MixerPlan sm = make_mamba();
+        StagePlan sps;
+        sps.mixer = &sm;
+        check(prepare_stage_plan(*dev, sps, CapturePolicy{}, Stream{}).ok(), "mamba plan for dispatch test");
+        sm.state = reinterpret_cast<void*>(static_cast<uintptr_t>(0x6000));
+        ma.scratch.data = nullptr;
+        ma.scratch.bytes = 0;
+        Result sr = dev->ops().mixer.step(*dev, sm, ma);
+        check(!sr.ok() && sr.message.find("scratch too small (need 768") != std::string::npos,
+              "mamba step dispatch hits Mamba scratch check before launch");
+        ma.scratch.data = dummy_io;
+        ma.scratch.bytes = 4096;
+        sm.state = nullptr;
+        sm.state_bytes = 0;  // prepare set 304; zero -> build sees p.state null and state_bytes 0 < need
+        Result st = dev->ops().mixer.chunk(*dev, sm, ma);
+        check(st.status == Status::Refused && st.message.find("state buffer missing or smaller than 304") !=
+                                                   std::string::npos,
+              "mamba chunk dispatch refuses missing state");
+    }
+    // dt clamp regression: softplus(-10) ~4.54e-5 must not be clamped to 0.001; tiny steps preserved.
+    {
+        const float dt = basalt::backend::arch::ampere::amp_mamba2_dt(-10.0f, 0.0f);
+        check(dt > 0.0f && dt < 0.001f && near(dt, mamba_test::kExpectedDtHead0Row0, 1e-7f),
+              "mamba dt softplus(-10) not clamped (4.54e-5)");
+        const float dt_tiny = basalt::backend::arch::ampere::amp_mamba2_dt(-20.0f, 0.0f);
+        check(dt_tiny > 0.0f && dt_tiny < 1e-6f && dt_tiny < dt,
+              "mamba dt softplus(-20) ~2e-9 preserved (no time_step_min clamp)");
+        const float dt_bias = basalt::backend::arch::ampere::amp_mamba2_dt(-10.0f, 0.25f);
+        check(near(dt_bias, std::log1p(std::exp(-9.75f)), 1e-6f), "mamba dt adds dt_bias before softplus");
+    }
+    // Scalar host reference using the backend's dt/step helpers vs independently generated Python oracle.
+    {
+        auto res = mamba_test::reference_forward(basalt::backend::arch::ampere::amp_mamba2_dt, basalt::backend::arch::ampere::amp_mamba2_step);
+        float max_out = 0.0f, max_y = 0.0f, max_hist = 0.0f, max_state = 0.0f;
+        for (int i = 0; i < mamba_test::kRows * mamba_test::kEmbd; ++i)
+            max_out = std::fmax(max_out, std::fabs(res.out[i] - mamba_test::kFixtureExpectedOut[i]));
+        for (int i = 0; i < mamba_test::kRows * mamba_test::kInner; ++i)
+            max_y = std::fmax(max_y, std::fabs(res.y[i] - mamba_test::kFixtureExpectedY[i]));
+        for (int i = 0; i < (mamba_test::kConvWidth - 1) * mamba_test::kConvDim; ++i)
+            max_hist = std::fmax(max_hist, std::fabs(res.hist[i] - mamba_test::kFixtureExpectedHist[i]));
+        for (int i = 0; i < mamba_test::kHeads * mamba_test::kHeadDim * mamba_test::kState; ++i)
+            max_state = std::fmax(max_state, std::fabs(res.state[i] - mamba_test::kFixtureExpectedState[i]));
+        check(max_out < 1e-3f, "mamba reference output matches Python oracle (conv+scan+gated norm+out)");
+        check(max_y < 1e-3f, "mamba reference scan y matches Python oracle");
+        check(max_hist < 1e-3f, "mamba reference conv history matches Python oracle");
+        check(max_state < 1e-3f, "mamba reference scan state matches Python oracle");
+    }
+}
 }  // namespace
 
 int main() {
@@ -1278,6 +1796,8 @@ int main() {
     test_scratch_helpers_and_early_refusals();
     test_quant_math();
     test_cpu_expert();
+    test_ungated_relu2_and_tier();
+    test_mamba_mixer();
     if (fails == 0) {
         std::printf("PASS: ampere host tests\n");
         return 0;

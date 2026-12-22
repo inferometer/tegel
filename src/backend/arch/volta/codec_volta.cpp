@@ -400,6 +400,25 @@ Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
                            "use a uniform-format pack");
         }
     }
+    if (layer.gated) {
+        if (layer.gate_up.data == nullptr && (layer.gate.data == nullptr || layer.up.data == nullptr)) {
+            return error("volta MoE plan: gated layer needs fused gate_up or both split gate/up expert blobs");
+        }
+    } else {
+        if (layer.gate_up.data != nullptr || layer.gate.data != nullptr) {
+            return error("volta MoE plan: ungated layer must not carry gate/gate_up expert blobs");
+        }
+        if (layer.up.data == nullptr) return error("volta MoE plan: ungated layer missing up expert blob");
+    }
+    if (layer.down.data == nullptr) return error("volta MoE plan: missing down expert blob");
+    // Host-backed expert memory or a plan-level tier with run_missed: keep the blobs in host memory (no upload, no
+    // VRAM requirement). The MoE stage delegates them to ExpertTierHooks or the default CPU expert fallback.
+    const bool host_backed = (layer.flags & kExpertLayerFlagHostBacked) != 0 ||
+                             (plan.tier != nullptr && plan.tier->run_missed != nullptr);
+    if (host_backed) {
+        plan.backend_tag |= kMoePlanPrepared | kMoePlanHostBacked;
+        return {};
+    }
     VoltaDeviceState* st = device_state(device);
     // Fused gate_up blob is [2*n_ff][n_embd] per expert; split gate/up [n_ff][n_embd]; down [n_embd][n_ff].
     Result r = upload_expert_blob(device, st, layer.gate_up, layer.n_expert, 2 * layer.n_ff, layer.n_embd,
@@ -408,20 +427,24 @@ Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     if (layer.gate_up_expert_stride <= 0 && layer.gate_up.data != nullptr) {
         layer.gate_up_expert_stride = layer.gate_up.row_bytes * 2 * layer.n_ff;
     }
-    r = upload_expert_blob(device, st, layer.gate, layer.n_expert, layer.n_ff, layer.n_embd, 0, "gate");
+    r = upload_expert_blob(device, st, layer.gate, layer.n_expert, layer.n_ff, layer.n_embd,
+                           layer.gate_expert_stride, "gate");
     if (!r.ok()) return r;
-    r = upload_expert_blob(device, st, layer.up, layer.n_expert, layer.n_ff, layer.n_embd, 0, "up");
+    if (layer.gate_expert_stride <= 0 && layer.gate.data != nullptr) {
+        layer.gate_expert_stride = layer.gate.row_bytes * layer.n_ff;
+    }
+    r = upload_expert_blob(device, st, layer.up, layer.n_expert, layer.n_ff, layer.n_embd,
+                           layer.up_expert_stride, "up");
     if (!r.ok()) return r;
+    if (layer.up_expert_stride <= 0 && layer.up.data != nullptr) {
+        layer.up_expert_stride = layer.up.row_bytes * layer.n_ff;
+    }
     r = upload_expert_blob(device, st, layer.down, layer.n_expert, layer.n_embd, layer.n_ff,
                            layer.down_expert_stride, "down");
     if (!r.ok()) return r;
     if (layer.down_expert_stride <= 0 && layer.down.data != nullptr) {
         layer.down_expert_stride = layer.down.row_bytes * layer.n_embd;
     }
-    if (layer.gate_up.data == nullptr && (layer.gate.data == nullptr || layer.up.data == nullptr)) {
-        return error("volta MoE plan: need fused gate_up or both split gate/up expert blobs");
-    }
-    if (layer.down.data == nullptr) return error("volta MoE plan: missing down expert blob");
     layer.flags |= kExpertLayerFlagDeviceResident;
     plan.backend_tag |= kMoePlanPrepared;
     return {};
