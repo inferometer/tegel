@@ -20,10 +20,21 @@
 //     plus ln 64);
 //   * optional relative bias applies to the recent window only (donor semantics); attention sink and output gate
 //     are supported.
-// Restrictions (enforced by validate_config/validate_rows/validate_query and ZhaCache): one GPU, one session/slot
-// owner, no speculative/verify rows (spec 0), heads 1..8, context 1024..1048576, rows 1..8192 per call. Prompts
-// longer than max_rows require caller-side chunking into sequential attend calls of <= kMaxRows rows (aligned to the
-// same position run); see docs/oldgpu/ZHA.md.
+// Restrictions (enforced by validate_config/validate_rows/validate_query/validate_positions and ZhaCache): one GPU,
+// one session/slot owner, no speculative/verify rows (spec 0), heads 1..8, context 1024..1048576, rows 1..8192 per
+// call. Prompts longer than max_rows require caller-side chunking into sequential attend calls of <= kMaxRows rows
+// (aligned to the same position run). Safety rules added after round-4 audit:
+//   * one CUDA stream per cache: the first rebuild/attend fixes the stream handle; a different stream returns an
+//     explicit error (shared staging buffer is single-stream); concurrent same-stream calls are serialized by an
+//     internal mutex so one call's four kernels enqueue contiguously;
+//   * active CUDA device must match the cache's allocation device in bind/rebuild/attend (release temporarily
+//     switches to the allocation device to synchronize and free);
+//   * device positions are read back and validated as a contiguous causal run in 0..context-1 before any kernel
+//     launch (this synchronizes the stream; CUDA graph capture of ZHA calls is therefore unsupported);
+//   * each bound ZhaLayer carries an owner_generation; attend through ZhaCache or ZhaOps refuses foreign, modified,
+//     unowned or stale (post-release) layers;
+//   * release synchronizes the allocation device before freeing leaves/scratch and reports CUDA errors.
+// See docs/oldgpu/ZHA.md.
 #pragma once
 
 #include "basalt/backend/ext.hpp"
@@ -144,6 +155,8 @@ enum class ZhaCap : uint32_t {
     SupportsRelativeBias = 1u << 13,///< recent-window relative bias table support
     SupportsSink = 1u << 14,        ///< attention sink support
     SupportsGate = 1u << 15,        ///< sigmoid output gate support
+    Portable = 1u << 16,            ///< runtime probe: mapped host memory + UVA supported on this card, so ZHA can run;
+                                    ///< never set by base_caps() and never claimed on unsupported cards/devices
 };
 
 constexpr uint32_t zha_cap_bit(ZhaCap c) { return static_cast<uint32_t>(c); }
@@ -163,8 +176,10 @@ struct ZhaCaps {
     constexpr bool has(ZhaCap c) const { return (flags & zha_cap_bit(c)) != 0; }
 };
 
-/// Static capability/restriction descriptor for the compiled implementation (Available/MappedHostSupported are set
-/// only by the runtime probe in ZhaOps::caps / ZhaCache::init).
+/// Static capability/restriction descriptor for the compiled implementation. Truthfulness: base_caps() only reports
+/// compiled implementation/restriction flags; Available, MappedHostSupported and Portable are runtime-only and are
+/// set by ZhaOps::caps/ZhaCache::init only after probing cudaDevAttrCanMapHostMemory and
+/// cudaDevAttrUnifiedAddressing on the target device (never claimed on an unsupported card or missing device).
 inline constexpr ZhaCaps base_caps() {
     ZhaCaps c;
     c.flags = zha_cap_bit(ZhaCap::Implementation) | zha_cap_bit(ZhaCap::OptIn) | zha_cap_bit(ZhaCap::Lossy) |
@@ -201,6 +216,10 @@ struct ZhaLayer {
     int summary_stride = 0;           ///< summary_step(heads) * kChunk bytes between chunk summaries
     int heads = 0;                    ///< KV heads
     bool ink = false;
+    // Ownership metadata appended (source-compatible default; bind populates it). ZhaCache::attend and ZhaOps::attend
+    // compare every layer field + generation against an active cache's bound layer record; zero/stale/foreign
+    // generations are refused (including layers kept after ZhaCache::release()).
+    uint64_t owner_generation = 0;    ///< ZhaCache init generation that bound this layer (0 = unowned)
 };
 
 struct ZhaQuery {
@@ -271,6 +290,9 @@ public:
     int64_t context() const;
     uint64_t leaf_bytes() const;
     uint64_t scratch_bytes() const;
+    /// Cached capability descriptor from init (includes Available/MappedHostSupported/Portable when active; base
+    /// capabilities without runtime claims when not initialized/released).
+    ZhaCaps capabilities() const;
     uint8_t* leaf_host();
     const uint8_t* leaf_host() const;
     uint8_t* leaf_device();
@@ -295,7 +317,11 @@ Result validate_bind(int heads, const void* ks, const void* vs, int summary_step
 /// Validates rebuild positions in 0..context.
 Result validate_rebuild(int64_t positions, int64_t context);
 /// Validates a layer/query pair for one attend call (rows 1..8192, geometry, pointers, query head divisibility,
-/// rel/table pairing, gate stride). Does not inspect device memory.
+/// rel/table pairing, gate stride). Does not inspect device memory or ownership metadata.
 Result validate_query(const ZhaLayer& layer, const ZhaQuery& query, int rows);
+/// Validates host-visible device positions readback: rows 1..8192, every position in 0..context-1 and exactly
+/// consecutive pos[r] == pos[0] + r (so staged/refined leaf and summary ranges stay in bounds). attend reads the
+/// device positions through this function before launching any kernel.
+Result validate_positions(const int32_t* positions, int rows, int64_t context);
 
 }  // namespace basalt::backend::zha

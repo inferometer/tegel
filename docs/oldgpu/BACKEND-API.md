@@ -75,10 +75,17 @@ no GPU kernels. Model adapter pack-section detection and arm-list population are
   It ships mapped pinned INT8 leaves (Inkling `ink=true` row `heads*144`, Muse `ink=false` row
   `round_up(heads*132,16)`), summary step formulas, `attend`/`rebuild` kernels compiled for all
   old-GPU profile arches, explicit `Result` errors (rows 1..8192, config/bind/query checks) and
-  capability flags (opt-in lossy, single GPU/session/slot, spec 0, caller prompt chunking). Host
-  test `backend_zha_test` and GPU test `inferrum_zha_gpu_test` exist; details, exact memory/PCIe
-  formulas, validation results and Z2-Z6 remaining work are in [ZHA.md](ZHA.md). Model adapters
-  are not wired yet; no generic codec/attention path accepts `--kv zha` today.
+  capability flags (opt-in lossy, single GPU/session/slot, spec 0, caller prompt chunking, plus
+  runtime-only `Portable`/`Available`/`MappedHostSupported` set only when mapped host+UVA are
+  supported on the probed card; `base_caps()` never claims them). Safety rules: active CUDA device
+  must match the allocation device; one stream per cache (second stream explicitly refused,
+  concurrent same-stream calls serialized); device `pos` readback validates bounds/contiguity
+  before launch (stream-synchronizing; graph capture unsupported); `ZhaLayer::owner_generation`
+  makes `ZhaOps::attend` refuse stale/foreign/modified layers after release; `release()`
+  synchronizes the allocation device before freeing. Host test `backend_zha_test` and GPU test
+  `inferrum_zha_gpu_test` exist; details, exact memory/PCIe formulas, validation results, API
+  additions and Z2-Z6 remaining work are in [ZHA.md](ZHA.md). Model adapters are not wired yet; no
+  generic codec/attention path accepts `--kv zha` today.
 
 ## Tests
 

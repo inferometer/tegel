@@ -60,17 +60,35 @@ r = cache.release();
 `q_heads` (positive multiple of `layer.heads`), `scale`, FP32 `out` or uint16 BF16 `bf16`, optional
 recent-only `rel[rows][q_heads][16]` + `table[16][1024]`, `sink[rows][q_heads]`, output `gate`
 with row stride `ld >= q_heads*128`. `pos` must be a consecutive causal run starting at `pos[0]`
-with `pos[r] = pos[0] + r` (donor graph-replay contract).
+with `pos[r] = pos[0] + r`; `attend` reads the device positions back to host and validates every
+position in `0..context-1`, contiguity and `pos[0]+rows <= context` before launching any kernel
+(`validate_positions`, explicit `Result` error on violation). This readback synchronizes the stream,
+so ZHA calls are **not CUDA-graph-capturable** in this revision (donor graph replay is documented as
+unsupported rather than silently risking out-of-range leaf/summary reads).
+
+Public API additions from the round-4 safety pass (source-compatible with existing callers;
+`ZhaOps` v1 function-pointer layout/version is unchanged): `ZhaCap::Portable`,
+`ZhaLayer::owner_generation` (appended, default 0; populated by `bind`), `ZhaCache::capabilities()`
+and `validate_positions()`. `ZhaOps::attend`/`ZhaCache::attend` now require a layer produced by
+`bind` on an active cache (foreign, modified, unowned or post-release layers are refused), so
+manually constructed layers are no longer accepted by the extension attend path.
 
 ### Capability flags and restrictions
 
-`base_caps()` is static; `ZhaOps::caps(device_index, out)` probes mapped host/UVA
-(`cudaDevAttrCanMapHostMemory` + `cudaDevAttrUnifiedAddressing`) and sets `Available` +
-`MappedHostSupported` only when usable. `init` repeats the probe and returns `Refused` clearly if
-mapped pinned host memory is unavailable.
+`base_caps()` is static and reports only compiled implementation/restriction flags; it never sets
+`Available`, `MappedHostSupported` or `Portable`. `ZhaOps::caps(device_index, out)` probes
+`cudaDevAttrCanMapHostMemory` + `cudaDevAttrUnifiedAddressing` on the target device (returns Error
+on an invalid/missing device; returns Ok with the flags unset when attributes are unsupported) and
+advertises `Available` + `MappedHostSupported` + `Portable` **only** when both are usable on that
+card. `ZhaCaps::Portable` is therefore a runtime mapped-host/UVA capability, not a blanket claim
+that every card is supported; `Implementation` means the kernels are compiled in, and callers
+still select the card through the old-GPU backend/profile whose fatbin carries that architecture. `init` repeats the
+probe, stores the runtime caps, and returns `Refused` clearly if mapped pinned host memory/UVA is
+unavailable; `ZhaCache::capabilities()` returns the probed caps while active and `base_caps()` (no
+runtime claims) otherwise.
 
 Flags (`ZhaCap`): `Implementation`, `OptIn`, `Lossy`, `MappedHostRequired`,
-`MappedHostSupported`, `Available`, `SingleGpu`, `SingleSession`, `SingleSlot`,
+`MappedHostSupported`, `Available`, `Portable`, `SingleGpu`, `SingleSession`, `SingleSlot`,
 `RequiresSpecZero`, `SupportsRebuild`, `CallerPromptChunking`, `SupportsBf16Output`,
 `SupportsRelativeBias`, `SupportsSink`, `SupportsGate`.
 
@@ -79,14 +97,35 @@ Enforced restrictions:
 - **Explicit opt-in, lossy**: only for dense causal GQA `head_dim=128`, KV heads `1..8`, two
   hardcoded native INT8 layouts (Inkling `ink=true`, Muse `ink=false`).
 - **Single GPU / one session / one slot owner / spec 0** (no drafting, verify windows, tree masks,
-  batch windows or multi-session sharing; `Cache` owns one host region and one bind per layer).
+  batch windows or multi-session sharing; `ZhaCache` owns one host region and one bind per layer).
+- **Active-device binding**: `init` records the current CUDA device that owns the leaves/scratch;
+  `bind`, `rebuild` and `attend` (including `ZhaOps::attend`) require the current device to match
+  and return an explicit `"active CUDA device X differs from cache allocation device Y"` error
+  otherwise. `release()` temporarily switches to the allocation device to synchronize/free and
+  restores the caller's active device.
+- **Single stream per cache**: the first `rebuild`/`attend` fixes the stream handle; a later call
+  with any different stream handle returns an explicit `"single-stream restriction"` error because
+  the staging buffer and per-layer tail rings/tags are shared. Concurrent calls on the same stream
+  are serialized by a per-cache mutex so each call's four kernels enqueue contiguously; no two
+  streams can corrupt the shared staging. Real multi-stream support requires per-stream staging and
+  is not implemented.
 - **Context** `1024..1048576`; **rows per attend call** `1..8192`. `rows <= 0 || rows > 8192`
   returns `Status::Error` with a chunking message instead of the donor throw.
+- **Device-position validation**: every attend call reads back `pos[rows]` (D2H) and validates
+  `0 <= pos[r] < context`, exact contiguity `pos[r] == pos[0] + r`, and
+  `pos[0] + rows <= context` before any kernel; this bounds staged leaf rows, far-refinement rows,
+  completed chunk summaries and ring slots. Out-of-range/non-contiguous positions return explicit
+  errors without launching kernels.
+- **Ownership generation**: `bind` stamps the layer with the cache's unique init generation;
+  `ZhaCache::attend` and `ZhaOps::attend` verify the generation and every layer field against an
+  active cache's bound record. After `release()` (or re-init with a new generation) old layers are
+  refused with an explicit error instead of dereferencing freed leaves/scratch.
 - **Caller-side prompt chunking**: prompts/prefill longer than 8192 rows must be issued as
   sequential `attend` calls of at most 8192 rows over the same consecutive positions (`remember`
   and `summarize` carry state across calls; splitting on 64-row boundaries is recommended). Not
-  automatic inside `attend` because `pos` is a device pointer (graph replay). The GPU test checks
-  two 64-row calls equal one 128-row batch.
+  automatic inside `attend` because `pos` is a device pointer; the caller chunks rows and passes
+  each chunk's consecutive position run. The GPU test checks two 64-row calls equal one 128-row
+  batch.
 - **`summary_step_bytes == zha::summary_step(heads)`** and `ks`/`vs` each point to a per-layer
   summary array of at least `summary_array_bytes(heads, context)` bytes (`step*context`); `ks != vs`.
   This intentionally fixes a donor wiring trap: Ada `museglimmer/session.cpp` passes the pooled
@@ -98,9 +137,16 @@ Enforced restrictions:
   not reserve OS/vision/expert memory. Leaves are allocated for the full configured context at
   `init` and are left uninitialized for the model to fill.
 
-`init` failure cleans up its allocations; `release()` frees leaves/scratch and allows a new `init`;
+`init` failure cleans up its allocations; `release()` synchronizes the allocation device
+(`cudaDeviceSynchronize`, with the active device temporarily switched if needed) before freeing
+leaves/scratch and returns any synchronization/free error (if the synchronize fails the cache stays
+active and allocated so no in-flight kernel can use freed memory). `release()` marks the cache
+inactive/unregisters its generation, allows a new `init`, and does not race with `attend`/`bind`/
+`rebuild`/`ops->attend` thanks to the per-cache mutex + generation registry; `init`/re-init or the
+destructor must not be called concurrently with other `ZhaCache` methods on the same object.
 `ZhaCache` is non-copyable. Invalid layer/query/config calls return `Result` errors naming the
-reason; `rebuild(positions)` requires `0 <= positions <= context`.
+reason; `rebuild(positions)` requires `0 <= positions <= context`. After `release()`,
+`initialized()`/`capabilities()` and leaf/scratch accessors report uninitialized/`base_caps()`/null.
 
 ## Algorithm (donor-identical)
 
@@ -222,9 +268,10 @@ or model speed measurement has been made.
 ## Validation performed (synthetic implementation checks only)
 
 Host test `backend_zha_test` covers formulas/sizes (including exact numbers above), all config/bind/
-query/rows/rebuild restrictions, capability flags, row encode/decode layouts, FP16 summary
-rounding, and a host double-precision simulation of summary rebuild after restore (stale summaries
-overwritten from leaves reproduce identical reference output).
+query/rows/rebuild/position-bounds-and-contiguity restrictions, capability flags (including
+`base_caps()` never claiming runtime `Portable`/`Available`), row encode/decode layouts, FP16
+summary rounding, and a host double-precision simulation of summary rebuild after restore (stale
+summaries overwritten from leaves reproduce identical reference output).
 
 GPU test `inferrum_zha_gpu_test` (skip code 77 without GPU) runs:
 
@@ -236,7 +283,13 @@ GPU test `inferrum_zha_gpu_test` (skip code 77 without GPU) runs:
   compared to the host double reference (FP32 tolerance `5e-4`; BF16 relative `2e-2`);
 - extension table caps/lifecycle, `extension_entry` lookup, explicit error checks (invalid
   config, duplicate/beyond-layer bind, mismatched summary_step, rows 0/8193, rebuild bounds) and
-  re-init after release.
+  re-init after release;
+- round-4 safety checks: runtime `Portable`/`Available`/`MappedHostSupported` only on supported
+  cards and invalid-device `caps` refusal, modified/foreign/unowned layer refusal, stale layers
+  refused after release and re-init, out-of-range/non-contiguous device positions refused before
+  launch, single-stream enforcement (second stream `attend`/`rebuild` refused), release while
+  kernels are in flight synchronizes and frees safely, and on the dual-visible 3070+2070S run the
+  active-device mismatch checks for bind/rebuild/attend plus device-restoring release.
 
 Compiled legacy (CUDA 12.9, `sm_60;61;70;72;75;80;86`) and modern (CUDA 13, `sm_75;80;86`);
 verified ELF cubins with `cuobjdump --list-elf`. Run on 2026-12-22:
@@ -245,32 +298,46 @@ verified ELF cubins with `cuobjdump --list-elf`. Run on 2026-12-22:
   pass with identical synthetic worst absolute errors: constant Muse `5.9008798e-08`, constant
   Inkling `5.9612969e-08`, random Muse `8.346446e-05` (bf16 max_rel `0.003773`, max_abs
   `0.2487` on values of order 10+), random Inkling `0.00025570365`; replay/chunk diffs `0`.
-  These are implementation checks, not model quality or speed numbers.
+  These are implementation checks, not model quality or speed numbers. Re-run after the round-4
+  safety changes on the same three cards (legacy) plus modern 3070: all PASS, including the new
+  safety/lifecycle/device-mismatch checks (dual-visible 3070+2070S run passed the active-device
+  mismatch branch).
 
 ## Limitations / known gaps
 
 - Not wired into any model adapter, CLI flag or pack loader (`--kv zha` still not accepted by
-  generic paths); `V`/`K` leaf population, layer dispatch (global vs window layers), prompt/decode
+  generic paths); K/V leaf population, layer dispatch (global vs window layers), prompt/decode
   callers, summary KV-pool allocation, memory planning and restore hooks are Z2/Z3 work.
-- Single GPU/session/slot, `spec 0`, no batch/tree masks; no capture/replay test (kernels take
-  device `pos` and are stream-ordered, but graph capture is unverified).
+- Single GPU/session/slot, `spec 0`, no batch/tree masks. Single stream per cache: multi-stream
+  staging/ring buffers are not implemented (a second stream handle is rejected, not queued).
+- Device positions are read back and stream-synchronized on every attend for range/contiguity
+  safety, so CUDA graph capture/replay of ZHA calls is unsupported (and each attend incurs a host
+  sync; no speed claim).
+- `ZhaCache` requires the active CUDA device to stay on the allocation device for bind/rebuild/
+  attend; release temporarily switches to the allocation device and restores the caller's device.
+  Re-init/destructor are not concurrent with other `ZhaCache` methods; concurrent `ops->attend`
+  and stale-layer checks are generation-guarded.
+- `ZhaLayer::owner_generation` is appended; `ZhaOps::attend` refuses manually constructed or
+  unbound layers (only layers from `bind` on an active cache are accepted). `ZhaOps` v1 signature
+  is unchanged.
 - Hardcoded two native INT8 layouts/head_dim 128; no Qwen35 head_dim 256 / MLA / FP8 support.
 - Approximate/lossy; no quality (KLD/PPL/needle/task) or speed/PCIe measurements; relative bias
   applies only to recent rows (`pos-i < 1024`), selected chunk scoring ignores bias, non-selected
   summaries use mean K/V with ln(64) weight.
 - Pinned leaf memory is allocated for the full context at init and is caller-budgeted; host
-  mapped memory/uva required (refused cleanly if unavailable). Leaves are uninitialized after
-  `init`.
+  mapped memory/UVA required (refused cleanly if unavailable; `Portable` is runtime-probed).
+  Leaves are uninitialized after `init`.
 - Summary arrays must be per-layer contiguous with exact `summary_step(heads)`; pooled adapters
   must pass the right base/stride (see donor Muse mismatch note above).
-- `ZhaCache` is non-copyable/non-movable and owns one host/device allocation set; no concurrent
-  calls on the same slot/layer without external synchronization.
+- `ZhaCache` is non-copyable/non-movable and owns one host/device allocation set; no sharing
+  across entries.
 
 ## Remaining Z1-Z6 work
 
 - **Z1 (remaining)**: model-side registration of `zha::ops()` via `extension_entry`/arch registry
   when an adapter exists; keep capability/refusal reporting through doctor/model plan; capture
-  validation; optional automatic prompt chunk splitting helper if a device-pos mode is not needed.
+  validation; optional automatic prompt chunk splitting helper; graph-capture-compatible position
+  validation design if capture becomes a requirement (current host readback synchronizes).
 - **Z2 Inkling2 integration**: add `zha` as experimental/lossy `kv_formats`, enforce `--spec 0`,
   `--max-running 1`, single GPU/session, context/row limits; allocate host pinned leaves and
   per-layer summary arrays in the KV pool/memory plan; route global layers (Inkling `ink=true`,
