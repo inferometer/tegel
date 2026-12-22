@@ -109,6 +109,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
 #if defined(BASALT_INFERRUM_OLDGPU)
         {
             using QF = basalt::backend::QuantFormat;
+            // Register the model-owned Phase 1 extension tables once at loader start (idempotent; the gate still
+            // refuses before execution until the old-GPU Qwen4 forward loop is wired).
+            const basalt::backend::Result reg = backend_ext::register_extensions();
+            if (!reg.ok()) {
+                basalt::log::error("basalt generate", "old-GPU Qwen4 extension registration failed: %s",
+                                   reg.message.c_str());
+                return 2;
+            }
             oldgpu::PackSurvey survey;
             survey.geo.n_layers = gm.n_layers;
             survey.geo.n_embd = gm.n_embd;

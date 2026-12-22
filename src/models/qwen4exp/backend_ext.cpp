@@ -1,15 +1,16 @@
 // src/models/qwen4exp/backend_ext.cpp - Qwen4 old-GPU extension table metadata, required-op mask and registration.
 //
-// The extension ABI is include/basalt/models/qwen4exp/backend_ext.hpp.  No backend implements Qwen4 ops yet, so
-// kOps is all-null and register_extensions() refuses with NotImplemented instead of advertising an empty table
-// (the planner's diagnostics then say "no qwen4exp extension v1 registered" and name every missing op).  Once
-// archived backends implement ops in this table, registration goes through their ext_<arch> registries exactly as
-// src/models/qwen35/backend_ext.cpp does.
+// The extension ABI is include/basalt/models/qwen4exp/backend_ext.hpp.  In old-GPU builds the table is the Phase 1
+// portable CUDA implementation in backend_ext_kernels.cu (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/
+// gdn_chunk/ple_block/shared_expert_gated; the four QSA ops stay null until Phase 2) and registration goes through
+// the arch ext_<arch> registries exactly as src/models/qwen35/backend_ext.cpp does.  Upstream builds have no
+// old-GPU backends and keep an empty table so nothing can be registered there.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "basalt/backend/ext.hpp"
 
 #if defined(BASALT_INFERRUM_OLDGPU)
+#include "backend_ext_internal.hpp"
 #if defined(BASALT_INFERRUM_PROFILE_LEGACY)
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/pascal/ext_pascal.hpp"
@@ -27,11 +28,35 @@
 namespace basalt::models::qwen4exp::backend_ext {
 namespace {
 
-// All function pointers stay null until a backend implements them (see the header's Ops comments).  The table
-// itself is process-lifetime static data so registration never holds a dangling pointer.
-const Ops kOps{};
+// In old-GPU builds the table is the portable CUDA Phase 1 implementation (backend_ext_kernels.cu); upstream builds
+// have no old-GPU backends and keep an empty table so nothing can be registered there.
+#if defined(BASALT_INFERRUM_OLDGPU)
+const Ops& kOps() { return cuda::phase1_ops(); }
+#else
+const Ops& empty_ops() {
+    static const Ops kEmpty{};
+    return kEmpty;
+}
+#endif
 
 }  // namespace
+
+bool linear_format_supported(backend::QuantFormat fmt) {
+    switch (fmt) {
+        case backend::QuantFormat::F32:
+        case backend::QuantFormat::F16:
+        case backend::QuantFormat::BF16:
+        case backend::QuantFormat::Q8_0:
+        case backend::QuantFormat::Q4_K:
+        case backend::QuantFormat::Q5_K:
+        case backend::QuantFormat::Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+const char* linear_supported_formats() { return "F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K"; }
 
 const char* op_name(OpBit bit) {
     switch (bit) {
@@ -98,12 +123,12 @@ uint32_t required_ops(const Geometry& geometry) {
 
 backend::Result register_extensions() {
 #if defined(BASALT_INFERRUM_OLDGPU)
-    if (implemented_ops(&kOps) == 0) {
+    const Ops& ops = kOps();
+    if (implemented_ops(&ops) == 0) {
         return backend::not_implemented(
-            "qwen4exp old-GPU extension v1 has no implemented ops yet (table is all-null; refusing to register "
-            "an unusable extension; see include/basalt/models/qwen4exp/backend_ext.hpp)");
+            "qwen4exp old-GPU extension v1 has no implemented ops yet (refusing to register an unusable table)");
     }
-    const backend::ExtensionEntry entries[] = {{"qwen4exp", kVersion, &kOps}};
+    const backend::ExtensionEntry entries[] = {{"qwen4exp", kVersion, &ops}};
     constexpr std::size_t n = sizeof(entries) / sizeof(entries[0]);
     backend::Result first;
     auto keep = [&](const backend::Result& r) {
@@ -122,6 +147,12 @@ backend::Result register_extensions() {
 #endif
 }
 
-const Ops* extension_ops() { return &kOps; }
+const Ops* extension_ops() {
+#if defined(BASALT_INFERRUM_OLDGPU)
+    return &kOps();
+#else
+    return &empty_ops();
+#endif
+}
 
 }  // namespace basalt::models::qwen4exp::backend_ext

@@ -329,6 +329,17 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                     add_refusal(card, "qwen4exp backend extension v1 is missing ops: " + names);
                 }
             }
+            // Extension linear format contract: the Phase 1 decoder only consumes these formats (the backend
+            // codec may advertise more; refuse here instead of failing at the first projection).
+            auto check_ext_linear = [&](QuantFormat f, const char* what) {
+                if (f == QuantFormat::Unknown || backend_ext::linear_format_supported(f)) return;
+                add_refusal(card, std::string("dense weight format ") + backend::quant_format_name(f) + " for " +
+                                      what + " is not supported by the Qwen4 extension linear decoder (supported: " +
+                                      backend_ext::linear_supported_formats() + ")");
+            };
+            for (QuantFormat f : pack.dense_formats) check_ext_linear(f, "dense section weights");
+            check_ext_linear(pack.hc_fmt, "hyper-connection weights (hc_fmt)");
+            for (QuantFormat f : pack.gguf_formats) check_ext_linear(f, "gguf dense projections (gguf_formats)");
             // Generic T0 stages.
             check_generic_stages(survey, pack.geo.has_experts(), card);
             // Weight formats.
