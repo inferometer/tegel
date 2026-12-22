@@ -193,8 +193,14 @@ Result prepare_moe(Device& device, MoePlan& p) {
         if (p.relu2) p.act = ActivationKind::ReLU2;
         else if (p.gelu) p.act = ActivationKind::GELU;
     }
-    // Either MoePlan.gated or ExpertLayerView.gated set false selects ungated experts (up+down); synchronise both.
-    const bool ungated = !p.gated || !p.experts.gated;
+    // Either gated flag false selects ungated experts (up+down). Also infer ungated when no gate/gate_up blob is
+    // present, up+down are populated and the activation is an ungated-capable kind (ReLU2/GELU/...); legacy gated
+    // plans always carry a gate blob or default SwiGLU and still refuse a missing gate. Synchronise both flags.
+    bool ungated = !p.gated || !p.experts.gated;
+    if (!ungated && p.experts.gate_up.data == nullptr && p.experts.gate.data == nullptr &&
+        p.experts.up.data != nullptr && tur_activation_ungated_supported(p.act)) {
+        ungated = true;
+    }
     p.gated = !ungated;
     p.experts.gated = !ungated;
     if (ungated && !tur_activation_ungated_supported(p.act)) {

@@ -1901,6 +1901,17 @@ void test_ungated_relu2_and_tier() {
         check(r.ok() && m.act == ActivationKind::ReLU2 && !m.gated && !m.experts.gated,
               "MoePlan.gated=false + relu2 flag selects ungated ReLU2");
     }
+    // Inferred ungated (all gated flags left default true): gate blobs absent + up/down + ungated activation.
+    {
+        MoePlan m = make_moe(true);
+        m.gated = true;
+        m.experts.gated = true;
+        m.act = ActivationKind::ReLU2;
+        StagePlan sp;
+        sp.moe = &m;
+        check(prepare_stage_plan(*dev, sp, CapturePolicy{}, Stream{}).ok() && !m.gated && !m.experts.gated,
+              "ungated inferred when gate blobs absent and activation is ReLU2");
+    }
     // Mixed-type layouts: gated fused with different down format; ungated up F32 + down Q8_0.
     {
         MoePlan g = make_moe(false);
