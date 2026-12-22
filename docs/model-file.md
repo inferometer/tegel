@@ -105,4 +105,5 @@ The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack).
 
 ## Muse Glimmer 1.5 pack
 
-[Muse Glimmer 1.5 pack](model-file/museglimmer.md).
+[Muse Glimmer 1.5 pack](model-file/museglimmer.md). From llama.cpp's GGUF, every tensor type kept as stored:
+[From a GGUF](model-file/museglimmer.md#from-a-gguf).

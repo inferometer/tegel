@@ -112,6 +112,15 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
 
+From a Muse Glimmer 1.5 30B GGUF (tools/convert/arch/museglimmer.py)
+  --gguf FILE        a GGUF with general.architecture `muse-glimmer` (e.g. GSQ-RCO IQ3_S; the text model only): every
+                     tensor keeps its type and bytes -- mixed K/IQ quantized projections and head stay in `gguf`,
+                     float norms and the BF16 token embedding also in `dense`/`dense.index` -- and the metadata is
+                     normalized to `museglimmer.*` with q_scale, output_multiplier, post_norm_epsilon, vocab_size and
+                     image/video token ids derived from the GGUF. --dry-run and --verify work. A DFlash GGUF (arch
+                     `dflash`, Q4_K/Q6_K/F32) and --mmproj/--drafter/--sections-from are refused: the DFlash drafter and
+                     vision tower are converted from Meta's NVFP4 release with --checkpoint [--drafter DIR]
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -271,6 +280,7 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    arch.check_args(a)
     if arch.name == "qwen35":
         # qwen35 packs carry every tensor in gguf/meta.tensors in the forms its loader reads (not the dense pool or
         # mtp/* sections); the rule renames and re-encodes the source tensors itself.
@@ -937,6 +947,10 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "dflash":
+        ap.error("a DFlash GGUF is Muse Glimmer 1.5's DFlash 2 drafter, not a standalone model pack: the engine's "
+                 "dflash.* loader reads Meta's NVFP4 assistant release (NVFP4_PLANES/BF16) attached with "
+                 "--checkpoint DIR --drafter DIR; the Q4_K/Q6_K/F32 GGUF drafter is not converted")
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

@@ -258,6 +258,23 @@ class PreTokenizer(unittest.TestCase):
         self.assertEqual(cfg2["pre"], "tekken")
         self.assertEqual(cfg2["pre_patterns"], T.MISTRAL5_PATTERNS)
 
+    def test_muse_glimmer_llama4_label_is_normalized_to_museglimmer(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "llama4",
+              "general.architecture": "muse-glimmer"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "museglimmer")
+        self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
+        self.assertIn("GPT4O", cfg["pre_pattern_source"])
+        tk = T.Tokenizer.from_metadata(md)
+        self.assertEqual(tk.pre, "museglimmer")
+        self.assertTrue(tk.ignore_merges)
+        for arch in ("muse_glimmer", "museglimmer"):
+            self.assertEqual(T.pre_name({**md, "general.architecture": arch}), "museglimmer")
+        self.assertEqual(T.pre_name({**md, "tokenizer.ggml.pre": "gpt-4o"}), "museglimmer")
+
     def test_ernie55_split(self):
         tk = self.make("ernie55")
         self.assertFalse(tk.ignore_merges)

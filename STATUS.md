@@ -62,3 +62,43 @@
   copied to `shogo@192.168.11.124:/tmp/inferrum_gpu_parity_test`, ran with `timeout 120`: `RESULT: PASS (cuda-pascal,
   cc 6.1, 363 checks)` — FFN decode rows=1 max_abs `3.73e-9`, prompt rows=8 `1.49e-8`, all 33 parity lines PASS,
   0 FAIL. Local RTX 3070 (`cuda-ampere`) and RTX 2070 SUPER (`cuda-turing`) both re-verified PASS 363 checks.
+
+## Muse Glimmer 1.5 30B GGUF conversion (`oldgpu/conv-muse`)
+
+- Added `tools/convert/arch/museglimmer.py`, registered for GGUF `muse-glimmer` (aliases `muse_glimmer`,
+  `museglimmer`). Text-only dense Muse Glimmer GGUF: every tensor keeps its GGUF bytes/type (`gguf` holds all 731
+  tensors in `meta.tensors`; the 314 float tensors — 313 F32 norms including `attn_q_norm`/`attn_k_norm`, BF16
+  `token_embd.weight` — are also copied byte for byte into `dense`/`dense.index`). Mixed per-layer K/IQ/Q types
+  (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS/Q2_0/Q2_K/Q3_K/Q4_K/Q8_0) are preserved exactly; no
+  dequantization/requantization. Metadata normalized `muse-glimmer.*` -> `museglimmer.*` and
+  `general.architecture` -> `museglimmer`; derived `output_multiplier` from `logit_scale`, `q_scale` from constant
+  `attn_q_norm.weight` (checked k norm all ones), `post_norm_epsilon` 1e-8, `vocab_size`, `image_token_id`/
+  `video_token_id` (`<|image|>`/`<|video|>`). Tokenizer pre `llama4` -> `museglimmer` (GPT4O split/ignore_merges),
+  chat template carried; Apache-2.0 text `tools/convert/apache-2.0.txt`; sampling defaults temp 1.0/top_p 0.95/
+  top_k 64. Refuses expert/vision/drafter tensors, standalone DFlash GGUF (arch `dflash`), `--drafter`/`--dflash2`/
+  `--dfly`/`--dspark`/`--mmproj`/`--sections-from`/`--mtp-*`, malformed geometry, quantized norms, bad q/k norms,
+  missing/extra/wrong-shape tensors. `Arch.check_args` hook added in `tools/convert/arch/__init__.py` and called by
+  `convert.py`; `gguf_writer.py` now knows Q2_K/Q3_K ids.
+- Tests: `tools/convert/test_convert_museglimmer.py` (17 tests: aliases, metadata/derived fields, license/sampling,
+  mixed types/bytes/dense pool, tokenizer sections, dry-run, verify + flipped byte, CLI verify, DFlash CLI refusal,
+  CLI option/tensor/metadata refusals); `tools/test_tokenizer.py` muse-glimmer alias test. Targeted suite
+  (`test_convert_museglimmer`, `test_convert`, `test_convert_nemotronh`, `test_convert_qwen35`,
+  `test_convert_qwen4exp_gguf`, `test_convert_requant`, `test_verify_pack`, `test_checkpoint_museglimmer*`,
+  `tools.test_tokenizer`, `tools.test_model_registry`, `tools.test_model_metadata`): 177 tests OK (4 skipped).
+- Real asset converted: dry-run 9 sections 15.052 GiB (dense 2.510 GiB, gguf 12.508 GiB, meta 9.5 MB, tokenizer ~11
+  MB); full conversion 27.4 s ->
+  `/mnt/models/inferrum-models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.basalt`
+  (16,161,830,640 bytes, 15.052 GiB); `--verify --workers 8` OK in 18 s: 9 sections sha256 ok, 731 tensors checked,
+  0 differ, 0 copied. Quant byte weights: IQ3_S 3.251 GiB, IQ3_XXS 2.435, Q3_K 1.506, IQ4_XS 0.972, Q2_K 0.514,
+  IQ2_S 0.512, IQ2_XS 0.267, Q8_0 0.175, IQ2_XXS 0.154, Q4_K 0.141, IQ1_M 0.033, IQ1_S 0.029, Q2_0 0.007, F32 0.005,
+  BF16 token embedding 2.505. Local DFlash GGUF refused with clear message (arch `dflash`, Q4_K/Q6_K/F32; engine
+  `dflash.*` reads NVFP4_PLANES/BF16 assistant release with target layers [1,13,25,37,49]).
+- Remaining runtime/loader gaps (model runtime/backends untouched): `src/models/museglimmer/` is still the NVFP4/STQ
+  release loader (`mat()` requires NVFP4_PLANES+F32 `.scale`, `norm()` BF16 centered norms/`1+w`, static MLP
+  `input_scale`, stacked `attn_qgkv`, ignores `attn_q_norm`/`attn_k_norm`); it refuses this truthful GGUF pack at
+  `MuseGlimmerModel::plan` on the first projection. No old-GPU `museglimmer` model path is migrated (old-GPU build
+  only stubs `stq_prompt_mxfp8`). Old-GPU codecs: Q8_0/I8 Native on dp4a profiles; Q2_0/K-quants/IQ4 Decode;
+  IQ1/IQ2/IQ3 Repack-to-Q8_0 on all old-card families (`8ea393e60`); Norm only F32/F16/BF16; Vision None;
+  NVFP4_PLANES None on Turing/Ampere (Repack on Volta/Pascal), so even the NVFP4 release path is not runnable on
+  RTX 3070/2070 SUPER old-GPU without a migrated model path. A future old-GPU museglimmer path must handle GGUF
+  conventions (folded `1+w` norms, synthesized q/k norm weights, no MLP input_scale, llama.cpp q/k NORM-rope layout).
