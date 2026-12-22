@@ -458,7 +458,7 @@ Result launch_gemm(void* stream, const GemmLaunchArgs& args);
 Result launch_rmsnorm(void* stream, const NormLaunchArgs& args);
 Result launch_activation(void* stream, const ActivationLaunchArgs& args);
 Result launch_gate_mul(void* stream, const float* attn, const float* gate, float* out, int rows, int n_head,
-                       int head_dim, int gate_stride);
+                       int head_dim, int gate_stride, const float* gate_bias);
 Result warm_kernels(Device& device);
 Result launch_zero(void* stream, void* ptr, int64_t bytes);
 Result launch_router(void* stream, const RouterLaunchArgs& args);

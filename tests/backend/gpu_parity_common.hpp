@@ -345,4 +345,184 @@ inline Vf q8_act_quant_ref(const Vf& X, int rows, int cols) {
 }
 
 
+inline double softplus_host(double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); }
+inline double sigmoid_host(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+inline double gelu_host(double x) { return 0.5 * x * (1.0 + std::erf(x * 0.70710678118654752440)); }
+
+inline double act_gated_host(ActivationKind act, double g, double u, float clamp, float gate_sc, float up_sc) {
+    if (gate_sc > 0.0f) g = gate_sc * std::tanh(g / gate_sc);
+    if (up_sc > 0.0f) u = up_sc * std::tanh(u / up_sc);
+    if (clamp > 0.0f) {
+        if (g > clamp) g = clamp;
+        if (u > clamp) u = clamp;
+        if (u < -clamp) u = -clamp;
+    }
+    switch (act) {
+        case ActivationKind::SwiGLU:
+        case ActivationKind::SiLU: return silu_d(g) * u;
+        case ActivationKind::GELU: return gelu_host(g) * u;
+        case ActivationKind::GELUApprox: {
+            const double c = 0.7978845608028654;
+            const double gg = 0.5 * g * (1.0 + std::tanh(c * (g + 0.044715 * g * g * g)));
+            return gg * u;
+        }
+        case ActivationKind::ReLU2: {
+            const double r = g > 0.0 ? g : 0.0;
+            return r * r * u;
+        }
+        case ActivationKind::Identity: return g * u;
+    }
+    return silu_d(g) * u;
+}
+
+inline double act_ungated_host(ActivationKind act, double u, float clamp) {
+    if (clamp > 0.0f) {
+        if (u > clamp) u = clamp;
+        if (u < -clamp) u = -clamp;
+    }
+    switch (act) {
+        case ActivationKind::ReLU2: return u > 0.0 ? u * u : 0.0;
+        case ActivationKind::GELU: return gelu_host(u);
+        case ActivationKind::GELUApprox: {
+            const double c = 0.7978845608028654;
+            return 0.5 * u * (1.0 + std::tanh(c * (u + 0.044715 * u * u * u)));
+        }
+        case ActivationKind::SiLU: return silu_d(u);
+        case ActivationKind::Identity: return u;
+        default: return 0.0;
+    }
+}
+
+struct MoeRefInputs {
+    int n_embd = 0, n_ff = 0, n_expert = 0, top_k = 0, rows = 0;
+    Vf routerW, x;
+    bool has_shared = true;
+    bool shared_gated = true;
+    Vf shared_gate, shared_up, shared_down;
+    bool gated = true;
+    bool expert_split = false;  // gated split gate+up instead of fused gate_up
+    Vf expert_gate_up;          // [n_expert][2*n_ff][n_embd] when gated && !split
+    Vf expert_gate;             // [n_expert][n_ff][n_embd] when gated && split
+    Vf expert_up;               // [n_expert][n_ff][n_embd] when ungated or split
+    Vf expert_down;             // [n_expert][n_embd][n_ff]
+    ActivationKind act = ActivationKind::SwiGLU;
+    float clamp = 0.0f;
+    float gate_softcap = 0.0f;
+    float up_softcap = 0.0f;
+    float shared_clamp = 0.0f;
+    RouterScore router_score = RouterScore::Softmax;
+    float router_softcap = 0.0f;
+    bool router_normalize = true;
+    float router_routed_scale = 1.0f;
+    bool has_router_bias = false;
+    Vf router_bias;
+};
+
+inline void moe_host_ref(const MoeRefInputs& in, Vf& out, std::vector<int32_t>& ids, Vf& weights) {
+    const Vf logits = matmul_ref(in.routerW, in.n_expert, in.n_embd, in.x, in.rows);
+    ids.assign(static_cast<size_t>(in.rows) * in.top_k, -1);
+    weights.assign(static_cast<size_t>(in.rows) * in.top_k, 0.0f);
+    out.assign(static_cast<size_t>(in.rows) * in.n_embd, 0.0f);
+    for (int r = 0; r < in.rows; ++r) {
+        std::vector<double> score(in.n_expert);
+        for (int e = 0; e < in.n_expert; ++e) {
+            double v = logits[static_cast<size_t>(r) * in.n_expert + e];
+            if (in.has_router_bias) v += in.router_bias[e];
+            if (in.router_softcap > 0.0f) v = in.router_softcap * std::tanh(v / in.router_softcap);
+            if (in.router_score == RouterScore::Softmax) {
+                score[e] = v;
+            } else if (in.router_score == RouterScore::Sigmoid) {
+                score[e] = sigmoid_host(v);
+            } else {
+                score[e] = std::sqrt(softplus_host(v));
+            }
+        }
+        if (in.router_score == RouterScore::Softmax) {
+            double mx = score[0];
+            for (int e = 1; e < in.n_expert; ++e) mx = std::fmax(mx, score[e]);
+            double sum = 0.0;
+            for (int e = 0; e < in.n_expert; ++e) {
+                score[e] = std::exp(score[e] - mx);
+                sum += score[e];
+            }
+            for (int e = 0; e < in.n_expert; ++e) score[e] /= sum;
+        }
+        std::vector<int> used;
+        double wsum = 0.0;
+        for (int k = 0; k < in.top_k; ++k) {
+            int best = -1;
+            for (int e = 0; e < in.n_expert; ++e) {
+                if (std::find(used.begin(), used.end(), e) != used.end()) continue;
+                if (best < 0 || score[e] > score[best]) best = e;
+            }
+            used.push_back(best);
+            ids[static_cast<size_t>(r) * in.top_k + k] = best;
+            weights[static_cast<size_t>(r) * in.top_k + k] = static_cast<float>(score[best] * in.router_routed_scale);
+            wsum += score[best];
+        }
+        if (in.router_normalize && wsum > 0.0)
+            for (int k = 0; k < in.top_k; ++k)
+                weights[static_cast<size_t>(r) * in.top_k + k] = static_cast<float>(
+                    score[used[static_cast<size_t>(k)]] / wsum * in.router_routed_scale);
+        const float* xr = in.x.data() + static_cast<size_t>(r) * in.n_embd;
+        auto run_ffn = [&](const float* gate, const float* up, const float* down, bool gated, ActivationKind act,
+                           float clamp, float gate_sc, float up_sc) {
+            Vf h(in.n_ff, 0.0f);
+            for (int f = 0; f < in.n_ff; ++f) {
+                double u = 0.0;
+                for (int j = 0; j < in.n_embd; ++j)
+                    u += static_cast<double>(up[static_cast<size_t>(f) * in.n_embd + j]) * xr[j];
+                if (gated) {
+                    double g = 0.0;
+                    for (int j = 0; j < in.n_embd; ++j)
+                        g += static_cast<double>(gate[static_cast<size_t>(f) * in.n_embd + j]) * xr[j];
+                    h[f] = static_cast<float>(act_gated_host(act, g, u, clamp, gate_sc, up_sc));
+                } else {
+                    if (up_sc > 0.0f) u = up_sc * std::tanh(u / up_sc);
+                    h[f] = static_cast<float>(act_ungated_host(act, u, clamp));
+                }
+            }
+            Vf y(in.n_embd, 0.0f);
+            for (int o = 0; o < in.n_embd; ++o) {
+                double acc = 0.0;
+                for (int f = 0; f < in.n_ff; ++f)
+                    acc += static_cast<double>(down[static_cast<size_t>(o) * in.n_ff + f]) * h[f];
+                y[o] = static_cast<float>(acc);
+            }
+            return y;
+        };
+        if (in.has_shared) {
+            Vf sh = run_ffn(in.shared_gate.data(), in.shared_up.data(), in.shared_down.data(), in.shared_gated,
+                            in.act, in.shared_clamp, 0.0f, 0.0f);
+            for (int o = 0; o < in.n_embd; ++o) out[static_cast<size_t>(r) * in.n_embd + o] += sh[o];
+        }
+        for (int k = 0; k < in.top_k; ++k) {
+            const int e = ids[static_cast<size_t>(r) * in.top_k + k];
+            const float w = weights[static_cast<size_t>(r) * in.top_k + k];
+            const float* up;
+            const float* gate = nullptr;
+            if (in.gated) {
+                if (in.expert_split) {
+                    const size_t stride = static_cast<size_t>(in.n_ff) * in.n_embd;
+                    gate = in.expert_gate.data() + static_cast<size_t>(e) * stride;
+                    up = in.expert_up.data() + static_cast<size_t>(e) * stride;
+                } else {
+                    const size_t stride = static_cast<size_t>(2 * in.n_ff) * in.n_embd;
+                    const float* blob = in.expert_gate_up.data() + static_cast<size_t>(e) * stride;
+                    gate = blob;
+                    up = blob + static_cast<size_t>(in.n_ff) * in.n_embd;
+                }
+            } else {
+                const size_t stride = static_cast<size_t>(in.n_ff) * in.n_embd;
+                up = in.expert_up.data() + static_cast<size_t>(e) * stride;
+            }
+            const float* down = in.expert_down.data() + static_cast<size_t>(e) * in.n_embd * in.n_ff;
+            Vf rv = run_ffn(gate, up, down, in.gated, in.act, in.clamp, in.gate_softcap, in.up_softcap);
+            for (int o = 0; o < in.n_embd; ++o)
+                out[static_cast<size_t>(r) * in.n_embd + o] += w * rv[o];
+        }
+    }
+}
+
+
 }  // namespace gp

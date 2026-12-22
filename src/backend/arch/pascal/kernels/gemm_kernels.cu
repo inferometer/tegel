@@ -101,17 +101,12 @@ __global__ void __launch_bounds__(128) gemm_generic_kernel(GemmDev g) {
     const float* xrow[4];
     for (int t = 0; t < 4; ++t) xrow[t] = g.x + (t < nvalid ? (t0 + t) : t0) * g.x_stride;
     float global_scale = 1.0f;
-    float row_scale = 1.0f;
-    if (g.scales != nullptr) {
-        if (g.row_scales_format)
-            row_scale = g.scales[o];
-        else
-            global_scale = g.scales[0];
-    }
+    if (g.scales != nullptr && !g.row_scales_format) global_scale = g.scales[0];
     if (g.element) {
         const int eb = g.block_bytes;
         for (int64_t j = lane; j < g.in_dim; j += 32) {
-            const float wv = decode_weight_elem(g.fmt, wrow + j * eb, 0) * row_scale;
+            // Per-row scales (I8/F8_E4M3) are applied once in store_epilogue.
+            const float wv = decode_weight_elem(g.fmt, wrow + j * eb, 0);
             const int nt = nvalid;
             for (int t = 0; t < nt; ++t) acc[t] += wv * xrow[t][j];
         }
@@ -303,7 +298,8 @@ __global__ void activation_kernel(const float* __restrict__ gate, const float* _
 }
 
 __global__ void gate_mul_kernel(const float* __restrict__ attn, const float* __restrict__ gate,
-                                float* __restrict__ out, int rows, int n_head, int head_dim, int gate_stride) {
+                                float* __restrict__ out, int rows, int n_head, int head_dim, int gate_stride,
+                                const float* __restrict__ gate_bias) {
     const int64_t total = static_cast<int64_t>(rows) * n_head * head_dim;
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
@@ -311,7 +307,8 @@ __global__ void gate_mul_kernel(const float* __restrict__ attn, const float* __r
     const int64_t t = i / head_dim;
     const int h = static_cast<int>(t % n_head);
     const int64_t r = t / n_head;
-    const float g = gate[r * gate_stride + static_cast<int64_t>(h) * 2 * head_dim + head_dim + d];
+    float g = gate[r * gate_stride + static_cast<int64_t>(h) * 2 * head_dim + head_dim + d];
+    if (gate_bias != nullptr) g += gate_bias[d];
     out[i] = attn[i] * (1.0f / (1.0f + expf(-g)));
 }
 
@@ -420,14 +417,14 @@ Result launch_activation(void* stream, const ActivationLaunchArgs& a) {
 }
 
 Result launch_gate_mul(void* stream, const float* attn, const float* gate, float* out, int rows, int n_head,
-                       int head_dim, int gate_stride) {
+                       int head_dim, int gate_stride, const float* gate_bias) {
     if (attn == nullptr || gate == nullptr || out == nullptr || rows <= 0 || n_head <= 0 || head_dim <= 0) {
         return error("pascal gate_mul: invalid args");
     }
     const int64_t total = static_cast<int64_t>(rows) * n_head * head_dim;
     const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
     gate_mul_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, gate, out, rows, n_head, head_dim,
-                                                                            gate_stride);
+                                                                            gate_stride, gate_bias);
     return check_launch(stream, "gate_mul");
 }
 

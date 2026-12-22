@@ -2,6 +2,7 @@
 #include "../volta.hpp"
 
 #include "vol_cvt.cuh"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -197,8 +198,12 @@ __device__ __forceinline__ float kv_load_elem(const uint8_t* base, const float* 
         case KvFormat::F16:
             return vol_fp16_to_f32(reinterpret_cast<const uint16_t*>(base)[off]);
         case KvFormat::INT8: {
-            const float sc = scales != nullptr ? scales[slot * static_cast<int64_t>(n_kv) + head] : 1.0f;
-            return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]) * sc;
+            if (scales == nullptr) return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]);
+            const int groups = head_dim / 64;
+            const uint8_t* sb = reinterpret_cast<const uint8_t*>(scales);
+            const int64_t so = ((slot * static_cast<int64_t>(n_kv) + head) * groups + (dim / 64)) * 2;
+            const uint16_t bits = static_cast<uint16_t>(sb[so] | (static_cast<uint16_t>(sb[so + 1]) << 8));
+            return static_cast<float>(reinterpret_cast<const int8_t*>(base)[off]) * vol_fp16_to_f32(bits);
         }
         default:
             return 0.0f;
@@ -206,7 +211,7 @@ __device__ __forceinline__ float kv_load_elem(const uint8_t* base, const float* 
     (void)scale_unused;
 }
 
-// One warp per (cell, kv_head): encode the head_dim values of one cell into the cache.
+// One warp per (cell, kv_head): encode the head_dim values of one cell into the cache (INT8 per-64 fp16 scales).
 __global__ void kv_encode_kernel(const float* __restrict__ src, KvCacheView kv, int64_t cells, bool is_key,
                                  int64_t logical0, int64_t row_stride_floats) {
     const int64_t cell = blockIdx.x;
@@ -217,22 +222,38 @@ __global__ void kv_encode_kernel(const float* __restrict__ src, KvCacheView kv, 
     const int64_t slot = kv_slot(kv, logical);
     KvCell c = kv_cell_for(kv, logical);
     uint8_t* base = static_cast<uint8_t*>(is_key ? c.k : c.v);
-    float* scales = const_cast<float*>(is_key ? c.ks : c.vs);
     const float* row = src + cell * row_stride_floats + static_cast<int64_t>(head) * kv.head_dim;
-    float smax = 0.0f;
     if (kv.format == KvFormat::INT8) {
-        for (int d = lane; d < kv.head_dim; d += 32) {
-            const float a = fabsf(row[d]);
-            if (a > smax) smax = a;
+        uint8_t* sc = reinterpret_cast<uint8_t*>(const_cast<float*>(is_key ? c.ks : c.vs));
+        const int groups = kv.head_dim / 64;
+        const int64_t cell_off = slot * static_cast<int64_t>(kv.n_kv) * kv.head_dim +
+                                 static_cast<int64_t>(head) * kv.head_dim;
+        for (int g = 0; g < groups; ++g) {
+            const int base_i = g * 64;
+            float mx = 0.0f;
+            for (int k = lane; k < 64; k += 32) {
+                const float a = fabsf(row[base_i + k]);
+                if (a > mx) mx = a;
+            }
+            mx = warp_max(mx);
+            const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+            if (lane == 0 && sc != nullptr) {
+                const uint16_t bits = basalt::kernels::f16_from_f32(scale);
+                const int64_t so = ((slot * static_cast<int64_t>(kv.n_kv) + head) * groups + g) * 2;
+                sc[so] = static_cast<uint8_t>(bits & 0xFFu);
+                sc[so + 1] = static_cast<uint8_t>(bits >> 8);
+            }
+            for (int k = lane; k < 64; k += 32) {
+                float q = roundf(row[base_i + k] / scale);
+                if (q > 127.0f) q = 127.0f;
+                if (q < -127.0f) q = -127.0f;
+                reinterpret_cast<int8_t*>(base)[cell_off + base_i + k] = static_cast<int8_t>(q);
+            }
         }
-        smax = warp_max(smax);
-    }
-    const float scale = (kv.format == KvFormat::INT8) ? (smax > 0.0f ? smax / 127.0f : 1.0f) : 1.0f;
-    if (lane == 0 && scales != nullptr && kv.format == KvFormat::INT8) {
-        scales[slot * static_cast<int64_t>(kv.n_kv) + head] = scale;
+        return;
     }
     for (int d = lane; d < kv.head_dim; d += 32) {
-        kv_store_elem(base, scales, slot, kv.n_kv, head, d, kv.head_dim, kv.format, row[d], true, scale);
+        kv_store_elem(base, nullptr, slot, kv.n_kv, head, d, kv.head_dim, kv.format, row[d], false, 1.0f);
     }
 }
 
@@ -365,6 +386,18 @@ Result launch_kv_encode(void* stream, const KvEncodeKernelArgs& a) {
     if (a.kv.format != KvFormat::F32 && a.kv.format != KvFormat::F16 && a.kv.format != KvFormat::INT8) {
         return refused("volta kv_encode: unsupported KV format");
     }
+    if (a.kv.format == KvFormat::INT8) {
+        if (a.kv.head_dim % 64 != 0) {
+            return refused("volta kv_encode: INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
+        }
+        if ((a.is_key ? a.kv.k_scales : a.kv.v_scales) == nullptr) {
+            return error("volta kv_encode: INT8 KV requires k_scales/v_scales buffers");
+        }
+        if (a.kv.far.from != INT64_MAX &&
+            (a.is_key ? a.kv.far.k_scales : a.kv.far.v_scales) == nullptr) {
+            return error("volta kv_encode: INT8 far KV requires far scale buffers");
+        }
+    }
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.cells), static_cast<unsigned>(a.kv.n_kv));
     const int64_t stride = a.cell_stride_floats > 0 ? a.cell_stride_floats
@@ -376,6 +409,9 @@ Result launch_kv_encode(void* stream, const KvEncodeKernelArgs& a) {
 Result launch_kv_decode(void* stream, const KvDecodeKernelArgs& a) {
     if (a.dst == nullptr || a.cells <= 0 || a.kv.n_kv <= 0 || a.kv.head_dim <= 0) {
         return error("volta kv_decode: invalid args");
+    }
+    if (a.kv.format == KvFormat::INT8 && a.kv.head_dim % 64 != 0) {
+        return refused("volta kv_decode: INT8 KV requires head_dim to be a multiple of 64 (per-64 scales)");
     }
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.cells), static_cast<unsigned>(a.kv.n_kv));

@@ -77,17 +77,12 @@ __global__ void __launch_bounds__(128) gemm_generic_kernel(GemmDev g) {
     const float* xrow[4];
     for (int t = 0; t < 4; ++t) xrow[t] = g.x + (t < nvalid ? (t0 + t) : t0) * g.x_stride;
     float global_scale = 1.0f;
-    float row_scale = 1.0f;
-    if (g.scales != nullptr) {
-        if (g.row_scales_format)
-            row_scale = g.scales[o];
-        else
-            global_scale = g.scales[0];
-    }
+    if (g.scales != nullptr && !g.row_scales_format) global_scale = g.scales[0];
     if (g.element) {
         const int eb = g.block_bytes;
         for (int64_t j = lane; j < g.in_dim; j += 32) {
-            const float wv = amp_decode_elem(g.fmt, wrow + j * eb, 0) * row_scale;
+            // Per-row scales (I8/F8_E4M3) are applied once in store_epilogue.
+            const float wv = amp_decode_elem(g.fmt, wrow + j * eb, 0);
             const int nt = nvalid;
             for (int t = 0; t < nt; ++t) acc[t] += wv * xrow[t][j];
         }
