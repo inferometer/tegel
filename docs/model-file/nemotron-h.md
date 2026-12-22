@@ -57,15 +57,13 @@ some `E` layers and have no expert tensors.)
 | `experts` | `gated = false`, `activation = relu2`, `roles = [up, down]`, blobs `[up | down]`, shared expert `shared_count = 1`, `shared_intermediate = 3712`, also ungated `relu2`. |
 | `activation` | `mamba_gate = silu`, `mamba_conv = silu`, `moe = relu2`, `shared_expert = relu2`. |
 
-Loader/backend gaps in this tree at conversion time (model/backend files are out of scope for this rule):
-`src/models/nemotronh/` does not exist; `serve/models/__init__.py` has no `nemotronh` dialect/tokenizer registration
-(it must register `pixtral` with `ignore_merges`), and `src/program/tokenizer/pretok_cased.{hpp,cpp}` has only
-`contractions` and `right_digits` (three-digit runs), so it needs the `single_digit` option (`\p{N}` per piece) that
-pixtral requires; T0 `MoeOps`/`SharedExpertPlan` require a gate matrix (ungated ReLU² absent);
-`RouterPlan`/T4 router adds bias before the score transform (selection-only bias absent); there is no Mamba-2 mixer
-(`MixerKind::Mamba` is refused by `prepare_mixer`); attention needs `RopeDesc.rot_dim = 0` (NoPE); and `verify_pack`'s
-3-role expert assumption was generalized to `arch.expert_roles` for the 2-role blobs. `ExpertTier` host/RAM/CPU expert
-placement is needed for the 15–18 GB expert sections on 8 GB cards. No model C++ or cmake was changed by this task.
+Engine status in this tree: `src/models/nemotronh/` now provides the adapter, pack/tensor validation, T0 stage plans
+and an old-GPU backend stage-op session (Mamba-2 `MixerKind::Mamba` with no dt clamp, NoPE `RopeDesc.rot_dim = 0`,
+ungated ReLU² MoE/shared plans with host-backed Q4_0 expert views, selection-only router bias, pixtral/tekken tokenizer
+and serve dialect). The remaining runtime gaps are documented in `docs/models/nemotron-cascade3.md`: the default CPU
+expert fallback (no tuned ExpertTier/AVX path), no GPU parity measurement yet, fp16 KV only, one card/slot, no quantized
+KV/checkpoints/graphs, and no dense `-`/latent/vision path. The rule itself (metadata/tensor/experts layout) stayed
+converter-only.
 
 ## License and notices
 
