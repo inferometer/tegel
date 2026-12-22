@@ -319,7 +319,7 @@ struct GdnPlan {
 
 /// Calling convention/scratch: `scratch` must hold at least gdn_scratch_bytes() bytes (256-byte aligned); the op
 /// uses it for the per-token projections/intermediates and does not allocate or synchronize.  Supported weight
-/// formats: see linear_format_supported() (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K).
+/// formats: see linear_format_supported() (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_0).
 struct GdnArgs {
     const float* x = nullptr;    ///< device [rows][n_embd] FP32 (already pre-normed by the caller)
     float* out = nullptr;        ///< device [rows][n_embd] FP32 (residual is added by the caller's add_rows)

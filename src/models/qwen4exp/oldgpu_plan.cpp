@@ -399,13 +399,17 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     plan.expert_bytes_vram = plan.expert_slots_vram * plan.expert_blob_bytes;
     plan.expert_bytes_host = plan.expert_slots_host * plan.expert_blob_bytes;
     plan.ple_table_bytes_host = pack.ple_table_bytes;
-    plan.host_bytes_required = plan.expert_bytes_host + plan.ple_table_bytes_host;
-    if (options.host_ram_bytes > 0 && plan.host_bytes_required > options.host_ram_bytes) {
-        plan.host_ram_fits = false;
+    // Experts and the PLE n-gram table are both read through the read-only mmap; only the expert spill is a
+    // resident working-set requirement here.  PLE rows are touched lazily through the page cache (26.82 GiB on
+    // QFN), so counting the whole table as resident would refuse packs that fit comfortably.
+    plan.host_bytes_required = plan.expert_bytes_host;
+    plan.host_ram_fits = options.host_ram_bytes == 0 || plan.host_bytes_required <= options.host_ram_bytes;
+    if (!plan.host_ram_fits) {
         add_refusal(global_refusals,
                     "host RAM requirement " + gib(plan.host_bytes_required) + " (expert spill " +
-                        gib(plan.expert_bytes_host) + " + PLE table " + gib(plan.ple_table_bytes_host) +
-                        ") exceeds the " + gib(options.host_ram_bytes) + " host RAM budget");
+                        gib(plan.expert_bytes_host) + "; PLE table " + gib(plan.ple_table_bytes_host) +
+                        " is lazy mmap/page-cache) exceeds the " + gib(options.host_ram_bytes) +
+                        " host RAM budget");
     }
 
     bool any_card_refusal = false;
@@ -443,7 +447,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         for (const std::string& r : card.refusals) out << "    - " << r << "\n";
     }
     out << "  host tier: " << plan.expert_slots_host << " experts spilled " << gib(plan.expert_bytes_host)
-        << " + PLE table " << gib(plan.ple_table_bytes_host) << " = " << gib(plan.host_bytes_required);
+        << " (PLE table " << gib(plan.ple_table_bytes_host) << " lazy mmap/page-cache, not counted)";
     if (options.host_ram_bytes > 0) {
         out << " vs " << gib(options.host_ram_bytes) << " host RAM (" << (plan.host_ram_fits ? "fits" : "DOES NOT FIT")
             << ")";

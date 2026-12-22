@@ -167,7 +167,11 @@ void test_format_helpers() {
     check(linear_format_supported(backend::QuantFormat::Q4_K), "linear format Q4_K");
     check(linear_format_supported(backend::QuantFormat::Q5_K), "linear format Q5_K");
     check(linear_format_supported(backend::QuantFormat::Q6_K), "linear format Q6_K");
-    check(!linear_format_supported(backend::QuantFormat::IQ4_XS), "IQ4_XS not supported by linear");
+    for (backend::QuantFormat f : {backend::QuantFormat::IQ2_XXS, backend::QuantFormat::IQ2_XS,
+                                   backend::QuantFormat::IQ2_S, backend::QuantFormat::IQ3_XXS,
+                                   backend::QuantFormat::IQ3_S, backend::QuantFormat::IQ4_NL,
+                                   backend::QuantFormat::IQ4_XS, backend::QuantFormat::Q2_0})
+        check(linear_format_supported(f), "QFN low-bit dense format supported by linear");
     check(!linear_format_supported(backend::QuantFormat::NVFP4), "NVFP4 not supported by linear");
     check(!linear_format_supported(backend::QuantFormat::Unknown), "Unknown not supported by linear");
     check(linear_supported_formats() != nullptr, "linear_supported_formats text");
@@ -218,6 +222,10 @@ void test_linear() {
     const Case cases[] = {
         {backend::QuantFormat::Q8_0, 3, 64}, {backend::QuantFormat::Q4_K, 2, 256},
         {backend::QuantFormat::Q5_K, 2, 512}, {backend::QuantFormat::Q6_K, 2, 256},
+        {backend::QuantFormat::IQ2_XXS, 2, 256}, {backend::QuantFormat::IQ2_XS, 2, 256},
+        {backend::QuantFormat::IQ2_S, 2, 256}, {backend::QuantFormat::IQ3_XXS, 2, 256},
+        {backend::QuantFormat::IQ3_S, 2, 256}, {backend::QuantFormat::IQ4_NL, 2, 64},
+        {backend::QuantFormat::IQ4_XS, 2, 256}, {backend::QuantFormat::Q2_0, 2, 128},
     };
     for (const Case& c : cases) {
         const std::vector<uint8_t> raw = make_raw(c.fmt, c.rows, c.cols, 3 + static_cast<int>(c.fmt));
@@ -242,7 +250,7 @@ void test_linear() {
     {
         std::vector<float> one = {1.0f};
         float out = 0.0f;
-        Matrix bad_fmt{backend::QuantFormat::IQ4_XS, one.data(), 1, 1, 0};
+        Matrix bad_fmt{backend::QuantFormat::Q4_0, one.data(), 1, 1, 0};
         check(!linear(bad_fmt, one.data(), &out, 1).ok(), "linear refuses unsupported format");
         Matrix bad_cols{backend::QuantFormat::Q8_0, one.data(), 1, 40, 0};
         check(!linear(bad_cols, one.data(), &out, 1).ok(), "linear refuses non-block-multiple cols");

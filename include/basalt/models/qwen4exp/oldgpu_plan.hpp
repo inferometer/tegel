@@ -131,7 +131,7 @@ struct OldGpuPlan {
     uint64_t expert_bytes_vram = 0;
     uint64_t expert_bytes_host = 0;
     uint64_t ple_table_bytes_host = 0;
-    uint64_t host_bytes_required = 0; ///< expert spill bytes + PLE table page-cache footprint
+    uint64_t host_bytes_required = 0; ///< mapped expert spill bytes (PLE table is lazy page-cache and not counted)
     bool host_ram_fits = true;        ///< false only when PlanOptions::host_ram_bytes > 0 and exceeded
 };
 
