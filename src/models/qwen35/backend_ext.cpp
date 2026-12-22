@@ -1,4 +1,4 @@
-// src/models/qwen35/backend_ext.cpp - qwen35 dense extension table (v1): per-arch registration + host scalar reference.
+// src/models/qwen35/backend_ext.cpp - qwen35 dense extension table (v2): per-arch registration + host scalar reference.
 //
 // The extension table itself is a pure POD of function pointers (include/basalt/dense/backend_ext.hpp); the CUDA
 // launchers live in backend_ext_kernels.cu.  Registration goes through each compiled old-GPU backend's plan-time
@@ -31,6 +31,9 @@ const dense::backend_ext::Ops kOps{
     &detail::cuda_embed_rows,
     &detail::cuda_rms_norm,
     &detail::cuda_add_rows,
+    // v2: this table implements the qwen35 upstream GDN conventions (both gate/scale modes via MixerPlan flags,
+    // upstream state layout [S][h_v][S] then conv history [C][3]).
+    dense::backend_ext::kGdnConventionsQwen35All,
 };
 
 const backend::ExtensionEntry kEntries[] = {

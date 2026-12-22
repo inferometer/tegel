@@ -58,6 +58,10 @@ inline bool backend_glue_embed(Model& m, const int32_t* tok_dev, int rows, float
 
 inline bool backend_glue_norm(Model& m, const float* x, const float* w, float* out, int rows, int cols, float eps,
                               cudaStream_t s, std::string& err) {
+    // Upstream qwen35 norm weights (attn_norm, post_attention_norm, q/k norm, GDN gamma, out_norm) are used directly
+    // (no +1 offset): the dense kernels multiply x * rsqrt(mean+eps) * w (dense_ops_attn_prep.cuh:82 and the GDN
+    // norm/gating kernels), and converter/GGUF offsets are already folded.  Glue ops keep the documented per-op
+    // upstream fallback (they carry no recurrent state).
     ModelPlans& plans = *m.backend;
     if (plans.ext != nullptr && plans.ext->rms_norm != nullptr) {
         backend::Result r = plans.ext->rms_norm(*plans.device, x, w, out, rows, cols, eps, backend_stream(s));
@@ -73,6 +77,7 @@ inline bool backend_glue_add(Model& m, const float* src, float* acc, int64_t cou
         backend::Result r = plans.ext->add_rows(*plans.device, src, acc, count, backend_stream(s));
         return backend_ok(r, "backend add_rows", err);
     }
+    // Upstream add_scaled with a null scale is a plain acc += src (dense_ops_rows.cuh add_scaled_kernel).
     kernels::add_scaled(acc, src, nullptr, count, s);
     return backend_cuda_ok("dense backend add_rows (fallback)", err);
 }
@@ -82,6 +87,9 @@ inline bool backend_glue_add(Model& m, const float* src, float* acc, int64_t cou
 inline backend::KvCacheView backend_kv_view(const Model& m, const SessionState& st, int ai) {
     const Geometry& g = m.g;
     backend::KvCacheView kv;
+    // Compatibility refuses quantized KV on the migrated path, so the dense path only exposes fp16 caches here.
+    // T4 attention's INT8 support uses fp16 scales per 64 values; upstream dense int8 uses per-32 scales/NVFP4/K8V5
+    // packed buffers, which is not wired through this view.
     kv.format = backend::KvFormat::F16;
     kv.k = static_cast<void*>(st.kc[static_cast<size_t>(ai)]);
     kv.v = static_cast<void*>(st.vc[static_cast<size_t>(ai)]);
@@ -90,53 +98,41 @@ inline backend::KvCacheView backend_kv_view(const Model& m, const SessionState& 
     kv.cell0 = 0;
     kv.n_kv = g.n_kv;
     kv.head_dim = g.head_dim;
+    // Positions come from args.pos_dev = b.iota, which forward.cpp refreshes with absolute positions on every window
+    // launch (including before a captured graph replay); cell0 stays 0 and the kernel addresses cell = pos_dev[row].
     return kv;
 }
 
 inline backend::Scratch backend_attn_scratch_window(Model& m) {
     WindowScratch& b = m.ws;
-    const Geometry& g = m.g;
-    if (b.qfull == nullptr || b.qo == nullptr) return {};
-    const size_t aq = static_cast<size_t>(g.n_head) * g.head_dim;
-    const auto* end = static_cast<const uint8_t*>(static_cast<const void*>(b.qo + static_cast<size_t>(m.rows) * aq));
-    const auto* base = static_cast<const uint8_t*>(static_cast<const void*>(b.qfull));
-    return {b.qfull, end > base ? static_cast<uint64_t>(end - base) : 0};
+    if (b.qfull == nullptr || b.k == nullptr || b.v == nullptr || b.qo == nullptr) return {};
+    // Span computed from geometry; model.cpp checked the qfull|k|v|qo members are contiguous in this order.
+    return {b.qfull, plan_attention_scratch_bytes(m.g, m.rows)};
 }
 
 inline backend::Scratch backend_attn_scratch_chunk(Model& m) {
     ChunkScratch& b = m.cs;
-    const Geometry& g = m.g;
-    if (b.qfull == nullptr || b.qo == nullptr) return {};
-    const size_t aq = static_cast<size_t>(g.n_head) * g.head_dim;
-    const auto* end = static_cast<const uint8_t*>(static_cast<const void*>(b.qo + static_cast<size_t>(m.chunk) * aq));
-    const auto* base = static_cast<const uint8_t*>(static_cast<const void*>(b.qfull));
-    return {b.qfull, end > base ? static_cast<uint64_t>(end - base) : 0};
+    if (b.qfull == nullptr || b.k == nullptr || b.v == nullptr || b.qo == nullptr) return {};
+    // Span computed from geometry; ensure_chunk checked the qfull|k|v|qo members are contiguous in this order.
+    return {b.qfull, plan_attention_scratch_bytes(m.g, m.chunk)};
 }
 
 inline backend::Scratch backend_ffn_scratch_window(Model& m) {
     WindowScratch& b = m.ws;
     if (b.g == nullptr || b.u == nullptr) return {};
-    const size_t n_ff = static_cast<size_t>(m.g.n_ff);
-    const auto* end = static_cast<const uint8_t*>(static_cast<const void*>(b.u + static_cast<size_t>(m.rows) * n_ff));
-    const auto* base = static_cast<const uint8_t*>(static_cast<const void*>(b.g));
-    return {b.g, end > base ? static_cast<uint64_t>(end - base) : 0};
+    // Span computed from geometry; model.cpp checked g|u are contiguous in this order.
+    return {b.g, plan_ffn_scratch_bytes(m.g, m.rows)};
 }
 
 inline backend::Scratch backend_ffn_scratch_chunk(Model& m) {
     ChunkScratch& b = m.cs;
     if (b.g == nullptr || b.u == nullptr) return {};
-    const size_t n_ff = static_cast<size_t>(m.g.n_ff);
-    const auto* end = static_cast<const uint8_t*>(static_cast<const void*>(b.u + static_cast<size_t>(m.chunk) * n_ff));
-    const auto* base = static_cast<const uint8_t*>(static_cast<const void*>(b.g));
-    return {b.g, end > base ? static_cast<uint64_t>(end - base) : 0};
+    // Span computed from geometry; ensure_chunk checked g|u are contiguous in this order.
+    return {b.g, plan_ffn_scratch_bytes(m.g, m.chunk)};
 }
 
 inline uint64_t backend_mixer_bytes(const Geometry& g, uint64_t rows) {
-    const auto a256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
-    const uint64_t c = static_cast<uint64_t>(g.conv_channels());
-    const uint64_t vd = static_cast<uint64_t>(g.value_width());
-    const uint64_t hv = static_cast<uint64_t>(g.gdn_v_heads);
-    return a256(rows * c * 4) + a256(rows * vd * 4) + 2 * a256(rows * hv * 4) + rows * vd * 4;
+    return plan_mixer_scratch_bytes(g, rows);
 }
 
 inline backend::Scratch backend_mixer_scratch_window(Model& m) {
@@ -148,8 +144,8 @@ inline backend::Scratch backend_mixer_scratch_window(Model& m) {
 inline backend::Scratch backend_mixer_scratch_chunk(Model& m) {
     ChunkScratch& b = m.cs;
     if (b.qkv == nullptr) return {};
-    // model.cpp's chunk GDN region (b.qkv..b.y, phase-rewound) is laid out in the T4 mixer scratch order with 256-byte
-    // aligned sections; report the bytes it actually spans (for m.chunk rows, the upper bound of any chunk call).
+    // ensure_chunk checked model.cpp's chunk GDN region (b.qkv..b.y, phase-rewound) is contiguous in T4 scratch order
+    // with 256-byte aligned section starts; the span size is computed from geometry for m.chunk rows.
     return {b.qkv, backend_mixer_bytes(m.g, static_cast<uint64_t>(m.chunk))};
 }
 
@@ -158,10 +154,18 @@ inline backend::Scratch backend_mixer_scratch_chunk(Model& m) {
 inline backend::Result call_mixer(Model& m, const LayerPlans& lp, const backend::MixerArgs& args, bool chunk) {
     ModelPlans& plans = *m.backend;
     backend::Device& dev = *plans.device;
-    if (plans.ext != nullptr) {
+    if (lp.mixer.shape.kind == backend::MixerKind::Gdn && !plans.ext_gdn &&
+        (lp.mixer.flags & dense::backend_ext::kMixerFlagGdnConventionMask) != 0)
+        return backend::refused("dense backend: GDN plan carries model convention flags without plan-level extension "
+                                "dispatch; refusing generic T4 mixer with mismatched conventions");
+    // One plan-wide decision covers both step and chunk.  A partial extension is refused at plan build time, so this
+    // path never mixes an extension callback with the generic MixerOps implementation (different state layouts).
+    if (plans.ext_gdn) {
+        if (plans.ext == nullptr || plans.ext->gdn_step == nullptr || plans.ext->gdn_chunk == nullptr)
+            return backend::error("dense backend: inconsistent GDN extension plan (all-or-nothing dispatch violated)");
         const dense::backend_ext::GdnArgs gdn{m.g.eps};
-        if (chunk && plans.ext->gdn_chunk != nullptr) return plans.ext->gdn_chunk(dev, lp.mixer, args, gdn);
-        if (!chunk && plans.ext->gdn_step != nullptr) return plans.ext->gdn_step(dev, lp.mixer, args, gdn);
+        return chunk ? plans.ext->gdn_chunk(dev, lp.mixer, args, gdn)
+                     : plans.ext->gdn_step(dev, lp.mixer, args, gdn);
     }
     if (lp.mixer.ops == nullptr) return backend::not_implemented("dense backend: MixerPlan has no ops pointer");
     if (chunk) {
@@ -233,6 +237,7 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
         backend::FfnDecodeArgs fa;
         fa.x = b.xn;
         fa.out = resid;
+        // The T4 FFN writes each element after reading its alias: out/residual may alias x/residual elementwise.
         fa.residual = resid;
         fa.rows = T;
         fa.scratch = backend_ffn_scratch_window(m);
@@ -249,7 +254,7 @@ inline bool backend_window_body(Model& m, SessionState& st, int T, int64_t pos, 
     ha.x = resid;
     ha.logits = st.logits;
     ha.rows = T;
-    ha.scratch = backend::Scratch{b.xn, static_cast<uint64_t>(m.rows) * static_cast<uint64_t>(H) * 4};
+    ha.scratch = backend::Scratch{b.xn, plan_head_scratch_bytes(g, m.rows)};
     ha.stream = backend_stream(s);
     if (!backend_ok(plans.head.ops->logits(dev, plans.head, ha), "dense backend head logits", err)) return false;
     return true;
@@ -345,14 +350,22 @@ inline bool backend_forward_chunk(Model& m, SessionState& st, const int32_t* tok
             }
         }
     }
+    // `rows` is the upstream forward_chunk float row API (already FP32 even when upstream decodes in BF16); copying it
+    // as FP32 matches the non-migrated chunk entry point.
     if (rows != nullptr) {
-        if (cudaMemcpyAsync(b.x, rows, static_cast<size_t>(T) * H * sizeof(float), cudaMemcpyHostToDevice, s) !=
-            cudaSuccess)
-            return backend_cuda_ok("dense backend chunk rows copy", err);
+        const cudaError_t copy = cudaMemcpyAsync(b.x, rows, static_cast<size_t>(T) * H * sizeof(float),
+                                                 cudaMemcpyHostToDevice, s);
+        if (copy != cudaSuccess) {
+            err = std::string("dense backend chunk rows copy: ") + cudaGetErrorString(copy);
+            return false;
+        }
     } else {
-        if (cudaMemcpyAsync(b.tok, tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s) !=
-            cudaSuccess)
-            return backend_cuda_ok("dense backend chunk tokens copy", err);
+        const cudaError_t copy = cudaMemcpyAsync(b.tok, tokens, static_cast<size_t>(T) * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, s);
+        if (copy != cudaSuccess) {
+            err = std::string("dense backend chunk tokens copy: ") + cudaGetErrorString(copy);
+            return false;
+        }
         if (!backend_glue_embed(m, b.tok, T, b.x, s, err)) return false;
     }
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;

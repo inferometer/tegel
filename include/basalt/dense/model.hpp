@@ -169,7 +169,9 @@ struct Options {
     // INFERRUM-BEGIN: backend stage-op migration (T5).  Per-card process-owned backend devices (matched to a Model's
     // CUDA ordinal by DeviceCaps::device_index; a single entry with index < 0 matches any card, for host tests).
     std::vector<backend::Device*> backend_devices;
-    /// Allow the generic T4 MixerOps for upstream-convention GDN (used by INFERRUM_DENSE_BACKEND=force and tests).
+    /// Legacy compatibility field: ignored by the dense adapter.  Upstream-convention GDN (qwen35) now always
+    /// requires a registered dense extension with matching declared conventions, including under
+    /// INFERRUM_DENSE_BACKEND=force; the generic T4 MixerOps is never run as a mismatched GDN fallback.
     bool backend_allow_generic_mixer = false;
     // INFERRUM-END
 };

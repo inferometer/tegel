@@ -2,7 +2,8 @@
 //
 // Covers: compatibility/fallback reasons, format resolution through the T4 Ampere codec (Q8_0/F8 row scales/refusals),
 // plan construction holding the selected device's OpTable pointers, prepare_stage_plan validation/capture policy,
-// extension lookup (gdn_step/gdn_chunk) vs generic mixer mismatch refusal, mixed-device plan_multi_device, CPU expert
+// plan-wide all-or-nothing extension GDN dispatch (missing/partial/mismatched-convention refusals in auto and force),
+// matched qwen35 extension v2 conventions, geometry-derived scratch spans, mixed-device plan_multi_device, CPU expert
 // bridge dispatch through OpTable::cpu, sampler parameter fallback rules and the environment mode parser.
 // No GPU execution: devices use DeviceCaps::device_index = -1 (host-safe); run via tests/dense/run_host_tests.sh.
 #include "dense/backend_plan.hpp"
@@ -166,6 +167,7 @@ Options make_options() {
     o.arch = "qwen35";
     o.max_context = 1024;
     o.sessions = 1;
+    // Legacy knob kept only for compatibility: it must NEVER allow mismatched generic GDN (asserted in refusal tests).
     o.backend_allow_generic_mixer = true;
     return o;
 }
@@ -177,6 +179,12 @@ Result test_ext_gdn_chunk(Device&, const MixerPlan&, const MixerArgs&, const den
     return not_implemented("test extension stub");
 }
 dense::backend_ext::Ops g_ext_ops{};
+void set_full_test_ext() {
+    g_ext_ops = dense::backend_ext::Ops{};
+    g_ext_ops.gdn_step = &test_ext_gdn_step;
+    g_ext_ops.gdn_chunk = &test_ext_gdn_chunk;
+    g_ext_ops.gdn_conventions = dense::backend_ext::kGdnConventionsQwen35All;
+}
 const void* test_ext_hook(const char* arch, uint32_t version) {
     if (arch != nullptr && std::strcmp(arch, "qwen35") == 0 && version == dense::backend_ext::kVersion)
         return &g_ext_ops;
@@ -218,7 +226,7 @@ void test_env_and_sampler_rules() {
     check(!sample_params_supported(sp, &why), "draft sampling unsupported");
 }
 
-void test_ampere_plan_generic_mixer() {
+void test_gdn_requires_extension_auto_and_force() {
     const Geometry g = make_geometry();
     const Weights w = make_weights(g);
     Options o = make_options();
@@ -227,73 +235,28 @@ void test_ampere_plan_generic_mixer() {
     if (!dev) return;
     o.backend_devices = {dev.get()};
 
-    // Without the extension and without force/allow_generic_mixer, GDN mismatch must refuse cleanly.
-    Options strict = o;
-    strict.backend_allow_generic_mixer = false;
-    ModelPlans refused;
-    std::string why;
-    Result rr = build_model_plans(g, w, strict, *dev, refused, &why);
-    check(!rr.ok() && rr.status == Status::Refused, "GDN mismatch refused without extension/force");
-    check(contains(why, "gdn_step") && contains(why, "ssm_a"), "GDN refusal names needed extension/semantics");
-
-    // With allow_generic_mixer (force mode) plans build through T4's codec/prepare and keep the device's ops pointers.
-    ModelPlans plans;
-    Result r = build_model_plans(g, w, o, *dev, plans, &why);
-    check(r.ok(), "ampere model plans built with generic mixer");
-    if (!r.ok()) {
-        std::printf("  reason: %s\n", why.c_str());
-        return;
+    // Registry is empty here.  Auto (strict) and force (legacy allow_generic_mixer=true) must both refuse cleanly;
+    // the generic T4 mixer is never a silent fallback for qwen35 GDN.
+    for (bool legacy_force_flag : {false, true}) {
+        Options bad = o;
+        bad.backend_allow_generic_mixer = legacy_force_flag;
+        ModelPlans refused;
+        std::string why;
+        Result rr = build_model_plans(g, w, bad, *dev, refused, &why);
+        check(!rr.ok() && rr.status == Status::Refused,
+              legacy_force_flag ? "force/legacy flag refuses GDN without extension"
+                                : "auto strict refuses GDN without extension");
+        check(contains(why, "no matching dense extension") && contains(why, "gdn_step") &&
+                  contains(why, "gdn_chunk") && contains(why, "never used as a fallback"),
+              "GDN refusal names missing extension callbacks and no-fallback contract");
+        check(contains(why, "INFERRUM_DENSE_BACKEND=force") || contains(why, "force"),
+              "GDN refusal says force does not bypass convention requirement");
+        check(refused.layers.empty() && refused.ext == nullptr && !refused.ext_gdn,
+              "refused GDN plan leaves no plan/extension dispatch selected");
     }
-    check(plans.layers.size() == static_cast<size_t>(g.n_layers), "one plan entry per layer");
-    check(plans.gdn_needs_extension && plans.ext == nullptr, "no extension reported");
-    check(plans.warnings.size() >= 1 && contains(plans.warnings[0], "MixerOps"), "GDN mismatch warning recorded");
-
-    // Layer 0 GDN mixer plan.
-    const LayerPlans& l0 = plans.layers[0];
-    check(l0.has_mixer && !l0.has_attention && l0.has_ffn, "layer0 mixer+ffn plans");
-    check(l0.mixer.ops == &dev->ops().mixer, "mixer plan holds selected device mixer ops");
-    check(l0.mixer.shape.kind == MixerKind::Gdn && l0.mixer.shape.inner_size == g.conv_channels(),
-          "mixer shape inner_size");
-    check(l0.mixer.qkv.data != nullptr && l0.mixer.qkv.rows == g.conv_channels() && l0.mixer.qkv.cols == g.n_embd,
-          "mixer qkv weight resolved");
-    check((l0.mixer.qkv.backend_tag & kWeightFlagDeviceResident) != 0, "device-resident weight tag set by codec");
-    check(l0.mixer.a.rows == g.gdn_v_heads && l0.mixer.a.cols == g.n_embd && l0.mixer.a.device_fmt == QuantFormat::BF16,
-          "mixer alpha BF16 rows resolved");
-    check((l0.mixer.flags & dense::backend_ext::kMixerFlagGdnGateSilu) != 0 &&
-              (l0.mixer.flags & dense::backend_ext::kMixerFlagGdnScaleDirect) != 0,
-          "mixer flags record qwen35 GDN conventions");
-    check(l0.mixer.state_bytes == (3u * g.conv_channels() + g.gdn_state * g.gdn_v_heads * g.gdn_state) * 4,
-          "mixer state_bytes prepared (T4 generic layout)");
-    check(l0.attn_norm != nullptr && l0.ffn_norm != nullptr, "pre-norm weights recorded for glue");
-    check(l0.has_ffn && l0.ffn.ops == &dev->ops().ffn && l0.ffn.norm_w == nullptr && l0.ffn.add_residual,
-          "ffn plan holds ops, pre-norm outside, residual enabled");
-    check(l0.ffn.gate.rows == g.n_ff && l0.ffn.gate.cols == g.n_embd &&
-              l0.ffn.down.rows == g.n_embd && l0.ffn.down.cols == g.n_ff,
-          "ffn weight shapes");
-
-    // Layer 1 attention plan.
-    const LayerPlans& l1 = plans.layers[1];
-    check(l1.has_attention && l1.attention.ops == &dev->ops().attention, "attention plan holds device ops");
-    check(l1.attention.shape.gated_output && l1.attention.shape.n_head == g.n_head &&
-              l1.attention.shape.head_dim == g.head_dim,
-          "attention shape gated");
-    check(l1.attention.q.rows == 2 * g.n_head * g.head_dim && l1.attention.o.cols == g.n_head * g.head_dim,
-          "attention q/o projection shapes");
-    check(l1.attention.q_norm != nullptr && l1.attention.k_norm != nullptr, "attention q/k norm pointers");
-    check(l1.attention.shape.rope.rot_dim == g.rope.rot && l1.attention.shape.rope.theta == g.rope.theta,
-          "rope desc mapped");
-    check(std::fabs(l1.attention.shape.scale - 1.0f / 16.0f) < 1e-6f, "attention scale 1/16");
-
-    // Head and sample.
-    check(plans.has_head && plans.head.ops == &dev->ops().head, "head plan holds device head ops");
-    check(plans.head.weight.rows == g.n_vocab && plans.head.weight.cols == g.n_embd &&
-              plans.head.norm_w == w.out_norm,
-          "head weight/norm");
-    check(plans.has_sample && plans.sample.ops == &dev->ops().sample && plans.sample.n_vocab == g.n_vocab,
-          "sample plan holds device sample ops");
-    check(plans.multi_device_homogeneous && contains(plans.device_summary, "cuda-ampere"),
-          "single-card multi-device plan summary");
 }
+
+
 
 void test_ampere_extension_path() {
     const Geometry g = make_geometry();
@@ -303,8 +266,7 @@ void test_ampere_extension_path() {
 
     static OpTable ext_table;
     static Backend ext_backend;
-    g_ext_ops.gdn_step = &test_ext_gdn_step;
-    g_ext_ops.gdn_chunk = &test_ext_gdn_chunk;
+    set_full_test_ext();
     const Backend& amp = amp::make_backend();
     ext_table = *amp.ops;
     ext_table.extension = &test_ext_hook;
@@ -316,17 +278,136 @@ void test_ampere_extension_path() {
     check(create_device(ext_backend, caps86(), dev).ok() && dev != nullptr, "extension host device created");
     if (!dev) return;
     o.backend_devices = {dev.get()};
-    ModelPlans plans;
-    std::string why;
-    Result r = build_model_plans(g, w, o, *dev, plans, &why);
-    check(r.ok(), "extension plans built without generic mixer permission");
-    if (!r.ok()) {
-        std::printf("  reason: %s\n", why.c_str());
-        return;
+
+    // Matched full extension (v2 callbacks + declared conventions): plan builds, all-or-nothing dispatch set.
+    {
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(r.ok(), "matched qwen35 extension builds plans");
+        if (!r.ok()) {
+            std::printf("  reason: %s\n", why.c_str());
+        } else {
+            check(plans.layers.size() == static_cast<size_t>(g.n_layers), "one plan entry per layer");
+            check(plans.ext == &g_ext_ops && plans.ext_gdn, "plan-wide extension GDN dispatch selected");
+            check(plans.gdn_conventions_required == required_gdn_conventions(g) &&
+                      plans.gdn_conventions_declared == dense::backend_ext::kGdnConventionsQwen35All,
+                  "convention requirement/declaration recorded on plan");
+            check(plans.warnings.empty(), "no mismatch warnings when extension conventions match");
+            check(plans.layers[0].has_mixer && !plans.layers[0].has_attention && plans.layers[0].has_ffn,
+                  "layer0 mixer+ffn plans");
+            const MixerPlan& m0 = plans.layers[0].mixer;
+            check(m0.flags == (dense::backend_ext::kMixerFlagGdnGateSilu | dense::backend_ext::kMixerFlagGdnScaleDirect),
+                  "GDN plan records qwen35 SiLU/direct-scale flags");
+            check(m0.state_bytes ==
+                      static_cast<int64_t>((static_cast<uint64_t>(g.gdn_state) * g.gdn_v_heads * g.gdn_state +
+                                            static_cast<uint64_t>(g.conv_channels()) * 3) * 4),
+                  "extension plan records upstream-layout GDN state_bytes");
+            check(m0.shape.kind == MixerKind::Gdn && m0.shape.inner_size == g.conv_channels(),
+                  "mixer shape inner_size");
+            check(m0.qkv.data != nullptr && m0.qkv.rows == g.conv_channels() && m0.qkv.cols == g.n_embd,
+                  "mixer qkv weight resolved");
+            check((m0.qkv.backend_tag & kWeightFlagDeviceResident) != 0,
+                  "device-resident weight tag set by codec");
+            check(m0.a.rows == g.gdn_v_heads && m0.a.cols == g.n_embd && m0.a.device_fmt == QuantFormat::BF16,
+                  "mixer alpha BF16 rows resolved");
+            check(!plans.layers[0].has_attention, "layer0 is GDN not attention");
+            // Layer 1 attention plan.
+            const LayerPlans& l1 = plans.layers[1];
+            check(l1.has_attention && l1.attention.ops == &dev->ops().attention, "attention plan holds device ops");
+            check(l1.attention.shape.gated_output && l1.attention.shape.n_head == g.n_head &&
+                      l1.attention.shape.head_dim == g.head_dim,
+                  "attention shape gated");
+            check(l1.attention.q.rows == 2 * g.n_head * g.head_dim &&
+                      l1.attention.o.cols == g.n_head * g.head_dim,
+                  "attention q/o projection shapes");
+            check(l1.attention.q_norm != nullptr && l1.attention.k_norm != nullptr, "attention q/k norm pointers");
+            check(l1.attention.shape.rope.rot_dim == g.rope.rot &&
+                      l1.attention.shape.rope.theta == g.rope.theta,
+                  "rope desc mapped");
+            check(std::fabs(l1.attention.shape.scale - 1.0f / 16.0f) < 1e-6f, "attention scale 1/16");
+            check(plans.layers[0].attn_norm != nullptr && plans.layers[0].ffn_norm != nullptr,
+                  "pre-norm weights recorded for glue");
+            check(plans.layers[0].ffn.ops == &dev->ops().ffn && plans.layers[0].ffn.norm_w == nullptr &&
+                      plans.layers[0].ffn.add_residual,
+                  "ffn plan holds ops, pre-norm outside, residual enabled");
+            check(plans.has_head && plans.head.ops == &dev->ops().head && plans.head.norm_w == w.out_norm,
+                  "head plan holds device head ops/norm");
+            check(plans.has_sample && plans.sample.ops == &dev->ops().sample && plans.sample.n_vocab == g.n_vocab,
+                  "sample plan holds device sample ops");
+            check(plans.multi_device_homogeneous && contains(plans.device_summary, "cuda-ampere"),
+                  "single-card multi-device plan summary");
+        }
     }
-    check(plans.ext == &g_ext_ops && plans.ext_gdn && !plans.gdn_needs_extension, "extension GDN ops registered");
-    check(plans.warnings.empty(), "no GDN mismatch warning when extension provides gdn ops");
-    check(plans.layers[0].mixer.ops == &dev->ops().mixer, "mixer ops still from selected card");
+
+    // Partial extension: only step or only chunk must be refused (all-or-nothing dispatch; no mixed state layouts).
+    for (int which = 0; which < 2; ++which) {
+        set_full_test_ext();
+        if (which == 0) g_ext_ops.gdn_chunk = nullptr;
+        else g_ext_ops.gdn_step = nullptr;
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "all-or-nothing") &&
+                  contains(why, "partial dense extension"),
+              which == 0 ? "extension with only gdn_step refused (all-or-nothing)"
+                         : "extension with only gdn_chunk refused (all-or-nothing)");
+        check(!plans.ext_gdn, "partial extension does not select GDN dispatch");
+    }
+
+    // Convention mismatch: declared conventions do not cover qwen35 GDN (e.g. generic T4 conventions) -> refusal.
+    {
+        set_full_test_ext();
+        g_ext_ops.gdn_conventions = dense::backend_ext::kGdnConventionGateSigmoid |
+                                    dense::backend_ext::kGdnConventionScaleExp |
+                                    dense::backend_ext::kGdnConventionStateConvFirst;
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "conventions") &&
+                  contains(why, "do not cover qwen35 GDN requirements"),
+              "extension declaring generic T4 conventions refused for qwen35 GDN");
+        check(contains(why, "gate=silu") && contains(why, "scale=ssm_a(direct)") &&
+                  contains(why, "state=[S][h_v][S]+conv[C][3](upstream)"),
+              "convention mismatch refusal names missing qwen35 requirement bits");
+    }
+    {
+        set_full_test_ext();
+        // Declares everything except the direct scale bit; even with legacy allow_generic_mixer=true must refuse.
+        g_ext_ops.gdn_conventions = dense::backend_ext::kGdnConventionsQwen35All &
+                                    ~dense::backend_ext::kGdnConventionScaleDirect;
+        Options force_flag = o;
+        force_flag.backend_allow_generic_mixer = true;
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, force_flag, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "missing: scale=ssm_a(direct)"),
+              "single missing convention bit refused even with legacy force flag");
+    }
+    // Extension with no GDN callbacks refuses with both missing named.
+    {
+        set_full_test_ext();
+        g_ext_ops.gdn_step = nullptr;
+        g_ext_ops.gdn_chunk = nullptr;
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "gdn_step") && contains(why, "gdn_chunk"),
+              "extension without GDN callbacks refused naming both");
+    }
+    // Wrong architecture / missing registration is refused, never generic fallback.
+    {
+        set_full_test_ext();
+        Options oa = o;
+        oa.arch = "qwen4exp";
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, oa, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "no matching dense extension") &&
+                  contains(why, "qwen4exp"),
+              "unregistered arch refused instead of generic GDN fallback");
+    }
+    set_full_test_ext();
 }
 
 void test_f8_and_refusals() {
@@ -408,6 +489,51 @@ void test_f8_and_refusals() {
         okv.kv_int8 = true;
         Compatibility c = check_backend_compatibility(g, okv);
         check(!c.ok && contains(c.reasons.front(), "quantized KV"), "quantized KV refused");
+        check(contains(c.reasons.front(), "KvFormat::F16") &&
+                  contains(c.reasons.front(), "T4 attention itself supports INT8 KV") &&
+                  contains(c.reasons.front(), "per-32 scales") &&
+                  !contains(c.reasons.front(), "backend attention stage consumes fp16 KV"),
+              "quantized KV refusal is truthful about T4 INT8 support vs dense per-32 layout/plumbing");
+        Options ofp4 = o;
+        ofp4.kv_int8 = true;
+        ofp4.kv_fp4 = true;
+        Compatibility c2 = check_backend_compatibility(g, ofp4);
+        check(!c2.ok && contains(c2.reasons.front(), "per-32"), "NVFP4 KV refusal mentions dense layout");
+        Options ok8 = o;
+        ok8.kv_k8v5 = true;
+        Compatibility c3 = check_backend_compatibility(g, ok8);
+        check(!c3.ok && contains(c3.reasons.front(), "K8V5"), "K8V5 KV refusal mentions variant");
+    }
+    {
+        // format_for_linear covers the full shared ggml/engine type table (codec policy decides reach) instead of a
+        // short whitelist; engine-only ids and unknown ids map correctly.
+        Linear l;
+        l.type = 12;  // Q4_K
+        check(format_for_linear(l) == QuantFormat::Q4_K, "format_for_linear maps Q4_K");
+        l.type = 24;  // I8
+        check(format_for_linear(l) == QuantFormat::I8, "format_for_linear maps I8");
+        l.type = 40;  // NVFP4
+        check(format_for_linear(l) == QuantFormat::NVFP4, "format_for_linear maps NVFP4 blocks");
+        l.type = 108; // Q8P
+        check(format_for_linear(l) == QuantFormat::Q8P, "format_for_linear maps Q8P");
+        l.type = -1;
+        check(format_for_linear(l) == QuantFormat::Unknown, "format_for_linear rejects negative id");
+        l.type = 65000;
+        check(format_for_linear(l) == QuantFormat::Unknown, "format_for_linear rejects unknown id");
+        // A known block type now reaches the backend codec policy instead of the old short whitelist: on Ampere it
+        // resolves as Decode, or if a profile's codec refuses it the reason names Q4_K.
+        Weights wq = w;
+        wq.layers[0].qkv.type = 12;
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, wq, o, *dev, plans, &why);
+        if (r.ok()) {
+            const WeightPlan& qkv = plans.layers[0].mixer.qkv;
+            check(qkv.source_fmt == QuantFormat::Q4_K || qkv.device_fmt == QuantFormat::Q4_K,
+                  "Q4_K linear resolved through backend codec policy");
+        } else {
+            check(contains(why, "Q4_K"), "Q4_K linear refused naming format via codec policy");
+        }
     }
     {
         Options orr = o;
@@ -438,6 +564,110 @@ void test_f8_and_refusals() {
         Compatibility c = check_backend_compatibility(gv, o);
         check(!c.ok && contains(c.reasons.front(), "n_vocab"), "n_vocab < n_embd refused");
     }
+}
+
+void test_scratch_layout_helpers() {
+    const Geometry g = make_geometry();
+    const int rows = 3;
+    const uint64_t aq = static_cast<uint64_t>(g.n_head) * g.head_dim;
+    const uint64_t kv = static_cast<uint64_t>(g.n_kv) * g.head_dim;
+    const uint64_t want_attn = scratch_align_256(rows * 2 * aq * 4) + 2 * scratch_align_256(rows * kv * 4) +
+                               scratch_align_256(rows * aq * 4);
+    check(plan_attention_scratch_bytes(g, rows) == want_attn, "attention scratch bytes from geometry");
+    check(plan_ffn_scratch_bytes(g, rows) == 2 * scratch_align_256(static_cast<uint64_t>(rows) * g.n_ff * 4),
+          "ffn scratch bytes from geometry");
+    const uint64_t c = g.conv_channels(), vd = g.value_width(), hv = g.gdn_v_heads;
+    const uint64_t want_mixer = scratch_align_256(rows * c * 4) + scratch_align_256(rows * vd * 4) +
+                                2 * scratch_align_256(rows * hv * 4) + static_cast<uint64_t>(rows) * vd * 4;
+    check(plan_mixer_scratch_bytes(g, rows) == want_mixer, "mixer scratch bytes from geometry");
+    check(plan_head_scratch_bytes(g, rows) == scratch_align_256(static_cast<uint64_t>(rows) * g.n_embd * 4),
+          "head scratch bytes from geometry");
+    // Contiguity helper accepts exact T4 layout order and refuses gaps/overlaps.
+    alignas(256) static uint8_t buf[1 << 16];
+    uint8_t* p = buf;
+    const uint64_t q_bytes = scratch_align_256(rows * 2 * aq * 4);
+    const uint64_t k_bytes = scratch_align_256(rows * kv * 4);
+    const uint64_t v_bytes = scratch_align_256(rows * kv * 4);
+    check(attention_scratch_contiguous(g, rows, p, p + q_bytes, p + q_bytes + k_bytes,
+                                       p + q_bytes + k_bytes + v_bytes),
+          "attention contiguity helper accepts T4 layout order");
+    check(!attention_scratch_contiguous(g, rows, p, p + q_bytes + 256, p + q_bytes + k_bytes + 256,
+                                        p + q_bytes + k_bytes + v_bytes + 256),
+          "attention contiguity helper rejects gaps");
+    check(!attention_scratch_contiguous(g, rows, p, p + q_bytes, nullptr, p + 1),
+          "attention contiguity helper rejects null member");
+    check(ffn_scratch_contiguous(g, rows, p, p + plan_ffn_scratch_bytes(g, rows) / 2),
+          "ffn contiguity helper accepts T4 layout order");
+    check(!ffn_scratch_contiguous(g, rows, p, p + plan_ffn_scratch_bytes(g, rows) / 2 + 4),
+          "ffn contiguity helper rejects wrong offset");
+    uint64_t off = 0;
+    uint8_t* qkv = p;
+    off += scratch_align_256(static_cast<uint64_t>(rows) * c * 4);
+    uint8_t* z = p + off;
+    off += scratch_align_256(static_cast<uint64_t>(rows) * vd * 4);
+    uint8_t* gate = p + off;
+    off += scratch_align_256(static_cast<uint64_t>(rows) * hv * 4);
+    uint8_t* beta = p + off;
+    off += scratch_align_256(static_cast<uint64_t>(rows) * hv * 4);
+    uint8_t* y = p + off;
+    check(mixer_scratch_contiguous(g, rows, qkv, z, gate, beta, y),
+          "mixer contiguity helper accepts T4 layout order");
+    check(!mixer_scratch_contiguous(g, rows, qkv, z, gate, beta, y + 4),
+          "mixer contiguity helper rejects shifted tail");
+}
+
+void test_extension_gdn_plan_validation() {
+    const Geometry g = make_geometry();
+    const int h_v = g.gdn_v_heads, S = g.gdn_state, C = g.conv_channels(), VD = g.value_width();
+    MixerPlan m;
+    m.shape.kind = MixerKind::Gdn;
+    m.shape.n_embd = g.n_embd;
+    m.shape.n_head = h_v;
+    m.shape.head_dim = S;
+    m.shape.conv_width = 4;
+    m.shape.state_size = S;
+    m.shape.inner_size = C;
+    m.shape.gated = true;
+    auto set_mat = [](WeightPlan& w, int64_t rows, int64_t cols, QuantFormat fmt) {
+        w.data = dummy_ptr<float>();
+        w.rows = rows;
+        w.cols = cols;
+        w.source_fmt = fmt;
+        w.device_fmt = fmt;
+    };
+    set_mat(m.qkv, C, g.n_embd, QuantFormat::Q8_0);
+    set_mat(m.z, VD, g.n_embd, QuantFormat::Q8_0);
+    set_mat(m.a, h_v, g.n_embd, QuantFormat::BF16);
+    set_mat(m.b, h_v, g.n_embd, QuantFormat::BF16);
+    set_mat(m.conv, C, 4, QuantFormat::F32);
+    set_mat(m.out, g.n_embd, VD, QuantFormat::Q8_0);
+    m.dt_bias = dummy_ptr<float>();
+    m.a_log = dummy_ptr<float>();
+    m.norm_w = dummy_ptr<float>();
+    m.flags = dense::backend_ext::kMixerFlagGdnScaleDirect | dense::backend_ext::kMixerFlagGdnGateSilu;
+    m.state_bytes = static_cast<int64_t>((static_cast<uint64_t>(S) * h_v * S + static_cast<uint64_t>(C) * 3) * 4);
+    check(validate_extension_gdn_plan(g, m).ok(), "extension GDN plan validation accepts matched convention plan");
+    m.flags = dense::backend_ext::kMixerFlagGdnScaleDirect;  // missing SiLU gate convention flag
+    Result r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && contains(r.message, "flags do not record"),
+          "extension GDN plan validation refuses plan flags missing model convention");
+    m.flags |= dense::backend_ext::kMixerFlagGdnGateSilu;
+    m.state_bytes -= 4;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && contains(r.message, "state_bytes"), "extension GDN plan validation refuses wrong state size");
+    m.state_bytes += 4;
+    m.qkv.rows = C - 1;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && contains(r.message, "weight qkv"), "extension GDN plan validation refuses wrong weight shape");
+    m.qkv.rows = C;
+    m.conv.device_fmt = QuantFormat::Q8_0;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && r.status == Status::Refused && contains(r.message, "conv weight format"),
+          "extension GDN plan validation refuses unsupported conv format");
+    m.conv.device_fmt = QuantFormat::F32;
+    m.dt_bias = nullptr;
+    r = validate_extension_gdn_plan(g, m);
+    check(!r.ok() && contains(r.message, "dt_bias"), "extension GDN plan validation refuses missing scalar vectors");
 }
 
 void test_prepare_capture_policy() {
@@ -475,6 +705,10 @@ void test_mixed_device_and_fake_backend() {
     backend::test::FakeBackend fb86, fb75;
     backend::test::init_fake_backend(fb86, "cuda-ampere", 8, 6);
     backend::test::init_fake_backend(fb75, "cuda-turing", 7, 5);
+    // GDN requires a convention-matched extension; install the test qwen35 table on the fake backends too.
+    set_full_test_ext();
+    fb86.ops.extension = &test_ext_hook;
+    fb75.ops.extension = &test_ext_hook;
     backend::test::reset_fake_counters();
     std::unique_ptr<Device> dev86, dev75;
     check(create_device(fb86.backend, backend::test::fake_caps("RTX 3070", 8, 6), dev86).ok() && dev86,
@@ -501,6 +735,7 @@ void test_mixed_device_and_fake_backend() {
     // A mixed card missing a required stage refuses with the failing stage/card message.
     backend::test::FakeBackend fb_missing;
     backend::test::init_fake_backend(fb_missing, "cuda-turing", 7, 5);
+    fb_missing.ops.extension = &test_ext_hook;
     fb_missing.ops.mixer.info.available = false;
     std::unique_ptr<Device> dev_missing;
     check(create_device(fb_missing.backend, backend::test::fake_caps("RTX 2070S", 7, 5), dev_missing).ok() &&
@@ -591,6 +826,11 @@ void test_qwen35_extension_registration() {
     check(ops != nullptr && ops->gdn_step != nullptr && ops->gdn_chunk != nullptr &&
               ops->embed_rows != nullptr && ops->rms_norm != nullptr && ops->add_rows != nullptr,
           "qwen35 dense extension table callbacks populated");
+    check(ops != nullptr && ops->gdn_conventions == dense::backend_ext::kGdnConventionsQwen35All,
+          "qwen35 dense extension v2 declares all qwen35 GDN conventions");
+    check((dense::backend_ext::kGdnConventionsQwen35All & dense::backend_ext::kGdnConventionStateUpstream) != 0 &&
+              (dense::backend_ext::kGdnConventionsQwen35All & dense::backend_ext::kGdnConventionScaleDirect) != 0,
+          "qwen35 convention declaration includes upstream state/direct scale");
 
     auto check_registry = [&](const Backend& b, cuda::CudaArch arch, const char* label) {
         DeviceCaps c = cuda::cuda_caps_for(arch);
@@ -600,14 +840,16 @@ void test_qwen35_extension_registration() {
         check(cr.ok() && dev != nullptr, label);
         if (!dev) return;
         check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35", dense::backend_ext::kVersion) == ops,
-              "extension_for qwen35 v1 returns qwen35 table");
+              "extension_for qwen35 v2 returns qwen35 table");
         check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35moe", dense::backend_ext::kVersion) == ops,
-              "extension_for qwen35moe v1 returns qwen35 table");
+              "extension_for qwen35moe v2 returns qwen35 table");
         check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35", dense::backend_ext::kVersion + 1) == nullptr,
               "extension_for rejects wrong version");
+        check(extension_for<dense::backend_ext::Ops>(*dev, "qwen35", dense::backend_ext::kVersion - 1) == nullptr,
+              "extension_for rejects v1 extension request against v2 table");
         check(extension_for<dense::backend_ext::Ops>(*dev, "other", dense::backend_ext::kVersion) == nullptr,
               "extension_for rejects unknown arch");
-        check(has_extension(*dev, "qwen35", dense::backend_ext::kVersion), "has_extension qwen35 v1");
+        check(has_extension(*dev, "qwen35", dense::backend_ext::kVersion), "has_extension qwen35 v2");
     };
     check_registry(amp::make_backend(), cuda::CudaArch::Sm86, "ampere sm86 extension registry device");
     check_registry(backend::arch::turing::make_backend(), cuda::CudaArch::Sm75, "turing sm75 extension registry device");
@@ -705,8 +947,9 @@ void test_qwen35_extension_registration() {
             std::printf("  reason (%s): %s\n", label, why.c_str());
             return;
         }
-        check(plans.ext == ops && plans.ext_gdn && !plans.gdn_needs_extension,
-              "arch plan holds registered qwen35 extension GDN ops");
+        check(plans.ext == ops && plans.ext_gdn &&
+                  plans.gdn_conventions_required == required_gdn_conventions(g),
+              "arch plan holds registered qwen35 extension GDN ops/conventions");
         bool mismatch = false;
         for (const std::string& warn : plans.warnings)
             if (contains(warn, "MixerOps") || contains(warn, "generic")) mismatch = true;
@@ -727,7 +970,7 @@ void test_qwen35_registry_clear_and_force_paths() {
     check(create_device(amp::make_backend(), caps86(), dev).ok() && dev != nullptr, "device for force/clear tests");
     if (!dev) return;
 
-    // Force mode's generic-mixer permission must not displace a registered extension (extension preferred; no warning).
+    // Force mode uses the registered extension (no generic-mixer permission is consulted).
     {
         Options o = make_options();
         o.backend_allow_generic_mixer = true;
@@ -735,16 +978,16 @@ void test_qwen35_registry_clear_and_force_paths() {
         ModelPlans plans;
         std::string why;
         Result r = build_model_plans(g, w, o, *dev, plans, &why);
-        check(r.ok() && plans.ext == extension_ops() && plans.ext_gdn && !plans.gdn_needs_extension,
-              "force permission keeps registered qwen35 extension active");
+        check(r.ok() && plans.ext == extension_ops() && plans.ext_gdn,
+              "force mode keeps registered qwen35 extension active");
         bool mismatch = false;
         for (const std::string& warn : plans.warnings)
             if (contains(warn, "MixerOps") || contains(warn, "generic")) mismatch = true;
         check(!mismatch, "force with extension records no generic mismatch warning");
     }
 
-    // Clear all old-GPU extension registries: strict auto refuses GDN mismatch; force/generic permission builds with
-    // the generic T4 mixer and records its warning.
+    // Clear all old-GPU extension registries: auto strict AND force/legacy-flag both refuse cleanly (never run the
+    // mismatched generic T4 GDN).
     backend::arch::ampere::clear_extension_registry();
     backend::arch::turing::clear_extension_registry();
 #if defined(BASALT_INFERRUM_PROFILE_LEGACY)
@@ -768,16 +1011,9 @@ void test_qwen35_registry_clear_and_force_paths() {
         ModelPlans plans;
         std::string why;
         Result r = build_model_plans(g, w, o, *dev, plans, &why);
-        check(r.ok() && plans.ext == nullptr && plans.gdn_needs_extension,
-              "cleared registry force/generic path still builds generic mixer");
-        if (r.ok()) {
-            bool warned = false;
-            for (const std::string& warn : plans.warnings)
-                if (contains(warn, "generic T4 MixerOps")) warned = true;
-            check(warned, "cleared registry generic path records mismatch warning");
-        } else {
-            std::printf("  reason: %s\n", why.c_str());
-        }
+        check(!r.ok() && r.status == Status::Refused && contains(why, "no matching dense extension") &&
+                  !plans.ext_gdn,
+              "cleared registry force/legacy-flag path refuses instead of generic T4 mixer");
     }
     // Re-register so any later tests see the extension again (idempotent after clear).
     check(register_extensions().ok(), "re-register qwen35 extension after clear");
@@ -811,7 +1047,8 @@ void test_ampere_plan_auto_extension() {
         return;
     }
     check(plans.ext == basalt::models::qwen35::backend_ext::extension_ops(), "plan holds registered qwen35 extension table");
-    check(plans.ext_gdn && !plans.gdn_needs_extension, "plan reports extension GDN ops active");
+    check(plans.ext_gdn && plans.gdn_conventions_declared == dense::backend_ext::kGdnConventionsQwen35All,
+          "plan reports extension GDN ops active with declared conventions");
     bool mismatch_warning = false;
     for (const std::string& warn : plans.warnings)
         if (contains(warn, "MixerOps") || contains(warn, "generic")) mismatch_warning = true;
@@ -823,14 +1060,16 @@ void test_ampere_plan_auto_extension() {
     check(l0.mixer.state_bytes ==
               static_cast<int64_t>((static_cast<uint64_t>(g.gdn_state) * g.gdn_v_heads * g.gdn_state +
                                     static_cast<uint64_t>(g.conv_channels()) * 3) * 4),
-          "upstream-layout GDN state size validated by prepare");
+          "upstream-layout GDN state_bytes recorded and validated by adapter");
 }
 
 }  // namespace
 
 int main() {
     test_env_and_sampler_rules();
-    test_ampere_plan_generic_mixer();   // registry empty here: verifies auto fallback refusal before qwen35 registration
+    test_scratch_layout_helpers();
+    test_extension_gdn_plan_validation();
+    test_gdn_requires_extension_auto_and_force();   // registry empty: auto + force both refuse, no generic GDN
     test_qwen35_extension_registration();
     test_ampere_plan_auto_extension();
     test_qwen35_registry_clear_and_force_paths();
