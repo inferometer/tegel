@@ -218,7 +218,7 @@ struct RopeArgs {
 ///   norm   [hc][n_embd] F32 (flat hc*n_embd)
 ///   down   [hc_lr][hc*n_embd]
 ///   up     [hc*n_embd][hc_lr]
-///   inject [hc][hc*n_embd]
+///   inject [hc][hc*n_embd], or empty (null data, rows=0) for the final output mixer; inject_out must then be null.
 struct HcPlan {
     backend::WeightPlan norm;
     backend::WeightPlan down;
@@ -317,6 +317,9 @@ struct GdnPlan {
     float eps = 0.0f;
 };
 
+/// Calling convention/scratch: `scratch` must hold at least gdn_scratch_bytes() bytes (256-byte aligned); the op
+/// uses it for the per-token projections/intermediates and does not allocate or synchronize.  Supported weight
+/// formats: see linear_format_supported() (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K).
 struct GdnArgs {
     const float* x = nullptr;    ///< device [rows][n_embd] FP32 (already pre-normed by the caller)
     float* out = nullptr;        ///< device [rows][n_embd] FP32 (residual is added by the caller's add_rows)
@@ -325,6 +328,13 @@ struct GdnArgs {
     backend::Scratch scratch;
     backend::Stream stream;
 };
+
+/// Scratch bytes GdnArgs::scratch needs for the given geometry (per-token workspace, reused across rows).
+inline constexpr uint64_t gdn_scratch_bytes(int64_t conv_channels, int64_t v_heads, int64_t state_size) {
+    const uint64_t v = static_cast<uint64_t>(v_heads) * static_cast<uint64_t>(state_size);
+    const uint64_t floats = static_cast<uint64_t>(conv_channels) + 2 * v + 3 * static_cast<uint64_t>(v_heads);
+    return (floats * 4ull + 255ull) & ~255ull;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // QSA sparse attention + indexer (qsa.hpp, qsa_select.hpp, qsa_decode_attn.hpp, qsa_prompt_attn.hpp,
@@ -474,21 +484,28 @@ struct QsaAttnArgs {
 // PLE (per-layer embeddings; kernels/ple.hpp, prefill/ple.cpp, decode/native_dense.cpp; host gather ngram.cpp)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// PLE layer weights (one layer, `blk.1.*`).  Shapes:
+/// PLE layer weights (one layer, `blk.1.*`).  Shapes (WeightPlan rows x cols):
 ///   key    [hc*n_embd][n_embd]   `ple_key.weight` (BF16 in compat pack; native GGUF key types also allowed)
 ///   value  [n_embd][n_embd]      `ple_value.weight` (BF16)
-///   conv   [hc*n_embd][conv_kernel] F16 `ple_conv1d.weight`, GGML layout flat index k + conv_kernel*c
-///   norm_key/query/conv device F32 [hc*n_embd] (grouped norm gammas; see ple.hpp)
-///   hc, n_embd, conv_kernel: geometry.
-/// The op processes `rows` tokens sequentially, updating `hist_rows` in place (row-fastest normalized history:
-/// NG_HIST = conv_kernel - 1 rows per channel, layout hist[channel*NG_HIST + row], oldest first — see ple.hpp).
-/// For each token: emb = gathered n-gram rows [n_embd] FP32 (host-side PleTable read, passed in), hidden = R
-/// [hc*n_embd] FP32 residual stack of that token:
-///   key = grouped_norm(key @ emb), query = grouped_norm(hidden), value = value @ emb
+///   conv   [hc*n_embd][conv_kernel] F16/F32/BF16 `ple_conv1d.weight`; row c holds its conv_kernel taps
+///          k=0..conv_kernel-1 (GGUF shape [conv_kernel, hc*n_embd], ne0=conv_kernel fastest -> flat k + conv_kernel*c)
+///   norm_key/query/conv device F32 [hc*n_embd] (per-stream gammas, memory order stream c, column d: c*n_embd+d)
+///   hc, n_embd, conv_kernel, dilation (Qwen4: hc=4, conv_kernel=4, dilation=3); history_rows=(conv_kernel-1)*dilation.
+/// The op processes `rows` tokens sequentially, updating `hist_rows` in place after each token.  `hist_rows` is
+/// row-fastest: hist_rows[c*history_rows + r], r=0 oldest .. history_rows-1 newest, holding the last `history_rows`
+/// NORMALIZED rows of channel c (upstream `native_ple_postops_body.inc`: NG_HIST=9 for dilation 3, kernel 4).
+/// For each token: emb = gathered n-gram rows [n_embd] FP32 (host-side PleTable read, passed in), hidden = R row
+/// [hc*n_embd] FP32 residual stack:
+///   key = grouped_norm(key @ emb), query = grouped_norm(hidden): for each stream c (row of n_embd),
+///         scale = rsqrt(mean_d x[c,d]^2 + eps); y[c,d] = scale * x[c,d] * gamma[c*n_embd+d]
 ///   s[c] = sum_d key[c,d]*query[c,d] / sqrt(n_embd); gate[c] = sigmoid(sign(s)*sqrt(max(|s|,1e-6)))
-///   gated[c,d] = value[d] * gate[c]; normalized = grouped_norm(gated); conv = causal conv on normalized history;
-///   R' = hidden + gated + silu(conv); history advances with normalized.
-/// Exact grouped-norm/gamma layout is the upstream one (kernels/ple.hpp); see also native_ple_postops.cu.
+///   gated[c,d] = value[d] * gate[c]; normalized = grouped_norm(gated, norm_conv)
+///   conv[c] = sum_{k=0}^{conv_kernel-2} normalized_at_token(t - (conv_kernel-1-k)*dilation)[c]
+///             * conv_weight[c,k] + normalized[c]*conv_weight[c,conv_kernel-1]
+///   R'[:,c] = R[:,c] + gated[:,c] + silu(conv[c])
+///   then history shifts left and normalized is appended as the newest row.
+/// Upstream derives conv taps from the history at row k*dilation (0,3,6 for K=4, dilation=3), matching the
+/// token offsets above.
 struct PlePlan {
     backend::WeightPlan key;
     backend::WeightPlan value;
@@ -499,16 +516,28 @@ struct PlePlan {
     int hc = 0;
     int n_embd = 0;
     int conv_kernel = 0;
+    int dilation = 3;
+    int history_rows = 0;  ///< 0 => (conv_kernel - 1) * dilation
 };
 
+/// `scratch` must hold at least ple_scratch_bytes() bytes.  emb is [rows][n_embd] gathered rows (host table lookup,
+/// head-slowest: 16 heads x (n_embd/16) per token, as upstream PleTable::gather_batch emits), R is the residual
+/// stack in/out, hist_rows is [hc*n_embd][history_rows] row-fastest in/out.
 struct PleArgs {
     const float* emb = nullptr;      ///< device [rows][n_embd] FP32 gathered rows (host table lookup)
     float* R = nullptr;              ///< device [rows][hc*n_embd] FP32 residual stack in/out
-    float* hist_rows = nullptr;      ///< device [hc*n_embd][conv_kernel-1] FP32 row-fastest, in/out
+    float* hist_rows = nullptr;      ///< device [hc*n_embd][history_rows] FP32 row-fastest, in/out
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;
 };
+
+/// Scratch bytes PleArgs::scratch needs: per-token work buffers (key, query, gated, normalized + value).
+inline constexpr uint64_t ple_scratch_bytes(int64_t hc, int64_t n_embd) {
+    const uint64_t d = static_cast<uint64_t>(hc) * static_cast<uint64_t>(n_embd);
+    const uint64_t floats = 4 * d + static_cast<uint64_t>(n_embd);
+    return (floats * 4ull + 255ull) & ~255ull;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Gated shared expert (kernels/shared_expert.hpp, prefill/shared_expert.cpp, layer_ops.cpp :moe_shared)
@@ -534,6 +563,16 @@ struct SharedExpertGatedArgs {
     backend::Scratch scratch;
     backend::Stream stream;
 };
+
+/// Scratch bytes SharedExpertGatedArgs::scratch needs (per-row SwiGLU intermediate [rows][n_ff]).
+inline constexpr uint64_t shared_expert_scratch_bytes(int64_t rows, int64_t n_ff) {
+    return (static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
+}
+
+/// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
+/// Every op that decodes a WeightPlan matrix uses this same set and returns a clear refusal for any other format.
+bool linear_format_supported(backend::QuantFormat fmt);
+const char* linear_supported_formats();
 
 // ---------------------------------------------------------------------------------------------------------------
 // The extension table
@@ -573,12 +612,14 @@ uint32_t required_ops(const Geometry& geometry);
 
 /// Registers this model's extension table with every old-GPU backend registry compiled into this build (legacy:
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
-/// an upstream profile returns NotImplemented without side effects.  This v1 table has no implemented ops yet:
-/// the function returns NotImplemented and registers nothing rather than advertising an unusable table.
+/// an upstream profile returns NotImplemented without side effects.  The table holds the Phase 1 portable CUDA ops
+/// (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/ple_block/shared_expert_gated); the four QSA
+/// ops stay null until Phase 2, so the planner still refuses a full Qwen4 run naming exactly those ops.
 backend::Result register_extensions();
 
-/// The model-owned extension table pointer (currently all-null; implemented ops are added here as backends are
-/// ported).  Exposed for tests and future registration without constructing a Device.
+/// The model-owned extension table pointer (Phase 1 portable CUDA ops in old-GPU builds, all-null in upstream
+/// builds; QSA ops remain null until they are ported).  Exposed for tests and registration without constructing a
+/// Device.
 const Ops* extension_ops();
 
 }  // namespace basalt::models::qwen4exp::backend_ext

@@ -3,7 +3,7 @@
 //
 // Covers:
 //   * backend_ext ABI metadata: op names/masks, required_ops per geometry (MoE+PLE, no-PLE, dense), implemented_ops,
-//     registration refusal of the currently empty v1 table, extension_for lookup through a device OpTable::extension;
+//     Phase 1 table registration, extension_for lookup through a device OpTable::extension;
 //   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
 //     header/lines/order/unknown-type/total-mismatch refusals;
 //   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
@@ -19,6 +19,14 @@
 #include "basalt/backend/ops.hpp"
 #include "basalt/backend/plan.hpp"
 #include "backend/fake_backend.hpp"
+#if defined(BASALT_INFERRUM_OLDGPU)
+#include "backend/arch/ampere/ext_ampere.hpp"
+#include "backend/arch/turing/ext_turing.hpp"
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#include "backend/arch/pascal/ext_pascal.hpp"
+#include "backend/arch/volta/ext_volta.hpp"
+#endif
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -298,11 +306,35 @@ void test_abi_metadata() {
     partial.rope = nullptr;
     check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
           "implemented_ops derives from non-null pointers");
-    check(implemented_ops(extension_ops()) == 0, "model-owned v1 table starts empty");
+
+    const uint32_t qsa_ops = op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
+                             op_bit(OpBit::QsaPromptAttn);
+#if defined(BASALT_INFERRUM_OLDGPU)
+    check(implemented_ops(extension_ops()) == (kAllOps & ~qsa_ops),
+          "Phase 1 extension table implements every op except the four QSA ops");
+#else
+    check(implemented_ops(extension_ops()) == 0, "upstream profile keeps an empty old-GPU extension table");
+#endif
     const Result reg = register_extensions();
-    check(reg.status == Status::NotImplemented, "register_extensions refuses the empty v1 table");
-    check(contains(reg.message, "no implemented ops yet") || contains(reg.message, "no old-GPU backend registries"),
-          "registration refusal explains the empty table / profile");
+#if defined(BASALT_INFERRUM_OLDGPU)
+    check(reg.ok(), "register_extensions registers the Phase 1 table");
+    check(backend::arch::ampere::extension_lookup("qwen4exp", kVersion) == extension_ops(),
+          "Ampere registry returns the ext-phase1 table");
+    check(backend::arch::turing::extension_lookup("qwen4exp", kVersion) == extension_ops(),
+          "Turing registry returns the ext-phase1 table");
+#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+    check(backend::arch::pascal::extension_lookup("qwen4exp", kVersion) == extension_ops(),
+          "Pascal registry returns the ext-phase1 table");
+    check(backend::arch::volta::extension_lookup("qwen4exp", kVersion) == extension_ops(),
+          "Volta registry returns the ext-phase1 table");
+#endif
+    check(backend::arch::ampere::extension_lookup("qwen4exp", kVersion + 1) == nullptr,
+          "wrong version in registry returns null");
+    check(backend::arch::ampere::extension_lookup("other", kVersion) == nullptr,
+          "wrong arch in registry returns null");
+#else
+    check(reg.status == Status::NotImplemented, "upstream profile refuses old-GPU extension registration");
+#endif
 }
 
 void test_extension_lookup_through_device() {
@@ -408,6 +440,32 @@ void test_planner_refusals() {
         check(!p.supported && contains(p.reason, "qwen4exp backend extension v1 is missing ops: gdn_chunk, ple_block"),
               "partial extension names exact missing ops");
         check(!contains(p.reason, "no qwen4exp backend extension"), "partial extension is not reported absent");
+    }
+    // 2b. The real Phase 1 extension table: present and listed, but the four QSA ops are still missing.
+#if defined(BASALT_INFERRUM_OLDGPU)
+    {
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, extension_ops(), free8)}, text_options());
+        check(!p.supported &&
+                  contains(p.reason,
+                          "qwen4exp backend extension v1 is missing ops: qsa_index_append, qsa_select, "
+                          "qsa_decode_attn, qsa_prompt_attn"),
+              "Phase 1 table reports exactly the four unimplemented QSA ops");
+    }
+#endif
+    // 2c. Phase 1 linear decoder format contract: dense formats outside its supported set are refused up front.
+    {
+        Ops full = full_ops();
+        PackSurvey bad = local_a3b_pack();
+        bad.dense_formats = {QuantFormat::Q2_K};
+        const OldGpuPlan p = plan_oldgpu(bad, {survey_for(*f.dev, &full, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "not supported by the Qwen4 extension linear decoder") &&
+                  contains(p.reason, "F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K"),
+              "planner refuses dense formats the extension linear decoder cannot consume");
+        PackSurvey ok_formats = local_a3b_pack();
+        ok_formats.dense_formats = {QuantFormat::BF16, QuantFormat::F16, QuantFormat::F32};
+        ok_formats.gguf_formats = {QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::Q4_K, QuantFormat::Q6_K};
+        const OldGpuPlan p2 = plan_oldgpu(ok_formats, {survey_for(*f.dev, &full, free8)}, text_options());
+        check(p2.supported, "planner accepts every format the Phase 1 extension linear decoder supports");
     }
 
     // 3. Missing generic T0 stage (moe) with a full extension.

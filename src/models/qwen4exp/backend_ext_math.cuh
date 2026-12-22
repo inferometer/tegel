@@ -1,0 +1,276 @@
+// src/models/qwen4exp/backend_ext_math.cuh - host/device scalar math shared by the Qwen4 extension host reference
+// (backend_ext_host.cpp) and its portable CUDA kernels (backend_ext_kernels.cu).
+//
+// Supported weight formats for matrix ops: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.  The block decoders are
+// transcribed from ggml (llama.cpp 3cf03257f219, MIT) via the fork's exact scalar codec
+// (src/backend/common/codec/reference.cpp), so the host reference and device kernels decode the same bytes the
+// old-GPU CodecOps uploads for Qwen4's dense/gguf weights (BF16/F32/F16 dense section, Q5_K/Q8_0 gguf rows, Q6_K
+// head).  Unsupported formats are refused by the callers before decoding (never silently skipped).
+#pragma once
+
+#include "basalt/backend/types.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__CUDACC__)
+#include <cuda_runtime.h>
+#define Q4_HD __host__ __device__
+#define Q4_INLINE __device__ __forceinline__
+#else
+#define Q4_HD
+#define Q4_INLINE inline
+#endif
+
+namespace basalt::models::qwen4exp::backend_ext::math {
+
+using backend::QuantFormat;
+
+Q4_HD inline uint16_t rd16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+Q4_HD inline uint32_t rd32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+Q4_HD inline float bits_to_f32(uint32_t bits) {
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#else
+    float f;
+    std::memcpy(&f, &bits, sizeof bits);
+    return f;
+#endif
+}
+
+Q4_HD inline float fp16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t man = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while ((man & 0x400u) == 0) {
+                man <<= 1;
+                --exp;
+            }
+            man &= 0x3FFu;
+            bits = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp - 15 + 127) << 23) | (man << 13);
+    }
+    return bits_to_f32(bits);
+}
+
+Q4_HD inline float bf16_to_f32(uint16_t h) {
+    return bits_to_f32(static_cast<uint32_t>(h) << 16);
+}
+
+Q4_HD inline float exp_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return expf(x);
+#else
+    return std::exp(x);
+#endif
+}
+
+Q4_HD inline float log1p_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return log1pf(x);
+#else
+    return std::log1p(x);
+#endif
+}
+
+Q4_HD inline float sqrt_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return sqrtf(x);
+#else
+    return std::sqrt(x);
+#endif
+}
+
+Q4_HD inline float rsqrt_f32(float x) {
+#if defined(__CUDA_ARCH__)
+    return rsqrtf(x);
+#else
+    return 1.0f / std::sqrt(x);
+#endif
+}
+
+Q4_HD inline float sigmoid(float x) { return 1.0f / (1.0f + exp_f32(-x)); }
+Q4_HD inline float silu(float x) { return x / (1.0f + exp_f32(-x)); }
+Q4_HD inline float softplus(float x) { return x > 20.0f ? x : log1p_f32(exp_f32(x)); }
+
+/// True for the matrix formats this extension's decoder supports.
+Q4_HD inline bool format_supported(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::F32:
+        case QuantFormat::F16:
+        case QuantFormat::BF16:
+        case QuantFormat::Q8_0:
+        case QuantFormat::Q4_K:
+        case QuantFormat::Q5_K:
+        case QuantFormat::Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Elements and bytes per block, or 0 for unsupported formats / element formats (elems=1 for element formats).
+Q4_HD inline int64_t block_elems(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::F32:
+        case QuantFormat::F16:
+        case QuantFormat::BF16: return 1;
+        case QuantFormat::Q8_0: return 32;
+        case QuantFormat::Q4_K:
+        case QuantFormat::Q5_K:
+        case QuantFormat::Q6_K: return 256;
+        default: return 0;
+    }
+}
+
+Q4_HD inline int64_t block_bytes(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::F32: return 4;
+        case QuantFormat::F16:
+        case QuantFormat::BF16: return 2;
+        case QuantFormat::Q8_0: return 34;
+        case QuantFormat::Q4_K: return 144;
+        case QuantFormat::Q5_K: return 176;
+        case QuantFormat::Q6_K: return 210;
+        default: return 0;
+    }
+}
+
+/// Row byte stride for `cols` columns, or -1 when the format is unsupported or cols is not a whole number of
+/// blocks (element formats require cols > 0; block formats require cols % block_elems == 0).
+Q4_HD inline int64_t row_bytes(QuantFormat fmt, int64_t cols) {
+    if (cols <= 0) return -1;
+    const int64_t elems = block_elems(fmt);
+    const int64_t bytes = block_bytes(fmt);
+    if (elems <= 0 || bytes <= 0) return -1;
+    if (elems == 1) return cols * bytes;
+    if (cols % elems != 0) return -1;
+    return (cols / elems) * bytes;
+}
+
+Q4_HD inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = static_cast<uint8_t>(q[j] & 63);
+        m = static_cast<uint8_t>(q[j + 4] & 63);
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+/// One element `k` of a row (row points at row start).  `k` must be in [0, cols) and fmt supported.
+Q4_HD inline float load_elem(const uint8_t* row, QuantFormat fmt, int64_t k) {
+    switch (fmt) {
+        case QuantFormat::F32: return bits_to_f32(rd32(row + 4 * k));
+        case QuantFormat::F16: return fp16_to_f32(rd16(row + 2 * k));
+        case QuantFormat::BF16: return bf16_to_f32(rd16(row + 2 * k));
+        case QuantFormat::Q8_0: {
+            const int64_t b = k / 32;
+            const int64_t j = k - b * 32;
+            const uint8_t* blk = row + b * 34;
+            return fp16_to_f32(rd16(blk)) * static_cast<float>(static_cast<int8_t>(blk[2 + j]));
+        }
+        case QuantFormat::Q4_K: {
+            // block_q4_K: f16 d(0..1), f16 dmin(2..3), scales[12](4..15), qs[128](16..143)
+            const int64_t blk_i = k / 256;
+            const int64_t idx = k - blk_i * 256;
+            const uint8_t* blk = row + blk_i * 144;
+            const float d = fp16_to_f32(rd16(blk));
+            const float mn = fp16_to_f32(rd16(blk + 2));
+            const int64_t sub = idx / 32;      // 0..7
+            const int64_t l = idx % 32;
+            uint8_t sc = 0, m = 0;
+            get_scale_min_k4(static_cast<int>(sub), blk + 4, sc, m);
+            const uint8_t q = blk[16 + (sub / 2) * 32 + l];
+            const int nib = (sub % 2 == 0) ? (q & 0x0F) : (q >> 4);
+            return d * static_cast<float>(sc) * static_cast<float>(nib) - mn * static_cast<float>(m);
+        }
+        case QuantFormat::Q5_K: {
+            // block_q5_K: f16 d(0..1), f16 dmin(2..3), scales[12](4..15), qh[32](16..47), ql[128](48..175)
+            const int64_t blk_i = k / 256;
+            const int64_t idx = k - blk_i * 256;
+            const uint8_t* blk = row + blk_i * 176;
+            const float d = fp16_to_f32(rd16(blk));
+            const float mn = fp16_to_f32(rd16(blk + 2));
+            const int64_t sub = idx / 32;      // 0..7
+            const int64_t l = idx % 32;
+            const int64_t pair = sub / 2;      // 0..3
+            uint8_t sc = 0, m = 0;
+            get_scale_min_k4(static_cast<int>(sub), blk + 4, sc, m);
+            const uint8_t ql = blk[48 + pair * 32 + l];
+            const uint8_t qh = blk[16 + l];
+            const int nib = (sub % 2 == 0) ? (ql & 0x0F) : (ql >> 4);
+            const uint8_t mask = static_cast<uint8_t>((sub % 2 == 0 ? 1u : 2u) << (2 * pair));
+            const int hi = (qh & mask) ? 16 : 0;
+            return d * static_cast<float>(sc) * static_cast<float>(nib + hi) - mn * static_cast<float>(m);
+        }
+        case QuantFormat::Q6_K: {
+            // block_q6_K: ql[128](0..127), qh[64](128..191), int8 scales[16](192..207), f16 d(208..209)
+            const int64_t blk_i = k / 256;
+            const int64_t idx = k - blk_i * 256;
+            const uint8_t* blk = row + blk_i * 210;
+            const float d = fp16_to_f32(rd16(blk + 208));
+            const int64_t half = idx / 128;    // 0,1
+            const int64_t r = idx - half * 128;
+            const int64_t qgroup = r / 32;     // 0..3
+            const int64_t pos = r % 32;
+            const uint8_t* ql = blk + half * 64;
+            const uint8_t* qh = blk + 128 + half * 32;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+            int nib;
+            int shift;
+            if (qgroup == 0) {
+                nib = ql[pos] & 0x0F;
+                shift = 0;
+            } else if (qgroup == 1) {
+                nib = ql[pos + 32] & 0x0F;
+                shift = 2;
+            } else if (qgroup == 2) {
+                nib = ql[pos] >> 4;
+                shift = 4;
+            } else {
+                nib = ql[pos + 32] >> 4;
+                shift = 6;
+            }
+            const int q = (nib | (((qh[pos] >> shift) & 3) << 4)) - 32;
+            const int is = static_cast<int>(pos / 16) + static_cast<int>(qgroup) * 2;
+            return d * static_cast<float>(sc[is]) * static_cast<float>(q);
+        }
+        default: return 0.0f;
+    }
+}
+
+/// Dot product of one matrix row [cols] with x [cols], accumulating in FP32 in ascending k order.
+Q4_INLINE float dot_row(const uint8_t* row, QuantFormat fmt, int64_t cols, const float* x) {
+    float acc = 0.0f;
+    for (int64_t k = 0; k < cols; ++k) acc = fmaf(load_elem(row, fmt, k), x[k], acc);
+    return acc;
+}
+
+/// Element access to a matrix given a validated row stride.
+Q4_HD inline float mat_elem(const uint8_t* data, QuantFormat fmt, int64_t row_bytes, int64_t cols, int64_t r,
+                            int64_t c) {
+    (void) cols;
+    const uint8_t* row = data + r * row_bytes;
+    return load_elem(row, fmt, c);
+}
+
+}  // namespace basalt::models::qwen4exp::backend_ext::math
