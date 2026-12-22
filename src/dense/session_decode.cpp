@@ -182,6 +182,12 @@ int Session::round_rows(int slots) const {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (m_.backend_active()) {
+        err = m_.o.arch + ": backend stage-op path disables batched multi-session windows";
+        return false;
+    }
+#endif
     if (r.n_tokens < 1 || r.n_tokens > kWindow) {
         err = "a decode window of " + std::to_string(r.n_tokens) + " rows";
         return false;
@@ -255,6 +261,12 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (m_.backend_active()) {
+        err = m_.o.arch + ": backend stage-op path disables batched multi-session windows";
+        return false;
+    }
+#endif
     std::vector<BatchSeg> segs;
     std::vector<int32_t> pos3;
     batch_pack(v, segs, pos3);
@@ -367,6 +379,11 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 
 Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (m_.backend_active())
+        return fail(m_.o.arch + ": backend stage-op path does not implement masked redraw/resample_row yet "
+                               "(the upstream sampler kernel has no old-GPU profile cubins)");
+#endif
     std::string e;
     kernels::SamplerParams sp = sampling_;
     sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
@@ -377,6 +394,11 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (n <= 0 || row0 < 0 || row0 + n > kWindow) return fail("row_logprobs: rows out of range");
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (m_.backend_active())
+        return fail(m_.o.arch + ": backend stage-op path does not implement row_logprobs yet "
+                               "(the upstream row_logprobs kernel has no old-GPU profile cubins)");
+#endif
     std::string e;
     if (!lp_buffers(e)) return fail(e);
     float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab);
@@ -592,7 +614,10 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
     st_.dgreedy = (m_.w.dflash.sel_u_scale != nullptr) || !sampled || !sampling_.draw_drafts;
-    if (sampled && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
+    // The wide-sampler reserve is an upstream-sampler resource (CUB query in kernels/sampler.cu, whose old-GPU target
+    // lacks sm60..75 cubins).  The backend SampleOps path sizes its own scratch in draw() instead.
+    if (backend_detail::upstream_dense_startup_needed(m_.backend_active()) && sampled && !narrow &&
+        !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
         err = "out of device memory for the sampler";
         return false;
     }
@@ -686,6 +711,15 @@ Result Session::draw(int T, cudaStream_t stream) {
         // Unsupported sampler parameters/features: keep the shared upstream sampler (documented fallback).
     }
     // INFERRUM-END
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (m_.backend_active()) {
+        std::string why;
+        if (!backend_detail::sample_params_supported(sampling_, &why) || why.empty())
+            why = why.empty() ? "sample stage unavailable on the backend device" : why;
+        return fail(m_.o.arch + ": backend stage-op path cannot draw with these sampler parameters (" + why +
+                    "); the upstream sampler kernel has no old-GPU profile cubins");
+    }
+#endif
     kernels::sample_tokens(st_.logits, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
                            st_.picks, stream);
     return {};

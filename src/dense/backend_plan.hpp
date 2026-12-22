@@ -696,6 +696,12 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     return {};
 }
 
+/// Whether model startup/ensure must initialize the upstream dense product kernels (MMQ contexts and tile loads,
+/// gqa warmup, and the MMQ iota identity row map).  The migrated backend path uses its own T0 stage ops and never
+/// launches those upstream kernels; on old-GPU profiles the upstream targets carry only sm80/86 cubins, so touching
+/// them on sm60..75 fails with "no kernel image".  Keep the upstream path unchanged (true when not backend-active).
+inline bool upstream_dense_startup_needed(bool backend_active) { return !backend_active; }
+
 /// Scratch span sizes computed from geometry (mirrors the T4 stage layouts) instead of pointer subtraction between
 /// unrelated scratch members.  model.cpp carves the reused dense scratch members in these exact T4-layout orders and
 /// checks contiguity at allocation time; backend_run.hpp reports these computed sizes with the region's base pointer.
