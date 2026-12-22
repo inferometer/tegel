@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(128) router_topk_kernel(RouterDev r) {
                 sum += best_w;
             }
         }
-        if (bad || (r.normalize && !vol_f32_finite(sum))) {
+        if (bad || (r.normalize && (!vol_f32_finite(sum) || !(sum > 0.0f)))) {
             for (int k = 0; k < r.top_k; ++k) {
                 idrow[k] = -1;
                 wrow_out[k] = 0.0f;
@@ -214,10 +214,21 @@ __global__ void __launch_bounds__(128) router_topk_kernel(RouterDev r) {
             if (r.status != nullptr) r.status[row] = kRouterStatusDegenerate;
             return;
         }
-        if (r.normalize && sum > 0.0f) {
+        if (r.normalize) {
             for (int k = 0; k < r.top_k; ++k) wrow_out[k] /= sum;
         }
-        for (int k = 0; k < r.top_k; ++k) wrow_out[k] *= r.routed_scale;
+        for (int k = 0; k < r.top_k; ++k) {
+            wrow_out[k] *= r.routed_scale;
+            if (!vol_f32_finite(wrow_out[k])) bad = true;
+        }
+        if (bad) {
+            for (int k = 0; k < r.top_k; ++k) {
+                idrow[k] = -1;
+                wrow_out[k] = 0.0f;
+            }
+            if (r.status != nullptr) r.status[row] = kRouterStatusDegenerate;
+            return;
+        }
         if (r.status != nullptr) r.status[row] = kRouterStatusOk;
     }
 }
@@ -435,6 +446,41 @@ Result launch_moe_experts(void* stream, const MoeExpertLaunchArgs& a) {
     }
     if (a.down.data == nullptr || !vol_format_is_supported(a.down.fmt)) {
         return refused("volta moe: down blob missing or unsupported format");
+    }
+    // Expert I8/F8_E4M3 scale guard: this backend does not apply per-expert scales, so null scales plus an explicit
+    // kWeightFlagUnitScale (carried in ExpertMatLaunch::unit_scale) is required and any separate scale pointer is refused.
+    auto check_expert_scale = [&](const ExpertMatLaunch& m, const char* what) -> Result {
+        if (m.data == nullptr || !vol_format_uses_row_scales(m.fmt)) return {};
+        if (m.scales != nullptr) {
+            return refused(std::string("volta moe: ") + what +
+                           " I8/F8_E4M3 expert blob has separate scales; per-expert scales are not applied by this "
+                           "backend (use a unit-scaled blob: null scales + kWeightFlagUnitScale)");
+        }
+        if (!m.unit_scale) {
+            return refused(std::string("volta moe: ") + what +
+                           " I8/F8_E4M3 expert blob uses null scales without kWeightFlagUnitScale (set the explicit "
+                           "unit-scale flag on the expert view/layer)");
+        }
+        return {};
+    };
+    Result sr;
+    if (!a.gated) {
+        sr = check_expert_scale(a.up, "up");
+        if (!sr.ok()) return sr;
+        sr = check_expert_scale(a.down, "down");
+        if (!sr.ok()) return sr;
+    } else if (a.fused_gate_up) {
+        sr = check_expert_scale(a.gate_up, "gate_up");
+        if (!sr.ok()) return sr;
+        sr = check_expert_scale(a.down, "down");
+        if (!sr.ok()) return sr;
+    } else {
+        sr = check_expert_scale(a.gate, "gate");
+        if (!sr.ok()) return sr;
+        sr = check_expert_scale(a.up, "up");
+        if (!sr.ok()) return sr;
+        sr = check_expert_scale(a.down, "down");
+        if (!sr.ok()) return sr;
     }
     MoeDev d{};
     d.n_embd = a.n_embd;

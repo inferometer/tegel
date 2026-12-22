@@ -32,6 +32,40 @@ Result weight_resident(const WeightPlan& w, const char* what) {
     return {};
 }
 
+/// Reads router per-row status words back to host, synchronises the stream and turns degenerate rows into a clear
+/// Error. On a capturing stream the host readback is skipped (capture-safe; the device status buffer persists in
+/// scratch or the caller-supplied buffer for post-replay inspection). Eager callers fail synchronously.
+Result check_router_status_device(Device& device, void* stream, const uint32_t* status_dev, int rows,
+                                  const char* what) {
+    if (status_dev == nullptr || rows <= 0) return {};
+    if (device.caps().device_index < 0) {
+        return error(std::string(what) + ": router status readback needs a CUDA device");
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const cudaError_t ce = cudaStreamIsCapturing(st, &cap);
+        if (ce != cudaSuccess) {
+            return error(std::string(what) + ": cudaStreamIsCapturing failed: " + cudaGetErrorString(ce));
+        }
+        if (cap != cudaStreamCaptureStatusNone) {
+            // Captured graph: never sync/copy to host inside capture; status stays in device memory for inspection.
+            return {};
+        }
+    }
+    std::vector<uint32_t> host(static_cast<size_t>(rows), kRouterStatusOk);
+    const cudaError_t cp = cudaMemcpyAsync(host.data(), status_dev, static_cast<size_t>(rows) * sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, st);
+    if (cp != cudaSuccess) {
+        return error(std::string(what) + ": router status D2H copy failed: " + cudaGetErrorString(cp));
+    }
+    const cudaError_t sy = cudaStreamSynchronize(st);
+    if (sy != cudaSuccess) {
+        return error(std::string(what) + ": router status stream sync failed: " + cudaGetErrorString(sy));
+    }
+    return tur_router_status_result(host.data(), rows, what);
+}
+
 QuantFormat weight_fmt(const WeightPlan& w) {
     return w.device_fmt != QuantFormat::Unknown ? w.device_fmt : w.source_fmt;
 }
@@ -345,6 +379,7 @@ struct MoeOffsets {
     uint64_t scores = 0;
     uint64_t ids = 0;
     uint64_t weights = 0;
+    uint64_t status = 0;
     uint64_t inter = 0;
     uint64_t shared = 0;
     uint64_t total = 0;
@@ -373,6 +408,8 @@ MoeOffsets moe_layout(const MoePlan& p, int rows) {
     off += tur_align(r * topk * 4);
     o.weights = off;
     off += tur_align(r * topk * 4);
+    o.status = off;
+    off += tur_align(r * sizeof(uint32_t));  // per-row router status (always allocated/checked)
     o.inter = off;
     off += tur_align(r * static_cast<uint64_t>(p.n_ff) * 4);
     o.shared_ff = moe_shared_n_ff(p);
@@ -382,7 +419,8 @@ MoeOffsets moe_layout(const MoePlan& p, int rows) {
     return o;
 }
 
-ExpertMatLaunch make_expert_mat(const WeightView& v, int64_t role_rows, int64_t role_cols, int64_t explicit_stride) {
+ExpertMatLaunch make_expert_mat(const WeightView& v, int64_t role_rows, int64_t role_cols, int64_t explicit_stride,
+                                uint32_t layer_flags = 0) {
     ExpertMatLaunch m;
     m.data = v.data;
     m.fmt = v.fmt;
@@ -392,6 +430,7 @@ ExpertMatLaunch make_expert_mat(const WeightView& v, int64_t role_rows, int64_t 
     const int64_t rows = v.rows > 0 ? v.rows : role_rows;
     m.expert_stride = explicit_stride > 0 ? explicit_stride : m.row_bytes * rows;
     m.scales = static_cast<const float*>(v.scales);
+    m.unit_scale = ((v.flags | layer_flags) & kWeightFlagUnitScale) != 0;
     return m;
 }
 
@@ -508,6 +547,15 @@ Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int
     if ((p.backend_tag & kMoePlanPrepared) == 0 && (p.experts.flags & kExpertLayerFlagDeviceResident) == 0) {
         return error("turing moe: experts are not prepared (run prepare_stage_plan first)");
     }
+    // Runtime expert I8/F8_E4M3 scale guard (also covers externally device-resident / unprepared plans).
+    Result er = tur_expert_scale_guard(p.experts.gate_up, p.experts.flags, "gate_up", "turing");
+    if (!er.ok()) return er;
+    er = tur_expert_scale_guard(p.experts.gate, p.experts.flags, "gate", "turing");
+    if (!er.ok()) return er;
+    er = tur_expert_scale_guard(p.experts.up, p.experts.flags, "up", "turing");
+    if (!er.ok()) return er;
+    er = tur_expert_scale_guard(p.experts.down, p.experts.flags, "down", "turing");
+    if (!er.ok()) return er;
     const MoeOffsets off = moe_layout(p, rows);
     if (scratch.data == nullptr || scratch.bytes < off.total) {
         return error("turing moe: scratch too small (need " + std::to_string(off.total) + " bytes)");
@@ -517,6 +565,7 @@ Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int
     float* scores_buf = off.use_shared_scores ? nullptr : reinterpret_cast<float*>(base + off.scores);
     int32_t* ids_buf = reinterpret_cast<int32_t*>(base + off.ids);
     float* weights_buf = reinterpret_cast<float*>(base + off.weights);
+    uint32_t* status_buf = reinterpret_cast<uint32_t*>(base + off.status);
     float* inter_buf = reinterpret_cast<float*>(base + off.inter);
     uint8_t* shared_base = base + off.shared;
 
@@ -534,6 +583,11 @@ Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int
         }
         ids = const_cast<int32_t*>(precomputed->ids);
         weights = const_cast<float*>(precomputed->weights);
+        if (precomputed->status != nullptr) {
+            Result sr = check_router_status_device(device, stream, precomputed->status, rows,
+                                                   "turing moe precomputed router");
+            if (!sr.ok()) return sr;
+        }
     } else {
         float* logits_ptr = logits_buf;
         int32_t* ids_out = router_io != nullptr && router_io->ids != nullptr ? router_io->ids : ids_buf;
@@ -557,7 +611,12 @@ Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int
         ra.softcap = p.router.softcap;
         ra.bias = p.router.bias;
         ra.route_flags = p.router.route_flags;
-        ra.status = router_io != nullptr ? router_io->status : nullptr;
+        uint32_t* status_out = router_io != nullptr ? router_io->status : status_buf;
+        if (status_out == nullptr) {
+            status_out = status_buf;
+            if (router_io != nullptr) router_io->status = status_out;
+        }
+        ra.status = status_out;
         ra.x = x;
         ra.x_stride = p.n_embd;
         ra.logits = logits_ptr;
@@ -566,8 +625,10 @@ Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int
         ra.weights = weights_out;
         ra.rows = rows;
         ra.shared_scores_bytes = off.use_shared_scores ? static_cast<uint64_t>(p.n_expert) * 4 : 0;
-        Result r = launch_router(stream, ra);
-        if (!r.ok()) return r;
+        Result lr = launch_router(stream, ra);
+        if (!lr.ok()) return lr;
+        Result sr = check_router_status_device(device, stream, status_out, rows, "turing moe router");
+        if (!sr.ok()) return sr;
     }
 
     // Shared expert or zero output before routed contribution.
@@ -635,11 +696,11 @@ Result moe_run(Device& device, const MoePlan& p, const float* x, float* out, int
     ea.fused_gate_up = fused;
     if (p.experts.gated) {
         ea.gate_up = make_expert_mat(p.experts.gate_up, 2 * ea.n_ff, ea.n_embd,
-                                     p.experts.gate_up_expert_stride);
-        ea.gate = make_expert_mat(p.experts.gate, ea.n_ff, ea.n_embd, p.experts.gate_expert_stride);
+                                     p.experts.gate_up_expert_stride, p.experts.flags);
+        ea.gate = make_expert_mat(p.experts.gate, ea.n_ff, ea.n_embd, p.experts.gate_expert_stride, p.experts.flags);
     }
-    ea.up = make_expert_mat(p.experts.up, ea.n_ff, ea.n_embd, p.experts.up_expert_stride);
-    ea.down = make_expert_mat(p.experts.down, ea.n_embd, ea.n_ff, p.experts.down_expert_stride);
+    ea.up = make_expert_mat(p.experts.up, ea.n_ff, ea.n_embd, p.experts.up_expert_stride, p.experts.flags);
+    ea.down = make_expert_mat(p.experts.down, ea.n_embd, ea.n_ff, p.experts.down_expert_stride, p.experts.flags);
     ea.act = p.act;
     ea.clamp = p.swiglu_clamp;
     ea.gate_softcap = p.gate_softcap;
@@ -910,6 +971,7 @@ uint64_t attention_scratch_bytes(const AttentionPlan& plan, int rows) {
 uint64_t router_scratch_bytes(const RouterPlan& plan, int rows) {
     uint64_t off = tur_align(static_cast<uint64_t>(rows) * plan.n_expert * 4);
     if (static_cast<uint64_t>(plan.n_expert) * 4 > 48000) off += tur_align(static_cast<uint64_t>(plan.n_expert) * 4);
+    off += tur_align(static_cast<uint64_t>(rows) * sizeof(uint32_t));  // device RouterOut.status words
     return off;
 }
 
@@ -955,7 +1017,7 @@ Result ffn_prompt_op(Device& /*device*/, const FfnPlan& plan, const FfnPromptArg
                         args.stream.handle);
 }
 
-Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x, int rows, RouterOut& out,
+Result router_topk_op(Device& device, const RouterPlan& plan, const float* x, int rows, RouterOut& out,
                       Scratch scratch, Stream stream) {
     if (x == nullptr || rows <= 0) return error("turing router: invalid x/rows");
     if (out.ids == nullptr || out.weights == nullptr) return error("turing router: RouterOut ids/weights are null");
@@ -964,15 +1026,16 @@ Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x
     const uint64_t need_logits = out.logits == nullptr ? tur_align(static_cast<uint64_t>(rows) * plan.n_expert * 4) : 0;
     const bool shared_scores = static_cast<uint64_t>(plan.n_expert) * 4 <= 48000;
     const uint64_t need_scores = shared_scores ? 0 : tur_align(static_cast<uint64_t>(plan.n_expert) * 4);
-    if ((need_logits + need_scores) > 0 &&
-        (scratch.data == nullptr || scratch.bytes < need_logits + need_scores)) {
-        return error("turing router: scratch too small (need " + std::to_string(need_logits + need_scores) +
-                     " bytes)");
+    const uint64_t need_status = out.status == nullptr ? tur_align(static_cast<uint64_t>(rows) * sizeof(uint32_t)) : 0;
+    const uint64_t need_total = need_logits + need_scores + need_status;
+    if (need_total > 0 && (scratch.data == nullptr || scratch.bytes < need_total)) {
+        return error("turing router: scratch too small (need " + std::to_string(need_total) + " bytes)");
     }
     uint8_t* p = static_cast<uint8_t*>(scratch.data);
     float* logits = out.logits != nullptr ? out.logits : reinterpret_cast<float*>(p);
     if (out.logits == nullptr) p += need_logits;
     float* scores = shared_scores ? nullptr : reinterpret_cast<float*>(p);
+    uint32_t* status = tur_router_status_bind(out, scratch.data, need_logits + need_scores, rows);
     RouterLaunchArgs ra;
     ra.weight = plan.router.data;
     ra.fmt = weight_fmt(plan.router);
@@ -987,7 +1050,7 @@ Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x
     ra.softcap = plan.softcap;
     ra.bias = plan.bias;
     ra.route_flags = plan.route_flags;
-    ra.status = out.status;
+    ra.status = status;
     ra.x = x;
     ra.x_stride = plan.n_embd;
     ra.logits = logits;
@@ -996,7 +1059,9 @@ Result router_topk_op(Device& /*device*/, const RouterPlan& plan, const float* x
     ra.weights = out.weights;
     ra.rows = rows;
     ra.shared_scores_bytes = shared_scores ? static_cast<uint64_t>(plan.n_expert) * 4 : 0;
-    return launch_router(stream.handle, ra);
+    Result lr = launch_router(stream.handle, ra);
+    if (!lr.ok()) return lr;
+    return check_router_status_device(device, stream.handle, status, rows, "turing router");
 }
 
 Result moe_decode_op(Device& device, const MoePlan& plan, const MoeDecodeArgs& args) {
@@ -1007,7 +1072,13 @@ Result moe_decode_op(Device& device, const MoePlan& plan, const MoeDecodeArgs& a
 Result moe_prompt_op(Device& device, const MoePlan& plan, const MoePromptArgs& args) {
     const bool precomputed = args.router_out != nullptr && args.router_out->ids != nullptr &&
                              args.router_out->weights != nullptr;
-    return moe_run(device, plan, args.x, args.out, args.rows, nullptr, precomputed, args.router_out, true,
+    // Internally routed prompt: if the caller preallocated a status device buffer in router_out, use it without
+    // mutating the const descriptor (moe_run only reads its fields when status is non-null); otherwise scratch is used.
+    RouterOut* router_io = nullptr;
+    if (!precomputed && args.router_out != nullptr && args.router_out->status != nullptr) {
+        router_io = const_cast<RouterOut*>(args.router_out);
+    }
+    return moe_run(device, plan, args.x, args.out, args.rows, router_io, precomputed, args.router_out, true,
                    args.tier, args.scratch, args.stream.handle);
 }
 

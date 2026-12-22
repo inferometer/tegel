@@ -180,3 +180,52 @@ All fields are appended/default-initialized so existing plans keep their old beh
 - Host tests cover host-backed prepare without CUDA (device_index=-1), release preservation,
   plan-level tier skip, gated split/ungated/mixed-type layouts, and CPU expert ungated ReLU2 +
   gated split values/refusals.
+
+## Router status propagation and MoE expert I8/F8_E4M3 scale guards (C29)
+
+All four old-GPU backends (`src/backend/arch/{ampere,turing,pascal,volta}/`, stage ABI still
+`kStageApiVersion = 2`; no public struct layout changed) now wire and enforce these contracts.
+
+### Router `RouterOut::status`
+
+- `RouterOut::status` remains optional on input. `router_topk_op` and `moe_run` (decode and prompt)
+  always write one status word per row: when the caller leaves `status == nullptr`, they bind it
+  into the caller-provided `Scratch` (extra `align(rows*4)` bytes; `router_scratch_bytes` and the
+  MoE scratch layout now include it) and store the device pointer back into `RouterOut::status`
+  (`MoeDecodeArgs::router_out->status` when `router_out` is supplied). A caller-supplied status
+  buffer is preserved. The pointer is owned by the scratch/caller buffer (lifetime = scratch); see
+  `moe.hpp`.
+- The router kernel writes `kRouterStatusDegenerate` and poisons the row (`ids = -1`, `weights = 0`)
+  on any non-finite logit/bias/score/selection key, fewer than `top_k` finite candidates,
+  `normalize` with a non-finite or non-positive weight sum (including all-zero/underflowed sigmoid
+  weights), or a non-finite normalized/scaled output weight. `normalize = false` with zero weights
+  remains a defined `kRouterStatusOk` row. Host reference `*_route_topk` matches this exactly.
+- After launch, `router_topk_op`/`moe_run` read the status words back and check them on the host
+  (`*_router_status_result`): any degenerate row returns `Status::Error` with an actionable message
+  naming the stage, bad-row count and first bad row. Precomputed prompt routing
+  (`MoePromptArgs::router_out` with ids+weights) has its `status` checked when non-null; internally
+  routed prompts allocate/check status in scratch.
+- Capture safety: on a capturing stream the host readback/synchronization is skipped and the op
+  returns Ok; the device status buffer persists in scratch/caller-provided status for post-replay
+  inspection. Eager calls synchronize once per router/MoE call (documented trade-off).
+- Upstream difference (deliberate, documented in `moe.hpp`): upstream Basalt
+  `kernels::router_select` masks an individual NaN expert (`isnan(b) -> b=-inf, s=0`) and divides
+  by `sum + 1e-20`; old-GPU backends instead validate every logit/bias/score/key as finite, poison
+  the whole row on any non-finite value, and mark zero/underflow normalized sums degenerate rather
+  than silently emitting zero weights with Ok status.
+
+### Expert I8/F8_E4M3 scale policy
+
+- Old-GPU MoE/CPU kernels do not apply separate per-expert I8/F8_E4M3 scales. Any populated expert
+  role (`gate_up`, `gate`, `up`, `down`) with `scales != nullptr` (or `tensor_scale != nullptr`) is
+  refused at prepare (`check_expert_view`), `ensure_expert_layer_device` (including device-resident
+  early-return), `upload_expert_blob`, `moe_run` and the kernel launcher (`launch_moe_experts`),
+  with an error saying per-expert scales are not applied and suggesting unit-scaled blobs.
+- Null scales for I8/F8_E4M3 expert blobs require explicit `kWeightFlagUnitScale` (bit 20) on the
+  role `WeightView::flags` or on `ExpertLayerView::flags` (the layer flag is copied into
+  `ExpertMatLaunch::unit_scale`); without it they are refused with an actionable message. Fused,
+  split and ungated expert layouts all follow the policy; other formats are unchanged.
+- Host tests in every arch suite cover zero/underflow normalize + status helper propagation,
+  missing-scale refusal, explicit unit-flag acceptance (per-role and layer), separate-scale refusal
+  (gated fused/split and ungated), `ensure_expert_layer_device`, `moe_run`, and pre-launch kernel
+  launcher refusal.

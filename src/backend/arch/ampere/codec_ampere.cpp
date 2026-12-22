@@ -192,7 +192,7 @@ uint64_t expert_view_bytes(int n_expert, const WeightView& view, int64_t role_ro
 
 Result upload_expert_blob(Device& device, AmpereDeviceState* st, const MoePlan* owner, WeightView& view,
                           int n_expert, int64_t role_rows, int64_t role_cols, int64_t explicit_stride,
-                          const char* what) {
+                          uint32_t layer_flags, const char* what) {
     if (view.data == nullptr) return {};
     if (!amp_format_is_supported(view.fmt)) {
         return refused(std::string("ampere MoE ") + what + ": unsupported format " +
@@ -202,10 +202,8 @@ Result upload_expert_blob(Device& device, AmpereDeviceState* st, const MoePlan* 
     const uint64_t total = expert_view_bytes(n_expert, view, role_rows, role_cols, row_bytes, stride,
                                              explicit_stride);
     if (total == 0) return error(std::string("ampere MoE ") + what + ": invalid geometry");
-    if (view.scales != nullptr && amp_format_uses_row_scales(view.fmt)) {
-        return refused(std::string("ampere MoE ") + what +
-                       ": I8/F8 per-row expert scales are not part of the expert blob contract");
-    }
+    Result sg = amp_expert_scale_guard(view, layer_flags, what, "ampere");
+    if (!sg.ok()) return sg;
     DeviceGuard guard(device);
     if (guard.err != cudaSuccess) return error(std::string("ampere MoE upload: ") + cuda_err(guard.err));
     void* dev = nullptr;
@@ -423,6 +421,15 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
 
 Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     ExpertLayerView& layer = plan.experts;
+    // Expert I8/F8_E4M3 scale guard before any residency early-return (device-resident, host-backed/upload paths).
+    Result sg = amp_expert_scale_guard(layer.gate_up, layer.flags, "gate_up", "ampere");
+    if (!sg.ok()) return sg;
+    sg = amp_expert_scale_guard(layer.gate, layer.flags, "gate", "ampere");
+    if (!sg.ok()) return sg;
+    sg = amp_expert_scale_guard(layer.up, layer.flags, "up", "ampere");
+    if (!sg.ok()) return sg;
+    sg = amp_expert_scale_guard(layer.down, layer.flags, "down", "ampere");
+    if (!sg.ok()) return sg;
     if (layer.flags & kExpertLayerFlagDeviceResident) {
         plan.backend_tag |= kMoePlanPrepared;
         return {};
@@ -465,25 +472,25 @@ Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     AmpereDeviceState* st = device_state(device);
     // Fused gate_up blob is [2*n_ff][n_embd] per expert; split gate/up [n_ff][n_embd]; down [n_embd][n_ff].
     Result r = upload_expert_blob(device, st, &plan, layer.gate_up, layer.n_expert, 2 * layer.n_ff, layer.n_embd,
-                                  layer.gate_up_expert_stride, "gate_up");
+                                  layer.gate_up_expert_stride, layer.flags, "gate_up");
     if (!r.ok()) return r;
     if (layer.gate_up_expert_stride <= 0 && layer.gate_up.data != nullptr) {
         layer.gate_up_expert_stride = layer.gate_up.row_bytes * 2 * layer.n_ff;
     }
     r = upload_expert_blob(device, st, &plan, layer.gate, layer.n_expert, layer.n_ff, layer.n_embd,
-                           layer.gate_expert_stride, "gate");
+                           layer.gate_expert_stride, layer.flags, "gate");
     if (!r.ok()) return r;
     if (layer.gate_expert_stride <= 0 && layer.gate.data != nullptr) {
         layer.gate_expert_stride = layer.gate.row_bytes * layer.n_ff;
     }
     r = upload_expert_blob(device, st, &plan, layer.up, layer.n_expert, layer.n_ff, layer.n_embd,
-                           layer.up_expert_stride, "up");
+                           layer.up_expert_stride, layer.flags, "up");
     if (!r.ok()) return r;
     if (layer.up_expert_stride <= 0 && layer.up.data != nullptr) {
         layer.up_expert_stride = layer.up.row_bytes * layer.n_ff;
     }
     r = upload_expert_blob(device, st, &plan, layer.down, layer.n_expert, layer.n_embd, layer.n_ff,
-                           layer.down_expert_stride, "down");
+                           layer.down_expert_stride, layer.flags, "down");
     if (!r.ok()) return r;
     if (layer.down_expert_stride <= 0 && layer.down.data != nullptr) {
         layer.down_expert_stride = layer.down.row_bytes * layer.n_embd;

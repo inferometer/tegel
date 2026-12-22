@@ -196,7 +196,7 @@ uint64_t expert_view_bytes(int n_expert, const WeightView& view, int64_t role_ro
 }
 
 Result upload_expert_blob(Device& device, VoltaDeviceState* st, WeightView& view, int n_expert, int64_t role_rows,
-                          int64_t role_cols, int64_t explicit_stride, const char* what) {
+                          int64_t role_cols, int64_t explicit_stride, uint32_t layer_flags, const char* what) {
     if (view.data == nullptr) return {};
     if (!vol_format_is_supported(view.fmt)) {
         return refused(std::string("volta MoE ") + what + ": unsupported format " +
@@ -206,10 +206,8 @@ Result upload_expert_blob(Device& device, VoltaDeviceState* st, WeightView& view
     const uint64_t total = expert_view_bytes(n_expert, view, role_rows, role_cols, row_bytes, stride,
                                              explicit_stride);
     if (total == 0) return error(std::string("volta MoE ") + what + ": invalid geometry");
-    if (view.scales != nullptr && vol_format_uses_row_scales(view.fmt)) {
-        return refused(std::string("volta MoE ") + what +
-                       ": I8/F8 per-row expert scales are not part of the expert blob contract");
-    }
+    Result sg = vol_expert_scale_guard(view, layer_flags, what, "volta");
+    if (!sg.ok()) return sg;
     DeviceGuard guard(device);
     if (guard.err != cudaSuccess) return error(std::string("volta MoE upload: ") + cuda_err(guard.err));
     void* dev = nullptr;
@@ -399,6 +397,15 @@ Result ensure_weight_device(Device& device, WeightPlan& plan) {
 
 Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     ExpertLayerView& layer = plan.experts;
+    // Expert I8/F8_E4M3 scale guard before any residency early-return (device-resident, host-backed/upload paths).
+    Result sg = vol_expert_scale_guard(layer.gate_up, layer.flags, "gate_up", "volta");
+    if (!sg.ok()) return sg;
+    sg = vol_expert_scale_guard(layer.gate, layer.flags, "gate", "volta");
+    if (!sg.ok()) return sg;
+    sg = vol_expert_scale_guard(layer.up, layer.flags, "up", "volta");
+    if (!sg.ok()) return sg;
+    sg = vol_expert_scale_guard(layer.down, layer.flags, "down", "volta");
+    if (!sg.ok()) return sg;
     if (layer.flags & kExpertLayerFlagDeviceResident) {
         plan.backend_tag |= kMoePlanPrepared;
         return {};
@@ -441,25 +448,25 @@ Result ensure_expert_layer_device(Device& device, MoePlan& plan) {
     VoltaDeviceState* st = device_state(device);
     // Fused gate_up blob is [2*n_ff][n_embd] per expert; split gate/up [n_ff][n_embd]; down [n_embd][n_ff].
     Result r = upload_expert_blob(device, st, layer.gate_up, layer.n_expert, 2 * layer.n_ff, layer.n_embd,
-                                  layer.gate_up_expert_stride, "gate_up");
+                                  layer.gate_up_expert_stride, layer.flags, "gate_up");
     if (!r.ok()) return r;
     if (layer.gate_up_expert_stride <= 0 && layer.gate_up.data != nullptr) {
         layer.gate_up_expert_stride = layer.gate_up.row_bytes * 2 * layer.n_ff;
     }
     r = upload_expert_blob(device, st, layer.gate, layer.n_expert, layer.n_ff, layer.n_embd,
-                           layer.gate_expert_stride, "gate");
+                           layer.gate_expert_stride, layer.flags, "gate");
     if (!r.ok()) return r;
     if (layer.gate_expert_stride <= 0 && layer.gate.data != nullptr) {
         layer.gate_expert_stride = layer.gate.row_bytes * layer.n_ff;
     }
     r = upload_expert_blob(device, st, layer.up, layer.n_expert, layer.n_ff, layer.n_embd,
-                           layer.up_expert_stride, "up");
+                           layer.up_expert_stride, layer.flags, "up");
     if (!r.ok()) return r;
     if (layer.up_expert_stride <= 0 && layer.up.data != nullptr) {
         layer.up_expert_stride = layer.up.row_bytes * layer.n_ff;
     }
     r = upload_expert_blob(device, st, layer.down, layer.n_expert, layer.n_embd, layer.n_ff,
-                           layer.down_expert_stride, "down");
+                           layer.down_expert_stride, layer.flags, "down");
     if (!r.ok()) return r;
     if (layer.down_expert_stride <= 0 && layer.down.data != nullptr) {
         layer.down_expert_stride = layer.down.row_bytes * layer.n_embd;
