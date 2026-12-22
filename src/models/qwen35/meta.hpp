@@ -13,12 +13,37 @@
 namespace basalt::models::qwen35 {
 
 constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBf16 = 30, kTypeNvfp4 = 40, kTypeF8 = 44, kTypeNvfp4Planes = 45;
+// GGUF low-bit row-block formats the old-GPU dense backend decodes on the fly (K-quants and the IQ2/IQ3/IQ4 families).
+constexpr int kTypeQ4_0 = 2, kTypeQ4_1 = 3, kTypeQ5_0 = 6, kTypeQ5_1 = 7;
+constexpr int kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14;
+constexpr int kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
+              kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeQ2_0 = 42;
+
+/// Values per row block for the low-bit formats accepted in old-GPU builds; 0 when not one of them.
+inline int lowbit_block_values(uint32_t type) {
+    switch (type) {
+        case kTypeQ4_0: case kTypeQ4_1: case kTypeQ5_0: case kTypeQ5_1: case kTypeIQ4_NL: return 32;
+        case kTypeQ2_0: return 64;
+        case kTypeQ2_K: case kTypeQ3_K: case kTypeQ4_K: case kTypeQ5_K: case kTypeQ6_K:
+        case kTypeIQ2_XXS: case kTypeIQ2_XS: case kTypeIQ3_XXS: case kTypeIQ3_S: case kTypeIQ2_S:
+        case kTypeIQ4_XS: return 256;
+        default: return 0;
+    }
+}
 
 /// Why `<base>.weight`, of tensor type `type` and rows x cols, is not a matrix the dense kernels read; empty when it is.
 inline std::string linear_type_error(const std::string& base, uint32_t type, int64_t rows, int64_t cols) {
     if (type == kTypeNvfp4)
         return "qwen35: " + base + ".weight is NVFP4 in ggml blocks, from a pack older than NVFP4_PLANES: re-convert the "
                "pack (tools/convert/convert.py --checkpoint, docs/model-file.md)";
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (const int be = lowbit_block_values(type); be > 0) {
+        if (cols % be != 0)
+            return "qwen35: " + base + ".weight: " + ggml_type_name(type) + " rows of " + std::to_string(cols) +
+                   " values must be whole " + std::to_string(be) + "-value blocks";
+        return {};
+    }
+#endif
     if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8)
         return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES and F8_E4M3";
     if (type == kTypeNvfp4Planes && !kernels::nvfp4p::fits(rows, cols))
@@ -26,6 +51,7 @@ inline std::string linear_type_error(const std::string& base, uint32_t type, int
                " (planes need rows in 128s and 64-value groups)";
     if (type == kTypeF8 && cols % 256 != 0)
         return "qwen35: " + base + ".weight: F8_E4M3 rows of " + std::to_string(cols) + " values (the kernels read multiples of 256)";
+    (void)rows;
     return {};
 }
 

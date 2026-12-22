@@ -232,3 +232,60 @@ All four old-GPU backends (`src/backend/arch/{ampere,turing,pascal,volta}/`, sta
   missing-scale refusal, explicit unit-flag acceptance (per-role and layer), separate-scale refusal
   (gated fused/split and ungated), `ensure_expert_layer_device`, `moe_run`, and pre-launch kernel
   launcher refusal.
+
+## Dense `qwen35` backend migration: low-bit dense weights and layer-split hand-off (T1/T2)
+
+All four old-GPU backends (`src/backend/arch/{ampere,turing,pascal,volta}/`) now share the dense
+`qwen35` backend path with these additions (no public backend ABI version bump: `kVersion` stays 2
+and the new fields are appended to existing tables).
+
+### Low-bit dense quants (T1)
+
+- The converter's explicit `--preserve-dense-quants` (qwen35) preserves all old-GPU-decodable
+  dense row-block types: `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, `Q2_K..Q6_K`, `IQ2_XXS/IQ2_XS/IQ2_S`,
+  `IQ3_XXS/IQ3_S`, `IQ4_NL/IQ4_XS`, `Q2_0`. `token_embd.weight` and `ssm_alpha/ssm_beta` still
+  convert to BF16 under `--compat-bf16`; `--verify` reuses `meta.conversions.preserve_dense_quants`.
+  Without the flag the previous conversion plan is unchanged.
+- `src/backend/common/lowbit_decode.hpp` implements scalar host/device decoders for elements,
+  Q4/Q5/Q8, Q2_0, K-quants, IQ4 and IQ2/IQ3 from the shared ggml tables. All four arch
+  `quant_math.hpp` include it; `codec/profile.cpp` and the arch codecs now mark
+  `IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S` as **Decode** rather than load-time scalar Repack to Q8_0.
+  `IQ1_S/IQ1_M` remain the only `scalar_repack_fallback_format` formats. Host tests:
+  `tests/backend/backend_lowbit_decode_test.cpp` (byte-exact vs `codec::dequantize_block` and IQ
+  vectors) and updated codec/arch suite expectations.
+- `src/models/qwen35/meta.hpp` accepts the preserved low-bit types on `BASALT_INFERRUM_OLDGPU` with
+  whole-block column checks; upstream non-old-GPU builds still refuse them.
+- `src/models/qwen35/backend_ext_kernels.cu` decodes any registered low-bit GDN projection format
+  in its GEMM kernel via `backend::lowbit::decode_elem` (Q8_0 keeps a fast path). The scalar
+  decode is correctness-first, not a speed claim.
+
+### Layer-split hand-off (T2)
+
+- `include/basalt/dense/backend_ext.hpp` appends `load_mapped`, `store_mapped`, `wait_flag` and
+  `signal_flag` after `gdn_conventions`; qwen35 registers implementations in
+  `src/models/qwen35/backend_ext.cpp`/`backend_ext_kernels.cu` (portable sm_60+ mapped-memory
+  kernels with `__threadfence_system`, single-block wait spin). The dense split path uses them for
+  an exact FP32 residual hand-off (`SplitHand::fwd32/ret32`; `Stage::backend_fp32`) between cards.
+- `src/dense/backend_plan.hpp` builds one `ModelPlans` per card over its `[layer_begin, layer_end)`
+  range (head/sample owned by the card holding layer 0), rejects split cards whose extension lacks
+  the hand-off callbacks, and allows multi-card only for `GpuMode::Split` (peer/tensor fall back in
+  auto mode and are refused in `INFERRUM_DENSE_BACKEND=force`). `src/dense/backend_run.hpp` runs
+  the peer window/chunk graph first on the mapped hand-off, then the main graph, including middle
+  cards of a 3+ card chain.
+- `src/models/qwen35/loaded.cpp` opens one backend `Device` per card (mixed-arch supported) and
+  builds split runs with `Options::prompt_chunk = kSplitChunk` (512 rows). The smaller prompt chunk
+  keeps both cards' prompt scratch inside 8 GiB cards (`shared_bytes`/`stage_main_bytes`/`split_spec`
+  take the split chunk; `Stage` hand-off and landing buffers follow it). The split plan's per-card
+  keep margin is 128 MiB because `shared_bytes` already reserves 512 MiB of plan headroom; the
+  post-load session check discounts that duplicate spare on a split while keeping the 512 MiB
+  startup margin. `--spec 0` is needed for a pack that embeds an MTP drafter: drafting/vision/
+  quantized KV remain refused by the migrated backend.
+
+### Remaining gaps
+
+- Drafters (`MTP`/`DFlash2`), vision/M-RoPE rows, quantized KV (`--kv int8/nvfp4/k8v5`) and
+  peer/tensor modes are not migrated; one session/slot is verified.
+- Low-bit dense kernels are scalar decodes (correctness path); no performance/throughput claim.
+- A two-card `qwen35` layer split needs the smaller 512-row prompt chunk to fit a 14.1 GiB
+  `Q3_K_XL` pack on two 8 GiB cards; tiny fixtures can pass `--diag-gpu-cut 1` because their fixed
+  scratch dominates the memory-share cut.

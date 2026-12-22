@@ -178,12 +178,20 @@ Result test_ext_gdn_step(Device&, const MixerPlan&, const MixerArgs&, const dens
 Result test_ext_gdn_chunk(Device&, const MixerPlan&, const MixerArgs&, const dense::backend_ext::GdnArgs&) {
     return not_implemented("test extension stub");
 }
+Result test_ext_load(Device&, float*, const float*, int64_t, Stream) { return not_implemented("test stub"); }
+Result test_ext_store(Device&, float*, const float*, int64_t, Stream) { return not_implemented("test stub"); }
+Result test_ext_wait(Device&, const uint32_t*, uint32_t, Stream) { return not_implemented("test stub"); }
+Result test_ext_signal(Device&, uint32_t*, uint32_t, Stream) { return not_implemented("test stub"); }
 dense::backend_ext::Ops g_ext_ops{};
 void set_full_test_ext() {
     g_ext_ops = dense::backend_ext::Ops{};
     g_ext_ops.gdn_step = &test_ext_gdn_step;
     g_ext_ops.gdn_chunk = &test_ext_gdn_chunk;
     g_ext_ops.gdn_conventions = dense::backend_ext::kGdnConventionsQwen35All;
+    g_ext_ops.load_mapped = &test_ext_load;
+    g_ext_ops.store_mapped = &test_ext_store;
+    g_ext_ops.wait_flag = &test_ext_wait;
+    g_ext_ops.signal_flag = &test_ext_signal;
 }
 const void* test_ext_hook(const char* arch, uint32_t version) {
     if (arch != nullptr && std::strcmp(arch, "qwen35") == 0 && version == dense::backend_ext::kVersion)
@@ -410,6 +418,96 @@ void test_ampere_extension_path() {
     set_full_test_ext();
 }
 
+void test_layer_split_card_plans() {
+    const Geometry g = make_geometry();   // layers: 0 GDN, 1 attention, 2 GDN
+    const Weights w = make_weights(g);
+    std::unique_ptr<Device> dev;
+    check(create_device(amp::make_backend(), caps86(), dev).ok() && dev != nullptr, "device for split card plans");
+    if (!dev) return;
+    // The actual registered qwen35 extension carries the hand-off ops.
+    using namespace basalt::models::qwen35::backend_ext;
+    check(register_extensions().ok(), "register extension for split card plan test");
+
+    // Main card [0, 1): only layer 0 planned, head+sample on the layer-0 card.
+    {
+        Options o = make_options();
+        o.layer_begin = 0;
+        o.layer_end = 1;
+        o.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(r.ok(), "main split card plan [0,1) builds");
+        if (!r.ok()) std::printf("  main split reason: %s\n", why.c_str());
+        else {
+            check(plans.layers[0].has_mixer && plans.layers[0].has_ffn && !plans.layers[0].has_attention,
+                  "main split card plans only its layer 0 intact");
+            check(!plans.layers[1].has_attention && !plans.layers[1].has_ffn && !plans.layers[2].has_mixer,
+                  "main split card leaves later layers unplanned");
+            check(plans.has_head && plans.has_sample, "main split card owns head and sampler");
+        }
+    }
+    // Peer card [1, 3): attention layer 1 and GDN layer 2 planned, no head/sample.
+    {
+        Options o = make_options();
+        o.layer_begin = 1;
+        o.layer_end = 0;
+        o.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(r.ok(), "peer split card plan [1,3) builds");
+        if (!r.ok()) std::printf("  peer split reason: %s\n", why.c_str());
+        else {
+            check(!plans.layers[0].has_mixer && !plans.layers[0].has_ffn, "peer split card leaves layer 0 unplanned");
+            check(plans.layers[1].has_attention && plans.layers[1].has_ffn && !plans.layers[1].has_mixer,
+                  "peer split card plans layer 1 attention+ffn");
+            check(plans.layers[2].has_mixer && plans.layers[2].has_ffn && !plans.layers[2].has_attention,
+                  "peer split card plans layer 2 mixer+ffn");
+            check(!plans.has_head && !plans.has_sample, "peer split card has no head/sample plans");
+        }
+    }
+    // A split card refuses when the extension lacks the cross-card hand-off callbacks.
+    {
+        static OpTable ext_table;
+        static Backend ext_backend;
+        set_full_test_ext();
+        g_ext_ops.store_mapped = nullptr;
+        const Backend& amp = amp::make_backend();
+        ext_table = *amp.ops;
+        ext_table.extension = &test_ext_hook;
+        ext_backend = amp;
+        ext_backend.name = "cuda-ampere-split-no-handoff-test";
+        ext_backend.ops = &ext_table;
+        std::unique_ptr<Device> d2;
+        check(create_device(ext_backend, caps86(), d2).ok() && d2 != nullptr, "no-handoff split device");
+        if (d2) {
+            Options o = make_options();
+            o.layer_begin = 1;
+            o.layer_end = 0;
+            o.backend_devices = {d2.get()};
+            ModelPlans plans;
+            std::string why;
+            Result r = build_model_plans(g, w, o, *d2, plans, &why);
+            check(!r.ok() && r.status == Status::Refused && contains(why, "hand-off"),
+                  "split card refused without extension hand-off callbacks");
+        }
+        set_full_test_ext();
+    }
+    // Empty / inverted layer ranges are refused.
+    {
+        Options o = make_options();
+        o.layer_begin = 2;
+        o.layer_end = 2;
+        o.backend_devices = {dev.get()};
+        ModelPlans plans;
+        std::string why;
+        Result r = build_model_plans(g, w, o, *dev, plans, &why);
+        check(!r.ok() && r.status == Status::Refused && contains(why, "empty layer range"),
+              "empty layer range refused");
+    }
+}
+
 void test_f8_and_refusals() {
     const Geometry g = make_geometry();
     Weights w = make_weights(g);
@@ -556,7 +654,7 @@ void test_f8_and_refusals() {
         oo.layer_begin = 2;
         oo.layer_end = 3;
         Compatibility c = check_backend_compatibility(g, oo);
-        check(!c.ok && contains(c.reasons.front(), "layer-split"), "layer split card refused");
+        check(c.ok, "layer split card accepted by compatibility (handoff checked by builder with extension)");
     }
     {
         Geometry gv = g;
@@ -831,8 +929,10 @@ void test_qwen35_extension_registration() {
     check(register_extensions().ok(), "repeated qwen35 extension registration is idempotent");
     const dense::backend_ext::Ops* ops = extension_ops();
     check(ops != nullptr && ops->gdn_step != nullptr && ops->gdn_chunk != nullptr &&
-              ops->embed_rows != nullptr && ops->rms_norm != nullptr && ops->add_rows != nullptr,
-          "qwen35 dense extension table callbacks populated");
+              ops->embed_rows != nullptr && ops->rms_norm != nullptr && ops->add_rows != nullptr &&
+              ops->load_mapped != nullptr && ops->store_mapped != nullptr && ops->wait_flag != nullptr &&
+              ops->signal_flag != nullptr,
+          "qwen35 dense extension table callbacks populated (incl. split hand-off)");
     check(ops != nullptr && ops->gdn_conventions == dense::backend_ext::kGdnConventionsQwen35All,
           "qwen35 dense extension v2 declares all qwen35 GDN conventions");
     check((dense::backend_ext::kGdnConventionsQwen35All & dense::backend_ext::kGdnConventionStateUpstream) != 0 &&
@@ -1083,6 +1183,7 @@ int main() {
     test_qwen35_registry_clear_and_force_paths();
     fails += run_qwen35_host_parity_tests();
     test_ampere_extension_path();
+    test_layer_split_card_plans();
     test_f8_and_refusals();
     test_prepare_capture_policy();
     test_mixed_device_and_fake_backend();

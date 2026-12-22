@@ -18,6 +18,12 @@ qwen35 engine refuses instead of decoding (`linear_type_error`). This converter 
     become BF16 (from Q8_0 with `--compat-bf16`; exact F16/BF16 widening needs no flag);
   - norms and the small GDN tensors stay F32 (F16/BF16 widen exactly; a quantized norm needs `--compat-bf16`).
 
+`--preserve-dense-quants` keeps every dense projection whose source type is one the old-GPU dense backend decodes on
+the fly (K-quants Q2_K..Q6_K, IQ4_XS/IQ4_NL, IQ2/IQ2/IQ3 families, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0, Q8_0) in its original
+GGUF type and bytes (a copy) instead of expanding it to Q8_0; other projections still follow the Q8_0 rules above.
+The old-GPU library refuses the non-Q8_0 types on an upstream Blackwell build; the conversion is recorded in
+`meta.conversions.preserve_dense_quants` and `--verify` repeats it.
+
 The GGUF's last `nextn_predict_layers` blocks are the MTP drafter. Their tensors are moved to the engine's `mtp.*` names
 (blk.E.attn_q -> mtp.attn_q, blk.E.nextn.eh_proj -> mtp.fc, blk.E.nextn.enorm -> mtp.pre_fc_norm_embedding, ...),
 `qwen35.block_count` is trimmed to the main layers, and `qwen35.attention.recurrent_layers` is written as the explicit
@@ -49,7 +55,10 @@ APACHE_TEXT = (Path(__file__).resolve().parent.parent / "qwen4-apache-2.0.txt").
 QWEN35_27B_WIDTH = 5120
 
 P = "qwen35."
-FINAL_ID = {"F32": 0, "BF16": 30, "Q8_0": 8}
+FINAL_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8,
+            "Q2_K": 10, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14,
+            "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ4_NL": 20, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23,
+            "BF16": 30, "Q2_0": 42}
 # source types whose values can be decoded with tools/ggufq.py (or read directly)
 PLAIN_TYPES = {"F32", "F16", "BF16"}
 QUANT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
@@ -61,7 +70,12 @@ BLOCK = {  # values per block, bytes per block (gguf_reader.BLOCK_GEOMETRY's num
     "Q2_K": (256, 84), "Q3_K": (256, 110), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210),
     "IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82),
     "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136),
+    "Q2_0": (64, 18),
 }
+# Quantized row-block types the old-GPU dense backend decodes on the fly (`--preserve-dense-quants` keeps their GGUF
+# bytes and types instead of expanding them to Q8_0). IQ1 stays out (load-time Repack only).
+PRESERVE_DENSE_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+                        "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "Q2_0"}
 
 GDN_LINEARS = ("attn_qkv.weight", "attn_gate.weight", "ssm_out.weight")
 ATTN_LINEARS = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight")
@@ -345,9 +359,16 @@ def _final_size(dst_type, elements, name):
         return elements * 4
     if dst_type == "BF16":
         return elements * 2
-    if elements % 32:
-        raise _error(f"{name}: {elements} values are not whole Q8_0 blocks")
-    return elements // 32 * 34
+    if dst_type == "Q8_0":
+        if elements % 32:
+            raise _error(f"{name}: {elements} values are not whole Q8_0 blocks")
+        return elements // 32 * 34
+    if dst_type in BLOCK:
+        be, bb = BLOCK[dst_type]
+        if elements % be:
+            raise _error(f"{name}: {elements} values are not whole {dst_type} blocks")
+        return elements // be * bb
+    raise _error(f"{name}: unsupported target type {dst_type}")
 
 
 def _method_desc(method, src, dst):
@@ -385,7 +406,7 @@ class PackPlan:
     pass
 
 
-def _plan_one(model, src_name, target_name, dst_type, geo, compat, problems, used):
+def _plan_one(model, src_name, target_name, dst_type, geo, compat, problems, used, preserve=False):
     g, t, p = model.where[src_name]
     used.add(src_name)
     shape = [int(d) for d in t.shape]
@@ -394,6 +415,10 @@ def _plan_one(model, src_name, target_name, dst_type, geo, compat, problems, use
     if src_type not in READABLE:
         raise _error(f"{src_name}: source type {src_type} is not one this converter can decode "
                            f"(readable: {', '.join(sorted(READABLE))})")
+    preserve_applied = False
+    if dst_type == "Q8_0" and preserve and src_type in PRESERVE_DENSE_TYPES:
+        dst_type = src_type          # keep the GGUF dense type and bytes as a copy (old-GPU backend decodes it)
+        preserve_applied = True
     if src_type == dst_type:
         method = "copy"
     elif dst_type == "F32":
@@ -432,8 +457,10 @@ def _plan_one(model, src_name, target_name, dst_type, geo, compat, problems, use
     exp = t.expected_bytes()
     if exp is None:
         raise _error(f"{src_name}: {src_type} has no whole-block layout for shape {shape}")
+    if method == "copy" and size != exp:
+        raise _error(f"{src_name}: {src_type} copy size {exp} differs from the {dst_type} block size {size}")
     rec = None
-    if src_name != target_name or src_type != dst_type:
+    if src_name != target_name or src_type != dst_type or preserve_applied:
         rec = {"name": target_name, "shard": p.name, "src_type": src_type, "dst_type": dst_type,
                "method": _method_desc(method, src_type, dst_type), "exact": method in ("copy", "widen_f32")}
         if src_name != target_name:
@@ -485,7 +512,7 @@ def _check_mtp_block(model, block, geo, label):
                            f"{', '.join(pfx + s for s in extra)}")
 
 
-def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False):
+def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=False):
     import model_sections as S
     main = S.SourceModel(main_paths)
     kv = _collect_kv(main)
@@ -542,7 +569,7 @@ def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False):
             raise _error(f"two tensors map to {target_name}")
         if src_name not in model.where:
             raise _error(f"{model.paths[0].name}: missing {src_name} (the qwen35 {target_name})")
-        ft = _plan_one(model, src_name, target_name, dst_type, geo, compat, problems_list, used)
+        ft = _plan_one(model, src_name, target_name, dst_type, geo, compat, problems_list, used, preserve)
         if ft is None:
             return
         target_names.add(target_name)
@@ -678,6 +705,7 @@ def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False):
     plan.tensors = plans
     plan.records = records
     plan.compat = bool(compat)
+    plan.preserve = bool(preserve)
     plan.mtp_mapping = mtp_mapping
     plan.mtp_external = external
     plan.mtp_source_kind = mtp_source_kind
@@ -800,10 +828,11 @@ def build(a, paths, out, dry):
     if out.exists() and not getattr(a, "force", False):
         die(f"{out} exists (use --force to overwrite)")
     compat = bool(getattr(a, "compat_bf16", False))
+    preserve = bool(getattr(a, "preserve_dense_quants", False))
     mtp_path = getattr(a, "mtp_source", None)
     try:
         print("reading the source GGUFs ...", flush=True)
-        plan = make_plan(paths, mtp_path, compat)
+        plan = make_plan(paths, mtp_path, compat, preserve=preserve)
     except S.ConvertError as e:
         die(str(e))
     arch = ARCH
@@ -884,7 +913,8 @@ def build(a, paths, out, dry):
                 "sources": sources,
                 "gguf_kv": kv,
                 "tensors": tensors,
-                "conversions": {"compat_bf16": compat, "tensors": plan.records},
+                "conversions": {"compat_bf16": compat, "preserve_dense_quants": preserve,
+                                "tensors": plan.records},
                 "geometry": geometry_dict(kv),
                 "license": arch.license(kv),
                 "mtp": mtp,
@@ -971,11 +1001,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     paths, mtp_path = _verify_inputs(first_gguf)
     conv = meta.get("conversions") or {}
     compat = bool(conv.get("compat_bf16", False))
+    preserve = bool(conv.get("preserve_dense_quants", False))
     mtp_meta = meta.get("mtp")
     external = bool(mtp_meta and mtp_meta.get("external"))
     missing_mtp = external and mtp_path is None
     try:
-        plan = make_plan(paths, mtp_path if external else None, compat, no_mtp=missing_mtp)
+        plan = make_plan(paths, mtp_path if external else None, compat, no_mtp=missing_mtp, preserve=preserve)
     except S.ConvertError as e:
         bad(f"source does not plan: {e}")
         print(f"verify: {len(problems)} problems in {time.time() - t0:.0f} s")

@@ -34,7 +34,8 @@ static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, c
         kv.layer_token.push_back((slots * dense::session_layer_bytes(g, il, o.max_context + 1024, o.kv_format(), o.kv_resident) - at) / 1024);
     }
     model::plan_split(ask.req.gpus, ask.cards, spec, kv, p);
-    const uint64_t scratch = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident,
+                                                 o.prompt_chunk > 0 ? (size_t) o.prompt_chunk : 0);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = split_keep(i, reserve_mib);
@@ -79,6 +80,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool moe = is_moe(gg);
     dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    if (split) o.prompt_chunk = dense::kSplitChunk;
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     dense::BlockDrafter bd;

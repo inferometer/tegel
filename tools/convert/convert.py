@@ -174,6 +174,9 @@ Options
   --name NAME        the model's name, reported by the server
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
                      meta.conversions)
+  --preserve-dense-quants  qwen35: keep dense projections whose source type the old-GPU dense backend decodes
+                     (K-quants, IQ4/IQ2/IQ3, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0, Q8_0) in their GGUF type/bytes instead of
+                     expanding them to Q8_0; other lossy conversions still need --compat-bf16
   --no-vision        leave out the vision projector
   --force            overwrite --out
 
@@ -634,6 +637,9 @@ def main():
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
+    ap.add_argument("--preserve-dense-quants", action="store_true",
+                    help="qwen35: keep dense projections in old-GPU-decodable quantized GGUF types (K-quants, "
+                         "IQ4/IQ2/IQ3, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0, Q8_0) instead of re-encoding them to Q8_0")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"

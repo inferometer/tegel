@@ -156,6 +156,11 @@ bool is_old_backend_supported_format(QuantFormat fmt) {
         case QuantFormat::Q6_K:
         case QuantFormat::IQ4_NL:
         case QuantFormat::IQ4_XS:
+        case QuantFormat::IQ2_XXS:
+        case QuantFormat::IQ2_XS:
+        case QuantFormat::IQ2_S:
+        case QuantFormat::IQ3_XXS:
+        case QuantFormat::IQ3_S:
         case QuantFormat::NVFP4:
         case QuantFormat::MXFP4:
         case QuantFormat::MXFP8:
@@ -196,11 +201,12 @@ SupportLevel support_level(const CodecProfile& profile, QuantFormat fmt, TensorR
     if (is_old_backend_family(profile.family)) {
         // Aligned with the four backend-local codecs (codec_{ampere,turing,volta,pascal}.cpp). Their truthful split:
         //   Native  - F32/F16/BF16 elements, Q8_0 and I8 (only where a dedicated int8 path exists; sm_60 lacks dp4a)
-        //   Decode  - every other supported quantized format (generic on-the-fly software decode), plus Q8_0/I8 on
-        //             sm_60
+        //   Decode  - every other supported quantized format (generic on-the-fly software decode), including
+        //             K-quants Q2_K..Q6_K, IQ4_NL/IQ4_XS, and the IQ2/IQ3 families (lowbit_decode.hpp); plus Q8_0/I8
+        //             on sm_60
         //   Repack  - load-time Q8_0 repack tier: Pascal NVFP4/MXFP8/NVFP4_PLANES; Volta NVFP4_PLANES; and the
-        //             scalar-only IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S families on every old-card family
-        //             (exact scalar decoders in reference.cpp, never Native/Decode on device)
+        //             scalar-only IQ1_S/IQ1_M families on every old-card family (exact scalar decoders in
+        //             reference.cpp, never Native/Decode on device)
         //   None    - everything else, including NVFP4_PLANES on Ampere/Turing (no whole-matrix plane decoder)
         // The IQ Repack tier and Pascal NVFP4 tier are checked before the supported-format list because these
         // formats are not device-decodable row-block formats (the backends special-case them too).
@@ -292,14 +298,11 @@ bool scalar_weight_decoder_available(QuantFormat fmt) {
 }
 
 bool scalar_repack_fallback_format(QuantFormat fmt) {
+    // IQ1 remains scalar-only (load-time Repack to Q8_0); IQ2/IQ3 gained truthful on-device Decode in the old-GPU
+    // backends through src/backend/common/lowbit_decode.hpp.
     switch (fmt) {
         case QuantFormat::IQ1_S:
         case QuantFormat::IQ1_M:
-        case QuantFormat::IQ2_XXS:
-        case QuantFormat::IQ2_XS:
-        case QuantFormat::IQ2_S:
-        case QuantFormat::IQ3_XXS:
-        case QuantFormat::IQ3_S:
             return true;
         default:
             return false;

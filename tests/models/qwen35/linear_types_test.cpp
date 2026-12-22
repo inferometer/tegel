@@ -20,6 +20,18 @@ int main() {
     check(linear_type_error(w, kTypeQ8_0, 17408, 5120).empty(), "Q8_0 runs");
     check(linear_type_error(w, kTypeNvfp4Planes, 17408, 5120).empty(), "NVFP4_PLANES of 128-row blocks runs");
     check(linear_type_error(w, kTypeF8, 6144, 5120).empty(), "F8_E4M3 with 256-value rows runs");
+#if defined(BASALT_INFERRUM_OLDGPU)
+    check(linear_type_error(w, kTypeQ2_K, 17408, 5120).empty(), "old-GPU build accepts Q2_K dense");
+    check(linear_type_error(w, kTypeQ3_K, 17408, 5120).empty(), "old-GPU build accepts Q3_K dense");
+    check(linear_type_error(w, kTypeQ4_K, 17408, 5120).empty(), "old-GPU build accepts Q4_K dense");
+    check(linear_type_error(w, kTypeQ5_K, 17408, 5120).empty(), "old-GPU build accepts Q5_K dense");
+    check(linear_type_error(w, kTypeQ6_K, 17408, 5120).empty(), "old-GPU build accepts Q6_K dense");
+    check(linear_type_error(w, kTypeIQ4_XS, 17408, 5120).empty(), "old-GPU build accepts IQ4_XS dense");
+    check(linear_type_error(w, kTypeIQ2_S, 17408, 5120).empty(), "old-GPU build accepts IQ2_S dense");
+    check(linear_type_error(w, kTypeIQ3_S, 17408, 5120).empty(), "old-GPU build accepts IQ3_S dense");
+    check(has(linear_type_error(w, kTypeQ4_K, 17408, 1000), "whole 256-value blocks"),
+          "old-GPU build refuses unaligned K-quant rows");
+#endif
 
     const std::string old = linear_type_error(w, kTypeNvfp4, 17408, 5120);
     check(has(old, "blk.0.ffn_gate.weight") && has(old, "older than NVFP4_PLANES") && has(old, "re-convert"),

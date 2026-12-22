@@ -31,6 +31,9 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
+// INFERRUM-BEGIN: layer-split prompt chunk helper (T2)
+inline int prompt_chunk_rows(const Options& o) { return o.prompt_chunk > 0 ? o.prompt_chunk : kChunk; }
+// INFERRUM-END
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
@@ -162,6 +165,8 @@ using StagePtr = std::unique_ptr<Stage, StageDeleter>;
 struct SplitHand {
     uint16_t* fwd = nullptr;       ///< [Model::rows][n_embd] BF16: the main card's residual after its last layer
     uint16_t* ret = nullptr;       ///< [1 + taps][Model::rows][n_embd] BF16: the second card's after the last layer, then after each tap
+    float* fwd32 = nullptr;        ///< [Model::rows][n_embd] FP32 hand-off for the backend dense path (exact residual)
+    float* ret32 = nullptr;        ///< [Model::rows][n_embd] FP32 hand-off back (exact residual)
     uint32_t* flag = nullptr;      ///< [0]: fwd is in; [1]: ret is in
     std::vector<int> taps;         ///< the block drafter's target layers on the second card, in order
     size_t first_tap = 0;          ///< the first of them among the drafter's target layers
@@ -366,12 +371,13 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
                    const int32_t* pos3, std::string& err, bool paced = false);
 /// A prompt chunk in phases (forward_chunk runs them in turn).  chunk_start: the bounds (host [2], null: {0, T}) and
 /// positions, then the input rows into the BF16 residual (token embeddings, or `rows`; neither: the caller places it).
-void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
-                 const int32_t* bounds = nullptr);
+bool chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
+                 const int32_t* bounds = nullptr, std::string* err = nullptr);
 /// Layers [l0, l1) of the chunk in m.cs; with `taps`, the block drafter's features of its target layers in the range
 /// into cs.dacc (the first target layer's written, the later ones' added).  The last layer's rows are made in full when
 /// something reads them (`read_last`, a drafter), else only its cells.
-void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last = false);
+bool chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps,
+                  bool read_last = false, std::string* err = nullptr);
 /// The block drafter's feature projection j of the rows in cs.x into cs.dacc (j == 0 writes it, later ones add).
 void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j);
 /// After the last layer: the block drafter's context from cs.dacc, or the MTP history.
