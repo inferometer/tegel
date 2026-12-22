@@ -277,6 +277,7 @@ if(BUILD_TESTING)
     target_link_libraries(inferrum_gpu_parity_test PRIVATE basalt_backend_common warnings)
     inferrum_link_backends(inferrum_gpu_parity_test)
     basalt_gpu_test(NAME inferrum_gpu_parity_test COMMAND inferrum_gpu_parity_test)
+    set_tests_properties(inferrum_gpu_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 
   # ZHA GPU parity/implementation test (old-GPU profiles): constant-channel donor fixture, random realistic parity,

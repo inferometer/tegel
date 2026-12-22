@@ -626,11 +626,11 @@ int main(int argc, char** argv) {
     cudaError_t e = cudaGetDeviceCount(&count);
     if (e != cudaSuccess || count <= 0) {
         std::printf("SKIP: no CUDA device available (%s)\n", cudaGetErrorString(e));
-        return 0;
+        return 77;
     }
     if (ordinal < 0 || ordinal >= count) {
         std::printf("SKIP: CUDA device ordinal %d unavailable (%d visible)\n", ordinal, count);
-        return 0;
+        return 77;
     }
     if (!cu(cudaSetDevice(ordinal), "cudaSetDevice")) {
         std::printf("RESULT: FAIL (%d failures, %d checks)\n", g_fail, g_checks);
