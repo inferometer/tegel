@@ -231,6 +231,27 @@ if(BUILD_TESTING)
     list(APPEND BASALT_BACKEND_TEST_TARGETS "${_target}")
   endforeach()
   set(BASALT_BACKEND_TEST_TARGETS "${BASALT_BACKEND_TEST_TARGETS}" CACHE INTERNAL "Inferrum backend host test executables")
+
+  # Real-GPU parity executable (old-GPU profiles): runs on the host against a visible CUDA device; never labelled
+  # `cpu`. Build/run it explicitly (see docs/oldgpu/TOOLCHAIN.md / STATUS.md); it skips cleanly with no device.
+  if(BASALT_INFERRUM_OLDGPU AND EXISTS "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_test.cu")
+    add_executable(inferrum_gpu_parity_test
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_test.cu"
+      "${BASALT_BACKEND_ROOT}/tests/backend/gpu_parity_stages.cpp")
+    set_target_properties(inferrum_gpu_parity_test PROPERTIES
+      POSITION_INDEPENDENT_CODE ON
+      CUDA_RUNTIME_LIBRARY Static
+      INFERRUM_KEEP_PROFILE_ARCHS TRUE
+      CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+    target_include_directories(inferrum_gpu_parity_test PRIVATE
+      "${BASALT_BACKEND_ROOT}/include"
+      "${BASALT_BACKEND_ROOT}/src"
+      "${BASALT_BACKEND_ROOT}/tests"
+      ${_gpu_include_directories})
+    target_link_libraries(inferrum_gpu_parity_test PRIVATE basalt_backend_common warnings)
+    inferrum_link_backends(inferrum_gpu_parity_test)
+    basalt_gpu_test(NAME inferrum_gpu_parity_test COMMAND inferrum_gpu_parity_test)
+  endif()
 endif()
 
 # ---- old-GPU arch compile probe (EXCLUDE_FROM_ALL) -------------------
