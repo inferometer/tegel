@@ -65,7 +65,7 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 | `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | scalar host expert implementation over host pack blobs (no AVX2/AVX-512 yet), multi-threaded over rows; activation from `CpuExpertPlan.flags` bits 0..2 (`ActivationKind`; 0=SwiGLU default, GELU/GELUApprox/ReLU2/SiLU/Identity supported; values > 5 refused); supports all formats in `quant_math.hpp` |
+| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls |
 | `verify` | false | model-specific verify/window extension not implemented; attention `tree_mask` refuses |
 | `drafter` | false | MTP/DFlash2/DSpark extension not implemented |
@@ -162,10 +162,12 @@ applied by the generic GEMM/router paths.
   routed expert execution to that hook (out already holds shared/zeros, hook adds weighted contributions); otherwise
   the backend computes all experts on GPU. This is our interpretation of the underspecified T0 hook contract.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
-- CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; **scalar** (no AVX2/AVX-512 yet)
-  implementation over all `quant_math.hpp` formats; activation from `CpuExpertPlan.flags` bits 0..2
-  (`static_cast<uint32_t>(ActivationKind)`, 0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields;
-  external per-expert scales are not applied (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).
+- CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
+  `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
+  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` and a scalar decoder fallback for every other
+  `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2 (`static_cast<uint32_t>(ActivationKind)`,
+  0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields; external per-expert scales are not applied
+  (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).
 
 ## GDN mixer assumptions (validate with Qwen4/Qwen35 before trusting)
 
@@ -238,7 +240,7 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
 | Severity | Gap | Cleanup plan |
 |---|---|---|
 | High | **No Volta GPU hardware locally and no GPU execution/parity**: verified only by CPU compile (CUDA 12.9 sm_70/72), host tests and cuobjdump coverage; all kernel/runtime semantics (dp4a int8 path, attention/KV, MoE, GDN, sampler, software NVFP4/MXFP8/E4M3 decode) unvalidated on V100/Xavier | Run GPU parity suite under `tests/backend/arch/volta/` when a Volta machine is available: per-op vs CPU/scalar oracle, KV roundtrip, greedy identity, captured-vs-eager |
-| High | **Generic scalar-fallback performance only**: no FP16 HMMA/WMMA (`tensor_core_f16_kernels_used=false`), no int8 tensor cores on Volta (IMMA is sm_75+), GEMM/MoE/router/attention decode elements scalar/on-the-fly; dp4a only for Q8_0/I8; sampler/attention/GDN serial per row; CPU expert bridge scalar | Port measured Volta HMMA/WMMA FP16 tiles and dp4a block kernels from Lapilli / donor experiments only after hardware validation; benchmark with full shape metadata |
+| High | **Generic scalar-fallback performance only on GPU**: no FP16 HMMA/WMMA (`tensor_core_f16_kernels_used=false`), no int8 tensor cores on Volta (IMMA is sm_75+), GEMM/MoE/router/attention decode elements scalar/on-the-fly; dp4a only for Q8_0/I8; sampler/attention/GDN serial per row. CPU expert bridge now uses the shared AVX2 multi-threaded engine (Q4_0/Q8_0/Q4_K/IQ4_XS, scalar fallback for other formats; host tests + isolated microbench only) | Port measured Volta HMMA/WMMA FP16 tiles and dp4a block kernels from Lapilli / donor experiments only after hardware validation; benchmark with full shape metadata |
 | High | **Model-specific op implementations absent**: `prompt`/`verify`/`drafter`/`vision` ops unavailable; no Qwen4 QSA/hc/PLE, tree verify, MTP/DFlash2/DSpark, GPU vision; attention gating/eps/head-map conventions inferred; GDN equations inferred. **Extension hook is wired and tested** (`ext_volta.hpp`, `OpTable::extension = extension_lookup`) so T5 can register model tables without editing Volta files | T5 registers model extension tables through `ext_volta.hpp` and migrates Qwen4/Qwen35; add verify/drafter extension ops; validate conventions on hardware |
 | Medium | **Shared T3 Volta profile mismatch**: T3 says standard GGUF blocks/I8 Native and NVFP4/NVFP4_PLANES/MXFP8 Decode; this backend reports GGUF blocks Decode (no packed dp4a block kernel), Q8_0/I8 Native (dp4a), NVFP4/MXFP8 Decode, NVFP4_PLANES Repack (no row-block plane decoder); T3 `install_codec` not wired over this backend (same split as T4 ampere, C16) | Orchestrator/T4b reconcile codec ownership/policy; if plane Decode is required implement an NVFP4_PLANES device decoder; add cross-backend codec integration test |
 | Medium | **Repack reads host bytes and targets plain Q8_0 only**; `NVFP4_PLANES` and scalar-only IQ1/IQ2/IQ3 have no device decoder (Repack only); scalar IQ decode runs on the host at load time and the Q8_0 device form is larger than the source IQ pack; device-resident NVFP4_PLANES refused | Benchmark load-time IQ repack/Q8_0 memory cost; add device decoders or repack target policy only if a real pack needs them |

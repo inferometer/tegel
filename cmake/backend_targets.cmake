@@ -34,6 +34,7 @@ if(DEFINED BASALT_BACKEND_TARGETS_INCLUDED)
   return()
 endif()
 set(BASALT_BACKEND_TARGETS_INCLUDED 1)
+find_package(Threads REQUIRED)
 
 get_filename_component(BASALT_BACKEND_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(BASALT_BACKEND_ARCH_DIR "${BASALT_BACKEND_ROOT}/src/backend/arch")
@@ -103,7 +104,19 @@ target_include_directories(basalt_backend_common PRIVATE
   "${BASALT_BACKEND_ROOT}/src"
   ${_gpu_include_directories}
 )
-target_link_libraries(basalt_backend_common PUBLIC warnings platform ${_gpu_runtime_target})
+target_link_libraries(basalt_backend_common PUBLIC warnings platform Threads::Threads ${_gpu_runtime_target})
+# Shared CPU expert AVX2 kernels live in common code but must be compiled with the AVX2/FMA/F16C ISA flags; the
+# runtime probe in cpu_expert_engine.cpp guards every call. Older/minimal host test builds can still compile the
+# engine (the scalar fallback remains) if _isa_avx2_flags is unavailable.
+if(EXISTS "${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp" AND DEFINED _isa_avx2_flags)
+  if(MSVC)
+    set_source_files_properties("${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+  else()
+    set_source_files_properties("${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+  endif()
+endif()
 
 # ---- per-arch backend libraries -------------------------------------
 # basalt_add_backend(<name> <cuda_arch_list> [sources...])
@@ -231,6 +244,15 @@ if(BUILD_TESTING)
     list(APPEND BASALT_BACKEND_TEST_TARGETS "${_target}")
   endforeach()
   set(BASALT_BACKEND_TEST_TARGETS "${BASALT_BACKEND_TEST_TARGETS}" CACHE INTERNAL "Inferrum backend host test executables")
+
+  # Isolated CPU expert microbenchmark (not a model benchmark, not a ctest test): build explicitly by target.
+  if(EXISTS "${BASALT_BACKEND_ROOT}/tests/backend/cpu_expert_bench.cpp")
+    add_executable(cpu_expert_bench EXCLUDE_FROM_ALL "${BASALT_BACKEND_ROOT}/tests/backend/cpu_expert_bench.cpp")
+    target_include_directories(cpu_expert_bench PRIVATE
+      "${BASALT_BACKEND_ROOT}/include"
+      "${BASALT_BACKEND_ROOT}/src")
+    target_link_libraries(cpu_expert_bench PRIVATE basalt_backend_common warnings)
+  endif()
 
   # Real-GPU parity executable (old-GPU profiles): runs on the host against a visible CUDA device; never labelled
   # `cpu`. Build/run it explicitly (see docs/oldgpu/TOOLCHAIN.md / STATUS.md); it skips cleanly with no device.

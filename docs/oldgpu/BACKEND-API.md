@@ -176,7 +176,10 @@ All fields are appended/default-initialized so existing plans keep their old beh
   (use plan-level `MoePlan::tier` or `kExpertLayerFlagHostBacked`); `ExpertLayerView` still has
   no per-expert device-pointer/residency map, so partial VRAM + host + peer placement within a
   layer must be driven by a model/`core::ExpertTier` hook owning `run_missed` rather than the
-  generic MoE kernels; CPU pool kernels remain the scalar host bridge (no AVX2/512 wired here).
+  generic MoE kernels; CPU expert execution is the shared host engine in
+  `src/backend/common/cpu_expert_engine.cpp` with AVX2 kernels for Q4_0/Q8_0/Q4_K/IQ4_XS
+  (`cpu_expert_avx2.cpp`) and a scalar fallback for the remaining `quant_math.hpp` formats
+  (multi-threaded persistent pool, direct host weight pointers; no per-call expert-data copies).
 - Host tests cover host-backed prepare without CUDA (device_index=-1), release preservation,
   plan-level tier skip, gated split/ungated/mixed-type layouts, and CPU expert ungated ReLU2 +
   gated split values/refusals.

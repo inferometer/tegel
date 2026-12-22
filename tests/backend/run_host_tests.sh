@@ -19,6 +19,8 @@ common_sources=(
   "${repo_dir}/src/backend/plan.cpp"
   "${repo_dir}/src/backend/common/codec_common.cpp"
   "${repo_dir}/src/backend/common/cpu_bridge.cpp"
+  "${repo_dir}/src/backend/common/cpu_expert_engine.cpp"
+  "${repo_dir}/src/backend/common/cpu_expert_avx2.cpp"
 )
 
 cxxflags=(-std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I "${repo_dir}/include" -I "${repo_dir}/src")
@@ -27,11 +29,17 @@ echo "building backend host tests with ${cxx}"
 common_objs=()
 for src in "${common_sources[@]}"; do
   obj="${build_dir}/$(basename "${src}" .cpp).o"
-  "${cxx}" "${cxxflags[@]}" -c "${src}" -o "${obj}"
+  extra_flags=()
+  if [[ "$(basename "${src}")" == "cpu_expert_avx2.cpp" ]]; then
+    case "$(uname -m)" in
+      x86_64|amd64) extra_flags=(-mavx2 -mfma -mf16c -mno-avx512f) ;;
+    esac
+  fi
+  "${cxx}" "${cxxflags[@]}" "${extra_flags[@]}" -c "${src}" -o "${obj}"
   common_objs+=("${obj}")
 done
 
-for test in registry caps plan ext drafter; do
+for test in registry caps plan ext drafter cpu_expert; do
   src="${repo_dir}/tests/backend/backend_${test}_test.cpp"
   bin="${build_dir}/backend_${test}_test"
   "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"
