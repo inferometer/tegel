@@ -220,6 +220,9 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
     if meta.get("arch") == "qwen35":
         from arch import qwen35 as Q35
         return Q35.verify(pack, first_gguf, workers)
+    if meta.get("arch") == "mistral5":
+        from arch import mistral5 as M5
+        return M5.verify(pack, first_gguf, workers)
     with _working_set_cap(max_ram):
         return _verify(pack, first_gguf, workers, max_ram, m, meta)
 
