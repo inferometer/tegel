@@ -1,0 +1,612 @@
+// tests/backend/backend_cpu_expert_test.cpp - host-only parity/determinism tests for the shared CPU expert engine
+// (src/backend/common/cpu_expert_engine.cpp + cpu_expert_avx2.cpp, exposed by all four old-GPU backends through
+// OpTable::cpu / CpuExpertOps). No CUDA device or GPU job is used: weights are host buffers and the reference is an
+// independent scalar dequantizer from include/basalt/artifact/dequant.hpp.
+#include "basalt/backend/stages/cpu.hpp"
+#include "basalt/artifact/dequant.hpp"
+#include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/cpu_expert_run.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+using namespace basalt::backend;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+uint32_t rng32() {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 7;
+    g_rng ^= g_rng << 17;
+    return static_cast<uint32_t>(g_rng);
+}
+
+void put16(std::vector<uint8_t>& v, size_t at, uint16_t x) {
+    v[at] = static_cast<uint8_t>(x & 0xFF);
+    v[at + 1] = static_cast<uint8_t>(x >> 8);
+}
+void put32(std::vector<uint8_t>& v, size_t at, uint32_t x) {
+    for (int i = 0; i < 4; ++i) v[at + i] = static_cast<uint8_t>((x >> (8 * i)) & 0xFF);
+}
+
+// Blocks of random payload with safe fp16 scales so reference dots stay O(1)-O(10) and don't overflow/denormal.
+std::vector<uint8_t> make_weights(QuantFormat fmt, int rows, int cols) {
+    int elems = 0, bytes = 0;
+    if (!common::cpu_detail::format_geometry(fmt, elems, bytes)) return {};
+    const int blocks_per_row = (cols + elems - 1) / elems;
+    std::vector<uint8_t> out(static_cast<size_t>(rows) * blocks_per_row * bytes);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<uint8_t>(rng32() & 0xFF);
+    if (fmt == QuantFormat::F32) {
+        for (size_t i = 0; i + 4 <= out.size(); i += 4) {
+            const float v = (static_cast<float>(rng32() % 2001) - 1000.0f) / 500.0f;
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            put32(out, i, bits);
+        }
+        return out;
+    }
+    const size_t total_blocks = out.size() / static_cast<size_t>(bytes);
+    for (size_t b = 0; b < total_blocks; ++b) {
+        const size_t base = b * static_cast<size_t>(bytes);
+        switch (fmt) {
+            case QuantFormat::Q4_0:
+                put16(out, base, static_cast<uint16_t>(b & 1 ? 0x2C00 : 0x3000));  // 0.0625 / 0.125
+                break;
+            case QuantFormat::Q5_0:
+                put16(out, base, 0x2C00);
+                break;
+            case QuantFormat::Q8_0:
+                put16(out, base, 0x2800);  // 0.03125
+                break;
+            case QuantFormat::Q4_K:
+                put16(out, base, 0x1400);      // d = 1/1024
+                put16(out, base + 2, 0x1000);  // dmin = 1/2048
+                break;
+            case QuantFormat::IQ4_XS:
+                put16(out, base, 0x0C00);  // d = 1/4096
+                break;
+            default:
+                break;
+        }
+    }
+    return out;
+}
+
+float ref_dot(QuantFormat fmt, const uint8_t* row, int cols, const float* x) {
+    int elems = 0, bytes = 0;
+    if (!common::cpu_detail::format_geometry(fmt, elems, bytes)) return 0.0f;
+    if (fmt == QuantFormat::F32) {
+        float acc = 0.0f;
+        for (int j = 0; j < cols; ++j) {
+            float v;
+            std::memcpy(&v, row + j * 4, 4);
+            acc += v * x[j];
+        }
+        return acc;
+    }
+    const int nb = (cols + elems - 1) / elems;
+    std::vector<float> tmp(static_cast<size_t>(elems));
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b * bytes);
+        switch (fmt) {
+            case QuantFormat::Q4_0: dequantize_q4_0(bp, tmp.data()); break;
+            case QuantFormat::Q5_0: dequantize_q5_0(bp, tmp.data()); break;
+            case QuantFormat::Q8_0: dequantize_q8_0(bp, tmp.data()); break;
+            case QuantFormat::Q4_K: dequantize_q4_K(bp, tmp.data()); break;
+            case QuantFormat::IQ4_XS: dequantize_iq4_xs(bp, tmp.data()); break;
+            default: return 0.0f;
+        }
+        for (int i = 0; i < elems; ++i) {
+            const int j = b * elems + i;
+            if (j >= cols) break;
+            acc += tmp[static_cast<size_t>(i)] * x[j];
+        }
+    }
+    return acc;
+}
+
+float act_gated(ActivationKind act, float g, float u) {
+    switch (act) {
+        case ActivationKind::SwiGLU: return (g / (1.0f + std::exp(-g))) * u;
+        case ActivationKind::GELU: return 0.5f * g * (1.0f + std::erf(g * 0.70710678118654752440f)) * u;
+        case ActivationKind::GELUApprox: {
+            const float c = 0.7978845608028654f;
+            return 0.5f * g * (1.0f + std::tanh(c * (g + 0.044715f * g * g * g))) * u;
+        }
+        case ActivationKind::ReLU2: {
+            const float r = g > 0.0f ? g : 0.0f;
+            return r * r * u;
+        }
+        case ActivationKind::Identity:
+        default: return g * u;
+    }
+}
+
+float act_ungated(ActivationKind act, float u) {
+    switch (act) {
+        case ActivationKind::ReLU2: {
+            const float r = u > 0.0f ? u : 0.0f;
+            return r * r;
+        }
+        case ActivationKind::GELU: return 0.5f * u * (1.0f + std::erf(u * 0.70710678118654752440f));
+        case ActivationKind::GELUApprox: {
+            const float c = 0.7978845608028654f;
+            return 0.5f * u * (1.0f + std::tanh(c * (u + 0.044715f * u * u * u)));
+        }
+        case ActivationKind::SiLU: return u / (1.0f + std::exp(-u));
+        case ActivationKind::Identity:
+        default: return u;
+    }
+}
+
+struct Layout {
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_expert = 0;
+    QuantFormat up_fmt = QuantFormat::F32;
+    QuantFormat down_fmt = QuantFormat::F32;
+    bool gated = false;
+    bool fused = false;
+    bool split = false;
+    ActivationKind act = ActivationKind::SwiGLU;
+    std::vector<uint8_t> up_blob;   // fused gate_up or [up] per expert
+    std::vector<uint8_t> gate_blob; // split only
+    std::vector<uint8_t> down_blob;
+    int64_t up_expert_bytes = 0;
+    int64_t gate_expert_bytes = 0;
+    int64_t down_expert_bytes = 0;
+};
+
+CpuExpertPlan make_plan(const Layout& l) {
+    CpuExpertPlan p;
+    p.n_embd = l.n_embd;
+    p.n_ff = l.n_ff;
+    p.n_expert = l.n_expert;
+    p.gate_up_fmt = l.up_fmt;
+    p.down_fmt = l.down_fmt;
+    p.gated = l.gated;
+    p.flags = static_cast<uint32_t>(l.act);
+    const int64_t up_row_bytes = common::cpu_detail::format_row_bytes(l.up_fmt, l.n_embd);
+    const int64_t down_row_bytes = common::cpu_detail::format_row_bytes(l.down_fmt, l.n_ff);
+    const int64_t up_matrix = static_cast<int64_t>(l.n_ff) * up_row_bytes;
+    const int64_t down_matrix = static_cast<int64_t>(l.n_embd) * down_row_bytes;
+    if (!l.gated) {
+        p.up_weights = l.up_blob.data();
+        p.up_expert_stride = l.up_expert_bytes > 0 ? l.up_expert_bytes : up_matrix;
+        p.down_weights = l.down_blob.data();
+        p.down_expert_stride = l.down_expert_bytes > 0 ? l.down_expert_bytes : down_matrix;
+    } else if (l.fused) {
+        p.gate_up_weights = l.up_blob.data();
+        p.gate_up_expert_stride = l.up_expert_bytes;
+        p.down_weights = l.down_blob.data();
+        p.down_expert_stride = l.down_expert_bytes > 0 ? l.down_expert_bytes : down_matrix;
+    } else if (l.split) {
+        p.gate_weights = l.gate_blob.data();
+        p.gate_expert_stride = l.gate_expert_bytes > 0 ? l.gate_expert_bytes : up_matrix;
+        p.up_weights = l.up_blob.data();
+        p.up_expert_stride = l.up_expert_bytes > 0 ? l.up_expert_bytes : up_matrix;
+        p.down_weights = l.down_blob.data();
+        p.down_expert_stride = l.down_expert_bytes > 0 ? l.down_expert_bytes : down_matrix;
+    }
+    return p;
+}
+
+std::vector<float> reference(const Layout& l, const CpuExpertPlan& p, const float* x, int rows, const int32_t* ids,
+                             const float* weights, int top_k, int expert_start, int expert_count) {
+    std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(l.n_embd), 0.0f);
+    std::vector<float> ff(static_cast<size_t>(l.n_ff));
+    const int64_t gu_row = common::cpu_detail::format_row_bytes(l.up_fmt, l.n_embd);
+    const int64_t dn_row = common::cpu_detail::format_row_bytes(l.down_fmt, l.n_ff);
+    const int64_t up_matrix = static_cast<int64_t>(l.n_ff) * gu_row;
+    const int64_t down_matrix = static_cast<int64_t>(l.n_embd) * dn_row;
+    const int64_t up_stride = p.up_expert_stride > 0 ? p.up_expert_stride : up_matrix;
+    const int64_t gu_stride = p.gate_up_expert_stride > 0 ? p.gate_up_expert_stride : 2 * up_matrix;
+    const int64_t gate_stride = p.gate_expert_stride > 0 ? p.gate_expert_stride : up_matrix;
+    const int64_t down_stride = p.down_expert_stride > 0 ? p.down_expert_stride : down_matrix;
+    const uint8_t* up_blob = static_cast<const uint8_t*>(p.up_weights);
+    const uint8_t* gate_blob = static_cast<const uint8_t*>(p.gate_weights);
+    const uint8_t* gu_blob = static_cast<const uint8_t*>(p.gate_up_weights);
+    const uint8_t* down_blob = static_cast<const uint8_t*>(p.down_weights);
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(l.n_embd);
+        for (int k = 0; k < top_k; ++k) {
+            const int32_t e = ids[static_cast<size_t>(r) * static_cast<size_t>(top_k) + k];
+            if (e < 0 || e >= l.n_expert) continue;
+            if (expert_count > 0 && (e < expert_start || e >= expert_start + expert_count)) continue;
+            const float rw = weights != nullptr ? weights[static_cast<size_t>(r) * top_k + k] : 1.0f;
+            if (rw == 0.0f) continue;
+            if (!l.gated) {
+                const uint8_t* up = up_blob + static_cast<int64_t>(e) * up_stride;
+                for (int f = 0; f < l.n_ff; ++f)
+                    ff[static_cast<size_t>(f)] = act_ungated(l.act, ref_dot(l.up_fmt,
+                        up + static_cast<int64_t>(f) * gu_row, l.n_embd, xr));
+            } else if (l.fused) {
+                const uint8_t* gu = gu_blob + static_cast<int64_t>(e) * gu_stride;
+                for (int f = 0; f < l.n_ff; ++f) {
+                    const float g = ref_dot(l.up_fmt, gu + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
+                    const float u = ref_dot(l.up_fmt, gu + static_cast<int64_t>(l.n_ff + f) * gu_row, l.n_embd, xr);
+                    ff[static_cast<size_t>(f)] = act_gated(l.act, g, u);
+                }
+            } else {
+                const uint8_t* gate = gate_blob + static_cast<int64_t>(e) * gate_stride;
+                const uint8_t* up = up_blob + static_cast<int64_t>(e) * up_stride;
+                for (int f = 0; f < l.n_ff; ++f) {
+                    const float g = ref_dot(l.up_fmt, gate + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
+                    const float u = ref_dot(l.up_fmt, up + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
+                    ff[static_cast<size_t>(f)] = act_gated(l.act, g, u);
+                }
+            }
+            const uint8_t* dn = down_blob + static_cast<int64_t>(e) * down_stride;
+            for (int d = 0; d < l.n_embd; ++d) {
+                const float v = ref_dot(l.down_fmt, dn + static_cast<int64_t>(d) * dn_row, l.n_ff, ff.data());
+                out[static_cast<size_t>(r) * l.n_embd + d] += rw * v;
+            }
+        }
+    }
+    return out;
+}
+
+Result run(const CpuExpertPlan& p, const float* x, float* out, int rows, const int32_t* ids, const float* weights,
+           int top_k, int n_threads, int expert_start = 0, int expert_count = 0) {
+    CpuExpertArgs a;
+    a.plan = &p;
+    a.x = x;
+    a.out = out;
+    a.rows = rows;
+    a.ids = ids;
+    a.weights = weights;
+    a.top_k = top_k;
+    a.n_threads = n_threads;
+    a.expert_start = expert_start;
+    a.expert_count = expert_count;
+    return common::run_cpu_expert(a, "test");
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+    return m;
+}
+float max_rel_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        const float denom = std::max(1.0f, std::fabs(b[i]));
+        m = std::max(m, std::fabs(a[i] - b[i]) / denom);
+    }
+    return m;
+}
+
+struct Xorshift {
+    uint64_t s = 0x123456789ABCDEFull;
+    float next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return (static_cast<float>(s % 2001) - 1000.0f) / 500.0f;
+    }
+};
+
+void run_layout_case(const char* name, Layout& l, int rows, int top_k, int n_threads, float rel_tol) {
+    l.gate_expert_bytes = 0;
+    const int64_t up_row = common::cpu_detail::format_row_bytes(l.up_fmt, l.n_embd);
+    const int64_t up_matrix = static_cast<int64_t>(l.n_ff) * up_row;
+    const int64_t dn_row = common::cpu_detail::format_row_bytes(l.down_fmt, l.n_ff);
+    const int64_t down_matrix = static_cast<int64_t>(l.n_embd) * dn_row;
+    if (!l.gated) {
+        l.up_expert_bytes = up_matrix;
+        l.up_blob = make_weights(l.up_fmt, l.n_expert * l.n_ff, l.n_embd);
+    } else if (l.fused) {
+        l.up_expert_bytes = 2 * up_matrix;
+        l.up_blob = make_weights(l.up_fmt, l.n_expert * 2 * l.n_ff, l.n_embd);
+    } else {
+        l.up_expert_bytes = up_matrix;
+        l.gate_expert_bytes = up_matrix;
+        l.up_blob = make_weights(l.up_fmt, l.n_expert * l.n_ff, l.n_embd);
+        l.gate_blob = make_weights(l.up_fmt, l.n_expert * l.n_ff, l.n_embd);
+    }
+    l.down_expert_bytes = down_matrix;
+    l.down_blob = make_weights(l.down_fmt, l.n_expert * l.n_embd, l.n_ff);
+    CpuExpertPlan p = make_plan(l);
+
+    Xorshift xr;
+    std::vector<float> x(static_cast<size_t>(rows) * l.n_embd);
+    for (float& v : x) v = xr.next();
+    std::vector<int32_t> ids(static_cast<size_t>(rows) * top_k);
+    std::vector<float> wts(static_cast<size_t>(rows) * top_k);
+    for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < top_k; ++k) {
+            // Include the last expert and, on one row, a repeated id to exercise grouping.
+            ids[static_cast<size_t>(r) * top_k + k] =
+                (r == rows - 1 && k == 0) ? l.n_expert - 1 : (r * top_k + k) % l.n_expert;
+            wts[static_cast<size_t>(r) * top_k + k] = 0.2f * static_cast<float>(k + 1);
+        }
+    }
+    const std::vector<float> ref = reference(l, p, x.data(), rows, ids.data(), wts.data(), top_k, 0, 0);
+
+    std::vector<float> out1(static_cast<size_t>(rows) * l.n_embd, -7.0f);
+    Result r1 = run(p, x.data(), out1.data(), rows, ids.data(), wts.data(), top_k, 1);
+    check(r1.ok(), (std::string(name) + " single-thread run ok").c_str());
+    std::vector<float> outn(static_cast<size_t>(rows) * l.n_embd, -5.0f);
+    Result rn = run(p, x.data(), outn.data(), rows, ids.data(), wts.data(), top_k, n_threads);
+    check(rn.ok(), (std::string(name) + " multi-thread run ok").c_str());
+    const float ad = max_abs_diff(out1, ref);
+    const float rd = max_rel_diff(out1, ref);
+    std::printf("ok  %s: max_abs=%.6g max_rel=%.6g (tol %.1e)\n", name, ad, rd,
+                static_cast<double>(rel_tol));
+    check(rd <= rel_tol, (std::string(name) + " matches scalar reference tolerance").c_str());
+    const float thread_diff = max_abs_diff(out1, outn);
+    if (thread_diff != 0.0f) std::printf("  %s: thread diff=%.6g\n", name, thread_diff);
+    check(thread_diff == 0.0f, (std::string(name) + " output bitwise independent of n_threads").c_str());
+}
+
+void test_q4_0_ungated_relu2() {
+    Layout l;
+    l.n_embd = 64;
+    l.n_ff = 96;
+    l.n_expert = 3;
+    l.up_fmt = QuantFormat::Q4_0;
+    l.down_fmt = QuantFormat::Q4_0;
+    l.gated = false;
+    l.act = ActivationKind::ReLU2;
+    run_layout_case("Q4_0 ungated ReLU2 rows=3", l, 3, 2, 4, 2e-4f);
+
+    // Nemotron-style [up | down] per-expert single blob with shared stride/blob_bytes.
+    l.up_expert_bytes = 0;
+    l.up_blob.clear();
+    l.down_blob.clear();
+    const int64_t up_row = common::cpu_detail::format_row_bytes(QuantFormat::Q4_0, l.n_embd);
+    const int64_t dn_row = common::cpu_detail::format_row_bytes(QuantFormat::Q4_0, l.n_ff);
+    const int64_t up_matrix = static_cast<int64_t>(l.n_ff) * up_row;
+    const int64_t down_matrix = static_cast<int64_t>(l.n_embd) * dn_row;
+    const int64_t blob_bytes = up_matrix + down_matrix;
+    std::vector<uint8_t> blob;
+    blob.assign(static_cast<size_t>(l.n_expert) * static_cast<size_t>(blob_bytes), 0x11);
+    for (int e = 0; e < l.n_expert; ++e) {
+        std::vector<uint8_t> up = make_weights(QuantFormat::Q4_0, l.n_ff, l.n_embd);
+        std::vector<uint8_t> dn = make_weights(QuantFormat::Q4_0, l.n_embd, l.n_ff);
+        std::memcpy(blob.data() + static_cast<size_t>(e) * blob_bytes, up.data(), up.size());
+        std::memcpy(blob.data() + static_cast<size_t>(e) * blob_bytes + up_matrix, dn.data(), dn.size());
+    }
+    CpuExpertPlan p;
+    p.n_embd = l.n_embd;
+    p.n_ff = l.n_ff;
+    p.n_expert = l.n_expert;
+    p.gate_up_fmt = QuantFormat::Q4_0;
+    p.down_fmt = QuantFormat::Q4_0;
+    p.up_weights = blob.data();
+    p.down_weights = blob.data() + up_matrix;
+    p.up_expert_stride = blob_bytes;
+    p.down_expert_stride = blob_bytes;
+    p.gated = false;
+    p.flags = static_cast<uint32_t>(ActivationKind::ReLU2);
+    const int rows = 4, top_k = 2;
+    Xorshift xr;
+    std::vector<float> x(static_cast<size_t>(rows) * l.n_embd);
+    for (float& v : x) v = xr.next();
+    const int32_t ids[8] = {0, 1, 2, 0, 1, 1, -1, 5};
+    const float wts[8] = {0.3f, 0.7f, 0.5f, 0.5f, 0.25f, 0.75f, 1.0f, 1.0f};
+    std::vector<float> ref = reference(l, p, x.data(), rows, ids, wts, top_k, 0, 0);
+    std::vector<float> out(static_cast<size_t>(rows) * l.n_embd, 0.0f);
+    Result r = run(p, x.data(), out.data(), rows, ids, wts, top_k, 3);
+    check(r.ok(), "Q4_0 ungated [up|down] single-blob run ok");
+    check(max_rel_diff(out, ref) <= 2e-4f, "Q4_0 ungated [up|down] stride view matches scalar reference");
+    // Repeated expert id, out-of-range id and expert-range filter.
+    std::vector<float> out_filter(static_cast<size_t>(rows) * l.n_embd, 0.0f);
+    Result rf = run(p, x.data(), out_filter.data(), rows, ids, wts, top_k, 2, 1, 1);
+    check(rf.ok(), "Q4_0 expert range filter ok");
+    std::vector<float> ref_filter = reference(l, p, x.data(), rows, ids, wts, top_k, 1, 1);
+    check(max_rel_diff(out_filter, ref_filter) <= 2e-4f, "Q4_0 expert range filter matches reference");
+}
+
+void test_gated_formats() {
+    {
+        Layout l;
+        l.n_embd = 64;
+        l.n_ff = 32;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::Q8_0;
+        l.down_fmt = QuantFormat::Q8_0;
+        l.gated = true;
+        l.fused = true;
+        l.act = ActivationKind::SwiGLU;
+        run_layout_case("Q8_0 gated fused SwiGLU rows=2", l, 2, 2, 3, 2e-4f);
+    }
+    {
+        Layout l;
+        l.n_embd = 256;
+        l.n_ff = 256;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::Q4_K;
+        l.down_fmt = QuantFormat::Q4_K;
+        l.gated = true;
+        l.split = true;
+        l.act = ActivationKind::ReLU2;
+        run_layout_case("Q4_K gated split ReLU2 rows=2", l, 2, 2, 2, 2e-4f);
+    }
+    {
+        Layout l;
+        l.n_embd = 256;
+        l.n_ff = 256;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::IQ4_XS;
+        l.down_fmt = QuantFormat::IQ4_XS;
+        l.gated = false;
+        l.act = ActivationKind::ReLU2;
+        run_layout_case("IQ4_XS ungated ReLU2 rows=2", l, 2, 2, 4, 2e-4f);
+    }
+    {
+        Layout l;
+        l.n_embd = 256;
+        l.n_ff = 256;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::IQ4_XS;
+        l.down_fmt = QuantFormat::Q4_K;
+        l.gated = true;
+        l.fused = true;
+        l.act = ActivationKind::SwiGLU;
+        run_layout_case("IQ4_XS/Q4_K gated fused SwiGLU rows=2", l, 2, 2, 2, 2e-4f);
+    }
+}
+
+void test_scalar_and_activations() {
+    // F32 gated split GELU (scalar fallback path, independent of SIMD dispatch).
+    {
+        Layout l;
+        l.n_embd = 8;
+        l.n_ff = 4;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::F32;
+        l.down_fmt = QuantFormat::F32;
+        l.gated = true;
+        l.split = true;
+        l.act = ActivationKind::GELU;
+        run_layout_case("F32 gated split GELU", l, 2, 1, 2, 1e-5f);
+    }
+    // Q5_0 ungated ReLU2 falls through to the scalar decoder (no AVX2 kernel).
+    {
+        Layout l;
+        l.n_embd = 64;
+        l.n_ff = 32;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::Q5_0;
+        l.down_fmt = QuantFormat::Q5_0;
+        l.gated = false;
+        l.act = ActivationKind::ReLU2;
+        run_layout_case("Q5_0 ungated ReLU2 scalar fallback", l, 2, 1, 2, 2e-4f);
+    }
+    // Every ungated activation kind.
+    const ActivationKind acts[] = {ActivationKind::GELU, ActivationKind::GELUApprox, ActivationKind::SiLU,
+                                   ActivationKind::Identity};
+    for (ActivationKind a : acts) {
+        Layout l;
+        l.n_embd = 64;
+        l.n_ff = 32;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::Q4_0;
+        l.down_fmt = QuantFormat::Q4_0;
+        l.gated = false;
+        l.act = a;
+        run_layout_case("Q4_0 ungated activation variants", l, 1, 1, 2, 2e-4f);
+    }
+    // Default activation is SwiGLU; null weight pointer uses 1.0; weight 0 slot skipped.
+    {
+        Layout l;
+        l.n_embd = 64;
+        l.n_ff = 32;
+        l.n_expert = 2;
+        l.up_fmt = QuantFormat::Q4_0;
+        l.down_fmt = QuantFormat::Q4_0;
+        l.gated = false;
+        l.act = ActivationKind::ReLU2;
+        run_layout_case("Q4_0 null/zero weights baseline", l, 1, 2, 1, 2e-4f);
+        // Reuse generated layout via a local plan/weights rebuild (run_layout_case populated l).
+        CpuExpertPlan p = make_plan(l);
+        Xorshift xr;
+        std::vector<float> x(64), out(64, 0.0f), out_null(64, 0.0f);
+        for (float& v : x) v = xr.next();
+        const int32_t ids[2] = {0, 1};
+        const float wts[2] = {0.4f, 0.6f};
+        check(run(p, x.data(), out.data(), 1, ids, wts, 2, 1).ok(), "Q4_0 weighted run ok");
+        check(run(p, x.data(), out_null.data(), 1, ids, nullptr, 2, 1).ok(), "Q4_0 null weights run ok");
+        std::vector<float> ref_null = reference(l, p, x.data(), 1, ids, nullptr, 2, 0, 0);
+        check(max_rel_diff(out_null, ref_null) <= 2e-4f, "null weights default to 1.0");
+        const float zero_w[2] = {0.0f, 0.6f};
+        std::vector<float> out_zero(64, 0.0f), ref_zero = reference(l, p, x.data(), 1, ids, zero_w, 2, 0, 0);
+        check(run(p, x.data(), out_zero.data(), 1, ids, zero_w, 2, 1).ok(), "Q4_0 zero weight run ok");
+        check(max_rel_diff(out_zero, ref_zero) <= 2e-4f, "zero route weight skipped");
+    }
+}
+
+void test_refusals_and_layout_rules() {
+    Layout l;
+    l.n_embd = 64;
+    l.n_ff = 32;
+    l.n_expert = 1;
+    l.up_fmt = QuantFormat::Q4_0;
+    l.down_fmt = QuantFormat::Q4_0;
+    l.gated = false;
+    l.act = ActivationKind::ReLU2;
+    l.up_expert_bytes = 32 * 18 * 2;
+    l.up_blob.assign(static_cast<size_t>(l.up_expert_bytes), 0);
+    l.down_expert_bytes = 64 * 18 * 2;
+    l.down_blob.assign(static_cast<size_t>(l.down_expert_bytes), 0);
+    CpuExpertPlan p = make_plan(l);
+    float x[64] = {};
+    float out[64] = {};
+    int32_t ids[1] = {0};
+    float wts[1] = {1.0f};
+
+    CpuExpertPlan bad = p;
+    bad.gate_up_fmt = QuantFormat::Unknown;
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Refused, "unsupported quant format refused");
+    bad = p;
+    bad.flags = 6;
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Refused, "invalid activation flag refused");
+    bad = p;
+    bad.flags = 0;  // SwiGLU is gated-only
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Refused, "ungated SwiGLU refused");
+    bad = p;
+    bad.gate_up_weights = l.up_blob.data();
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Error, "ungated plan carrying gate_up refused");
+    bad = p;
+    bad.up_weights = nullptr;
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Error, "ungated plan missing up refused");
+    bad = p;
+    bad.down_weights = nullptr;
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Error, "missing down refused");
+    bad = p;
+    bad.n_embd = 0;
+    check(run(bad, x, out, 1, ids, wts, 1, 1).status == Status::Error, "invalid geometry refused");
+    CpuExpertArgs null_args;
+    check(common::run_cpu_expert(null_args, "test").status == Status::Error, "null plan refused");
+    CpuExpertArgs bad_args;
+    bad_args.plan = &p;
+    bad_args.rows = 0;
+    check(common::run_cpu_expert(bad_args, "test").status == Status::Error, "zero rows refused");
+}
+
+void test_q4_0_64_block_and_multi_row() {
+    // Larger realistic-width shape (n_embd=192 = 6 Q4_0 blocks, n_ff=128 = 4 blocks) with many rows/experts to
+    // exercise the grouped task schedule, repeated experts, thread pool, and row-block scratch chunking.
+    Layout l;
+    l.n_embd = 192;
+    l.n_ff = 128;
+    l.n_expert = 4;
+    l.up_fmt = QuantFormat::Q4_0;
+    l.down_fmt = QuantFormat::Q4_0;
+    l.gated = false;
+    l.act = ActivationKind::ReLU2;
+    run_layout_case("Q4_0 ungated 192x128 rows=8 n_threads=6", l, 8, 3, 6, 5e-4f);
+}
+
+}  // namespace
+
+int main() {
+    test_q4_0_ungated_relu2();
+    test_gated_formats();
+    test_scalar_and_activations();
+    test_refusals_and_layout_rules();
+    test_q4_0_64_block_and_multi_row();
+    if (failures == 0) {
+        std::printf("PASS backend_cpu_expert_test\n");
+        return 0;
+    }
+    std::printf("FAIL backend_cpu_expert_test: %d failure(s)\n", failures);
+    return 1;
+}
