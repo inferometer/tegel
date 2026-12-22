@@ -1,0 +1,143 @@
+// include/basalt/models/qwen4exp/oldgpu_plan.hpp - host-testable planning/gating survey for Qwen4 on old GPUs.
+//
+// Qwen4-Exp has its own engine (src/models/qwen4exp/load/*, decode/*, prefill/*) which never goes through the
+// generic backend StagePlan.  Before any old-GPU forward path can run, the model must answer two questions from
+// pure host data:
+//   1. can the per-device old-GPU backends supply every required stage (generic T0 Router/Moe/CpuExpert/Head/Sample
+//      plus the Qwen4 model extension ops of include/basalt/models/qwen4exp/backend_ext.hpp) and decode every
+//      weight/KV format in the pack?
+//   2. how do the pack's bytes divide between VRAM (dense weights first, then expert cache) and host RAM (PLE table
+//      page cache + expert spill/RAM tier)?
+// This header carries the survey inputs and the planner.  It includes no CUDA or model-runtime headers, so CPU
+// tests (tests/models/qwen4exp/oldgpu_plan_test.cpp) and the loader gate in load/engine_run.cpp share one code path.
+//
+// The planner never invents support: missing ops/formats/stages produce a refused plan with a multi-line reason
+// naming each missing item per card.  A plan is `supported` only when every card passes the capability checks and
+// the main card's VRAM budget covers its dense load.  The planner being supported is necessary but not sufficient:
+// the old-GPU Qwen4 forward loop itself is a later workstream (recorded in the research note), so the loader gate
+// still refuses until that loop is wired.
+#pragma once
+
+#include "basalt/backend/device.hpp"
+#include "basalt/backend/result.hpp"
+#include "basalt/backend/types.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::models::qwen4exp::oldgpu {
+
+/// Parsed `experts.layout` section (v5: `# experts v5: layer gu_type d_type offset blob_bytes (n_expert N, total B)`
+/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  Supports the layout
+/// the Qwen4 converter writes; unknown/older formats are refused with the offending line.
+struct ExpertsLayoutSummary {
+    int64_t n_layers = 0;
+    int64_t n_expert = 0;
+    uint64_t total_bytes = 0;
+    std::vector<backend::QuantFormat> gate_up_fmt;
+    std::vector<backend::QuantFormat> down_fmt;
+    std::vector<uint64_t> blob_bytes;
+
+    /// True when every layer has the same expert formats and blob size (the local UD-IQ4_XS pack: IQ4_XS / Q4_K,
+    /// 1,703,936 B).
+    bool uniform(backend::QuantFormat* gu = nullptr, backend::QuantFormat* down = nullptr,
+                 uint64_t* blob = nullptr) const;
+    uint64_t expert_count() const;
+};
+
+/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not 0..n-1,
+/// types are unknown, or the totals disagree.
+bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err);
+
+/// Format roles and byte census of a Qwen4 pack needed by the old-GPU planner.  Populated from a `.basalt`
+/// pack's meta/sections by the loader gate; synthetic values are used by host tests.
+struct PackSurvey {
+    backend_ext::Geometry geo;
+
+    // Section bytes (actual `.basalt` section sizes; 0 when a section is absent).
+    uint64_t dense_bytes = 0;
+    uint64_t gguf_bytes = 0;        ///< includes the PLE table (`gguf` section holds non-expert source tensors)
+    uint64_t ple_table_bytes = 0;   ///< per_layer_token_embd.weight bytes inside `gguf` (host-read n-gram table)
+    uint64_t experts_bytes = 0;
+    uint64_t hc8_bytes = 0;
+    uint64_t vision_bytes = 0;
+
+    // Distinct weight forms used by each role.  Empty entries are skipped by the planner.
+    std::vector<backend::QuantFormat> dense_formats;   ///< forms in the `dense` section (BF16/F16/F32)
+    std::vector<backend::QuantFormat> gguf_formats;    ///< native GGUF forms read from `gguf` for dense projections
+    backend::QuantFormat hc_fmt = backend::QuantFormat::Unknown;
+    backend::QuantFormat router_fmt = backend::QuantFormat::Unknown;
+    backend::QuantFormat norm_fmt = backend::QuantFormat::Unknown;
+    backend::QuantFormat embedding_fmt = backend::QuantFormat::Unknown;
+    backend::QuantFormat head_fmt = backend::QuantFormat::Unknown;
+    backend::QuantFormat ple_table_fmt = backend::QuantFormat::Unknown;
+
+    ExpertsLayoutSummary experts_layout;
+    uint64_t expert_count = 0;       ///< n_layers * n_expert (0 for dense)
+    uint64_t expert_blob_bytes = 0;  ///< per-expert blob size (uniform pack); 0 => derived from experts_bytes/count
+
+    bool has_ple_table = false;
+    bool has_dense_section = true;
+    bool has_vision_pack = false;
+    bool has_drafter_pack = false;   ///< pack carries MTP/DFlash2/DMTP sections
+    bool has_hc8_section = false;
+    bool has_hc_fp8_section = false; ///< pack carries Blackwell hc_fp8 rows (not supported by old-GPU v1)
+
+    /// Bytes of active dense weights (dense section + non-PLE gguf tensors) the main card loads.
+    uint64_t dense_load_bytes() const;
+    uint64_t gguf_dense_bytes() const;
+};
+
+/// One target card's backend view.  `device` is the process-opened backend::Device (backend::cuda::open_cuda_device
+/// in the loader gate; fake/fixture devices in host tests).  `extension` is backend::extension_for<Ops>(*device,
+/// "qwen4exp", kVersion); null when no backend registered the Qwen4 extension.  `free_bytes` is the card's usable
+/// VRAM budget at start (0: fall back to DeviceCaps::mem_bytes).
+struct DeviceSurvey {
+    backend::Device* device = nullptr;  ///< backend public queries take a non-const Device&
+    const backend_ext::Ops* extension = nullptr;
+    uint64_t free_bytes = 0;
+};
+
+struct PlanOptions {
+    /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
+    std::string kv = "fp16";
+    bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
+    bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
+    bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
+    uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
+    uint64_t host_ram_bytes = 0;      ///< optional known host RAM (0: not checked)
+};
+
+struct CardPlan {
+    std::string label;                ///< "NVIDIA GeForce RTX 3070 (sm_86)"
+    uint64_t vram_budget_bytes = 0;   ///< memory budget after reserve
+    uint64_t dense_required_bytes = 0;///< dense load placed on this card (main card only)
+    uint64_t expert_slots = 0;        ///< expert blobs this card's remaining VRAM holds
+    uint64_t expert_bytes_in_vram = 0;
+    std::vector<std::string> refusals;
+};
+
+struct OldGpuPlan {
+    bool supported = false;
+    backend::Status status = backend::Status::Refused;
+    std::string reason;               ///< complete multi-line diagnostic (also valid when supported)
+    std::vector<CardPlan> cards;
+    uint64_t expert_count = 0;
+    uint64_t expert_blob_bytes = 0;
+    uint64_t expert_slots_vram = 0;
+    uint64_t expert_slots_host = 0;
+    uint64_t expert_bytes_vram = 0;
+    uint64_t expert_bytes_host = 0;
+    uint64_t ple_table_bytes_host = 0;
+    uint64_t host_bytes_required = 0; ///< expert spill bytes + PLE table page-cache footprint
+    bool host_ram_fits = true;        ///< false only when PlanOptions::host_ram_bytes > 0 and exceeded
+};
+
+/// Plans/validates one Qwen4 pack against one or more target cards.  Pure host function: calls only the backend
+/// public queries (codec support levels, KV caps, available generic stages) through each DeviceSurvey::device.
+OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards,
+                       const PlanOptions& options = {});
+
+}  // namespace basalt::models::qwen4exp::oldgpu

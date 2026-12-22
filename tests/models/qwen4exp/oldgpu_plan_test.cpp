@@ -1,0 +1,627 @@
+// tests/models/qwen4exp/oldgpu_plan_test.cpp - host tests for the Qwen4 old-GPU extension ABI, experts.layout parser,
+// and capability/format/memory planner (no GPU, no CUDA calls).
+//
+// Covers:
+//   * backend_ext ABI metadata: op names/masks, required_ops per geometry (MoE+PLE, no-PLE, dense), implemented_ops,
+//     registration refusal of the currently empty v1 table, extension_for lookup through a device OpTable::extension;
+//   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
+//     header/lines/order/unknown-type/total-mismatch refusals;
+//   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
+//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter/hc_fp8 requests, dense-card fit
+//     and host-RAM overrun;
+//   * plan_oldgpu success with a complete fake extension: dense pack and MoE pack, single card and mixed sm86/sm75
+//     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
+#include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "basalt/models/qwen4exp/oldgpu_plan.hpp"
+
+#include "basalt/backend/device.hpp"
+#include "basalt/backend/ext.hpp"
+#include "basalt/backend/ops.hpp"
+#include "basalt/backend/plan.hpp"
+#include "backend/fake_backend.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+using namespace basalt::backend;
+using namespace basalt::models::qwen4exp;
+using namespace basalt::models::qwen4exp::backend_ext;
+using namespace basalt::models::qwen4exp::oldgpu;
+
+namespace {
+
+int fails = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++fails;
+    }
+}
+
+bool contains(const std::string& text, const std::string& needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+DeviceCaps caps(int major, int minor) {
+    DeviceCaps c = test::fake_caps(major == 8 && minor == 6 ? "RTX 3070" : "RTX 2070 SUPER", major, minor);
+    c.device_index = -1;  // host-only
+    return c;
+}
+
+// ---- extension stubs ------------------------------------------------------------------------------------------
+
+Result stub_linear(Device&, const LinearPlan&, const LinearArgs&) { return {}; }
+Result stub_rms(Device&, const RmsNormArgs&) { return {}; }
+Result stub_add(Device&, const AddRowsArgs&) { return {}; }
+Result stub_rope(Device&, const RopeArgs&) { return {}; }
+Result stub_hc_read(Device&, const HcPlan&, const HcReadArgs&) { return {}; }
+Result stub_hc_write(Device&, const HcWriteArgs&) { return {}; }
+Result stub_gdn_step(Device&, const GdnPlan&, const GdnArgs&) { return {}; }
+Result stub_gdn_chunk(Device&, const GdnPlan&, const GdnArgs&) { return {}; }
+Result stub_idx(Device&, const QsaIndexPlan&, const QsaIndexArgs&) { return {}; }
+Result stub_select(Device&, const QsaSelectPlan&, const QsaSelectArgs&) { return {}; }
+Result stub_qdec(Device&, const QsaAttnPlan&, const QsaAttnArgs&) { return {}; }
+Result stub_qprompt(Device&, const QsaAttnPlan&, const QsaAttnArgs&) { return {}; }
+Result stub_ple(Device&, const PlePlan&, const PleArgs&) { return {}; }
+Result stub_shared(Device&, const SharedExpertGatedPlan&, const SharedExpertGatedArgs&) { return {}; }
+
+Ops full_ops() {
+    Ops o;
+    o.linear = &stub_linear;
+    o.rms_norm = &stub_rms;
+    o.add_rows = &stub_add;
+    o.rope = &stub_rope;
+    o.hc_read = &stub_hc_read;
+    o.hc_write = &stub_hc_write;
+    o.gdn_step = &stub_gdn_step;
+    o.gdn_chunk = &stub_gdn_chunk;
+    o.qsa_index_append = &stub_idx;
+    o.qsa_select = &stub_select;
+    o.qsa_decode_attn = &stub_qdec;
+    o.qsa_prompt_attn = &stub_qprompt;
+    o.ple_block = &stub_ple;
+    o.shared_expert_gated = &stub_shared;
+    return o;
+}
+
+// ---- fake device OpTable extension + codec support policy ----------------------------------------------------
+
+const Ops g_ops = full_ops();
+
+const void* test_extension_lookup(const char* model_arch, uint32_t version) {
+    if (model_arch != nullptr && std::string(model_arch) == "qwen4exp" && version == kVersion) return &g_ops;
+    return nullptr;
+}
+
+QuantFormat g_none_fmt = QuantFormat::Unknown;
+QuantFormat g_repack_fmt = QuantFormat::Unknown;
+
+bool is_gguf_block(QuantFormat f) {
+    switch (f) {
+        case QuantFormat::Q4_0:
+        case QuantFormat::Q4_1:
+        case QuantFormat::Q5_0:
+        case QuantFormat::Q5_1:
+        case QuantFormat::Q8_0:
+        case QuantFormat::Q2_K:
+        case QuantFormat::Q3_K:
+        case QuantFormat::Q4_K:
+        case QuantFormat::Q5_K:
+        case QuantFormat::Q6_K:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::Q2_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Mirrors the T3 old-GPU policy the planner expects: BF16/F16/F32 Native, Q8_0 Native, other GGUF blocks
+// Decode, IQ1_S Repack, Unknown None; per-test overrides g_none_fmt/g_repack_fmt.
+SupportLevel test_supports_format(Device&, QuantFormat fmt, TensorRole role) {
+    if (fmt == QuantFormat::Unknown) return SupportLevel::None;
+    if (fmt == g_none_fmt) return SupportLevel::None;
+    if (fmt == g_repack_fmt) return SupportLevel::Repack;
+    if (role == TensorRole::Vision) return SupportLevel::None;
+    if (role == TensorRole::Norm) {
+        return (fmt == QuantFormat::F32 || fmt == QuantFormat::F16 || fmt == QuantFormat::BF16) ? SupportLevel::Native
+                                                                                                : SupportLevel::None;
+    }
+    if (fmt == QuantFormat::F32 || fmt == QuantFormat::F16 || fmt == QuantFormat::BF16) return SupportLevel::Native;
+    if (fmt == QuantFormat::Q8_0) return SupportLevel::Native;
+    if (is_gguf_block(fmt)) return SupportLevel::Decode;
+    if (fmt == QuantFormat::IQ1_S) return SupportLevel::Repack;
+    return SupportLevel::None;
+}
+
+bool test_supports_kv(Device&, KvFormat fmt) { return fmt == KvFormat::F16 || fmt == KvFormat::INT8 || fmt == KvFormat::F32; }
+
+struct FakeDevice {
+    test::FakeBackend fb;
+    std::unique_ptr<Device> dev;
+
+    bool init(int major, int minor, bool with_extension = true, bool with_kv = true) {
+        test::init_fake_backend(fb, major == 8 && minor == 6 ? "cuda-ampere" : "cuda-turing", major, minor);
+        fb.ops.codec.supports_format = &test_supports_format;
+        fb.ops.codec.supports_kv = with_kv ? &test_supports_kv : nullptr;
+        if (with_extension) fb.ops.extension = &test_extension_lookup;
+        std::string err;
+        return test::make_fake_device(fb, caps(major, minor), dev).ok() && dev != nullptr;
+    }
+};
+
+// ---- pack surveys ---------------------------------------------------------------------------------------------
+
+ExpertsLayoutSummary local_experts_layout() {
+    ExpertsLayoutSummary e;
+    e.n_layers = 40;
+    e.n_expert = 256;
+    e.gate_up_fmt.assign(40, QuantFormat::IQ4_XS);
+    e.down_fmt.assign(40, QuantFormat::Q4_K);
+    e.blob_bytes.assign(40, 1703936);
+    e.total_bytes = 17448304640ull;
+    return e;
+}
+
+Geometry a3b_geometry() {
+    Geometry g;
+    g.n_layers = 40;
+    g.n_embd = 2048;
+    g.n_head = 16;
+    g.n_head_kv = 2;
+    g.head_dim = 256;
+    g.n_rot = 64;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.shared_ff = 512;
+    g.n_vocab = 248320;
+    g.context_length = 1048576;
+    g.ssm_state_size = 128;
+    g.ssm_k_heads = 16;
+    g.ssm_v_heads = 32;
+    g.ssm_d_conv = 4;
+    g.ssm_conv_channels = 8192;
+    g.ssm_value_dim = 4096;
+    g.qsa_interval = 4;
+    g.idx_q_heads = 4;
+    g.idx_key_dim = 128;
+    g.idx_top_k = 2048;
+    g.idx_block = 4;
+    g.hc = 4;
+    g.hc_lr = 256;
+    g.ple_dim = 128;
+    g.has_ple = true;
+    g.dense = false;
+    g.gdn_gate_silu = false;
+    g.norm_topk = true;
+    g.eps = 1e-6f;
+    return g;
+}
+
+// Byte sizes of the real local pack /mnt/models/inferrum-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt.
+PackSurvey local_a3b_pack() {
+    PackSurvey p;
+    p.geo = a3b_geometry();
+    p.dense_bytes = 809652736ull;
+    p.gguf_bytes = 24224215040ull;
+    p.ple_table_bytes = 21760487424ull;
+    p.experts_bytes = 17448304640ull;
+    p.hc8_bytes = 363796480ull;
+    p.vision_bytes = 913770080ull;
+    p.dense_formats = {QuantFormat::BF16, QuantFormat::F16, QuantFormat::F32};
+    // Distinct native forms in the gguf section of the compat-bf16 pack (dense.index rows with dst_bytes == 0,
+    // excluding token_embd/output/PLE): attention/GDN Q5_K rows and shared-expert/ssm_out Q8_0 rows.
+    p.gguf_formats = {QuantFormat::Q5_K, QuantFormat::Q8_0};
+    p.hc_fmt = QuantFormat::BF16;
+    p.router_fmt = QuantFormat::BF16;
+    p.norm_fmt = QuantFormat::F32;
+    p.embedding_fmt = QuantFormat::Q5_K;
+    p.head_fmt = QuantFormat::Q6_K;
+    p.ple_table_fmt = QuantFormat::Q8_0;
+    p.experts_layout = local_experts_layout();
+    p.expert_count = p.experts_layout.expert_count();
+    p.expert_blob_bytes = 1703936;
+    p.has_ple_table = true;
+    p.has_vision_pack = true;
+    p.has_hc8_section = true;
+    return p;
+}
+
+PackSurvey dense_pack() {
+    PackSurvey p;
+    p.geo = a3b_geometry();
+    p.geo.n_expert = 0;
+    p.geo.n_expert_used = 0;
+    p.geo.n_ff = 12288;
+    p.geo.has_ple = false;
+    p.geo.dense = true;
+    p.dense_bytes = 400ull << 20;
+    p.gguf_bytes = 100ull << 20;
+    p.dense_formats = {QuantFormat::BF16};
+    p.gguf_formats = {QuantFormat::Q5_K};
+    p.hc_fmt = QuantFormat::BF16;
+    p.router_fmt = QuantFormat::BF16;
+    p.norm_fmt = QuantFormat::F32;
+    p.embedding_fmt = QuantFormat::Q5_K;
+    p.head_fmt = QuantFormat::Q6_K;
+    p.has_ple_table = false;
+    return p;
+}
+
+PlanOptions text_options() {
+    PlanOptions o;
+    o.kv = "fp16";
+    o.vram_reserve_bytes = 512ull << 20;
+    return o;
+}
+
+DeviceSurvey survey_for(Device& dev, const Ops* ops, uint64_t free_bytes) {
+    DeviceSurvey s;
+    s.device = &dev;
+    s.extension = ops;
+    s.free_bytes = free_bytes;
+    return s;
+}
+
+constexpr uint64_t kGiB = 1073741824ull;
+constexpr uint64_t kMiB = 1048576ull;
+
+// ---- tests ----------------------------------------------------------------------------------------------------
+
+void test_abi_metadata() {
+    check(std::string(op_name(OpBit::Linear)) == "linear", "op_name linear");
+    check(std::string(op_name(OpBit::SharedExpertGated)) == "shared_expert_gated", "op_name shared_expert_gated");
+    check(op_name(static_cast<OpBit>(1u << 30)) == nullptr, "op_name unknown bit null");
+    std::string names;
+    append_op_names(op_bit(OpBit::Linear) | op_bit(OpBit::HcRead) | op_bit(OpBit::PleBlock), names);
+    check(names == "linear, hc_read, ple_block", "append_op_names preserves OpBit order");
+
+    const Geometry a3b = a3b_geometry();
+    check(required_ops(a3b) == kAllOps, "A3B requires every extension op (all 14)");
+    Geometry no_ple = a3b;
+    no_ple.has_ple = false;
+    check(required_ops(no_ple) == (kAllOps & ~op_bit(OpBit::PleBlock)), "no-PLE geometry drops ple_block");
+    const Geometry dense = dense_pack().geo;
+    check(required_ops(dense) == (kAllOps & ~(op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated))),
+          "dense geometry requires linear+QSA+GDN+hc glue but no ple/shared expert");
+
+    check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
+    Ops partial = full_ops();
+    partial.qsa_select = nullptr;
+    partial.rope = nullptr;
+    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
+          "implemented_ops derives from non-null pointers");
+    check(implemented_ops(extension_ops()) == 0, "model-owned v1 table starts empty");
+    const Result reg = register_extensions();
+    check(reg.status == Status::NotImplemented, "register_extensions refuses the empty v1 table");
+    check(contains(reg.message, "no implemented ops yet") || contains(reg.message, "no old-GPU backend registries"),
+          "registration refusal explains the empty table / profile");
+}
+
+void test_extension_lookup_through_device() {
+    FakeDevice f;
+    check(f.init(8, 6, true), "fake sm86 device with extension hook");
+    if (!f.dev) return;
+    const Ops* ext = extension_for<Ops>(*f.dev, "qwen4exp", kVersion);
+    check(ext == &g_ops, "extension_for finds qwen4exp v1 through OpTable::extension");
+    check(extension_for<Ops>(*f.dev, "qwen4exp", kVersion + 1) == nullptr, "wrong extension version null");
+    check(extension_for<Ops>(*f.dev, "qwen35", kVersion) == nullptr, "wrong arch extension null");
+    FakeDevice noext;
+    check(noext.init(8, 6, false), "fake sm86 device without extension hook");
+    if (noext.dev) check(extension_for<Ops>(*noext.dev, "qwen4exp", kVersion) == nullptr, "absent hook returns null");
+}
+
+void test_experts_layout_parser() {
+    const std::string good =
+        "# experts v5: layer gu_type d_type offset blob_bytes (n_expert 256, total 872415232)\n"
+        "0 23 12 0 1703936\n"
+        "1 23 12 436207616 1703936\n";
+    ExpertsLayoutSummary out;
+    std::string err;
+    check(parse_experts_layout(good, out, err), "parse valid v5 layout");
+    check(out.n_layers == 2 && out.n_expert == 256 && out.total_bytes == 872415232ull,
+          "layout counts and total bytes");
+    check(out.gate_up_fmt.size() == 2 && out.gate_up_fmt[0] == QuantFormat::IQ4_XS &&
+              out.down_fmt[1] == QuantFormat::Q4_K && out.blob_bytes[1] == 1703936,
+          "layout formats IQ4_XS/Q4_K and blob size");
+    check(out.expert_count() == 512, "expert_count n_layers*n_expert");
+    QuantFormat gu = QuantFormat::Unknown, down = QuantFormat::Unknown;
+    uint64_t blob = 0;
+    check(out.uniform(&gu, &down, &blob) && gu == QuantFormat::IQ4_XS && down == QuantFormat::Q4_K &&
+              blob == 1703936,
+          "uniform layout accessors");
+
+    // Real local expert layout text shape (40 layers of IQ4_XS/Q4_K).
+    std::string local = "# experts v5: layer gu_type d_type offset blob_bytes (n_expert 256, total 17448304640)\n";
+    for (int l = 0; l < 40; ++l)
+        local += std::to_string(l) + " 23 12 " + std::to_string(static_cast<uint64_t>(l) * 436207616ull) +
+                 " 1703936\n";
+    ExpertsLayoutSummary local_out;
+    check(parse_experts_layout(local, local_out, err) && local_out.uniform(&gu, &down, &blob) &&
+              local_out.expert_count() == 10240 && blob == 1703936,
+          "parse 40-layer local layout");
+
+    ExpertsLayoutSummary bad;
+    check(!parse_experts_layout("0 23 12 0 1703936\n", bad, err) && contains(err, "before the '# experts v5' header"),
+          "layout line without header refused");
+    check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes (n_expert 256, total 0)\n"
+                                "1 23 12 0 1703936\n0 23 12 436207616 1703936\n",
+                                bad, err) &&
+              contains(err, "out of order"),
+          "out-of-order layers refused");
+    check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes (n_expert 256, total 0)\n"
+                                "0 23 65535 0 1703936\n",
+                                bad, err) &&
+              contains(err, "unknown ggml type ids"),
+          "unknown ggml type refused");
+    check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes (n_expert 256, total 999)\n"
+                                "0 23 12 0 1703936\n",
+                                bad, err) &&
+              contains(err, "disagrees with the layer sum"),
+          "header total mismatch refused");
+    check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes\n0 23 12 0 1703936\n", bad, err) &&
+              contains(err, "no valid n_expert"),
+          "missing n_expert refused");
+    ExpertsLayoutSummary nonuniform;
+    const std::string mixed = "# experts v5: layer gu_type d_type offset blob_bytes (n_expert 4, total 0)\n"
+                              "0 23 12 0 100\n1 8 12 400 200\n";
+    check(parse_experts_layout(mixed, nonuniform, err) && !nonuniform.uniform(&gu, &down, &blob) &&
+              nonuniform.total_bytes == 1200,
+          "non-uniform layer formats parsed and reported non-uniform");
+}
+
+void test_planner_refusals() {
+    const PackSurvey pack = local_a3b_pack();
+    FakeDevice f;
+    check(f.init(8, 6), "fake sm86 device for refusal tests");
+    if (!f.dev) return;
+    const uint64_t free8 = 7 * kGiB + 512 * kMiB;  // 7.5 GiB card with 512 MiB reserve
+
+    // 1. No extension registered.
+    {
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, nullptr, free8)}, text_options());
+        check(!p.supported && p.status == Status::Refused, "no extension: refused");
+        check(contains(p.reason, "REFUSED"), "refusal reason banner");
+        check(contains(p.reason, "no qwen4exp backend extension v1 registered on this device"),
+              "no extension diagnostic");
+        for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
+                                 "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
+                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated"}) {
+            check(contains(p.reason, name), (std::string("missing op named: ") + name).c_str());
+        }
+        check(p.expert_count == 10240 && p.expert_blob_bytes == 1703936, "pack survey expert count/blob");
+    }
+
+    // 2. Partial extension: names only the missing ops.
+    {
+        Ops part = full_ops();
+        part.gdn_chunk = nullptr;
+        part.ple_block = nullptr;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &part, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "qwen4exp backend extension v1 is missing ops: gdn_chunk, ple_block"),
+              "partial extension names exact missing ops");
+        check(!contains(p.reason, "no qwen4exp backend extension"), "partial extension is not reported absent");
+    }
+
+    // 3. Missing generic T0 stage (moe) with a full extension.
+    {
+        FakeDevice g;
+        check(g.init(8, 6), "fake sm86 device for missing-stage test");
+        if (g.dev) {
+            g.fb.ops.moe.info.available = false;
+            const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*g.dev, &g_ops, free8)}, text_options());
+            check(!p.supported && contains(p.reason, "missing generic T0 backend stages: moe"),
+                  "missing generic moe stage refused");
+        }
+    }
+
+    // 4. Format refusals: unsupported expert format, Repack-only format, and KV not advertised.
+    {
+        g_none_fmt = QuantFormat::IQ4_XS;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        g_none_fmt = QuantFormat::Unknown;
+        check(!p.supported && contains(p.reason, "weight format IQ4_XS for routed expert gate/up") &&
+                  contains(p.reason, "unsupported by this backend"),
+              "unsupported IQ4_XS expert format refused with role");
+    }
+    {
+        g_repack_fmt = QuantFormat::BF16;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        g_repack_fmt = QuantFormat::Unknown;
+        check(!p.supported && contains(p.reason, "only load-time Repack to Q8_0 is available"),
+              "Repack-only format refused (v1 does not wire load-time repack)");
+    }
+    {
+        PlanOptions o = text_options();
+        o.kv = "nvfp4";
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
+        check(!p.supported && contains(p.reason, "QSA KV format 'nvfp4' is not supported"), "nvfp4 KV refused");
+    }
+    {
+        FakeDevice g;
+        check(g.init(8, 6, true, false), "fake device without KV codec callback");
+        if (g.dev) {
+            const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*g.dev, &g_ops, free8)}, text_options());
+            check(!p.supported && contains(p.reason, "does not advertise KV format 'fp16'"),
+                  "backend without kv advertisement refused");
+        }
+    }
+
+    // 5. Request-level refusals: vision, drafter, drafter pack, hc_fp8 pack, dense OOM, host RAM overrun.
+    {
+        PlanOptions o = text_options();
+        o.vision_requested = true;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
+        check(!p.supported && contains(p.reason, "vision/image input is not implemented"), "vision request refused");
+    }
+    {
+        PlanOptions o = text_options();
+        o.drafter_requested = true;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
+        check(!p.supported && contains(p.reason, "MTP/DFlash2/DMTP drafters are not implemented"), "drafter request refused");
+    }
+    {
+        PackSurvey with_drafter = pack;
+        with_drafter.has_drafter_pack = true;
+        const OldGpuPlan p = plan_oldgpu(with_drafter, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "pack carries an MTP/DFlash2/DMTP drafter section"),
+              "drafter pack refused");
+    }
+    {
+        PackSurvey hcfp8 = pack;
+        hcfp8.has_hc_fp8_section = true;
+        const OldGpuPlan p = plan_oldgpu(hcfp8, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "Blackwell hc_fp8 hyper-connection rows"),
+              "hc_fp8 pack refused");
+    }
+    {
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, 2 * kGiB)}, text_options());
+        check(!p.supported && contains(p.reason, "dense weights") && contains(p.reason, "exceed this card's VRAM budget"),
+              "dense weights exceeding VRAM refused");
+    }
+    {
+        PlanOptions o = text_options();
+        o.host_ram_bytes = 4 * kGiB;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
+        check(!p.supported && contains(p.reason, "host RAM requirement") && contains(p.reason, "exceeds"),
+              "host RAM overrun refused");
+    }
+    {
+        PackSurvey no_ple_table = pack;
+        no_ple_table.has_ple_table = false;
+        no_ple_table.ple_table_bytes = 0;
+        const OldGpuPlan p = plan_oldgpu(no_ple_table, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "geometry declares PLE layers but the pack has no per_layer_token_embd"),
+              "missing PLE table with PLE geometry refused");
+    }
+}
+
+void test_planner_success_and_memory_math() {
+    const PackSurvey pack = local_a3b_pack();
+    check(pack.gguf_dense_bytes() == 2463727616ull, "gguf dense bytes = gguf - PLE table");
+    check(pack.dense_load_bytes() == 3273380352ull, "dense load = dense + gguf dense");
+
+    FakeDevice f;
+    check(f.init(8, 6, true), "fake sm86 device for success test");
+    if (!f.dev) return;
+    const uint64_t free8 = 7 * kGiB + 512 * kMiB;  // 7.5 GiB card, 512 MiB reserve => 7 GiB budget
+    const Ops* ext = extension_for<Ops>(*f.dev, "qwen4exp", kVersion);
+    const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, text_options());
+    check(p.supported && p.status == Status::Ok, "full extension + formats + KV: supported");
+    if (!p.supported) std::printf("%s", p.reason.c_str());
+    check(contains(p.reason, "old-GPU Qwen4 plan: supported"), "supported plan banner");
+    check(contains(p.reason, "10240 blobs") && contains(p.reason, "IQ4_XS") && contains(p.reason, "Q4_K"),
+          "plan text names expert count and formats");
+    check(p.cards.size() == 1, "one card in plan");
+    if (!p.cards.empty()) {
+        const uint64_t budget = free8 - (512ull << 20);
+        const uint64_t dense = pack.dense_load_bytes();
+        const uint64_t expected_slots = 2490;  // (7 GiB budget - 3273380352 B dense) / 1703936 B = 2490
+        check(p.cards[0].vram_budget_bytes == budget, "card VRAM budget after reserve");
+        check(p.cards[0].dense_required_bytes == dense, "main card dense required bytes");
+        check(p.cards[0].expert_slots == expected_slots, "expert slots = (budget - dense) / blob_bytes");
+        check(p.expert_slots_vram == expected_slots && p.expert_slots_host == 10240 - expected_slots,
+              "VRAM/host expert slot split");
+        check(p.expert_bytes_host == (10240 - expected_slots) * 1703936ull, "host expert spill bytes");
+        check(p.ple_table_bytes_host == 21760487424ull, "PLE table host bytes");
+        check(p.host_bytes_required == p.expert_bytes_host + p.ple_table_bytes_host, "host requirement sum");
+        check(contains(p.cards[0].label, "sm_86") && contains(p.cards[0].label, "cuda-ampere"),
+              "card label names sm86/ampere");
+    }
+
+    // Mixed sm86 + sm75 cards: both surveyed independently; experts fill card 0 then card 1.
+    FakeDevice f75;
+    check(f75.init(7, 5, true), "fake sm75 device");
+    if (f75.dev) {
+        const OldGpuPlan two = plan_oldgpu(
+            pack, {survey_for(*f.dev, ext, free8), survey_for(*f75.dev, &g_ops, 8 * kGiB)}, text_options());
+        check(two.supported && two.cards.size() == 2, "mixed sm86/sm75 plan supported");
+        if (two.supported) {
+            check(contains(two.cards[1].label, "sm_75") && contains(two.cards[1].label, "cuda-turing"),
+                  "second card label names sm75/turing");
+            check(two.cards[1].dense_required_bytes == 0, "secondary card holds no dense load");
+            check(two.cards[0].expert_slots + two.cards[1].expert_slots == two.expert_slots_vram,
+                  "slots sum across cards");
+            check(two.expert_slots_vram > p.expert_slots_vram, "second card increases total VRAM expert slots");
+        }
+    }
+
+    // INT8 KV accepted by old-GPU QSA v1.
+    {
+        PlanOptions o = text_options();
+        o.kv = "int8";
+        const OldGpuPlan kv8 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
+        check(kv8.supported, "int8 KV accepted");
+    }
+
+    // Standard host RAM (60 GiB 3070 box) fits; 45 GiB 1080 box fits the host-tier requirement too.
+    {
+        PlanOptions o = text_options();
+        o.host_ram_bytes = 45 * kGiB;
+        const OldGpuPlan p45 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
+        check(p45.supported && p45.host_ram_fits && contains(p45.reason, "fits"), "45 GiB host RAM fits host tier");
+        o.host_ram_bytes = 32 * kGiB;
+        const OldGpuPlan p32 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
+        check(!p32.supported && !p32.host_ram_fits && contains(p32.reason, "DOES NOT FIT"), "32 GiB host RAM refused");
+    }
+}
+
+void test_dense_pack_plan() {
+    const PackSurvey pack = dense_pack();
+    FakeDevice f;
+    check(f.init(8, 6), "fake sm86 device for dense pack");
+    if (!f.dev) return;
+    Ops ops = full_ops();
+    ops.ple_block = nullptr;
+    ops.shared_expert_gated = nullptr;
+    // Dense pack does not need Router/Moe/CpuExpert or PLE/shared-expert ops.
+    f.fb.ops.router.info.available = false;
+    f.fb.ops.moe.info.available = false;
+    f.fb.ops.cpu.info.available = false;
+    const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &ops, 8 * kGiB)}, text_options());
+    check(p.supported, "dense pack needs no experts/PLE/shared-expert ops or generic MoE stages");
+    if (!p.supported) std::printf("%s", p.reason.c_str());
+    check(p.expert_count == 0 && p.expert_slots_vram == 0 && p.expert_bytes_host == 0, "dense pack has no experts");
+    check(contains(p.reason, "dense MLP"), "dense pack diagnostic");
+}
+
+void test_required_ops_without_ple_geometry() {
+    PackSurvey pack = local_a3b_pack();
+    pack.geo.has_ple = false;
+    pack.has_ple_table = false;
+    pack.ple_table_bytes = 0;
+    pack.gguf_bytes -= 21760487424ull;  // drop the PLE table from the gguf section too
+    FakeDevice f;
+    check(f.init(8, 6), "fake sm86 device for no-PLE plan");
+    if (!f.dev) return;
+    Ops ops = full_ops();
+    ops.ple_block = nullptr;
+    const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &ops, 7 * kGiB)}, text_options());
+    check(p.supported, "no-PLE geometry does not require ple_block");
+    if (!p.supported) std::printf("%s", p.reason.c_str());
+}
+
+}  // namespace
+
+int main() {
+    test_abi_metadata();
+    test_extension_lookup_through_device();
+    test_experts_layout_parser();
+    test_planner_refusals();
+    test_planner_success_and_memory_math();
+    test_dense_pack_plan();
+    test_required_ops_without_ple_geometry();
+    if (fails == 0) {
+        std::printf("qwen4exp_oldgpu_plan_test: ok\n");
+        return 0;
+    }
+    std::printf("qwen4exp_oldgpu_plan_test: %d failure(s)\n", fails);
+    return 1;
+}
