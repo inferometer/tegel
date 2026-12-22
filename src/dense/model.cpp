@@ -327,8 +327,6 @@ void Model::vision_detach() {
 }
 
 bool Model::ready_products(std::string& err) {
-    mmq = std::make_unique<prefill::mmq::Context>();
-    mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
@@ -343,6 +341,13 @@ bool Model::ready_products(std::string& err) {
             err = o.arch + ": creating the prompt stream failed";
             return false;
         }
+    // The streams/events above are also used by the backend path's prompt/session flow (pre_stream/pre_in/pre_out and
+    // clear_stream), but the upstream product kernels below are not: the migrated path dispatches through T0 stage ops
+    // and extension kernels.  Skip them so old-GPU profiles never query/load upstream MMQ/gqa kernels without sm60..75
+    // cubins (the upstream path is unchanged).
+    if (!backend_detail::upstream_dense_startup_needed(backend_active())) return true;
+    mmq = std::make_unique<prefill::mmq::Context>();
+    mmq_chunk = std::make_unique<prefill::mmq::Context>();
     std::vector<const Layer*> all;
     for (const Layer& L : w.layers) all.push_back(&L);
     if (o.drafter == Drafter::Mtp) all.push_back(&w.mtp.layer);
@@ -461,7 +466,11 @@ bool Model::ensure_chunk(std::string& err) {
         err = o.arch + ": prompt scratch FFN region is not contiguous in T4 layout order";
         return false;
     }
-    prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
+    // The backend path never reads the MMQ iota identity row map: backend attention prompt uses scalar pos0 and the
+    // decode window's b.iota is written by forward.cpp launch_window's position upload before every run/capture/replay.
+    // Skipping mmq::iota avoids launching an upstream kernel with no sm60..75 cubin; the upstream path keeps it.
+    if (backend_detail::upstream_dense_startup_needed(backend_active()))
+        prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = o.arch + ": preparing the prompt kernels failed";
         return false;
@@ -871,7 +880,11 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": clearing the decode scratch failed";
         return nullptr;
     }
-    prefill::mmq::iota(b.iota, m->rows, nullptr);
+    // Backend path: b.iota is not an MMQ row map there; forward.cpp launch_window uploads the T absolute positions into
+    // b.iota before every window body/capture/replay (and backend prompt chunks do not read it), so the upstream
+    // mmq::iota launch (no sm60..75 cubin) is skipped.  Upstream path unchanged.
+    if (backend_detail::upstream_dense_startup_needed(m->backend_active()))
+        prefill::mmq::iota(b.iota, m->rows, nullptr);
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0) {
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;

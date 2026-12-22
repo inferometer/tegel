@@ -140,7 +140,9 @@ __global__ void __launch_bounds__(256) sample_general_kernel(SampleDev d) {
             __syncthreads();
         }
         const float mx = red[0];
-        int best_i = 0;
+        // Non-matching threads must not contribute token 0 to the min reduction below: use n_vocab as the sentinel
+        // so the lowest index equal to the max wins (all threads with j >= n_vocab or no max keep the sentinel).
+        int best_i = d.n_vocab;
         for (int j = tid; j < d.n_vocab; j += blockDim.x)
             if (s[j] == mx) {
                 best_i = j;
@@ -152,7 +154,8 @@ __global__ void __launch_bounds__(256) sample_general_kernel(SampleDev d) {
             if (tid < k && red[tid + k] < red[tid]) red[tid] = red[tid + k];
             __syncthreads();
         }
-        if (tid == 0) d.tokens[row] = static_cast<int32_t>(red[0]);
+        if (tid == 0)
+            d.tokens[row] = red[0] < static_cast<float>(d.n_vocab) ? static_cast<int32_t>(red[0]) : 0;
         if (d.top_ids != nullptr && d.n_top > 0) {
             __syncthreads();
             if (tid == 0) {

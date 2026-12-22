@@ -52,8 +52,13 @@ inline bool backend_glue_embed(Model& m, const int32_t* tok_dev, int rows, float
             plans.ext->embed_rows(*plans.device, tok_dev, m.w.embd, rows, cols, out, backend_stream(s));
         return backend_ok(r, "backend embed_rows", err);
     }
+#if defined(BASALT_INFERRUM_OLDGPU)
+    return backend_fail("dense backend: extension embed_rows is missing; the upstream dense glue kernel fallback "
+                        "has no old-GPU profile cubins", err);
+#else
     kernels::iq_embed_rows(30, m.w.embd, static_cast<size_t>(cols) * 2, tok_dev, rows, cols, out, s);
     return backend_cuda_ok("dense backend embed_rows (fallback)", err);
+#endif
 }
 
 inline bool backend_glue_norm(Model& m, const float* x, const float* w, float* out, int rows, int cols, float eps,
@@ -67,8 +72,13 @@ inline bool backend_glue_norm(Model& m, const float* x, const float* w, float* o
         backend::Result r = plans.ext->rms_norm(*plans.device, x, w, out, rows, cols, eps, backend_stream(s));
         return backend_ok(r, "backend rms_norm", err);
     }
+#if defined(BASALT_INFERRUM_OLDGPU)
+    return backend_fail("dense backend: extension rms_norm is missing; the upstream dense glue kernel fallback "
+                        "has no old-GPU profile cubins", err);
+#else
     kernels::rms_norm_rows(x, w, out, rows, cols, eps, s);
     return backend_cuda_ok("dense backend rms_norm (fallback)", err);
+#endif
 }
 
 inline bool backend_glue_add(Model& m, const float* src, float* acc, int64_t count, cudaStream_t s, std::string& err) {
@@ -77,9 +87,14 @@ inline bool backend_glue_add(Model& m, const float* src, float* acc, int64_t cou
         backend::Result r = plans.ext->add_rows(*plans.device, src, acc, count, backend_stream(s));
         return backend_ok(r, "backend add_rows", err);
     }
+#if defined(BASALT_INFERRUM_OLDGPU)
+    return backend_fail("dense backend: extension add_rows is missing; the upstream dense glue kernel fallback "
+                        "has no old-GPU profile cubins", err);
+#else
     // Upstream add_scaled with a null scale is a plain acc += src (dense_ops_rows.cuh add_scaled_kernel).
     kernels::add_scaled(acc, src, nullptr, count, s);
     return backend_cuda_ok("dense backend add_rows (fallback)", err);
+#endif
 }
 
 // ---- KV / scratch views ----------------------------------------------------------------------------------------

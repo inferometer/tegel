@@ -491,6 +491,13 @@ add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/
 )
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
+# INFERRUM-BEGIN: the qwen35 dense extension kernels are the T5 runtime path for qwen35 and must carry cubins for
+# every old-GPU profile arch (sm_60..86), not the upstream sm80/86 subset used by other model CUDA targets.
+set_target_properties(model_qwen35 PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
+if(BASALT_INFERRUM_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+# INFERRUM-END
 if(BUILD_TESTING)
   # INFERRUM-BEGIN: host-only dense backend plan/extension/dispatch-fallback tests (T5); old-GPU profiles only
   # because the test links the profile's arch backend libraries and exercises their extension registries.
@@ -503,6 +510,12 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend)
   target_link_libraries(dense_backend_plan_test PRIVATE warnings ${_gpu_runtime_target})
+  # INFERRUM-BEGIN: this test compiles backend_ext_kernels.cu; keep the full profile arch list for it too.
+  set_target_properties(dense_backend_plan_test PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
+  if(BASALT_INFERRUM_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set_target_properties(dense_backend_plan_test PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
+  # INFERRUM-END
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS dense_backend_plan_test)
   basalt_cpu_test(NAME dense_backend_plan_test COMMAND dense_backend_plan_test)
   endif()  # BASALT_INFERRUM_OLDGPU

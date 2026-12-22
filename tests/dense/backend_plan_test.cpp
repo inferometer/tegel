@@ -566,6 +566,13 @@ void test_f8_and_refusals() {
     }
 }
 
+void test_backend_startup_skip_policy() {
+    check(!upstream_dense_startup_needed(true),
+          "backend-active startup skips upstream MMQ/gqa/iota kernel initialization");
+    check(upstream_dense_startup_needed(false),
+          "upstream dense path keeps upstream MMQ/gqa/iota startup unchanged");
+}
+
 void test_scratch_layout_helpers() {
     const Geometry g = make_geometry();
     const int rows = 3;
@@ -1067,6 +1074,7 @@ void test_ampere_plan_auto_extension() {
 
 int main() {
     test_env_and_sampler_rules();
+    test_backend_startup_skip_policy();
     test_scratch_layout_helpers();
     test_extension_gdn_plan_validation();
     test_gdn_requires_extension_auto_and_force();   // registry empty: auto + force both refuse, no generic GDN
