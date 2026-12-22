@@ -116,7 +116,13 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
                                                                                 : (il + 1) % interval != 0;
         o.kinds.push_back(recurrent ? dense::Mixer::Gdn : dense::Mixer::Attention);
     }
+#if defined(BASALT_INFERRUM_OLDGPU)
+    // INFERRUM: the upstream GDN prompt/window kernels are old-GPU refusing stubs; their capability
+    // check is deferred to make_model after backend device selection (T5).
+    if (err.empty()) err = o.check(true);
+#else
     if (err.empty()) err = o.check();
+#endif
     return o;
 }
 
