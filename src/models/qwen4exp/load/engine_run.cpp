@@ -30,6 +30,7 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/oldgpu_plan.hpp"
+#include "basalt/models/qwen4exp/oldgpu_runtime.hpp"
 #include "basalt/platform/memory.hpp"
 #include <algorithm>
 #include <memory>
@@ -288,11 +289,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return 2;
             }
             basalt::log::info("basalt generate", "%s", plan.reason.c_str());
-            basalt::log::error("basalt generate",
-                               "old-GPU Qwen4 execution is not wired yet: the capability/memory plan passed, but the "
-                               "model's old-GPU stage-loop dispatch through the qwen4exp extension ops is not "
-                               "implemented; refusing instead of running the upstream Blackwell kernel path");
-            return 2;
+            if (card_surveys.empty() || card_surveys.front().device == nullptr ||
+                card_surveys.front().extension == nullptr) {
+                basalt::log::error("basalt generate",
+                                   "old-GPU Qwen4 runtime: the plan passed but no usable backend device/extension is "
+                                   "attached to the main card");
+                return 2;
+            }
+            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, *card_surveys.front().device,
+                                              *card_surveys.front().extension);
         }
 #endif
         // INFERRUM-END

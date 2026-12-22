@@ -37,6 +37,7 @@ endif()
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
   # INFERRUM-BEGIN: old-GPU Qwen4 extension table + host capability/format/memory planner
   src/models/qwen4exp/backend_ext.cpp src/models/qwen4exp/oldgpu_plan.cpp
+  src/models/qwen4exp/oldgpu_runtime.cpp
   # INFERRUM-END
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
