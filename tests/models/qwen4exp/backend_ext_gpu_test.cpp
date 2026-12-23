@@ -156,7 +156,7 @@ void test_linear() {
                                 QuantFormat::Q4_K,    QuantFormat::Q5_K,   QuantFormat::Q6_K,    QuantFormat::IQ2_XXS,
                                 QuantFormat::IQ2_XS,  QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
                                 QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::Q2_0};
-    const int rows = 11, cols = 2048, outs = 133;
+    const int rows = 27, cols = 2048, outs = 133;   // a batch of every size: 16 + 8 + 3 single rows
     for (const QuantFormat f : fmts) {
         const auto w = mat(f, outs, cols);
         const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
@@ -187,9 +187,9 @@ void test_linear() {
     }
     // Element rows whose width is not a multiple of the warp.
     const auto w = mat(QuantFormat::BF16, 5, 45);
-    const std::vector<float> x = randn(45 * 9);
-    std::vector<float> want(9 * 5);
-    host::linear(w->h, x.data(), want.data(), 9);
+    const std::vector<float> x = randn(45 * 25);
+    std::vector<float> want(25 * 5);
+    host::linear(w->h, x.data(), want.data(), 25);
     ext::LinearPlan p;
     p.weight = w->d;
     p.in_cols = 45;
@@ -198,7 +198,7 @@ void test_linear() {
     a.x = dev(x);
     float* dy = dev_zero<float>(want.size());
     a.out = dy;
-    a.rows = 9;
+    a.rows = 25;
     a.stream = bstream();
     run(ops->linear(*device, p, a), "linear odd width");
     compare("linear BF16 width 45", fetch(dy, want.size()), want, 2e-5);
@@ -270,7 +270,7 @@ std::unique_ptr<Mat> rounded(const Mat& m) {
 
 /// A read from as_bf16 matrices has the bits of the read from their rounded copies, batched and one row at a time.
 void test_hc_as_bf16() {
-    const int rows = 11, hc = 4, N = 2048, LR = 256, D = hc * N;
+    const int rows = 27, hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
                inj = mat(QuantFormat::Q8_0, hc, D), down16 = rounded(*down), up16 = rounded(*up), inj16 = rounded(*inj);
     float* R = dev(randn(static_cast<size_t>(rows * D)));
