@@ -412,12 +412,15 @@ void test_shared() {
 }
 
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
-void test_qsa_attention() {
-    const int64_t H = 16, KV = 4, D = 128, PS = 256, pages = 9, cap = 2051;
-    const int rows = 5;
-    const int widths[rows] = {3, 256, 257, 1500, 2051};
+/// Up to kFewRows rows a row alone has the same bits.  More rows take the prompt attention: weights and INT8 values are
+/// rounded to FP16, half of 2^-10 each of values up to 4 where the output's rms is 0.3.
+void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
+    const int64_t PS = 256, pages = 9, cap = 2051;
+    const int widths[] = {3, 256, 257, 1500, 2051};
+    const bool few = rows <= ext::kFewRows;
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
-        const std::string name = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
+        const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
+        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows);
         const size_t n = static_cast<size_t>(pages * KV * PS * D);
         std::vector<int32_t> table(static_cast<size_t>(pages));
         for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 4 + 1) % pages);
@@ -444,9 +447,10 @@ void test_qsa_attention() {
             st[ext::kQsaStepPos] = pos;
             st[ext::kQsaStepNKv] = pos + 1;
             st[ext::kQsaStepNBid] = (pos + 1) / 4;
-            st[ext::kQsaStepWidth] = widths[r];
-            for (int j = 0; j < widths[r]; ++j)
-                ids[static_cast<size_t>(r * cap + j)] = pos - widths[r] + 1 + j;
+            const int width = few ? widths[r] : widths[(r * 7 / 3) % 5], step = few ? 1 : std::min(1 + r % 5, pos / width);
+            st[ext::kQsaStepWidth] = width;
+            for (int j = 0; j < width; ++j)
+                ids[static_cast<size_t>(r * cap + j)] = pos - (width - 1 - j) * step;
         }
         ext::QsaAttnPlan plan;
         plan.shape.n_head = H;
@@ -484,8 +488,17 @@ void test_qsa_attention() {
         d.stream = bstream();
         run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
-        compare(name + " attention", ga, want, 2e-5);
-        compare(name + " gated", gg, want_g, 2e-5);
+        compare(name + " attention", ga, want, few ? 2e-5 : 1e-2);
+        compare(name + " gated", gg, want_g, few ? 2e-5 : 1e-2);
+        if (!few) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);
+            cu(cudaStreamSynchronize(stream), "bench");
+            std::printf("  bench prompt %s: %.1f us\n", name.c_str(),
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
+            free_all();
+            continue;
+        }
         for (int r = 0; r < rows; ++r) {
             ext::QsaAttnArgs o = d;
             o.rows = 1;
@@ -1144,7 +1157,9 @@ int main(int argc, char** argv) {
     test_ple();
     test_shared();
     test_routed_experts();
-    test_qsa_attention();
+    test_qsa_attention(16, 4, 128, 5);
+    test_qsa_attention(16, 2, 256, 75);
+    test_qsa_attention(24, 2, 256, 129);
     test_qsa_select();
     test_prompt_products();
     test_row_products();
