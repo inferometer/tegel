@@ -196,9 +196,10 @@ struct QsaSelectKernelArgs {
     int64_t cap;
 };
 
+constexpr int64_t kScoreTile = 256;   ///< pooled keys one block scores
+
 __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
-    const int64_t row = blockIdx.x;
-    if (row >= a.rows) return;
+    const int64_t row = blockIdx.y;
     const int32_t* st = a.steps + row * kQsaStepCount;
     const int64_t n_kv = st[kQsaStepNKv];
     const int64_t n_bid = st[kQsaStepNBid];
@@ -208,7 +209,8 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
-    for (int64_t b = warp; b <= bmax; b += nwarps) {
+    const int64_t first = blockIdx.x * kScoreTile, last = min(first + kScoreTile - 1, bmax);
+    for (int64_t b = first + warp; b <= last; b += nwarps) {
         const float* key = (b == n_bid) ? a.dead : a.pooled + b * a.pooled_stride;
         float score = 0.0f;
         for (int64_t h = 0; h < a.idx_heads; ++h) {
@@ -227,6 +229,7 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
 
 __global__ void qsa_select_topk_kernel(QsaSelectKernelArgs a, const float* scores) {
     __shared__ unsigned long long hist[256];
+    unsigned long long* counts = hist;   // reused once the threshold is known
     __shared__ uint32_t s_prefix;
     __shared__ unsigned long long s_above;
     __shared__ int s_digit;
@@ -288,29 +291,42 @@ __global__ void qsa_select_topk_kernel(QsaSelectKernelArgs a, const float* score
         __syncthreads();
     }
 
+    // Emit in block order: a thread owns a run of blocks and starts where the runs before it end.  Every cell above the
+    // threshold is taken, and the first ones at it until the width is full.
     const uint32_t thr = s_prefix;
-    const unsigned long long above = s_above;
-    if (tid != 0) return;
-    unsigned long long eq_left = above < static_cast<unsigned long long>(width)
-                                     ? static_cast<unsigned long long>(width) - above
-                                     : 0ull;
-    const unsigned long long wlimit =
-        static_cast<unsigned long long>(width) < static_cast<unsigned long long>(a.cap)
-            ? static_cast<unsigned long long>(width)
-            : static_cast<unsigned long long>(a.cap);
-    unsigned long long wpos = 0ull;
-    for (int64_t b = 0; b < nb_eff && wpos < wlimit; ++b) {
-        const unsigned long long w =
-            b < n_bid ? static_cast<unsigned long long>(a.idx_block)
-                      : static_cast<unsigned long long>(n_kv - n_bid * a.idx_block);
-        if (w == 0ull) continue;
+    const uint32_t eq_quota = static_cast<uint32_t>(static_cast<unsigned long long>(width) - s_above);
+    const int64_t run = (nb_eff + blockDim.x - 1) / blockDim.x;
+    const int64_t b0 = min(static_cast<int64_t>(tid) * run, nb_eff), b1 = min(b0 + run, nb_eff);
+    const auto cells = [&](int64_t b) {
+        return static_cast<uint32_t>(b < n_bid ? a.idx_block : n_kv - n_bid * a.idx_block);
+    };
+    uint32_t above = 0, equal = 0;
+    for (int64_t b = b0; b < b1; ++b) {
         const uint32_t key = order_key(sc[b]);
-        if (key > thr) {
-            for (unsigned long long c = 0; c < w && wpos < wlimit; ++c)
-                out[wpos++] = static_cast<int32_t>(b * a.idx_block + static_cast<int64_t>(c));
-        } else if (key == thr) {
-            for (unsigned long long c = 0; c < w && eq_left > 0ull && wpos < wlimit; ++c, --eq_left)
-                out[wpos++] = static_cast<int32_t>(b * a.idx_block + static_cast<int64_t>(c));
+        if (key > thr) above += cells(b);
+        if (key == thr) equal += cells(b);
+    }
+    counts[tid] = (static_cast<unsigned long long>(above) << 32) | equal;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long sum = 0;
+        for (int i = 0; i < 256; ++i) {
+            const unsigned long long c = counts[i];
+            counts[i] = sum;
+            sum += c;
+        }
+    }
+    __syncthreads();
+    uint32_t n_above = static_cast<uint32_t>(counts[tid] >> 32), n_equal = static_cast<uint32_t>(counts[tid]);
+    for (int64_t b = b0; b < b1; ++b) {
+        const uint32_t key = order_key(sc[b]);
+        if (key < thr) continue;
+        const uint32_t w = cells(b);
+        for (uint32_t c = 0; c < w; ++c) {
+            if (key == thr && n_equal >= eq_quota) break;
+            out[n_above + min(n_equal, eq_quota)] = static_cast<int32_t>(b * a.idx_block + c);
+            if (key > thr) ++n_above;
+            else ++n_equal;
         }
     }
 }
@@ -630,8 +646,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
                        " bytes)");
         scores = static_cast<float*>(args.scratch.data);
     }
-    if (args.rows > std::numeric_limits<int32_t>::max())
-        return err("qsa_select: rows exceed grid dimension");
+    if (args.rows > 65535) return err("qsa_select: rows exceed grid dimension");
     QsaSelectKernelArgs ka{args.q_idx,
                            args.pooled,
                            args.pooled_stride,
@@ -645,7 +660,8 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
                            args.max_blocks,
                            args.cap};
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    qsa_select_scores_kernel<<<static_cast<unsigned>(args.rows), 256, 0, stream>>>(ka, scores);
+    const dim3 grid(static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile), static_cast<unsigned>(args.rows));
+    qsa_select_scores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
     qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), 256, 0, stream>>>(ka, scores);
     return launch_check("qsa_select topk");

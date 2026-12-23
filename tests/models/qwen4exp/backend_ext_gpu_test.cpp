@@ -508,6 +508,69 @@ void test_qsa_attention() {
     }
 }
 
+/// Block selection against the host reference: short, partial-block, tied and long rows.
+void test_qsa_select() {
+    const int64_t ID = 128, IH = 4, BL = 4, mb = 2600, topk = 2048, cap = topk + BL - 1;
+    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999};
+    const int rows = 8;
+    for (const bool ties : {false, true}) {
+        std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID));
+        const std::vector<float> dead = randn(static_cast<size_t>(ID));
+        if (ties)   // a few distinct keys, so most scores tie
+            for (int64_t b = 0; b < mb; ++b)
+                std::copy_n(pooled.begin() + (b * 7 % 3) * ID, ID, pooled.begin() + b * ID);
+        std::vector<int32_t> steps;
+        for (const int n : n_kvs) {
+            const int32_t st[] = {n - 1, n, static_cast<int32_t>(n / BL), static_cast<int32_t>(std::min<int64_t>(n, cap))};
+            steps.insert(steps.end(), st, st + 4);
+        }
+        ext::QsaSelectPlan plan;
+        plan.shape.idx_dim = ID;
+        plan.shape.idx_n_head = IH;
+        plan.shape.idx_block = BL;
+        plan.shape.idx_top_k = topk;
+        std::vector<int32_t> want(static_cast<size_t>(rows * cap), -7);
+        std::vector<float> scr(static_cast<size_t>(rows * mb));
+        ext::QsaSelectArgs h;
+        h.q_idx = q.data();
+        h.pooled = pooled.data();
+        h.pooled_stride = ID;
+        h.dead = dead.data();
+        h.steps = steps.data();
+        h.ids = want.data();
+        h.cap = cap;
+        h.max_blocks = mb;
+        h.rows = rows;
+        h.scratch = {scr.data(), scr.size() * 4};
+        ext::QsaSelectArgs d = h;
+        check(ext::host::qsa_select(plan, h).ok(), "host qsa_select runs");
+        const std::vector<int32_t> blank(want.size(), -7);
+        int32_t* ids = dev(blank);
+        const uint64_t sb = ext::qsa_select_scratch_bytes(rows, mb);
+        d.q_idx = dev(q);
+        d.pooled = dev(pooled);
+        d.dead = dev(dead);
+        d.steps = dev(steps);
+        d.ids = ids;
+        d.scratch = {dev_zero<uint8_t>(sb), sb};
+        d.stream = bstream();
+        run(ops->qsa_select(*device, plan, d), "qsa_select");
+        std::vector<int32_t> got(want.size());
+        cu(cudaMemcpy(got.data(), ids, got.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
+        for (int r = 0; r < rows; ++r)
+            check(std::equal(got.begin() + r * cap, got.begin() + (r + 1) * cap, want.begin() + r * cap),
+                  "qsa_select row of " + std::to_string(n_kvs[r]) + (ties ? " cells, tied" : " cells"));
+        d.rows = 1;
+        d.steps += 7 * 4;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) ops->qsa_select(*device, plan, d);
+        cu(cudaStreamSynchronize(stream), "bench");
+        std::printf("  bench qsa_select 1 row of 9999 cells: %.1f us\n",
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
+        free_all();
+    }
+}
+
 /// A card runs an expert to the bits of the CPU engine, so a sum may mix both; it does not depend on where each ran.
 void test_routed_experts() {
     struct Shape {
@@ -703,6 +766,7 @@ int main(int argc, char** argv) {
     test_shared();
     test_routed_experts();
     test_qsa_attention();
+    test_qsa_select();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
     return fails == 0 ? 0 : 1;
