@@ -2542,7 +2542,7 @@ void OldGpuQwen4Runtime::admit_misses() {
         const auto [l, e] = cpu_misses_[i];
         const int32_t slot = heat_.take(l, e);
         if (slot != core::ExpertHeat::kNone)
-            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes);
+            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l));
     }
     cpu_misses_.clear();
 }
@@ -2681,7 +2681,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
                     return false;
             }
             const uint64_t tail = expert_tail(li);
-            for (size_t k = 0; prompt && tail > 0 && k < t.experts.size(); ++k)
+            for (size_t k = 0; prompt_products_ && tail > 0 && k < t.experts.size(); ++k)
                 if (!queued(cudaMemsetAsync(d_stream_buf_ + at + k * stream_blob_ + blob_bytes, 0, tail, up_stream_), "expert tail"))
                     return false;
             if (!queued(cudaEventRecord(up_done_[half], up_stream_), "expert upload event") ||
@@ -2716,12 +2716,12 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
             if (!check_result(ext_.routed_experts(device_, rp, ra), "routed_experts")) return false;
         }
         if (b == 0) continue;
-        // an uploaded expert hot enough for the tier moves there from the buffer
+        // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
             const int32_t slot = heat_.take(li, t.experts[k]);
             if (slot != core::ExpertHeat::kNone &&
                 !copy_dev_to_dev_async(tier_.device_slot(slot), d_stream_buf_ + (half * kStreamBlobs + k) * stream_blob_,
-                                       blob_bytes, "expert admission"))
+                                       blob_bytes + expert_tail(li), "expert admission"))
                 return false;
         }
         if (!queued(cudaEventRecord(use_done_[half], stream_), "expert use event")) return false;

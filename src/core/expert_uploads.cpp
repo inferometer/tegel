@@ -55,8 +55,8 @@ void ExpertUploads::close() {
     stop_ = false;
 }
 
-void ExpertUploads::start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes) {
-    const Copy c{free_.back(), place, dst, blob, bytes};
+void ExpertUploads::start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes, size_t zeros) {
+    const Copy c{free_.back(), place, dst, blob, bytes, zeros};
     free_.pop_back();
     ++waiting_[static_cast<size_t>(place)];
     started_.push_back(c);
@@ -106,7 +106,8 @@ void ExpertUploads::run() {
         }
         uint8_t* staged = pinned_ + static_cast<size_t>(c.buffer) * blob_;
         std::memcpy(staged, c.blob, c.bytes);
-        if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, staged, c.bytes, cudaMemcpyHostToDevice, stream_);
+        std::memset(staged + c.bytes, 0, c.zeros);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, staged, c.bytes + c.zeros, cudaMemcpyHostToDevice, stream_);
         if (e == cudaSuccess) e = cudaEventRecord(done_[static_cast<size_t>(c.buffer)], stream_);
         {
             const std::lock_guard<std::mutex> lock(mu_);
