@@ -1034,6 +1034,14 @@ void test_row_products() {
         for (size_t i = 0; i < ps.size(); ++i)
             bits(std::string("row product ") + backend::quant_format_name(ps[i].fmt) + tokens_name(ps[i].tokens),
                  fetch(ps[i].out, want[i].size()), want[i]);
+        std::vector<ext::RowProduct> narrow;   // a launch of short rows alone takes its own path
+        std::vector<size_t> of;
+        for (size_t i = 0; i < ps.size(); ++i)
+            if (ps[i].cols <= 512) narrow.push_back(ps[i]), narrow.back().out = dev_zero<float>(want[i].size()), of.push_back(i);
+        products(narrow);
+        for (size_t i = 0; i < of.size(); ++i)
+            bits(std::string("short row product ") + backend::quant_format_name(narrow[i].fmt) + tokens_name(narrow[i].tokens),
+                 fetch(narrow[i].out, want[of[i]].size()), want[of[i]]);
         ext::RowProduct odd = ps[2];
         odd.cols = 45;
         check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses a width that is not whole lanes");
@@ -1298,6 +1306,7 @@ void test_row_moe() {
 /// What each further token adds to a product, and to the recurrence.
 void bench_row_tokens() {
     const struct { QuantFormat f; int rows, cols; } shapes[] = {{QuantFormat::Q6_K, 65536, 2048}, {QuantFormat::Q5_K, 8192, 2048},
+                                                                {QuantFormat::Q8_0, 1024, 8192}, {QuantFormat::Q4_K, 8192, 512},
                                                                 {QuantFormat::BF16, 256, 8192}, {QuantFormat::IQ4_XS, 8192, 2048}};
     for (const auto& s : shapes) {
         const auto m = mat(s.f, s.rows, s.cols);
