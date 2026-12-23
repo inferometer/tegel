@@ -48,8 +48,10 @@ public:
     /// (index, count) says from the chances so far whether another is worth making. `made` is 0 where the drafter lacks what
     /// it reads. A draft never changes the output, only how much of a window keep() leaves.
     virtual bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) = 0;
-    /// The logits after each of the last `rows` tokens fed.
-    virtual bool logits(std::vector<float>& out, int rows) = 0;
+    /// Computes the logits after each of the last `rows` tokens fed, and the likeliest token of each into `best`.
+    virtual bool logits(int rows, int32_t* best) = 0;
+    /// Those logits in host memory, [rows][vocab()], until the next feed(); null on an error. Greedy decoding needs none.
+    virtual const float* host_logits() = 0;
     /// The tokens below a position the state is about to be restored at.
     virtual void set_history(const int32_t* tokens, int64_t n) = 0;
     /// The recurrent state's memory; after it was written over, restored() names its position.

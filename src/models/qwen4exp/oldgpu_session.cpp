@@ -4,6 +4,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "models/qwen4exp/host_sampler.hpp"
@@ -42,12 +43,12 @@ public:
     }
 
     Result decode_window(const model::DecodeRequest& r) override {
-        if (r.n_tokens < 1 || r.n_tokens > c_.window_rows() || r.tree_accepted != nullptr)
+        if (r.n_tokens < 1 || r.n_tokens > c_.window_rows())
             return {Status::NotImplemented, "the old-GPU Qwen4 runtime decodes up to " + std::to_string(c_.window_rows()) + " tokens at a time"};
         const core::OnDevice on(c_.device());
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
-        if (!c_.feed(r.tokens, r.n_tokens, false) || !c_.logits(logits_, r.n_tokens)) return {Status::Error, c_.error()};
-        window_rows_ = r.n_tokens;
+        if (!c_.feed(r.tokens, r.n_tokens, false) || !c_.logits(r.n_tokens, best_)) return {Status::Error, c_.error()};
+        window_rows_ = rows_ = r.n_tokens;
         params_ = r.sampling != nullptr ? *r.sampling : greedy();
         history_.clear();
         history_len_ = r.history != nullptr ? r.history_len : 0;
@@ -58,7 +59,7 @@ public:
             if (r.next_token != nullptr) *r.next_token = token;
             if (r.row_tokens != nullptr) r.row_tokens[row] = token;
         }
-        if (r.logits != nullptr) std::copy_n(row_logits(r.n_tokens - 1), c_.vocab(), r.logits);
+        if (r.logits != nullptr) return copy_logits(r.n_tokens - 1, r.logits);
         return {};
     }
 
@@ -75,13 +76,17 @@ public:
 
     Result copy_logits(int row, float* out) override {
         if (!has_row(row)) return no_row();
-        std::copy_n(row_logits(row), c_.vocab(), out);
+        const float* all = c_.host_logits();
+        if (all == nullptr) return {Status::Error, c_.error()};
+        std::copy_n(all + row * c_.vocab(), c_.vocab(), out);
         return {};
     }
 
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
         if (n < 1 || !has_row(row0) || !has_row(row0 + n - 1)) return no_row();
-        for (int t = 0; t < n; ++t) logprobs(row_logits(row0 + t), picks[t], top, out + t * kernels::kLogprobStride);
+        const float* all = c_.host_logits();
+        if (all == nullptr) return {Status::Error, c_.error()};
+        for (int t = 0; t < n; ++t) logprobs(all + (row0 + t) * c_.vocab(), picks[t], top, out + t * kernels::kLogprobStride);
         return {};
     }
 
@@ -141,8 +146,7 @@ private:
         return p;
     }
     static Result no_row() { return {Status::NotImplemented, "only the last window's logits are kept"}; }
-    bool has_row(int row) const { return row >= 0 && static_cast<int64_t>(row + 1) * c_.vocab() <= static_cast<int64_t>(logits_.size()); }
-    const float* row_logits(int row) const { return logits_.data() + row * c_.vocab(); }
+    bool has_row(int row) const { return row >= 0 && row < rows_; }
 
     /// The pick's log probability and the row's likeliest tokens (basalt/kernels/logprobs.hpp).
     void logprobs(const float* logits, int32_t pick, int top, float* out) const {
@@ -170,7 +174,7 @@ private:
     Result seek(int64_t pos, int64_t n) {
         if (pos < 0 || pos + n > c_.max_context())
             return {Status::Refused, "the request runs past the context of " + std::to_string(c_.max_context()) + " tokens"};
-        logits_.clear();
+        rows_ = 0;
         if (pos == c_.position()) return {};
         if (pos > 0 && pos < c_.position() && pos > c_.position() - window_rows_)   // the last window's rows past it were dropped
             return c_.keep(pos) ? Result{} : Result{Status::Error, c_.error()};
@@ -187,14 +191,22 @@ private:
         d.history_len = history_len_;
         kernels::SamplerParams p = params_;
         p.counter += static_cast<uint64_t>(row);
+        if (p.greedy && bias == nullptr && allow_mask == nullptr && (d.history == nullptr || p.penalty_last_n <= 0)) {
+            token = best_[row];
+            return {};
+        }
+        const float* all = c_.host_logits();
+        if (all == nullptr) return {Status::Error, c_.error()};
         std::string err;
-        if (!sample_host(row_logits(row), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
+        if (!sample_host(all + row * c_.vocab(), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
         return {};
     }
 
     Conversation& c_;
     std::string kv_;
-    std::vector<float> logits_, bias_;
+    std::vector<float> bias_;
+    int32_t best_[backend_ext::kRowTokens] = {};
+    int rows_ = 0;                   // rows whose logits the runtime holds
     std::vector<int32_t> history_;   // of every row of the window
     int history_len_ = 0, window_rows_ = 0;
     int32_t anchor_ = -1;            // what draft_end() drafts from

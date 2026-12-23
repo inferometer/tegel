@@ -85,6 +85,7 @@ backend::Result stub_row_hc_open(backend::Device&, const RowHcOpenArgs*, int) { 
 backend::Result stub_row_gdn(backend::Device&, const GdnPlan&, const RowGdnArgs&) { return {}; }
 backend::Result stub_row_gdn_keep(backend::Device&, const RowGdnKeepArgs&) { return {}; }
 backend::Result stub_row_history_keep(backend::Device&, const RowHistoryKeepArgs&) { return {}; }
+backend::Result stub_row_best(backend::Device&, const RowBestArgs&) { return {}; }
 
 Ops full_ops() {
     Ops o;
@@ -109,6 +110,7 @@ Ops full_ops() {
     o.row_gdn = &stub_row_gdn;
     o.row_gdn_keep = &stub_row_gdn_keep;
     o.row_history_keep = &stub_row_history_keep;
+    o.row_best = &stub_row_best;
     return o;
 }
 

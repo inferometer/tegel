@@ -1103,6 +1103,40 @@ void test_row_keep() {
     free_all();
 }
 
+std::vector<ext::RowBest> fetch_best(const ext::RowBest* d, size_t n) {
+    std::vector<float> raw = fetch(reinterpret_cast<const float*>(d), 2 * n);
+    std::vector<ext::RowBest> h(n);
+    std::memcpy(h.data(), raw.data(), n * sizeof(ext::RowBest));
+    return h;
+}
+
+void test_row_best() {
+    for (const int cols : {1, 4095, 24007, 248320}) {
+        std::vector<float> x = randn(static_cast<size_t>(4 * cols));
+        const size_t n = static_cast<size_t>(cols);
+        for (size_t i = 0; i < n; ++i) x[n + i] = -1.0f - std::fabs(x[n + i]);   // all negative
+        x[2 * n + n / 3] = x[2 * n + n - 1] = 50.0f;                              // a tie
+        ext::RowBest* best = dev_zero<ext::RowBest>(4);
+        const float* d = dev(x);
+        run(ops->row_best(*device, {d, best, 4, cols, bstream()}), "row_best");
+        const std::vector<ext::RowBest> got = fetch_best(best, 4);
+        bool ok = true;
+        for (size_t r = 0; r < 4; ++r) {
+            const auto from = x.begin() + static_cast<std::ptrdiff_t>(r * n);
+            const auto at = std::max_element(from, from + cols);
+            ok = ok && got[r].index == at - from && got[r].value == *at;
+        }
+        check(ok, "row best of " + std::to_string(cols));
+        for (const float bad : {NAN, INFINITY, -INFINITY}) {
+            x[n - 1] = bad;
+            run(ops->row_best(*device, {dev(x), best, 2, cols, bstream()}), "row_best");
+            const std::vector<ext::RowBest> two = fetch_best(best, 2);
+            check(two[0].index == -1 && two[1].index >= 0, "row best flags a value that is not finite");
+        }
+        free_all();
+    }
+}
+
 /// Experts, shared expert, routed sum and write.  Every expert serves a different set of the tokens.
 void test_row_moe() {
     const int N = 2048, F = 512, hc = 4, K = 8;
@@ -1280,6 +1314,7 @@ int main(int argc, char** argv) {
     test_row_hc();
     test_row_gdn();
     test_row_keep();
+    test_row_best();
     test_row_moe();
     bench_row_tokens();
     bench_linear();

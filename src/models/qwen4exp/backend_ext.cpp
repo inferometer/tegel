@@ -89,6 +89,7 @@ const char* op_name(OpBit bit) {
         case OpBit::RowGdn: return "row_gdn";
         case OpBit::RowGdnKeep: return "row_gdn_keep";
         case OpBit::RowHistoryKeep: return "row_history_keep";
+        case OpBit::RowBest: return "row_best";
     }
     return nullptr;
 }
@@ -133,6 +134,7 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->row_gdn != nullptr) mask |= op_bit(OpBit::RowGdn);
     if (ops->row_gdn_keep != nullptr) mask |= op_bit(OpBit::RowGdnKeep);
     if (ops->row_history_keep != nullptr) mask |= op_bit(OpBit::RowHistoryKeep);
+    if (ops->row_best != nullptr) mask |= op_bit(OpBit::RowBest);
     return mask;
 }
 

@@ -23,5 +23,6 @@ backend::Result row_hc_open_op(backend::Device& device, const RowHcOpenArgs* tok
 backend::Result row_gdn_op(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args);
 backend::Result row_gdn_keep_op(backend::Device& device, const RowGdnKeepArgs& args);
 backend::Result row_history_keep_op(backend::Device& device, const RowHistoryKeepArgs& args);
+backend::Result row_best_op(backend::Device& device, const RowBestArgs& args);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

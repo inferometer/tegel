@@ -383,6 +383,41 @@ __global__ void row_history_keep_kernel(RowHistoryKeepArgs a) {
     for (int i = 0; i < a.depth; ++i) history[i] = v[i];
 }
 
+constexpr int kBestShare = 16;   // values of a row each thread reads
+
+/// Blocks reduce a stretch of a row each and meet in best[r], read as one 64-bit key: the value's order above, the index
+/// reversed below, so that the highest key is the highest value at its first index. row_best_done turns keys into pairs.
+__global__ void row_best_kernel(RowBestArgs a) {
+    const int stretch = blockDim.x * kBestShare, per_row = (a.cols + stretch - 1) / stretch;
+    const int row = blockIdx.x / per_row, from = (blockIdx.x % per_row) * stretch + threadIdx.x;
+    const float* x = a.x + static_cast<int64_t>(row) * a.cols;
+    unsigned long long key = 0;
+    for (int k = 0; k < kBestShare; ++k) {
+        const int i = from + k * static_cast<int>(blockDim.x);
+        if (i >= a.cols) break;
+        const unsigned bits = __float_as_uint(x[i] + 0.0f);
+        const unsigned order = (bits >> 31) != 0 ? ~bits : bits | 0x80000000u;
+        const bool finite = (bits & 0x7f800000u) != 0x7f800000u;
+        const unsigned long long mine = finite ? (static_cast<unsigned long long>(order) << 32) | static_cast<unsigned>(~i) : ~0ull;
+        key = mine > key ? mine : key;
+    }
+    __shared__ unsigned long long shared[256];
+    shared[threadIdx.x] = key;
+    for (int half = blockDim.x / 2; half > 0; half /= 2) {
+        __syncthreads();
+        if (static_cast<int>(threadIdx.x) < half && shared[threadIdx.x + half] > shared[threadIdx.x]) shared[threadIdx.x] = shared[threadIdx.x + half];
+    }
+    if (threadIdx.x == 0) atomicMax(reinterpret_cast<unsigned long long*>(a.best + row), shared[0]);
+}
+
+__global__ void row_best_done_kernel(RowBestArgs a) {
+    RowBest& b = a.best[threadIdx.x];
+    const unsigned long long key = *reinterpret_cast<const unsigned long long*>(&b);
+    const unsigned order = static_cast<unsigned>(key >> 32);
+    b.value = __uint_as_float((order >> 31) != 0 ? order & 0x7fffffffu : ~order);
+    b.index = key == ~0ull ? -1 : static_cast<int32_t>(~static_cast<unsigned>(key));
+}
+
 Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
     if (args.hc != first.hc) return err("row_hc_open: the tokens differ in shape");
     if (args.R == nullptr || args.hc <= 0 || args.n_embd <= 0 || args.n_slots < 0 || args.n_slots > kRowSlots)
@@ -488,6 +523,18 @@ Result row_history_keep_op(backend::Device&, const RowHistoryKeepArgs& args) {
     const unsigned blocks = static_cast<unsigned>((args.channels + 255) / 256);
     row_history_keep_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args);
     return launch_check("row_history_keep");
+}
+
+Result row_best_op(backend::Device&, const RowBestArgs& args) {
+    if (args.x == nullptr || args.best == nullptr || args.rows <= 0 || args.rows > kRowTokens || args.cols <= 0 ||
+        reinterpret_cast<uintptr_t>(args.best) % sizeof(unsigned long long) != 0)
+        return err("row_best: invalid argument");
+    const auto stream = static_cast<cudaStream_t>(args.stream.handle);
+    const unsigned per_row = static_cast<unsigned>((args.cols + 256 * kBestShare - 1) / (256 * kBestShare));
+    if (cudaMemsetAsync(args.best, 0, static_cast<size_t>(args.rows) * sizeof(RowBest), stream) != cudaSuccess) return launch_check("row_best");
+    row_best_kernel<<<per_row * static_cast<unsigned>(args.rows), 256, 0, stream>>>(args);
+    row_best_done_kernel<<<1, static_cast<unsigned>(args.rows), 0, stream>>>(args);
+    return launch_check("row_best");
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

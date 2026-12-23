@@ -93,6 +93,7 @@ enum class OpBit : uint32_t {
     RowGdn = 1u << 18,
     RowGdnKeep = 1u << 19,
     RowHistoryKeep = 1u << 20,
+    RowBest = 1u << 21,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -104,7 +105,7 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
-    op_bit(OpBit::RowHistoryKeep);
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -840,6 +841,20 @@ struct RowHistoryKeepArgs {
     backend::Stream stream;
 };
 
+/// The highest value of each of a few rows and its first index: best[r] = {value, index}, the index -1 when the row holds a
+/// value that is not finite.
+struct RowBest {
+    float value = 0.0f;
+    int32_t index = -1;
+};
+struct RowBestArgs {
+    const float* x = nullptr;        ///< [rows][cols]
+    RowBest* best = nullptr;         ///< device [rows]
+    int rows = 0;
+    int cols = 0;
+    backend::Stream stream;
+};
+
 /// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
 /// Every op that decodes a WeightPlan matrix uses this same set and returns a clear refusal for any other format.
 bool linear_format_supported(backend::QuantFormat fmt);
@@ -884,6 +899,7 @@ struct Ops {
     backend::Result (*row_gdn)(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args) = nullptr;
     backend::Result (*row_gdn_keep)(backend::Device& device, const RowGdnKeepArgs& args) = nullptr;
     backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
+    backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
