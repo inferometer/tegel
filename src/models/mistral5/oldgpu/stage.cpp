@@ -205,6 +205,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     e.layers = n_moe_ > 0 ? &s.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
     e.n_layers = n_moe_;
     e.max_rows = s.chunk;
+    e.full_chunks = s.context > s.chunk;
     e.device = s.device;
     e.helper = s.helper;
     e.stream = stream_;

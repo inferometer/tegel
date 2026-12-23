@@ -45,7 +45,7 @@ bool ExpertSide::open(const Setup& s, std::string& err) {
     auto& mem = backend::WeightMemory::instance();
     const size_t pairs = static_cast<size_t>(s.max_rows) * k_, most = std::min<size_t>(kMaxItems, pairs);
     const auto take = [&](auto*& p, size_t n, const char* what) { return good(mem.alloc(reinterpret_cast<void**>(&p), n * sizeof(*p)), what, err); };
-    if (!card.open({s.device, s_.stream, s.blob_bytes, kParts}, err) ||
+    if (!card.open({s.device, s_.stream, s.blob_bytes, s.parts}, err) ||
         !good(cudaHostAlloc(reinterpret_cast<void**>(&items_h_), pairs * sizeof(mx::Item), cudaHostAllocDefault), "the experts' items", err) ||
         !take(items_d_, pairs, "the experts' items") || !take(hidden_, most * n_ff_, "the experts' hidden rows"))
         return false;

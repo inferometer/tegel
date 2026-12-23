@@ -1,7 +1,7 @@
 // src/models/mistral5/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
 // prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, and
 // a long chunk runs on the card alone, so where an expert runs never shows in the output. The experts off the card are
-// held in page-locked RAM, as many as fit, and what room is left keeps copies of residents; a resident without one goes
+// held in page-locked RAM, as many as fit, and half the room left keeps copies of residents; a resident without one goes
 // back to RAM when it is replaced, into the place of the expert that replaced it. A helper card, if there is one, holds the
 // next most used and computes those and its share of a prompt's others.
 #pragma once
@@ -30,6 +30,7 @@ public:
         const ExpertLayer* layers = nullptr;                 ///< this card's MoE layers
         int n_layers = 0;
         int max_rows = 0;
+        bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         int device = 0;
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
@@ -101,6 +102,7 @@ private:
     /// Queues the copy of the expert in `slot` to RAM place `p` before its successor overwrites it.
     bool bring_back(int32_t slot, size_t expert, int32_t p, std::string& err);
 
+    static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
     static constexpr int kCpuRows = 256;

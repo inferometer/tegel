@@ -19,7 +19,6 @@ namespace basalt::models::mistral5::oldgpu {
 
 class ExpertSide {
 public:
-    static constexpr int kParts = 8;             ///< of the upload ring
     static constexpr int kMaxItems = 4096;       ///< pairs a launch takes: the hidden rows' buffer
 
     struct Setup {
@@ -30,6 +29,7 @@ public:
         bool helper = false;
         bool int8 = false;                       ///< long chunks run on the int8 cores
         size_t blob_bytes = 0;
+        int parts = 0;                           ///< of the upload ring
     };
     struct Group {                               ///< an expert's pairs
         int expert = 0;

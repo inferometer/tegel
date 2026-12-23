@@ -46,6 +46,8 @@ bool RoutedExperts::open(const Setup& s, std::string& err) {
     });
     for (const int d : cards) {
         e.device = d, e.helper = !sides_.empty();
+        // full chunks keep the main card's experts waiting for the layer's other work, so its link runs further ahead
+        e.parts = s.full_chunks && cards.size() > 1 && !e.helper ? kLongRing : kRing;
         sides_.push_back(std::make_unique<ExpertSide>());
         if (!sides_.back()->open(e, err)) return false;
     }
@@ -95,16 +97,17 @@ void RoutedExperts::drop_ram() {
 bool RoutedExperts::hold(std::string& err) {
     if (in_file_ == 0) return true;
     const int64_t spare = ExpertCard::kUploads * static_cast<int64_t>(sides_.size());
-    // copies of residents too, unless another stage has yet to load its experts
-    const int64_t most = s_.n_layers == s_.geo->n_moe ? total() : in_file_;
-    const uint64_t want = static_cast<uint64_t>(most + spare) * blob_bytes_, reserve = core::plan_reserve(platform::ram_reserve());
+    const uint64_t want = static_cast<uint64_t>(in_file_ + spare) * blob_bytes_, reserve = core::plan_reserve(platform::ram_reserve());
     platform::HostMemory hm;
     uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, reserve, true) : 0;
     if (room < want) {
         const uint64_t keep = core::file_cache_keep(hm.available, reserve, true, want, {static_cast<uint64_t>(s_.geo->n_expert) * blob_bytes_, 0});
         room = core::ram_tier_room(hm, reserve, true, keep);
     }
-    const int64_t places = static_cast<int64_t>(std::min(room, want) / blob_bytes_), n = places - spare;
+    int64_t places = static_cast<int64_t>(std::min(room, want) / blob_bytes_);
+    // copies of residents from half of the RAM still free, unless another stage has yet to load its experts
+    if (room > want && s_.n_layers == s_.geo->n_moe) places += std::min(slots_, static_cast<int64_t>((room - want) / 2 / blob_bytes_));
+    const int64_t n = places - spare;
     const uint64_t bytes = static_cast<uint64_t>(places) * blob_bytes_;
     const auto mapped = [&](const std::string& why) {
         drop_ram();
@@ -219,7 +222,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
         const int32_t slot = heat_.slot_of(layer, i), p = place_[key(layer, i)];
         if ((slot == core::ExpertHeat::kNone || !holds(slot)) && p >= 0 && arriving_[static_cast<size_t>(p)] == 0) e.push_back(i);
     }
-    const size_t n = std::min<size_t>(e.size(), sides_.size() * ExpertSide::kParts * ExpertCard::kPartExperts);
+    const size_t n = std::min<size_t>(e.size(), sides_.size() * kLongRing * ExpertCard::kPartExperts);
     std::partial_sort(e.begin(), e.begin() + static_cast<std::ptrdiff_t>(n), e.end(), [&](int32_t a, int32_t b) {
         const double x = heat_.heat(layer, a), y = heat_.heat(layer, b);
         return x != y ? x > y : a < b;
