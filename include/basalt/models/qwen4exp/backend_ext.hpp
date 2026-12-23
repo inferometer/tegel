@@ -697,7 +697,8 @@ inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t 
 inline constexpr int kFewRows = 64;
 
 /// Readies the prompt products on the current device: from then on every op's products over more than kFewRows rows run
-/// on 8-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
+/// on 8-bit activations and their 8-bit remainder where the format allows, and prompt_experts works.  `rows` 0 releases
+/// them.
 struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs

@@ -538,6 +538,7 @@ private:
     float* d_hc_rs_ = nullptr;
     float* d_hc_inject_ = nullptr;
     float* d_hc_inject2_ = nullptr;
+    const float* pending_inject_ = nullptr;   // the injection of a layer's last write, left to the next layer's read
     float* d_head_mixed_ = nullptr;
     float* d_router_logits_ = nullptr;
     float* d_logits_ = nullptr;
@@ -727,7 +728,9 @@ private:
     /// Over `tokens` packed rows of x into packed rows of out.
     static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out, int tokens,
                                            backend_ext::RowPost post = backend_ext::RowPost::Plain);
-    bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what);
+    /// With `write_inject` it first takes along the write of `write` by that injection.
+    bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what, const float* write = nullptr,
+                 const float* write_inject = nullptr);
     bool norm(const float* x, const float* gamma, float* out, int64_t rows, int64_t cols, const char* what);
     bool rope(float* x, const int32_t* pos, int64_t rows, int64_t width, const char* what);
     bool split_query(int64_t rows);
@@ -2262,6 +2265,7 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     window_ = window_open_ ? rows : 0;
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     logits_rows_ = 0;
+    pending_inject_ = nullptr;
     for (int64_t l = lo_; l < hi_; ++l) {
         const int li = static_cast<int>(l);
         if (!(few ? run_row_layer(li, rows, prompt) : run_layer(li, rows, prompt))) return false;
@@ -2344,10 +2348,12 @@ bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
     return true;
 }
 
-bool OldGpuQwen4Runtime::hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what) {
+bool OldGpuQwen4Runtime::hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what,
+                                 const float* write, const float* write_inject) {
     backend_ext::HcReadArgs ha;
     ha.R = R;
-    ha.apply = false;
+    ha.apply = write_inject != nullptr;
+    if (ha.apply) ha.bo_prev = write, ha.inj_prev = write_inject;
     ha.mixed = mixed;
     ha.lo = d_hc_lo_;
     ha.rs = d_hc_rs_;
@@ -2417,7 +2423,9 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block")) return false;
             if (!mark(kStagePle)) return false;
         }
-        if (!hc_read(d_R_ + r0 * D, L.hc_attn, d_mixed_ + r0 * N, d_hc_inject_ + r0 * hc, n, "hc_read attn")) return false;
+        if (!hc_read(d_R_ + r0 * D, L.hc_attn, d_mixed_ + r0 * N, d_hc_inject_ + r0 * hc, n, "hc_read attn", d_block_out_ + r0 * N,
+                     pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc))
+            return false;
         if (L.is_qsa) {
             if (!run_qsa_layer(L, r0, n, prompt)) return false;
             if (!mark(kStageQsa)) return false;
@@ -2433,12 +2441,16 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!check_result(r, "gdn")) return false;
             if (!mark(kStageGdn)) return false;
         }
-        if (!hc_write(d_hc_inject_, r0, n, "hc_write attn")) return false;
-        if (!hc_read(d_R_ + r0 * D, L.hc_ffn, d_mixed_ + r0 * N, d_hc_inject2_ + r0 * hc, n, "hc_read ffn")) return false;
+        if (!hc_read(d_R_ + r0 * D, L.hc_ffn, d_mixed_ + r0 * N, d_hc_inject2_ + r0 * hc, n, "hc_read ffn", d_block_out_ + r0 * N,
+                     d_hc_inject_ + r0 * hc))
+            return false;
     }
 
     if (!run_moe_layer(L, rows, prompt)) return false;
-    return hc_write(d_hc_inject2_, 0, rows, "hc_write ffn");
+    // the next read takes this write along, unless something else reads the residual first
+    const bool read_next = li + 1 < hi_ && !(has_ple_ && li + 1 == gm_.ple_layer);
+    pending_inject_ = read_next ? d_hc_inject2_ : nullptr;
+    return read_next || hc_write(d_hc_inject2_, 0, rows, "hc_write ffn");
 }
 
 /// The query half of each head's [query | gate] in d_q_full_, into d_qcur_.

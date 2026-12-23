@@ -448,7 +448,8 @@ Result for_format(QuantFormat fmt, const char* what, Run run) {
 
 }  // namespace
 
-Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out, int64_t rows, const char* what) {
+Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out, int64_t rows, const char* what,
+            const detail::MatView* before) {
     const auto bad = [&](const char* why) {
         return backend::error(std::string("qwen4exp extension: ") + what + ": " + why);
     };
@@ -458,7 +459,7 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
     const uintptr_t align = w.fmt == QuantFormat::F32 ? 4 : 2;
     if (reinterpret_cast<uintptr_t>(w.data) % align != 0 || static_cast<uintptr_t>(w.row_bytes) % align != 0)
         return bad("weight rows are not aligned");
-    if (prompt_covers(w, rows)) return prompt_product(s, w, x, out, rows);
+    if (prompt_covers(w, rows)) return prompt_product(s, w, x, out, rows, before);
     if (w.as_bf16 && !rounds_to_bf16(w.fmt)) return bad("the weights have no BF16 form");
     return for_format(w.fmt, what, [&]<QuantFormat F>() {
         if constexpr (rounds_to_bf16(F))
