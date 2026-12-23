@@ -432,7 +432,7 @@ private:
 
     // Experts the tier lacks pass through two halves of a device buffer: one uploads while the other computes
     static constexpr int kStreamBlobs = 16;   // blobs in a part of the upload buffer
-    static constexpr int kStreamParts = 4;    // the parts are filled and read in turn
+    static constexpr int kStreamParts = 12;    // the parts are filled and read in turn
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
     static constexpr int kReadAheadRows = 512;   // a chunk this long uses most of a layer's experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
@@ -442,6 +442,7 @@ private:
     static constexpr int kCopyHelpers = 3;
     core::CopyCrew crew_;
     cudaStream_t up_stream_ = nullptr;
+    cudaEvent_t chunk_sent_ = nullptr;   // the chunk's rows are on the card: they go before the first layer's experts
     cudaEvent_t up_done_[kStreamParts] = {}, use_done_[kStreamParts] = {};
     int64_t ahead_layer_ = -1;                      // whose experts read_ahead sent
     std::vector<int32_t> ahead_[kStreamParts];      // those experts, by part and place
@@ -600,6 +601,8 @@ private:
     T* alloc_host_raw(size_t bytes, const char* what);
     bool sync_stream(const char* what);
     bool copy_h2d_async(void* dst, const void* src, size_t bytes, const char* what);
+    /// A table of a chunk's launches: a long chunk's does not wait behind the experts read ahead.
+    bool send_table(void* dst, const void* src, size_t bytes, int rows, const char* what);
     bool copy_d2h_async(void* dst, const void* src, size_t bytes, const char* what);
     bool copy_d2h_sync(void* dst, const void* src, size_t bytes, const char* what);
     bool copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what);
@@ -664,6 +667,8 @@ void OldGpuQwen4Runtime::cleanup() {
     if (prompt_products_) (void) ext_.prompt_products(device_, {});
     prompt_products_ = false;
     if (stream_ != nullptr) {
+        if (chunk_sent_ != nullptr) (void) cudaEventDestroy(chunk_sent_);
+        chunk_sent_ = nullptr;
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
         (void) cudaStreamSynchronize(stream_);
@@ -785,6 +790,11 @@ bool OldGpuQwen4Runtime::copy_h2d_async(void* dst, const void* src, size_t bytes
         return false;
     }
     return true;
+}
+
+bool OldGpuQwen4Runtime::send_table(void* dst, const void* src, size_t bytes, int rows, const char* what) {
+    return rows < kReadAheadRows ? copy_h2d_async(dst, src, bytes, what)
+                                 : check_result(backend_ext::cuda::fetch_table(stream_, dst, src, bytes), what);
 }
 
 bool OldGpuQwen4Runtime::copy_d2h_async(void* dst, const void* src, size_t bytes, const char* what) {
@@ -1831,6 +1841,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         crew_.open(kCopyHelpers);
     }
     cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
+    if (made == cudaSuccess) made = cudaEventCreateWithFlags(&chunk_sent_, cudaEventDisableTiming);
     for (int h = 0; h < kStreamParts; ++h) {
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&use_done_[h], cudaEventDisableTiming);
@@ -2117,6 +2128,14 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     if (!uploads_.collect(false, err_)) return false;
     if (n_qsa_ > 0) {
         if (!fill_and_upload_chunk_meta(rows, pos0)) return false;
+    }
+    if (rows >= kReadAheadRows) {
+        cudaError_t e = cudaEventRecord(chunk_sent_, stream_);
+        if (e == cudaSuccess) e = cudaStreamWaitEvent(up_stream_, chunk_sent_, 0);
+        if (e != cudaSuccess) {
+            err_ = std::string("chunk before the experts: ") + cuda_text(e);
+            return false;
+        }
     }
     if (!mark(kStageHost)) return false;
     row_write_ = {};
@@ -2727,10 +2746,10 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
     if (n_items == 0) return true;
     if (prompt) {
         const size_t spans = static_cast<size_t>(n_spans) * sizeof(void*);
-        if (!copy_h2d_async(d_item_rows_, h_item_rows_, static_cast<size_t>(n_items) * sizeof(int32_t), "expert item rows") ||
-            !copy_h2d_async(d_bounds_, h_bounds_, static_cast<size_t>(n_bounds) * sizeof(int32_t), "expert bounds") ||
-            !copy_h2d_async(d_matrices_, h_matrices_, spans, "expert gate/up") ||
-            !copy_h2d_async(d_matrices_ + max_spans_, h_matrices_ + max_spans_, spans, "expert down"))
+        if (!send_table(d_item_rows_, h_item_rows_, static_cast<size_t>(n_items) * sizeof(int32_t), rows, "expert item rows") ||
+            !send_table(d_bounds_, h_bounds_, static_cast<size_t>(n_bounds) * sizeof(int32_t), rows, "expert bounds") ||
+            !send_table(d_matrices_, h_matrices_, spans, rows, "expert gate/up") ||
+            !send_table(d_matrices_ + max_spans_, h_matrices_ + max_spans_, spans, rows, "expert down"))
             return false;
     } else if (!copy_h2d_async(d_items_, h_items_, static_cast<size_t>(n_items) * sizeof(backend_ext::ExpertItem), "expert items")) {
         return false;
@@ -2868,8 +2887,8 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         if (h_route_src_[i] >= 0) ids[i] = -1;
     routed_ += static_cast<int64_t>(n_slots);
     routed_card_ += n_items;
-    if (!copy_h2d_async(d_route_w_, h_route_w_, n_slots * sizeof(float), "routing weights") ||
-        !copy_h2d_async(d_route_src_, h_route_src_, n_slots * sizeof(int32_t), "routing sources"))
+    if (!send_table(d_route_w_, h_route_w_, n_slots * sizeof(float), rows, "routing weights") ||
+        !send_table(d_route_src_, h_route_src_, n_slots * sizeof(int32_t), rows, "routing sources"))
         return false;
     if (static_cast<size_t>(n_items) < n_slots) {
         backend::CpuExpertArgs ca;

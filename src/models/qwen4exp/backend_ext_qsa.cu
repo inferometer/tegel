@@ -6,6 +6,7 @@
 
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
+#include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include <cuda_runtime.h>
 
@@ -683,7 +684,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
 }
 
 Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const QsaAttnArgs& args,
-                             const char* who) {
+                             bool prompt, const char* who) {
     if (args.rows < 0) return err(std::string(who) + ": negative rows");
     if (plan.kv_mode != QsaKvMode::F16 && plan.kv_mode != QsaKvMode::INT8)
         return refused(std::string(who) + ": unsupported QSA KV mode (v1 supports F16 and INT8 only)");
@@ -774,6 +775,7 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
         if (Result r = launch_check("qsa attention append int8"); !r.ok()) return r;
     }
 
+    if (prompt && prompt_qsa_ready(plan.shape, rows)) return prompt_qsa(plan, args);
     const int64_t tiles = (args.cap + kQsaAttnTile - 1) / kQsaAttnTile;
     QsaAttnKernelArgs ka{args.q,
                          args.q_full,
@@ -810,11 +812,11 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
 }
 
 Result qsa_decode_attn_op(backend::Device& d, const QsaAttnPlan& plan, const QsaAttnArgs& args) {
-    return qsa_attention_forward(d, plan, args, "qsa_decode_attn");
+    return qsa_attention_forward(d, plan, args, false, "qsa_decode_attn");
 }
 
 Result qsa_prompt_attn_op(backend::Device& d, const QsaAttnPlan& plan, const QsaAttnArgs& args) {
-    return qsa_attention_forward(d, plan, args, "qsa_prompt_attn");
+    return qsa_attention_forward(d, plan, args, true, "qsa_prompt_attn");
 }
 
 }  // namespace cuda

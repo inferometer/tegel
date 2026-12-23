@@ -24,6 +24,10 @@ backend::Result prompt_product(cudaStream_t stream, const detail::MatView& w, co
 /// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for.
 bool prompt_experts_cover(const RoutedExpertsPlan& plan);
 
+/// Copies a small table (4-byte words) from page-locked memory with a kernel: a copy on `stream` would queue in the
+/// card's one host-to-device engine behind the experts on their way for the next layer.
+backend::Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes);
+
 backend::Result prompt_products_op(backend::Device& device, const PromptProductsArgs& args);
 backend::Result prompt_experts_op(backend::Device& device, const RoutedExpertsPlan& plan, const PromptExpertsArgs& args);
 
