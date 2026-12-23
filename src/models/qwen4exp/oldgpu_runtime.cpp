@@ -31,6 +31,7 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/copy_crew.hpp"
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -394,6 +395,9 @@ private:
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
     uint64_t stream_blob_ = 0;                // bytes from one blob to the next
+    uint8_t* h_stream_buf_ = nullptr;         // its pinned twin, filled by the crew
+    static constexpr int kCopyHelpers = 3;
+    core::CopyCrew crew_;
     cudaStream_t up_stream_ = nullptr;
     cudaEvent_t up_done_[2] = {}, use_done_[2] = {};
     bool run_card_experts(LayerRuntime& L, const int32_t* ids, int rows, int top_k, bool stream_misses, int& n_items);
@@ -559,6 +563,7 @@ private:
 
 void OldGpuQwen4Runtime::cleanup() {
     uploads_.close();
+    crew_.close();
     if (stream_ != nullptr) {
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
@@ -1689,7 +1694,9 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         stream_blob_ = std::max<uint64_t>(stream_blob_, expert_layers_[static_cast<size_t>(l)].blob_bytes);
     stream_blob_ = (stream_blob_ + 255ull) & ~255ull;
     d_stream_buf_ = alloc_dev_raw<uint8_t>(2 * kStreamBlobs * stream_blob_ + core::ExpertCache::kReadPast, "expert upload buffer");
-    if (d_stream_buf_ == nullptr) return false;
+    h_stream_buf_ = alloc_host<uint8_t>(2 * kStreamBlobs * stream_blob_, "pinned expert upload buffer");
+    if (d_stream_buf_ == nullptr || h_stream_buf_ == nullptr) return false;
+    crew_.open(kCopyHelpers);
     cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
     for (int h = 0; h < 2; ++h) {
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
@@ -2275,12 +2282,16 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
         if (t.calls.empty()) continue;
         const size_t half = b & 1;
         if (b > 0) {
-            if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[half], 0), "expert stream wait")) return false;
+            const size_t at = half * kStreamBlobs * stream_blob_;
+            if (!queued(cudaEventSynchronize(up_done_[half]), "expert upload buffer")) return false;
+            std::vector<core::CopyCrew::Piece> pieces;
             for (size_t k = 0; k < t.experts.size(); ++k)
-                if (!queued(cudaMemcpyAsync(d_stream_buf_ + (half * kStreamBlobs + k) * stream_blob_,
-                                            expert_blob(li, t.experts[k]), blob_bytes, cudaMemcpyHostToDevice, up_stream_),
-                            "expert upload"))
-                    return false;
+                pieces.push_back({h_stream_buf_ + at + k * stream_blob_, expert_blob(li, t.experts[k]), blob_bytes});
+            crew_.copy(pieces);
+            if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[half], 0), "expert stream wait") ||
+                !queued(cudaMemcpyAsync(d_stream_buf_ + at, h_stream_buf_ + at, t.experts.size() * stream_blob_,
+                                        cudaMemcpyHostToDevice, up_stream_), "expert upload"))
+                return false;
             if (!queued(cudaEventRecord(up_done_[half], up_stream_), "expert upload event") ||
                 !queued(cudaStreamWaitEvent(stream_, up_done_[half], 0), "expert upload wait"))
                 return false;
