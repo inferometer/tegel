@@ -1,13 +1,13 @@
-// tests/models/qwen4exp/host_sampler_test.cpp - the host sampler against the distribution its parameters name.
-#include "models/qwen4exp/host_sampler.hpp"
+// tests/model/host_sampler_test.cpp - the host sampler against the distribution its parameters name.
+#include "model/host_sampler.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <vector>
 
 using basalt::kernels::SamplerParams;
-using basalt::models::qwen4exp::HostDraw;
-using basalt::models::qwen4exp::sample_host;
+using basalt::model::HostDraw;
+using basalt::model::sample_host;
 
 static int failures = 0;
 static void check(bool ok, const char* what) {

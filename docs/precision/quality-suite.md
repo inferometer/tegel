@@ -129,6 +129,11 @@ python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--
 from each file's name, `conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
 slice. In a paired comparison, both builds must cover the same conversations, so score both with the same `--max-context`.
 
+A prompt read may compute its rows in another arithmetic than decoding does (long chunks may round activations to 8 bits). Add
+`--prompt` to `basalt_score.py` (`score_prompt=1` on the request) to score the rows of the prompt read itself, in the chunks a real
+prompt takes; only a stream's last scored row is decoded. A model takes part when its session sets `prefill_row_logits()` and calls
+`PrefillRequest::row_logits`; the others refuse the request.
+
 The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,
 pass `--basalt-position source` for the position before the target or `--basalt-position target` for the target's position.
 

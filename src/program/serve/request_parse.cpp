@@ -66,9 +66,11 @@ Flow Request::parse() {
     req_ppl_t = 3;
     req_ppl_score = 1;
     req_ppl_force = 0;
-    // score=N [score_top=K]: the ids are a token stream scored from position N on (basalt/program/ppl_gate.hpp)
+    // score=N [score_top=K]: the ids are a token stream scored from position N on (basalt/program/ppl_gate.hpp);
+    // score_prompt=1 reads the stream as a prompt and scores its rows in the arithmetic of a prompt
     req_score = -1;
     req_score_top = 20;
+    req_score_prompt = 0;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
@@ -136,6 +138,7 @@ Flow Request::parse() {
             else if (key == "ppl_force") req_ppl_force = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "score_prompt") req_score_prompt = std::atoi(tok.c_str() + eq + 1);
             // unknown keys are skipped: the ids start at the first token without '='
         }
     }

@@ -1,0 +1,138 @@
+// src/models/mistral5/oldgpu/stage.hpp - a range of the model's blocks on one card: its weights, its part of a
+// conversation's state, and the forward over a prompt chunk's rows or one decoded row. Stages hand each other the
+// residual streams.
+#pragma once
+
+#include "models/mistral5/oldgpu/experts.hpp"
+#include "models/mistral5/oldgpu/kernels.hpp"
+
+#include "basalt/core/checkpoint_regions.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::models::mistral5::oldgpu {
+
+class Stage {
+public:
+    struct Setup {
+        const Pack* pack = nullptr;
+        const uint8_t* file = nullptr;     ///< the pack in host memory
+        int device = 0;
+        int first = 0, last = 0;           ///< blocks [first, last)
+        int64_t context = 0;
+        int chunk = 0;                     ///< rows a prompt chunk has at most
+        uint64_t keep_free = 0;
+        std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
+    };
+    ~Stage();
+    bool open(const Setup& s, std::string& err);
+    bool reset(std::string& err);
+
+    /// The rows' streams from their tokens, or as the stage before left them (host memory).
+    bool embed(const int32_t* tokens, int rows, std::string& err);
+    bool take_streams(const float* host, int rows, std::string& err);
+    bool give_streams(float* host, int rows, std::string& err);
+    /// Waits for the queued work.
+    bool drain(std::string& err);
+    /// The blocks over `rows` rows from position pos0, moving the state past them.
+    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage).
+    bool logits(int row, float* host, std::string& err);
+
+    void running_state(std::vector<core::DeviceRegion>& r) const;
+    cudaStream_t stream() const { return stream_; }
+    int device() const { return s_.device; }
+    int blocks() const { return s_.last - s_.first; }
+    uint64_t kv_bytes() const { return kv_bytes_; }
+    const RoutedExperts& experts() const { return experts_; }
+
+private:
+    static constexpr int kPiece = 512;         ///< rows the dense products take at once
+    static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
+
+    struct Port {
+        const float *read = nullptr, *write = nullptr, *retain = nullptr;
+    };
+    struct Block {
+        Kind kind = Kind::Gdp;
+        int state = -1;                        ///< its index among this stage's blocks of its kind
+        int moe = -1;                          ///< its index among this stage's MoE layers
+        const float *attn_norm = nullptr, *ffn_norm = nullptr;
+        Port attn, ffn;
+        backend::mx::Mxfp8 up, down;           ///< the dense MLP, or the shared expert
+        // DeltaProduct
+        backend::mx::Mxfp8 gdp_in, gdp_out;
+        const uint16_t* gdp_ab = nullptr;
+        const float *gdp_conv = nullptr, *gdp_a_log = nullptr, *gdp_dt_bias = nullptr, *gdp_norm = nullptr;
+        // sparse attention
+        backend::mx::Mxfp8 qkv, attn_out, idx_q;
+        const uint16_t* idx_kw = nullptr;
+        const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
+        // router
+        const float *moe_read = nullptr, *moe_norm = nullptr, *router_bias = nullptr, *lat_norm = nullptr;
+        const uint16_t *router = nullptr, *lat_down = nullptr, *lat_up = nullptr;
+    };
+
+    template <class T>
+    bool take(T*& p, size_t count, const char* what, std::string& err);
+    template <class T>
+    bool take_host(T*& p, size_t count, std::string& err);
+    const void* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
+    bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
+    bool bf16(const std::string& name, int64_t n_out, int64_t n_in, const uint16_t*& out, std::string& err);
+    bool mxfp8(const std::string& name, int64_t n_out, int64_t n_in, backend::mx::Mxfp8& out, std::string& err);
+    bool port(const std::string& b, const char* what, Port& p, std::string& err);
+    bool load(std::string& err);
+    bool buffers(std::string& err);
+
+    bool dense(const backend::mx::Mxfp8& m, const float* x, float* out, int rows, bool prompt, std::string& err);
+    bool mlp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err);
+    bool gdp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err);
+    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool prompt, std::string& err);
+    bool route_rows(const Block& b, int rows, std::string& err);
+    bool experts_done(const Block& b, int rows, bool prompt, std::string& err);
+
+    Setup s_;
+    Geometry g_;
+    cudaStream_t stream_ = nullptr;
+    cudaEvent_t routed_ev_ = nullptr;
+    std::vector<void*> owned_, owned_host_;
+    std::vector<Block> blocks_;
+    int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
+    int idx_kw_cols_ = 0;
+    int64_t chunk_pos_ = 0;
+    backend::mx::Mxfp8 head_;
+    const float *readout_ = nullptr, *output_norm_ = nullptr;
+    RoutedExperts experts_;
+
+    // the conversation
+    float *gdp_state_ = nullptr, *conv_state_ = nullptr;
+    uint16_t* kv_ = nullptr;
+    uint8_t* idx_ = nullptr;
+    uint64_t kv_bytes_ = 0;
+
+    // a chunk's rows
+    float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
+    float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;
+    int32_t *pos_ = nullptr, *ids_ = nullptr, *iota_ = nullptr;
+    uint16_t* emb_ = nullptr;
+    // a piece's rows
+    float *proj_ = nullptr, *conv_ = nullptr, *ab_ = nullptr, *mix_ = nullptr, *kw_ = nullptr, *xln_ = nullptr, *iq_ = nullptr;
+    float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr, *rlog_ = nullptr;
+    int64_t score_cap_ = 0;
+    int32_t* sel_ = nullptr;
+    uint16_t* half_ = nullptr;
+    void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
+    float* logits_ = nullptr;
+    // host memory the card reads or writes
+    uint16_t* emb_h_ = nullptr;
+    int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
+    float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
+    uint8_t* off_h_ = nullptr;
+};
+
+}  // namespace basalt::models::mistral5::oldgpu
