@@ -489,6 +489,19 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
 Result gdn_step_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
 Result gdn_chunk_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
 
+// ---- tables from the host --------------------------------------------------------------------------------------
+
+__global__ void fetch_table_kernel(uint32_t* dst, const uint32_t* host, int64_t words) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < words) dst[i] = host[i];
+}
+
+Result fetch_table_words(cudaStream_t stream, uint32_t* dst, const uint32_t* host, int64_t words) {
+    if (words == 0) return {};
+    fetch_table_kernel<<<static_cast<unsigned>((words + kThreads - 1) / kThreads), kThreads, 0, stream>>>(dst, host, words);
+    return launch_check("fetch_table");
+}
+
 // ---- PLE ------------------------------------------------------------------------------------------------------
 
 struct PleKernelArgs {
@@ -743,6 +756,10 @@ const Ops& portable_ops() {
     return ops;
 }
 }  // namespace
+
+Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes) {
+    return fetch_table_words(stream, static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(host), static_cast<int64_t>(bytes / 4));
+}
 
 const Ops& phase1_ops() { return portable_ops(); }
 }  // namespace cuda
