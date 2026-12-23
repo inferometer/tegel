@@ -276,7 +276,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.kv = o.kv.empty() ? "fp16" : o.kv;
             popts.vision_requested = o.vision;
             popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
-            const int default_reserve = a3b_pack ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib;
+            // the runtime captures no graphs and allocates everything before its expert tier, so the least reserve is enough
+            const int default_reserve = basalt::models::kQwen4expSmallCardReserveMib;
             const uint64_t reserve_mib = static_cast<uint64_t>(
                 std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_given ? 0 : default_reserve));
             popts.vram_reserve_bytes = reserve_mib << 20;

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/oldgpu_runtime.cpp - Qwen4 old-GPU text runtime (single card, single slot).
 //
-// This is the model-owned forward loop for old GPUs.  It deliberately does not touch the upstream Blackwell
+// This is the model-owned forward loop for old GPUs, behind the command line (generate) and the server
+// (oldgpu_session.hpp).  It deliberately does not touch the upstream Blackwell
 // prefill/decode/capture machinery: dense weights go through the old-GPU codec (resolve_weight -> device form),
 // every Qwen4-specific block goes through the model extension ops (backend_ext.hpp), routed experts run on the card
 // where the VRAM tier holds them and through OpTable::cpu(CpuExpertOps) over the mapped `experts` section otherwise, the PLE n-gram rows are gathered from the mapped
@@ -22,6 +23,8 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "models/qwen4exp/cli/report.hpp"
+#include "models/qwen4exp/host_sampler.hpp"
+#include "models/qwen4exp/oldgpu_session.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/plan.hpp"
@@ -34,6 +37,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/lowbit_decode.hpp"
+#include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -53,8 +57,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <numeric>
-#include <random>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -182,98 +184,6 @@ bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bo
     return true;
 }
 
-// Host sampler: greedy argmax (default) or a simple temperature/top-k/top-p draw.  This intentionally does not
-// reproduce the upstream Philox/sampler chain; greedy is the correctness baseline and simple sampling uses a
-// deterministic std::mt19937_64 stream seeded with --seed.
-int32_t sample_token_host(const float* logits, int n_vocab, const Options& o, std::mt19937_64& rng, std::string& err) {
-    const bool greedy = o.greedy || o.temperature <= 0.0f;
-    if (greedy) {
-        int best = 0;
-        float bv = logits[0];
-        if (!std::isfinite(bv)) {
-            err = "sampler: non-finite logit at 0";
-            return -1;
-        }
-        for (int i = 1; i < n_vocab; ++i) {
-            if (!std::isfinite(logits[i])) {
-                err = "sampler: non-finite logit at " + std::to_string(i);
-                return -1;
-            }
-            if (logits[i] > bv) {
-                bv = logits[i];
-                best = i;
-            }
-        }
-        return best;
-    }
-    float temp = o.temperature;
-    if (!(temp > 0.0f) || !std::isfinite(temp)) temp = 1.0f;
-    int top_k = o.top_k;
-    if (top_k <= 0 || top_k > n_vocab) top_k = n_vocab;
-    const float top_p = std::isfinite(o.top_p) && o.top_p > 0.0f && o.top_p <= 1.0f ? o.top_p : 1.0f;
-    std::vector<int32_t> idx(static_cast<size_t>(n_vocab));
-    std::iota(idx.begin(), idx.end(), 0);
-    for (int i = 0; i < n_vocab; ++i) {
-        if (!std::isfinite(logits[i])) {
-            err = "sampler: non-finite logit at " + std::to_string(i);
-            return -1;
-        }
-    }
-    auto cmp = [logits](int32_t a, int32_t b) {
-        if (logits[a] != logits[b]) return logits[a] > logits[b];
-        return a < b;
-    };
-    if (top_k < n_vocab)
-        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(), cmp);
-    else
-        std::sort(idx.begin(), idx.end(), cmp);
-    const int keep_max = top_k;
-    const float mx = logits[idx[0]];
-    std::vector<double> probs(static_cast<size_t>(keep_max));
-    double sum = 0.0;
-    for (int i = 0; i < keep_max; ++i) {
-        const float lv = logits[idx[static_cast<size_t>(i)]];
-        const double e = std::exp((static_cast<double>(lv) - static_cast<double>(mx)) / static_cast<double>(temp));
-        probs[static_cast<size_t>(i)] = e;
-        sum += e;
-    }
-    if (!(sum > 0.0) || !std::isfinite(sum)) {
-        err = "sampler: invalid softmax sum";
-        return -1;
-    }
-    for (int i = 0; i < keep_max; ++i) probs[static_cast<size_t>(i)] /= sum;
-    int kept = keep_max;
-    if (top_p < 1.0f) {
-        double cum = 0.0;
-        int n = 0;
-        for (int i = 0; i < keep_max; ++i) {
-            cum += probs[static_cast<size_t>(i)];
-            ++n;
-            if (cum >= static_cast<double>(top_p) && n >= 1) break;
-        }
-        kept = n;
-        double renorm = 0.0;
-        for (int i = 0; i < kept; ++i) renorm += probs[static_cast<size_t>(i)];
-        if (!(renorm > 0.0)) {
-            err = "sampler: empty top-p nucleus";
-            return -1;
-        }
-        for (int i = 0; i < kept; ++i) probs[static_cast<size_t>(i)] /= renorm;
-    }
-    std::uniform_real_distribution<double> uni(0.0, 1.0);
-    const double draw = uni(rng);
-    double acc = 0.0;
-    int pick = kept - 1;
-    for (int i = 0; i < kept; ++i) {
-        acc += probs[static_cast<size_t>(i)];
-        if (draw < acc) {
-            pick = i;
-            break;
-        }
-    }
-    return idx[static_cast<size_t>(pick)];
-}
-
 // Scalar host dequantisation of a single row of a supported pack format (embedding rows and PLE table rows).
 bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int64_t row_bytes, float* dst,
                          std::string& err) {
@@ -346,9 +256,9 @@ bool row_bytes_for_format(QuantFormat fmt, int64_t cols, int64_t& row_bytes, std
 }
 
 // The complete old-GPU Qwen4 runtime for one single-slot session.
-class OldGpuQwen4Runtime {
+class OldGpuQwen4Runtime final : public Conversation {
 public:
-    OldGpuQwen4Runtime(Options& o, const core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
+    OldGpuQwen4Runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, backend::Device& device, const backend_ext::Ops& ext)
         : o_(o),
           model_file_(model_file),
@@ -357,14 +267,29 @@ public:
           eps_(model_eps),
           device_(device),
           ext_(ext) {}
-    ~OldGpuQwen4Runtime() { cleanup(); }
+    ~OldGpuQwen4Runtime() override { cleanup(); }
 
     OldGpuQwen4Runtime(const OldGpuQwen4Runtime&) = delete;
     OldGpuQwen4Runtime& operator=(const OldGpuQwen4Runtime&) = delete;
 
-    const std::string& error() const { return err_; }
-
     int run();
+
+    // Conversation
+    int device() const override { return dev_index_; }
+    int64_t vocab() const override { return n_vocab_; }
+    int64_t max_context() const override { return o_.max_context; }
+    int64_t position() const override { return position_; }
+    bool reset() override;
+    int feed_rows() const override { return static_cast<int>(chunk_rows_); }
+    bool feed(const int32_t* tokens, int n, bool prompt) override;
+    bool logits(std::vector<float>& out) override { return compute_logits_last(last_rows_, out); }
+    void set_history(const int32_t* tokens, int64_t n) override { history_tokens_.assign(tokens, tokens + n); }
+    void running_state(core::RunningState& s) const override;
+    void restored(int64_t position) override { position_ = position; }
+    model::ModelSession::ExpertCounts expert_counts() const override;
+    model::ModelSession::CardExperts card_experts() const override;
+    uint64_t kv_bytes() const override { return kv_bytes_; }
+    const std::string& error() const override { return err_; }
 
 private:
     struct LayerRuntime {
@@ -400,7 +325,7 @@ private:
     };
 
     Options& o_;
-    const core::ModelFile& model_file_;
+    core::ModelFile& model_file_;
     const core::ModelGeometry& gm_;
     int64_t n_vocab_;
     float eps_;
@@ -556,8 +481,11 @@ private:
     int32_t* h_pos_q_ = nullptr;
     int32_t* h_pos_idx_ = nullptr;
 
-    std::vector<int32_t> history_tokens_;
-    std::mt19937_64 rng_{0};
+    std::vector<int32_t> history_tokens_;   // the conversation so far; the n-gram rows look back in it
+    int64_t position_ = 0;
+    int last_rows_ = 0;                     // rows of the last chunk, whose residuals d_R_ still holds
+    uint64_t kv_bytes_ = 0;
+    int generate();
 
     // ---- helpers -----------------------------------------------------------------------------------------------
     void cleanup();
@@ -615,7 +543,7 @@ void OldGpuQwen4Runtime::cleanup() {
             if (p != nullptr) backend::release_weight(device_, *p);
         resolved_plans_.clear();
         for (void* p : device_allocs_)
-            if (p != nullptr) cudaFree(p);
+            if (p != nullptr) backend::WeightMemory::instance().free(p);
         device_allocs_.clear();
         for (void* p : host_allocs_)
             if (p != nullptr) cudaFreeHost(p);
@@ -641,9 +569,9 @@ void OldGpuQwen4Runtime::cleanup() {
 template <class T>
 T* OldGpuQwen4Runtime::alloc_dev_raw(size_t bytes, const char* what) {
     void* p = nullptr;
-    const cudaError_t e = cudaMalloc(&p, bytes == 0 ? 1 : bytes);
+    const cudaError_t e = backend::WeightMemory::instance().alloc(&p, bytes);
     if (e != cudaSuccess || p == nullptr) {
-        err_ = std::string("cudaMalloc(") + std::to_string(bytes) + ") failed for " + what + ": " + cuda_text(e);
+        err_ = "device memory: " + std::to_string(bytes) + " bytes failed for " + what + ": " + cuda_text(e);
         return nullptr;
     }
     device_allocs_.push_back(p);
@@ -1098,8 +1026,8 @@ bool OldGpuQwen4Runtime::parse_pack() {
 }
 
 bool OldGpuQwen4Runtime::validate_request() {
-    if (o_.serve) {
-        err_ = "--serve is not implemented in the old-GPU Qwen4 v1 runtime (single prompt/decode session only)";
+    if (o_.batch > 1) {
+        err_ = "the old-GPU Qwen4 v1 runtime serves one request at a time; use --max-running 1";
         return false;
     }
     if (o_.vision || !o_.images.empty()) {
@@ -1131,14 +1059,22 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "dense Qwen4 packs are not implemented in the old-GPU Qwen4 v1 runtime (routed A3B experts only)";
         return false;
     }
-    if (o_.tokens.empty()) {
-        err_ = "--tokens is required (pre-tokenized prompt ids, comma-separated)";
-        return false;
-    }
-    if (o_.max_new <= 0 || o_.max_context <= 0 || o_.max_new > o_.max_context ||
-        o_.tokens.size() > static_cast<size_t>(o_.max_context - o_.max_new)) {
-        err_ = "positive --max-new and --max-context must fit the prompt and generation";
-        return false;
+    if (!o_.serve) {   // a server's requests bring their own
+        if (o_.tokens.empty()) {
+            err_ = "--tokens is required (pre-tokenized prompt ids, comma-separated)";
+            return false;
+        }
+        if (o_.max_new <= 0 || o_.max_context <= 0 || o_.max_new > o_.max_context ||
+            o_.tokens.size() > static_cast<size_t>(o_.max_context - o_.max_new)) {
+            err_ = "positive --max-new and --max-context must fit the prompt and generation";
+            return false;
+        }
+        for (int64_t t : o_.tokens) {
+            if (t < 0 || t >= n_vocab_) {
+                err_ = "prompt token " + std::to_string(t) + " is outside the vocabulary 0.." + std::to_string(n_vocab_ - 1);
+                return false;
+            }
+        }
     }
     if (o_.max_context > 2147483647LL - 8) {
         err_ = "--max-context must stay below 2^31";
@@ -1148,12 +1084,6 @@ bool OldGpuQwen4Runtime::validate_request() {
         o_.top_p > 1.0f || o_.top_k < 0 || o_.pool_workers < 0) {
         err_ = "invalid sampling or pool worker option";
         return false;
-    }
-    for (int64_t t : o_.tokens) {
-        if (t < 0 || t >= n_vocab_) {
-            err_ = "prompt token " + std::to_string(t) + " is outside the vocabulary 0.." + std::to_string(n_vocab_ - 1);
-            return false;
-        }
     }
     if (!basalt::kernels::cpu::cpu_kernels_ok()) {
         err_ = "this CPU lacks AVX2/FMA/F16C, which the host expert engine needs";
@@ -1592,6 +1522,7 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             L.qsa_pools = QsaKvPools{};
             L.qsa_pools.mode = QsaKvMode::F16;
             L.qsa_pools.k_pool = pool;
+            kv_bytes_ += pool_elems * 2 * sizeof(uint16_t);
             L.qsa_pools.v_pool = pool + pool_elems;
             L.qsa_pools.page_table = d_page_table_;
         } else {
@@ -1606,6 +1537,7 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             L.qsa_pools = QsaKvPools{};
             L.qsa_pools.mode = QsaKvMode::INT8;
             L.qsa_pools.k_q = reinterpret_cast<int8_t*>(raw);
+            kv_bytes_ += code_bytes + scale_bytes;
             L.qsa_pools.v_q = reinterpret_cast<int8_t*>(raw + pool_elems);
             L.qsa_pools.k_scale = reinterpret_cast<uint16_t*>(raw + code_bytes);
             L.qsa_pools.v_scale = L.qsa_pools.k_scale + scale_elems;
@@ -1801,11 +1733,25 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     }
     const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast;
     const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
-    const uint64_t slots = std::min<uint64_t>(budget / stream_blob_, ranked.size());
+    std::vector<int64_t> slot_bytes;
+    uint64_t used = 0;
+    for (const auto& [l, e] : ranked) {
+        const uint64_t bytes = (expert_layers_[static_cast<size_t>(l)].blob_bytes + 255) / 256 * 256;
+        if (used + bytes > budget) break;
+        used += bytes;
+        slot_bytes.push_back(static_cast<int64_t>(bytes));
+    }
+    const size_t slots = slot_bytes.size();
     if (slots > 0) {
-        if (!tier_.open(static_cast<int64_t>(slots), gm_.n_layers, gm_.n_expert, static_cast<int64_t>(stream_blob_), err_, stream_))
-            return false;
-        heat_.open(gm_.n_layers, gm_.n_expert, static_cast<int64_t>(slots), ranked);
+        if (!tier_.open_sized(slot_bytes, gm_.n_layers, gm_.n_expert, err_, stream_)) return false;
+        std::vector<uint64_t> sizes;
+        for (const ExpertLayoutRow& ex : expert_layers_) sizes.push_back(ex.blob_bytes);
+        std::sort(sizes.begin(), sizes.end());
+        sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+        std::vector<int32_t> layer_size;
+        for (const ExpertLayoutRow& ex : expert_layers_)
+            layer_size.push_back(static_cast<int32_t>(std::lower_bound(sizes.begin(), sizes.end(), ex.blob_bytes) - sizes.begin()));
+        heat_.open(gm_.n_layers, gm_.n_expert, static_cast<int64_t>(slots), ranked, std::move(layer_size));
         for (size_t i = 0; i < slots; ++i) {
             const auto [l, e] = ranked[i];
             if (!tier_.fill_slot(static_cast<int32_t>(i), expert_blob(l, e), stream_, err_,
@@ -1814,9 +1760,8 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         }
         if (!sync_stream("expert tier fill")) return false;
     }
-    basalt::log::info("basalt generate", "experts: %llu of %lld in VRAM (%.2f GiB, %s)",
-                      static_cast<unsigned long long>(slots),
-                      static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(slots * stream_blob_) / 1073741824.0,
+    basalt::log::info("basalt generate", "experts: %zu of %lld in VRAM (%.2f GiB, %s)", slots,
+                      static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(used) / 1073741824.0,
                       o_.expert_profile.empty() ? "no profile" : "ranked by the profile");
     return true;
 }
@@ -2079,17 +2024,12 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
     if (!rope(d_kcur_, d_pos_k_ + r0 * n_kv, rows * static_cast<int>(n_kv), static_cast<int>(hd), "qsa k rope")) return false;
 
     // q_full -> qcur (first half of each head's 2*head_dim block), then norm + rope
-    for (int i = 0; i < rows; ++i) {
-        const cudaError_t e = cudaMemcpy2DAsync(
-            d_qcur_ + static_cast<size_t>(i) * static_cast<size_t>(n_head * hd),
-            static_cast<size_t>(hd) * sizeof(float),
-            d_q_full_ + static_cast<size_t>(i) * static_cast<size_t>(n_head * 2 * hd),
-            static_cast<size_t>(2 * hd) * sizeof(float), static_cast<size_t>(hd) * sizeof(float),
-            static_cast<size_t>(n_head), cudaMemcpyDeviceToDevice, stream_);
-        if (e != cudaSuccess) {
-            err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
-            return false;
-        }
+    if (const cudaError_t e = cudaMemcpy2DAsync(d_qcur_, static_cast<size_t>(hd) * sizeof(float), d_q_full_,
+                                                static_cast<size_t>(2 * hd) * sizeof(float), static_cast<size_t>(hd) * sizeof(float),
+                                                static_cast<size_t>(rows * n_head), cudaMemcpyDeviceToDevice, stream_);
+        e != cudaSuccess) {
+        err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
+        return false;
     }
     if (!norm(d_qcur_, L.qsa_q_norm, rows * static_cast<int>(n_head), static_cast<int>(hd), "qsa q norm")) return false;
     if (!rope(d_qcur_, d_pos_q_ + r0 * n_head, rows * static_cast<int>(n_head), static_cast<int>(hd), "qsa q rope")) return false;
@@ -2449,6 +2389,56 @@ bool OldGpuQwen4Runtime::compute_logits_last(int rows, std::vector<float>& logit
     return true;
 }
 
+/// The recurrent state in device memory. The K/V cells and the indexer's complete blocks go by position, so they stay valid
+/// below any position the state is taken back to.
+void OldGpuQwen4Runtime::running_state(core::RunningState& s) const {
+    s = core::RunningState{};
+    s.stream = stream_;
+    if (n_gdn_ > 0)
+        s.regions.push_back({d_gdn_state_all_, static_cast<size_t>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_))});
+    if (ple_hist_dev_ != nullptr)
+        s.regions.push_back({ple_hist_dev_, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
+    for (const LayerRuntime& L : layers_)   // the open block's keys, then the dead key
+        if (L.is_qsa) s.regions.push_back({L.qsa_ib.tail, static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float)});
+}
+
+bool OldGpuQwen4Runtime::reset() {
+    core::RunningState s;
+    running_state(s);
+    for (const core::DeviceRegion& r : s.regions)
+        if (const cudaError_t e = cudaMemsetAsync(r.dev, 0, r.bytes, stream_); e != cudaSuccess) {
+            err_ = std::string("clearing the conversation state failed: ") + cuda_text(e);
+            return false;
+        }
+    history_tokens_.clear();
+    position_ = 0;
+    return true;
+}
+
+bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
+    if (static_cast<int64_t>(history_tokens_.size()) < position_) {
+        err_ = "internal: the conversation's tokens end before its position";
+        return false;
+    }
+    history_tokens_.resize(static_cast<size_t>(position_));
+    history_tokens_.insert(history_tokens_.end(), tokens, tokens + n);
+    if (!run_chunk(history_tokens_, n, position_, prompt)) return false;
+    position_ += n;
+    last_rows_ = n;
+    return true;
+}
+
+model::ModelSession::ExpertCounts OldGpuQwen4Runtime::expert_counts() const {
+    model::ModelSession::ExpertCounts c;
+    c.hits = routed_card_;
+    c.lookups = routed_;
+    return c;
+}
+
+model::ModelSession::CardExperts OldGpuQwen4Runtime::card_experts() const {
+    return {dev_index_, tier_.slots(), static_cast<uint64_t>(tier_.bytes())};
+}
+
 int OldGpuQwen4Runtime::run() {
     dev_index_ = device_.caps().device_index;
     if (dev_index_ < 0) {
@@ -2473,12 +2463,15 @@ int OldGpuQwen4Runtime::run() {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", err_.c_str());
         return 1;
     }
-    history_tokens_.clear();
-    for (int64_t t : o_.tokens) history_tokens_.push_back(static_cast<int32_t>(t));
-    const int64_t n_prompt = static_cast<int64_t>(history_tokens_.size());
-    rng_.seed(o_.seed);
-
     timing_ = basalt::core::diagnostics().decode_timing;
+    if (o_.serve) return serve(o_, model_file_, gm_, *this);
+    return generate();
+}
+
+/// One prompt and its reply (the command line without --serve).
+int OldGpuQwen4Runtime::generate() {
+    const std::vector<int32_t> prompt(o_.tokens.begin(), o_.tokens.end());
+    const int64_t n_prompt = static_cast<int64_t>(prompt.size());
     const auto t0 = std::chrono::steady_clock::now();
     stage_t0_ = t0;
     std::FILE* diag_logits = nullptr;
@@ -2510,14 +2503,14 @@ int OldGpuQwen4Runtime::run() {
     for (int64_t p0 = 0; p0 < n_prompt;) {
         const int rows = static_cast<int>(std::min<int64_t>(chunk_rows_, n_prompt - p0));
         const bool last = (p0 + rows == n_prompt);
-        if (!run_chunk(history_tokens_, rows, p0, true)) {
+        if (!feed(prompt.data() + p0, rows, true)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: prompt chunk at %lld: %s",
                                static_cast<long long>(p0), err_.c_str());
             return 1;
         }
         p0 += rows;
         if (last) {
-            if (!compute_logits_last(rows, logits)) {
+            if (!this->logits(logits)) {
                 basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
                 return 1;
             }
@@ -2529,8 +2522,18 @@ int OldGpuQwen4Runtime::run() {
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
 
     std::vector<int64_t> produced;
-    int32_t next = sample_token_host(logits.data(), static_cast<int>(n_vocab_), o_, rng_, err_);
-    if (next < 0) {
+    kernels::SamplerParams sampling;
+    sampling.greedy = o_.greedy;
+    sampling.temperature = o_.temperature;
+    sampling.top_k = o_.top_k;
+    sampling.top_p = o_.top_p;
+    sampling.seed = o_.seed;
+    const auto sample = [&](int32_t& token) {
+        sampling.counter = produced.size();
+        return sample_host(logits.data(), static_cast<int>(n_vocab_), sampling, {}, token, err_);
+    };
+    int32_t next = -1;
+    if (!sample(next)) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
         return 1;
     }
@@ -2538,26 +2541,24 @@ int OldGpuQwen4Runtime::run() {
     bool stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
 
     while (!stop && static_cast<int64_t>(produced.size()) < o_.max_new) {
-        const int64_t pos = static_cast<int64_t>(history_tokens_.size());
+        const int64_t pos = position_;
         if (pos >= o_.max_context) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: ran out of context at position %lld",
                                static_cast<long long>(pos));
             return 2;
         }
         const int32_t tok = static_cast<int32_t>(produced.back());
-        history_tokens_.push_back(tok);
-        if (!run_chunk(history_tokens_, 1, pos, false)) {
+        if (!feed(&tok, 1, false)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: decode at %lld: %s",
                                static_cast<long long>(pos), err_.c_str());
             return 1;
         }
-        if (!compute_logits_last(1, logits)) {
+        if (!this->logits(logits)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
             return 1;
         }
         if (!write_diag_logits()) return 1;
-        next = sample_token_host(logits.data(), static_cast<int>(n_vocab_), o_, rng_, err_);
-        if (next < 0) {
+        if (!sample(next)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
             return 1;
         }
@@ -2579,7 +2580,7 @@ int OldGpuQwen4Runtime::run() {
 
 }  // namespace
 
-int run_oldgpu_runtime(Options& o, const core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
+int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, backend::Device& device, const backend_ext::Ops& ext) {
     const int dev_index = device.caps().device_index;
     if (dev_index < 0) {
@@ -2599,7 +2600,7 @@ int run_oldgpu_runtime(Options& o, const core::ModelFile& model_file, const core
 
 namespace basalt::models::qwen4exp::oldgpu {
 
-int run_oldgpu_runtime(Options&, const core::ModelFile&, const core::ModelGeometry&, int64_t, float,
+int run_oldgpu_runtime(Options&, core::ModelFile&, const core::ModelGeometry&, int64_t, float,
                        backend::Device&, const backend_ext::Ops&) {
     basalt::log::error("basalt generate",
                        "old-GPU Qwen4 execution needs a legacy/modern old-GPU profile build (this build has no "

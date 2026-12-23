@@ -11,8 +11,8 @@
 
 namespace basalt::core {
 
-/// Residency of `slots` equal places.  Every use of an expert adds to its heat, and heat halves every `kHalfLife` tokens;
-/// an expert takes the coldest place once it is hotter than the one there by `kMargin`.
+/// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `kHalfLife` tokens; an
+/// expert takes the coldest place that is large enough for it once it is hotter than the one there by `kMargin`.
 class ExpertHeat {
 public:
     static constexpr double kHalfLife = 300.0;
@@ -20,22 +20,28 @@ public:
     static constexpr int32_t kNone = -1;
 
     /// `ranked`: (layer, expert), hottest first.  The first `slots` start resident, pair i in place i, and the order
-    /// breaks ties until experts have been used.
-    void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked) {
+    /// breaks ties until experts have been used.  `layer_size`: the size class of each layer's experts, 0 the smallest
+    /// (empty: all alike); a place has the class of the expert it starts with.
+    void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked,
+              std::vector<int32_t> layer_size = {}) {
         n_expert_ = n_expert;
         weight_ = 1.0;
         const size_t n = static_cast<size_t>(n_layers * n_expert);
         heat_.assign(n, 0.0);
         slot_.assign(n, kNone);
         owner_.assign(static_cast<size_t>(slots), 0);
-        coldest_ = {};
+        layer_size_ = std::move(layer_size);
+        if (layer_size_.empty()) layer_size_.assign(static_cast<size_t>(n_layers), 0);
+        size_.assign(static_cast<size_t>(slots), 0);
+        coldest_.assign(static_cast<size_t>(*std::max_element(layer_size_.begin(), layer_size_.end())) + 1, {});
         for (size_t i = 0; i < ranked.size(); ++i) {
             const size_t k = key(ranked[i].first, ranked[i].second);
             heat_[k] = 1e-3 * (1.0 - static_cast<double>(i) / static_cast<double>(n));
             if (i >= owner_.size()) continue;
             slot_[k] = static_cast<int32_t>(i);
             owner_[i] = k;
-            coldest_.push({heat_[k], static_cast<int32_t>(i)});
+            size_[i] = layer_size_[static_cast<size_t>(ranked[i].first)];
+            coldest_[static_cast<size_t>(size_[i])].push({heat_[k], static_cast<int32_t>(i)});
         }
     }
 
@@ -51,27 +57,34 @@ public:
         if (weight_ < 1e200) return;
         for (double& h : heat_) h /= weight_;
         weight_ = 1.0;
-        coldest_ = {};
-        for (size_t s = 0; s < owner_.size(); ++s) coldest_.push({heat_[owner_[s]], static_cast<int32_t>(s)});
+        for (Places& p : coldest_) p = {};
+        for (size_t s = 0; s < owner_.size(); ++s)
+            coldest_[static_cast<size_t>(size_[s])].push({heat_[owner_[s]], static_cast<int32_t>(s)});
     }
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
     int32_t take(int64_t layer, int64_t expert) {
         const size_t k = key(layer, expert);
-        if (coldest_.empty() || slot_[k] != kNone) return kNone;
-        // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
-        while (coldest_.top().first != heat_[owner_[static_cast<size_t>(coldest_.top().second)]]) {
-            const int32_t s = coldest_.top().second;
-            coldest_.pop();
-            coldest_.push({heat_[owner_[static_cast<size_t>(s)]], s});
+        if (owner_.empty() || slot_[k] != kNone) return kNone;
+        Places* from = nullptr;
+        for (size_t c = static_cast<size_t>(layer_size_[static_cast<size_t>(layer)]); c < coldest_.size(); ++c) {
+            Places& p = coldest_[c];
+            if (p.empty()) continue;
+            // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
+            while (p.top().first != heat_[owner_[static_cast<size_t>(p.top().second)]]) {
+                const int32_t s = p.top().second;
+                p.pop();
+                p.push({heat_[owner_[static_cast<size_t>(s)]], s});
+            }
+            if (from == nullptr || p.top() < from->top()) from = &p;
         }
-        const auto [cold, s] = coldest_.top();
-        if (heat_[k] <= cold * kMargin) return kNone;
-        coldest_.pop();
+        if (from == nullptr || heat_[k] <= from->top().first * kMargin) return kNone;
+        const int32_t s = from->top().second;
+        from->pop();
         slot_[owner_[static_cast<size_t>(s)]] = kNone;
         slot_[k] = s;
         owner_[static_cast<size_t>(s)] = k;
-        coldest_.push({heat_[k], s});
+        from->push({heat_[k], s});
         return s;
     }
 
@@ -84,7 +97,10 @@ private:
     std::vector<double> heat_;
     std::vector<int32_t> slot_;
     std::vector<size_t> owner_;
-    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> coldest_;
+    using Places = std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>>;
+    std::vector<int32_t> layer_size_;   // by layer
+    std::vector<int32_t> size_;         // by place
+    std::vector<Places> coldest_;       // by size
 };
 
 }  // namespace basalt::core

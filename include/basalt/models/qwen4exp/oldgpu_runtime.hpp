@@ -27,9 +27,9 @@ struct Ops;
 
 namespace oldgpu {
 
-/// Runs one text prompt + decode session on one old-GPU card.  Returns the process exit code: 0 on success, 2 for an
+/// Runs one text prompt + decode session on one old-GPU card, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).
-int run_oldgpu_runtime(Options& o, const core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
+int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, backend::Device& device, const backend_ext::Ops& ext);
 
 }  // namespace oldgpu
