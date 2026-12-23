@@ -32,6 +32,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_heat.hpp"
+#include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
@@ -353,10 +354,15 @@ private:
 
     // Routed experts resident on the card (whole pack blobs); the CPU runs the rest from the mapped section
     core::ExpertCache tier_;    // the slots' memory
-    core::ExpertHeat heat_;     // who is in which slot
-    static constexpr int kSwapsPerStep = 8;   // uploads into the tier after a chunk whose misses ran on the CPU
+    core::ExpertHeat heat_;     // who is in which slot, or on the way there
+    static constexpr int kUploads = 24;       // experts on their way into the tier at once
+    core::ExpertUploads uploads_;
+    bool on_card(int64_t layer, int64_t expert) const {
+        const int32_t slot = heat_.slot_of(layer, expert);
+        return slot != core::ExpertHeat::kNone && uploads_.holds(slot);
+    }
     std::vector<std::pair<int32_t, int32_t>> cpu_misses_;
-    bool admit_misses();
+    void admit_misses();
     int64_t routed_ = 0, routed_card_ = 0;
     bool fill_expert_tier();
 
@@ -530,6 +536,7 @@ private:
 };
 
 void OldGpuQwen4Runtime::cleanup() {
+    uploads_.close();
     if (stream_ != nullptr) {
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
@@ -1759,6 +1766,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
                 return false;
         }
         if (!sync_stream("expert tier fill")) return false;
+        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_)) return false;
     }
     basalt::log::info("basalt generate", "experts: %zu of %lld in VRAM (%.2f GiB, %s)", slots,
                       static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(used) / 1073741824.0,
@@ -1854,6 +1862,7 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
         err_ = "internal: token sequence shorter than chunk";
         return false;
     }
+    if (!uploads_.collect(false, err_)) return false;
     const int64_t N = gm_.n_embd;
     const int64_t hc = gm_.hc;
     const int64_t D = hc * N;
@@ -1894,11 +1903,11 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
     for (int64_t l = 0; l < gm_.n_layers; ++l) {
         if (!run_layer(static_cast<int>(l), rows, prompt)) return false;
     }
+    if (!sync_stream("chunk end")) return false;
     if (tier_.valid()) {
         heat_.advance(rows);
-        if (!admit_misses()) return false;
+        admit_misses();
     }
-    if (!sync_stream("chunk end")) return false;
     return true;
 }
 
@@ -2104,23 +2113,21 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
 }
 
 /// Uploads the hottest experts the CPU just ran into the tier.  The stream orders each copy after the slot's last reader.
-bool OldGpuQwen4Runtime::admit_misses() {
+/// Starts the hottest of the last chunk's CPU misses on their way into the tier. The chunk's device work has ended.
+void OldGpuQwen4Runtime::admit_misses() {
     const auto hotter = [&](const auto& a, const auto& b) {
         const double x = heat_.heat(a.first, a.second), y = heat_.heat(b.first, b.second);
         return x != y ? x > y : a < b;
     };
-    const size_t n = std::min<size_t>(kSwapsPerStep, cpu_misses_.size());
+    const size_t n = std::min(static_cast<size_t>(uploads_.room()), cpu_misses_.size());
     std::partial_sort(cpu_misses_.begin(), cpu_misses_.begin() + static_cast<std::ptrdiff_t>(n), cpu_misses_.end(), hotter);
     for (size_t i = 0; i < n; ++i) {
         const auto [l, e] = cpu_misses_[i];
         const int32_t slot = heat_.take(l, e);
-        if (slot == core::ExpertHeat::kNone) continue;
-        if (!tier_.fill_slot(slot, expert_blob(l, e), stream_, err_,
-                             static_cast<int64_t>(expert_layers_[static_cast<size_t>(l)].blob_bytes)))
-            return false;
+        if (slot != core::ExpertHeat::kNone)
+            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes);
     }
     cpu_misses_.clear();
-    return true;
 }
 
 /// Runs the resident experts, then with `stream_misses` the others in batches of kStreamBlobs, and names each routed
@@ -2143,7 +2150,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
     std::vector<Batch> batches(1);
     for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e) {
         if (by_expert[static_cast<size_t>(e)].empty()) continue;
-        if (heat_.slot_of(li, e) != core::ExpertHeat::kNone) {
+        if (on_card(li, e)) {
             batches[0].experts.push_back(e);
         } else if (stream_misses) {
             if (batches.size() == 1 || batches.back().experts.size() == kStreamBlobs) batches.emplace_back();
@@ -2280,7 +2287,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     for (size_t i = 0; i < n_slots; ++i) {
         h_route_w_[i] = weights[i];
         h_route_src_[i] = -1;
-        if (heat_.slot_of(li, ids[i]) != core::ExpertHeat::kNone) continue;
+        if (on_card(li, ids[i])) continue;
         ++miss_slots;
         if (std::exchange(seen[static_cast<size_t>(ids[i])], uint8_t{1}) != 0) continue;
         ++misses;
@@ -2293,6 +2300,8 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
             const double w = heat_.use_weight(r);
             for (int k = 0; k < top_k; ++k) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], w);
         }
+    // streamed experts enter the tier on this stream, so the places on their way are settled first
+    if (stream_misses && !uploads_.collect(true, err_)) return false;
     int n_items = 0;
     if (!run_card_experts(L, ids.data(), rows, top_k, stream_misses, n_items)) return false;
     for (size_t i = 0; i < n_slots; ++i)
