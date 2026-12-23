@@ -121,6 +121,7 @@ struct NibbleFloats {
 constexpr NibbleFloats kIq4Nl({-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113});
 constexpr NibbleFloats kQ4Signed({-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7});
 constexpr NibbleFloats kQ2Pairs({-1, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0});
+constexpr NibbleFloats kMxfp4Doubled({0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12});
 constexpr NibbleFloats kQ4Unsigned({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
 
 /// The floats of 32 nibble codes, one per byte in the order the unpacks below undo: four elements at a time,
@@ -235,14 +236,15 @@ struct Q4_0Dec {
 
 struct MXFP4Dec {
     static constexpr int kElems = 32, kBytes = 17;
-    static inline void group(const uint8_t* blk, int, Group& g) {
-        __m128i lo, hi;
-        nibbles(load16(blk + 1), lo, hi);
-        // the codes' values doubled, times half the block's power of two
-        const __m128i t = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-        const uint32_t e = blk[0];
-        const __m128i half = _mm_cvtsi32_si128(static_cast<int>(e < 2 ? 0x00200000u << e : (e - 1) << 23));
-        group_i8(_mm_shuffle_epi8(t, lo), _mm_shuffle_epi8(t, hi), _mm256_broadcastss_ps(_mm_castsi128_ps(half)), g);
+    /// Half the block's power of two: the table holds the codes' values doubled.
+    struct Block {
+        __m256 half;
+        Block(const Tables&, const uint8_t* blk)
+            : half(_mm256_set1_ps(std::bit_cast<float>(blk[0] < 2 ? 0x00200000u << blk[0] : (blk[0] - 1u) << 23))) {}
+    };
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        nibble_floats(nibble_codes(blk + 1), kMxfp4Doubled, g);
+        scale_group(k.half, g);
     }
 };
 
