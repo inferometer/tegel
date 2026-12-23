@@ -267,6 +267,7 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
                             plan.inject.device_fmt != QuantFormat::Unknown || plan.inject.rows != 0 ||
                             plan.inject.cols != 0;
     if (has_inject && !view_of(plan.inject, inject, "hc inject weight", e)) return e;
+    down.as_bf16 = up.as_bf16 = inject.as_bf16 = plan.as_bf16;
     const int64_t hc = plan.hc, N = plan.n_embd, LR = plan.hc_lr, D = hc * N;
     if (norm.rows * norm.cols != D) return err("hc_read: norm must hold hc*n_embd elements");
     if (down.rows != LR || down.cols != D) return err("hc_read: down shape must be [hc_lr][hc*n_embd]");
@@ -489,108 +490,92 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
 Result gdn_step_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
 Result gdn_chunk_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
 
+// ---- tables from the host --------------------------------------------------------------------------------------
+
+__global__ void fetch_table_kernel(uint32_t* dst, const uint32_t* host, int64_t words) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < words) dst[i] = host[i];
+}
+
+Result fetch_table_words(cudaStream_t stream, uint32_t* dst, const uint32_t* host, int64_t words) {
+    if (words == 0) return {};
+    fetch_table_kernel<<<static_cast<unsigned>((words + kThreads - 1) / kThreads), kThreads, 0, stream>>>(dst, host, words);
+    return launch_check("fetch_table");
+}
+
 // ---- PLE ------------------------------------------------------------------------------------------------------
 
 struct PleKernelArgs {
     MatView conv;
-    float* key_rows;          ///< [rows][D] key projection
+    float* gated;             ///< [rows][D] key projection in, gated values out
     const float* value_rows;  ///< [rows][n_embd] value projection
     const float* norm_key;
     const float* norm_query;
     const float* norm_conv;
     float* R;
     float* hist_rows;
-    float* scratch;
+    float* normalized;        ///< [rows][D] the convolution's input
     int64_t rows, hc, n_embd, D, conv_kernel, dilation, hist_count;
 };
 
-__global__ void ple_kernel(PleKernelArgs a) {
-    const int tid = threadIdx.x;
-    const int64_t N = a.n_embd, D = a.D, K = a.conv_kernel, H = a.hist_count, HC = a.hc;
-    const float eps = 1e-6f;
-    const float inv_sqrt_n = math::rsqrt_f32(static_cast<float>(N));
-    float* query_buf = a.scratch;
-    float* gated_buf = query_buf + D;
-    float* normalized_buf = gated_buf + D;
-    __shared__ float s_gate[kPleMaxHc];
+/// y = (rms scale of x * x) * gamma for one stream of a row, over a block.
+__device__ void ple_norm(const float* x, const float* gamma, float* y, int64_t N) {
+    float part = 0.0f;
+    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) part += x[d] * x[d];
+    const float scale = math::rsqrt_f32(block_sum_256(part) / static_cast<float>(N) + 1e-6f);
+    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) y[d] = (scale * x[d]) * gamma[d];
+    __syncthreads();
+}
 
-    for (int64_t t = 0; t < a.rows; ++t) {
-        float* key_buf = a.key_rows + t * D;
-        const float* value_buf = a.value_rows + t * N;
-        float* hidden = a.R + t * D;
-        // query_buf = grouped_norm(hidden, norm_query) (copy hidden first).
-        for (int64_t i = tid; i < D; i += blockDim.x) query_buf[i] = hidden[i];
-        __syncthreads();
-        // grouped_norm of key_buf and query_buf, one block reduction per stream.
-        for (int64_t c = 0; c < HC; ++c) {
-            float part = 0.0f;
-            for (int64_t d = tid; d < N; d += blockDim.x) {
-                const float kv = key_buf[c * N + d];
-                part += kv * kv;
-            }
-            float ss = block_sum_256(part);
-            float scale = math::rsqrt_f32(ss / static_cast<float>(N) + eps);
-            for (int64_t d = tid; d < N; d += blockDim.x)
-                key_buf[c * N + d] = (scale * key_buf[c * N + d]) * a.norm_key[c * N + d];
-            __syncthreads();
-            part = 0.0f;
-            for (int64_t d = tid; d < N; d += blockDim.x) {
-                const float qv = query_buf[c * N + d];
-                part += qv * qv;
-            }
-            ss = block_sum_256(part);
-            scale = math::rsqrt_f32(ss / static_cast<float>(N) + eps);
-            for (int64_t d = tid; d < N; d += blockDim.x)
-                query_buf[c * N + d] = (scale * query_buf[c * N + d]) * a.norm_query[c * N + d];
-            __syncthreads();
-        }
-        // gate[c] = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
-        for (int64_t c = 0; c < HC; ++c) {
-            float part = 0.0f;
-            for (int64_t d = tid; d < N; d += blockDim.x)
-                part = fmaf(key_buf[c * N + d], query_buf[c * N + d], part);
-            const float sum = block_sum_256(part);
-            if (tid == 0) {
-                const float s = sum * inv_sqrt_n;
-                const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
-                const float sign = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
-                s_gate[c] = math::sigmoid(sign * mag);
-            }
-            __syncthreads();
-        }
-        for (int64_t idx = tid; idx < D; idx += blockDim.x) {
-            const int64_t c = idx / N;
-            gated_buf[idx] = value_buf[idx - c * N] * s_gate[c];
+/// A block a row: the gated values and their norm, the convolution's input.
+__global__ void ple_gate_kernel(PleKernelArgs a) {
+    const int tid = threadIdx.x;
+    const int64_t t = blockIdx.x, N = a.n_embd;
+    float* key = a.gated + t * a.D;
+    float* query = a.normalized + t * a.D;
+    const float* value = a.value_rows + t * N;
+    const float inv_sqrt_n = math::rsqrt_f32(static_cast<float>(N));
+    __shared__ float s_gate;
+    for (int64_t c = 0; c < a.hc; ++c) {
+        const int64_t at = c * N;
+        ple_norm(key + at, a.norm_key + at, key + at, N);
+        ple_norm(a.R + t * a.D + at, a.norm_query + at, query + at, N);
+        // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
+        float part = 0.0f;
+        for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[at + d], query[at + d], part);
+        const float sum = block_sum_256(part);
+        if (tid == 0) {
+            const float s = sum * inv_sqrt_n;
+            const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
+            s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
         }
         __syncthreads();
-        // normalized = grouped_norm(gated, norm_conv).
-        for (int64_t c = 0; c < HC; ++c) {
-            float part = 0.0f;
-            for (int64_t d = tid; d < N; d += blockDim.x) {
-                const float gv = gated_buf[c * N + d];
-                part += gv * gv;
-            }
-            const float ss = block_sum_256(part);
-            const float scale = math::rsqrt_f32(ss / static_cast<float>(N) + eps);
-            for (int64_t d = tid; d < N; d += blockDim.x)
-                normalized_buf[c * N + d] = (scale * gated_buf[c * N + d]) * a.norm_conv[c * N + d];
-            __syncthreads();
-        }
-        // conv + residual + history advance per channel.
-        for (int64_t ch = tid; ch < D; ch += blockDim.x) {
-            const uint8_t* cw = a.conv.data + ch * a.conv.row_bytes;
-            float sum = 0.0f;
-            float* hist = a.hist_rows + ch * H;
-            for (int64_t k = 0; k < K - 1; ++k)
-                sum = fmaf(hist[k * a.dilation], math::load_elem(cw, a.conv.fmt, k), sum);
-            const float norm_c = normalized_buf[ch];
-            sum = fmaf(norm_c, math::load_elem(cw, a.conv.fmt, K - 1), sum);
-            hidden[ch] = hidden[ch] + (gated_buf[ch] + math::silu(sum));
-            for (int64_t r = 0; r + 1 < H; ++r) hist[r] = hist[r + 1];
-            hist[H - 1] = norm_c;
-        }
+        for (int64_t d = tid; d < N; d += blockDim.x) key[at + d] = value[d] * s_gate;
         __syncthreads();
+        ple_norm(key + at, a.norm_conv + at, query + at, N);
     }
+}
+
+/// A block a row and kThreads channels: the convolution over the rows before, from the history where there are none.
+__global__ void ple_conv_kernel(PleKernelArgs a) {
+    const int64_t ch = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (ch >= a.D) return;
+    const uint8_t* w = a.conv.data + ch * a.conv.row_bytes;
+    float sum = 0.0f;
+    for (int64_t k = 0; k < a.conv_kernel; ++k) {
+        const int64_t row = t + k * a.dilation - a.hist_count;
+        const float x = row < 0 ? a.hist_rows[ch * a.hist_count + a.hist_count + row] : a.normalized[row * a.D + ch];
+        sum = fmaf(x, math::load_elem(w, a.conv.fmt, k), sum);
+    }
+    const int64_t i = t * a.D + ch;
+    a.R[i] = a.R[i] + (a.gated[i] + math::silu(sum));
+}
+
+__global__ void ple_history_kernel(PleKernelArgs a) {
+    const int64_t ch = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x, H = a.hist_count;
+    if (ch >= a.D) return;
+    float* hist = a.hist_rows + ch * H;
+    for (int64_t r = 0; r < H; ++r) hist[r] = r + a.rows < H ? hist[r + a.rows] : a.normalized[(r + a.rows - H) * a.D + ch];
 }
 
 Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) {
@@ -613,7 +598,7 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
     if (conv.rows != D || conv.cols != K) return err("ple_block: conv shape must be [hc*n_embd][conv_kernel]");
     if (plan.norm_key == nullptr || plan.norm_query == nullptr || plan.norm_conv == nullptr)
         return err("ple_block: null norm pointers");
-    if (args.rows < 0) return err("ple_block: negative rows");
+    if (args.rows < 0 || args.rows > 65535) return err("ple_block: rows outside 0..65535");
     if (args.rows == 0) return {};
     if (args.emb == nullptr || args.R == nullptr || args.hist_rows == nullptr)
         return err("ple_block: null emb/R/hist_rows");
@@ -629,7 +614,10 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
     PleKernelArgs ka{conv,   key_rows,       value_rows,        plan.norm_key, plan.norm_query, plan.norm_conv,
                      args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
                      D,      K,              dilation,          hist_count};
-    ple_kernel<<<1, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    const unsigned lanes = static_cast<unsigned>((D + kThreads - 1) / kThreads);
+    ple_gate_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(ka);
+    ple_conv_kernel<<<dim3(lanes, static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
+    ple_history_kernel<<<lanes, kThreads, 0, stream>>>(ka);
     return launch_check("ple_block");
 }
 
@@ -769,6 +757,10 @@ const Ops& portable_ops() {
     return ops;
 }
 }  // namespace
+
+Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes) {
+    return fetch_table_words(stream, static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(host), static_cast<int64_t>(bytes / 4));
+}
 
 const Ops& phase1_ops() { return portable_ops(); }
 }  // namespace cuda

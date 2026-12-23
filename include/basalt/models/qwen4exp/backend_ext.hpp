@@ -224,6 +224,12 @@ struct RopeArgs {
 // Hyper-connections (hc_fused.hpp, fused_gr.hpp, prefill/kernels_body_hc.inc)
 // ---------------------------------------------------------------------------------------------------------------
 
+/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product over at
+/// most kFewRows rows rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
+inline constexpr bool rounds_to_bf16(backend::QuantFormat f) {
+    return f == backend::QuantFormat::Q8_0 || f == backend::QuantFormat::Q6_K;
+}
+
 /// Weights of one hyper-connection half (`hc_attn_*` or `hc_ffn_*`), all in the pack's dense section (BF16 in
 /// the compat-bf16 pack; hc8 copies may be used internally as an optimization but are not required).
 ///   norm   [hc][n_embd] F32 (flat hc*n_embd)
@@ -239,6 +245,7 @@ struct HcPlan {
     int n_embd = 0;
     int hc_lr = 0;
     float eps = 0.0f;
+    bool as_bf16 = false;   ///< down, up and inject are rounds_to_bf16() formats: see there
 };
 
 /// One hyper-connection read for `rows` tokens (decode window rows or prompt chunk rows):
@@ -613,10 +620,10 @@ struct PleArgs {
     backend::Stream stream;
 };
 
-/// Scratch bytes PleArgs::scratch needs: key and value of every row, then one row of query, gated and normalized.
+/// Scratch bytes PleArgs::scratch needs: every row's key, value and convolution input.
 inline constexpr uint64_t ple_scratch_bytes(int64_t rows, int64_t hc, int64_t n_embd) {
     const uint64_t d = static_cast<uint64_t>(hc) * static_cast<uint64_t>(n_embd);
-    const uint64_t floats = static_cast<uint64_t>(rows) * (d + static_cast<uint64_t>(n_embd)) + 3 * d;
+    const uint64_t floats = static_cast<uint64_t>(rows) * (2 * d + static_cast<uint64_t>(n_embd));
     return (floats * 4ull + 255ull) & ~255ull;
 }
 
@@ -765,6 +772,7 @@ struct RowProduct {
     int out_stride = 0;
     int aux_stride = 0;
     uint8_t token[kRowTokens] = {0, 1, 2, 3};
+    bool as_bf16 = false;   ///< HcPlan::as_bf16
 };
 
 /// Up to kRowProducts independent products in one launch: none may read what another writes.

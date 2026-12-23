@@ -190,6 +190,10 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, only when prefill_row_logits() is true: called in order for rows logits_from.. of these tokens with the
+    /// logits of the token after each, computed as the read computes the row. False ends the read with an error.
+    std::function<bool(int, std::vector<float>&&)> row_logits;
+    int logits_from = 0;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -198,6 +202,8 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// prefill_chunk hands out its rows' logits (PrefillRequest::row_logits).
+    virtual bool prefill_row_logits() const { return false; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

@@ -20,6 +20,7 @@ using backend::Result;
 struct Products {
     std::unique_ptr<mmq::Context> context;
     void* activations = nullptr;   ///< quantized rows
+    size_t activation_bytes = 0;
     int32_t* spans = nullptr;      ///< {0, r} for r <= rows, the row bounds of a single matrix
     int32_t* identity = nullptr;   ///< i for i < the most rows of a launch
     PromptProductsArgs size;
@@ -71,7 +72,8 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     std::vector<int32_t> spans(2 * static_cast<size_t>(args.rows + 1), 0), identity(static_cast<size_t>(most));
     for (int32_t r = 0; r <= args.rows; ++r) spans[2 * static_cast<size_t>(r) + 1] = r;
     for (int32_t i = 0; i < most; ++i) identity[static_cast<size_t>(i)] = i;
-    e = cudaMalloc(&p->activations, mmq::q8_bytes(most, args.cols));
+    p->activation_bytes = mmq::q8_bytes(most, args.cols);
+    e = cudaMalloc(&p->activations, p->activation_bytes);
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&p->spans), spans.size() * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&p->identity), identity.size() * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -84,7 +86,8 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
 
 bool prompt_covers(const detail::MatView& w, int64_t rows) {
     const Products* p = products_here();
-    return p != nullptr && rows > kFewRows && rows <= p->size.rows && w.cols <= p->size.cols && packed(w.fmt, w.cols) &&
+    return p != nullptr && rows > kFewRows && rows <= p->size.rows && mmq::q8_bytes(rows, w.cols) <= p->activation_bytes &&
+           packed(w.fmt, w.cols) &&
            w.row_bytes == math::row_bytes(w.fmt, w.cols) && mmq::fits(static_cast<int>(w.fmt), w.rows);
 }
 

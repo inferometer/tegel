@@ -49,6 +49,9 @@ struct ProductsKernelArgs {
 template <int V>
 __device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
     const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
+    if (p.as_bf16)
+        return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, true>(w, x, p.cols, s)
+                                          : row::dot<QuantFormat::Q6_K, true>(w, x, p.cols, s);
     switch (p.fmt) {
 #define Q4_FORMAT_CASE(F) \
     case QuantFormat::F: return row::dot<QuantFormat::F>(w, x, p.cols, s);
@@ -85,7 +88,8 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
         case QuantFormat::F32: return row::dot_lanes<QuantFormat::F32>(w, x, p.cols, s);
         case QuantFormat::F16: return row::dot_lanes<QuantFormat::F16>(w, x, p.cols, s);
         case QuantFormat::BF16: return row::dot_lanes<QuantFormat::BF16>(w, x, p.cols, s);
-        default: return row::dot_lanes<QuantFormat::Q8_0>(w, x, p.cols, s);
+        default:
+            return p.as_bf16 ? row::dot_lanes<QuantFormat::Q8_0, true>(w, x, p.cols, s) : row::dot_lanes<QuantFormat::Q8_0>(w, x, p.cols, s);
     }
 }
 
@@ -451,7 +455,8 @@ Result row_products_op(backend::Device&, const RowProductsArgs& args) {
         if (p.post == RowPost::SwiGlu) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
-            if (!math::format_supported(p.fmt)) return refused("row_products: unsupported weight format");
+            if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
+                return refused("row_products: unsupported weight format");
             if (p.data == nullptr || p.cols <= 0 || p.cols % 32 != 0 || p.cols % math::block_elems(p.fmt) != 0)
                 return refused("row_products: unsupported matrix shape");
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||

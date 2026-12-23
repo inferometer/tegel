@@ -27,13 +27,8 @@ ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
 ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
-/// The nearest BF16 value, ties to even.
-ROW_FN float to_bf16(float v) {
-    const uint32_t u = __float_as_uint(v);
-    return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
-}
 template <bool Round>
-ROW_FN float stored(float v) { return Round ? to_bf16(v) : v; }
+ROW_FN float stored(float v) { return Round ? math::round_bf16(v) : v; }
 
 /// Thread t's view of G groups of 32 elements: `read` issues the reads, `at(g, v)` gives elements 32 g + 4 t + {0..3}.
 template <QuantFormat F, int G, bool Round = false>
@@ -375,7 +370,7 @@ ROW_FN float element(const uint8_t* w, int i) {
 
 /// The same dot products with one lane to a thread, on thread 0 of the warp: for the formats without blocks of their own
 /// and few, long rows, where the lanes' chains and not the memory set the time.
-template <QuantFormat F, int V>
+template <QuantFormat F, bool Round = false, int V>
 ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, float (&a)[V]) {
     constexpr int G = kSpan / 32;
 #pragma unroll
@@ -385,7 +380,7 @@ ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, fl
         float v[G], y[V][G];
 #pragma unroll
         for (int g = 0; g < G; ++g) {
-            v[g] = element<F>(w, i + 32 * g);
+            v[g] = stored<Round>(element<F>(w, i + 32 * g));
 #pragma unroll
             for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
         }
@@ -395,7 +390,7 @@ ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, fl
             for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
     }
     for (; i < cols; i += 32) {
-        const float v = element<F>(w, i);
+        const float v = stored<Round>(element<F>(w, i));
 #pragma unroll
         for (int k = 0; k < V; ++k) a[k] = fmaf(v, x[k][i], a[k]);
     }
