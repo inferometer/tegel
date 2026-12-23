@@ -193,23 +193,21 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
     return true;
 }
 
-/// The routing of every row, a prompt's rows spread over a few threads.
-bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
-                      std::vector<float>& weights, std::string& err) {
+/// part(from, to, err) over [0, rows), a long chunk's rows spread over a few threads.
+template <class Part>
+bool in_parts(int rows, std::string& err, const Part& part) {
     constexpr int kRowsPerThread = 128, kMaxThreads = 6;
-    const size_t slots = static_cast<size_t>(std::max(rows, 0)) * static_cast<size_t>(std::max(top_k, 0));
-    ids.assign(slots, 0);
-    weights.assign(slots, 0.0f);
     const int parts = std::clamp(std::min(rows / kRowsPerThread, static_cast<int>(std::thread::hardware_concurrency()) / 2), 1, kMaxThreads);
+    if (parts == 1) return part(0, rows, err);
     std::vector<std::string> errs(static_cast<size_t>(parts));
     std::vector<char> ok(static_cast<size_t>(parts), 0);
-    const auto part = [&](int p) {
-        const int from = static_cast<int>(int64_t{rows} * p / parts), to = static_cast<int>(int64_t{rows} * (p + 1) / parts);
-        ok[static_cast<size_t>(p)] = router_topk_rows(logits, from, to - from, n_expert, top_k, renorm, ids, weights, errs[static_cast<size_t>(p)]);
+    const auto run = [&](int p) {
+        ok[static_cast<size_t>(p)] = part(static_cast<int>(int64_t{rows} * p / parts), static_cast<int>(int64_t{rows} * (p + 1) / parts),
+                                          errs[static_cast<size_t>(p)]);
     };
     std::vector<std::thread> others;
-    for (int p = 1; p < parts; ++p) others.emplace_back(part, p);
-    part(0);
+    for (int p = 1; p < parts; ++p) others.emplace_back(run, p);
+    run(0);
     for (std::thread& t : others) t.join();
     for (int p = 0; p < parts; ++p)
         if (!ok[static_cast<size_t>(p)]) {
@@ -217,6 +215,17 @@ bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bo
             return false;
         }
     return true;
+}
+
+/// The routing of every row.
+bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
+                      std::vector<float>& weights, std::string& err) {
+    const size_t slots = static_cast<size_t>(std::max(rows, 0)) * static_cast<size_t>(std::max(top_k, 0));
+    ids.assign(slots, 0);
+    weights.assign(slots, 0.0f);
+    return in_parts(rows, err, [&](int from, int to, std::string& e) {
+        return router_topk_rows(logits, from, to - from, n_expert, top_k, renorm, ids, weights, e);
+    });
 }
 
 // Scalar host dequantisation of a single row of a supported pack format (embedding rows and PLE table rows).
@@ -1980,25 +1989,25 @@ bool OldGpuQwen4Runtime::gather_ple_rows(const std::vector<int32_t>& seq, int ro
     }
     ngram::prefetch_mapped_rows(ple_table_base_, static_cast<uint64_t>(ple_table_rows_), static_cast<uint32_t>(ple_table_row_bytes_),
                                 ids.data(), ids.size());
-    std::string derr;
-    for (int i = 0; i < rows; ++i) {
-        float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-        for (int h = 0; h < n_heads; ++h) {
-            const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
-            if (static_cast<int64_t>(rid) >= ple_table_rows_) {
-                err_ = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" +
-                       std::to_string(ple_table_rows_) + " rows)";
-                return false;
-            }
-            const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
-            if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_,
-                                     dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
-                err_ = "PLE table row decode: " + derr;
-                return false;
+    return in_parts(rows, err_, [&](int from, int to, std::string& e) {
+        std::string derr;
+        for (int i = from; i < to; ++i) {
+            float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
+            for (int h = 0; h < n_heads; ++h) {
+                const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
+                if (static_cast<int64_t>(rid) >= ple_table_rows_) {
+                    e = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
+                    return false;
+                }
+                const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
+                if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_, dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
+                    e = "PLE table row decode: " + derr;
+                    return false;
+                }
             }
         }
-    }
-    return true;
+        return true;
+    });
 }
 
 bool OldGpuQwen4Runtime::fill_and_upload_chunk_meta(int rows, int64_t pos0) {
@@ -2055,30 +2064,33 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
     const int64_t N = gm_.n_embd;
     const int64_t hc = gm_.hc;
     const int64_t D = hc * N;
-    // token embedding rows + broadcast over the HC streams
-    for (int i = 0; i < rows; ++i) {
-        const int32_t tok = seq[static_cast<size_t>(pos0 + i)];
-        if (tok < 0 || tok >= n_vocab_) {
-            err_ = "token " + std::to_string(tok) + " is outside the vocabulary";
+    // token embedding rows, broadcast over the HC streams on the card
+    const auto embed = [&](int from, int to, std::string& e) {
+        for (int i = from; i < to; ++i) {
+            const int32_t tok = seq[static_cast<size_t>(pos0 + i)];
+            if (tok < 0 || tok >= n_vocab_) {
+                e = "token " + std::to_string(tok) + " is outside the vocabulary";
+                return false;
+            }
+            std::string derr;
+            if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
+                                     embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), derr)) {
+                e = "token embedding row decode: " + derr;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!in_parts(rows, err_, embed)) return false;
+    const size_t row = static_cast<size_t>(N) * sizeof(float);
+    if (!copy_h2d_async(d_block_out_, h_emb_, static_cast<size_t>(rows) * row, "token embeddings")) return false;
+    for (int64_t c = 0; c < hc; ++c)
+        if (const cudaError_t e = cudaMemcpy2DAsync(d_R_ + c * N, static_cast<size_t>(D) * sizeof(float), d_block_out_, row, row,
+                                                    static_cast<size_t>(rows), cudaMemcpyDeviceToDevice, stream_);
+            e != cudaSuccess) {
+            err_ = std::string("token embeddings to the streams: ") + cuda_text(e);
             return false;
         }
-        std::string derr;
-        if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
-                                 embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N),
-                                 derr)) {
-            err_ = "token embedding row decode: " + derr;
-            return false;
-        }
-    }
-    for (int i = 0; i < rows; ++i) {
-        const float* src = h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-        float* dst = h_R_ + static_cast<size_t>(i) * static_cast<size_t>(D);
-        for (int64_t c = 0; c < hc; ++c)
-            std::memcpy(dst + static_cast<size_t>(c) * static_cast<size_t>(N), src,
-                        static_cast<size_t>(N) * sizeof(float));
-    }
-    if (!copy_h2d_async(d_R_, h_R_, static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(float), "R"))
-        return false;
     if (has_ple_) {
         if (!gather_ple_rows(seq, rows, pos0)) return false;
         if (!copy_h2d_async(d_ple_emb_, h_ple_emb_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
