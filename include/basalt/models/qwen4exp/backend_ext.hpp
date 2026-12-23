@@ -616,10 +616,10 @@ struct PleArgs {
     backend::Stream stream;
 };
 
-/// Scratch bytes PleArgs::scratch needs: key and value of every row, then one row of query, gated and normalized.
+/// Scratch bytes PleArgs::scratch needs: every row's key, value and convolution input.
 inline constexpr uint64_t ple_scratch_bytes(int64_t rows, int64_t hc, int64_t n_embd) {
     const uint64_t d = static_cast<uint64_t>(hc) * static_cast<uint64_t>(n_embd);
-    const uint64_t floats = static_cast<uint64_t>(rows) * (d + static_cast<uint64_t>(n_embd)) + 3 * d;
+    const uint64_t floats = static_cast<uint64_t>(rows) * (2 * d + static_cast<uint64_t>(n_embd));
     return (floats * 4ull + 255ull) & ~255ull;
 }
 

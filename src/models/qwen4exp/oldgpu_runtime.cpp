@@ -193,23 +193,21 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
     return true;
 }
 
-/// The routing of every row, a prompt's rows spread over a few threads.
-bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
-                      std::vector<float>& weights, std::string& err) {
+/// part(from, to, err) over [0, rows), a long chunk's rows spread over a few threads.
+template <class Part>
+bool in_parts(int rows, std::string& err, const Part& part) {
     constexpr int kRowsPerThread = 128, kMaxThreads = 6;
-    const size_t slots = static_cast<size_t>(std::max(rows, 0)) * static_cast<size_t>(std::max(top_k, 0));
-    ids.assign(slots, 0);
-    weights.assign(slots, 0.0f);
     const int parts = std::clamp(std::min(rows / kRowsPerThread, static_cast<int>(std::thread::hardware_concurrency()) / 2), 1, kMaxThreads);
+    if (parts == 1) return part(0, rows, err);
     std::vector<std::string> errs(static_cast<size_t>(parts));
     std::vector<char> ok(static_cast<size_t>(parts), 0);
-    const auto part = [&](int p) {
-        const int from = static_cast<int>(int64_t{rows} * p / parts), to = static_cast<int>(int64_t{rows} * (p + 1) / parts);
-        ok[static_cast<size_t>(p)] = router_topk_rows(logits, from, to - from, n_expert, top_k, renorm, ids, weights, errs[static_cast<size_t>(p)]);
+    const auto run = [&](int p) {
+        ok[static_cast<size_t>(p)] = part(static_cast<int>(int64_t{rows} * p / parts), static_cast<int>(int64_t{rows} * (p + 1) / parts),
+                                          errs[static_cast<size_t>(p)]);
     };
     std::vector<std::thread> others;
-    for (int p = 1; p < parts; ++p) others.emplace_back(part, p);
-    part(0);
+    for (int p = 1; p < parts; ++p) others.emplace_back(run, p);
+    run(0);
     for (std::thread& t : others) t.join();
     for (int p = 0; p < parts; ++p)
         if (!ok[static_cast<size_t>(p)]) {
@@ -217,6 +215,17 @@ bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bo
             return false;
         }
     return true;
+}
+
+/// The routing of every row.
+bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
+                      std::vector<float>& weights, std::string& err) {
+    const size_t slots = static_cast<size_t>(std::max(rows, 0)) * static_cast<size_t>(std::max(top_k, 0));
+    ids.assign(slots, 0);
+    weights.assign(slots, 0.0f);
+    return in_parts(rows, err, [&](int from, int to, std::string& e) {
+        return router_topk_rows(logits, from, to - from, n_expert, top_k, renorm, ids, weights, e);
+    });
 }
 
 // Scalar host dequantisation of a single row of a supported pack format (embedding rows and PLE table rows).
@@ -422,8 +431,10 @@ private:
     bool fill_expert_tier();
 
     // Experts the tier lacks pass through two halves of a device buffer: one uploads while the other computes
-    static constexpr int kStreamBlobs = 16;   // blobs in a half
+    static constexpr int kStreamBlobs = 16;   // blobs in a part of the upload buffer
+    static constexpr int kStreamParts = 4;    // the parts are filled and read in turn
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
+    static constexpr int kReadAheadRows = 512;   // a chunk this long uses most of a layer's experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
     uint64_t stream_blob_ = 0;                // bytes from one blob to the next
@@ -431,7 +442,9 @@ private:
     static constexpr int kCopyHelpers = 3;
     core::CopyCrew crew_;
     cudaStream_t up_stream_ = nullptr;
-    cudaEvent_t up_done_[2] = {}, use_done_[2] = {};
+    cudaEvent_t up_done_[kStreamParts] = {}, use_done_[kStreamParts] = {};
+    int64_t ahead_layer_ = -1;                      // whose experts read_ahead sent
+    std::vector<int32_t> ahead_[kStreamParts];      // those experts, by part and place
     bool run_card_experts(LayerRuntime& L, const int32_t* ids, int rows, int top_k, bool stream_misses, int& n_items);
 
     // A long chunk's experts as prompt products: each item's row, and for every call its experts' matrices and bounds.
@@ -626,6 +639,9 @@ private:
     // One token takes few launches: a half's residual write waits for the launch that reads the stack next.
     backend_ext::RowHcOpenArgs row_write_;
     cudaEvent_t routed_ready_ = nullptr;
+    bool upload_part(int64_t li, const std::vector<int32_t>& experts, size_t part);
+    bool read_ahead(int64_t li);
+    uint8_t* stream_place(size_t part, size_t k) const { return d_stream_buf_ + (part * kStreamBlobs + k) * stream_blob_; }
     bool run_row_layer(int li, bool prompt);
     bool run_row_moe(LayerRuntime& L, bool prompt);
     bool row_open(float* R, const HcPlan* plan);
@@ -653,7 +669,7 @@ void OldGpuQwen4Runtime::cleanup() {
         (void) cudaStreamSynchronize(stream_);
         if (routed_ready_ != nullptr) (void) cudaEventDestroy(routed_ready_);
         routed_ready_ = nullptr;
-        for (int h = 0; h < 2; ++h) {
+        for (int h = 0; h < kStreamParts; ++h) {
             if (up_done_[h] != nullptr) (void) cudaEventDestroy(up_done_[h]);
             if (use_done_[h] != nullptr) (void) cudaEventDestroy(use_done_[h]);
             up_done_[h] = use_done_[h] = nullptr;
@@ -1807,15 +1823,15 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     }
     for (int64_t l = lo_; l < hi_; ++l)
         stream_blob_ = std::max(stream_blob_, expert_place(l));
-    d_stream_buf_ = alloc_dev_raw<uint8_t>(2 * kStreamBlobs * stream_blob_ + core::ExpertCache::kReadPast, "expert upload buffer");
+    d_stream_buf_ = alloc_dev_raw<uint8_t>(kStreamParts * kStreamBlobs * stream_blob_ + core::ExpertCache::kReadPast, "expert upload buffer");
     if (d_stream_buf_ == nullptr) return false;
     if (experts_ram_.data() == nullptr) {
-        h_stream_buf_ = alloc_host<uint8_t>(2 * kStreamBlobs * stream_blob_, "pinned expert upload buffer");
+        h_stream_buf_ = alloc_host<uint8_t>(kStreamParts * kStreamBlobs * stream_blob_, "pinned expert upload buffer");
         if (h_stream_buf_ == nullptr) return false;
         crew_.open(kCopyHelpers);
     }
     cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < kStreamParts; ++h) {
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&use_done_[h], cudaEventDisableTiming);
     }
@@ -1985,25 +2001,25 @@ bool OldGpuQwen4Runtime::gather_ple_rows(const std::vector<int32_t>& seq, int ro
     }
     ngram::prefetch_mapped_rows(ple_table_base_, static_cast<uint64_t>(ple_table_rows_), static_cast<uint32_t>(ple_table_row_bytes_),
                                 ids.data(), ids.size());
-    std::string derr;
-    for (int i = 0; i < rows; ++i) {
-        float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-        for (int h = 0; h < n_heads; ++h) {
-            const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
-            if (static_cast<int64_t>(rid) >= ple_table_rows_) {
-                err_ = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" +
-                       std::to_string(ple_table_rows_) + " rows)";
-                return false;
-            }
-            const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
-            if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_,
-                                     dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
-                err_ = "PLE table row decode: " + derr;
-                return false;
+    return in_parts(rows, err_, [&](int from, int to, std::string& e) {
+        std::string derr;
+        for (int i = from; i < to; ++i) {
+            float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
+            for (int h = 0; h < n_heads; ++h) {
+                const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
+                if (static_cast<int64_t>(rid) >= ple_table_rows_) {
+                    e = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
+                    return false;
+                }
+                const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
+                if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_, dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
+                    e = "PLE table row decode: " + derr;
+                    return false;
+                }
             }
         }
-    }
-    return true;
+        return true;
+    });
 }
 
 bool OldGpuQwen4Runtime::fill_and_upload_chunk_meta(int rows, int64_t pos0) {
@@ -2060,30 +2076,33 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
     const int64_t N = gm_.n_embd;
     const int64_t hc = gm_.hc;
     const int64_t D = hc * N;
-    // token embedding rows + broadcast over the HC streams
-    for (int i = 0; i < rows; ++i) {
-        const int32_t tok = seq[static_cast<size_t>(pos0 + i)];
-        if (tok < 0 || tok >= n_vocab_) {
-            err_ = "token " + std::to_string(tok) + " is outside the vocabulary";
+    // token embedding rows, broadcast over the HC streams on the card
+    const auto embed = [&](int from, int to, std::string& e) {
+        for (int i = from; i < to; ++i) {
+            const int32_t tok = seq[static_cast<size_t>(pos0 + i)];
+            if (tok < 0 || tok >= n_vocab_) {
+                e = "token " + std::to_string(tok) + " is outside the vocabulary";
+                return false;
+            }
+            std::string derr;
+            if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
+                                     embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), derr)) {
+                e = "token embedding row decode: " + derr;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!in_parts(rows, err_, embed)) return false;
+    const size_t row = static_cast<size_t>(N) * sizeof(float);
+    if (!copy_h2d_async(d_block_out_, h_emb_, static_cast<size_t>(rows) * row, "token embeddings")) return false;
+    for (int64_t c = 0; c < hc; ++c)
+        if (const cudaError_t e = cudaMemcpy2DAsync(d_R_ + c * N, static_cast<size_t>(D) * sizeof(float), d_block_out_, row, row,
+                                                    static_cast<size_t>(rows), cudaMemcpyDeviceToDevice, stream_);
+            e != cudaSuccess) {
+            err_ = std::string("token embeddings to the streams: ") + cuda_text(e);
             return false;
         }
-        std::string derr;
-        if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
-                                 embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N),
-                                 derr)) {
-            err_ = "token embedding row decode: " + derr;
-            return false;
-        }
-    }
-    for (int i = 0; i < rows; ++i) {
-        const float* src = h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-        float* dst = h_R_ + static_cast<size_t>(i) * static_cast<size_t>(D);
-        for (int64_t c = 0; c < hc; ++c)
-            std::memcpy(dst + static_cast<size_t>(c) * static_cast<size_t>(N), src,
-                        static_cast<size_t>(N) * sizeof(float));
-    }
-    if (!copy_h2d_async(d_R_, h_R_, static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(float), "R"))
-        return false;
     if (has_ple_) {
         if (!gather_ple_rows(seq, rows, pos0)) return false;
         if (!copy_h2d_async(d_ple_emb_, h_ple_emb_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
@@ -2189,6 +2208,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         return check_result(ext_.hc_write(device_, wa), what) && mark(kStageHc);
     };
 
+    if (rows >= kReadAheadRows && !read_ahead(li)) return false;
     // the attention half, a piece of the chunk at a time
     for (int64_t r0 = 0; r0 < rows; r0 += piece_rows_) {
         const int n = static_cast<int>(std::min(piece_rows_, rows - r0));
@@ -2556,9 +2576,59 @@ void OldGpuQwen4Runtime::admit_misses() {
         const auto [l, e] = cpu_misses_[i];
         const int32_t slot = heat_.take(l, e);
         if (slot != core::ExpertHeat::kNone)
-            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes);
+            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l));
     }
     cpu_misses_.clear();
+}
+
+/// Sends a layer's experts to one part of the upload buffer, after the last launch that reads the part.
+bool OldGpuQwen4Runtime::upload_part(int64_t li, const std::vector<int32_t>& experts, size_t part) {
+    const auto queued = [&](cudaError_t e, const char* what) {
+        if (e != cudaSuccess) err_ = std::string(what) + ": " + cuda_text(e);
+        return e == cudaSuccess;
+    };
+    const size_t blob_bytes = expert_layers_[static_cast<size_t>(li)].blob_bytes;
+    if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[part], 0), "expert stream wait")) return false;
+    if (h_stream_buf_ == nullptr) {
+        std::vector<void*> to;
+        std::vector<const void*> from;
+        for (size_t k = 0; k < experts.size(); ++k) {
+            to.push_back(stream_place(part, k));
+            from.push_back(expert_blob(li, experts[k]));
+        }
+        if (!core::memcpy_batch_async(to, from, std::vector<size_t>(to.size(), blob_bytes), up_stream_))
+            for (size_t k = 0; k < to.size(); ++k)
+                if (!queued(cudaMemcpyAsync(to[k], from[k], blob_bytes, cudaMemcpyHostToDevice, up_stream_), "expert upload"))
+                    return false;
+    } else {
+        uint8_t* host = h_stream_buf_ + part * kStreamBlobs * stream_blob_;
+        if (!queued(cudaEventSynchronize(up_done_[part]), "expert upload buffer")) return false;
+        std::vector<core::CopyCrew::Piece> pieces;
+        for (size_t k = 0; k < experts.size(); ++k)
+            pieces.push_back({host + k * stream_blob_, expert_blob(li, experts[k]), blob_bytes});
+        crew_.copy(pieces);
+        if (!queued(cudaMemcpyAsync(stream_place(part, 0), host, experts.size() * stream_blob_, cudaMemcpyHostToDevice, up_stream_),
+                    "expert upload"))
+            return false;
+    }
+    const uint64_t tail = prompt_products_ ? expert_tail(li) : 0;
+    for (size_t k = 0; tail > 0 && k < experts.size(); ++k)
+        if (!queued(cudaMemsetAsync(stream_place(part, k) + blob_bytes, 0, tail, up_stream_), "expert tail")) return false;
+    return queued(cudaEventRecord(up_done_[part], up_stream_), "expert upload event");
+}
+
+/// A long chunk routes to nearly every expert: those a layer has off the card start up while its other stages run.
+bool OldGpuQwen4Runtime::read_ahead(int64_t li) {
+    ahead_layer_ = -1;
+    if (h_stream_buf_ != nullptr) return true;   // the host copies would hold up the stages they are to run beside
+    for (std::vector<int32_t>& a : ahead_) a.clear();
+    size_t n = 0;
+    for (int32_t e = 0; e < static_cast<int32_t>(gm_.n_expert) && n < kStreamParts * kStreamBlobs; ++e)
+        if (!on_card(li, e)) ahead_[n++ / kStreamBlobs].push_back(e);
+    for (size_t p = 0; p < kStreamParts && !ahead_[p].empty(); ++p)
+        if (!upload_part(li, ahead_[p], p)) return false;
+    if (n > 0) ahead_layer_ = li;
+    return true;
 }
 
 /// Runs the resident experts, then with `stream_misses` the others in batches of kStreamBlobs, and names each routed
@@ -2577,15 +2647,26 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
             int span = 0, n_spans = 0, bounds = 0, max_rows = 0;   // of a prompt product
         };
         std::vector<Call> calls;
-        std::vector<int32_t> experts;   // to upload, in buffer order
+        std::vector<int32_t> experts, places;   // the places in the batch's part of the upload buffer
     };
-    std::vector<Batch> batches(1);
+    // batch 0 is on the card, batch b > 0 in part (b - 1) % kStreamParts
+    const bool ahead = std::exchange(ahead_layer_, -1) == li && stream_misses;
+    const size_t first_upload = ahead ? 1 + kStreamParts : 1;
+    std::vector<Batch> batches(first_upload);
+    std::vector<int32_t> sent(ahead ? by_expert.size() : 0, -1);
+    for (int32_t p = 0; ahead && p < kStreamParts; ++p)
+        for (size_t k = 0; k < ahead_[p].size(); ++k) sent[static_cast<size_t>(ahead_[p][k])] = p * kStreamBlobs + static_cast<int32_t>(k);
     for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e) {
         if (by_expert[static_cast<size_t>(e)].empty()) continue;
         if (on_card(li, e)) {
             batches[0].experts.push_back(e);
+        } else if (ahead && sent[static_cast<size_t>(e)] >= 0) {
+            Batch& t = batches[static_cast<size_t>(1 + sent[static_cast<size_t>(e)] / kStreamBlobs)];
+            t.experts.push_back(e);
+            t.places.push_back(sent[static_cast<size_t>(e)] % kStreamBlobs);
         } else if (stream_misses) {
-            if (batches.size() == 1 || batches.back().experts.size() == kStreamBlobs) batches.emplace_back();
+            if (batches.size() == first_upload || batches.back().experts.size() == kStreamBlobs) batches.emplace_back();
+            batches.back().places.push_back(static_cast<int32_t>(batches.back().experts.size()));
             batches.back().experts.push_back(e);
         }
     }
@@ -2596,8 +2677,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
     for (size_t b = 0; b < batches.size(); ++b) {
         Batch& t = batches[b];
         const auto blob_of = [&](size_t k) {
-            return b == 0 ? tier_.device_slot(heat_.slot_of(li, t.experts[k]))
-                          : d_stream_buf_ + ((b & 1) * kStreamBlobs + k) * stream_blob_;
+            return b == 0 ? tier_.device_slot(heat_.slot_of(li, t.experts[k])) : stream_place((b - 1) % kStreamParts, t.places[k]);
         };
         for (size_t k = 0; prompt && k < t.experts.size(); ++k) {
             const uint8_t* blob = blob_of(k);
@@ -2669,38 +2749,10 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
     for (size_t b = 0; b < batches.size(); ++b) {
         const Batch& t = batches[b];
         if (t.calls.empty()) continue;
-        const size_t half = b & 1;
+        const size_t part = b > 0 ? (b - 1) % kStreamParts : 0;
         if (b > 0) {
-            const size_t at = half * kStreamBlobs * stream_blob_;
-            if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[half], 0), "expert stream wait")) return false;
-            if (h_stream_buf_ == nullptr) {
-                std::vector<void*> to;
-                std::vector<const void*> from;
-                for (size_t k = 0; k < t.experts.size(); ++k) {
-                    to.push_back(d_stream_buf_ + at + k * stream_blob_);
-                    from.push_back(expert_blob(li, t.experts[k]));
-                }
-                if (!core::memcpy_batch_async(to, from, std::vector<size_t>(to.size(), blob_bytes), up_stream_))
-                    for (size_t k = 0; k < to.size(); ++k)
-                        if (!queued(cudaMemcpyAsync(to[k], from[k], blob_bytes, cudaMemcpyHostToDevice, up_stream_), "expert upload"))
-                            return false;
-            } else {
-                if (!queued(cudaEventSynchronize(up_done_[half]), "expert upload buffer")) return false;
-                std::vector<core::CopyCrew::Piece> pieces;
-                for (size_t k = 0; k < t.experts.size(); ++k)
-                    pieces.push_back({h_stream_buf_ + at + k * stream_blob_, expert_blob(li, t.experts[k]), blob_bytes});
-                crew_.copy(pieces);
-                if (!queued(cudaMemcpyAsync(d_stream_buf_ + at, h_stream_buf_ + at, t.experts.size() * stream_blob_,
-                                            cudaMemcpyHostToDevice, up_stream_), "expert upload"))
-                    return false;
-            }
-            const uint64_t tail = expert_tail(li);
-            for (size_t k = 0; prompt && tail > 0 && k < t.experts.size(); ++k)
-                if (!queued(cudaMemsetAsync(d_stream_buf_ + at + k * stream_blob_ + blob_bytes, 0, tail, up_stream_), "expert tail"))
-                    return false;
-            if (!queued(cudaEventRecord(up_done_[half], up_stream_), "expert upload event") ||
-                !queued(cudaStreamWaitEvent(stream_, up_done_[half], 0), "expert upload wait"))
-                return false;
+            if (b >= first_upload && !upload_part(li, t.experts, part)) return false;
+            if (!queued(cudaStreamWaitEvent(stream_, up_done_[part], 0), "expert upload wait")) return false;
         }
         for (const Batch::Call& c : t.calls) {
             if (prompt) {
@@ -2730,15 +2782,15 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
             if (!check_result(ext_.routed_experts(device_, rp, ra), "routed_experts")) return false;
         }
         if (b == 0) continue;
-        // an uploaded expert hot enough for the tier moves there from the buffer
+        // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
             const int32_t slot = heat_.take(li, t.experts[k]);
             if (slot != core::ExpertHeat::kNone &&
-                !copy_dev_to_dev_async(tier_.device_slot(slot), d_stream_buf_ + (half * kStreamBlobs + k) * stream_blob_,
-                                       blob_bytes, "expert admission"))
+                !copy_dev_to_dev_async(tier_.device_slot(slot), stream_place(part, t.places[k]),
+                                       blob_bytes + expert_tail(li), "expert admission"))
                 return false;
         }
-        if (!queued(cudaEventRecord(use_done_[half], stream_), "expert use event")) return false;
+        if (!queued(cudaEventRecord(use_done_[part], stream_), "expert use event")) return false;
     }
     return true;
 }

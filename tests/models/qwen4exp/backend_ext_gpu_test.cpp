@@ -422,6 +422,11 @@ void test_ple() {
     for (int r = 0; r < rows; ++r) call(r, 1);
     same("ple R", fetch(dR, R.size()), gR);
     same("ple history", fetch(dh, h0.size()), gh);
+    put(dR, R);
+    put(dh, h0);
+    for (const auto& [r0, n] : {std::pair{0, 7}, std::pair{7, 3}}) call(r0, n);   // fewer rows than the history holds
+    same("ple R", fetch(dR, R.size()), gR);
+    same("ple history", fetch(dh, h0.size()), gh);
     free_all();
 }
 
