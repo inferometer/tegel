@@ -1,0 +1,374 @@
+// src/models/qwen4exp/backend_ext_row.cuh - the dot product of one weight row with one activation row.
+//
+// The 32 lanes of backend/common/expert_math.hpp are held four to a thread: eight threads own a row, a warp four rows.
+// A thread reads its four neighbours in one access and issues the reads of kSpan elements before it waits for the
+// first.  Weight rounding, lane order and reduction order are those of the contract, so the bits are too.
+#pragma once
+
+#include "backend/common/lowbit_decode.hpp"
+#include "models/qwen4exp/backend_ext_math.cuh"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::models::qwen4exp::backend_ext::cuda::row {
+
+using backend::QuantFormat;
+
+constexpr int kRowThreads = 8;   ///< threads of a row
+constexpr int kSpan = 256;       ///< elements read ahead
+
+#define ROW_FN __device__ __forceinline__
+
+ROW_FN uint32_t u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }   ///< a word on a 2-byte boundary
+ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
+ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
+ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
+ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
+/// The nearest BF16 value, ties to even.
+ROW_FN float to_bf16(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+template <bool Round>
+ROW_FN float stored(float v) { return Round ? to_bf16(v) : v; }
+
+/// Thread t's view of G groups of 32 elements: `read` issues the reads, `at(g, v)` gives elements 32 g + 4 t + {0..3}.
+template <QuantFormat F, int G, bool Round = false>
+struct Span;
+
+template <int G>
+struct Span<QuantFormat::F32, G> {
+    static constexpr int kBytes = 128 * G;
+    float4 w[G];
+    ROW_FN void read(const uint8_t* p, int t) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) w[g] = reinterpret_cast<const float4*>(p)[8 * g + t];
+    }
+    ROW_FN void at(int g, float (&v)[4]) const { v[0] = w[g].x, v[1] = w[g].y, v[2] = w[g].z, v[3] = w[g].w; }
+};
+
+template <int G, bool Bf>
+struct SpanHalf {
+    static constexpr int kBytes = 64 * G;
+    uint2 w[G];
+    ROW_FN void read(const uint8_t* p, int t) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) w[g] = reinterpret_cast<const uint2*>(p)[8 * g + t];
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        if constexpr (Bf) {
+            v[0] = __uint_as_float(w[g].x << 16), v[1] = __uint_as_float(w[g].x & 0xffff0000u);
+            v[2] = __uint_as_float(w[g].y << 16), v[3] = __uint_as_float(w[g].y & 0xffff0000u);
+        } else {
+            v[0] = half(w[g].x), v[1] = half(w[g].x >> 16), v[2] = half(w[g].y), v[3] = half(w[g].y >> 16);
+        }
+    }
+};
+template <int G> struct Span<QuantFormat::BF16, G> : SpanHalf<G, true> {};
+template <int G> struct Span<QuantFormat::F16, G> : SpanHalf<G, false> {};
+
+template <int G, bool Round>
+struct Span<QuantFormat::Q8_0, G, Round> {
+    static constexpr int kBytes = 34 * G;
+    uint32_t d[G], q[G];
+    ROW_FN void read(const uint8_t* p, int t) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) d[g] = u16(p + 34 * g), q[g] = u32_2(p + 34 * g + 2 + 4 * t);
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const float s = half(d[g]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = stored<Round>(s * byte_s(q[g], i));
+    }
+};
+
+/// Q4_K, and Q5_K with its plane of fifth bits.
+template <bool Five>
+struct SpanK {
+    static constexpr int kBytes = Five ? 176 : 144;
+    uint4 head;
+    uint32_t c[4], high;
+    ROW_FN void read(const uint8_t* p, int t) {
+        head = *reinterpret_cast<const uint4*>(p);
+        high = Five ? u32(p + 16 + 4 * t) : 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) c[i] = u32(p + (Five ? 48 : 16) + 32 * i + 4 * t);
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const float d = half(head.x), m = half(head.x >> 16);
+        const int s4 = 8 * (g & 3);
+        uint32_t sc, mn;
+        if (g < 4) {
+            sc = (head.y >> s4) & 63u, mn = (head.z >> s4) & 63u;
+        } else {
+            sc = ((head.w >> s4) & 15u) | (((head.y >> (s4 + 6)) & 3u) << 4);
+            mn = ((head.w >> (s4 + 4)) & 15u) | (((head.z >> (s4 + 6)) & 3u) << 4);
+        }
+        const float scale = d * static_cast<float>(sc), minv = m * static_cast<float>(mn);
+        uint32_t q = (c[g >> 1] >> (4 * (g & 1))) & 0x0f0f0f0fu;
+        if constexpr (Five) q |= g < 4 ? (high << (4 - g)) & 0x10101010u : (high >> (g - 4)) & 0x10101010u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = fmaf(scale, byte_u(q, i), -minv);
+    }
+};
+template <> struct Span<QuantFormat::Q4_K, 8> : SpanK<false> {};
+template <> struct Span<QuantFormat::Q5_K, 8> : SpanK<true> {};
+
+template <bool Round>
+struct Span<QuantFormat::Q6_K, 8, Round> {
+    static constexpr int kBytes = 210;
+    uint32_t low[4], top[2], sc[4], d;
+    int side;
+    ROW_FN void read(const uint8_t* p, int t) {
+        side = (t >> 2) * 8;
+        d = u16(p + 208);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) low[i] = u32_2(p + 32 * i + 4 * t), sc[i] = u32_2(p + 192 + 4 * i);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) top[i] = u32_2(p + 128 + 32 * i + 4 * t);
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const int h = g >> 2, i = g & 3;
+        const uint32_t q = ((low[2 * h + (i & 1)] >> (i < 2 ? 0 : 4)) & 0x0f0f0f0fu) | (((top[h] >> (2 * i)) & 0x03030303u) << 4);
+        const float s = half(d) * static_cast<float>(static_cast<int8_t>(sc[g >> 1] >> (16 * (g & 1) + side)));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = stored<Round>(s * (byte_u(q, k) - 32.0f));
+    }
+};
+
+/// The four signed levels of four 4-bit codes, one code a byte.
+ROW_FN uint32_t iq4_levels(uint32_t c) {
+    uint32_t sel = (c | (c >> 4)) & 0x00ff00ffu;
+    sel = (sel | (sel >> 8)) & 0x7777u;
+    const uint32_t up = ((c >> 3) & 0x01010101u) * 255u;
+    return (__byte_perm(0xBFAD9881u, 0xF6EADDCFu, sel) & ~up) | (__byte_perm(0x26190D01u, 0x71594535u, sel) & up);
+}
+
+template <>
+struct Span<QuantFormat::IQ4_XS, 8> {
+    static constexpr int kBytes = 136;
+    uint2 head;
+    uint32_t c[8];
+    int shift;
+    ROW_FN void read(const uint8_t* p, int t) {
+        head = *reinterpret_cast<const uint2*>(p);
+        shift = t < 4 ? 0 : 4;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) c[g] = u32(p + 8 + 16 * g + 4 * (t & 3));
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const int ls = static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32;
+        const float s = half(head.x) * static_cast<float>(ls);
+        const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = s * byte_s(q, i);
+    }
+};
+
+template <int G>
+struct Span<QuantFormat::IQ4_NL, G> {
+    static constexpr int kBytes = 18 * G;
+    uint32_t d[G], c[G];
+    int shift;
+    ROW_FN void read(const uint8_t* p, int t) {
+        shift = t < 4 ? 0 : 4;
+#pragma unroll
+        for (int g = 0; g < G; ++g) d[g] = u16(p + 18 * g), c[g] = u32_2(p + 18 * g + 2 + 4 * (t & 3));
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const float s = half(d[g]);
+        const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = s * byte_s(q, i);
+    }
+};
+
+template <int G>
+struct Span<QuantFormat::Q2_0, G> {
+    static constexpr int kBytes = 9 * G;
+    uint32_t d[G / 2], c[G];
+    ROW_FN void read(const uint8_t* p, int t) {
+#pragma unroll
+        for (int i = 0; i < G / 2; ++i) d[i] = u16(p + 18 * i);
+#pragma unroll
+        for (int g = 0; g < G; ++g) c[g] = p[18 * (g >> 1) + 2 + 8 * (g & 1) + t];
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const float s = half(d[g >> 1]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = static_cast<float>(static_cast<int>((c[g] >> (2 * i)) & 3u) - 1) * s;
+    }
+};
+
+/// What the grid formats share: thread t is half t & 1 of 8-element group t >> 1 in every sub-block.  The sign flip and
+/// the products round as decode_elem's.
+struct SpanGrid {
+    /// The nibble of signs of half `h` coded by 7 bits, the eighth being their parity.
+    ROW_FN static uint32_t parity_signs(uint32_t s7, int h) {
+        s7 &= 127u;
+        return ((s7 | ((__popc(s7) & 1u) << 7)) >> (4 * h)) & 15u;
+    }
+    template <typename T>
+    ROW_FN static uint32_t half_entry(const T& entry, int h) { return reinterpret_cast<const uint32_t*>(&entry)[h]; }
+    ROW_FN static void values(float scale, uint32_t entry, uint32_t signs, float (&v)[4]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            v[i] = __uint_as_float(__float_as_uint(scale * byte_u(entry, i)) ^ (((signs >> i) & 1u) << 31));
+    }
+};
+
+template <>
+struct Span<QuantFormat::IQ2_XXS, 8> : SpanGrid {
+    static constexpr int kBytes = 66;
+    uint32_t d, aux[8], e[8];
+    int l, h;
+    ROW_FN void read(const uint8_t* p, int t) {
+        l = t >> 1, h = t & 1, d = u16(p);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) aux[g] = u32_2(p + 6 + 8 * g), e[g] = half_entry(iq2xxs_grid[p[2 + 8 * g + l]], h);
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        values(half(d) * (0.5f + static_cast<float>(aux[g] >> 28)) * 0.25f, e[g], parity_signs(aux[g] >> (7 * l), h), v);
+    }
+};
+
+template <>
+struct Span<QuantFormat::IQ2_XS, 8> : SpanGrid {
+    static constexpr int kBytes = 74;
+    uint32_t d, q[8], e[8], sc[8];
+    int l, h;
+    ROW_FN void read(const uint8_t* p, int t) {
+        l = t >> 1, h = t & 1, d = u16(p);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            q[g] = u16(p + 2 + 8 * g + 2 * l), sc[g] = p[66 + g];
+            e[g] = half_entry(iq2xs_grid[q[g] & 511u], h);
+        }
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const uint32_t s = (sc[g] >> (l < 2 ? 0 : 4)) & 15u;
+        values(half(d) * (0.5f + static_cast<float>(s)) * 0.25f, e[g], parity_signs(q[g] >> 9, h), v);
+    }
+};
+
+template <>
+struct Span<QuantFormat::IQ2_S, 8> : SpanGrid {
+    static constexpr int kBytes = 82;
+    uint32_t d, e[8], sc[8], sign[8];
+    int l, h;
+    ROW_FN void read(const uint8_t* p, int t) {
+        l = t >> 1, h = t & 1, d = u16(p);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t q = p[2 + 4 * g + l] | ((static_cast<uint32_t>(p[66 + g]) << (8 - 2 * l)) & 0x300u);
+            sc[g] = p[74 + g], sign[g] = p[34 + 4 * g + l];
+            e[g] = half_entry(iq2s_grid[q], h);
+        }
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const uint32_t s = (sc[g] >> (l < 2 ? 0 : 4)) & 15u;
+        values(half(d) * (0.5f + static_cast<float>(s)) * 0.25f, e[g], sign[g] >> (4 * h), v);
+    }
+};
+
+template <>
+struct Span<QuantFormat::IQ3_XXS, 8> : SpanGrid {
+    static constexpr int kBytes = 98;
+    uint32_t d, aux[8], e[8];
+    int l, h;
+    ROW_FN void read(const uint8_t* p, int t) {
+        l = t >> 1, h = t & 1, d = u16(p);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) aux[g] = u32_2(p + 66 + 4 * g), e[g] = iq3xxs_grid[p[2 + 8 * g + t]];
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        values(half(d) * (0.5f + static_cast<float>(aux[g] >> 28)) * 0.5f, e[g], parity_signs(aux[g] >> (7 * l), h), v);
+    }
+};
+
+template <>
+struct Span<QuantFormat::IQ3_S, 8> : SpanGrid {
+    static constexpr int kBytes = 110;
+    uint32_t d, e[8], sc[4], sign[8];
+    int h;
+    ROW_FN void read(const uint8_t* p, int t) {
+        const int l = t >> 1;
+        h = t & 1, d = u16(p);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sc[i] = p[106 + i];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t q = p[2 + 8 * g + t] | ((static_cast<uint32_t>(p[66 + g]) << (8 - t)) & 256u);
+            sign[g] = p[74 + 4 * g + l];
+            e[g] = iq3s_grid[q];
+        }
+    }
+    ROW_FN void at(int g, float (&v)[4]) const {
+        const uint32_t s = (sc[g >> 1] >> (4 * (g & 1))) & 15u;
+        values(half(d) * static_cast<float>(1 + 2 * s), e[g], sign[g] >> (4 * h), v);
+    }
+};
+
+template <typename S, int G>
+ROW_FN void accumulate(const uint8_t* w, const float* x, int t, float (&a)[4]) {
+    S s;
+    float4 xk[G];
+    s.read(w, t);
+#pragma unroll
+    for (int g = 0; g < G; ++g) xk[g] = reinterpret_cast<const float4*>(x)[8 * g + t];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        float v[4];
+        s.at(g, v);
+        a[0] = fmaf(v[0], xk[g].x, a[0]);
+        a[1] = fmaf(v[1], xk[g].y, a[1]);
+        a[2] = fmaf(v[2], xk[g].z, a[2]);
+        a[3] = fmaf(v[3], xk[g].w, a[3]);
+    }
+}
+
+/// w . x over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.  Every
+/// thread of the warp calls it; the groups may differ in w and x.
+template <QuantFormat F, bool Round = false>
+ROW_FN float dot(const uint8_t* w, const float* x, int cols) {
+    const int t = threadIdx.x & (kRowThreads - 1);
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    using S = Span<F, 8, Round>;
+    for (; cols >= kSpan; cols -= kSpan, w += S::kBytes, x += kSpan) accumulate<S, 8>(w, x, t, a);
+    if constexpr (math::block_elems(F) < kSpan) {
+        constexpr int G = math::block_elems(F) <= 32 ? 1 : static_cast<int>(math::block_elems(F) / 32);
+        using T = Span<F, G, Round>;
+        for (; cols > 0; cols -= 32 * G, w += T::kBytes, x += 32 * G) accumulate<T, G>(w, x, t, a);
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] += __shfl_down_sync(0xFFFFFFFFu, a[i], off);
+    a[0] += a[2], a[1] += a[3];
+    return a[0] + a[1];
+}
+
+/// The same dot product with one lane to a thread, on thread 0 of the warp: for the formats without blocks of their own
+/// and few, long rows, where the lanes' chains and not the memory set the time.
+template <QuantFormat F>
+ROW_FN float dot_lanes(const uint8_t* w, const float* x, int cols) {
+    constexpr int G = kSpan / 32;
+    float a = 0.0f;
+    int i = threadIdx.x & 31;
+    for (; i + kSpan <= cols + 31; i += kSpan) {
+        float v[G], y[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) v[g] = math::load_elem(w, F, i + 32 * g), y[g] = x[i + 32 * g];
+#pragma unroll
+        for (int g = 0; g < G; ++g) a = fmaf(v[g], y[g], a);
+    }
+    for (; i < cols; i += 32) a = fmaf(math::load_elem(w, F, i), x[i], a);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+    return a;
+}
+
+}  // namespace basalt::models::qwen4exp::backend_ext::cuda::row

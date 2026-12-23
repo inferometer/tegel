@@ -24,6 +24,7 @@ if(BASALT_MODEL_QWEN4EXP)
 if(BASALT_INFERRUM_OLDGPU)
   add_library(model_qwen4exp_oldgpu_ext STATIC src/models/qwen4exp/backend_ext_kernels.cu
     src/models/qwen4exp/backend_ext_gemm.cu
+    src/models/qwen4exp/backend_ext_row.cu
     src/models/qwen4exp/backend_ext_qsa.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON

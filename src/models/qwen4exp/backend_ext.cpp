@@ -84,6 +84,9 @@ const char* op_name(OpBit bit) {
         case OpBit::SharedExpertGated: return "shared_expert_gated";
         case OpBit::RoutedExperts: return "routed_experts";
         case OpBit::RoutedSum: return "routed_sum";
+        case OpBit::RowProducts: return "row_products";
+        case OpBit::RowHcOpen: return "row_hc_open";
+        case OpBit::RowGdn: return "row_gdn";
     }
     return nullptr;
 }
@@ -123,6 +126,9 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->shared_expert_gated != nullptr) mask |= op_bit(OpBit::SharedExpertGated);
     if (ops->routed_experts != nullptr) mask |= op_bit(OpBit::RoutedExperts);
     if (ops->routed_sum != nullptr) mask |= op_bit(OpBit::RoutedSum);
+    if (ops->row_products != nullptr) mask |= op_bit(OpBit::RowProducts);
+    if (ops->row_hc_open != nullptr) mask |= op_bit(OpBit::RowHcOpen);
+    if (ops->row_gdn != nullptr) mask |= op_bit(OpBit::RowGdn);
     return mask;
 }
 
