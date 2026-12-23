@@ -157,6 +157,7 @@ threads and stays the same when the comparison parks some of them.
 | `ppl=K`, `ppl_t=T` | request keys | | Wikitext KLD gate: score chunk K; window width T. |
 | `ppl_score`, `ppl_force` | request keys | `1`, `0` | Timing modes on a `ppl=` request. `ppl_score=0` forces the same tokens through the same windows without scoring or writing rows, so a run's cost can be read apart from its scoring. `ppl_force=1` drafts and sizes windows as decoding does and judges the drafts against the chunk's tokens, so every drafting rule writes the same text and the runs are comparable by speed alone; the rows are not scored, and relaxed drafting and grammar enforcement are off for the replay. |
 | `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
+| `score_prompt=1` | request key | `0` | On a `score=` request: read the ids as a prompt and score the rows as that read computes them, instead of through decode windows. Needs `--prompt-cache 0` and a model whose prompt read hands out logits. |
 
 To inspect the engine command before a run, use `bin/basalt-bench --config basalt_config.json --print-command`.
 

@@ -342,6 +342,12 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
             const int slot = slots[t];
             float* dst = ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) +
                          static_cast<size_t>(task.r0);
+            const float cap = ctx.plan->relu2_cap;
+            if (ctx.activation == ActivationKind::ReLU2 && cap > 0.0f) {
+                if (cpu_expert_avx2_available()) cpu_expert_relu2_capped_avx2(dst, cap, len);
+                else for (int j = 0; j < len; ++j) dst[j] = expert_math::relu2_capped(dst[j], cap);
+                continue;
+            }
             for (int j = 0; j < len; ++j) dst[j] = cpu_detail::activation_ungated(ctx.activation, dst[j]);
         }
         return;

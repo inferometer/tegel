@@ -1,0 +1,374 @@
+// src/backend/common/mx_gemm.cu - see mx_gemm.hpp.
+#include "backend/common/mx_gemm.hpp"
+
+#include "backend/common/expert_math.hpp"
+
+#include <cuda_fp16.h>
+
+#include <algorithm>
+
+namespace basalt::backend::mx {
+namespace {
+
+bool launched(const char* what, std::string& err) {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return true;
+    err = std::string(what) + ": " + cudaGetErrorString(e);
+    return false;
+}
+
+__device__ __forceinline__ float lane_sum(float a) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+    return a;
+}
+
+/// 2^(e - 127) of a UE8M0 scale.
+__device__ __forceinline__ float ue8m0(uint32_t e) { return __uint_as_float(e == 0 ? 0x00400000u : e << 23); }
+
+/// Two E4M3 codes (bits 0-7 and 16-23) as FP16 values scaled by 2^-8, exact.
+__device__ __forceinline__ __half2 e4m3x2(uint32_t c) {
+    const uint32_t h = ((c & 0x00800080u) << 8) | ((c & 0x007f007fu) << 7);
+    return *reinterpret_cast<const __half2*>(&h);
+}
+
+// ---- MXFP8, FP32 ------------------------------------------------------------------------------------------------------
+
+constexpr int kThreads = 256, kWarps = kThreads / 32;
+constexpr int kRowsPerWarp = 4;
+
+/// Lane l reads the four neighbours 4l..4l+3 of every block.
+__global__ void mxfp8_rows_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, const float* __restrict__ x,
+                                  float* __restrict__ out) {
+    constexpr int M = kRowsPerWarp;
+    const int o = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * M, lane = threadIdx.x & 31;
+    if (o >= n_out) return;
+    const size_t rb = static_cast<size_t>(n_in / kMxfp8Values) * kMxfp8Bytes;
+    const uint8_t* row[M];
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) row[m] = w + min(o + m, n_out - 1) * rb, acc[m] = 0.0f;
+    const float4* xr = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.y) * n_in) + lane;
+    for (int b = 0; b < n_in / kMxfp8Values; ++b) {
+        const float4 v = xr[32 * b];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(row[m] + b * kMxfp8Bytes);
+            const uint32_t s = (p[0] >> (8 * (lane >> 3))) & 255u, c = p[1 + lane];
+            const float2 a = __half22float2(e4m3x2((c & 0xffu) | ((c & 0xff00u) << 8)));
+            const float2 d = __half22float2(e4m3x2(((c >> 16) & 0xffu) | ((c >> 8) & 0xff0000u)));
+            const float dot = fmaf(d.y, v.w, fmaf(d.x, v.z, fmaf(a.y, v.y, a.x * v.x)));
+            acc[m] = fmaf(dot, ue8m0(s) * 256.0f, acc[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float a = lane_sum(acc[m]);
+        if (lane == 0 && o + m < n_out) out[static_cast<size_t>(blockIdx.y) * n_out + o + m] = a;
+    }
+}
+
+// ---- MXFP8, FP16 tensor cores -----------------------------------------------------------------------------------------
+
+__global__ void to_half_kernel(const float* __restrict__ x, uint16_t* __restrict__ h, int64_t n) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const __half v = __float2half_rn(x[i]);
+        h[i] = __half_as_ushort(v);
+    }
+}
+
+constexpr int kTileRows = 128, kTileOut = 64, kStep = 32;
+constexpr int kLd = kStep + 8;   ///< a tile row's halves: eight neighbouring rows reach different banks
+
+struct Tile {
+    alignas(16) uint16_t x[kTileRows][kLd];
+    alignas(16) uint16_t w[kTileOut][kLd];
+};
+
+// Without tensor cores these are empty and the kernel over them is never launched.
+__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
+#endif
+}
+
+/// c += A [16][16] B^T [8][16], fragments as mma.m16n8k16 lays them out.
+__device__ __forceinline__ void mma16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+/// A tile of kTileRows rows by kTileOut outputs. The weights are the codes times 2^(scale - top), so one accumulator
+/// takes every block; warp i holds 16 rows against all of the tile's outputs.
+__global__ void __launch_bounds__(kThreads) mxfp8_mma_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, int top,
+                                                             const uint16_t* __restrict__ x, float* __restrict__ out,
+                                                             int rows) {
+    __shared__ Tile tile[2];
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int o0 = blockIdx.x * kTileOut, r0 = blockIdx.y * kTileRows;
+    const size_t rb = static_cast<size_t>(n_in / kMxfp8Values) * kMxfp8Bytes;
+    const int xrow = t >> 1, wrow = t >> 2, part = t & 3;
+    const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<size_t>(min(r0 + xrow, rows - 1)) * n_in) + 2 * (t & 1);
+    const uint8_t* wp = w + min(o0 + wrow, n_out - 1) * rb;
+    const int steps = n_in / kStep;
+
+    uint4 xa, xb;
+    uint32_t c0, c1, s;
+    const auto load = [&](int k) {
+        xa = xp[4 * k], xb = xp[4 * k + 1];
+        const uint8_t* blk = wp + (k >> 2) * kMxfp8Bytes;
+        const uint32_t* codes = reinterpret_cast<const uint32_t*>(blk + 4) + 8 * (k & 3) + 2 * part;
+        c0 = codes[0], c1 = codes[1];
+        s = blk[k & 3];
+    };
+    const auto store = [&](Tile& d) {
+        uint4* xs = reinterpret_cast<uint4*>(d.x[xrow]) + 2 * (t & 1);
+        xs[0] = xa, xs[1] = xb;
+        const int e = static_cast<int>(s) - top + 15;   // 1.75 * 2^15 is the largest weight
+        const __half2 f = __float2half2_rn(e < -24 ? 0.0f : __uint_as_float(static_cast<uint32_t>(e + 127) << 23));
+        __half2* ws = reinterpret_cast<__half2*>(d.w[wrow]) + 4 * part;
+        ws[0] = __hmul2(e4m3x2((c0 & 0xffu) | ((c0 & 0xff00u) << 8)), f);
+        ws[1] = __hmul2(e4m3x2(((c0 >> 16) & 0xffu) | ((c0 >> 8) & 0xff0000u)), f);
+        ws[2] = __hmul2(e4m3x2((c1 & 0xffu) | ((c1 & 0xff00u) << 8)), f);
+        ws[3] = __hmul2(e4m3x2(((c1 >> 16) & 0xffu) | ((c1 >> 8) & 0xff0000u)), f);
+    };
+
+    float acc[kTileOut / 8][4];
+#pragma unroll
+    for (int j = 0; j < kTileOut / 8; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+    load(0);
+    for (int k = 0; k < steps; ++k) {
+        Tile& cur = tile[k & 1];
+        store(cur);
+        if (k + 1 < steps) load(k + 1);
+        __syncthreads();
+        uint32_t a0[4], a1[4];
+        const int g = lane & 7, m = lane >> 3;   // ldmatrix: matrix m, its row g
+        const uint16_t* ar = cur.x[warp * 16 + 8 * (m & 1) + g] + 8 * (m >> 1);
+        ldsm4(a0, ar);
+        ldsm4(a1, ar + 16);
+#pragma unroll
+        for (int j = 0; j < kTileOut / 8; ++j) {
+            uint32_t b[4];
+            ldsm4(b, cur.w[8 * j + g] + 8 * m);
+            mma16(acc[j], a0, b[0], b[1]);
+            mma16(acc[j], a1, b[2], b[3]);
+        }
+    }
+    const float unit = __uint_as_float(static_cast<uint32_t>(top - 127 - 15 + 8 + 127) << 23);
+    const int g = lane >> 2, c = 2 * (lane & 3);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = r0 + warp * 16 + g + 8 * h;
+        if (r >= rows) continue;
+        float* dst = out + static_cast<size_t>(r) * n_out + o0;
+#pragma unroll
+        for (int j = 0; j < kTileOut / 8; ++j) {
+            const int at = 8 * j + c;
+            if (o0 + at < n_out) dst[at] = acc[j][2 * h] * unit;
+            if (o0 + at + 1 < n_out) dst[at + 1] = acc[j][2 * h + 1] * unit;
+        }
+    }
+}
+
+// ---- lanes of 32: BF16 and MXFP4 --------------------------------------------------------------------------------------
+
+/// Element 32 b + lane of a row.
+struct Bf16Lane {
+    static constexpr int kBytes = 64;
+    static __device__ __forceinline__ float at(const uint8_t* block, int lane) {
+        return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(block)[lane]) << 16);
+    }
+};
+struct Mxfp4Lane {
+    static constexpr int kBytes = kMxfp4Bytes;
+    static __device__ __forceinline__ float at(const uint8_t* block, int lane) {
+        const uint32_t e = block[0], b = block[1 + (lane & 15)], c = lane < 16 ? b : b >> 4;
+        // E2M1: below the first exponent the value is that exponent's less one
+        const uint32_t m = c & 7u, low = m < 2u;
+        const float v = __uint_as_float(((low ? m + 2u : m) << 22) + (126u << 23)) - static_cast<float>(low);
+        return __uint_as_float(__float_as_uint(v * ue8m0(e)) ^ ((c & 8u) << 28));
+    }
+};
+
+/// out[j][o + m] = xt[j] . (row o + m of w) in the lane and reduction order of expert_math.hpp.
+template <class L, int J, int M>
+__device__ __forceinline__ void lanes_dot(const uint8_t* w, int n_in, int o, int n_out, const float* const (&xt)[J],
+                                          float* const (&out)[J]) {
+    const int lane = threadIdx.x & 31;
+    const size_t rb = static_cast<size_t>(n_in / 32) * L::kBytes;
+    const uint8_t* row[M];
+    float acc[M][J];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        row[m] = w + min(o + m, n_out - 1) * rb;
+#pragma unroll
+        for (int j = 0; j < J; ++j) acc[m][j] = 0.0f;
+    }
+    for (int b = 0; b < n_in / 32; ++b) {
+        float xk[J];
+#pragma unroll
+        for (int j = 0; j < J; ++j) xk[j] = xt[j][32 * b + lane];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float v = L::at(row[m] + b * L::kBytes, lane);
+#pragma unroll
+            for (int j = 0; j < J; ++j) acc[m][j] = fmaf(v, xk[j], acc[m][j]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const float a = lane_sum(acc[m][j]);
+            if (lane == 0 && o + m < n_out) out[j][o + m] = a;
+        }
+}
+
+template <int J>
+constexpr int kLaneRows = J == 1 ? 2 : 4;
+template <int J>
+unsigned lane_blocks(int n_out) {
+    return static_cast<unsigned>((n_out + kWarps * kLaneRows<J> - 1) / (kWarps * kLaneRows<J>));
+}
+
+template <int J>
+__global__ void bf16_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, const float* __restrict__ x,
+                            float* __restrict__ out) {
+    constexpr int M = kLaneRows<J>;
+    const int o = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * M;
+    if (o >= n_out) return;
+    const float* xt[J];
+    float* ot[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const size_t r = static_cast<size_t>(blockIdx.y) * J + j;
+        xt[j] = x + r * n_in, ot[j] = out + r * n_out;
+    }
+    lanes_dot<Bf16Lane, J, M>(w, n_in, o, n_out, xt, ot);
+}
+
+/// J neighbouring items share a blob. The up product reads x at the item's row and writes h at the item; the down
+/// product reads h at the item and writes out at its dst.
+template <int J, bool Down>
+__global__ void experts_kernel(const Item* __restrict__ items, int first, int n_in, int n_ff, const float* __restrict__ x,
+                               float* __restrict__ out) {
+    constexpr int M = kLaneRows<J>;
+    const int cols = Down ? n_ff : n_in, n_out = Down ? n_in : n_ff;
+    const int o = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * M;
+    if (o >= n_out) return;
+    const int i = first + blockIdx.y * J;
+    const float* xt[J];
+    float* ot[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        xt[j] = x + static_cast<size_t>(Down ? i + j : items[i + j].row) * cols;
+        ot[j] = out + static_cast<size_t>(Down ? items[i + j].dst : i + j) * n_out;
+    }
+    const size_t offset = Down ? static_cast<size_t>(n_ff) * (n_in / kMxfp4Values) * kMxfp4Bytes : 0;
+    lanes_dot<Mxfp4Lane, J, M>(items[i].blob + offset, cols, o, n_out, xt, ot);
+}
+
+__global__ void relu2_kernel(float* h, int64_t n, float cap) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+        h[i] = expert_math::relu2_capped(h[i], cap);
+}
+
+unsigned value_blocks(int64_t n) { return static_cast<unsigned>(std::min<int64_t>((n + kThreads - 1) / kThreads, 65535)); }
+
+template <int J, bool Down>
+void launch_runs(cudaStream_t s, const Item* items, int first, int runs, int n_in, int n_ff, const float* x, float* out) {
+    if (runs > 0)
+        experts_kernel<J, Down><<<dim3(lane_blocks<J>(Down ? n_in : n_ff), static_cast<unsigned>(runs)), kThreads, 0, s>>>(
+            items, first, n_in, n_ff, x, out);
+}
+template <bool Down>
+void launch_product(cudaStream_t s, const Item* items, const Runs& r, int n_in, int n_ff, const float* x, float* out) {
+    int at = 0;
+    launch_runs<8, Down>(s, items, at, r.n8, n_in, n_ff, x, out);
+    launch_runs<4, Down>(s, items, at += 8 * r.n8, r.n4, n_in, n_ff, x, out);
+    launch_runs<2, Down>(s, items, at += 4 * r.n4, r.n2, n_in, n_ff, x, out);
+    launch_runs<1, Down>(s, items, at += 2 * r.n2, r.n1, n_in, n_ff, x, out);
+}
+
+/// Whether the current device has FP16 tensor cores.
+bool tensor_cores() {
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
+}
+
+}  // namespace
+
+bool mxfp8_top(const uint8_t* host, Mxfp8& m) {
+    int lo = 255, hi = 0;
+    const int64_t blocks = static_cast<int64_t>(m.n_out) * (m.n_in / kMxfp8Values);
+    for (int64_t b = 0; b < blocks; ++b) {
+        const uint8_t* p = host + b * kMxfp8Bytes;
+        for (int i = 0; i < 4; ++i) {
+            if (p[i] == 0) {   // the scale of a block of zeros
+                const uint8_t* c = p + 4 + 32 * i;
+                if (std::all_of(c, c + 32, [](uint8_t v) { return (v & 127) == 0; })) continue;
+            }
+            lo = std::min<int>(lo, p[i]), hi = std::max<int>(hi, p[i]);
+        }
+    }
+    m.top = std::max(hi, 8);
+    return hi < 255 && hi - lo <= 22;
+}
+
+bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, std::string& err) {
+    if (rows <= 0) return true;
+    constexpr int per_block = kWarps * kRowsPerWarp;
+    mxfp8_rows_kernel<<<dim3((m.n_out + per_block - 1) / per_block, rows), kThreads, 0, s>>>(m.w, m.n_out, m.n_in, x, out);
+    return launched("mxfp8_rows", err);
+}
+
+bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err) {
+    if (rows <= 0) return true;
+    static const bool cores = tensor_cores();
+    if (!cores) return mxfp8_rows(s, m, x, out, rows, err);
+    const int64_t n = static_cast<int64_t>(rows) * m.n_in;
+    to_half_kernel<<<value_blocks(n), kThreads, 0, s>>>(x, scratch, n);
+    mxfp8_mma_kernel<<<dim3((m.n_out + kTileOut - 1) / kTileOut, (rows + kTileRows - 1) / kTileRows), kThreads, 0, s>>>(
+        m.w, m.n_out, m.n_in, m.top, scratch, out, rows);
+    return launched("mxfp8_batch", err);
+}
+
+bool bf16_rows(cudaStream_t s, const uint16_t* w, int n_out, int n_in, const float* x, float* out, int rows,
+               std::string& err) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(w);
+    const int groups = rows / 8, rest = rows % 8;
+    if (groups > 0) bf16_kernel<8><<<dim3(lane_blocks<8>(n_out), groups), kThreads, 0, s>>>(b, n_out, n_in, x, out);
+    const size_t at = static_cast<size_t>(rows - rest);
+    if (rest > 0)
+        bf16_kernel<1><<<dim3(lane_blocks<1>(n_out), rest), kThreads, 0, s>>>(b, n_out, n_in, x + at * n_in, out + at * n_out);
+    return launched("bf16_rows", err);
+}
+
+bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,
+                   float* h, float* out, std::string& err) {
+    const int n = runs.items();
+    if (n <= 0) return true;
+    launch_product<false>(s, items, runs, n_in, n_ff, x, h);
+    const int64_t values = static_cast<int64_t>(n) * n_ff;
+    relu2_kernel<<<value_blocks(values), kThreads, 0, s>>>(h, values, cap);
+    launch_product<true>(s, items, runs, n_in, n_ff, h, out);
+    return launched("mxfp4_experts", err);
+}
+
+}  // namespace basalt::backend::mx

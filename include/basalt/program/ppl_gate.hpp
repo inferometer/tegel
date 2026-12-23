@@ -9,7 +9,8 @@
 // A request with `score=N` (no base) is its own token stream: ids[0..N] are the prompt, the rest are teacher-forced
 // the same way, and each row from N on (predicting the token after it) goes to --ppl-out: with `score_top=K` (K >= 1)
 // one text line, pos target lp_target lse then K id:lp pairs (the likeliest first, ties to the lower id); with K = 0
-// the whole row binary, the position (int64), the target (int32) and n_vocab float32 log probabilities.
+// the whole row binary, the position (int64), the target (int32) and n_vocab float32 log probabilities. With
+// `score_prompt=1` the stream is read as a prompt instead, and its rows are scored as the read computes them.
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
