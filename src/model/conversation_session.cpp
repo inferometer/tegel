@@ -111,6 +111,10 @@ public:
         c_.restored(pos);
         return {};
     }
+    Result set_history(const int32_t* tokens, int64_t n) override {
+        c_.set_history(tokens, n);
+        return {};
+    }
 
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
     std::vector<CardExperts> experts_by_card() const override { return c_.card_experts(); }

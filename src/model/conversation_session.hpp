@@ -30,6 +30,8 @@ public:
     virtual bool settle() = 0;
     /// The logits after token `row` of the last feed(), whose work has settled.
     virtual bool logits(int row, std::vector<float>& out) = 0;
+    /// The tokens below a position the state is about to be restored at, for a runtime that reads them again.
+    virtual void set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; }
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;

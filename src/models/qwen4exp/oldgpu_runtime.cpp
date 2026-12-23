@@ -300,7 +300,7 @@ bool row_bytes_for_format(QuantFormat fmt, int64_t cols, int64_t& row_bytes, std
 }
 
 // The complete old-GPU Qwen4 runtime for one single-slot session.
-class OldGpuQwen4Runtime final : public Conversation {
+class OldGpuQwen4Runtime final : public model::Conversation {
 public:
     OldGpuQwen4Runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, const Card& card)
@@ -326,7 +326,6 @@ public:
     int run(std::unique_ptr<OldGpuQwen4Runtime> next);
 
     // Conversation
-    int device() const override { return dev_index_; }
     int64_t vocab() const override { return n_vocab_; }
     int64_t max_context() const override { return o_.max_context; }
     int64_t position() const override { return position_; }
@@ -334,7 +333,7 @@ public:
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
-    bool logits(std::vector<float>& out) override;
+    bool logits(int row, std::vector<float>& out) override;
     void set_history(const int32_t* tokens, int64_t n) override { history_tokens_.assign(tokens, tokens + n); }
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { position_ = position; }
@@ -650,7 +649,7 @@ private:
     bool row_products(const backend_ext::RowProduct* p, int n, const char* what);
     static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out,
                                            backend_ext::RowPost post = backend_ext::RowPost::Plain);
-    bool compute_logits_last(int rows, std::vector<float>& logits);
+    bool compute_logits(int row, std::vector<float>& logits);
     bool gather_ple_rows(const std::vector<int32_t>& seq, int rows, int64_t pos0);
     bool fill_and_upload_chunk_meta(int rows, int64_t pos0);
 };
@@ -2155,12 +2154,15 @@ bool OldGpuQwen4Runtime::settle() {
     return false;
 }
 
-bool OldGpuQwen4Runtime::logits(std::vector<float>& out) {
-    if (next_ == nullptr) return compute_logits_last(last_rows_, out);
+bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
+    if (next_ == nullptr) {
+        const core::OnDevice on(dev_index_);
+        return compute_logits(row, out);
+    }
     if (!settle()) return false;
     const core::OnDevice on(next_->dev_index_);
     next_->stage_t0_ = std::chrono::steady_clock::now();
-    if (next_->compute_logits_last(next_->last_rows_, out)) return true;
+    if (next_->compute_logits(row, out)) return true;
     err_ = next_->err_;
     return false;
 }
@@ -2899,14 +2901,14 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     return true;
 }
 
-bool OldGpuQwen4Runtime::compute_logits_last(int rows, std::vector<float>& logits) {
-    if (rows <= 0) {
-        err_ = "internal: no rows for head";
+bool OldGpuQwen4Runtime::compute_logits(int row, std::vector<float>& logits) {
+    if (row < 0 || row >= last_rows_) {
+        err_ = "internal: no such row for the head";
         return false;
     }
     const int64_t D = gm_.hc * gm_.n_embd;
-    float* Rlast = d_R_ + static_cast<size_t>(rows - 1) * static_cast<size_t>(D);
-    if (!row_hc_read(Rlast, out_hc_, d_head_mixed_, nullptr) ||
+    float* R = d_R_ + static_cast<size_t>(row) * static_cast<size_t>(D);
+    if (!row_hc_read(R, out_hc_, d_head_mixed_, nullptr) ||
         !row_products({product(head_plan_.weight, d_head_mixed_, d_logits_)}, "head"))
         return false;
     if (!copy_d2h_sync(h_logits_, d_logits_, static_cast<size_t>(n_vocab_) * sizeof(float), "head logits D2H"))
@@ -2951,6 +2953,7 @@ bool OldGpuQwen4Runtime::reset() {
             return false;
         }
     }
+    const core::OnDevice on(dev_index_);
     core::RunningState s;
     running_state(s);
     for (const core::DeviceRegion& r : s.regions)
@@ -2964,6 +2967,7 @@ bool OldGpuQwen4Runtime::reset() {
 }
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
+    const core::OnDevice on(dev_index_);
     if (n <= kCpuRows && !settle()) return false;
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
@@ -3126,7 +3130,7 @@ int OldGpuQwen4Runtime::generate() {
         }
         p0 += rows;
         if (last) {
-            if (!this->logits(logits)) {
+            if (!this->logits(last_rows_ - 1, logits)) {
                 basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
                 return 1;
             }
@@ -3170,7 +3174,7 @@ int OldGpuQwen4Runtime::generate() {
                                static_cast<long long>(pos), err_.c_str());
             return 1;
         }
-        if (!this->logits(logits)) {
+        if (!this->logits(last_rows_ - 1, logits)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
             return 1;
         }
