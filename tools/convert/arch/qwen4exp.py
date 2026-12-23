@@ -31,6 +31,8 @@ FORM = {
     "indexer.k_norm.weight": "F32", "ple_norm_conv.weight": "F32", "ple_norm_key.weight": "F32",
     "ple_norm_query.weight": "F32", "ssm_a": "F32", "ssm_conv1d.weight": "F32", "ssm_dt.bias": "F32",
     "ssm_norm.weight": "F32",
+    "nextn.enorm.weight": "F32", "nextn.hnorm.weight": "F32", "nextn.hc_head_norm.weight": "F32",
+    "nextn.hc_head_down.weight": "BF16", "nextn.hc_head_up.weight": "BF16",
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
@@ -53,7 +55,10 @@ class Qwen4Exp(Arch):
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack
         keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes.
         A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn)."""
-        kv = self.drop_nextn(model, kv)
+        self.split_merged(model, self.drop_nextn(model, kv))
+
+    @staticmethod
+    def split_merged(model, kv):
         S = int(kv.get("qwen4exp.ssm.state_size", 0))
         k_heads, v_heads = int(kv.get("qwen4exp.ssm.group_count", 0)), int(kv.get("qwen4exp.ssm.time_step_rank", 0))
         lowrank, hc = int(kv.get("qwen4exp.hyper_connection.low_rank", 0)), int(kv.get("qwen4exp.hyper_connection.count", 0))
@@ -81,6 +86,17 @@ class Qwen4Exp(Arch):
                 at += n
         model.where.clear()
         model.where.update(where)
+
+    def mtp_source(self, model, kv):
+        """Leaves the source with its next-n draft layer alone (--mtp-only), its merged weights split; returns the layer's block."""
+        from model_sections import ConvertError
+        block = int(kv.get("qwen4exp.block_count", 0) or 0) - 1
+        if int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0) != 1 or f"blk.{block}.nextn.eh_proj.weight" not in model.where:
+            raise ConvertError("the GGUF does not hold one next-n draft layer as its last block")
+        for name in [n for n in model.where if not n.startswith(f"blk.{block}.")]:
+            del model.where[name]
+        self.split_merged(model, kv)
+        return block
 
     @staticmethod
     def drop_nextn(model, kv):

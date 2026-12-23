@@ -90,6 +90,9 @@ gpu-plan.doc = {binary = "engine", default = "", text = "Print the `--gpu`, `--g
 plan-reclaim-mib.flag = {value = "CARD:MIB,..", type = "custom"}
 plan-reclaim-mib.help = "--gpu-plan: count this much more of each card as free, by --gpu number (like\n0:21504,1:3100): the memory of a running server the planned start replaces"
 plan-reclaim-mib.doc = {binary = "engine", default = "none", text = "With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server)"}
+mtp.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+mtp.help = "draft with the model's own draft layer from FILE, a pack convert.py --mtp-only writes\n(cards the old-GPU runtime serves; elsewhere the model's pack holds the drafter)"
+mtp.doc = {type = "file", default = "none", text = "Qwen4-35B-A3B on the GPUs the old-GPU runtime serves. The model's draft layer as a pack of its own (`convert.py --mtp-only`); its experts and head rows take about 0.65 GB on the card with the output head. Windows hold at most 4 tokens, and drafting pauses where it does not pay."}
 mtp-window.flag = {value = "N", type = "i64", default = 32768, models = ["qwen4exp"]}
 mtp-window.help = "the drafter attends to the last N cells (default {default}; 0 = every cell)"
 mtp-window.doc = {type = "cells", default = "32768 (`0` = all)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells."}

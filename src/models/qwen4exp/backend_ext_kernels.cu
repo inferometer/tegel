@@ -781,7 +781,7 @@ const Ops& portable_ops() {
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
-        &row_products_op, &row_hc_open_op, &row_gdn_op,
+        &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op,
     };
     return ops;
 }

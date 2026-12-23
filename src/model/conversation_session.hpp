@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,23 @@ public:
     virtual bool settle() = 0;
     /// The logits after token `row` of the last feed(), whose work has settled.
     virtual bool logits(int row, std::vector<float>& out) = 0;
+    /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without
+    /// the logits on the host; -1 where it does not.
+    virtual bool likeliest(int row, int32_t& token) { (void) row; token = -1; return true; }
+    /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
+    virtual int window_rows() const { return 1; }
+    /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
+    virtual bool keep(int64_t position) { return position == this->position(); }
+    /// Whether draft() has a drafter behind it.
+    virtual bool drafts() const { return false; }
+    /// Up to `n` tokens expected after `anchor`, the token at position(), each with its estimated chance to be right; `need`
+    /// (made, n) says from the chances so far whether another is worth making. `made` is 0 where the drafter lacks what it
+    /// reads. A draft never changes the output, only how much of a window keep() leaves.
+    virtual bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) {
+        (void) anchor; (void) n; (void) need; (void) ids; (void) chance;
+        made = 0;
+        return true;
+    }
     /// The tokens below a position the state is about to be restored at, for a runtime that reads them again.
     virtual void set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; }
     /// The recurrent state's memory; after it was written over, restored() names its position.

@@ -75,6 +75,24 @@ int main() {
         check((z.take(l, e) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
               "the coldest place large enough gives way");
     }
+    // a chunk's layers in order: only those up to the running one give up places
+    ExpertHeat c;
+    c.open(L, E, S, ranked);
+    for (int l = 0; l < L; ++l) {
+        for (int e = 0; e < E; ++e) c.use(l, e, c.use_weight(0) * (1 + 10 * l + e));
+        std::vector<int32_t> later;
+        for (int i = (l + 1) * E; i < L * E; ++i) later.push_back(c.slot_of(i / E, i % E));
+        double cold = 1e300;
+        for (int i = 0; i < (l + 1) * E; ++i)
+            if (c.slot_of(i / E, i % E) != ExpertHeat::kNone) cold = std::min(cold, c.heat(i / E, i % E));
+        const bool resident = c.slot_of(l, E - 1) != ExpertHeat::kNone;
+        const double mine = c.heat(l, E - 1);
+        check((c.take(l, E - 1, l) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
+              "the coldest of the layers so far gives way");
+        for (int e = 0; e < E - 1; ++e) (void) c.take(l, e, l);
+        for (int i = (l + 1) * E; i < L * E; ++i)
+            check(c.slot_of(i / E, i % E) == later[static_cast<size_t>(i - (l + 1) * E)], "a later layer keeps its places");
+    }
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <queue>
 #include <utility>
 #include <vector>
@@ -33,7 +34,8 @@ public:
         layer_size_ = std::move(layer_size);
         if (layer_size_.empty()) layer_size_.assign(static_cast<size_t>(n_layers), 0);
         size_.assign(static_cast<size_t>(slots), 0);
-        coldest_.assign(static_cast<size_t>(*std::max_element(layer_size_.begin(), layer_size_.end())) + 1, {});
+        sizes_ = static_cast<size_t>(*std::max_element(layer_size_.begin(), layer_size_.end())) + 1;
+        coldest_.assign(static_cast<size_t>(n_layers) * sizes_, {});
         for (size_t i = 0; i < ranked.size(); ++i) {
             const size_t k = key(ranked[i].first, ranked[i].second);
             heat_[k] = 1e-3 * (1.0 - static_cast<double>(i) / static_cast<double>(n));
@@ -41,7 +43,7 @@ public:
             slot_[k] = static_cast<int32_t>(i);
             owner_[i] = k;
             size_[i] = layer_size_[static_cast<size_t>(ranked[i].first)];
-            coldest_[static_cast<size_t>(size_[i])].push({heat_[k], static_cast<int32_t>(i)});
+            places_of(i).push({heat_[k], static_cast<int32_t>(i)});
         }
     }
 
@@ -59,17 +61,20 @@ public:
         weight_ = 1.0;
         for (Places& p : coldest_) p = {};
         for (size_t s = 0; s < owner_.size(); ++s)
-            coldest_[static_cast<size_t>(size_[s])].push({heat_[owner_[s]], static_cast<int32_t>(s)});
+            places_of(s).push({heat_[owner_[s]], static_cast<int32_t>(s)});
     }
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
-    int32_t take(int64_t layer, int64_t expert) {
+    /// `last_layer`: only the layers up to it give up places.  Within a long chunk the later ones have yet to add their
+    /// uses, so their experts look cold just before they are needed.
+    int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max()) {
         const size_t k = key(layer, expert);
         if (owner_.empty() || slot_[k] != kNone) return kNone;
         Places* from = nullptr;
-        for (size_t c = static_cast<size_t>(layer_size_[static_cast<size_t>(layer)]); c < coldest_.size(); ++c) {
+        const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_;
+        for (size_t c = 0; c < end; ++c) {
             Places& p = coldest_[c];
-            if (p.empty()) continue;
+            if (p.empty() || c % sizes_ < static_cast<size_t>(layer_size_[static_cast<size_t>(layer)])) continue;
             // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
             while (p.top().first != heat_[owner_[static_cast<size_t>(p.top().second)]]) {
                 const int32_t s = p.top().second;
@@ -84,7 +89,7 @@ public:
         slot_[owner_[static_cast<size_t>(s)]] = kNone;
         slot_[k] = s;
         owner_[static_cast<size_t>(s)] = k;
-        from->push({heat_[k], s});
+        places_of(static_cast<size_t>(s)).push({heat_[k], s});
         return s;
     }
 
@@ -100,7 +105,11 @@ private:
     using Places = std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>>;
     std::vector<int32_t> layer_size_;   // by layer
     std::vector<int32_t> size_;         // by place
-    std::vector<Places> coldest_;       // by size
+    size_t sizes_ = 1;
+    std::vector<Places> coldest_;       // by the resident's layer, then the place's size
+    Places& places_of(size_t place) {
+        return coldest_[owner_[place] / static_cast<size_t>(n_expert_) * sizes_ + static_cast<size_t>(size_[place])];
+    }
 };
 
 }  // namespace basalt::core
