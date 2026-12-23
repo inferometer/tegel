@@ -203,11 +203,15 @@ struct HcNormKernelArgs {
     const float* inj_prev;
     bool apply;
     float* rs;
+    float* xn;
     int64_t hc, n_embd, D;
     float eps;
 };
 
+/// One block per (row, stream): R takes the pending write, then xn[t][c][d] = R[t][c][d] * norm[c][d] * rs[t][c].  The
+/// block keeps the stream it read, so the residual is read once.
 __global__ void hc_norm_kernel(HcNormKernelArgs a) {
+    extern __shared__ float r[];   // [n_embd]
     const int64_t t = blockIdx.x;
     const int64_t c = blockIdx.y;
     const float gw = a.apply ? 2.0f * math::sigmoid(a.inj_prev[t * a.hc + c] / static_cast<float>(a.hc)) : 0.0f;
@@ -217,22 +221,14 @@ __global__ void hc_norm_kernel(HcNormKernelArgs a) {
     for (int64_t d = threadIdx.x; d < a.n_embd; d += blockDim.x) {
         const float rv = a.apply ? fmaf(bot[d], gw, rt[d]) : rt[d];
         if (a.apply) rt[d] = rv;
+        r[d] = rv;
         part += rv * rv;
     }
     const float ss = block_sum_256(part);
     const float rs = math::rsqrt_f32(ss / static_cast<float>(a.n_embd) + a.eps);
     if (threadIdx.x == 0) a.rs[t * a.hc + c] = rs;
-}
-
-/// xn[t][c][d] = R[t][c][d] * norm[c][d] * rs[t][c].
-__global__ void hc_scale_kernel(MatView norm, const float* R, const float* rs, float* xn, int64_t hc, int64_t n_embd,
-                                int64_t total) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const int64_t D = hc * n_embd;
-    const int64_t t = i / D;
-    const int64_t idx = i - t * D;
-    xn[i] = R[i] * flat_elem(norm, idx) * rs[t * hc + idx / n_embd];
+    float* xn = a.xn + t * a.D + c * a.n_embd;
+    for (int64_t d = threadIdx.x; d < a.n_embd; d += blockDim.x) xn[d] = r[d] * flat_elem(a.norm, c * a.n_embd + d) * rs;
 }
 
 __global__ void hc_lo_kernel(float* lo, float inv_hc, int64_t total) {
@@ -291,19 +287,18 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     const float inv_hc = 1.0f / static_cast<float>(hc);
     float* xn = static_cast<float*>(args.scratch.data);
     float* upv = xn + rows * D;
-    unsigned scale_blocks = 0, lo_blocks = 0, mix_blocks = 0;
-    if (!grid_blocks(rows * D, kThreads, scale_blocks, e, "hc_read scale")) return e;
+    unsigned lo_blocks = 0, mix_blocks = 0;
     if (!grid_blocks(rows * LR, kThreads, lo_blocks, e, "hc_read lo")) return e;
     if (!grid_blocks(rows * N, kThreads, mix_blocks, e, "hc_read mix")) return e;
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, hc, N, D, plan.eps};
-    hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads, 0, stream>>>(na);
-    hc_scale_kernel<<<scale_blocks, kThreads, 0, stream>>>(norm, args.R, args.rs, xn, hc, N, rows * D);
+    HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, hc, N, D, plan.eps};
+    hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads,
+                     static_cast<size_t>(N) * sizeof(float), stream>>>(na);
     if (Result r = launch_check("hc_read norm"); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
     if (has_inject && args.inject_out != nullptr)
-        if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject"); !r.ok()) return r;
+        if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject", &down); !r.ok()) return r;
     hc_lo_kernel<<<lo_blocks, kThreads, 0, stream>>>(args.lo, inv_hc, rows * LR);
     if (Result r = cuda::gemm(stream, up, args.lo, upv, rows, "hc_read up"); !r.ok()) return r;
     hc_mix_kernel<<<mix_blocks, kThreads, 0, stream>>>(xn, upv, args.mixed, hc, N, inv_hc, rows * N);
