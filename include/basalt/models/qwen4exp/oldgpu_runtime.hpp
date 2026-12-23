@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace basalt::core {
 class ModelFile;
@@ -27,10 +28,15 @@ struct Ops;
 
 namespace oldgpu {
 
-/// Runs one text prompt + decode session on one old-GPU card, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
+struct Card {
+    backend::Device* device = nullptr;
+    const backend_ext::Ops* ops = nullptr;
+};
+
+/// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, backend::Device& device, const backend_ext::Ops& ext);
+                       float model_eps, const std::vector<Card>& cards);
 
 }  // namespace oldgpu
 }  // namespace basalt::models::qwen4exp

@@ -35,6 +35,8 @@ public:
     virtual int feed_rows() const = 0;
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
+    /// Waits for prompt tokens still being read behind feed().
+    virtual bool settle() = 0;
     /// The logits after the last token fed.
     virtual bool logits(std::vector<float>& out) = 0;
     /// The tokens below a position the state is about to be restored at.
@@ -43,8 +45,8 @@ public:
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
     virtual model::ModelSession::ExpertCounts expert_counts() const = 0;
-    virtual model::ModelSession::CardExperts card_experts() const = 0;
-    virtual uint64_t kv_bytes() const = 0;
+    virtual std::vector<model::ModelSession::CardExperts> card_experts() const = 0;
+    virtual std::vector<model::ModelSession::CardKv> card_kv() const = 0;
     virtual const std::string& error() const = 0;
 };
 
