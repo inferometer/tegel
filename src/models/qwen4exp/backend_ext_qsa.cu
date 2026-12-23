@@ -196,7 +196,7 @@ struct QsaSelectKernelArgs {
     int64_t cap;
 };
 
-constexpr int64_t kScoreTile = 256;   ///< pooled keys one block scores
+constexpr int64_t kScoreTile = 32;   ///< pooled keys one block scores
 
 __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
     const int64_t row = blockIdx.y;
@@ -461,6 +461,7 @@ template <bool Int8>
 __global__ void qsa_attn_tile_kernel(QsaAttnKernelArgs a) {
     extern __shared__ float smem[];
     constexpr int kTile = static_cast<int>(kQsaAttnTile);
+    constexpr int kAhead = 8;   // pool values of a lane read at once
     float* weight = smem;       // [kTile]
     float* acc = smem + kTile;  // [8][head_dim]
     __shared__ int32_t rows_of[kTile];
@@ -490,8 +491,15 @@ __global__ void qsa_attn_tile_kernel(QsaAttnKernelArgs a) {
         const int32_t prow = rows_of[j];
         float dot = 0.0f;
         if (prow >= 0)
-            for (int d = lane; d < D; d += 32)
-                dot = fmaf(pool_value<Int8>(a.k_pool, a.k_q, a.k_scale, prow, D, d), q[d], dot);
+            for (int d = lane; d < D; d += 32 * kAhead) {
+                float k[kAhead];
+#pragma unroll
+                for (int u = 0; u < kAhead; ++u)
+                    k[u] = d + 32 * u < D ? pool_value<Int8>(a.k_pool, a.k_q, a.k_scale, prow, D, d + 32 * u) : 0.0f;
+#pragma unroll
+                for (int u = 0; u < kAhead; ++u)
+                    if (d + 32 * u < D) dot = fmaf(k[u], q[d + 32 * u], dot);
+            }
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
         if (lane == 0) weight[j] = prow >= 0 ? dot * scale : -INFINITY;
     }
@@ -510,8 +518,15 @@ __global__ void qsa_attn_tile_kernel(QsaAttnKernelArgs a) {
         const int32_t prow = rows_of[j];
         if (prow < 0) continue;
         const float p = weight[j];
-        for (int d = lane; d < D; d += 32)
-            mine[d] = fmaf(p, pool_value<Int8>(a.v_pool, a.v_q, a.v_scale, prow, D, d), mine[d]);
+        for (int d = lane; d < D; d += 32 * kAhead) {
+            float v[kAhead];
+#pragma unroll
+            for (int u = 0; u < kAhead; ++u)
+                v[u] = d + 32 * u < D ? pool_value<Int8>(a.v_pool, a.v_q, a.v_scale, prow, D, d + 32 * u) : 0.0f;
+#pragma unroll
+            for (int u = 0; u < kAhead; ++u)
+                if (d + 32 * u < D) mine[d + 32 * u] = fmaf(p, v[u], mine[d + 32 * u]);
+        }
     }
     __syncthreads();
     float* out = a.tiles + (hr * a.n_tiles + tile) * (D + 2);
