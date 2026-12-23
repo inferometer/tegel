@@ -10,6 +10,7 @@
 #include "backend/common/lowbit_decode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 
@@ -63,31 +64,111 @@ inline void group_i8(__m128i a, __m128i b, __m256 scale, Group& g) {
     g.v[3] = _mm256_mul_ps(i8_ps(_mm_srli_si128(b, 8)), scale);
 }
 
-inline void nibbles(__m128i q, __m128i& lo, __m128i& hi) {
-    const __m128i mask = _mm_set1_epi8(0x0F);
-    lo = _mm_and_si128(q, mask);
-    hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+/// Codebook entries and sign patterns widened to floats, so a decoder reads eight weights with one load.
+struct Tables {
+    alignas(32) float iq2xxs[256][8];
+    alignas(32) float iq2xs[512][8];
+    alignas(16) float iq3xxs[256][4];
+    alignas(16) float iq3s[512][4];
+    alignas(32) uint32_t sign[256][8];        // bit j of the index as the sign bit of lane j
+    alignas(32) uint32_t even_sign[128][8];   // the same for the 7-bit indices of ksigns_iq2xs
+    uint64_t spread1[256], spread2[256];      // the bits (pairs of bits) of the index, one per byte
+
+    template <typename Grid, size_t N, size_t W>
+    static void widen(const Grid (&grid)[N], float (&out)[N][W]) {
+        for (size_t i = 0; i < N; ++i)
+            for (size_t j = 0; j < W; ++j) out[i][j] = static_cast<float>((grid[i] >> (8 * j)) & 0xFFu);
+    }
+    Tables() {
+        widen(iq2xxs_grid, iq2xxs);
+        widen(iq2xs_grid, iq2xs);
+        widen(iq3xxs_grid, iq3xxs);
+        widen(iq3s_grid, iq3s);
+        for (uint32_t i = 0; i < 256; ++i)
+            for (uint32_t j = 0; j < 8; ++j) sign[i][j] = ((i >> j) & 1u) << 31;
+        for (uint32_t i = 0; i < 256; ++i) {
+            spread1[i] = spread2[i] = 0;
+            for (uint32_t j = 0; j < 8; ++j) spread1[i] |= static_cast<uint64_t>((i >> j) & 1u) << (8 * j);
+            for (uint32_t j = 0; j < 4; ++j) spread2[i] |= static_cast<uint64_t>((i >> (2 * j)) & 3u) << (8 * j);
+        }
+        for (uint32_t i = 0; i < 128; ++i) std::memcpy(even_sign[i], sign[ksigns_iq2xs[i]], sizeof even_sign[i]);
+    }
+};
+
+/// Built on first use: this file runs nothing before the engine's CPU check.
+inline const Tables& tables() {
+    static const Tables t;
+    return t;
 }
 
-inline __m128i iq4nl_table() {
-    alignas(16) static const int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                                     1,    13,   25,  38,  53,  69,  89,  113};
-    return _mm_load_si128(reinterpret_cast<const __m128i*>(kValues));
+/// A row `Bytes` long of a table, addressed by index * Bytes.
+template <typename T>
+inline const float* at_byte(const T* table, size_t offset) {
+    return reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(table) + offset);
 }
 
-/// Eight grid magnitudes times `scale`, negated where `signs` has the element's bit.
-inline __m256 grid_ps(__m128i mags, uint8_t signs, __m256 scale) {
-    const __m256i bit = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
-    const __m256i neg = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(signs), bit),
-                                         _mm256_set1_epi32(static_cast<int>(0x80000000u)));
-    const __m256 w = _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mags)));
-    return _mm256_xor_ps(w, _mm256_castsi256_ps(neg));
+/// Sixteen small integers as the upper two bytes of their floats; the lower two are zero up to 8 significant bits.
+struct NibbleFloats {
+    alignas(16) uint8_t b2[16], b3[16];
+    constexpr NibbleFloats(const int (&v)[16]) : b2{}, b3{} {
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(v[i]));
+            b2[i] = static_cast<uint8_t>(u >> 16);
+            b3[i] = static_cast<uint8_t>(u >> 24);
+        }
+    }
+};
+constexpr NibbleFloats kIq4Nl({-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113});
+constexpr NibbleFloats kQ4Signed({-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7});
+constexpr NibbleFloats kQ2Pairs({-1, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0});
+constexpr NibbleFloats kQ4Unsigned({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+
+/// The floats of 32 nibble codes, one per byte in the order the unpacks below undo: four elements at a time,
+/// 0 8 16 24 in the low lane and 4 12 20 28 in the high one.
+inline void nibble_floats(__m256i codes, const NibbleFloats& t, Group& g) {
+    const auto table = [](const uint8_t* p) {
+        return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(p)));
+    };
+    const __m256i b2 = _mm256_shuffle_epi8(table(t.b2), codes), b3 = _mm256_shuffle_epi8(table(t.b3), codes);
+    const __m256i lo = _mm256_unpacklo_epi8(b2, b3), hi = _mm256_unpackhi_epi8(b2, b3), zero = _mm256_setzero_si256();
+    g.v[0] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, lo));
+    g.v[1] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, lo));
+    g.v[2] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, hi));
+    g.v[3] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, hi));
 }
-inline __m128i grid8(uint64_t g) { return _mm_cvtsi64_si128(static_cast<long long>(g)); }
-inline __m128i grid4x2(uint32_t a, uint32_t b) { return grid8(static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << 32)); }
+
+/// The codes of eight bytes that hold four elements each, two bits an element.  The upper two of a byte move down by
+/// four bits; an odd one keeps its place, so it reads as 0, 4, 8 or 12.
+inline __m256i pair_codes(const uint8_t* q) {
+    const __m256i order = _mm256_setr_epi8(0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6,
+                                           1, 1, 1, 1, 3, 3, 3, 3, 5, 5, 5, 5, 7, 7, 7, 7);
+    const __m256i b = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(load8(q)), order);
+    return _mm256_and_si256(_mm256_blend_epi16(b, _mm256_srli_epi16(b, 4), 0xAA), _mm256_set1_epi16(0x0C03));
+}
+
+/// The codes of 16 bytes that hold elements 0..15 in their low nibbles and 16..31 in their high ones.
+inline __m256i nibble_codes(const uint8_t* q) {
+    const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11,
+                                           4, 5, 6, 7, 12, 13, 14, 15, 4, 5, 6, 7, 12, 13, 14, 15);
+    const __m256i b = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load16(q)), order);
+    return _mm256_and_si256(_mm256_blend_epi32(b, _mm256_srli_epi16(b, 4), 0xCC), _mm256_set1_epi8(0x0F));
+}
+
+inline void scale_group(__m256 scale, Group& g) {
+    g.v[0] = _mm256_mul_ps(scale, g.v[0]);
+    g.v[1] = _mm256_mul_ps(scale, g.v[1]);
+    g.v[2] = _mm256_mul_ps(scale, g.v[2]);
+    g.v[3] = _mm256_mul_ps(scale, g.v[3]);
+}
 
 inline uint32_t u32(const uint8_t* p) {
     uint32_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+
+inline uint64_t u64(const uint8_t* p) {
+    uint64_t v;
     std::memcpy(&v, p, sizeof v);
     return v;
 }
@@ -101,14 +182,54 @@ inline void four(F f) {
     f(3);
 }
 
-// One decoder per format: kElems / kBytes of a block, and group(blk, i, g) for its i-th group of 32.
+/// (v >> bit) & (count - 1), times `Bytes`, in one shift and one mask; count and Bytes are powers of two.
+template <int Bytes, int Count>
+inline size_t index_bytes(uint64_t v, int bit) {
+    constexpr int up = std::countr_zero(static_cast<unsigned>(Bytes));
+    const uint64_t at = bit >= up ? v >> (bit - up) : v << (up - bit);
+    return static_cast<size_t>(at & (static_cast<uint64_t>(Count - 1) << up));
+}
+
+/// Eight codebook magnitudes times `scale`, with the signs of a table row.
+inline __m256 signed_grid(const float* mags, const float* signs, __m256 scale) {
+    return _mm256_xor_ps(_mm256_mul_ps(scale, _mm256_load_ps(mags)), _mm256_load_ps(signs));
+}
+inline __m256 signed_grid(const float* mags_lo, const float* mags_hi, const float* signs, __m256 scale) {
+    const __m256 mags = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(mags_lo)), _mm_load_ps(mags_hi), 1);
+    return _mm256_xor_ps(_mm256_mul_ps(scale, mags), _mm256_load_ps(signs));
+}
+
+/// d * (k + 1/2) * unit for the 4-bit k; exact, so the order of the products does not matter.
+struct HalfSteps {
+    float v[16];
+};
+constexpr HalfSteps half_steps(float unit) {
+    HalfSteps h{};
+    for (int k = 0; k < 16; ++k) h.v[k] = (0.5f + static_cast<float>(k)) * unit;
+    return h;
+}
+constexpr HalfSteps kQuarterSteps = half_steps(0.25f), kHalvedSteps = half_steps(0.5f);
+constexpr HalfSteps kDoubledSteps = half_steps(2.0f);
+
+/// A block's fp16 scale in every lane.
+struct BlockScale {
+    __m256 d;
+    BlockScale(const Tables&, const uint8_t* blk) : d(_mm256_set1_ps(half_to_f32(u16(blk)))) {}
+    __m256 step(const HalfSteps& steps, uint32_t k) const { return _mm256_mul_ps(_mm256_broadcast_ss(&steps.v[k]), d); }
+};
+
+inline __m256 bytes_ps(uint64_t v) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(v))));
+}
+
+// One decoder per format: kElems / kBytes of a block, Block (what its groups share) and group(t, k, blk, i, g) for its
+// i-th group of 32.
 struct Q4_0Dec {
     static constexpr int kElems = 32, kBytes = 18;
-    static inline void group(const uint8_t* blk, int, Group& g) {
-        __m128i lo, hi;
-        nibbles(load16(blk + 2), lo, hi);
-        const __m128i eight = _mm_set1_epi8(8);
-        group_i8(_mm_sub_epi8(lo, eight), _mm_sub_epi8(hi, eight), _mm256_set1_ps(half_to_f32(u16(blk))), g);
+    using Block = BlockScale;
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        nibble_floats(nibble_codes(blk + 2), kQ4Signed, g);
+        scale_group(k.d, g);
     }
 };
 
@@ -127,144 +248,153 @@ struct MXFP4Dec {
 
 struct Q8_0Dec {
     static constexpr int kElems = 32, kBytes = 34;
-    static inline void group(const uint8_t* blk, int, Group& g) {
-        group_i8(load16(blk + 2), load16(blk + 18), _mm256_set1_ps(half_to_f32(u16(blk))), g);
+    using Block = BlockScale;
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        group_i8(load16(blk + 2), load16(blk + 18), k.d, g);
     }
 };
 
 struct IQ4_NLDec {
     static constexpr int kElems = 32, kBytes = 18;
-    static inline void group(const uint8_t* blk, int, Group& g) {
-        __m128i lo, hi;
-        nibbles(load16(blk + 2), lo, hi);
-        const __m128i t = iq4nl_table();
-        group_i8(_mm_shuffle_epi8(t, lo), _mm_shuffle_epi8(t, hi), _mm256_set1_ps(half_to_f32(u16(blk))), g);
+    using Block = BlockScale;
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        nibble_floats(nibble_codes(blk + 2), kIq4Nl, g);
+        scale_group(k.d, g);
     }
 };
 
 struct Q2_0Dec {
     static constexpr int kElems = 64, kBytes = 18;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        const __m256 d = _mm256_set1_ps(half_to_f32(u16(blk)));
-        const __m256i shift = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
-        four([&](int k) {
-            const __m256i code = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(u16(blk + 2 + 8 * i + 2 * k)), shift),
-                                                  _mm256_set1_epi32(3));
-            g.v[k] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(code, _mm256_set1_epi32(1))), d);
-        });
+    using Block = BlockScale;
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int i, Group& g) {
+        nibble_floats(pair_codes(blk + 2 + 8 * i), kQ2Pairs, g);
+        scale_group(k.d, g);
     }
 };
 
-// Local, not the shared inline: this file's ISA flags must not reach a function the scalar path links.
-inline void q4k_scale_min(int j, const uint8_t* q, int& sc, int& m) {
-    if (j < 4) {
-        sc = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        sc = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
-        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
-}
-
 struct Q4_KDec {
     static constexpr int kElems = 256, kBytes = 144;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        int sc = 0, m = 0;
-        q4k_scale_min(i, blk + 4, sc, m);
-        const __m256 scale = _mm256_set1_ps(half_to_f32(u16(blk)) * static_cast<float>(sc));
-        const __m256 minv = _mm256_set1_ps(half_to_f32(u16(blk + 2)) * static_cast<float>(m));
+    struct Block {
+        alignas(32) float scale[8], minv[8];
+        Block(const Tables&, const uint8_t* blk) {
+            // Six bits each: the first four in place, the last four from a nibble and the top bits of the first.
+            const uint32_t a = u32(blk + 4), b = u32(blk + 8), c = u32(blk + 12);
+            const auto six = [](uint32_t first, uint32_t nibbles) {
+                const uint32_t last = (nibbles & 0x0F0F0F0Fu) | ((first >> 2) & 0x30303030u);
+                return (first & 0x3F3F3F3Fu) | (static_cast<uint64_t>(last) << 32);
+            };
+            _mm256_store_ps(scale, _mm256_mul_ps(_mm256_set1_ps(half_to_f32(u16(blk))), bytes_ps(six(a, c))));
+            _mm256_store_ps(minv, _mm256_mul_ps(_mm256_set1_ps(half_to_f32(u16(blk + 2))), bytes_ps(six(b, c >> 4))));
+        }
+    };
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const __m256 scale = _mm256_broadcast_ss(&k.scale[i]), minv = _mm256_broadcast_ss(&k.minv[i]);
         const uint8_t* q = blk + 16 + static_cast<size_t>(i >> 1) * 32;
-        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
-        const __m256i nib = _mm256_and_si256((i & 1) ? _mm256_srli_epi16(raw, 4) : raw, _mm256_set1_epi8(0x0F));
-        const __m128i lo = _mm256_castsi256_si128(nib), hi = _mm256_extracti128_si256(nib, 1);
-        const auto w = [&](__m128i b) { return _mm256_fmsub_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b)), minv); };
-        g.v[0] = w(lo);
-        g.v[1] = w(_mm_srli_si128(lo, 8));
-        g.v[2] = w(hi);
-        g.v[3] = w(_mm_srli_si128(hi, 8));
+        __m256i raw = _mm256_permutevar8x32_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)),
+                                                  _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+        if (i & 1) raw = _mm256_srli_epi16(raw, 4);
+        nibble_floats(_mm256_and_si256(raw, _mm256_set1_epi8(0x0F)), kQ4Unsigned, g);
+        four([&](int l) { g.v[l] = _mm256_fmsub_ps(scale, g.v[l], minv); });
     }
 };
 
 struct IQ4_XSDec {
     static constexpr int kElems = 256, kBytes = 136;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        const int ls = ((blk[4 + i / 2] >> (4 * (i % 2))) & 0x0F) | (((u16(blk + 2) >> (2 * i)) & 3) << 4);
-        const __m256 scale = _mm256_set1_ps(half_to_f32(u16(blk)) * static_cast<float>(ls - 32));
-        __m128i lo, hi;
-        nibbles(load16(blk + 8 + static_cast<size_t>(i) * 16), lo, hi);
-        const __m128i t = iq4nl_table();
-        group_i8(_mm_shuffle_epi8(t, lo), _mm_shuffle_epi8(t, hi), scale, g);
+    struct Block {
+        alignas(32) float scale[8];
+        Block(const Tables& t, const uint8_t* blk) {
+            // Six bits each: a nibble below, a pair of bits above.
+            const __m128i b = _mm_cvtsi32_si128(static_cast<int>(u32(blk + 4)));
+            const __m128i nib8 = _mm_unpacklo_epi8(b, _mm_srli_epi16(b, 4));
+            const uint64_t nib = static_cast<uint64_t>(_mm_cvtsi128_si64(nib8)) & 0x0F0F0F0F0F0F0F0Full;
+            const uint64_t top = t.spread2[blk[2]] | (t.spread2[blk[3]] << 32);
+            const __m256 ls = _mm256_sub_ps(bytes_ps(nib | (top << 4)), _mm256_set1_ps(32.0f));
+            _mm256_store_ps(scale, _mm256_mul_ps(_mm256_set1_ps(half_to_f32(u16(blk))), ls));
+        }
+    };
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int i, Group& g) {
+        nibble_floats(nibble_codes(blk + 8 + static_cast<size_t>(i) * 16), kIq4Nl, g);
+        scale_group(_mm256_broadcast_ss(&k.scale[i]), g);
     }
 };
 
 struct IQ2_XXSDec {
     static constexpr int kElems = 256, kBytes = 66;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        const uint8_t* p = blk + 2 + 8 * i;
-        const uint32_t signs = u32(p + 4);
-        const __m256 s = _mm256_set1_ps(half_to_f32(u16(blk)) * (0.5f + static_cast<float>(signs >> 28)) * 0.25f);
+    using Block = BlockScale;
+    static inline void group(const Tables& t, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const uint64_t q = u64(blk + 2 + 8 * i);
+        const __m256 s = k.step(kQuarterSteps, static_cast<uint32_t>(q >> 60));
         four([&](int l) {
-            g.v[l] = grid_ps(grid8(iq2xxs_grid[p[l]]), ksigns_iq2xs[(signs >> (7 * l)) & 127u], s);
+            g.v[l] = signed_grid(at_byte(t.iq2xxs, index_bytes<32, 256>(q, 8 * l)),
+                                 at_byte(t.even_sign, index_bytes<32, 128>(q, 32 + 7 * l)), s);
         });
     }
 };
-
-/// The scales of IQ2_XS and IQ2_S: a low and a high nibble, each for 16 elements.
-inline void iq2_scales(const uint8_t* blk, uint8_t sc, __m256& lo, __m256& hi) {
-    const float d = half_to_f32(u16(blk));
-    lo = _mm256_set1_ps(d * (0.5f + static_cast<float>(sc & 0x0F)) * 0.25f);
-    hi = _mm256_set1_ps(d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f);
-}
 
 struct IQ2_XSDec {
     static constexpr int kElems = 256, kBytes = 74;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        __m256 lo, hi;
-        iq2_scales(blk, blk[66 + i], lo, hi);
+    using Block = BlockScale;
+    static inline void group(const Tables& t, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const uint64_t q = u64(blk + 2 + 8 * i);
+        const uint8_t sc = blk[66 + i];
+        const __m256 lo = k.step(kQuarterSteps, sc & 15u), hi = k.step(kQuarterSteps, sc >> 4);
         four([&](int l) {
-            const uint16_t q = u16(blk + 2 + 8 * i + 2 * l);
-            g.v[l] = grid_ps(grid8(iq2xs_grid[q & 511u]), ksigns_iq2xs[q >> 9], l < 2 ? lo : hi);
+            g.v[l] = signed_grid(at_byte(t.iq2xs, index_bytes<32, 512>(q, 16 * l)),
+                                 at_byte(t.even_sign, index_bytes<32, 128>(q, 16 * l + 9)), l < 2 ? lo : hi);
         });
     }
 };
 
+/// Eight codebook indices of 16 bits: low bytes from `low`, high ones from a spread table.
+inline __m128i wide_indices(__m128i low, const uint64_t& high) {
+    return _mm_unpacklo_epi8(low, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&high)));
+}
+
 struct IQ2_SDec {
     static constexpr int kElems = 256, kBytes = 82;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        __m256 lo, hi;
-        iq2_scales(blk, blk[74 + i], lo, hi);
-        const uint8_t* q = blk + 2 + 4 * i;
-        const uint32_t qh = blk[66 + i];
+    using Block = BlockScale;
+    static inline void group(const Tables& t, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const uint8_t sc = blk[74 + i];
+        const __m256 lo = k.step(kQuarterSteps, sc & 15u), hi = k.step(kQuarterSteps, sc >> 4);
+        const __m128i low = _mm_cvtsi32_si128(static_cast<int>(u32(blk + 2 + 4 * i)));
+        const uint64_t q = static_cast<uint64_t>(_mm_cvtsi128_si64(wide_indices(low, t.spread2[blk[66 + i]])));
+        const uint32_t signs = u32(blk + 34 + 4 * i);
         four([&](int l) {
-            g.v[l] = grid_ps(grid8(iq2s_grid[q[l] | ((qh << (8 - 2 * l)) & 0x300u)]), q[32 + l], l < 2 ? lo : hi);
+            // This codebook is widened as it is read: as floats it would fill the first-level cache.
+            const __m256 mags = bytes_ps(iq2s_grid[index_bytes<1, 1024>(q, 16 * l)]);
+            g.v[l] = _mm256_xor_ps(_mm256_mul_ps(l < 2 ? lo : hi, mags),
+                                   _mm256_load_ps(at_byte(t.sign, index_bytes<32, 256>(signs, 8 * l))));
         });
     }
 };
 
 struct IQ3_XXSDec {
     static constexpr int kElems = 256, kBytes = 98;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        const uint32_t aux = u32(blk + 66 + 4 * i);
-        const __m256 s = _mm256_set1_ps(half_to_f32(u16(blk)) * (0.5f + static_cast<float>(aux >> 28)) * 0.5f);
-        const uint8_t* q = blk + 2 + 8 * i;
+    using Block = BlockScale;
+    static inline void group(const Tables& t, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const uint64_t aux = u32(blk + 66 + 4 * i), q = u64(blk + 2 + 8 * i);
+        const __m256 s = k.step(kHalvedSteps, static_cast<uint32_t>(aux >> 28));
         four([&](int l) {
-            g.v[l] = grid_ps(grid4x2(iq3xxs_grid[q[2 * l]], iq3xxs_grid[q[2 * l + 1]]),
-                             ksigns_iq2xs[(aux >> (7 * l)) & 127u], s);
+            g.v[l] = signed_grid(at_byte(t.iq3xxs, index_bytes<16, 256>(q, 16 * l)),
+                                 at_byte(t.iq3xxs, index_bytes<16, 256>(q, 16 * l + 8)),
+                                 at_byte(t.even_sign, index_bytes<32, 128>(aux, 7 * l)), s);
         });
     }
 };
 
 struct IQ3_SDec {
     static constexpr int kElems = 256, kBytes = 110;
-    static inline void group(const uint8_t* blk, int i, Group& g) {
-        const int sc = (blk[106 + (i >> 1)] >> (4 * (i & 1))) & 0x0F;
-        const __m256 s = _mm256_set1_ps(half_to_f32(u16(blk)) * static_cast<float>(1 + 2 * sc));
-        const uint8_t* q = blk + 2 + 8 * i;
-        const uint32_t qh = blk[66 + i];
+    using Block = BlockScale;
+    static inline void group(const Tables& t, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const __m256 s = k.step(kDoubledSteps, (blk[106 + (i >> 1)] >> (4 * (i & 1))) & 15u);
+        const __m128i idx = wide_indices(load8(blk + 2 + 8 * i), t.spread1[blk[66 + i]]);
+        const uint64_t q[2] = {static_cast<uint64_t>(_mm_cvtsi128_si64(idx)),
+                               static_cast<uint64_t>(_mm_extract_epi64(idx, 1))};
+        const uint32_t signs = u32(blk + 74 + 4 * i);
         four([&](int l) {
-            g.v[l] = grid_ps(grid4x2(iq3s_grid[q[2 * l] | ((qh << (8 - 2 * l)) & 256u)],
-                                     iq3s_grid[q[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u)]),
-                             blk[74 + 4 * i + l], s);
+            g.v[l] = signed_grid(at_byte(t.iq3s, index_bytes<16, 512>(q[l >> 1], 32 * (l & 1))),
+                                 at_byte(t.iq3s, index_bytes<16, 512>(q[l >> 1], 32 * (l & 1) + 16)),
+                                 at_byte(t.sign, index_bytes<32, 256>(signs, 8 * l)), s);
         });
     }
 };
@@ -283,35 +413,51 @@ struct Acc {
     inline float sum() const { return hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3))); }
 };
 
-template <typename Dec, int NT>
-inline void dot_rows(const uint8_t* row, int cols, const float* const* act, float* const* out, int r) {
+/// Dots of R rows with T tokens.  Two accumulator sets at a time keep the additions from waiting on each other.
+template <typename Dec, int R, int T>
+inline void dot_rows(const Tables& t, const uint8_t* row, int64_t row_bytes, int cols, const float* const* act,
+                     float* const* out, int r) {
+    static_assert(R * T <= 2);
     Acc s0, s1;
     const float* x0 = act[0];
-    const float* x1 = act[NT - 1];
+    const float* x1 = act[T - 1];
     constexpr int kGroups = Dec::kElems / 32;
     for (int b = 0; b < cols / Dec::kElems; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * Dec::kBytes;
+        const typename Dec::Block k0(t, blk), k1(t, blk + (R - 1) * row_bytes);
         for (int i = 0; i < kGroups; ++i) {
-            Group g;
-            Dec::group(blk, i, g);
             const size_t at = static_cast<size_t>(b * kGroups + i) * 32;
+            Group g;
+            Dec::group(t, k0, blk, i, g);
             s0.add(g, x0 + at);
-            if constexpr (NT == 2) s1.add(g, x1 + at);
+            if constexpr (T == 2) s1.add(g, x1 + at);
+            if constexpr (R == 2) {
+                Dec::group(t, k1, blk + row_bytes, i, g);
+                s1.add(g, x0 + at);
+            }
         }
     }
     out[0][r] = s0.sum();
-    if constexpr (NT == 2) out[1][r] = s1.sum();
+    if constexpr (T == 2) out[1][r] = s1.sum();
+    if constexpr (R == 2) out[0][r + 1] = s1.sum();
 }
 
-// Token pairs run row-major inside the row loop so one weight row stays hot while its tokens are processed.
+// Token pairs share a decoded row; a lone token takes two rows at a time.
 template <typename Dec>
 bool rows_impl(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt, float* const* out,
                int rows) {
     if (cols % Dec::kElems != 0) return false;
-    for (int r = 0; r < rows; ++r) {
-        const uint8_t* row = w + static_cast<size_t>(r) * static_cast<size_t>(row_bytes);
-        for (int t = 0; t + 1 < nt; t += 2) dot_rows<Dec, 2>(row, cols, act + t, out + t, r);
-        if (nt & 1) dot_rows<Dec, 1>(row, cols, act + (nt - 1), out + (nt - 1), r);
+    const Tables& tab = tables();
+    const auto row = [&](int r) { return w + static_cast<size_t>(r) * static_cast<size_t>(row_bytes); };
+    if (nt > 1)
+        for (int r = 0; r < rows; ++r)
+            for (int t = 0; t + 1 < nt; t += 2)
+                dot_rows<Dec, 1, 2>(tab, row(r), row_bytes, cols, act + t, out + t, r);
+    if (nt & 1) {
+        int r = 0;
+        for (; r + 1 < rows; r += 2)
+            dot_rows<Dec, 2, 1>(tab, row(r), row_bytes, cols, act + (nt - 1), out + (nt - 1), r);
+        if (r < rows) dot_rows<Dec, 1, 1>(tab, row(r), row_bytes, cols, act + (nt - 1), out + (nt - 1), r);
     }
     return true;
 }

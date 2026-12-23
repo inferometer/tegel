@@ -15,7 +15,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -652,28 +654,26 @@ void test_q4_0_64_block_and_multi_row() {
 }
 
 #if defined(__GNUC__) && (defined(__x86_64__))
-constexpr int kAvxCols = 512;
+constexpr int kAvxCols = 2560;
 std::vector<float> avx_rows() {
     std::vector<float> x(static_cast<size_t>(kAvxCols) * 3);
     for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 3000.0f;
     return x;
 }
-void check_avx2_rows(QuantFormat fmt, const std::vector<float>& x) {
-    const int cols = kAvxCols, rows = 5;
-    const std::vector<uint8_t> w = make_weights(fmt, rows, cols);
-    const int64_t rb = common::cpu_detail::format_row_bytes(fmt, cols);
+void check_avx2_rows(QuantFormat fmt, const std::vector<uint8_t>& w, int rows, const std::vector<float>& x) {
+    const int64_t rb = common::cpu_detail::format_row_bytes(fmt, kAvxCols);
     for (int nt = 1; nt <= 3; ++nt) {
         std::vector<float> out(static_cast<size_t>(rows * nt));
         const float* act[3];
         float* dst[3];
         for (int t = 0; t < nt; ++t) {
-            act[t] = x.data() + t * cols;
+            act[t] = x.data() + t * kAvxCols;
             dst[t] = out.data() + t * rows;
         }
-        check(common::cpu_expert_rows_avx2(fmt, w.data(), rb, cols, act, nt, dst, rows), "format has an AVX2 kernel");
+        check(common::cpu_expert_rows_avx2(fmt, w.data(), rb, kAvxCols, act, nt, dst, rows), "format has an AVX2 kernel");
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < rows; ++r) {
-                const float ref = common::cpu_detail::dot_row(fmt, w.data() + r * rb, cols, act[t]);
+                const float ref = common::cpu_detail::dot_row(fmt, w.data() + r * rb, kAvxCols, act[t]);
                 check(std::isfinite(ref) && std::memcmp(&ref, &dst[t][r], 4) == 0,
                       (std::string(quant_format_name(fmt)) + " AVX2 row has the oracle's bits").c_str());
             }
@@ -681,15 +681,25 @@ void check_avx2_rows(QuantFormat fmt, const std::vector<float>& x) {
 }
 #endif
 
-// Every AVX2 row kernel gives the scalar oracle's bits, whatever the number of tokens it serves at once.
+// Every AVX2 row kernel gives the scalar oracle's bits, whatever the number of tokens and rows it serves at once, for
+// random payloads under block scales of either sign, zero and subnormal ones included.
 void test_avx2_rows_have_the_oracle_bits() {
 #if defined(__GNUC__) && (defined(__x86_64__))
     if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    const int rows = 33;
+    const uint16_t scales[] = {0x0C00, 0x8C00, 0x3C01, 0xBFFF, 0x0001, 0x83FF, 0x0000, 0x8000, 0x2ABC};
     const std::vector<float> x = avx_rows();
     const QuantFormat fmts[] = {QuantFormat::Q4_0,    QuantFormat::Q8_0,   QuantFormat::Q2_0,   QuantFormat::Q4_K,
                                 QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
                                 QuantFormat::IQ2_S,   QuantFormat::IQ3_XXS, QuantFormat::IQ3_S};
-    for (const QuantFormat fmt : fmts) check_avx2_rows(fmt, x);
+    for (const QuantFormat fmt : fmts) {
+        std::vector<uint8_t> w = make_weights(fmt, rows, kAvxCols);
+        int elems = 0, bytes = 0;
+        common::cpu_detail::format_geometry(fmt, elems, bytes);
+        for (size_t b = 0; b * static_cast<size_t>(bytes) < w.size(); ++b)   // each row's blocks see every scale
+            put16(w, b * static_cast<size_t>(bytes), scales[(b + b / 7) % std::size(scales)]);
+        check_avx2_rows(fmt, w, rows, x);
+    }
     std::vector<float> g, u, h;
     for (float v = -120.0f; v < 120.0f; v += 0.0173f) g.push_back(v);
     for (const float v : {0.0f, -0.0f, 1e-30f, -1e-30f, 3e4f, -3e4f}) g.push_back(v);
@@ -717,8 +727,62 @@ void test_avx2_rows_have_the_oracle_bits() {
 void test_mxfp4_rows() {
 #if defined(__GNUC__) && (defined(__x86_64__))
     if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
-    check_avx2_rows(QuantFormat::MXFP4, avx_rows());
+    const std::vector<uint8_t> w = make_weights(QuantFormat::MXFP4, 33, kAvxCols);
+    check_avx2_rows(QuantFormat::MXFP4, w, 33, avx_rows());
 #endif
+}
+
+// An engine call gives the oracle's bits for every slot, at a real layer's geometry, with one thread and with all.
+void test_engine_has_the_oracle_bits() {
+    const int n_embd = 2560, n_ff = 640, n_expert = 4, top_k = 3, rows = 2;
+    const std::pair<QuantFormat, QuantFormat> fmts[] = {{QuantFormat::IQ2_XXS, QuantFormat::Q2_0},
+                                                        {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL},
+                                                        {QuantFormat::IQ2_S, QuantFormat::Q2_0},
+                                                        {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL},
+                                                        {QuantFormat::IQ3_S, QuantFormat::Q2_0}};
+    const int32_t ids[rows * top_k] = {3, 0, 2, 1, 3, -1};
+    std::vector<float> x(static_cast<size_t>(rows * n_embd));
+    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 9000.0f;
+    for (const auto& [gu_fmt, down_fmt] : fmts) {
+        const std::vector<uint8_t> gu = make_weights(gu_fmt, n_expert * 2 * n_ff, n_embd);
+        const std::vector<uint8_t> down = make_weights(down_fmt, n_expert * n_embd, n_ff);
+        const int64_t gb = common::cpu_detail::format_row_bytes(gu_fmt, n_embd);
+        const int64_t db = common::cpu_detail::format_row_bytes(down_fmt, n_ff);
+        CpuExpertPlan p;
+        p.n_embd = n_embd;
+        p.n_ff = n_ff;
+        p.n_expert = n_expert;
+        p.gate_up_fmt = gu_fmt;
+        p.down_fmt = down_fmt;
+        p.gate_up_weights = gu.data();
+        p.down_weights = down.data();
+        std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f), ff(static_cast<size_t>(n_ff));
+        for (int s = 0; s < rows * top_k; ++s) {
+            if (ids[s] < 0) continue;
+            const uint8_t* g = gu.data() + ids[s] * 2 * n_ff * gb;
+            const float* xr = x.data() + s / top_k * n_embd;
+            for (int f = 0; f < n_ff; ++f)
+                ff[static_cast<size_t>(f)] = expert_math::silu(common::cpu_detail::dot_row(gu_fmt, g + f * gb, n_embd, xr)) *
+                                             common::cpu_detail::dot_row(gu_fmt, g + (n_ff + f) * gb, n_embd, xr);
+            for (int d = 0; d < n_embd; ++d)
+                want[static_cast<size_t>(s * n_embd + d)] =
+                    common::cpu_detail::dot_row(down_fmt, down.data() + (ids[s] * n_embd + d) * db, n_ff, ff.data());
+        }
+        for (const int threads : {1, 0}) {
+            std::vector<float> got(want.size(), 7.0f);
+            CpuExpertArgs a;
+            a.plan = &p;
+            a.x = x.data();
+            a.slot_out = got.data();
+            a.rows = rows;
+            a.ids = ids;
+            a.top_k = top_k;
+            a.n_threads = threads;
+            check(common::run_cpu_expert(a, "test").ok(), "engine run ok");
+            check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+                  (std::string(quant_format_name(gu_fmt)) + " engine output has the oracle's bits").c_str());
+        }
+    }
 }
 
 // slot_out holds each slot's own output: their weighted sum is `out`, and a skipped slot is left alone.
@@ -771,6 +835,7 @@ void test_slot_outputs() {
 
 int main() {
     test_avx2_rows_have_the_oracle_bits();
+    test_engine_has_the_oracle_bits();
     test_slot_outputs();
     test_q4_0_ungated_relu2();
     test_gated_formats();

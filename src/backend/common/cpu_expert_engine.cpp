@@ -2,8 +2,9 @@
 //
 // Replaces the four arch-local scalar bridges (src/backend/arch/*/cpu_expert.cpp). The engine:
 //   * validates and resolves a CpuExpertPlan exactly like the old scalar bridge;
-//   * groups each call's (row, top-k slot) assignments by expert and runs the up/gate projection, activation, down
-//     projection and weighted reduction in three phases, parallelized over output-row tasks with a persistent pool;
+//   * groups each call's (row, top-k slot) assignments by expert and runs them as output-row tasks of one parallel
+//     region on a persistent pool: the up/gate projections with their activation first, then the down projections, each
+//     waiting only for its own expert;
 //   * calls the AVX2 row kernels (cpu_expert_avx2.cpp) when this CPU supports AVX2/FMA/F16C, with the scalar decoder in
 //     cpu_expert_quant.hpp as parity oracle and as fallback for the formats without one;
 //   * keeps weights as direct host pointers from CpuExpertPlan (no per-call device copies, no per-layer blob copies)
@@ -13,12 +14,14 @@
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -69,41 +72,56 @@ bool cpu_expert_avx2_available() {
 #endif
 }
 
-int default_threads() {
-    static const int n = [] {
-        unsigned hw = std::thread::hardware_concurrency();
-        if (hw == 0) hw = 1;
-        if (hw > 64) hw = 64;  // bound the worker pool on very large hosts
-        return static_cast<int>(hw);
+/// One processor of each physical core: two threads of a core share the units a row kernel keeps busy.
+const std::vector<int>& pool_cores() {
+    static const std::vector<int> cores = [] {
+        std::vector<int> c = platform::detect_cpu_topology(false).worker_cores;
+        if (c.empty()) c.assign(std::max(1u, std::thread::hardware_concurrency()), -1);
+        if (c.size() > 64) c.resize(64);  // bound the worker pool on very large hosts
+        return c;
     }();
-    return n;
+    return cores;
 }
+
+int default_threads() { return static_cast<int>(pool_cores().size()); }
 
 // ---- persistent worker pool (created lazily on the first multi-threaded call) -----------------------------------
 
-/// How long a worker or the caller polls before it sleeps: longer than the gap between the regions of one layer.
-constexpr std::chrono::microseconds kSpin{200};
+/// How long a worker or the caller polls before it sleeps: longer than the card's share of any layer, so the pool stays
+/// awake through a token.
+constexpr std::chrono::milliseconds kSpin{20};
+/// A polling thread offers its processor to others this often.
+constexpr std::chrono::microseconds kYieldEvery{50};
 
 /// Polls `done` for kSpin; false when it stayed false.
 template <typename Pred>
 bool spin_until(Pred done) {
     const auto t0 = std::chrono::steady_clock::now();
+    auto yield_at = t0 + kYieldEvery;
     for (;;) {
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < 64; ++i) {
             if (done()) return true;
             platform::cpu_relax();
         }
-        if (std::chrono::steady_clock::now() - t0 >= kSpin) return done();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - t0 >= kSpin) return done();
+        if (now >= yield_at) {
+            std::this_thread::yield();
+            yield_at = now + kYieldEvery;
+        }
     }
 }
 
 class ExpertThreadPool {
 public:
-    explicit ExpertThreadPool(int max_threads)
-        : n_workers_(max_threads > 1 ? max_threads - 1 : 0) {
+    /// One worker pinned to each core.  The caller only waits: the OS may have it on any core, and a second thread there
+    /// would hold the whole run up.
+    explicit ExpertThreadPool(const std::vector<int>& cores) : n_workers_(static_cast<int>(cores.size())) {
         threads_.reserve(static_cast<size_t>(n_workers_));
         for (int i = 0; i < n_workers_; ++i) {
             threads_.emplace_back([this, i] { worker(i); });
+            const int cpu = cores[static_cast<size_t>(i)];
+            if (cpu >= 0) (void) platform::pin_thread_to_cpus(threads_.back(), {cpu});
         }
     }
 
@@ -126,10 +144,9 @@ public:
         if (total <= 0) return;
         if (chunk <= 0) chunk = 1;
         int use = n_threads < 1 ? 1 : n_threads;
-        const int cap = n_workers_ + 1;
-        if (use > cap) use = cap;
+        if (use > n_workers_) use = n_workers_;
         Job job(total, chunk, fn, ctx);
-        if (use <= 1 || n_workers_ == 0) {
+        if (use <= 1) {
             work_loop(&job);
             return;
         }
@@ -138,12 +155,11 @@ public:
             // Every worker answers every job, so job_ and active_workers_ hold still while one is pending.
             std::lock_guard<std::mutex> lk(mu_);
             job_ = &job;
-            active_workers_ = use - 1;
+            active_workers_ = use;
             pending_.store(n_workers_);
             gen_.fetch_add(1);
         }
         cv_.notify_all();
-        work_loop(&job);
         const auto done = [this] { return pending_.load() == 0; };
         if (!spin_until(done)) {
             std::unique_lock<std::mutex> lk(mu_);
@@ -204,7 +220,7 @@ private:
 };
 
 ExpertThreadPool& thread_pool() {
-    static ExpertThreadPool pool(default_threads());
+    static ExpertThreadPool pool(pool_cores());
     return pool;
 }
 
@@ -267,9 +283,11 @@ struct RunCtx {
     float* delta = nullptr;
     const int* offsets = nullptr;
     const int* slots = nullptr;
+    std::atomic<int>* up_left = nullptr;  ///< per expert: its up/gate tasks still running or waiting
 };
 
 struct RowTask {
+    bool down = false;
     int expert = 0;
     int r0 = 0;
     int r1 = 0;
@@ -406,6 +424,17 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
     expert_rows(ctx.plan->down_fmt, down, ctx.down_row_bytes, n_ff, act_ptrs.data(), count, out_ptrs.data(), len);
 }
 
+void run_task(const RunCtx& ctx, const RowTask& task) {
+    std::atomic<int>& up_left = ctx.up_left[task.expert];
+    if (!task.down) {
+        run_up_task(ctx, task);
+        up_left.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+    while (up_left.load(std::memory_order_acquire) != 0) platform::cpu_relax();
+    run_down_task(ctx, task);
+}
+
 }  // namespace
 
 Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
@@ -486,6 +515,12 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     thread_local std::vector<int> offsets;
     thread_local std::vector<int> slot_flat;
     thread_local std::vector<RowTask> tasks;
+    thread_local std::unique_ptr<std::atomic<int>[]> up_left;
+    thread_local int up_left_n = 0;
+    if (up_left_n < n_expert) {
+        up_left = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n_expert));
+        up_left_n = n_expert;
+    }
     thread_local std::vector<float> ff_scratch;
     thread_local std::vector<float> delta_scratch;
 
@@ -558,42 +593,26 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.data();
         ctx.offsets = offsets.data();
         ctx.slots = slot_flat.data();
+        ctx.up_left = up_left.get();
 
-        std::vector<RowTask>* task_list = &tasks;
-        // Phase A: gate/up projections + activation into ff[slot][n_ff].
-        task_list->clear();
-        for (int e = 0; e < n_expert; ++e) {
-            if (offsets[static_cast<size_t>(e)] == offsets[static_cast<size_t>(e) + 1]) continue;
-            for (int r0 = 0; r0 < n_ff; r0 += kRowChunk) {
-                task_list->push_back({e, r0, std::min(r0 + kRowChunk, n_ff)});
+        // Every up/gate task is claimed before the first down task, so a down task waits only for tasks already running.
+        tasks.clear();
+        for (const bool down : {false, true}) {
+            const int rows = down ? n_embd : n_ff;
+            for (int e = 0; e < n_expert; ++e) {
+                if (offsets[static_cast<size_t>(e)] == offsets[static_cast<size_t>(e) + 1]) continue;
+                if (!down) up_left[static_cast<size_t>(e)].store((rows + kRowChunk - 1) / kRowChunk);
+                for (int r0 = 0; r0 < rows; r0 += kRowChunk)
+                    tasks.push_back({down, e, r0, std::min(r0 + kRowChunk, rows)});
             }
         }
-        if (!task_list->empty()) {
-            parallel_for(n_threads, static_cast<int64_t>(task_list->size()), 1,
-                         [&ctx, task_list](int64_t b, int64_t e) {
-                             for (int64_t i = b; i < e; ++i)
-                                 run_up_task(ctx, (*task_list)[static_cast<size_t>(i)]);
-                         });
-        }
-
-        // Phase B: down projections into delta[slot][n_embd].
-        task_list->clear();
-        for (int e = 0; e < n_expert; ++e) {
-            if (offsets[static_cast<size_t>(e)] == offsets[static_cast<size_t>(e) + 1]) continue;
-            for (int d0 = 0; d0 < n_embd; d0 += kRowChunk) {
-                task_list->push_back({e, d0, std::min(d0 + kRowChunk, n_embd)});
-            }
-        }
-        if (!task_list->empty()) {
-            parallel_for(n_threads, static_cast<int64_t>(task_list->size()), 1,
-                         [&ctx, task_list](int64_t b, int64_t e) {
-                             for (int64_t i = b; i < e; ++i)
-                                 run_down_task(ctx, (*task_list)[static_cast<size_t>(i)]);
-                         });
-        }
+        const RowTask* list = tasks.data();
+        parallel_for(n_threads, static_cast<int64_t>(tasks.size()), 1, [&ctx, list](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i) run_task(ctx, list[i]);
+        });
 
         if (args.slot_out != nullptr) continue;
-        // Phase C: weighted reduction over k in fixed ascending order, overwriting out[row][d].
+        // Weighted reduction over k in fixed ascending order, overwriting out[row][d].
         const int64_t total_out = static_cast<int64_t>(m) * n_embd;
         auto reduce_range = [&](int64_t b, int64_t e) {
             for (int64_t idx = b; idx < e; ++idx) {

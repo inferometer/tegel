@@ -8,6 +8,7 @@
 
 #include "backend/common/expert_math.hpp"
 #include "models/qwen4exp/backend_ext_gemm.hpp"
+#include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 
@@ -781,6 +782,7 @@ const Ops& portable_ops() {
         &hc_read_op,   &hc_write_op,     &gdn_step_op,    &gdn_chunk_op,
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
+        &prompt_products_op, &prompt_experts_op,
     };
     return ops;
 }

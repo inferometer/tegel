@@ -901,7 +901,13 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+#if defined(BASALT_INFERRUM_OLDGPU)
+    // INFERRUM: a tile is never split, so its sums do not depend on how many others share the launch.
+    const bool whole = true;
+    GGML_UNUSED(tiles_efficiency_percent);
+#else
     const bool whole = tiles_efficiency_percent >= 90;
+#endif
     dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
     if constexpr (has_x_ptrs) {
         if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size) {

@@ -1,0 +1,30 @@
+// src/models/qwen4exp/backend_ext_prompt.hpp - long prompt chunks' matrix products on packed weights.
+//
+// The weights stay quantized and the activations are rounded to 8 bits per 32-value block, so a product is integer dots
+// (basalt/prefill/moe_mmq.hpp).  Its rounding differs from gemm()'s; a row's result still does not depend on the others.
+#pragma once
+
+#include "basalt/backend/result.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "models/qwen4exp/backend_ext_matrix.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+
+namespace basalt::models::qwen4exp::backend_ext::cuda {
+
+/// Whether prompt_product() takes this product on the current device: prompt_products_op() readied it, and the format, the
+/// matrix and the row count suit it.
+bool prompt_covers(const detail::MatView& w, int64_t rows);
+
+/// out[rows][w.rows] = x[rows][w.cols] * W^T for a product prompt_covers() names.  A pure enqueue on `stream`.
+backend::Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows);
+
+/// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for.
+bool prompt_experts_cover(const RoutedExpertsPlan& plan);
+
+backend::Result prompt_products_op(backend::Device& device, const PromptProductsArgs& args);
+backend::Result prompt_experts_op(backend::Device& device, const RoutedExpertsPlan& plan, const PromptExpertsArgs& args);
+
+}  // namespace basalt::models::qwen4exp::backend_ext::cuda
