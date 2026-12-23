@@ -3,6 +3,7 @@
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
+#include "models/mistral5/oldgpu/prompt_experts.hpp"
 
 #include <cuda_runtime.h>
 
@@ -189,6 +190,23 @@ void routed_experts() {
     for (const float v : host) finite &= std::isfinite(v), size += std::fabs(v);
     expect(finite && size > 0, "host experts are finite and not zero");
     expect(bits, "card and host experts have the same bits");
+
+    // the long chunks' products: several experts a launch, their pairs in any order
+    Geometry g;
+    g.n_latent = n_in, g.n_ff_exp = n_ff, g.n_used = 1, g.n_expert = experts, g.clamp = 16.0f;
+    if (!oldgpu::PromptExperts::covers(g)) return;
+    std::vector<std::vector<int32_t>> pairs(experts);
+    for (int r = rows - 1; r >= 0; --r) {
+        ids[static_cast<size_t>(r)] = r < 9 ? 2 : r % 2;
+        pairs[static_cast<size_t>(ids[static_cast<size_t>(r)])].push_back(r);
+    }
+    (void) bb::common::run_cpu_expert(a, "parity");
+    std::vector<oldgpu::PromptExperts::Work> work;
+    for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});
+    oldgpu::PromptExperts pe;
+    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, err);
+    const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
+    expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
 }
 
 void sparse_attention() {

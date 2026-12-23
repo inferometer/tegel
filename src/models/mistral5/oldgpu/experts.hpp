@@ -1,7 +1,7 @@
 // src/models/mistral5/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
-// prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, so
-// where an expert runs never shows in the output. The experts off the card are held in page-locked RAM, as many as fit;
-// one that leaves the card takes the RAM of the one that replaced it.
+// prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, and
+// a long chunk runs on the card alone, so where an expert runs never shows in the output. The experts off the card are
+// held in page-locked RAM, as many as fit; one that leaves the card takes the RAM of the one that replaced it.
 #pragma once
 
 #include "backend/common/mx_gemm.hpp"
@@ -10,11 +10,13 @@
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "models/mistral5/oldgpu/prompt_experts.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -101,6 +103,7 @@ private:
     static constexpr int kUploads = 4;           ///< admissions under way at once
     static constexpr int kCopyHelpers = 3;
     static constexpr int kCpuRows = 256;
+    static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, on its int8 cores if it has them
 
     struct Stage {
         uint8_t *host = nullptr, *dev = nullptr;
@@ -119,6 +122,7 @@ private:
     backend::mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
     int n_items_ = 0;
     float* hidden_ = nullptr;
+    std::unique_ptr<PromptExperts> int8_;
     std::vector<int32_t> ram_ids_, file_ids_;
     std::vector<float> ones_, unused_;
     std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()

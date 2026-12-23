@@ -56,6 +56,10 @@ bool RoutedExperts::open(const Setup& s, std::string& err) {
         !good(mem.alloc(reinterpret_cast<void**>(&items_d_), pairs * sizeof(mx::Item)), "the experts' items", err) ||
         !good(mem.alloc(reinterpret_cast<void**>(&hidden_), static_cast<size_t>(std::min<size_t>(kMaxItems, pairs)) * n_ff_ * sizeof(float)), "the experts' hidden rows", err))
         return false;
+    if (s.max_rows > kSharedRows && PromptExperts::covers(*s.geo)) {
+        int8_ = std::make_unique<PromptExperts>();
+        if (!int8_->open(*s.geo, static_cast<int>(std::min<size_t>(kMaxItems, pairs)), static_cast<int>(pairs), err)) return false;
+    }
     crew_.open(kCopyHelpers);
     ones_.assign(static_cast<size_t>(kCpuRows) * k_, 1.0f);
     unused_.resize(static_cast<size_t>(kCpuRows) * n_in_);
@@ -212,9 +216,16 @@ mx::Runs RoutedExperts::append(const std::vector<Group>& g, size_t from, size_t 
 }
 
 bool RoutedExperts::launch(const Call& c, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err) {
+    const bool rounded = int8_ && c.prompt && c.rows > kSharedRows;
     for (size_t from = 0; from < g.size();) {
         size_t to = from, pairs = 0;
         while (to < g.size() && (to == from || pairs + g[to].pairs.size() <= kMaxItems)) pairs += g[to++].pairs.size();
+        if (rounded) {
+            std::vector<PromptExperts::Work> work;
+            for (; from < to; ++from) work.push_back({blobs[from], &g[from].pairs});
+            if (!int8_->run(s_.stream, work, c.x, hidden_, c.out, err)) return false;
+            continue;
+        }
         const int first = n_items_;
         const mx::Runs runs = append(g, from, to, [&](size_t i) { return blobs[i]; });
         if (!good(cudaMemcpyAsync(items_d_ + first, items_h_ + first, pairs * sizeof(mx::Item), cudaMemcpyHostToDevice, s_.stream), "the experts' items", err) ||
@@ -323,7 +334,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             here.push_back(std::move(g));
             continue;
         }
-        if (c.prompt && static_cast<int>(g.pairs.size()) >= kStreamPairs) {
+        if (c.prompt && (c.rows > kSharedRows || static_cast<int>(g.pairs.size()) >= kStreamPairs)) {
             coming.push_back(g);
         } else {
             if (!c.prompt) missed_.emplace_back(c.layer, g.expert);
@@ -342,6 +353,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         std::fill(arriving_.begin(), arriving_.end(), uint8_t{0});
     }
     n_items_ = 0;
+    if (int8_) int8_->begin();
     return launch(c, here, places, err) && stream_missing(c, coming, err) &&
            (!ram || on_cpu(c, ram_.data(), static_cast<int>(places_), ram_ids_, err)) &&
            (!file || on_cpu(c, in_file(c.layer, 0), n_expert, file_ids_, err));
