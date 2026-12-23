@@ -760,7 +760,7 @@ void test_gdn() {
         check(!gdn(w, a).ok(), "gdn refuses negative eps");
         w.eps = 1e-5f;
     }
-    check(gdn_scratch_bytes(C, HV, S) >= static_cast<uint64_t>((C + 2 * V + 3 * HV) * 4),
+    check(gdn_scratch_bytes(3, C, HV, S) >= static_cast<uint64_t>(3 * (C + 2 * V + 2 * HV) * 4),
           "gdn_scratch_bytes covers the workspace");
 }
 
@@ -956,7 +956,7 @@ void test_ple() {
         b.dilation = 0;
         check(!ple_block(b, ar).ok(), "ple_block refuses dilation=0");
     }
-    check(ple_scratch_bytes(hc, N) >= static_cast<uint64_t>((4 * D + N) * 4), "ple_scratch_bytes covers workspace");
+    check(ple_scratch_bytes(3, hc, N) >= static_cast<uint64_t>((3 * (D + N) + 3 * D) * 4), "ple_scratch_bytes covers workspace");
 }
 
 void test_shared_expert() {
@@ -1037,7 +1037,7 @@ void test_shared_expert() {
         check(!shared_expert_gated(b, x.data(), out.data(), -1).ok(), "shared_expert_gated refuses negative rows");
         check(shared_expert_gated(b, x.data(), out.data(), 0).ok(), "shared_expert_gated accepts rows=0");
     }
-    check(shared_expert_scratch_bytes(rows, F) >= static_cast<uint64_t>(rows * F * 4),
+    check(shared_expert_scratch_bytes(rows, F) >= static_cast<uint64_t>(rows * (2 * F + 1) * 4),
           "shared_expert_scratch_bytes covers workspace");
 }
 

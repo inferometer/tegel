@@ -1650,10 +1650,11 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
             return false;
     }
 
-    uint64_t scratch = basalt::models::qwen4exp::backend_ext::gdn_scratch_bytes(gm_.ssm_conv_channels, gm_.ssm_v_heads,
+    uint64_t scratch = basalt::models::qwen4exp::backend_ext::gdn_scratch_bytes(chunk_rows_, gm_.ssm_conv_channels, gm_.ssm_v_heads,
                                                                                  gm_.ssm_state_size);
+    scratch = std::max(scratch, backend_ext::hc_scratch_bytes(chunk_rows_, gm_.hc, gm_.n_embd));
     if (has_ple_) {
-        scratch = std::max(scratch, basalt::models::qwen4exp::backend_ext::ple_scratch_bytes(gm_.hc, gm_.n_embd));
+        scratch = std::max(scratch, basalt::models::qwen4exp::backend_ext::ple_scratch_bytes(chunk_rows_, gm_.hc, gm_.n_embd));
     }
     const int64_t sff = gm_.shared_ff > 0 ? gm_.shared_ff : gm_.n_ff;
     scratch = std::max(scratch, basalt::models::qwen4exp::backend_ext::shared_expert_scratch_bytes(chunk_rows_, sff));

@@ -250,7 +250,7 @@ Q4_HD inline bool format_supported(QuantFormat fmt) {
 }
 
 /// Elements and bytes per block, or 0 for unsupported formats / element formats (elems=1 for element formats).
-Q4_HD inline int64_t block_elems(QuantFormat fmt) {
+Q4_HD inline constexpr int64_t block_elems(QuantFormat fmt) {
     switch (fmt) {
         case QuantFormat::F32:
         case QuantFormat::F16:
@@ -271,7 +271,7 @@ Q4_HD inline int64_t block_elems(QuantFormat fmt) {
     }
 }
 
-Q4_HD inline int64_t block_bytes(QuantFormat fmt) {
+Q4_HD inline constexpr int64_t block_bytes(QuantFormat fmt) {
     switch (fmt) {
         case QuantFormat::F32: return 4;
         case QuantFormat::F16:

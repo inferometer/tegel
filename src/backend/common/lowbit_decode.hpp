@@ -15,6 +15,10 @@
 #include <cstdint>
 
 #if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#endif
+
+#if defined(__CUDACC__)
 #define LOWBIT_HD __host__ __device__
 #ifndef GGML_COMMON_DECL
 #define GGML_COMMON_DECL_CUDA
@@ -53,6 +57,9 @@ LOWBIT_HD inline float bits_f32(uint32_t u) {
     return v.f;
 }
 LOWBIT_HD inline float fp16_to_f32(uint16_t h) {
+#if defined(__CUDA_ARCH__)
+    return __half2float(__ushort_as_half(h));
+#else
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;
     uint32_t man = h & 0x3FFu;
@@ -75,6 +82,7 @@ LOWBIT_HD inline float fp16_to_f32(uint16_t h) {
         f = sign | ((exp - 15 + 127) << 23) | (man << 13);
     }
     return bits_f32(f);
+#endif
 }
 LOWBIT_HD inline float bf16_to_f32(uint16_t h) { return bits_f32(static_cast<uint32_t>(h) << 16); }
 LOWBIT_HD inline float e4m3_to_f32(uint8_t b) {
@@ -92,8 +100,9 @@ LOWBIT_HD inline float e4m3_to_f32(uint8_t b) {
 }
 
 LOWBIT_HD inline float iq4nl_value(uint8_t code) {
-    const int8_t k[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-    return static_cast<float>(k[code & 15u]);
+    // The 16 int8 levels -127 -104 -83 -65 -49 -35 -22 -10 | 1 13 25 38 53 69 89 113, one byte each.
+    const uint64_t k = (code & 8u) ? 0x7159453526190D01ull : 0xF6EADDCFBFAD9881ull;
+    return static_cast<float>(static_cast<int8_t>((k >> ((code & 7u) * 8u)) & 0xFFu));
 }
 
 LOWBIT_HD inline void q4k_scale_min(int j, const uint8_t* q, int& sc, int& m) {

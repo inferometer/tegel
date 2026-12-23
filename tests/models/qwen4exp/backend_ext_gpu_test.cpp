@@ -1,0 +1,464 @@
+// tests/models/qwen4exp/backend_ext_gpu_test.cpp - the Phase 1 CUDA extension ops against their host scalar reference.
+//
+// Random inputs on the real A3B widths (short vectors where the host reference would be slow).  Each op also runs its rows one at a
+// time: a row's output must be bitwise the same alone and inside a batch.  Exit 77 without a CUDA device.
+#include "basalt/backend/cuda/probe.hpp"
+#include "basalt/backend/device.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "basalt/models/qwen4exp/backend_ext_host.hpp"
+#include "models/qwen4exp/backend_ext_math.cuh"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+namespace ext = basalt::models::qwen4exp::backend_ext;
+namespace host = basalt::models::qwen4exp::backend_ext::host;
+namespace math = basalt::models::qwen4exp::backend_ext::math;
+using backend::QuantFormat;
+
+namespace {
+
+int fails = 0, checks = 0;
+std::mt19937 rng(20261223);
+
+void check(bool ok, const std::string& what) {
+    ++checks;
+    if (!ok) {
+        std::printf("FAIL: %s\n", what.c_str());
+        ++fails;
+    }
+}
+
+void cu(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::printf("CUDA error in %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+std::vector<void*> dev_allocs;
+template <typename T>
+T* dev(const std::vector<T>& v) {
+    void* p = nullptr;
+    cu(cudaMalloc(&p, std::max<size_t>(v.size() * sizeof(T), 256)), "cudaMalloc");
+    cu(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    dev_allocs.push_back(p);
+    return static_cast<T*>(p);
+}
+template <typename T>
+T* dev_zero(size_t n) { return dev(std::vector<T>(n)); }
+std::vector<float> fetch(const float* p, size_t n) {
+    std::vector<float> v(n);
+    cu(cudaMemcpy(v.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost), "readback");
+    return v;
+}
+void put(float* p, const std::vector<float>& v) {
+    cu(cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice), "write");
+}
+void free_all() {
+    for (void* p : dev_allocs) cudaFree(p);
+    dev_allocs.clear();
+}
+
+std::vector<float> randn(size_t n, float sd = 1.0f) {
+    std::normal_distribution<float> d(0.0f, sd);
+    std::vector<float> v(n);
+    for (float& f : v) f = d(rng);
+    return v;
+}
+
+struct Mat {
+    host::Matrix h;
+    backend::WeightPlan d;
+    std::vector<uint8_t> raw;
+};
+
+/// Random packed rows with small finite scales, or real values for the element formats.
+std::unique_ptr<Mat> mat(QuantFormat fmt, int64_t rows, int64_t cols, float sd = 0.03f) {
+    auto m = std::make_unique<Mat>();
+    const int64_t rb = math::row_bytes(fmt, cols);
+    m->raw.resize(static_cast<size_t>(rows * rb));
+    const int64_t elems = math::block_elems(fmt), bytes = math::block_bytes(fmt);
+    if (elems == 1) {
+        const std::vector<float> v = randn(static_cast<size_t>(rows * cols), sd);
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint32_t u;
+            std::memcpy(&u, &v[i], 4);
+            const uint16_t h = fmt == QuantFormat::F16 ? kernels::f16_from_f32(v[i]) : static_cast<uint16_t>(u >> 16);
+            if (fmt == QuantFormat::F32) std::memcpy(m->raw.data() + i * 4, &u, 4);
+            else std::memcpy(m->raw.data() + i * 2, &h, 2);
+        }
+    } else {
+        for (uint8_t& b : m->raw) b = static_cast<uint8_t>(rng());
+        const uint16_t d = kernels::f16_from_f32(0.0007f), mn = kernels::f16_from_f32(0.0005f);
+        for (int64_t b = 0; b < rows * cols / elems; ++b) {
+            uint8_t* blk = m->raw.data() + b * bytes;
+            std::memcpy(fmt == QuantFormat::Q6_K ? blk + 208 : blk, &d, 2);
+            if (fmt == QuantFormat::Q4_K || fmt == QuantFormat::Q5_K) std::memcpy(blk + 2, &mn, 2);
+        }
+    }
+    m->h = host::Matrix{fmt, m->raw.data(), rows, cols, 0};
+    m->d.data = dev(m->raw);
+    m->d.source_fmt = m->d.device_fmt = fmt;
+    m->d.rows = rows;
+    m->d.cols = cols;
+    m->d.row_bytes = rb;
+    return m;
+}
+
+void compare(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double tol) {
+    double mx = 0.0, ss = 0.0, worst = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        ss += static_cast<double>(want[i]) * want[i];
+        const double e = std::fabs(static_cast<double>(got[i]) - want[i]);
+        worst = std::isfinite(got[i]) ? std::max(worst, e) : INFINITY;
+        mx = std::max(mx, std::fabs(static_cast<double>(want[i])));
+    }
+    const double rms = std::sqrt(ss / static_cast<double>(want.size()));
+    const double rel = worst / std::max(rms, 1e-30);
+    std::printf("  %-34s max_abs %.3e  max_abs/rms %.3e  (rms %.3e)\n", what.c_str(), worst, rel, rms);
+    check(rel <= tol && mx > 0.0, what + " matches the host reference");
+}
+
+void same(const std::string& what, const std::vector<float>& a, const std::vector<float>& b) {
+    check(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+          what + " is bitwise independent of the batch");
+}
+
+const ext::Ops* ops = nullptr;
+backend::Device* device = nullptr;
+cudaStream_t stream = nullptr;
+backend::Stream bstream() { return backend::Stream::from_native(reinterpret_cast<void*>(stream)); }
+void run(const backend::Result& r, const char* what) {
+    if (!r.ok()) std::printf("  %s: %s\n", what, r.message.c_str());
+    check(r.ok(), std::string(what) + " runs");
+    cu(cudaStreamSynchronize(stream), what);
+}
+
+void test_linear() {
+    const QuantFormat fmts[] = {QuantFormat::F32,     QuantFormat::F16,    QuantFormat::BF16,    QuantFormat::Q8_0,
+                                QuantFormat::Q4_K,    QuantFormat::Q5_K,   QuantFormat::Q6_K,    QuantFormat::IQ2_XXS,
+                                QuantFormat::IQ2_XS,  QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
+                                QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::Q2_0};
+    const int rows = 11, cols = 2048, outs = 133;
+    for (const QuantFormat f : fmts) {
+        const auto w = mat(f, outs, cols);
+        const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
+        std::vector<float> want(static_cast<size_t>(rows * outs));
+        check(host::linear(w->h, x.data(), want.data(), rows).ok(), "host linear");
+        float* dx = dev(x);
+        float* dy = dev_zero<float>(want.size());
+        ext::LinearPlan p;
+        p.weight = w->d;
+        p.in_cols = cols;
+        p.out_rows = outs;
+        ext::LinearArgs a;
+        a.x = dx;
+        a.out = dy;
+        a.rows = rows;
+        a.stream = bstream();
+        run(ops->linear(*device, p, a), "linear");
+        const std::vector<float> got = fetch(dy, want.size());
+        compare(std::string("linear ") + backend::quant_format_name(f), got, want, 2e-5);
+        for (int r = 0; r < rows; ++r) {
+            a.x = dx + r * cols;
+            a.out = dy + r * outs;
+            a.rows = 1;
+            run(ops->linear(*device, p, a), "linear row");
+        }
+        same(std::string("linear ") + backend::quant_format_name(f), fetch(dy, want.size()), got);
+        free_all();
+    }
+    // Element rows whose width is not a multiple of the warp.
+    const auto w = mat(QuantFormat::BF16, 5, 45);
+    const std::vector<float> x = randn(45 * 9);
+    std::vector<float> want(9 * 5);
+    host::linear(w->h, x.data(), want.data(), 9);
+    ext::LinearPlan p;
+    p.weight = w->d;
+    p.in_cols = 45;
+    p.out_rows = 5;
+    ext::LinearArgs a;
+    a.x = dev(x);
+    float* dy = dev_zero<float>(want.size());
+    a.out = dy;
+    a.rows = 9;
+    a.stream = bstream();
+    run(ops->linear(*device, p, a), "linear odd width");
+    compare("linear BF16 width 45", fetch(dy, want.size()), want, 2e-5);
+    free_all();
+}
+
+void test_hc() {
+    const int rows = 9, hc = 4, N = 512, LR = 64, D = hc * N;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::BF16, LR, D),
+               up = mat(QuantFormat::BF16, D, LR), inj = mat(QuantFormat::BF16, hc, D);
+    const std::vector<float> R = randn(static_cast<size_t>(rows * D));
+    std::vector<float> hR = R, mixed(rows * N), lo(rows * LR), rs(rows * hc), io(rows * hc);
+    host::HcWeights hw{norm->h, down->h, up->h, inj->h, hc, N, LR, 1e-6f};
+    host::HcReadArgs ha;
+    ha.R = hR.data();
+    ha.mixed = mixed.data();
+    ha.lo = lo.data();
+    ha.rs = rs.data();
+    ha.inject_out = io.data();
+    ha.rows = rows;
+    check(host::hc_read(hw, ha).ok(), "host hc_read");
+    ext::HcPlan p;
+    p.norm = norm->d;
+    p.down = down->d;
+    p.up = up->d;
+    p.inject = inj->d;
+    p.hc = hc;
+    p.n_embd = N;
+    p.hc_lr = LR;
+    p.eps = 1e-6f;
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    float *dR = dev(R), *dm = dev_zero<float>(mixed.size()), *dl = dev_zero<float>(lo.size()),
+          *dr = dev_zero<float>(rs.size()), *di = dev_zero<float>(io.size());
+    uint8_t* scr = dev_zero<uint8_t>(sb);
+    const auto call = [&](int r0, int n) {
+        ext::HcReadArgs a;
+        a.R = dR + r0 * D;
+        a.mixed = dm + r0 * N;
+        a.lo = dl + r0 * LR;
+        a.rs = dr + r0 * hc;
+        a.inject_out = di + r0 * hc;
+        a.rows = n;
+        a.scratch = {scr, sb};
+        a.stream = bstream();
+        run(ops->hc_read(*device, p, a), "hc_read");
+    };
+    call(0, rows);
+    const auto gm = fetch(dm, mixed.size()), gi = fetch(di, io.size());
+    compare("hc_read mixed", gm, mixed, 5e-5);
+    compare("hc_read inject", gi, io, 5e-5);
+    compare("hc_read lo", fetch(dl, lo.size()), lo, 5e-5);
+    for (int r = 0; r < rows; ++r) call(r, 1);
+    same("hc_read mixed", fetch(dm, mixed.size()), gm);
+    same("hc_read inject", fetch(di, io.size()), gi);
+    free_all();
+}
+
+void test_gdn() {
+    const int rows = 10, N = 512, S = 128, HK = 4, HV = 8, V = HV * S, C = (2 * HK + HV) * S, K = 4;
+    const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q8_0, V, N), out = mat(QuantFormat::Q4_K, N, V),
+               al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
+    const std::vector<float> x = randn(static_cast<size_t>(rows * N)), nw = randn(S), dt = randn(HV);
+    std::vector<float> sa(HV);
+    for (float& f : sa) f = -0.05f - 0.01f * static_cast<float>(rng() % 10);
+    const std::vector<float> st0 = randn(static_cast<size_t>(S * HV * S + C * (K - 1)), 0.1f);
+    std::vector<float> hst = st0, want(static_cast<size_t>(rows * N));
+    host::GdnWeights hw;
+    hw.qkv = qkv->h;
+    hw.gate = gate->h;
+    hw.out = out->h;
+    hw.alpha = al->h;
+    hw.beta = be->h;
+    hw.conv = conv->h;
+    hw.norm_w = nw.data();
+    hw.dt_bias = dt.data();
+    hw.ssm_a = sa.data();
+    hw.n_embd = N;
+    hw.conv_channels = C;
+    hw.k_heads = HK;
+    hw.v_heads = HV;
+    hw.state_size = S;
+    hw.conv_kernel = K;
+    hw.eps = 1e-6f;
+    check(host::gdn(hw, host::GdnArgs{x.data(), want.data(), hst.data(), rows}).ok(), "host gdn");
+    ext::GdnPlan p;
+    p.qkv = qkv->d;
+    p.gate = gate->d;
+    p.out = out->d;
+    p.alpha = al->d;
+    p.beta = be->d;
+    p.conv = conv->d;
+    p.norm_w = dev(nw);
+    p.dt_bias = dev(dt);
+    p.ssm_a = dev(sa);
+    p.n_embd = N;
+    p.conv_channels = C;
+    p.k_heads = HK;
+    p.v_heads = HV;
+    p.state_size = S;
+    p.conv_kernel = K;
+    p.eps = 1e-6f;
+    const uint64_t sb = ext::gdn_scratch_bytes(rows, C, HV, S);
+    float *dx = dev(x), *dy = dev_zero<float>(want.size()), *dst = dev(st0);
+    uint8_t* scr = dev_zero<uint8_t>(sb);
+    const auto call = [&](int r0, int n) {
+        ext::GdnArgs a;
+        a.x = dx + r0 * N;
+        a.out = dy + r0 * N;
+        a.state = dst;
+        a.rows = n;
+        a.scratch = {scr, sb};
+        a.stream = bstream();
+        run((n > 1 ? ops->gdn_chunk : ops->gdn_step)(*device, p, a), "gdn");
+    };
+    call(0, rows);
+    const auto gy = fetch(dy, want.size()), gs = fetch(dst, st0.size());
+    compare("gdn out", gy, want, 2e-4);
+    compare("gdn state", gs, hst, 2e-4);
+    put(dst, st0);
+    for (int r = 0; r < rows; ++r) call(r, 1);
+    same("gdn out", fetch(dy, want.size()), gy);
+    same("gdn state", fetch(dst, st0.size()), gs);
+    free_all();
+}
+
+void test_ple() {
+    const int rows = 10, hc = 4, N = 512, D = hc * N, K = 4, dil = 3, H = (K - 1) * dil;
+    const auto key = mat(QuantFormat::Q8_0, D, N), val = mat(QuantFormat::Q8_0, N, N), conv = mat(QuantFormat::F32, D, K, 0.3f);
+    const std::vector<float> nk = randn(D), nq = randn(D), nc = randn(D), emb = randn(static_cast<size_t>(rows * N)),
+                             R = randn(static_cast<size_t>(rows * D)), h0 = randn(static_cast<size_t>(D * H), 0.1f);
+    std::vector<float> hR = R, hh = h0;
+    host::PleWeights hw{key->h, val->h, conv->h, nk.data(), nq.data(), nc.data(), hc, N, K, dil};
+    check(host::ple_block(hw, host::PleArgs{emb.data(), hR.data(), hh.data(), rows}).ok(), "host ple");
+    ext::PlePlan p;
+    p.key = key->d;
+    p.value = val->d;
+    p.conv = conv->d;
+    p.norm_key = dev(nk);
+    p.norm_query = dev(nq);
+    p.norm_conv = dev(nc);
+    p.hc = hc;
+    p.n_embd = N;
+    p.conv_kernel = K;
+    p.dilation = dil;
+    p.history_rows = H;
+    const uint64_t sb = ext::ple_scratch_bytes(rows, hc, N);
+    float *de = dev(emb), *dR = dev(R), *dh = dev(h0);
+    uint8_t* scr = dev_zero<uint8_t>(sb);
+    const auto call = [&](int r0, int n) {
+        ext::PleArgs a;
+        a.emb = de + r0 * N;
+        a.R = dR + r0 * D;
+        a.hist_rows = dh;
+        a.rows = n;
+        a.scratch = {scr, sb};
+        a.stream = bstream();
+        run(ops->ple_block(*device, p, a), "ple_block");
+    };
+    call(0, rows);
+    const auto gR = fetch(dR, R.size()), gh = fetch(dh, h0.size());
+    compare("ple R", gR, hR, 1e-4);
+    compare("ple history", gh, hh, 1e-4);
+    put(dR, R);
+    put(dh, h0);
+    for (int r = 0; r < rows; ++r) call(r, 1);
+    same("ple R", fetch(dR, R.size()), gR);
+    same("ple history", fetch(dh, h0.size()), gh);
+    free_all();
+}
+
+void test_shared() {
+    const int rows = 9, N = 2048, F = 512;
+    for (const bool column : {false, true}) {
+        const auto g = mat(QuantFormat::Q5_K, F, N), u = mat(QuantFormat::Q5_K, F, N), d = mat(QuantFormat::Q6_K, N, F),
+                   gv = mat(QuantFormat::BF16, column ? N : 1, column ? 1 : N);
+        const std::vector<float> x = randn(static_cast<size_t>(rows * N));
+        std::vector<float> want(x.size());
+        host::SharedExpertWeights hw{g->h, u->h, d->h, gv->h, N, F};
+        check(host::shared_expert_gated(hw, x.data(), want.data(), rows).ok(), "host shared");
+        ext::SharedExpertGatedPlan p;
+        p.gate = g->d;
+        p.up = u->d;
+        p.down = d->d;
+        p.gate_vec = gv->d;
+        p.n_embd = N;
+        p.n_ff = F;
+        const uint64_t sb = ext::shared_expert_scratch_bytes(rows, F);
+        float *dx = dev(x), *dy = dev_zero<float>(want.size());
+        uint8_t* scr = dev_zero<uint8_t>(sb);
+        const auto call = [&](int r0, int n) {
+            ext::SharedExpertGatedArgs a;
+            a.x = dx + r0 * N;
+            a.out = dy + r0 * N;
+            a.rows = n;
+            a.scratch = {scr, sb};
+            a.stream = bstream();
+            run(ops->shared_expert_gated(*device, p, a), "shared_expert_gated");
+        };
+        call(0, rows);
+        const auto got = fetch(dy, want.size());
+        compare(column ? "shared (gate_vec column)" : "shared (gate_vec row)", got, want, 5e-5);
+        for (int r = 0; r < rows; ++r) call(r, 1);
+        same("shared", fetch(dy, want.size()), got);
+        free_all();
+    }
+}
+
+/// Kernel microbenchmark: weight bytes read per second at the A3B widths.
+void bench_linear() {
+    const int N = 2048, outs = 8192;
+    for (const QuantFormat f : {QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::BF16, QuantFormat::IQ4_XS}) {
+        const auto w = mat(f, outs, N);
+        for (const int rows : {1, 64}) {
+            ext::LinearPlan p;
+            p.weight = w->d;
+            p.in_cols = N;
+            p.out_rows = outs;
+            ext::LinearArgs a;
+            a.x = dev(randn(static_cast<size_t>(rows * N)));
+            a.out = dev_zero<float>(static_cast<size_t>(rows) * outs);
+            a.rows = rows;
+            a.stream = bstream();
+            for (int i = 0; i < 5; ++i) ops->linear(*device, p, a);
+            cu(cudaStreamSynchronize(stream), "warm");
+            const int reps = 40;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < reps; ++i) ops->linear(*device, p, a);
+            cu(cudaStreamSynchronize(stream), "bench");
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+            std::printf("  bench linear %-7s 8192x2048 rows %-3d %9.1f us/call %7.1f GB/s weights %8.1f GFLOP/s\n",
+                        backend::quant_format_name(f), rows, us, static_cast<double>(w->raw.size()) / us * 1e-3,
+                        2.0 * rows * outs * N / us * 1e-3);
+        }
+    }
+    free_all();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    const int ordinal = argc > 1 ? std::atoi(argv[1]) : 0;
+    std::unique_ptr<backend::Device> d;
+    std::string why;
+    if (!backend::cuda::open_cuda_device(ordinal, d, &why).ok()) {
+        std::printf("FAIL: open device %d: %s\n", ordinal, why.c_str());
+        return 1;
+    }
+    cu(cudaSetDevice(ordinal), "cudaSetDevice");
+    cu(cudaStreamCreate(&stream), "stream");
+    device = d.get();
+    ops = ext::extension_ops();
+    std::printf("device %d: %s sm_%d%d\n", ordinal, d->caps().name.c_str(), d->caps().cc_major, d->caps().cc_minor);
+    test_linear();
+    test_hc();
+    test_gdn();
+    test_ple();
+    test_shared();
+    bench_linear();
+    std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+    return fails == 0 ? 0 : 1;
+}

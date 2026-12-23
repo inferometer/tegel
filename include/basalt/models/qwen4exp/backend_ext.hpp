@@ -238,7 +238,7 @@ struct HcPlan {
 ///   inject_out[t,c] = sum_{c',d} inject[c,c',d] * xn[t,c',d]                             (when inject_out)
 ///   mixed[t,d]  = (1/hc) * sum_c xn[t,c,d] * sigmoid( sum_j up[c*n_embd + d, j] * lo[t,j] )
 /// R is updated in place to R' when apply (the caller then reads/writes the residual stack in place).
-/// All buffers are device FP32; `scratch` may hold any temporary the backend needs.
+/// All buffers are device FP32; `scratch` holds at least hc_scratch_bytes() bytes.
 struct HcReadArgs {
     float* R = nullptr;              ///< device [rows][hc*n_embd] FP32 in/out (R' written when apply)
     const float* bo_prev = nullptr;  ///< device [rows][n_embd] (previous half's block output), null when !apply
@@ -252,6 +252,12 @@ struct HcReadArgs {
     backend::Scratch scratch;
     backend::Stream stream;
 };
+
+/// Scratch bytes HcReadArgs::scratch needs for `rows` tokens: the normed stack and the up projection.
+inline constexpr uint64_t hc_scratch_bytes(int64_t rows, int64_t hc, int64_t n_embd) {
+    const uint64_t d = static_cast<uint64_t>(hc) * static_cast<uint64_t>(n_embd);
+    return (static_cast<uint64_t>(rows) * 2 * d * 4ull + 255ull) & ~255ull;
+}
 
 /// The explicit hyper-connection write (used where the read does not fold it):
 ///   R[t,c,d] += bo[t,d] * 2 * sigmoid(inj[t,c] / hc).
@@ -329,10 +335,11 @@ struct GdnArgs {
     backend::Stream stream;
 };
 
-/// Scratch bytes GdnArgs::scratch needs for the given geometry (per-token workspace, reused across rows).
-inline constexpr uint64_t gdn_scratch_bytes(int64_t conv_channels, int64_t v_heads, int64_t state_size) {
+/// Scratch bytes GdnArgs::scratch needs for `rows` tokens (projections, gates and head outputs of every row).
+inline constexpr uint64_t gdn_scratch_bytes(int64_t rows, int64_t conv_channels, int64_t v_heads, int64_t state_size) {
     const uint64_t v = static_cast<uint64_t>(v_heads) * static_cast<uint64_t>(state_size);
-    const uint64_t floats = static_cast<uint64_t>(conv_channels) + 2 * v + 3 * static_cast<uint64_t>(v_heads);
+    const uint64_t floats = static_cast<uint64_t>(rows) *
+                            (static_cast<uint64_t>(conv_channels) + 2 * v + 2 * static_cast<uint64_t>(v_heads));
     return (floats * 4ull + 255ull) & ~255ull;
 }
 
@@ -587,10 +594,10 @@ struct PleArgs {
     backend::Stream stream;
 };
 
-/// Scratch bytes PleArgs::scratch needs: per-token work buffers (key, query, gated, normalized + value).
-inline constexpr uint64_t ple_scratch_bytes(int64_t hc, int64_t n_embd) {
+/// Scratch bytes PleArgs::scratch needs: key and value of every row, then one row of query, gated and normalized.
+inline constexpr uint64_t ple_scratch_bytes(int64_t rows, int64_t hc, int64_t n_embd) {
     const uint64_t d = static_cast<uint64_t>(hc) * static_cast<uint64_t>(n_embd);
-    const uint64_t floats = 4 * d + static_cast<uint64_t>(n_embd);
+    const uint64_t floats = static_cast<uint64_t>(rows) * (d + static_cast<uint64_t>(n_embd)) + 3 * d;
     return (floats * 4ull + 255ull) & ~255ull;
 }
 
@@ -619,9 +626,9 @@ struct SharedExpertGatedArgs {
     backend::Stream stream;
 };
 
-/// Scratch bytes SharedExpertGatedArgs::scratch needs (per-row SwiGLU intermediate [rows][n_ff]).
+/// Scratch bytes SharedExpertGatedArgs::scratch needs (gate and up projections and the output gate of every row).
 inline constexpr uint64_t shared_expert_scratch_bytes(int64_t rows, int64_t n_ff) {
-    return (static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
+    return (static_cast<uint64_t>(rows) * (2 * static_cast<uint64_t>(n_ff) + 1) * 4ull + 255ull) & ~255ull;
 }
 
 /// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).

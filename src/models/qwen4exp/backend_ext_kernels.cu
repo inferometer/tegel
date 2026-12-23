@@ -1,12 +1,12 @@
 // src/models/qwen4exp/backend_ext_kernels.cu - portable CUDA kernels for the Qwen4 old-GPU extension (Phase 1).
 //
 // Plain sm_60+ compatible CUDA (no tensor-core intrinsics, no TMA/clusters/cp.async, no architecture-specific
-// conversions): every weight is decoded element-wise with backend_ext_math.cuh's format decoders, reductions use
-// __shfl_down_sync/shared memory, and every launch is a pure enqueue on the caller's stream (capture-safe; no
-// allocation, no synchronization, no host readback).  Correctness-first scalar kernels; Phase 3 replaces the hot
-// paths with tuned GEMM/MoE kernels.  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
+// conversions): matrix products go through backend_ext_gemm.cu, the kernels here do the steps between them, and every
+// launch is a pure enqueue on the caller's stream (capture-safe; no allocation, no synchronization, no host
+// readback).  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
+#include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 
@@ -68,16 +68,6 @@ __device__ __forceinline__ float block_sum_256(float v) {
     return total;
 }
 
-/// One matrix row dotted with x by a full warp; the result is valid on lane 0.
-__device__ __forceinline__ float warp_dot_row(MatView m, int64_t row, const float* x) {
-    const int lane = threadIdx.x & 31;
-    const uint8_t* rp = m.data + row * m.row_bytes;
-    float acc = 0.0f;
-    for (int64_t k = lane; k < m.cols; k += 32) acc = fmaf(math::load_elem(rp, m.fmt, k), x[k], acc);
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    return acc;
-}
-
 __device__ __forceinline__ float flat_elem(MatView m, int64_t idx) {
     const int64_t r = idx / m.cols;
     const int64_t c = idx - r * m.cols;
@@ -102,15 +92,6 @@ bool grid_blocks(int64_t total, int threads, unsigned& blocks, Result& failure, 
 
 // ---- linear ---------------------------------------------------------------------------------------------------
 
-__global__ void linear_kernel(MatView w, const float* x, float* out, int64_t rows) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t total = rows * w.rows;
-    if (i >= total) return;
-    const int64_t r = i / w.rows;
-    const int64_t o = i - r * w.rows;
-    out[i] = math::dot_row(w.data + o * w.row_bytes, w.fmt, w.cols, x + r * w.cols);
-}
-
 Result linear_op(backend::Device&, const LinearPlan& plan, const LinearArgs& args) {
     MatView w;
     Result e;
@@ -120,11 +101,7 @@ Result linear_op(backend::Device&, const LinearPlan& plan, const LinearArgs& arg
     if (args.rows < 0) return err("linear: negative rows");
     if (args.rows == 0) return {};
     if (args.x == nullptr || args.out == nullptr) return err("linear: null x/out");
-    unsigned blocks = 0;
-    if (!grid_blocks(static_cast<int64_t>(args.rows) * w.rows, kThreads, blocks, e, "linear")) return e;
-    linear_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(w, args.x, args.out,
-                                                                                           args.rows);
-    return launch_check("linear");
+    return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear");
 }
 
 // ---- rms_norm / add_rows / rope -------------------------------------------------------------------------------
@@ -264,68 +241,35 @@ __global__ void hc_norm_kernel(HcNormKernelArgs a) {
     if (threadIdx.x == 0) a.rs[t * a.hc + c] = rs;
 }
 
-struct HcDownKernelArgs {
-    MatView down;
-    MatView inject;
-    MatView norm;
-    const float* R;
-    const float* rs;
-    float* lo;
-    float* inject_out;
-    int64_t hc, n_embd, D, lr;
-    float inv_hc;
-};
-
-__global__ void hc_down_kernel(HcDownKernelArgs a) {
-    const int64_t t = blockIdx.x;
-    const int64_t out_row = blockIdx.y;
-    const bool is_inject = out_row >= a.lr;
-    const int64_t row = is_inject ? out_row - a.lr : out_row;
-    const MatView w = is_inject ? a.inject : a.down;
-    const uint8_t* wr = w.data + row * w.row_bytes;
-    float part = 0.0f;
-    for (int64_t idx = threadIdx.x; idx < a.D; idx += blockDim.x) {
-        const int64_t c = idx / a.n_embd;
-        const float nv = flat_elem(a.norm, idx);
-        const float xn = a.R[t * a.D + idx] * nv * a.rs[t * a.hc + c];
-        part = fmaf(math::load_elem(wr, w.fmt, idx), xn, part);
-    }
-    const float acc = block_sum_256(part);
-    if (threadIdx.x == 0) {
-        if (is_inject) {
-            if (a.inject_out != nullptr) a.inject_out[t * a.hc + row] = acc;
-        } else {
-            a.lo[t * a.lr + row] = math::silu(acc * a.inv_hc);
-        }
-    }
-}
-
-struct HcUpKernelArgs {
-    MatView up;
-    MatView norm;
-    const float* R;
-    const float* rs;
-    const float* lo;
-    float* mixed;
-    int64_t hc, n_embd, D, lr;
-    float inv_hc;
-};
-
-__global__ void hc_up_kernel(HcUpKernelArgs a, int64_t total) {
+/// xn[t][c][d] = R[t][c][d] * norm[c][d] * rs[t][c].
+__global__ void hc_scale_kernel(MatView norm, const float* R, const float* rs, float* xn, int64_t hc, int64_t n_embd,
+                                int64_t total) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
-    const int64_t t = i / a.n_embd;
-    const int64_t d = i - t * a.n_embd;
-    const float* lot = a.lo + t * a.lr;
+    const int64_t D = hc * n_embd;
+    const int64_t t = i / D;
+    const int64_t idx = i - t * D;
+    xn[i] = R[i] * flat_elem(norm, idx) * rs[t * hc + idx / n_embd];
+}
+
+__global__ void hc_lo_kernel(float* lo, float inv_hc, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) lo[i] = math::silu(lo[i] * inv_hc);
+}
+
+/// mixed[t][d] = sum_c xn[t][c][d] * sigmoid(up[t][c][d]) / hc.
+__global__ void hc_mix_kernel(const float* xn, const float* up, float* mixed, int64_t hc, int64_t n_embd, float inv_hc,
+                              int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t t = i / n_embd;
+    const int64_t d = i - t * n_embd;
     float s = 0.0f;
-    for (int64_t c = 0; c < a.hc; ++c) {
-        const int64_t idx = c * a.n_embd + d;
-        const float xn = a.R[t * a.D + idx] * flat_elem(a.norm, idx) * a.rs[t * a.hc + c];
-        const int64_t urow = c * a.n_embd + d;
-        const float uv = math::dot_row(a.up.data + urow * a.up.row_bytes, a.up.fmt, a.lr, lot);
-        s += xn * math::sigmoid(uv);
+    for (int64_t c = 0; c < hc; ++c) {
+        const int64_t at = (t * hc + c) * n_embd + d;
+        s += xn[at] * math::sigmoid(up[at]);
     }
-    a.mixed[i] = s * a.inv_hc;
+    mixed[i] = s * inv_hc;
 }
 
 Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) {
@@ -356,157 +300,138 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (args.apply && (args.bo_prev == nullptr || args.inj_prev == nullptr))
         return err("hc_read: apply needs bo_prev and inj_prev");
     if (args.rows > 2147483647LL || hc > 65535) return err("hc_read: rows/hc exceed grid limits");
-    const bool want_inject = has_inject && args.inject_out != nullptr;
-    const int64_t down_rows = LR + (want_inject ? hc : 0);
-    if (down_rows > 65535) return err("hc_read: down/inject output count exceeds grid.y limit");
-    const int64_t total = args.rows * N;
-    unsigned up_blocks = 0;
-    if (!grid_blocks(total, kThreads, up_blocks, e, "hc_read up")) return e;
+    const uint64_t need = hc_scratch_bytes(args.rows, hc, N);
+    if (args.scratch.data == nullptr || args.scratch.bytes < need)
+        return err("hc_read: scratch too small/absent (needs " + std::to_string(need) + " bytes)");
+    const int64_t rows = args.rows;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    float* xn = static_cast<float*>(args.scratch.data);
+    float* upv = xn + rows * D;
+    unsigned scale_blocks = 0, lo_blocks = 0, mix_blocks = 0;
+    if (!grid_blocks(rows * D, kThreads, scale_blocks, e, "hc_read scale")) return e;
+    if (!grid_blocks(rows * LR, kThreads, lo_blocks, e, "hc_read lo")) return e;
+    if (!grid_blocks(rows * N, kThreads, mix_blocks, e, "hc_read mix")) return e;
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, hc, N, D, plan.eps};
-    hc_norm_kernel<<<dim3(static_cast<unsigned>(args.rows), static_cast<unsigned>(hc)), kThreads, 0, stream>>>(na);
+    hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads, 0, stream>>>(na);
+    hc_scale_kernel<<<scale_blocks, kThreads, 0, stream>>>(norm, args.R, args.rs, xn, hc, N, rows * D);
     if (Result r = launch_check("hc_read norm"); !r.ok()) return r;
-
-    HcDownKernelArgs da{down, inject, norm, args.R, args.rs, args.lo, args.inject_out, hc, N, D, LR,
-                        1.0f / static_cast<float>(hc)};
-    hc_down_kernel<<<dim3(static_cast<unsigned>(args.rows), static_cast<unsigned>(down_rows)), kThreads, 0,
-                     stream>>>(da);
-    if (Result r = launch_check("hc_read down"); !r.ok()) return r;
-
-    HcUpKernelArgs ua{up, norm, args.R, args.rs, args.lo, args.mixed, hc, N, D, LR, 1.0f / static_cast<float>(hc)};
-    hc_up_kernel<<<up_blocks, kThreads, 0, stream>>>(ua, total);
-    return launch_check("hc_read up");
+    if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
+    if (has_inject && args.inject_out != nullptr)
+        if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject"); !r.ok()) return r;
+    hc_lo_kernel<<<lo_blocks, kThreads, 0, stream>>>(args.lo, inv_hc, rows * LR);
+    if (Result r = cuda::gemm(stream, up, args.lo, upv, rows, "hc_read up"); !r.ok()) return r;
+    hc_mix_kernel<<<mix_blocks, kThreads, 0, stream>>>(xn, upv, args.mixed, hc, N, inv_hc, rows * N);
+    return launch_check("hc_read mix");
 }
 
 // ---- Qwen4 GDN ------------------------------------------------------------------------------------------------
 
-struct GdnKernelArgs {
-    MatView qkv, gate, out, alpha, beta, conv;
-    const float* norm_w;
+constexpr int64_t kMaxConvKernel = 8;
+
+/// Per channel over the rows in order: h = silu(conv(history, raw)); the history advances.  In place on qkv.
+__global__ void gdn_conv_kernel(MatView conv, float* qkv, float* hist, int64_t rows, int64_t C, int64_t K) {
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int64_t H = K - 1;
+    const uint8_t* cw = conv.data + c * conv.row_bytes;
+    float w[kMaxConvKernel], h[kMaxConvKernel];
+    for (int64_t k = 0; k < K; ++k) w[k] = math::load_elem(cw, conv.fmt, k);
+    for (int64_t k = 0; k < H; ++k) h[k] = hist[c * H + k];
+    for (int64_t t = 0; t < rows; ++t) {
+        const float raw = qkv[t * C + c];
+        float sum = 0.0f;
+        for (int64_t k = 0; k < H; ++k) sum = fmaf(h[k], w[k], sum);
+        sum = fmaf(raw, w[H], sum);
+        for (int64_t k = 0; k + 1 < H; ++k) h[k] = h[k + 1];
+        h[H - 1] = raw;
+        qkv[t * C + c] = math::silu(sum);
+    }
+    for (int64_t k = 0; k < H; ++k) hist[c * H + k] = h[k];
+}
+
+/// L2 norm of the q and k heads, one warp per (row, head).
+__global__ void gdn_qk_norm_kernel(float* qkv, int64_t C, int64_t S, int64_t heads, int64_t total, float eps) {
+    const int64_t item = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
+    if (item >= total) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t t = item / heads;
+    float* base = qkv + t * C + (item - t * heads) * S;
+    float part = 0.0f;
+    for (int64_t j = lane; j < S; j += 32) part += base[j] * base[j];
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xFFFFFFFFu, part, off);
+    const float inv = math::rsqrt_f32(__shfl_sync(0xFFFFFFFFu, part, 0) + eps);
+    for (int64_t j = lane; j < S; j += 32) base[j] *= inv;
+}
+
+struct GdnRecurrenceArgs {
+    const float* qkv;
+    const float* alpha;
+    const float* beta;
     const float* dt_bias;
     const float* ssm_a;
-    const float* x;
-    float* out_ptr;
     float* state;
-    float* scratch;
-    int64_t rows, n_embd, conv_channels, k_heads, v_heads, S, conv_kernel;
-    bool gate_silu;
-    float eps;
+    float* y;
+    int64_t rows, C, HK, HV, S;
 };
 
-__global__ void gdn_kernel(GdnKernelArgs a) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int64_t HK = a.k_heads, HV = a.v_heads, S = a.S, N = a.n_embd, C = a.conv_channels;
-    const int64_t V = HV * S, K = a.conv_kernel, H = K - 1;
-    float* qkv_buf = a.scratch;
-    float* z_buf = qkv_buf + C;
-    float* alpha_buf = z_buf + V;
-    float* beta_buf = alpha_buf + HV;
-    float* gate_buf = beta_buf + HV;
-    float* y_buf = gate_buf + HV;
-    float* hist = a.state + S * HV * S;
+/// One block per value head, one thread per state column; the rows run in order.
+__global__ void gdn_recurrence_kernel(GdnRecurrenceArgs a) {
+    extern __shared__ float qk[];
+    const int64_t hh = blockIdx.x;
+    const int j = threadIdx.x;
+    const int64_t S = a.S, HK = a.HK, HV = a.HV;
+    const int64_t kh = hh % HK;
+    float* s_q = qk;
+    float* s_k = qk + S;
+    float* col = a.state + hh * S + j;
+    const int64_t step = HV * S;
     const float inv_sqrt_s = math::rsqrt_f32(static_cast<float>(S));
-
     for (int64_t t = 0; t < a.rows; ++t) {
-        const float* xt = a.x + t * N;
-        for (int64_t row = warp; row < C; row += kWarps) {
-            const float v = warp_dot_row(a.qkv, row, xt);
-            if (lane == 0) qkv_buf[row] = v;
-        }
-        for (int64_t row = warp; row < V; row += kWarps) {
-            const float v = warp_dot_row(a.gate, row, xt);
-            if (lane == 0) z_buf[row] = v;
-        }
-        for (int64_t row = warp; row < HV; row += kWarps) {
-            const float va = warp_dot_row(a.alpha, row, xt);
-            const float vb = warp_dot_row(a.beta, row, xt);
-            if (lane == 0) {
-                alpha_buf[row] = va;
-                beta_buf[row] = vb;
-            }
-        }
+        const float* row = a.qkv + t * a.C;
+        s_q[j] = row[kh * S + j];
+        s_k[j] = row[(HK + kh) * S + j];
         __syncthreads();
+        const float v = row[(2 * HK + hh) * S + j];
+        const float gate = math::softplus(a.alpha[t * HV + hh] + a.dt_bias[hh]) * a.ssm_a[hh];
+        const float decay = math::exp_f32(gate);
+        const float be = math::sigmoid(a.beta[t * HV + hh]);
+        float sk = 0.0f;
+        for (int r = 0; r < S; ++r) sk = fmaf(col[r * step], s_k[r], sk);
+        const float delta = (v - decay * sk) * be;
+        float osum = 0.0f;
+        for (int r = 0; r < S; ++r) {
+            const float ns = fmaf(decay, col[r * step], s_k[r] * delta);
+            col[r * step] = ns;
+            osum = fmaf(ns, s_q[r], osum);
+        }
+        a.y[(t * HV + hh) * S + j] = osum * inv_sqrt_s;
+        __syncthreads();
+    }
+}
 
-        // conv + SiLU + history shift; raw projection kept for the history.
-        for (int64_t c = tid; c < C; c += blockDim.x) {
-            float sum = 0.0f;
-            float* hc = hist + c * H;
-            const uint8_t* cw = a.conv.data + c * a.conv.row_bytes;
-            for (int64_t k = 0; k < H; ++k)
-                sum = fmaf(hc[k], math::load_elem(cw, a.conv.fmt, k), sum);
-            const float raw = qkv_buf[c];
-            sum = fmaf(raw, math::load_elem(cw, a.conv.fmt, H), sum);
-            for (int64_t k = 0; k + 1 < H; ++k) hc[k] = hc[k + 1];
-            hc[H - 1] = raw;
-            qkv_buf[c] = math::silu(sum);
-        }
-        __syncthreads();
-        // L2 norm of the first 2*k_heads heads of S channels (q then k).
-        for (int64_t head = warp; head < 2 * HK; head += kWarps) {
-            float* base = qkv_buf + head * S;
-            float part = 0.0f;
-            for (int64_t j = lane; j < S; j += 32) part += base[j] * base[j];
-            for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xFFFFFFFFu, part, off);
-            const float inv = math::rsqrt_f32(__shfl_sync(0xFFFFFFFFu, part, 0) + a.eps);
-            for (int64_t j = lane; j < S; j += 32) base[j] *= inv;
-        }
-        for (int64_t hh = tid; hh < HV; hh += blockDim.x) {
-            gate_buf[hh] = math::softplus(alpha_buf[hh] + a.dt_bias[hh]) * a.ssm_a[hh];
-            beta_buf[hh] = math::sigmoid(beta_buf[hh]);
-        }
-        __syncthreads();
-        // Recurrence: each thread owns one (value head, output column) state column.
-        for (int64_t col = tid; col < V; col += blockDim.x) {
-            const int64_t hh = col / S;
-            const int64_t j = col - hh * S;
-            const int64_t kh = hh % HK;
-            const float decay = math::exp_f32(gate_buf[hh]);
-            const float be = beta_buf[hh];
-            const float* qh = qkv_buf + kh * S;
-            const float* khp = qkv_buf + (HK + kh) * S;
-            const float v = qkv_buf[(2 * HK + hh) * S + j];
-            float sk = 0.0f;
-            for (int64_t r = 0; r < S; ++r) sk = fmaf(a.state[(r * HV + hh) * S + j], khp[r], sk);
-            const float delta = (v - decay * sk) * be;
-            float osum = 0.0f;
-            for (int64_t r = 0; r < S; ++r) {
-                const int64_t idx = (r * HV + hh) * S + j;
-                const float ns = fmaf(decay, a.state[idx], khp[r] * delta);
-                a.state[idx] = ns;
-                osum = fmaf(ns, qh[r], osum);
-            }
-            y_buf[col] = osum * inv_sqrt_s;
-        }
-        __syncthreads();
-        // Closing norm rmsnorm(o, S, eps) * norm_w * act(z), per value head.
-        for (int64_t hh = warp; hh < HV; hh += kWarps) {
-            float* yh = y_buf + hh * S;
-            const float* zh = z_buf + hh * S;
-            float part = 0.0f;
-            for (int64_t j = lane; j < S; j += 32) part += yh[j] * yh[j];
-            for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xFFFFFFFFu, part, off);
-            const float scale = math::rsqrt_f32(__shfl_sync(0xFFFFFFFFu, part, 0) / static_cast<float>(S) + a.eps);
-            for (int64_t j = lane; j < S; j += 32) {
-                const float zv = zh[j];
-                const float act = a.gate_silu ? math::silu(zv) : math::sigmoid(zv);
-                yh[j] = ((yh[j] * scale) * a.norm_w[j]) * act;
-            }
-        }
-        __syncthreads();
-        for (int64_t d = warp; d < N; d += kWarps) {
-            const float v = warp_dot_row(a.out, d, y_buf);
-            if (lane == 0) a.out_ptr[t * N + d] = v;
-        }
-        __syncthreads();
+/// y = rms_norm(y head) * norm_w * act(z), one warp per (row, value head).
+__global__ void gdn_close_kernel(float* y, const float* z, const float* norm_w, int64_t S, int64_t total, bool gate_silu,
+                                 float eps) {
+    const int64_t item = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
+    if (item >= total) return;
+    const int lane = threadIdx.x & 31;
+    float* yh = y + item * S;
+    const float* zh = z + item * S;
+    float part = 0.0f;
+    for (int64_t j = lane; j < S; j += 32) part += yh[j] * yh[j];
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xFFFFFFFFu, part, off);
+    const float scale = math::rsqrt_f32(__shfl_sync(0xFFFFFFFFu, part, 0) / static_cast<float>(S) + eps);
+    for (int64_t j = lane; j < S; j += 32) {
+        const float act = gate_silu ? math::silu(zh[j]) : math::sigmoid(zh[j]);
+        yh[j] = ((yh[j] * scale) * norm_w[j]) * act;
     }
 }
 
 Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (plan.n_embd <= 0 || plan.conv_channels <= 0 || plan.k_heads <= 0 || plan.v_heads <= 0 ||
-        plan.state_size <= 0 || plan.conv_kernel < 2)
+        plan.state_size <= 0 || plan.state_size > 1024 || plan.conv_kernel < 2 || plan.conv_kernel > kMaxConvKernel)
         return err("gdn: invalid geometry");
     if (plan.v_heads % plan.k_heads != 0) return err("gdn: v_heads must be a multiple of k_heads");
     const int64_t S = plan.state_size, HK = plan.k_heads, HV = plan.v_heads;
@@ -533,15 +458,33 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (args.rows == 0) return {};
     if (args.x == nullptr || args.out == nullptr || args.state == nullptr)
         return err("gdn: null x/out/state");
-    const uint64_t need = gdn_scratch_bytes(C, HV, S);
+    const uint64_t need = gdn_scratch_bytes(args.rows, C, HV, S);
     if (args.scratch.data == nullptr || args.scratch.bytes < need)
         return err("gdn: scratch too small/absent (needs " + std::to_string(need) + " bytes)");
-    GdnKernelArgs ka{qkv,      gate,       out,       alpha,    beta,      conv,
-                     plan.norm_w, plan.dt_bias, plan.ssm_a, args.x,  args.out,  args.state,
-                     static_cast<float*>(args.scratch.data), args.rows, plan.n_embd, C, HK, HV, S, K,
-                     plan.gate_silu, plan.eps};
-    gdn_kernel<<<1, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
-    return launch_check("gdn");
+    const int64_t rows = args.rows;
+    cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
+    float* qkv_buf = static_cast<float*>(args.scratch.data);
+    float* z_buf = qkv_buf + rows * C;
+    float* y_buf = z_buf + rows * V;
+    float* alpha_buf = y_buf + rows * V;
+    float* beta_buf = alpha_buf + rows * HV;
+    if (Result r = cuda::gemm(stream, qkv, args.x, qkv_buf, rows, "gdn qkv"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
+    unsigned conv_blocks = 0, norm_blocks = 0, close_blocks = 0;
+    if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
+    if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;
+    if (!grid_blocks(rows * HV, kWarps, close_blocks, e, "gdn close")) return e;
+    gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C, K);
+    gdn_qk_norm_kernel<<<norm_blocks, kThreads, 0, stream>>>(qkv_buf, C, S, 2 * HK, rows * 2 * HK, plan.eps);
+    GdnRecurrenceArgs ra{qkv_buf, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, rows, C, HK, HV, S};
+    gdn_recurrence_kernel<<<static_cast<unsigned>(HV), static_cast<unsigned>(S), static_cast<size_t>(2 * S) * sizeof(float),
+                            stream>>>(ra);
+    gdn_close_kernel<<<close_blocks, kThreads, 0, stream>>>(y_buf, z_buf, plan.norm_w, S, rows * HV, plan.gate_silu,
+                                                            plan.eps);
+    if (Result r = launch_check("gdn"); !r.ok()) return r;
+    return cuda::gemm(stream, out, y_buf, args.out, rows, "gdn out");
 }
 
 Result gdn_step_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
@@ -550,11 +493,12 @@ Result gdn_chunk_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args
 // ---- PLE ------------------------------------------------------------------------------------------------------
 
 struct PleKernelArgs {
-    MatView key, value, conv;
+    MatView conv;
+    float* key_rows;          ///< [rows][D] key projection
+    const float* value_rows;  ///< [rows][n_embd] value projection
     const float* norm_key;
     const float* norm_query;
     const float* norm_conv;
-    const float* emb;
     float* R;
     float* hist_rows;
     float* scratch;
@@ -563,30 +507,18 @@ struct PleKernelArgs {
 
 __global__ void ple_kernel(PleKernelArgs a) {
     const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
     const int64_t N = a.n_embd, D = a.D, K = a.conv_kernel, H = a.hist_count, HC = a.hc;
     const float eps = 1e-6f;
     const float inv_sqrt_n = math::rsqrt_f32(static_cast<float>(N));
-    float* key_buf = a.scratch;
-    float* query_buf = key_buf + D;
+    float* query_buf = a.scratch;
     float* gated_buf = query_buf + D;
     float* normalized_buf = gated_buf + D;
-    float* value_buf = normalized_buf + D;
     __shared__ float s_gate[kPleMaxHc];
 
     for (int64_t t = 0; t < a.rows; ++t) {
-        const float* emb = a.emb + t * N;
+        float* key_buf = a.key_rows + t * D;
+        const float* value_buf = a.value_rows + t * N;
         float* hidden = a.R + t * D;
-        for (int64_t row = warp; row < D; row += kWarps) {
-            const float v = warp_dot_row(a.key, row, emb);
-            if (lane == 0) key_buf[row] = v;
-        }
-        for (int64_t row = warp; row < N; row += kWarps) {
-            const float v = warp_dot_row(a.value, row, emb);
-            if (lane == 0) value_buf[row] = v;
-        }
-        __syncthreads();
         // query_buf = grouped_norm(hidden, norm_query) (copy hidden first).
         for (int64_t i = tid; i < D; i += blockDim.x) query_buf[i] = hidden[i];
         __syncthreads();
@@ -686,51 +618,32 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
     if (args.rows == 0) return {};
     if (args.emb == nullptr || args.R == nullptr || args.hist_rows == nullptr)
         return err("ple_block: null emb/R/hist_rows");
-    const uint64_t need = ple_scratch_bytes(HC, N);
+    const uint64_t need = ple_scratch_bytes(args.rows, HC, N);
     if (args.scratch.data == nullptr || args.scratch.bytes < need)
         return err("ple_block: scratch too small/absent (needs " + std::to_string(need) + " bytes)");
-    PleKernelArgs ka{key,       value,         conv,        plan.norm_key, plan.norm_query, plan.norm_conv,
-                     args.emb,  args.R,         args.hist_rows, static_cast<float*>(args.scratch.data),
-                     args.rows, HC,            N,           D,             K,              dilation,
-                     hist_count};
+    cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
+    const int64_t rows = args.rows;
+    float* key_rows = static_cast<float*>(args.scratch.data);
+    float* value_rows = key_rows + rows * D;
+    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, rows, "ple key"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, value, args.emb, value_rows, rows, "ple value"); !r.ok()) return r;
+    PleKernelArgs ka{conv,   key_rows,       value_rows,        plan.norm_key, plan.norm_query, plan.norm_conv,
+                     args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
+                     D,      K,              dilation,          hist_count};
     ple_kernel<<<1, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
     return launch_check("ple_block");
 }
 
 // ---- gated shared expert -------------------------------------------------------------------------------------
 
-struct SharedKernelArgs {
-    MatView gate, up, down, gate_vec;
-    const float* x;
-    float* out;
-    float* scratch;
-    int64_t rows, n_embd, n_ff;
-};
+__global__ void swiglu_kernel(float* gate, const float* up, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) gate[i] = math::silu(gate[i]) * up[i];
+}
 
-__global__ void shared_expert_kernel(SharedKernelArgs a) {
-    const int64_t r = blockIdx.x;
-    if (r >= a.rows) return;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int64_t N = a.n_embd, F = a.n_ff;
-    const float* xr = a.x + r * N;
-    float* yr = a.out + r * N;
-    float* h = a.scratch + r * F;
-    float part = 0.0f;
-    for (int64_t i = tid; i < N; i += blockDim.x) part = fmaf(flat_elem(a.gate_vec, i), xr[i], part);
-    const float gdot = block_sum_256(part);
-    const float g = math::sigmoid(gdot);
-    for (int64_t f = warp; f < F; f += kWarps) {
-        const float gv = warp_dot_row(a.gate, f, xr);
-        const float uv = warp_dot_row(a.up, f, xr);
-        if (lane == 0) h[f] = math::silu(gv) * uv;
-    }
-    __syncthreads();
-    for (int64_t d = warp; d < N; d += kWarps) {
-        const float v = warp_dot_row(a.down, d, h);
-        if (lane == 0) yr[d] = v * g;
-    }
+__global__ void row_gate_kernel(float* y, const float* g, int64_t n_embd, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < total) y[i] *= math::sigmoid(g[i / n_embd]);
 }
 
 Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& plan,
@@ -752,11 +665,28 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     const uint64_t need = shared_expert_scratch_bytes(args.rows, plan.n_ff);
     if (args.scratch.data == nullptr || args.scratch.bytes < need)
         return err("shared_expert_gated: scratch too small/absent (needs " + std::to_string(need) + " bytes)");
-    if (args.rows > 2147483647LL) return err("shared_expert_gated: rows exceed grid limit");
-    SharedKernelArgs ka{gate,     up,          down,     gv,       args.x, args.out,
-                        static_cast<float*>(args.scratch.data), args.rows, plan.n_embd, plan.n_ff};
-    shared_expert_kernel<<<static_cast<unsigned>(args.rows), kThreads, 0,
-                           static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    // The gate vector may be stored [1][n_embd] or [n_embd][1]; one contiguous row either way.
+    if (gv.rows != 1) {
+        if (math::block_elems(gv.fmt) != 1 || gv.row_bytes != math::block_bytes(gv.fmt) * gv.cols)
+            return err("shared_expert_gated: gate_vec is not one contiguous row");
+        gv.row_bytes *= gv.rows;
+        gv.cols *= gv.rows;
+        gv.rows = 1;
+    }
+    const int64_t rows = args.rows, F = plan.n_ff, N = plan.n_embd;
+    cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
+    float* h = static_cast<float*>(args.scratch.data);
+    float* u = h + rows * F;
+    float* g = u + rows * F;
+    unsigned act_blocks = 0, out_blocks = 0;
+    if (!grid_blocks(rows * F, kThreads, act_blocks, e, "shared_expert_gated")) return e;
+    if (!grid_blocks(rows * N, kThreads, out_blocks, e, "shared_expert_gated")) return e;
+    if (Result r = cuda::gemm(stream, gate, args.x, h, rows, "shared gate"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, gv, args.x, g, rows, "shared gate_vec"); !r.ok()) return r;
+    swiglu_kernel<<<act_blocks, kThreads, 0, stream>>>(h, u, rows * F);
+    if (Result r = cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
+    row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
     return launch_check("shared_expert_gated");
 }
 
