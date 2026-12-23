@@ -15,9 +15,9 @@ constexpr int kMxfp4 = 39;
 
 PromptExperts::~PromptExperts() {
     auto& mem = backend::WeightMemory::instance();
-    for (void* p : {rounded_, static_cast<void*>(same_), static_cast<void*>(tables_d_)})
+    for (void* p : {rounded_, static_cast<void*>(same_)})
         if (p != nullptr) mem.free(p);
-    cudaFreeHost(tables_h_);
+    cudaFreeHost(tables_);
 }
 
 bool PromptExperts::covers(const Geometry& g) {
@@ -36,8 +36,7 @@ bool PromptExperts::open(const Geometry& g, int most, int total, std::string& er
     auto& mem = backend::WeightMemory::instance();
     cudaError_t e = mem.alloc(&rounded_, mmq::q8_bytes(most, std::max(n_in_, n_ff_)));
     if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&same_), static_cast<size_t>(most) * 4);
-    if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&tables_d_), bytes);
-    if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_h_), bytes, cudaHostAllocDefault);
+    if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_), bytes, cudaHostAllocMapped);
     if (e != cudaSuccess) return err = std::string("the int8 experts' buffers: ") + cudaGetErrorString(e), false;
     mmq::iota(same_, most, nullptr);
     mmq::load(kMxfp4, n_ff_, true);
@@ -52,9 +51,8 @@ bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const flo
     size_t pairs = 0, longest = 0;
     for (const Work& w : work) pairs += w.pairs->size(), longest = std::max(longest, w.pairs->size());
     used_ = (used_ + 7) / 8 * 8;
-    const size_t at = used_, bytes = n * 16 + (n + 1) * 4 + pairs * 8;
-    used_ += bytes;
-    auto** up = reinterpret_cast<const void**>(tables_h_ + at);
+    auto** up = reinterpret_cast<const void**>(tables_ + used_);
+    used_ += n * 16 + (n + 1) * 4 + pairs * 8;
     const void** down = up + n;
     auto* bounds = reinterpret_cast<int32_t*>(down + n);
     int32_t *from = bounds + n + 1, *to = from + pairs;
@@ -67,26 +65,23 @@ bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const flo
         for (const int32_t p : *work[e].pairs) from[i] = p / k_, to[i++] = p;
     }
     bounds[n] = i;
-    if (const cudaError_t e = cudaMemcpyAsync(tables_d_ + at, tables_h_ + at, bytes, cudaMemcpyHostToDevice, s); e != cudaSuccess)
-        return err = std::string("the int8 experts' tables: ") + cudaGetErrorString(e), false;
-    const auto card = [&](const auto* host) { return reinterpret_cast<decltype(host)>(tables_d_ + (reinterpret_cast<const uint8_t*>(host) - tables_h_)); };
 
     mmq::Product m;
     m.type = kMxfp4;
     m.n = static_cast<int>(n);
     m.xq = rounded_;
-    m.bounds = card(static_cast<const int32_t*>(bounds));
+    m.bounds = bounds;
     m.total_rows = static_cast<int64_t>(pairs), m.max_rows = static_cast<int64_t>(longest);
-    mmq::quantize(x, card(static_cast<const int32_t*>(from)), rounded_, kMxfp4, n_in_, n_in_, m.total_rows, s);
+    mmq::quantize(x, from, rounded_, kMxfp4, n_in_, n_in_, m.total_rows, s);
     m.w_rows = n_ff_, m.w_cols = n_in_, m.expert_bytes = up_bytes;
-    m.w_ptrs = card(static_cast<const void* const*>(up));
+    m.w_ptrs = up;
     m.ids = same_, m.dst = hidden, m.ld_dst = n_ff_;
     products_->run(m, s);
     relu2(hidden, hidden, m.total_rows * n_ff_, cap_, s);
     mmq::quantize(hidden, nullptr, rounded_, kMxfp4, n_ff_, n_ff_, m.total_rows, s);
     m.w_rows = n_in_, m.w_cols = n_ff_, m.expert_bytes = static_cast<size_t>(n_in_) * backend::mx::mxfp4_row_bytes(n_ff_);
-    m.w_ptrs = card(static_cast<const void* const*>(down));
-    m.ids = card(static_cast<const int32_t*>(to)), m.dst = out, m.ld_dst = n_in_;
+    m.w_ptrs = down;
+    m.ids = to, m.dst = out, m.ld_dst = n_in_;
     products_->run(m, s);
     return true;
 }

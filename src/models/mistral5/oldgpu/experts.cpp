@@ -26,10 +26,13 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 RoutedExperts::~RoutedExperts() {
     uploads_.close();
     for (Stage& b : stage_) {
-        cudaFreeHost(b.host);
         if (b.dev) backend::WeightMemory::instance().free(b.dev);
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.used) cudaEventDestroy(b.used);
+    }
+    for (HostStage& h : host_stage_) {
+        cudaFreeHost(h.mem);
+        if (h.copied) cudaEventDestroy(h.copied);
     }
     cudaFreeHost(items_h_);
     if (items_d_) backend::WeightMemory::instance().free(items_d_);
@@ -47,10 +50,13 @@ bool RoutedExperts::open(const Setup& s, std::string& err) {
     auto& mem = backend::WeightMemory::instance();
     if (!good(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "the experts' copy stream", err)) return false;
     for (Stage& b : stage_)
-        if (!good(cudaHostAlloc(reinterpret_cast<void**>(&b.host), kStageBlobs * blob_bytes_, cudaHostAllocDefault), "the experts' staging memory", err) ||
-            !good(mem.alloc(reinterpret_cast<void**>(&b.dev), kStageBlobs * blob_bytes_), "the experts' staging buffers", err) ||
+        if (!good(mem.alloc(reinterpret_cast<void**>(&b.dev), kStageBlobs * blob_bytes_), "the experts' staging buffers", err) ||
             !good(cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming), "an event", err) ||
             !good(cudaEventCreateWithFlags(&b.used, cudaEventDisableTiming), "an event", err))
+            return false;
+    for (HostStage& h : host_stage_)
+        if (!good(cudaHostAlloc(reinterpret_cast<void**>(&h.mem), kStageBlobs * blob_bytes_, cudaHostAllocDefault), "the experts' staging memory", err) ||
+            !good(cudaEventCreateWithFlags(&h.copied, cudaEventDisableTiming), "an event", err))
             return false;
     if (!good(cudaHostAlloc(reinterpret_cast<void**>(&items_h_), pairs * sizeof(mx::Item), cudaHostAllocDefault), "the experts' items", err) ||
         !good(mem.alloc(reinterpret_cast<void**>(&items_d_), pairs * sizeof(mx::Item)), "the experts' items", err) ||
@@ -81,17 +87,17 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
     if (slots == 0) return true;
     if (!cache_.open(slots, s_.n_layers, s_.geo->n_expert, static_cast<int64_t>(blob_bytes_), err, s_.stream)) return false;
     for (int64_t at = 0; at < slots; at += kStageBlobs) {
-        Stage& b = stage_[next_stage_++ % kStages];
+        HostStage& b = host_stage_[next_host_++ % kHostStages];
         const int64_t n = std::min<int64_t>(kStageBlobs, slots - at);
         std::vector<core::CopyCrew::Piece> pieces;
         for (int64_t i = 0; i < n; ++i) {
             const auto [layer, e] = s_.ranked[static_cast<size_t>(at + i)];
-            pieces.push_back({b.host + static_cast<size_t>(i) * blob_bytes_, blob(layer, e), blob_bytes_});
+            pieces.push_back({b.mem + static_cast<size_t>(i) * blob_bytes_, blob(layer, e), blob_bytes_});
         }
         cudaEventSynchronize(b.copied);
         crew_.copy(pieces);
         for (int64_t i = 0; i < n; ++i)
-            if (!cache_.fill_slot(static_cast<int32_t>(at + i), b.host + static_cast<size_t>(i) * blob_bytes_, copy_, err)) return false;
+            if (!cache_.fill_slot(static_cast<int32_t>(at + i), b.mem + static_cast<size_t>(i) * blob_bytes_, copy_, err)) return false;
         cudaEventRecord(b.copied, copy_);
     }
     return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, blob_bytes_, kUploads, slots, err);
@@ -236,30 +242,76 @@ bool RoutedExperts::launch(const Call& c, const std::vector<Group>& g, const std
     return true;
 }
 
-bool RoutedExperts::stream_missing(const Call& c, const std::vector<Group>& g, std::string& err) {
-    for (size_t at = 0; at < g.size(); at += kStageBlobs) {
-        const std::vector<Group> part(g.begin() + static_cast<std::ptrdiff_t>(at),
-                                      g.begin() + static_cast<std::ptrdiff_t>(std::min(g.size(), at + kStageBlobs)));
-        Stage& b = stage_[next_stage_++ % kStages];
-        std::vector<const uint8_t*> dev, from;
-        std::vector<core::CopyCrew::Piece> pieces;   // the ones the bus cannot read where they are
-        for (const Group& e : part) {
-            const size_t off = dev.size() * blob_bytes_;
-            dev.push_back(b.dev + off);
-            from.push_back(blob(c.layer, e.expert));
-            if (place_[key(c.layer, e.expert)] < 0) {
-                pieces.push_back({b.host + off, from.back(), blob_bytes_});
-                from.back() = b.host + off;
-            }
+bool RoutedExperts::send(Stage& b, int layer, std::vector<int32_t> experts, std::string& err) {
+    b.experts = std::move(experts);
+    std::vector<const uint8_t*> from;
+    std::vector<core::CopyCrew::Piece> pieces;   // the ones the bus cannot read where they are
+    HostStage& h = host_stage_[next_host_ % kHostStages];
+    for (size_t i = 0; i < b.experts.size(); ++i) {
+        from.push_back(blob(layer, b.experts[i]));
+        if (place_[key(layer, b.experts[i])] >= 0) continue;
+        pieces.push_back({h.mem + i * blob_bytes_, from.back(), blob_bytes_});
+        from.back() = h.mem + i * blob_bytes_;
+    }
+    if (!pieces.empty()) {
+        ++next_host_;
+        if (!good(cudaEventSynchronize(h.copied), "an expert copy", err)) return false;
+        crew_.copy(pieces);
+    }
+    cudaStreamWaitEvent(copy_, b.used, 0);
+    for (size_t i = 0; i < from.size(); ++i)
+        if (!good(cudaMemcpyAsync(b.dev + i * blob_bytes_, from[i], blob_bytes_, cudaMemcpyHostToDevice, copy_), "an expert copy", err)) return false;
+    if (!pieces.empty()) cudaEventRecord(h.copied, copy_);
+    cudaEventRecord(b.copied, copy_);
+    return true;
+}
+
+bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
+    ahead_ = 0;
+    if (rows < kAheadRows) return true;
+    std::vector<int32_t> e;   // an expert in the file would hold up the host, and one still on its way to RAM is not there yet
+    for (int32_t i = 0; i < s_.geo->n_expert; ++i) {
+        const int32_t slot = heat_.slot_of(layer, i), p = place_[key(layer, i)];
+        if ((slot == core::ExpertHeat::kNone || !uploads_.holds(slot)) && p >= 0 && arriving_[static_cast<size_t>(p)] == 0) e.push_back(i);
+    }
+    const size_t n = std::min<size_t>(e.size(), kStages * kStageBlobs);
+    std::partial_sort(e.begin(), e.begin() + static_cast<std::ptrdiff_t>(n), e.end(), [&](int32_t a, int32_t b) {
+        const double x = heat_.heat(layer, a), y = heat_.heat(layer, b);
+        return x != y ? x > y : a < b;
+    });
+    for (size_t at = 0; at < n; at += kStageBlobs, ++ahead_) {
+        const auto first = e.begin() + static_cast<std::ptrdiff_t>(at), last = e.begin() + static_cast<std::ptrdiff_t>(std::min(n, at + kStageBlobs));
+        if (!send(stage_[(next_stage_ + static_cast<unsigned>(ahead_)) % kStages], layer, {first, last}, err)) return false;
+    }
+    return true;
+}
+
+bool RoutedExperts::stream_missing(const Call& c, std::vector<Group>& g, std::string& err) {
+    std::vector<int> group_of(static_cast<size_t>(s_.geo->n_expert), -1);
+    for (size_t i = 0; i < g.size(); ++i) group_of[static_cast<size_t>(g[i].expert)] = static_cast<int>(i);
+    std::vector<int32_t> rest;
+    size_t sent = 0;
+    for (int ahead = std::exchange(ahead_, 0);; --ahead) {
+        Stage& b = stage_[next_stage_ % kStages];
+        if (ahead == 0)   // what no stage brought
+            for (const Group& e : g)
+                if (group_of[static_cast<size_t>(e.expert)] >= 0) rest.push_back(e.expert);
+        if (ahead <= 0) {
+            if (sent == rest.size()) return true;
+            const size_t to = std::min(rest.size(), sent + kStageBlobs);
+            if (!send(b, c.layer, {rest.begin() + static_cast<std::ptrdiff_t>(sent), rest.begin() + static_cast<std::ptrdiff_t>(to)}, err)) return false;
+            sent = to;
         }
-        if (!pieces.empty()) {
-            if (!good(cudaEventSynchronize(b.copied), "an expert copy", err)) return false;
-            crew_.copy(pieces);
+        ++next_stage_;
+        std::vector<Group> part;
+        std::vector<const uint8_t*> dev;
+        for (size_t i = 0; i < b.experts.size(); ++i) {
+            const int at = std::exchange(group_of[static_cast<size_t>(b.experts[i])], -1);
+            if (at < 0) continue;
+            part.push_back(std::move(g[static_cast<size_t>(at)]));
+            dev.push_back(b.dev + i * blob_bytes_);
         }
-        cudaStreamWaitEvent(copy_, b.used, 0);
-        for (size_t i = 0; i < part.size(); ++i)
-            if (!good(cudaMemcpyAsync(b.dev + i * blob_bytes_, from[i], blob_bytes_, cudaMemcpyHostToDevice, copy_), "an expert copy", err)) return false;
-        cudaEventRecord(b.copied, copy_);
+        if (part.empty()) continue;
         cudaStreamWaitEvent(s_.stream, b.copied, 0);
         if (!launch(c, part, dev, err)) return false;
         for (size_t i = 0; i < part.size(); ++i) {   // on the stream, after every kernel that reads the place
@@ -275,7 +327,6 @@ bool RoutedExperts::stream_missing(const Call& c, const std::vector<Group>& g, s
         }
         cudaEventRecord(b.used, s_.stream);
     }
-    return true;
 }
 
 bool RoutedExperts::on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err) {

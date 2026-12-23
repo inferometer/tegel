@@ -52,6 +52,10 @@ public:
     /// After its layers.
     void end(int rows) { heat_.advance(rows); }
 
+    /// A long prompt chunk uses most of a layer's experts: the likeliest of those off the card start on their way up while
+    /// the layer's other work runs. The next run() is this layer's.
+    bool read_ahead(int layer, int rows, std::string& err);
+
     /// One layer's rows. `ids`, `host_x` and `off` are host memory the card's queued work no longer touches.
     struct Call {
         int layer = 0, rows = 0;
@@ -82,7 +86,7 @@ private:
     template <class BlobOf>
     backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, BlobOf blob_of);
     bool launch(const Call& c, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
-    bool stream_missing(const Call& c, const std::vector<Group>& g, std::string& err);
+    bool stream_missing(const Call& c, std::vector<Group>& g, std::string& err);
     /// The pairs of `ids` (-1: not among them), whose blobs lie `blob_bytes_` apart from `base` on.
     bool on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(s_.geo->n_expert) + static_cast<size_t>(expert); }
@@ -97,7 +101,9 @@ private:
     bool bring_back(int32_t slot, size_t expert, int32_t p, std::string& err);
 
     static constexpr int kStageBlobs = 16;       ///< experts a staging buffer holds
-    static constexpr int kStages = 3;
+    static constexpr int kStages = 8;            ///< what read_ahead sends at most
+    static constexpr int kHostStages = 3;
+    static constexpr int kAheadRows = 512;
     static constexpr int kMaxItems = 4096;       ///< pairs a launch takes: the hidden rows' buffer
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
     static constexpr int kUploads = 4;           ///< admissions under way at once
@@ -106,9 +112,16 @@ private:
     static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, on its int8 cores if it has them
 
     struct Stage {
-        uint8_t *host = nullptr, *dev = nullptr;
+        uint8_t* dev = nullptr;
         cudaEvent_t copied = nullptr, used = nullptr;
+        std::vector<int32_t> experts;            ///< by place
     };
+    struct HostStage {                           ///< for the experts the bus cannot read where they are
+        uint8_t* mem = nullptr;
+        cudaEvent_t copied = nullptr;
+    };
+    /// Queues the copies of a layer's experts into `b`, after the last launch that reads it.
+    bool send(Stage& b, int layer, std::vector<int32_t> experts, std::string& err);
     Setup s_;
     int n_in_ = 0, n_ff_ = 0, k_ = 0;
     size_t blob_bytes_ = 0;
@@ -118,7 +131,9 @@ private:
     core::CopyCrew crew_;
     cudaStream_t copy_ = nullptr;
     Stage stage_[kStages];
-    int next_stage_ = 0;
+    HostStage host_stage_[kHostStages];
+    unsigned next_stage_ = 0, next_host_ = 0;
+    int ahead_ = 0;                              ///< stages from next_stage_ on that read_ahead filled
     backend::mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
     int n_items_ = 0;
     float* hidden_ = nullptr;

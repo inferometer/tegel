@@ -162,7 +162,7 @@ bool Stage::buffers(std::string& err) {
     if (!(take(streams_, R * kStreams * E, what, err) && take(upd_, R * E, what, err) && take(routed_, R * E, what, err) &&
           take(xr_, R * E, what, err) && take(xa_, R * E, what, err) && take(lat_, R * L, what, err) && take(weights_, R * k, what, err) &&
           take(pairs_, R * k * L, what, err) && take(pos_, R, what, err) && take(ids_, R * k, what, err) && take(iota_, R, what, err) &&
-          take(off_, R * k, what, err) && take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
+          take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
           take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
           take(half_, P * std::max<size_t>(E, static_cast<size_t>(g_.n_ff)), what, err) && take(rlog_, R * g_.n_expert, what, err)))
         return false;
@@ -320,10 +320,8 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, std::string& err
     RoutedExperts::Call c;
     c.layer = b.moe, c.rows = rows, c.prompt = prompt;
     c.ids = ids_h_, c.x = lat_, c.host_x = lat_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
-    if (!experts_.run(c, err) ||
-        !good(cudaMemcpyAsync(off_, off_h_, static_cast<size_t>(rows) * g_.n_used, cudaMemcpyHostToDevice, stream_), "the experts' rows", err))
-        return false;
-    latent_combine_split(pairs_, pairs_h_, off_, weights_, rows, g_.n_used, g_.n_latent, b.lat_norm, g_.rms_eps, lat_, stream_);
+    if (!experts_.run(c, err)) return false;
+    latent_combine_split(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_latent, b.lat_norm, g_.rms_eps, lat_, stream_);
     return mx::bf16_rows(stream_, b.lat_up, g_.n_embd, g_.n_latent, lat_, routed_, rows, err);
 }
 
@@ -354,6 +352,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
         return r;
     };
     for (const Block& b : blocks_) {
+        if (prompt && b.moe >= 0 && !experts_.read_ahead(b.moe, rows, err)) return false;
         if (b.kind != Kind::Mlp) {
             if (b.moe >= 0) {
                 step({read(b.moe_read, b.moe_norm, xr_), read(b.attn.read, b.attn_norm, xa_)});

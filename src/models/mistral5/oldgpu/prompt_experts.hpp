@@ -28,7 +28,7 @@ public:
     static bool covers(const Geometry& g);
     /// `most`: the pairs of one launch. `total`: the pairs between two begin() calls, over at most n_expert experts.
     bool open(const Geometry& g, int most, int total, std::string& err);
-    /// The work queued before has been read from the host.
+    /// The work queued before has run.
     void begin() { used_ = 0; }
     /// out[p] = expert(x[p / n_used]) for the work's pairs, at most `most` of them. `hidden`: most * n_ff_exp floats.
     bool run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, std::string& err);
@@ -39,7 +39,7 @@ private:
     std::unique_ptr<prefill::mmq::Context> products_;
     void* rounded_ = nullptr;
     int32_t* same_ = nullptr;                          ///< i at i
-    uint8_t *tables_h_ = nullptr, *tables_d_ = nullptr;
+    uint8_t* tables_ = nullptr;   ///< page-locked; the card reads them in place: a copy would wait behind the experts on their way up
     size_t used_ = 0;
 };
 
