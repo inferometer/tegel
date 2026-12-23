@@ -198,6 +198,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     RoutedExperts::Setup e;
     e.geo = &g_;
     e.blobs = s.file + s.pack->experts_range.offset;
+    e.file = s.pack->experts_range;
     e.layers = n_moe_ > 0 ? &s.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
     e.n_layers = n_moe_;
     e.max_rows = s.chunk;
@@ -205,7 +206,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     e.stream = stream_;
     for (const auto& [layer, expert] : s.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
-    return experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err);
+    return experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
 bool Stage::reset(std::string& err) {

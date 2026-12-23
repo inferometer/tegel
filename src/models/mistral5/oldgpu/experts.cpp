@@ -3,10 +3,12 @@
 
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include <thread>
 
 namespace basalt::models::mistral5::oldgpu {
 namespace mx = backend::mx;
@@ -17,11 +19,6 @@ bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
     return false;
-}
-
-int cpu_threads() {
-    static const int n = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / 2);   // a core's second thread adds none
-    return n;
 }
 
 }  // namespace
@@ -38,6 +35,7 @@ RoutedExperts::~RoutedExperts() {
     if (items_d_) backend::WeightMemory::instance().free(items_d_);
     if (hidden_) backend::WeightMemory::instance().free(hidden_);
     if (copy_) cudaStreamDestroy(copy_);
+    drop_ram();
 }
 
 bool RoutedExperts::open(const Setup& s, std::string& err) {
@@ -73,6 +71,9 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
                         ? static_cast<int64_t>((room - keep_free - core::ExpertCache::kReadPast) / blob_bytes_) : 0;
     slots = std::min(slots, every);
     heat_.open(s_.n_layers, s_.geo->n_expert, slots, s_.ranked);
+    place_.assign(static_cast<size_t>(every), -1);
+    in_file_ = every - slots;
+    for (int64_t i = 0; i < slots; ++i) owner_.push_back(key(s_.ranked[static_cast<size_t>(i)].first, s_.ranked[static_cast<size_t>(i)].second));
     if (slots == 0) return true;
     if (!cache_.open(slots, s_.n_layers, s_.geo->n_expert, static_cast<int64_t>(blob_bytes_), err, s_.stream)) return false;
     for (int64_t at = 0; at < slots; at += kStageBlobs) {
@@ -92,19 +93,104 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
     return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, blob_bytes_, kUploads, slots, err);
 }
 
+void RoutedExperts::drop_ram() {
+    if (ram_.data() != nullptr && !ram_.allocation_pinned()) core::unpin_ram(ram_.data(), ram_pin_);
+    ram_.reset();
+    ram_pin_ = {};
+}
+
+bool RoutedExperts::hold(std::string& err) {
+    if (in_file_ == 0) return true;
+    const uint64_t want = static_cast<uint64_t>(in_file_ + kUploads) * blob_bytes_, reserve = core::plan_reserve(platform::ram_reserve());
+    platform::HostMemory hm;
+    uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, reserve, true) : 0;
+    if (room < want) {
+        const uint64_t keep = core::file_cache_keep(hm.available, reserve, true, want, {static_cast<uint64_t>(s_.geo->n_expert) * blob_bytes_, 0});
+        room = core::ram_tier_room(hm, reserve, true, keep);
+    }
+    const int64_t places = static_cast<int64_t>(std::min(room, want) / blob_bytes_), n = places - kUploads;
+    const uint64_t bytes = static_cast<uint64_t>(places) * blob_bytes_;
+    const auto mapped = [&](const std::string& why) {
+        drop_ram();
+        basalt::log::warn("basalt mistral5", "%lld experts are read from the mapped file: %s", static_cast<long long>(in_file_), why.c_str());
+        return true;
+    };
+    if (n <= 0) return mapped("not enough free RAM to hold them");
+    if (!ram_.allocate(bytes, true, true, false)) return mapped("their RAM was refused");
+    std::vector<std::pair<int32_t, int32_t>> held(s_.ranked.begin() + cache_.slots(), s_.ranked.begin() + cache_.slots() + n);
+    std::sort(held.begin(), held.end());   // neighbours in the file are read together
+    core::LoadPlan plan;
+    const int file = plan.file(s_.file.path);
+    for (int64_t i = 0; i < n; ++i) {
+        const auto [layer, e] = held[static_cast<size_t>(i)];
+        core::LoadItem item;
+        item.file = file;
+        item.off = s_.file.offset + s_.layers[layer].offset + static_cast<uint64_t>(e) * blob_bytes_;
+        item.bytes = blob_bytes_;
+        item.host = place(static_cast<int32_t>(i));
+        plan.add(item);
+    }
+    if (!core::Loader().run(plan, err)) return false;
+    if (!ram_.allocation_pinned()) {
+        ram_pin_ = core::pin_ram(ram_, {}, false);
+        if (ram_pin_.registered_bytes < bytes) return mapped("the driver refused to pin their RAM " + ram_pin_.refused);
+    }
+    for (int64_t i = 0; i < n; ++i) place_[key(held[static_cast<size_t>(i)].first, held[static_cast<size_t>(i)].second)] = static_cast<int32_t>(i);
+    for (int64_t p = n; p < places; ++p) spare_.push_back(static_cast<int32_t>(p));
+    arriving_.assign(static_cast<size_t>(places), 0);
+    places_ = places;
+    in_file_ -= n;
+    if (in_file_ > 0) basalt::log::warn("basalt mistral5", "%lld experts are read from the mapped file: the RAM holds no more", static_cast<long long>(in_file_));
+    return true;
+}
+
+bool RoutedExperts::bring_back(int32_t slot, size_t expert, int32_t p, std::string& err) {
+    place_[expert] = p;
+    arriving_[static_cast<size_t>(p)] = 1;
+    return good(cudaMemcpyAsync(place(p), cache_.device_slot(slot), blob_bytes_, cudaMemcpyDeviceToHost, s_.stream), "an expert's way back", err);
+}
+
 bool RoutedExperts::begin(bool prompt, std::string& err) {
     if (cache_.slots() == 0) return true;
+    std::fill(arriving_.begin(), arriving_.end(), uint8_t{0});
     if (!uploads_.collect(prompt, err)) return false;
+    std::erase_if(landing_, [&](const auto& l) {
+        if (!uploads_.holds(l.first)) return false;
+        int32_t& p = place_[l.second];
+        if (owner_[static_cast<size_t>(l.first)] == l.second && p >= 0) spare_.push_back(std::exchange(p, -1));
+        return true;
+    });
     std::sort(missed_.begin(), missed_.end(), [&](const auto& a, const auto& b) {
         const double x = heat_.heat(a.first, a.second), y = heat_.heat(b.first, b.second);
         return x != y ? x > y : a < b;
     });
-    for (size_t i = 0; !prompt && i < missed_.size() && uploads_.room() > 0; ++i) {
-        const auto [layer, e] = missed_[i];
-        if (const int32_t slot = heat_.take(layer, e); slot != core::ExpertHeat::kNone)
-            uploads_.start(slot, cache_.device_slot(slot), blob(layer, e), blob_bytes_);
+    struct Start {
+        int32_t slot;
+        const uint8_t* from;
+    };
+    std::vector<Start> starts;
+    bool back = false;
+    for (const auto& [layer, e] : missed_) {
+        if (prompt || static_cast<int>(starts.size()) >= uploads_.room() || (places_ > 0 && spare_.empty())) break;
+        const int32_t slot = heat_.take(layer, e);
+        if (slot == core::ExpertHeat::kNone) continue;
+        const size_t in = key(layer, e), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
+        if (place_[in] >= 0) {
+            if (place_[out] < 0) {
+                if (!bring_back(slot, out, spare_.back(), err)) return false;
+                spare_.pop_back();
+                back = true;
+            }
+            landing_.emplace_back(slot, in);
+        }
+        starts.push_back({slot, blob(layer, e)});
     }
     missed_.clear();
+    if (back) {
+        if (!good(cudaStreamSynchronize(s_.stream), "an expert's way back", err)) return false;
+        std::fill(arriving_.begin(), arriving_.end(), uint8_t{0});
+    }
+    for (const Start& s : starts) uploads_.start(s.slot, cache_.device_slot(s.slot), s.from, blob_bytes_);
     return true;
 }
 
@@ -144,51 +230,63 @@ bool RoutedExperts::stream_missing(const Call& c, const std::vector<Group>& g, s
         const std::vector<Group> part(g.begin() + static_cast<std::ptrdiff_t>(at),
                                       g.begin() + static_cast<std::ptrdiff_t>(std::min(g.size(), at + kStageBlobs)));
         Stage& b = stage_[next_stage_++ % kStages];
-        std::vector<const uint8_t*> dev;
-        std::vector<core::CopyCrew::Piece> pieces;
+        std::vector<const uint8_t*> dev, from;
+        std::vector<core::CopyCrew::Piece> pieces;   // the ones the bus cannot read where they are
         for (const Group& e : part) {
             const size_t off = dev.size() * blob_bytes_;
             dev.push_back(b.dev + off);
-            pieces.push_back({b.host + off, blob(c.layer, e.expert), blob_bytes_});
+            from.push_back(blob(c.layer, e.expert));
+            if (place_[key(c.layer, e.expert)] < 0) {
+                pieces.push_back({b.host + off, from.back(), blob_bytes_});
+                from.back() = b.host + off;
+            }
         }
-        if (!good(cudaEventSynchronize(b.copied), "an expert copy", err)) return false;
-        crew_.copy(pieces);
+        if (!pieces.empty()) {
+            if (!good(cudaEventSynchronize(b.copied), "an expert copy", err)) return false;
+            crew_.copy(pieces);
+        }
         cudaStreamWaitEvent(copy_, b.used, 0);
-        if (!good(cudaMemcpyAsync(b.dev, b.host, dev.size() * blob_bytes_, cudaMemcpyHostToDevice, copy_), "an expert copy", err)) return false;
+        for (size_t i = 0; i < part.size(); ++i)
+            if (!good(cudaMemcpyAsync(b.dev + i * blob_bytes_, from[i], blob_bytes_, cudaMemcpyHostToDevice, copy_), "an expert copy", err)) return false;
         cudaEventRecord(b.copied, copy_);
         cudaStreamWaitEvent(s_.stream, b.copied, 0);
         if (!launch(c, part, dev, err)) return false;
-        for (size_t i = 0; i < part.size(); ++i)   // on the stream, after every kernel that reads the place
-            if (const int32_t slot = heat_.take(c.layer, part[i].expert); slot != core::ExpertHeat::kNone &&
-                !good(cudaMemcpyAsync(cache_.device_slot(slot), dev[i], blob_bytes_, cudaMemcpyDeviceToDevice, s_.stream), "an expert's place", err))
+        for (size_t i = 0; i < part.size(); ++i) {   // on the stream, after every kernel that reads the place
+            const int32_t slot = heat_.take(c.layer, part[i].expert);
+            if (slot == core::ExpertHeat::kNone) continue;
+            const size_t in = key(c.layer, part[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
+            if (const int32_t p = std::exchange(place_[in], -1); p >= 0) {
+                if (place_[out] >= 0) spare_.push_back(p);
+                else if (!bring_back(slot, out, p, err)) return false;
+            }
+            if (!good(cudaMemcpyAsync(cache_.device_slot(slot), dev[i], blob_bytes_, cudaMemcpyDeviceToDevice, s_.stream), "an expert's place", err))
                 return false;
+        }
         cudaEventRecord(b.used, s_.stream);
     }
     return true;
 }
 
-bool RoutedExperts::on_cpu(const Call& c, std::string& err) {
-    const ExpertLayer& l = s_.layers[c.layer];
+bool RoutedExperts::on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err) {
     backend::CpuExpertPlan p;
-    p.n_embd = n_in_, p.n_ff = n_ff_, p.n_expert = s_.geo->n_expert;
+    p.n_embd = n_in_, p.n_ff = n_ff_, p.n_expert = n;
     p.gate_up_fmt = p.down_fmt = backend::QuantFormat::MXFP4;
-    p.up_weights = s_.blobs + l.offset;
-    p.down_weights = s_.blobs + l.offset + static_cast<size_t>(n_ff_) * mx::mxfp4_row_bytes(n_in_);
-    p.up_expert_stride = p.down_expert_stride = static_cast<int64_t>(l.blob_bytes);
+    p.up_weights = base;
+    p.down_weights = base + static_cast<size_t>(n_ff_) * mx::mxfp4_row_bytes(n_in_);
+    p.up_expert_stride = p.down_expert_stride = static_cast<int64_t>(blob_bytes_);
     p.gated = false, p.flags = static_cast<uint32_t>(backend::ActivationKind::ReLU2), p.relu2_cap = s_.geo->clamp;
     for (int r = 0; r < c.rows; r += kCpuRows) {
         const size_t at = static_cast<size_t>(r) * k_;
         backend::CpuExpertArgs a;
         a.plan = &p;
         a.rows = std::min(kCpuRows, c.rows - r);
-        if (std::all_of(c.off + at, c.off + at + static_cast<size_t>(a.rows) * k_, [](uint8_t o) { return o == 0; })) continue;
+        a.ids = ids.data() + at;
+        if (std::all_of(a.ids, a.ids + static_cast<size_t>(a.rows) * k_, [](int32_t i) { return i < 0; })) continue;
         a.x = c.host_x + static_cast<size_t>(r) * n_in_;
         a.out = unused_.data();
         a.slot_out = c.host_out + at * n_in_;
-        a.ids = cpu_ids_.data() + at;
         a.weights = ones_.data();
         a.top_k = k_;
-        a.n_threads = cpu_threads();
         if (const backend::Result res = backend::common::run_cpu_expert(a, "mistral5"); !res.ok()) {
             err = "the CPU's experts: " + res.message;
             return false;
@@ -208,9 +306,10 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     }
     std::vector<Group> here, coming;
     std::vector<const uint8_t*> places;
-    cpu_ids_.assign(static_cast<size_t>(pairs), -1);
+    ram_ids_.assign(static_cast<size_t>(pairs), -1);
+    file_ids_.assign(static_cast<size_t>(pairs), -1);
     std::memset(c.off, 0, static_cast<size_t>(pairs));
-    bool cpu = false;
+    bool ram = false, file = false, wait = false;
     lookups_ += pairs;
     for (int r = 0; r < c.rows; ++r) {
         const double w = heat_.use_weight(r);
@@ -222,16 +321,30 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             hits_ += static_cast<int64_t>(g.pairs.size());
             places.push_back(cache_.device_slot(slot));
             here.push_back(std::move(g));
-        } else if (c.prompt && static_cast<int>(g.pairs.size()) >= kStreamPairs) {
-            coming.push_back(std::move(g));
+            continue;
+        }
+        if (c.prompt && static_cast<int>(g.pairs.size()) >= kStreamPairs) {
+            coming.push_back(g);
         } else {
             if (!c.prompt) missed_.emplace_back(c.layer, g.expert);
-            for (const int32_t p : g.pairs) c.off[p] = 1, cpu_ids_[static_cast<size_t>(p)] = g.expert;
-            cpu = true;
+            const int32_t at = place_[key(c.layer, g.expert)];
+            (at >= 0 ? ram : file) = true;
+            for (const int32_t p : g.pairs) {
+                c.off[p] = 1;
+                (at >= 0 ? ram_ids_ : file_ids_)[static_cast<size_t>(p)] = at >= 0 ? at : g.expert;
+            }
         }
+        if (slot == core::ExpertHeat::kNone)
+            if (const int32_t at = place_[key(c.layer, g.expert)]; at >= 0) wait |= arriving_[static_cast<size_t>(at)] != 0;
+    }
+    if (wait) {
+        if (!good(cudaStreamSynchronize(s_.stream), "an expert's way back", err)) return false;
+        std::fill(arriving_.begin(), arriving_.end(), uint8_t{0});
     }
     n_items_ = 0;
-    return launch(c, here, places, err) && stream_missing(c, coming, err) && (!cpu || on_cpu(c, err));
+    return launch(c, here, places, err) && stream_missing(c, coming, err) &&
+           (!ram || on_cpu(c, ram_.data(), static_cast<int>(places_), ram_ids_, err)) &&
+           (!file || on_cpu(c, in_file(c.layer, 0), n_expert, file_ids_, err));
 }
 
 }  // namespace basalt::models::mistral5::oldgpu

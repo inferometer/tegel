@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
 // prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, so
-// where an expert runs never shows in the output.
+// where an expert runs never shows in the output. The experts off the card are held in page-locked RAM, as many as fit;
+// one that leaves the card takes the RAM of the one that replaced it.
 #pragma once
 
 #include "backend/common/mx_gemm.hpp"
@@ -8,6 +9,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/expert_uploads.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -23,7 +25,8 @@ class RoutedExperts {
 public:
     struct Setup {
         const Geometry* geo = nullptr;
-        const uint8_t* blobs = nullptr;                      ///< the pack's experts section in host memory
+        const uint8_t* blobs = nullptr;                      ///< the pack's experts section, mapped
+        core::FileRange file;                                ///< the same section
         const ExpertLayer* layers = nullptr;                 ///< this card's MoE layers
         int n_layers = 0;
         int max_rows = 0;
@@ -37,6 +40,9 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Loads the first experts of the ranking into what the card has free beyond `keep_free` bytes.
     bool fill(uint64_t keep_free, std::string& err);
+
+    /// Reads the experts off the card into page-locked RAM, as many as leave the RAM reserve free.
+    bool hold(std::string& err);
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
     /// used more than residents start on their way into the tier. A prompt waits for them.
@@ -61,6 +67,7 @@ public:
     int64_t slots() const { return cache_.slots(); }
     int64_t total() const { return s_.n_layers == 0 ? 0 : static_cast<int64_t>(s_.n_layers) * s_.geo->n_expert; }
     int64_t bytes() const { return cache_.bytes(); }
+    uint64_t held_bytes() const { return static_cast<uint64_t>(places_) * blob_bytes_; }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 
@@ -74,10 +81,18 @@ private:
     backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, BlobOf blob_of);
     bool launch(const Call& c, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
     bool stream_missing(const Call& c, const std::vector<Group>& g, std::string& err);
-    bool on_cpu(const Call& c, std::string& err);
+    /// The pairs of `ids` (-1: not among them), whose blobs lie `blob_bytes_` apart from `base` on.
+    bool on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err);
+    size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(s_.geo->n_expert) + static_cast<size_t>(expert); }
+    uint8_t* place(int32_t p) const { return ram_.data() + static_cast<size_t>(p) * blob_bytes_; }
+    const uint8_t* in_file(int layer, int expert) const { return s_.blobs + s_.layers[layer].offset + static_cast<uint64_t>(expert) * blob_bytes_; }
     const uint8_t* blob(int layer, int expert) const {
-        return s_.blobs + s_.layers[layer].offset + static_cast<uint64_t>(expert) * s_.layers[layer].blob_bytes;
+        const int32_t p = place_[key(layer, expert)];
+        return p >= 0 ? place(p) : in_file(layer, expert);
     }
+    void drop_ram();
+    /// Queues the copy of the expert in `slot` to RAM place `p` before its successor overwrites it.
+    bool bring_back(int32_t slot, size_t expert, int32_t p, std::string& err);
 
     static constexpr int kStageBlobs = 16;       ///< experts a staging buffer holds
     static constexpr int kStages = 3;
@@ -104,10 +119,19 @@ private:
     backend::mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
     int n_items_ = 0;
     float* hidden_ = nullptr;
-    std::vector<int32_t> cpu_ids_;
+    std::vector<int32_t> ram_ids_, file_ids_;
     std::vector<float> ones_, unused_;
     std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()
     int64_t lookups_ = 0, hits_ = 0;
+
+    core::RamAllocation ram_;
+    core::RamPin ram_pin_;
+    int64_t places_ = 0, in_file_ = 0;
+    std::vector<int32_t> place_;                 ///< by expert: its RAM place, or -1
+    std::vector<int32_t> spare_;                 ///< RAM places no expert has
+    std::vector<uint8_t> arriving_;              ///< by RAM place: a copy into it is queued on the stream
+    std::vector<size_t> owner_;                  ///< by slot
+    std::vector<std::pair<int32_t, size_t>> landing_;   ///< (slot, expert) uploads whose RAM place is still read
 };
 
 }  // namespace basalt::models::mistral5::oldgpu
