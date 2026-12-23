@@ -37,6 +37,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/lowbit_decode.hpp"
+#include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -358,7 +359,6 @@ private:
     bool admit_misses();
     int64_t routed_ = 0, routed_card_ = 0;
     bool fill_expert_tier();
-    int64_t tier_slots_ = 0;
 
     // Experts the tier lacks pass through two halves of a device buffer: one uploads while the other computes
     static constexpr int kStreamBlobs = 16;   // blobs in a half
@@ -543,7 +543,7 @@ void OldGpuQwen4Runtime::cleanup() {
             if (p != nullptr) backend::release_weight(device_, *p);
         resolved_plans_.clear();
         for (void* p : device_allocs_)
-            if (p != nullptr) cudaFree(p);
+            if (p != nullptr) backend::WeightMemory::instance().free(p);
         device_allocs_.clear();
         for (void* p : host_allocs_)
             if (p != nullptr) cudaFreeHost(p);
@@ -569,9 +569,9 @@ void OldGpuQwen4Runtime::cleanup() {
 template <class T>
 T* OldGpuQwen4Runtime::alloc_dev_raw(size_t bytes, const char* what) {
     void* p = nullptr;
-    const cudaError_t e = cudaMalloc(&p, bytes == 0 ? 1 : bytes);
+    const cudaError_t e = backend::WeightMemory::instance().alloc(&p, bytes);
     if (e != cudaSuccess || p == nullptr) {
-        err_ = std::string("cudaMalloc(") + std::to_string(bytes) + ") failed for " + what + ": " + cuda_text(e);
+        err_ = "device memory: " + std::to_string(bytes) + " bytes failed for " + what + ": " + cuda_text(e);
         return nullptr;
     }
     device_allocs_.push_back(p);
@@ -1733,12 +1733,25 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     }
     const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast;
     const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
-    const uint64_t slots = std::min<uint64_t>(budget / stream_blob_, ranked.size());
+    std::vector<int64_t> slot_bytes;
+    uint64_t used = 0;
+    for (const auto& [l, e] : ranked) {
+        const uint64_t bytes = (expert_layers_[static_cast<size_t>(l)].blob_bytes + 255) / 256 * 256;
+        if (used + bytes > budget) break;
+        used += bytes;
+        slot_bytes.push_back(static_cast<int64_t>(bytes));
+    }
+    const size_t slots = slot_bytes.size();
     if (slots > 0) {
-        if (!tier_.open(static_cast<int64_t>(slots), gm_.n_layers, gm_.n_expert, static_cast<int64_t>(stream_blob_), err_, stream_))
-            return false;
-        tier_slots_ = static_cast<int64_t>(slots);
-        heat_.open(gm_.n_layers, gm_.n_expert, static_cast<int64_t>(slots), ranked);
+        if (!tier_.open_sized(slot_bytes, gm_.n_layers, gm_.n_expert, err_, stream_)) return false;
+        std::vector<uint64_t> sizes;
+        for (const ExpertLayoutRow& ex : expert_layers_) sizes.push_back(ex.blob_bytes);
+        std::sort(sizes.begin(), sizes.end());
+        sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+        std::vector<int32_t> layer_size;
+        for (const ExpertLayoutRow& ex : expert_layers_)
+            layer_size.push_back(static_cast<int32_t>(std::lower_bound(sizes.begin(), sizes.end(), ex.blob_bytes) - sizes.begin()));
+        heat_.open(gm_.n_layers, gm_.n_expert, static_cast<int64_t>(slots), ranked, std::move(layer_size));
         for (size_t i = 0; i < slots; ++i) {
             const auto [l, e] = ranked[i];
             if (!tier_.fill_slot(static_cast<int32_t>(i), expert_blob(l, e), stream_, err_,
@@ -1747,9 +1760,8 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         }
         if (!sync_stream("expert tier fill")) return false;
     }
-    basalt::log::info("basalt generate", "experts: %llu of %lld in VRAM (%.2f GiB, %s)",
-                      static_cast<unsigned long long>(slots),
-                      static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(slots * stream_blob_) / 1073741824.0,
+    basalt::log::info("basalt generate", "experts: %zu of %lld in VRAM (%.2f GiB, %s)", slots,
+                      static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(used) / 1073741824.0,
                       o_.expert_profile.empty() ? "no profile" : "ranked by the profile");
     return true;
 }
@@ -2012,17 +2024,12 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
     if (!rope(d_kcur_, d_pos_k_ + r0 * n_kv, rows * static_cast<int>(n_kv), static_cast<int>(hd), "qsa k rope")) return false;
 
     // q_full -> qcur (first half of each head's 2*head_dim block), then norm + rope
-    for (int i = 0; i < rows; ++i) {
-        const cudaError_t e = cudaMemcpy2DAsync(
-            d_qcur_ + static_cast<size_t>(i) * static_cast<size_t>(n_head * hd),
-            static_cast<size_t>(hd) * sizeof(float),
-            d_q_full_ + static_cast<size_t>(i) * static_cast<size_t>(n_head * 2 * hd),
-            static_cast<size_t>(2 * hd) * sizeof(float), static_cast<size_t>(hd) * sizeof(float),
-            static_cast<size_t>(n_head), cudaMemcpyDeviceToDevice, stream_);
-        if (e != cudaSuccess) {
-            err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
-            return false;
-        }
+    if (const cudaError_t e = cudaMemcpy2DAsync(d_qcur_, static_cast<size_t>(hd) * sizeof(float), d_q_full_,
+                                                static_cast<size_t>(2 * hd) * sizeof(float), static_cast<size_t>(hd) * sizeof(float),
+                                                static_cast<size_t>(rows * n_head), cudaMemcpyDeviceToDevice, stream_);
+        e != cudaSuccess) {
+        err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
+        return false;
     }
     if (!norm(d_qcur_, L.qsa_q_norm, rows * static_cast<int>(n_head), static_cast<int>(hd), "qsa q norm")) return false;
     if (!rope(d_qcur_, d_pos_q_ + r0 * n_head, rows * static_cast<int>(n_head), static_cast<int>(hd), "qsa q rope")) return false;
@@ -2429,8 +2436,7 @@ model::ModelSession::ExpertCounts OldGpuQwen4Runtime::expert_counts() const {
 }
 
 model::ModelSession::CardExperts OldGpuQwen4Runtime::card_experts() const {
-    const int64_t slots = tier_.valid() ? tier_slots_ : 0;
-    return {dev_index_, slots, static_cast<uint64_t>(slots) * stream_blob_};
+    return {dev_index_, tier_.slots(), static_cast<uint64_t>(tier_.bytes())};
 }
 
 int OldGpuQwen4Runtime::run() {

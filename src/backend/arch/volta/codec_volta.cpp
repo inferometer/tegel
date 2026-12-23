@@ -22,6 +22,7 @@
 #include "volta.hpp"
 
 #include "backend/common/codec/codec.hpp"
+#include "backend/common/weight_memory.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -124,7 +125,7 @@ Result upload_view(Device& device, const WeightView& view, WeightPlan& plan, boo
         return {};
     }
 
-    // Host pack bytes -> device allocation: [data][optional scales] in one cudaMalloc.
+    // Host pack bytes -> device allocation: [data][optional scales] in one piece of WeightMemory.
     uint64_t scales_bytes = 0;
     const bool row_scales = host_scale_is_per_row(view.fmt) && view.scales != nullptr;
     const bool global_scale =
@@ -141,7 +142,7 @@ Result upload_view(Device& device, const WeightView& view, WeightPlan& plan, boo
         return error(std::string("volta weight upload: cudaGetDevice/SetDevice failed: ") + cuda_err(guard.err));
     }
     void* dev = nullptr;
-    const cudaError_t m = cudaMalloc(&dev, static_cast<size_t>(total));
+    const cudaError_t m = WeightMemory::instance().alloc(&dev, static_cast<size_t>(total));
     if (m != cudaSuccess || dev == nullptr) {
         return error(std::string("volta weight upload: cudaMalloc ") + std::to_string(total) + " bytes failed: " +
                      cuda_err(m));
@@ -168,7 +169,7 @@ Result upload_view(Device& device, const WeightView& view, WeightPlan& plan, boo
         }
     }
     if (cp != cudaSuccess) {
-        cudaFree(dev);
+        WeightMemory::instance().free(dev);
         return error(std::string("volta weight upload: cudaMemcpy failed: ") + cuda_err(cp));
     }
     plan.data = dev;
@@ -346,7 +347,7 @@ void release_weight(Device& device, WeightPlan& plan) {
     if (plan.repacked != nullptr) {
         if ((plan.backend_tag & kWeightFlagUploaded) != 0) {
             DeviceGuard guard(device);
-            cudaFree(plan.repacked);
+            WeightMemory::instance().free(plan.repacked);
         } else if (plan.backend_tag == codec::kWeightTagRepack) {
             codec::free_repacked(plan.repacked);
         }
