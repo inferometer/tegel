@@ -152,6 +152,89 @@ __device__ __forceinline__ float lane_sum(float a) {
     return a;
 }
 
+template <>
+struct Lane<QuantFormat::IQ4_NL> {
+    static constexpr int kSpan = 32, kBytes = 18;
+    float v;
+    __device__ __forceinline__ void block(const uint8_t* p, int lane) {
+        const uint32_t b = p[2 + (lane & 15)];
+        v = half_at(p) * backend::lowbit::iq4nl_value(static_cast<uint8_t>(lane < 16 ? b & 15u : b >> 4));
+    }
+    __device__ __forceinline__ float at(int) { return v; }
+};
+
+/// What the grid formats share: a lane is byte j of 8-element group l in every sub-block, so its grid entry gives one
+/// byte and its sign is one bit.  The sign flip and the products round as decode_elem's.
+struct LaneGrid {
+    static constexpr int kSpan = 256;
+    const uint8_t* p;
+    float d;
+    int l, j;
+    __device__ __forceinline__ void block(const uint8_t* at, int lane) {
+        p = at, l = lane >> 3, j = lane & 7;
+        d = half_at(p);
+    }
+    /// Bit j of the 8 signs coded by 7 bits, the eighth being their parity.
+    __device__ __forceinline__ uint32_t parity_sign(uint32_t s7) const { return j < 7 ? s7 >> j : __popc(s7 & 127u); }
+    template <typename T>
+    __device__ __forceinline__ static float value(float scale, const T& entry, int byte, uint32_t negative) {
+        const float v = scale * static_cast<float>(reinterpret_cast<const uint8_t*>(&entry)[byte]);
+        return __uint_as_float(__float_as_uint(v) ^ (negative << 31));
+    }
+};
+
+template <>
+struct Lane<QuantFormat::IQ2_XXS> : LaneGrid {
+    static constexpr int kBytes = 66;
+    __device__ __forceinline__ float at(int g) const {
+        const uint8_t* q = p + 2 + 8 * g;
+        const uint32_t aux = rd16(q + 4) | (rd16(q + 6) << 16);
+        return value(d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f, iq2xxs_grid[q[l]], j, parity_sign(aux >> (7 * l)));
+    }
+};
+
+template <>
+struct Lane<QuantFormat::IQ2_XS> : LaneGrid {
+    static constexpr int kBytes = 74;
+    __device__ __forceinline__ float at(int g) const {
+        const uint32_t q = rd16(p + 2 + 8 * g + 2 * l);
+        const uint32_t sc = (p[66 + g] >> (l < 2 ? 0 : 4)) & 15u;
+        return value(d * (0.5f + static_cast<float>(sc)) * 0.25f, iq2xs_grid[q & 511u], j, parity_sign(q >> 9));
+    }
+};
+
+template <>
+struct Lane<QuantFormat::IQ2_S> : LaneGrid {
+    static constexpr int kBytes = 82;
+    __device__ __forceinline__ float at(int g) const {
+        const uint32_t q = p[2 + 4 * g + l] | ((static_cast<uint32_t>(p[66 + g]) << (8 - 2 * l)) & 0x300u);
+        const uint32_t sc = (p[74 + g] >> (l < 2 ? 0 : 4)) & 15u;
+        return value(d * (0.5f + static_cast<float>(sc)) * 0.25f, iq2s_grid[q], j, p[34 + 4 * g + l] >> j);
+    }
+};
+
+template <>
+struct Lane<QuantFormat::IQ3_XXS> : LaneGrid {
+    static constexpr int kBytes = 98;
+    __device__ __forceinline__ float at(int g) const {
+        const uint8_t* a = p + 66 + 4 * g;
+        const uint32_t aux = rd16(a) | (rd16(a + 2) << 16);
+        return value(d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f, iq3xxs_grid[p[2 + 8 * g + 2 * l + (j >> 2)]], j & 3,
+                     parity_sign(aux >> (7 * l)));
+    }
+};
+
+template <>
+struct Lane<QuantFormat::IQ3_S> : LaneGrid {
+    static constexpr int kBytes = 110;
+    __device__ __forceinline__ float at(int g) const {
+        const int hi = j >> 2;
+        const uint32_t q = p[2 + 8 * g + 2 * l + hi] | ((static_cast<uint32_t>(p[66 + g]) << (8 - 2 * l - hi)) & 256u);
+        const uint32_t sc = (p[106 + (g >> 1)] >> (4 * (g & 1))) & 15u;
+        return value(d * static_cast<float>(1 + 2 * sc), iq3s_grid[q], j & 3, p[74 + 4 * g + l] >> j);
+    }
+};
+
 /// out[j][o + m] = xt[j] . (row o + m of w) for the warp's M rows and J tokens.
 template <QuantFormat F, int J, int M>
 __device__ __forceinline__ void warp_dot(const uint8_t* w, int64_t row_bytes, int cols, int64_t o, int64_t out_rows,
