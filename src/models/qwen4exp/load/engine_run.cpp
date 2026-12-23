@@ -296,6 +296,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                    "attached to the main card");
                 return 2;
             }
+            o.vram_reserve_mib = static_cast<int>(reserve_mib);
+            if (o.expert_profile.empty()) {
+                const std::string key = cli::profile_key(model_file.meta());
+                const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
+                uint64_t bytes = 0;
+                if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) o.expert_profile = prof;
+            }
             return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, *card_surveys.front().device,
                                               *card_surveys.front().extension);
         }

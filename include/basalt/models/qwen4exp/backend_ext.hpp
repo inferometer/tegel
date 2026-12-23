@@ -86,6 +86,8 @@ enum class OpBit : uint32_t {
     QsaPromptAttn = 1u << 11,
     PleBlock = 1u << 12,
     SharedExpertGated = 1u << 13,
+    RoutedExperts = 1u << 14,
+    RoutedSum = 1u << 15,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -94,7 +96,8 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::Linear) | op_bit(OpBit::RmsNorm) | op_bit(OpBit::AddRows) | op_bit(OpBit::Rope) |
     op_bit(OpBit::HcRead) | op_bit(OpBit::HcWrite) | op_bit(OpBit::GdnStep) | op_bit(OpBit::GdnChunk) |
     op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
-    op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated);
+    op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
+    op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -631,6 +634,53 @@ inline constexpr uint64_t shared_expert_scratch_bytes(int64_t rows, int64_t n_ff
     return (static_cast<uint64_t>(rows) * (2 * static_cast<uint64_t>(n_ff) + 1) * 4ull + 255ull) & ~255ull;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Routed experts resident on the card
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One expert to run on one row: its pack blob [gate | up | down] on the device and the row of x it reads.
+struct ExpertItem {
+    const uint8_t* blob = nullptr;
+    int64_t row = 0;
+};
+
+struct RoutedExpertsPlan {
+    backend::QuantFormat gate_up_fmt = backend::QuantFormat::Unknown;  ///< gate then up, each [n_ff][n_embd]
+    backend::QuantFormat down_fmt = backend::QuantFormat::Unknown;     ///< [n_embd][n_ff], right after up
+    int n_embd = 0;
+    int n_ff = 0;
+};
+
+///   out[i] = down_e @ (silu(gate_e @ x) * (up_e @ x))   for item i, with the arithmetic of
+/// backend/common/expert_math.hpp: the bits the CPU expert engine gives for the same expert and row.
+struct RoutedExpertsArgs {
+    const float* x = nullptr;           ///< device [rows][n_embd]
+    const ExpertItem* items = nullptr;  ///< device [n_items]
+    float* out = nullptr;               ///< device [n_items][n_embd]
+    int n_items = 0;
+    backend::Scratch scratch;
+    backend::Stream stream;
+};
+
+/// Scratch bytes RoutedExpertsArgs::scratch needs: gate, up and their product for every item.
+inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t n_ff) {
+    return (static_cast<uint64_t>(n_items) * 3 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
+}
+
+///   out[r] = sum over k ascending of weights[r][k] * v[r][k]   (one FMA each), where v is card[src] for src >= 0 and
+/// host[r][k] for src < 0.
+struct RoutedSumArgs {
+    const float* card = nullptr;    ///< device [n_items][n_embd], RoutedExpertsArgs::out
+    const float* host = nullptr;    ///< device [rows][top_k][n_embd]
+    const float* weights = nullptr; ///< device [rows][top_k]
+    const int32_t* src = nullptr;   ///< device [rows][top_k]
+    float* out = nullptr;           ///< device [rows][n_embd]
+    int rows = 0;
+    int top_k = 0;
+    int n_embd = 0;
+    backend::Stream stream;
+};
+
 /// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
 /// Every op that decodes a WeightPlan matrix uses this same set and returns a clear refusal for any other format.
 bool linear_format_supported(backend::QuantFormat fmt);
@@ -663,23 +713,26 @@ struct Ops {
     backend::Result (*ple_block)(backend::Device& device, const PlePlan& plan, const PleArgs& args) = nullptr;
     backend::Result (*shared_expert_gated)(backend::Device& device, const SharedExpertGatedPlan& plan,
                                            const SharedExpertGatedArgs& args) = nullptr;
+    backend::Result (*routed_experts)(backend::Device& device, const RoutedExpertsPlan& plan,
+                                      const RoutedExpertsArgs& args) = nullptr;
+    backend::Result (*routed_sum)(backend::Device& device, const RoutedSumArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
 uint32_t implemented_ops(const Ops* ops);
 
-/// Extension ops a text-only Qwen4 pack needs (PleBlock is omitted when !geometry.has_ple; SharedExpertGated is
+/// Extension ops a text-only Qwen4 pack needs (PleBlock is omitted when !geometry.has_ple; the expert ops are
 /// omitted for a dense pack).  Every other op is required for both prompt and decode.
 uint32_t required_ops(const Geometry& geometry);
 
 /// Registers this model's extension table with every old-GPU backend registry compiled into this build (legacy:
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
-/// an upstream profile returns NotImplemented without side effects.  The table holds all 14 Phase 1+2 portable CUDA
-/// ops (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
-/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated) in old-GPU builds.
+/// an upstream profile returns NotImplemented without side effects.  The table holds every portable CUDA
+/// op (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
+/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum) in old-GPU builds.
 backend::Result register_extensions();
 
-/// The model-owned extension table pointer (all 14 portable CUDA ops in old-GPU builds, all-null in upstream
+/// The model-owned extension table pointer (every portable CUDA op in old-GPU builds, all-null in upstream
 /// builds).  Exposed for tests and registration without constructing a Device.
 const Ops* extension_ops();
 

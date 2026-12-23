@@ -6,6 +6,7 @@
 // readback).  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
+#include "backend/common/expert_math.hpp"
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
@@ -690,6 +691,68 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     return launch_check("shared_expert_gated");
 }
 
+// ---- routed experts resident on the card ------------------------------------------------------------------------
+
+/// h[i][j] = silu(gu[i][j]) * gu[i][ff + j].
+__global__ void expert_act_kernel(const float* gu, float* h, int64_t ff, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t item = i / ff, j = i - item * ff;
+    const float* g = gu + item * 2 * ff;
+    h[i] = backend::expert_math::silu(g[j]) * g[ff + j];
+}
+
+__global__ void routed_sum_kernel(RoutedSumArgs a, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / a.n_embd, d = i - r * a.n_embd;
+    float sum = 0.0f;
+    for (int k = 0; k < a.top_k; ++k) {
+        const int64_t at = r * a.top_k + k;
+        const int32_t s = a.src[at];
+        const float v = s >= 0 ? a.card[static_cast<int64_t>(s) * a.n_embd + d] : a.host[at * a.n_embd + d];
+        sum = fmaf(a.weights[at], v, sum);
+    }
+    a.out[i] = sum;
+}
+
+Result routed_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const RoutedExpertsArgs& args) {
+    if (args.n_items == 0) return {};
+    if (args.n_items < 0 || plan.n_embd <= 0 || plan.n_ff <= 0) return err("routed_experts: invalid geometry");
+    if (args.x == nullptr || args.items == nullptr || args.out == nullptr) return err("routed_experts: null x/items/out");
+    if (!math::format_supported(plan.gate_up_fmt) || !math::format_supported(plan.down_fmt))
+        return refused("routed_experts: unsupported expert format");
+    const int64_t n = args.n_items, F = plan.n_ff, N = plan.n_embd;
+    const uint64_t need = routed_experts_scratch_bytes(n, F);
+    if (args.scratch.data == nullptr || args.scratch.bytes < need)
+        return err("routed_experts: scratch too small/absent (needs " + std::to_string(need) + " bytes)");
+    cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
+    float* gu = static_cast<float*>(args.scratch.data);
+    float* h = gu + n * 2 * F;
+    unsigned blocks = 0;
+    Result e;
+    if (!grid_blocks(n * F, kThreads, blocks, e, "routed_experts")) return e;
+    const cuda::ItemMatrix mg{plan.gate_up_fmt, 0, 2 * F, N};
+    const cuda::ItemMatrix md{plan.down_fmt, 2 * F * math::row_bytes(plan.gate_up_fmt, N), N, F};
+    if (Result r = cuda::gemm_items(stream, mg, args.items, n, args.x, true, gu, "routed gate/up"); !r.ok()) return r;
+    expert_act_kernel<<<blocks, kThreads, 0, stream>>>(gu, h, F, n * F);
+    if (Result r = launch_check("routed_experts"); !r.ok()) return r;
+    return cuda::gemm_items(stream, md, args.items, n, h, false, args.out, "routed down");
+}
+
+Result routed_sum_op(backend::Device&, const RoutedSumArgs& args) {
+    if (args.rows == 0) return {};
+    if (args.rows < 0 || args.top_k <= 0 || args.n_embd <= 0) return err("routed_sum: invalid geometry");
+    if (args.weights == nullptr || args.src == nullptr || args.out == nullptr || args.card == nullptr || args.host == nullptr)
+        return err("routed_sum: null argument");
+    unsigned blocks = 0;
+    Result e;
+    const int64_t total = static_cast<int64_t>(args.rows) * args.n_embd;
+    if (!grid_blocks(total, kThreads, blocks, e, "routed_sum")) return e;
+    routed_sum_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args, total);
+    return launch_check("routed_sum");
+}
+
 // ---- Phase 1 op table -----------------------------------------------------------------------------------------
 
 }  // namespace
@@ -701,7 +764,7 @@ const Ops& portable_ops() {
         &linear_op,    &rms_norm_op,     &add_rows_op,    &rope_op,
         &hc_read_op,   &hc_write_op,     &gdn_step_op,    &gdn_chunk_op,
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
-        &ple_block_op, &shared_expert_gated_op,
+        &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
     };
     return ops;
 }

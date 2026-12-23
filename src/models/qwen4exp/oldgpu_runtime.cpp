@@ -2,8 +2,8 @@
 //
 // This is the model-owned forward loop for old GPUs.  It deliberately does not touch the upstream Blackwell
 // prefill/decode/capture machinery: dense weights go through the old-GPU codec (resolve_weight -> device form),
-// every Qwen4-specific block goes through the model extension ops (backend_ext.hpp), routed experts stay host-backed
-// through OpTable::cpu(CpuExpertOps) over the mapped `experts` section, the PLE n-gram rows are gathered from the mapped
+// every Qwen4-specific block goes through the model extension ops (backend_ext.hpp), routed experts run on the card
+// where the VRAM tier holds them and through OpTable::cpu(CpuExpertOps) over the mapped `experts` section otherwise, the PLE n-gram rows are gathered from the mapped
 // `gguf` section on the host, and the final head logits are sampled on the host (greedy baseline + simple sampling).
 //
 // Layout sources for the pack sections, tensor names and Qwen4 semantics:
@@ -27,6 +27,8 @@
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_cache.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/artifact/dequant.hpp"
@@ -423,6 +425,15 @@ private:
     std::map<std::string, MetaTensor> meta_tensors_;
     std::vector<ExpertLayoutRow> expert_layers_;
 
+    // Routed experts resident on the card (whole pack blobs); the CPU runs the rest from the mapped section
+    core::ExpertCache tier_;
+    int64_t routed_ = 0, routed_card_ = 0;
+    bool fill_expert_tier();
+    const uint8_t* expert_blob(int64_t layer, int64_t expert) const {
+        const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
+        return map_.data() + experts_off_ + ex.offset + static_cast<uint64_t>(expert) * ex.blob_bytes;
+    }
+
     // Embedding / PLE side tables (host mapped)
     QuantFormat embed_fmt_ = QuantFormat::Unknown;
     int64_t embed_rows_ = 0;
@@ -472,7 +483,11 @@ private:
     float* d_mixed_ = nullptr;
     float* d_block_out_ = nullptr;
     float* d_shared_out_ = nullptr;
-    float* d_expert_out_ = nullptr;
+    float* d_card_slots_ = nullptr;   // [rows * top_k][n_embd]: outputs of the experts run on the card
+    float* d_host_slots_ = nullptr;   // [rows][top_k][n_embd]: outputs of the experts run on the CPU
+    float* d_route_w_ = nullptr;
+    int32_t* d_route_src_ = nullptr;
+    backend_ext::ExpertItem* d_items_ = nullptr;
     float* d_ple_emb_ = nullptr;
     float* d_hc_lo_ = nullptr;
     float* d_hc_rs_ = nullptr;
@@ -510,7 +525,10 @@ private:
     float* h_emb_ = nullptr;
     float* h_ple_emb_ = nullptr;
     float* h_mixed_ = nullptr;
-    float* h_expert_out_ = nullptr;
+    float* h_host_slots_ = nullptr;
+    float* h_route_w_ = nullptr;
+    int32_t* h_route_src_ = nullptr;
+    backend_ext::ExpertItem* h_items_ = nullptr;
     float* h_router_logits_ = nullptr;
     float* h_logits_ = nullptr;
     int32_t* h_steps_ = nullptr;
@@ -534,6 +552,7 @@ private:
     T* alloc_host_raw(size_t bytes, const char* what);
     bool sync_stream(const char* what);
     bool copy_h2d_async(void* dst, const void* src, size_t bytes, const char* what);
+    bool copy_d2h_async(void* dst, const void* src, size_t bytes, const char* what);
     bool copy_d2h_sync(void* dst, const void* src, size_t bytes, const char* what);
     bool copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what);
 
@@ -578,7 +597,9 @@ void OldGpuQwen4Runtime::cleanup() {
         (void) cudaStreamDestroy(stream_);
         stream_ = nullptr;
     }
-    d_R_ = d_mixed_ = d_block_out_ = d_shared_out_ = d_expert_out_ = d_ple_emb_ = nullptr;
+    d_R_ = d_mixed_ = d_block_out_ = d_shared_out_ = d_card_slots_ = d_host_slots_ = d_route_w_ = d_ple_emb_ = nullptr;
+    d_route_src_ = nullptr;
+    d_items_ = nullptr;
     d_hc_lo_ = d_hc_rs_ = d_hc_inject_ = d_hc_inject2_ = nullptr;
     d_head_mixed_ = d_router_logits_ = d_logits_ = d_cos_ = d_sin_ = nullptr;
     d_scratch_ = nullptr;
@@ -586,7 +607,7 @@ void OldGpuQwen4Runtime::cleanup() {
     d_gdn_state_all_ = nullptr;
     d_q_full_ = d_qcur_ = d_kcur_ = d_vcur_ = d_attn_ = d_attn_gated_ = d_q_idx_ = d_idx_raw_ = nullptr;
     d_ids_ = d_steps_ = d_pos_input_ = d_pos_k_ = d_pos_q_ = d_pos_idx_ = nullptr;
-    h_R_ = h_emb_ = h_ple_emb_ = h_mixed_ = h_expert_out_ = h_router_logits_ = h_logits_ = nullptr;
+    h_R_ = h_emb_ = h_ple_emb_ = h_mixed_ = h_host_slots_ = h_route_w_ = h_router_logits_ = h_logits_ = nullptr;
     h_steps_ = h_pos_input_ = h_pos_k_ = h_pos_q_ = h_pos_idx_ = nullptr;
     ple_hist_dev_ = nullptr;
 }
@@ -676,14 +697,17 @@ bool OldGpuQwen4Runtime::copy_h2d_async(void* dst, const void* src, size_t bytes
     return true;
 }
 
-bool OldGpuQwen4Runtime::copy_d2h_sync(void* dst, const void* src, size_t bytes, const char* what) {
+bool OldGpuQwen4Runtime::copy_d2h_async(void* dst, const void* src, size_t bytes, const char* what) {
     if (bytes == 0) return true;
     const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream_);
     if (e != cudaSuccess) {
         err_ = std::string(what) + ": D2H copy failed: " + cuda_text(e);
         return false;
     }
-    return sync_stream(what);
+    return true;
+}
+bool OldGpuQwen4Runtime::copy_d2h_sync(void* dst, const void* src, size_t bytes, const char* what) {
+    return copy_d2h_async(dst, src, bytes, what) && (bytes == 0 || sync_stream(what));
 }
 
 bool OldGpuQwen4Runtime::copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what) {
@@ -1600,8 +1624,15 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     d_mixed_ = alloc_dev<float>(R * N, "mixed");
     d_block_out_ = alloc_dev<float>(R * N, "block_out");
     d_shared_out_ = alloc_dev<float>(R * N, "shared_out");
-    d_expert_out_ = alloc_dev<float>(R * N, "expert_out");
-    if (!d_R_ || !d_mixed_ || !d_block_out_ || !d_shared_out_ || !d_expert_out_) return false;
+    const size_t K = static_cast<size_t>(gm_.n_expert_used);
+    d_card_slots_ = alloc_dev<float>(R * K * N, "card expert outputs");
+    d_host_slots_ = alloc_dev<float>(R * K * N, "host expert outputs");
+    d_route_w_ = alloc_dev<float>(R * K, "routing weights");
+    d_route_src_ = alloc_dev<int32_t>(R * K, "routing sources");
+    d_items_ = alloc_dev<backend_ext::ExpertItem>(R * K, "expert items");
+    if (!d_R_ || !d_mixed_ || !d_block_out_ || !d_shared_out_ || !d_card_slots_ || !d_host_slots_ || !d_route_w_ ||
+        !d_route_src_ || !d_items_)
+        return false;
     if (has_ple_) {
         d_ple_emb_ = alloc_dev<float>(R * N, "PLE emb");
         if (!d_ple_emb_) return false;
@@ -1650,16 +1681,17 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
             return false;
     }
 
-    uint64_t scratch = basalt::models::qwen4exp::backend_ext::gdn_scratch_bytes(chunk_rows_, gm_.ssm_conv_channels, gm_.ssm_v_heads,
-                                                                                 gm_.ssm_state_size);
+    uint64_t scratch = backend_ext::gdn_scratch_bytes(chunk_rows_, gm_.ssm_conv_channels, gm_.ssm_v_heads,
+                                                      gm_.ssm_state_size);
     scratch = std::max(scratch, backend_ext::hc_scratch_bytes(chunk_rows_, gm_.hc, gm_.n_embd));
     if (has_ple_) {
-        scratch = std::max(scratch, basalt::models::qwen4exp::backend_ext::ple_scratch_bytes(chunk_rows_, gm_.hc, gm_.n_embd));
+        scratch = std::max(scratch, backend_ext::ple_scratch_bytes(chunk_rows_, gm_.hc, gm_.n_embd));
     }
     const int64_t sff = gm_.shared_ff > 0 ? gm_.shared_ff : gm_.n_ff;
-    scratch = std::max(scratch, basalt::models::qwen4exp::backend_ext::shared_expert_scratch_bytes(chunk_rows_, sff));
+    scratch = std::max(scratch, backend_ext::shared_expert_scratch_bytes(chunk_rows_, sff));
+    scratch = std::max(scratch, backend_ext::routed_experts_scratch_bytes(chunk_rows_ * gm_.n_expert_used, gm_.n_ff));
     if (n_qsa_ > 0) {
-        scratch = std::max(scratch, basalt::models::qwen4exp::backend_ext::qsa_select_scratch_bytes(chunk_rows_,
+        scratch = std::max(scratch, backend_ext::qsa_select_scratch_bytes(chunk_rows_,
                                                                                                     max_blocks_));
     }
     scratch_bytes_ = (scratch + 255ull) & ~255ull;
@@ -1671,10 +1703,15 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     h_R_ = alloc_host<float>(R * D, "pinned R");
     h_emb_ = alloc_host<float>(R * N, "pinned embedding");
     h_mixed_ = alloc_host<float>(R * N, "pinned mixed");
-    h_expert_out_ = alloc_host<float>(R * N, "pinned expert out");
+    h_host_slots_ = alloc_host<float>(R * K * N, "pinned expert outputs");
+    h_route_w_ = alloc_host<float>(R * K, "pinned routing weights");
+    h_route_src_ = alloc_host<int32_t>(R * K, "pinned routing sources");
+    h_items_ = alloc_host<backend_ext::ExpertItem>(R * K, "pinned expert items");
     h_router_logits_ = alloc_host<float>(R * static_cast<size_t>(gm_.n_expert), "pinned router logits");
     h_logits_ = alloc_host<float>(static_cast<size_t>(n_vocab_), "pinned logits");
-    if (!h_R_ || !h_emb_ || !h_mixed_ || !h_expert_out_ || !h_router_logits_ || !h_logits_) return false;
+    if (!h_R_ || !h_emb_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
+        !h_router_logits_ || !h_logits_)
+        return false;
     if (has_ple_) {
         h_ple_emb_ = alloc_host<float>(R * N, "pinned PLE emb");
         if (!h_ple_emb_) return false;
@@ -1700,6 +1737,50 @@ bool OldGpuQwen4Runtime::load_plans() {
     if (!setup_layers()) return false;
     if (!allocate_layer_states()) return false;
     if (!allocate_runtime()) return false;
+    return fill_expert_tier();
+}
+
+/// Fills the VRAM left after every other allocation and the reserve with the experts the profile ranks first.
+bool OldGpuQwen4Runtime::fill_expert_tier() {
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    if (!o_.expert_profile.empty()) {
+        const core::FileRange range(o_.expert_profile);
+        int64_t slots = 0;
+        if (!core::read_expert_profile(range, gm_.n_layers, gm_.n_expert, ranked, slots, err_)) return false;
+    } else {
+        for (int64_t e = 0; e < gm_.n_expert; ++e)
+            for (int64_t l = 0; l < gm_.n_layers; ++l) ranked.emplace_back(static_cast<int32_t>(l), static_cast<int32_t>(e));
+    }
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        err_ = "cannot read the card's free memory";
+        return false;
+    }
+    const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast;
+    const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+    std::vector<int64_t> sizes;
+    uint64_t used = 0;
+    for (const auto& [l, e] : ranked) {
+        const uint64_t b = expert_layers_[static_cast<size_t>(l)].blob_bytes;
+        if (used + b > budget) break;
+        used += b;
+        sizes.push_back(static_cast<int64_t>(b));
+    }
+    if (!sizes.empty()) {
+        if (!tier_.open_sized(sizes, gm_.n_layers, gm_.n_expert, err_, stream_)) return false;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            const auto [l, e] = ranked[i];
+            const int32_t slot = tier_.admit(l, e);
+            if (slot == core::kNotResident || !tier_.fill_slot_queued(slot, expert_blob(l, e), err_, sizes[i])) {
+                if (err_.empty()) err_ = "the expert tier refused a slot";
+                return false;
+            }
+        }
+        if (!tier_.sync_queued(err_)) return false;
+    }
+    basalt::log::info("basalt generate", "experts: %zu of %lld in VRAM (%.2f GiB, %s), the rest run on the CPU", sizes.size(),
+                      static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(used) / 1073741824.0,
+                      o_.expert_profile.empty() ? "no profile" : "ranked by the profile");
     return true;
 }
 
@@ -2086,12 +2167,11 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         la.stream = stream;
         if (!check_result(ext_.linear(device_, L.router, la), "router linear")) return false;
     }
-    if (!copy_d2h_sync(h_mixed_, d_mixed_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
-                       "mixed D2H"))
-        return false;
-    if (!copy_d2h_sync(h_router_logits_, d_router_logits_,
-                       static_cast<size_t>(rows) * static_cast<size_t>(n_expert) * sizeof(float),
-                       "router logits D2H"))
+    if (!copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
+                        "mixed D2H") ||
+        !copy_d2h_async(h_router_logits_, d_router_logits_,
+                        static_cast<size_t>(rows) * static_cast<size_t>(n_expert) * sizeof(float), "router logits D2H") ||
+        !sync_stream("router"))
         return false;
 
     std::vector<int32_t> ids;
@@ -2101,7 +2181,24 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         return false;
 
     if (!mark(kStageRouter)) return false;
-    // shared expert on GPU (overlaps the host CPU experts below in principle; both are enqueued/serialized safely)
+    // Split the routed experts: the card runs those it holds, the CPU the rest at the same time.
+    const int64_t li = &L - layers_.data();
+    const size_t n_slots = static_cast<size_t>(rows) * static_cast<size_t>(top_k);
+    int n_items = 0;
+    for (size_t i = 0; i < n_slots; ++i) {
+        const int32_t slot = tier_.valid() ? tier_.slot_of(li, ids[i]) : core::kNotResident;
+        h_route_w_[i] = weights[i];
+        h_route_src_[i] = -1;
+        if (slot == core::kNotResident) continue;
+        h_items_[n_items] = {tier_.device_slot(slot), static_cast<int64_t>(i) / top_k};
+        h_route_src_[i] = n_items++;
+        ids[i] = -1;
+    }
+    routed_ += static_cast<int64_t>(n_slots);
+    routed_card_ += n_items;
+    if (!copy_h2d_async(d_route_w_, h_route_w_, n_slots * sizeof(float), "routing weights") ||
+        !copy_h2d_async(d_route_src_, h_route_src_, n_slots * sizeof(int32_t), "routing sources"))
+        return false;
     {
         backend_ext::SharedExpertGatedArgs sa;
         sa.x = d_mixed_;
@@ -2113,44 +2210,61 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         if (!mark(kStageShared)) return false;
     }
 
-    // host-backed routed experts through OpTable::cpu (direct mapped pack pointers, no device copy of blobs)
-    {
+    if (n_items > 0) {
+        if (!copy_h2d_async(d_items_, h_items_, static_cast<size_t>(n_items) * sizeof(backend_ext::ExpertItem), "expert items"))
+            return false;
+        backend_ext::RoutedExpertsPlan rp;
+        rp.gate_up_fmt = L.cpu.gate_up_fmt;
+        rp.down_fmt = L.cpu.down_fmt;
+        rp.n_embd = L.cpu.n_embd;
+        rp.n_ff = L.cpu.n_ff;
+        backend_ext::RoutedExpertsArgs ra;
+        ra.x = d_mixed_;
+        ra.items = d_items_;
+        ra.out = d_card_slots_;
+        ra.n_items = n_items;
+        ra.scratch = scratch;
+        ra.stream = stream;
+        if (!check_result(ext_.routed_experts(device_, rp, ra), "routed_experts")) return false;
+    }
+    if (static_cast<size_t>(n_items) < n_slots) {
         backend::CpuExpertArgs ca;
         ca.plan = &L.cpu;
         ca.x = h_mixed_;
-        ca.out = h_expert_out_;
+        ca.slot_out = h_host_slots_;
         ca.rows = rows;
         ca.ids = ids.data();
-        ca.weights = weights.data();
         ca.top_k = top_k;
         ca.n_threads = o_.pool_workers > 0 ? o_.pool_workers : 0;
-        ca.expert_start = 0;
-        ca.expert_count = 0;
         ca.stream = stream;
         const backend::CpuExpertOps& cops = device_.ops().cpu;
-        const backend::Result cr =
-            (prompt && cops.prompt != nullptr) ? cops.prompt(device_, ca)
-                                               : (cops.decode != nullptr ? cops.decode(device_, ca)
-                                                                         : cops.prompt(device_, ca));
-        if (!check_result(cr, "cpu_expert")) return false;
+        const auto run = (prompt && cops.prompt != nullptr) || cops.decode == nullptr ? cops.prompt : cops.decode;
+        if (!check_result(run(device_, ca), "cpu_expert")) return false;
+        if (!copy_h2d_async(d_host_slots_, h_host_slots_, n_slots * static_cast<size_t>(N) * sizeof(float), "expert outputs H2D"))
+            return false;
     }
-    // expert_out_dev = routed sum (from host staging) + shared output
-    if (!copy_h2d_async(d_expert_out_, h_expert_out_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
-                        "expert out H2D"))
-        return false;
+    {
+        backend_ext::RoutedSumArgs sa;
+        sa.card = d_card_slots_;
+        sa.host = d_host_slots_;
+        sa.weights = d_route_w_;
+        sa.src = d_route_src_;
+        sa.out = d_block_out_;
+        sa.rows = rows;
+        sa.top_k = top_k;
+        sa.n_embd = static_cast<int>(N);
+        sa.stream = stream;
+        if (!check_result(ext_.routed_sum(device_, sa), "routed_sum")) return false;
+    }
+    // Upstream adds the shared expert plain to the routed sum.
     {
         backend_ext::AddRowsArgs aa;
         aa.src = d_shared_out_;
-        aa.acc = d_expert_out_;
+        aa.acc = d_block_out_;
         aa.count = static_cast<int64_t>(rows) * N;
         aa.stream = stream;
         if (!check_result(ext_.add_rows(device_, aa), "moe add_rows")) return false;
     }
-    // block_out = expert_out for the FFN HC write
-    if (!copy_dev_to_dev_async(d_block_out_, d_expert_out_,
-                               static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
-                               "moe block_out copy"))
-        return false;
     if (!mark(kStageExperts)) return false;
     return true;
 }
@@ -2321,9 +2435,10 @@ int OldGpuQwen4Runtime::run() {
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, total_ms, prefill_ms, ttft_ms);
     basalt::log::info("basalt generate",
-                      "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, host-backed "
-                      "experts + mapped PLE table",
-                      static_cast<long long>(n_prompt), static_cast<long long>(produced.size()));
+                      "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "
+                      "%.1f%% of the routed experts ran on the card",
+                      static_cast<long long>(n_prompt), static_cast<long long>(produced.size()),
+                      routed_ > 0 ? 100.0 * static_cast<double>(routed_card_) / static_cast<double>(routed_) : 0.0);
     return 0;
 }
 

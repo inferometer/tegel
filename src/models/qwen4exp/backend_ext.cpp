@@ -2,7 +2,7 @@
 //
 // The extension ABI is include/basalt/models/qwen4exp/backend_ext.hpp.  In old-GPU builds the table is the portable
 // CUDA implementation: Phase 1 glue ops in backend_ext_kernels.cu and the four QSA ops in backend_ext_qsa.cu (all
-// 14 v1 ops implemented).  Registration goes through the arch ext_<arch> registries exactly as
+// every op implemented).  Registration goes through the arch ext_<arch> registries exactly as
 // src/models/qwen35/backend_ext.cpp does.  Upstream builds have no old-GPU backends and keep an empty table so
 // nothing can be registered there.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
@@ -82,6 +82,8 @@ const char* op_name(OpBit bit) {
         case OpBit::QsaPromptAttn: return "qsa_prompt_attn";
         case OpBit::PleBlock: return "ple_block";
         case OpBit::SharedExpertGated: return "shared_expert_gated";
+        case OpBit::RoutedExperts: return "routed_experts";
+        case OpBit::RoutedSum: return "routed_sum";
     }
     return nullptr;
 }
@@ -119,13 +121,15 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->qsa_prompt_attn != nullptr) mask |= op_bit(OpBit::QsaPromptAttn);
     if (ops->ple_block != nullptr) mask |= op_bit(OpBit::PleBlock);
     if (ops->shared_expert_gated != nullptr) mask |= op_bit(OpBit::SharedExpertGated);
+    if (ops->routed_experts != nullptr) mask |= op_bit(OpBit::RoutedExperts);
+    if (ops->routed_sum != nullptr) mask |= op_bit(OpBit::RoutedSum);
     return mask;
 }
 
 uint32_t required_ops(const Geometry& geometry) {
     uint32_t mask = kAllOps;
     if (!geometry.has_ple) mask &= ~op_bit(OpBit::PleBlock);
-    if (!geometry.has_experts()) mask &= ~op_bit(OpBit::SharedExpertGated);
+    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum));
     return mask;
 }
 

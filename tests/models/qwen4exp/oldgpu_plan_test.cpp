@@ -3,7 +3,7 @@
 //
 // Covers:
 //   * backend_ext ABI metadata: op names/masks, required_ops per geometry (MoE+PLE, no-PLE, dense), implemented_ops,
-//     Phase 1+2 extension table registration (all 14 ops), extension_for lookup through a device OpTable::extension;
+//     Phase 1+2 extension table registration (every op), extension_for lookup through a device OpTable::extension;
 //   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
 //     header/lines/order/unknown-type/total-mismatch refusals;
 //   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
@@ -78,6 +78,9 @@ Result stub_qprompt(Device&, const QsaAttnPlan&, const QsaAttnArgs&) { return {}
 Result stub_ple(Device&, const PlePlan&, const PleArgs&) { return {}; }
 Result stub_shared(Device&, const SharedExpertGatedPlan&, const SharedExpertGatedArgs&) { return {}; }
 
+backend::Result stub_routed(backend::Device&, const RoutedExpertsPlan&, const RoutedExpertsArgs&) { return {}; }
+backend::Result stub_routed_sum(backend::Device&, const RoutedSumArgs&) { return {}; }
+
 Ops full_ops() {
     Ops o;
     o.linear = &stub_linear;
@@ -94,6 +97,8 @@ Ops full_ops() {
     o.qsa_prompt_attn = &stub_qprompt;
     o.ple_block = &stub_ple;
     o.shared_expert_gated = &stub_shared;
+    o.routed_experts = &stub_routed;
+    o.routed_sum = &stub_routed_sum;
     return o;
 }
 
@@ -292,12 +297,13 @@ void test_abi_metadata() {
     check(names == "linear, hc_read, ple_block", "append_op_names preserves OpBit order");
 
     const Geometry a3b = a3b_geometry();
-    check(required_ops(a3b) == kAllOps, "A3B requires every extension op (all 14)");
+    check(required_ops(a3b) == kAllOps, "A3B requires every extension op ");
     Geometry no_ple = a3b;
     no_ple.has_ple = false;
     check(required_ops(no_ple) == (kAllOps & ~op_bit(OpBit::PleBlock)), "no-PLE geometry drops ple_block");
     const Geometry dense = dense_pack().geo;
-    check(required_ops(dense) == (kAllOps & ~(op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated))),
+    check(required_ops(dense) == (kAllOps & ~(op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
+                                           op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum))),
           "dense geometry requires linear+QSA+GDN+hc glue but no ple/shared expert");
 
     check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
@@ -309,7 +315,7 @@ void test_abi_metadata() {
 
 #if defined(BASALT_INFERRUM_OLDGPU)
     check(implemented_ops(extension_ops()) == kAllOps,
-          "extension table implements all 14 ops (Phase 1 + QSA Phase 2)");
+          "extension table implements every op (Phase 1 + QSA Phase 2)");
 #else
     check(implemented_ops(extension_ops()) == 0, "upstream profile keeps an empty old-GPU extension table");
 #endif
@@ -423,7 +429,7 @@ void test_planner_refusals() {
               "no extension diagnostic");
         for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
                                  "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
-                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated"}) {
+                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_experts", "routed_sum"}) {
             check(contains(p.reason, name), (std::string("missing op named: ") + name).c_str());
         }
         check(p.expert_count == 10240 && p.expert_blob_bytes == 1703936, "pack survey expert count/blob");
@@ -439,7 +445,7 @@ void test_planner_refusals() {
               "partial extension names exact missing ops");
         check(!contains(p.reason, "no qwen4exp backend extension"), "partial extension is not reported absent");
     }
-    // 2b. The real Phase 1+2 extension table registers all 14 ops, so the planner accepts the local pack in both
+    // 2b. The real Phase 1+2 extension table registers every op, so the planner accepts the local pack in both
     // supported KV modes (runtime wiring is still refused in engine_run, not by the planner).
 #if defined(BASALT_INFERRUM_OLDGPU)
     {

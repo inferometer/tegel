@@ -7,6 +7,8 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/backend_ext_host.hpp"
+#include "backend/common/cpu_expert_run.hpp"
+#include "basalt/backend/stages/cpu.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
 
 #include <cuda_runtime.h>
@@ -403,10 +405,120 @@ void test_shared() {
     }
 }
 
+/// A card runs an expert to the bits of the CPU engine, so a sum may mix both; it does not depend on where each ran.
+void test_routed_experts() {
+    struct Shape {
+        QuantFormat gu, down;
+        int N, F;
+    };
+    const Shape shapes[] = {{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512},
+                            {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
+                            {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640},
+                            {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
+                            {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640},
+                            {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
+                            {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 512}};
+    const int rows = 3, top_k = 4, n_expert = 6;
+    for (const Shape& sh : shapes) {
+        const int64_t gb = math::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = math::row_bytes(sh.down, sh.F) * sh.N;
+        std::vector<uint8_t> blobs(static_cast<size_t>((gb + db) * n_expert));
+        for (int e = 0; e < n_expert; ++e) {
+            const auto g = mat(sh.gu, 2 * sh.F, sh.N), d = mat(sh.down, sh.N, sh.F);
+            std::memcpy(blobs.data() + e * (gb + db), g->raw.data(), static_cast<size_t>(gb));
+            std::memcpy(blobs.data() + e * (gb + db) + gb, d->raw.data(), static_cast<size_t>(db));
+        }
+        const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N));
+        std::vector<int32_t> ids(rows * top_k);
+        for (int i = 0; i < rows * top_k; ++i) ids[static_cast<size_t>(i)] = (i * 5 + i / top_k) % n_expert;
+        const std::vector<float> weights = randn(ids.size(), 0.3f);
+
+        backend::CpuExpertPlan cp;
+        cp.n_embd = sh.N;
+        cp.n_ff = sh.F;
+        cp.n_expert = n_expert;
+        cp.gate_up_fmt = sh.gu;
+        cp.down_fmt = sh.down;
+        cp.gate_up_weights = blobs.data();
+        cp.down_weights = blobs.data() + gb;
+        cp.gate_up_expert_stride = cp.down_expert_stride = gb + db;
+        cp.gated = true;
+        std::vector<float> slots(ids.size() * static_cast<size_t>(sh.N));
+        backend::CpuExpertArgs ca;
+        ca.plan = &cp;
+        ca.x = x.data();
+        ca.slot_out = slots.data();
+        ca.rows = rows;
+        ca.ids = ids.data();
+        ca.top_k = top_k;
+        check(backend::common::run_cpu_expert(ca, "test").ok(), "cpu experts run");
+
+        const uint8_t* dblobs = dev(blobs);
+        std::vector<ext::ExpertItem> items;
+        for (int i = 0; i < rows * top_k; ++i)
+            items.push_back({dblobs + ids[static_cast<size_t>(i)] * (gb + db), i / top_k});
+        ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F};
+        const uint64_t sb = ext::routed_experts_scratch_bytes(static_cast<int64_t>(items.size()), sh.F);
+        float* card = dev_zero<float>(slots.size());
+        ext::RoutedExpertsArgs a;
+        a.x = dev(x);
+        a.items = dev(items);
+        a.out = card;
+        a.n_items = static_cast<int>(items.size());
+        a.scratch = {dev_zero<uint8_t>(sb), sb};
+        a.stream = bstream();
+        run(ops->routed_experts(*device, p, a), "routed_experts");
+        const std::string name = std::string(backend::quant_format_name(sh.gu)) + "/" + backend::quant_format_name(sh.down);
+        const std::vector<float> got = fetch(card, slots.size());
+        bool finite = true;
+        for (const float v : slots) finite = finite && std::isfinite(v);
+        check(finite, name + " expert outputs are finite");
+        check(std::memcmp(got.data(), slots.data(), slots.size() * 4) == 0, name + " card expert has the CPU's bits");
+
+        const float* host_slots = dev(slots);
+        std::vector<std::vector<float>> sums;
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<int32_t> src(ids.size());
+            for (size_t i = 0; i < src.size(); ++i)
+                src[i] = mode == 0 || (mode == 2 && i % 3 == 0) ? static_cast<int32_t>(i) : -1;
+            float* out = dev_zero<float>(x.size());
+            ext::RoutedSumArgs sa;
+            sa.card = card;
+            sa.host = host_slots;
+            sa.weights = dev(weights);
+            sa.src = dev(src);
+            sa.out = out;
+            sa.rows = rows;
+            sa.top_k = top_k;
+            sa.n_embd = sh.N;
+            sa.stream = bstream();
+            run(ops->routed_sum(*device, sa), "routed_sum");
+            sums.push_back(fetch(out, x.size()));
+        }
+        std::vector<float> want(x.size());
+        for (int r = 0; r < rows; ++r)
+            for (int d = 0; d < sh.N; ++d) {
+                float s = 0.0f;
+                for (int k = 0; k < top_k; ++k)
+                    s = std::fma(weights[static_cast<size_t>(r * top_k + k)],
+                                 slots[static_cast<size_t>((r * top_k + k) * sh.N + d)], s);
+                want[static_cast<size_t>(r * sh.N + d)] = s;
+            }
+        for (const auto& v : sums) check(std::memcmp(v.data(), want.data(), want.size() * 4) == 0, name + " sum is placement free");
+        cu(cudaStreamSynchronize(stream), "warm");
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) ops->routed_experts(*device, p, a);
+        cu(cudaStreamSynchronize(stream), "bench");
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
+        std::printf("  routed %-14s bits equal, %7.1f us for %zu experts (%.1f GB/s weights)\n", name.c_str(), us, items.size(),
+                    static_cast<double>(items.size()) * static_cast<double>(gb + db) / us * 1e-3);
+        free_all();
+    }
+}
+
 /// Kernel microbenchmark: weight bytes read per second at the A3B widths.
 void bench_linear() {
     const int N = 2048, outs = 8192;
-    for (const QuantFormat f : {QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::BF16, QuantFormat::IQ4_XS}) {
+    for (const QuantFormat f : {QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::BF16, QuantFormat::IQ4_XS, QuantFormat::Q6_K, QuantFormat::Q4_K}) {
         const auto w = mat(f, outs, N);
         for (const int rows : {1, 64}) {
             ext::LinearPlan p;
@@ -458,6 +570,7 @@ int main(int argc, char** argv) {
     test_gdn();
     test_ple();
     test_shared();
+    test_routed_experts();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
     return fails == 0 ? 0 : 1;

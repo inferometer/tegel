@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/backend/result.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 
 #include <cuda_runtime.h>
@@ -14,5 +15,16 @@ namespace basalt::models::qwen4exp::backend_ext::cuda {
 /// A pure enqueue on `stream`.  A row's result does not depend on `rows` or on its place in the batch.
 backend::Result gemm(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
                      const char* what);
+
+/// One matrix per item, `offset` bytes into its blob, over one row each:
+///   out[i][rows] = x[by_row ? items[i].row : i][cols] * W_i^T.
+struct ItemMatrix {
+    backend::QuantFormat fmt = backend::QuantFormat::Unknown;
+    int64_t offset = 0;
+    int64_t rows = 0;
+    int64_t cols = 0;
+};
+backend::Result gemm_items(cudaStream_t stream, const ItemMatrix& m, const ExpertItem* items, int64_t n_items,
+                           const float* x, bool by_row, float* out, const char* what);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda
