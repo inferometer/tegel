@@ -7,11 +7,43 @@
 #include "model/conversation_session.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::mistral5::oldgpu {
+
+/// The blocks after the first card's, on a second card. A prompt's chunks run on it behind the first card, so both work
+/// at once; each chunk's streams cross in one of two host buffers.
+class SecondStage {
+public:
+    ~SecondStage();
+    bool open(const Stage::Setup& s, std::string& err);
+    /// A buffer no queued chunk reads, or null with `err` when an earlier chunk failed.
+    float* buffer(std::string& err);
+    /// Runs the rows in the last buffer() behind the caller.
+    void queue(int rows, int64_t pos);
+    bool settle(std::string& err);
+    Stage stage;
+
+private:
+    void work();
+    struct Job {
+        int rows = 0;
+        int64_t pos = 0;
+    };
+    float* streams_[2] = {nullptr, nullptr};
+    int64_t queued_ = 0, done_ = 0;      ///< chunk i crosses in streams_[i % 2]
+    Job jobs_[2];
+    bool stop_ = false;
+    std::string failed_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+};
 
 class Model final : public model::LoadedModel, private model::Conversation {
 public:
@@ -28,7 +60,7 @@ private:
     bool reset() override;
     int feed_rows() const override { return kChunk; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
-    bool settle() override { return true; }
+    bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(std::vector<float>& out) override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { pos_ = position; }
@@ -43,7 +75,9 @@ private:
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
-    std::vector<std::unique_ptr<Stage>> stages_;
+    std::unique_ptr<Stage> first_;
+    std::unique_ptr<SecondStage> second_;
+    std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
     int last_rows_ = 0;
     std::string err_;

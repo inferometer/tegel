@@ -243,9 +243,13 @@ bool Stage::take_streams(const float* host, int rows, std::string& err) {
 }
 bool Stage::give_streams(float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
-    return good(cudaMemcpyAsync(host, streams_, static_cast<size_t>(rows) * kStreams * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the streams", err) &&
-           good(cudaStreamSynchronize(stream_), "the stage's work", err);
+    return good(cudaMemcpyAsync(host, streams_, static_cast<size_t>(rows) * kStreams * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the streams", err) && drain(err);
 }
+bool Stage::token_done(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return experts_.admit(err);
+}
+bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
 
 bool Stage::dense(const mx::Mxfp8& m, const float* x, float* out, int rows, bool prompt, std::string& err) {
     return prompt ? mx::mxfp8_batch(stream_, m, x, out, rows, half_, err) : mx::mxfp8_rows(stream_, m, x, out, rows, err);

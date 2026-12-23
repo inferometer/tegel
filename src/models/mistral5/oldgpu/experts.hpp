@@ -52,6 +52,7 @@ public:
     bool admit(std::string& err);
 
     int64_t slots() const { return cache_.slots(); }
+    int64_t total() const { return s_.n_layers == 0 ? 0 : static_cast<int64_t>(s_.n_layers) * s_.geo->n_expert; }
     int64_t bytes() const { return cache_.bytes(); }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }

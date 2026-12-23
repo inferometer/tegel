@@ -34,7 +34,79 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     return true;
 }
 
+/// The first block of the second card: the MoE layers divide as the shares do.
+int cut_blocks(const Geometry& g, double first_share) {
+    const int moe = std::clamp(static_cast<int>(first_share * g.n_moe + 0.5), 1, g.n_moe - 1);
+    int b = 0;
+    while (g.blocks[static_cast<size_t>(b)].moe < moe) ++b;
+    return b;
+}
+
 }  // namespace
+
+SecondStage::~SecondStage() {
+    if (worker_.joinable()) {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        worker_.join();
+    }
+    for (float* p : streams_) cudaFreeHost(p);
+}
+
+bool SecondStage::open(const Stage::Setup& s, std::string& err) {
+    for (float*& p : streams_)
+        if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&p), static_cast<size_t>(s.chunk) * kStreams * s.pack->geo.n_embd * 4, cudaHostAllocPortable);
+            e != cudaSuccess)
+            return err = std::string("the cards' exchange buffers: ") + cudaGetErrorString(e), false;
+    if (!stage.open(s, err)) return false;
+    worker_ = std::thread([this] { work(); });
+    return true;
+}
+
+float* SecondStage::buffer(std::string& err) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return queued_ - done_ < 2; });
+    if (!failed_.empty()) return err = failed_, nullptr;
+    return streams_[queued_ % 2];
+}
+
+void SecondStage::queue(int rows, int64_t pos) {
+    {
+        const std::lock_guard<std::mutex> lock(mu_);
+        jobs_[queued_ % 2] = {rows, pos};
+        ++queued_;
+    }
+    cv_.notify_all();
+}
+
+bool SecondStage::settle(std::string& err) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return queued_ == done_; });
+    if (failed_.empty()) return true;
+    err = std::exchange(failed_, {});
+    return false;
+}
+
+void SecondStage::work() {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+        cv_.wait(lock, [&] { return stop_ || done_ < queued_; });
+        if (stop_) return;
+        const Job j = jobs_[done_ % 2];
+        const float* in = streams_[done_ % 2];
+        const bool skip = !failed_.empty();
+        lock.unlock();
+        std::string err;
+        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, err) && stage.drain(err));
+        lock.lock();
+        if (!ok) failed_ = err;
+        ++done_;
+        cv_.notify_all();
+    }
+}
 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
@@ -64,12 +136,25 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.chunk = static_cast<int>(std::min<int64_t>(kChunk, context_));
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kMistral5Reserve.mib)) << 20;
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
-    stages_.push_back(std::make_unique<Stage>());
-    if (!stages_.back()->open(s, err_)) return fail(err_);
-    const RoutedExperts& e = stages_.back()->experts();
-    basalt::log::info("basalt mistral5", "experts: %lld of %lld in VRAM (%.2f GiB), context %lld, fp16 KV %.2f GiB",
-                      static_cast<long long>(e.slots()), static_cast<long long>(g.n_moe) * g.n_expert, static_cast<double>(e.bytes()) / kGiB,
-                      static_cast<long long>(context_), static_cast<double>(stages_.back()->kv_bytes()) / kGiB);
+    if (req.gpus.cards.size() > 1) {
+        const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
+        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
+        s.last = cut_blocks(g, share);
+    }
+    first_ = std::make_unique<Stage>();
+    if (!first_->open(s, err_)) return fail(err_);
+    stages_ = {first_.get()};
+    if (req.gpus.cards.size() > 1) {
+        s.device = req.gpus.cards[1].device;
+        s.first = std::exchange(s.last, static_cast<int>(g.blocks.size()));
+        second_ = std::make_unique<SecondStage>();
+        if (!second_->open(s, err_)) return fail(err_);
+        stages_.push_back(&second_->stage);
+    }
+    for (const Stage* t : stages_)
+        basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), context %lld, fp16 KV %.2f GiB",
+                          t->device(), t->blocks(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
+                          static_cast<double>(t->experts().bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB);
     return {};
 }
 
@@ -80,16 +165,27 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 }
 
 bool Model::reset() {
+    std::string dropped;   // a failed prompt's state goes with it
+    if (second_) (void) second_->settle(dropped);
     pos_ = 0;
-    for (const auto& s : stages_)
+    for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > kChunk || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    Stage& s = *stages_.front();
-    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, err_) || (!prompt && !s.token_done(err_))) return false;
+    Stage& s = *first_;
+    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, err_)) return false;
+    if (second_) {
+        float* across = second_->buffer(err_);
+        if (across == nullptr || !s.give_streams(across, n, err_)) return false;
+        if (prompt) second_->queue(n, pos_);
+        else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, err_)) return false;
+    }
+    if (!prompt)
+        for (Stage* t : stages_)
+            if (!t->token_done(err_)) return false;
     pos_ += n;
     last_rows_ = n;
     return true;
@@ -102,25 +198,29 @@ bool Model::logits(std::vector<float>& out) {
 }
 
 void Model::running_state(core::RunningState& s) const {
-    stages_.front()->running_state(s.regions);
-    s.stream = stages_.front()->stream();
+    first_->running_state(s.regions);
+    s.stream = first_->stream();
+    if (!second_) return;
+    second_->stage.running_state(s.peer_regions);
+    s.peer_stream = second_->stage.stream();
+    s.peer_device = second_->stage.device();
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {
     model::ModelSession::ExpertCounts c;
-    for (const auto& s : stages_) c.hits += s->experts().hits(), c.lookups += s->experts().lookups();
+    for (const Stage* s : stages_) c.hits += s->experts().hits(), c.lookups += s->experts().lookups();
     return c;
 }
 
 std::vector<model::ModelSession::CardExperts> Model::card_experts() const {
     std::vector<model::ModelSession::CardExperts> v;
-    for (const auto& s : stages_) v.push_back({s->device(), s->experts().slots(), static_cast<uint64_t>(s->experts().bytes())});
+    for (const Stage* s : stages_) v.push_back({s->device(), s->experts().slots(), static_cast<uint64_t>(s->experts().bytes())});
     return v;
 }
 
 std::vector<model::ModelSession::CardKv> Model::card_kv() const {
     std::vector<model::ModelSession::CardKv> v;
-    for (const auto& s : stages_) v.push_back({s->device(), s->kv_bytes()});
+    for (const Stage* s : stages_) v.push_back({s->device(), s->kv_bytes()});
     return v;
 }
 

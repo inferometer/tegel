@@ -36,15 +36,18 @@ public:
     bool embed(const int32_t* tokens, int rows, std::string& err);
     bool take_streams(const float* host, int rows, std::string& err);
     bool give_streams(float* host, int rows, std::string& err);
+    /// Waits for the queued work.
+    bool drain(std::string& err);
     /// The blocks over `rows` rows from position pos0, moving the state past them.
     bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
     /// The last row's logits (the last stage).
     bool logits(int rows, float* host, std::string& err);
-    bool token_done(std::string& err) { return experts_.admit(err); }
+    bool token_done(std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
+    int blocks() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     const RoutedExperts& experts() const { return experts_; }
 
