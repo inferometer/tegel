@@ -126,6 +126,12 @@ Q4_HD inline uint32_t f32_to_bits(float f) {
 #endif
 }
 
+/// The nearest BF16 value, ties to even.
+Q4_HD inline float round_bf16(float v) {
+    const uint32_t u = f32_to_bits(v);
+    return bits_to_f32((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
 /// IEEE round-to-nearest-even f32 -> fp16 bits (the fork's single converter, include/basalt/kernels/f16_bits.hpp).
 Q4_HD inline uint16_t f32_to_fp16(float f) { return basalt::kernels::f16_from_f32(f); }
 Q4_HD inline float fp16_bits_to_f32(uint16_t h) { return basalt::kernels::f32_from_f16(h); }

@@ -267,6 +267,7 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
                             plan.inject.device_fmt != QuantFormat::Unknown || plan.inject.rows != 0 ||
                             plan.inject.cols != 0;
     if (has_inject && !view_of(plan.inject, inject, "hc inject weight", e)) return e;
+    down.as_bf16 = up.as_bf16 = inject.as_bf16 = plan.as_bf16;
     const int64_t hc = plan.hc, N = plan.n_embd, LR = plan.hc_lr, D = hc * N;
     if (norm.rows * norm.cols != D) return err("hc_read: norm must hold hc*n_embd elements");
     if (down.rows != LR || down.cols != D) return err("hc_read: down shape must be [hc_lr][hc*n_embd]");
