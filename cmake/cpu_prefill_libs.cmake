@@ -180,6 +180,13 @@ if(MSVC)
   target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
+# INFERRUM-BEGIN: every profile arch with int8 tensor cores
+if(BASALT_INFERRUM_OLDGPU)
+  set(_mmq_archs ${CMAKE_CUDA_ARCHITECTURES})
+  list(FILTER _mmq_archs EXCLUDE REGEX "^(6[0-9]|7[0-4])(-|$)")
+  set_target_properties(mmq PROPERTIES CUDA_ARCHITECTURES "${_mmq_archs}" INFERRUM_KEEP_PROFILE_ARCHS TRUE)
+endif()
+# INFERRUM-END
 # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products
 add_library(peer_share STATIC src/prefill/peer_share.cpp)
 target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})

@@ -24,6 +24,7 @@ if(BASALT_MODEL_QWEN4EXP)
 if(BASALT_INFERRUM_OLDGPU)
   add_library(model_qwen4exp_oldgpu_ext STATIC src/models/qwen4exp/backend_ext_kernels.cu
     src/models/qwen4exp/backend_ext_gemm.cu
+    src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_qsa.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -32,7 +33,7 @@ if(BASALT_INFERRUM_OLDGPU)
     INFERRUM_KEEP_PROFILE_ARCHS TRUE)
   target_include_directories(model_qwen4exp_oldgpu_ext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings ${_gpu_runtime_target})
+  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq ${_gpu_runtime_target})
 endif()
 # INFERRUM-END
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp

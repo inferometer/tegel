@@ -677,6 +677,34 @@ inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t 
     return (static_cast<uint64_t>(n_items) * 3 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
 }
 
+/// Chunks of at most this many rows keep the arithmetic every op shares with the CPU expert engine; the prompt products
+/// below take over beyond it.
+inline constexpr int kFewRows = 64;
+
+/// Readies the prompt products on the current device: from then on every op's products over more than kFewRows rows run
+/// on 8-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
+struct PromptProductsArgs {
+    int64_t rows = 0;    ///< the most rows of one dense product
+    int64_t items = 0;   ///< the most items of one PromptExpertsArgs
+    int64_t cols = 0;    ///< the most columns of a matrix
+};
+
+///   out[i] = down_e @ (silu(gate_e @ x) * (up_e @ x))   for item i, the items grouped by expert.  A down matrix is read
+/// past its end by prefill::mmq::read_past_bytes, which must be zeros.
+struct PromptExpertsArgs {
+    const float* x = nullptr;                ///< device [..][n_embd]
+    const int32_t* rows = nullptr;           ///< device [n_items]: each item's row of x
+    const int32_t* bounds = nullptr;         ///< device [n_experts + 1]: expert e has items [bounds[e], bounds[e + 1])
+    const void* const* gate_up = nullptr;    ///< device [n_experts]
+    const void* const* down = nullptr;       ///< device [n_experts]
+    float* out = nullptr;                    ///< device [n_items][n_embd]
+    int n_experts = 0;
+    int64_t n_items = 0;
+    int64_t max_rows = 0;                    ///< the most items of one expert
+    backend::Scratch scratch;                ///< n_items * 2 * n_ff floats
+    backend::Stream stream;
+};
+
 ///   out[r] = sum over k ascending of weights[r][k] * v[r][k]   (one FMA each), where v is card[src] for src >= 0 and
 /// host[r][k] for src < 0.
 struct RoutedSumArgs {
@@ -726,6 +754,10 @@ struct Ops {
     backend::Result (*routed_experts)(backend::Device& device, const RoutedExpertsPlan& plan,
                                       const RoutedExpertsArgs& args) = nullptr;
     backend::Result (*routed_sum)(backend::Device& device, const RoutedSumArgs& args) = nullptr;
+    /// Optional: a card they are not built for refuses, and its prompts run on the other ops.
+    backend::Result (*prompt_products)(backend::Device& device, const PromptProductsArgs& args) = nullptr;
+    backend::Result (*prompt_experts)(backend::Device& device, const RoutedExpertsPlan& plan,
+                                      const PromptExpertsArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).

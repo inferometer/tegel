@@ -5,6 +5,7 @@
 // read once for the warp's rows.  The lane order, the reduction order and each weight's rounding are those of
 // backend/common/expert_math.hpp, so neither grouping reaches the result.  Plain sm_60+ CUDA.
 #include "models/qwen4exp/backend_ext_gemm.hpp"
+#include "models/qwen4exp/backend_ext_prompt.hpp"
 
 #include <limits>
 #include <string>
@@ -398,6 +399,7 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
     const uintptr_t align = w.fmt == QuantFormat::F32 ? 4 : 2;
     if (reinterpret_cast<uintptr_t>(w.data) % align != 0 || static_cast<uintptr_t>(w.row_bytes) % align != 0)
         return bad("weight rows are not aligned");
+    if (prompt_covers(w, rows)) return prompt_product(s, w, x, out, rows);
     return for_format(w.fmt, what, [&]<QuantFormat F>() { return launch<F>(s, w, x, out, rows, what); });
 }
 

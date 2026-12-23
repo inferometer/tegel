@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -709,6 +710,186 @@ void test_routed_experts() {
     }
 }
 
+/// The error of the products on 8-bit activations: at most `tol` of the output, and not zero, or another path ran.
+void compare_rounded(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double tol) {
+    double ss = 0.0, ee = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const double e = static_cast<double>(got[i]) - want[i];
+        ss += static_cast<double>(want[i]) * want[i];
+        ee += e * e;
+    }
+    const double rel = std::sqrt(ee / std::max(ss, 1e-300));
+    std::printf("  %-34s rms error/rms %.3e\n", what.c_str(), rel);
+    check(rel <= tol, what + " is within the activations' rounding");
+    check(rel > 1e-5, what + " ran on 8-bit activations");
+}
+
+double micros(const std::function<void()>& f, int reps) {
+    f();
+    cu(cudaStreamSynchronize(stream), "warm");
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) f();
+    cu(cudaStreamSynchronize(stream), "bench");
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+}
+
+void test_prompt_products() {
+    const int rows = 130, cols = 2048, outs = 256, most = 2048;
+    const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= 75;
+    const backend::Result ready = ops->prompt_products(*device, {most, most, 2560});
+    check(ready.ok() == covered, "prompt products exist where the card has the instructions");
+    if (!ready.ok()) {
+        std::printf("  prompt products: %s\n", ready.message.c_str());
+        return;
+    }
+    for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::IQ2_XXS,
+                                QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
+                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0}) {
+        const auto w = mat(f, outs, cols);
+        const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
+        std::vector<float> want(static_cast<size_t>(rows * outs));
+        check(host::linear(w->h, x.data(), want.data(), rows).ok(), "host linear");
+        ext::LinearPlan p;
+        p.weight = w->d;
+        p.in_cols = cols;
+        p.out_rows = outs;
+        ext::LinearArgs a;
+        a.x = dev(x);
+        a.out = dev_zero<float>(want.size());
+        a.stream = bstream();
+        a.rows = rows;
+        run(ops->linear(*device, p, a), "prompt linear");
+        const std::string name = std::string("prompt linear ") + backend::quant_format_name(f);
+        std::vector<float> all = fetch(a.out, want.size());
+        compare_rounded(name, all, want, 0.01);
+        a.rows = ext::kFewRows + 7;
+        run(ops->linear(*device, p, a), "fewer prompt rows");
+        all.resize(static_cast<size_t>(a.rows * outs));
+        same(name, fetch(a.out, all.size()), all);
+        a.rows = ext::kFewRows;
+        run(ops->linear(*device, p, a), "few rows");
+        want.resize(static_cast<size_t>(ext::kFewRows * outs));
+        compare(name + " few rows", fetch(a.out, want.size()), want, 2e-5);
+        free_all();
+    }
+    struct Shape {
+        QuantFormat gu, down;
+        int N, F;
+    };
+    for (const Shape& sh : {Shape{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, Shape{QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
+                            Shape{QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
+                            Shape{QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640}}) {
+        const int n_expert = 7, top_k = 2;
+        const int64_t gb = math::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = math::row_bytes(sh.down, sh.F) * sh.N;
+        const int64_t step = gb + db + 256;   // zeros after each down matrix
+        std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
+        for (int e = 0; e < n_expert; ++e) {
+            const auto g = mat(sh.gu, 2 * sh.F, sh.N), d = mat(sh.down, sh.N, sh.F);
+            std::memcpy(blobs.data() + e * step, g->raw.data(), static_cast<size_t>(gb));
+            std::memcpy(blobs.data() + e * step + gb, d->raw.data(), static_cast<size_t>(db));
+        }
+        const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N));
+        std::vector<int32_t> ids(rows * top_k);
+        for (int r = 0; r < rows; ++r) {   // one expert with a single row, one with none
+            ids[static_cast<size_t>(2 * r)] = r % 3;
+            ids[static_cast<size_t>(2 * r + 1)] = r == 0 ? 5 : 3 + (r % 11 == 0);
+        }
+        backend::CpuExpertPlan cp;
+        cp.n_embd = sh.N;
+        cp.n_ff = sh.F;
+        cp.n_expert = n_expert;
+        cp.gate_up_fmt = sh.gu;
+        cp.down_fmt = sh.down;
+        cp.gate_up_weights = blobs.data();
+        cp.down_weights = blobs.data() + gb;
+        cp.gate_up_expert_stride = cp.down_expert_stride = step;
+        cp.gated = true;
+        std::vector<float> slots(ids.size() * static_cast<size_t>(sh.N));
+        backend::CpuExpertArgs ca;
+        ca.plan = &cp;
+        ca.x = x.data();
+        ca.slot_out = slots.data();
+        ca.rows = rows;
+        ca.ids = ids.data();
+        ca.top_k = top_k;
+        check(backend::common::run_cpu_expert(ca, "test").ok(), "cpu experts run");
+
+        const uint8_t* dblobs = dev(blobs);
+        std::vector<int32_t> item_rows, bounds{0};
+        std::vector<const void*> gate_up, down;
+        std::vector<float> want;
+        int64_t max_rows = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] == e) {
+                    item_rows.push_back(static_cast<int32_t>(i) / top_k);
+                    want.insert(want.end(), slots.begin() + static_cast<int64_t>(i) * sh.N, slots.begin() + static_cast<int64_t>(i + 1) * sh.N);
+                }
+            const auto end = static_cast<int32_t>(item_rows.size());
+            if (end == bounds.back()) continue;
+            max_rows = std::max<int64_t>(max_rows, end - bounds.back());
+            bounds.push_back(end);
+            gate_up.push_back(dblobs + e * step);
+            down.push_back(dblobs + e * step + gb);
+        }
+        ext::PromptExpertsArgs a;
+        a.x = dev(x);
+        a.rows = dev(item_rows);
+        a.bounds = dev(bounds);
+        a.gate_up = dev(gate_up);
+        a.down = dev(down);
+        a.out = dev_zero<float>(want.size());
+        a.n_experts = static_cast<int>(gate_up.size());
+        a.n_items = static_cast<int64_t>(item_rows.size());
+        a.max_rows = max_rows;
+        a.scratch.bytes = item_rows.size() * 2 * static_cast<size_t>(sh.F) * sizeof(float);
+        a.scratch.data = dev_zero<uint8_t>(a.scratch.bytes);
+        a.stream = bstream();
+        const ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F};
+        run(ops->prompt_experts(*device, p, a), "prompt_experts");
+        const std::string name = std::string("prompt experts ") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
+        const std::vector<float> all = fetch(a.out, want.size());
+        compare_rounded(name, all, want, 0.03);
+        for (int e = 0; e < a.n_experts; ++e) {   // each expert in a launch of its own
+            ext::PromptExpertsArgs one = a;
+            const int from = bounds[static_cast<size_t>(e)], n = bounds[static_cast<size_t>(e) + 1] - from;
+            one.rows = a.rows + from;
+            one.bounds = dev(std::vector<int32_t>{0, n});
+            one.gate_up = a.gate_up + e;
+            one.down = a.down + e;
+            one.out = a.out + static_cast<int64_t>(from) * sh.N;
+            one.n_experts = 1;
+            one.n_items = one.max_rows = n;
+            run(ops->prompt_experts(*device, p, one), "prompt_experts alone");
+        }
+        same(name, fetch(a.out, want.size()), all);
+        const double us = micros([&] { ops->prompt_experts(*device, p, a); }, 20);
+        std::printf("  bench %-32s %4zu items %8.1f us\n", name.c_str(), item_rows.size(), us);
+        free_all();
+    }
+    for (const QuantFormat f : {QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::IQ4_XS}) {
+        const int n = 1024, wide = 4096;
+        const auto w = mat(f, wide, cols);
+        ext::LinearPlan p;
+        p.weight = w->d;
+        p.in_cols = cols;
+        p.out_rows = wide;
+        ext::LinearArgs a;
+        a.x = dev(randn(static_cast<size_t>(n * cols)));
+        a.out = dev_zero<float>(static_cast<size_t>(n) * wide);
+        a.rows = n;
+        a.stream = bstream();
+        double us[2];
+        for (const bool on : {true, false}) {
+            check(ops->prompt_products(*device, {on ? most : 0, most, 2560}).ok(), "switch the prompt products");
+            us[on] = micros([&] { ops->linear(*device, p, a); }, 10);
+        }
+        std::printf("  bench prompt linear %-7s %dx%d rows %d: %9.1f us, without prompt products %9.1f us\n", backend::quant_format_name(f),
+                    wide, cols, n, us[1], us[0]);
+        free_all();
+    }
+}
+
 /// Kernel microbenchmark: weight bytes read per second at the A3B widths.
 void bench_linear() {
     const int N = 2048, outs = 8192;
@@ -767,6 +948,7 @@ int main(int argc, char** argv) {
     test_routed_experts();
     test_qsa_attention();
     test_qsa_select();
+    test_prompt_products();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
     return fails == 0 ? 0 : 1;
