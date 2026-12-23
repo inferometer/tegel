@@ -1,4 +1,4 @@
-// src/models/qwen4exp/backend_ext_row.cuh - the dot product of one weight row with one activation row.
+// src/models/qwen4exp/backend_ext_row.cuh - the dot product of one weight row with one or a few activation rows.
 //
 // The 32 lanes of backend/common/expert_math.hpp are held four to a thread: eight threads own a row, a warp four rows.
 // A thread reads its four neighbours in one access and issues the reads of kSpan elements before it waits for the
@@ -312,43 +312,52 @@ struct Span<QuantFormat::IQ3_S, 8> : SpanGrid {
     }
 };
 
-template <typename S, int G>
-ROW_FN void accumulate(const uint8_t* w, const float* x, int t, float (&a)[4]) {
+template <typename S, int G, int V>
+ROW_FN void accumulate(const uint8_t* w, const float* const (&x)[V], int at, int t, float (&a)[V][4]) {
     S s;
-    float4 xk[G];
+    float4 xk[V][G];
     s.read(w, t);
 #pragma unroll
-    for (int g = 0; g < G; ++g) xk[g] = reinterpret_cast<const float4*>(x)[8 * g + t];
+    for (int k = 0; k < V; ++k)
+#pragma unroll
+        for (int g = 0; g < G; ++g) xk[k][g] = reinterpret_cast<const float4*>(x[k] + at)[8 * g + t];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         float v[4];
         s.at(g, v);
-        a[0] = fmaf(v[0], xk[g].x, a[0]);
-        a[1] = fmaf(v[1], xk[g].y, a[1]);
-        a[2] = fmaf(v[2], xk[g].z, a[2]);
-        a[3] = fmaf(v[3], xk[g].w, a[3]);
+#pragma unroll
+        for (int k = 0; k < V; ++k) {
+            a[k][0] = fmaf(v[0], xk[k][g].x, a[k][0]);
+            a[k][1] = fmaf(v[1], xk[k][g].y, a[k][1]);
+            a[k][2] = fmaf(v[2], xk[k][g].z, a[k][2]);
+            a[k][3] = fmaf(v[3], xk[k][g].w, a[k][3]);
+        }
     }
 }
 
-/// w . x over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.  Every
-/// thread of the warp calls it; the groups may differ in w and x.
-template <QuantFormat F, bool Round = false>
-ROW_FN float dot(const uint8_t* w, const float* x, int cols) {
+/// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
+/// The weights are read and decoded once.  Every thread of the warp calls it; the groups may differ in w and x.
+template <QuantFormat F, bool Round = false, int V>
+ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
     const int t = threadIdx.x & (kRowThreads - 1);
-    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a[V][4] = {};
+    int at = 0;
     using S = Span<F, 8, Round>;
-    for (; cols >= kSpan; cols -= kSpan, w += S::kBytes, x += kSpan) accumulate<S, 8>(w, x, t, a);
+    for (; cols - at >= kSpan; at += kSpan, w += S::kBytes) accumulate<S, 8>(w, x, at, t, a);
     if constexpr (math::block_elems(F) < kSpan) {
         constexpr int G = math::block_elems(F) <= 32 ? 1 : static_cast<int>(math::block_elems(F) / 32);
         using T = Span<F, G, Round>;
-        for (; cols > 0; cols -= 32 * G, w += T::kBytes, x += 32 * G) accumulate<T, G>(w, x, t, a);
+        for (; at < cols; at += 32 * G, w += T::kBytes) accumulate<T, G>(w, x, at, t, a);
     }
 #pragma unroll
-    for (int off = 4; off > 0; off >>= 1)
+    for (int k = 0; k < V; ++k) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) a[i] += __shfl_down_sync(0xFFFFFFFFu, a[i], off);
-    a[0] += a[2], a[1] += a[3];
-    return a[0] + a[1];
+        for (int off = 4; off > 0; off >>= 1)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[k][i] += __shfl_down_sync(0xFFFFFFFFu, a[k][i], off);
+        a[k][0] += a[k][2], a[k][1] += a[k][3];
+        sum[k] = a[k][0] + a[k][1];
+    }
 }
 
 /// Element i of a row, in whole reads.
@@ -364,24 +373,36 @@ ROW_FN float element(const uint8_t* w, int i) {
     }
 }
 
-/// The same dot product with one lane to a thread, on thread 0 of the warp: for the formats without blocks of their own
+/// The same dot products with one lane to a thread, on thread 0 of the warp: for the formats without blocks of their own
 /// and few, long rows, where the lanes' chains and not the memory set the time.
-template <QuantFormat F>
-ROW_FN float dot_lanes(const uint8_t* w, const float* x, int cols) {
+template <QuantFormat F, int V>
+ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, float (&a)[V]) {
     constexpr int G = kSpan / 32;
-    float a = 0.0f;
+#pragma unroll
+    for (int k = 0; k < V; ++k) a[k] = 0.0f;
     int i = threadIdx.x & 31;
     for (; i + kSpan <= cols + 31; i += kSpan) {
-        float v[G], y[G];
+        float v[G], y[V][G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) v[g] = element<F>(w, i + 32 * g), y[g] = x[i + 32 * g];
+        for (int g = 0; g < G; ++g) {
+            v[g] = element<F>(w, i + 32 * g);
 #pragma unroll
-        for (int g = 0; g < G; ++g) a = fmaf(v[g], y[g], a);
+            for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
     }
-    for (; i < cols; i += 32) a = fmaf(element<F>(w, i), x[i], a);
+    for (; i < cols; i += 32) {
+        const float v = element<F>(w, i);
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
-    return a;
+        for (int k = 0; k < V; ++k) a[k] = fmaf(v, x[k][i], a[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < V; ++k)
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a[k] += __shfl_down_sync(0xFFFFFFFFu, a[k], off);
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda::row

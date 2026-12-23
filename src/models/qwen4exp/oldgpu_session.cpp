@@ -46,7 +46,7 @@ public:
             return {Status::NotImplemented, "the old-GPU Qwen4 runtime decodes one token at a time"};
         const core::OnDevice on(c_.device());
         if (Result s = seek(r.pos, 1); !s.ok()) return s;
-        if (!c_.feed(r.tokens, 1, false) || !c_.logits(logits_)) return {Status::Error, c_.error()};
+        if (!c_.feed(r.tokens, 1, false) || !c_.logits(logits_, 1)) return {Status::Error, c_.error()};
         params_ = r.sampling != nullptr ? *r.sampling : greedy();
         history_.clear();
         if (r.history != nullptr) history_.assign(r.history, r.history + r.history_len);

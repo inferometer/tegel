@@ -19,7 +19,7 @@ backend::Result qsa_prompt_attn_op(backend::Device& device, const QsaAttnPlan& p
 
 // One-row op entry points implemented in backend_ext_row.cu.
 backend::Result row_products_op(backend::Device& device, const RowProductsArgs& args);
-backend::Result row_hc_open_op(backend::Device& device, const RowHcOpenArgs& args);
+backend::Result row_hc_open_op(backend::Device& device, const RowHcOpenArgs* tokens, int count);
 backend::Result row_gdn_op(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

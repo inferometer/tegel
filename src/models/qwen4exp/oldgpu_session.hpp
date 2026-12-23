@@ -37,8 +37,8 @@ public:
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
     virtual bool settle() = 0;
-    /// The logits after the last token fed.
-    virtual bool logits(std::vector<float>& out) = 0;
+    /// The logits after each of the last `rows` tokens fed.
+    virtual bool logits(std::vector<float>& out, int rows) = 0;
     /// The tokens below a position the state is about to be restored at.
     virtual void set_history(const int32_t* tokens, int64_t n) = 0;
     /// The recurrent state's memory; after it was written over, restored() names its position.

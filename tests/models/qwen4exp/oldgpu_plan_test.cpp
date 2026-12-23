@@ -81,7 +81,7 @@ Result stub_shared(Device&, const SharedExpertGatedPlan&, const SharedExpertGate
 backend::Result stub_routed(backend::Device&, const RoutedExpertsPlan&, const RoutedExpertsArgs&) { return {}; }
 backend::Result stub_routed_sum(backend::Device&, const RoutedSumArgs&) { return {}; }
 backend::Result stub_row_products(backend::Device&, const RowProductsArgs&) { return {}; }
-backend::Result stub_row_hc_open(backend::Device&, const RowHcOpenArgs&) { return {}; }
+backend::Result stub_row_hc_open(backend::Device&, const RowHcOpenArgs*, int) { return {}; }
 backend::Result stub_row_gdn(backend::Device&, const GdnPlan&, const RowGdnArgs&) { return {}; }
 
 Ops full_ops() {
