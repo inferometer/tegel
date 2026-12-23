@@ -112,6 +112,14 @@ class NextnTest(unittest.TestCase):
         A.for_architecture("qwen4exp").split_source(m, dict(self.MD))
         self.assertLessEqual({"blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"}, set(m.where))
 
+    def test_mtp_only_keeps_the_last_block_alone(self):
+        m = self.model(self.tensors())
+        self.assertEqual(A.for_architecture("qwen4exp").mtp_source(m, dict(self.MD)), 2)
+        self.assertTrue(any(".nextn." in n for n in m.where))
+        self.assertFalse([n for n in m.where if not n.startswith("blk.2.") or "down_inject" in n])
+        with self.assertRaises(S.ConvertError):
+            A.for_architecture("qwen4exp").mtp_source(self.model(self.tensors(last_has_nextn=False)), dict(self.MD))
+
     def test_a_gguf_without_nextn_is_untouched(self):
         md = {k: v for k, v in self.MD.items() if k != "qwen4exp.nextn_predict_layers"}
         m = self.model(self.tensors(last_has_nextn=False))

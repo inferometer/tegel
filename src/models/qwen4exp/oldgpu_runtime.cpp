@@ -24,8 +24,10 @@
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
-#include "models/qwen4exp/host_sampler.hpp"
+#include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
+#include "basalt/spec/draft_policy.hpp"
+#include "program/cli/tokens.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/plan.hpp"
@@ -89,8 +91,8 @@ const char* cuda_text(cudaError_t e) {
 constexpr int64_t kQsaPageSize = 4;
 
 // --decode-timing: wall time per stage.  Each mark waits for the stream, so the total is slower than an untimed run.
-enum Stage : int { kStagePle, kStageHc, kStageGdn, kStageQsa, kStageRouter, kStageShared, kStageExperts, kStageHead, kStageHost, kStageCount };
-constexpr const char* kStageNames[kStageCount] = {"ple", "hc", "gdn", "qsa", "router", "shared", "experts", "head", "host"};
+enum Stage : int { kStagePle, kStageHc, kStageGdn, kStageQsa, kStageRouter, kStageShared, kStageExperts, kStageHead, kStageHost, kStageDraft, kStageCount };
+constexpr const char* kStageNames[kStageCount] = {"ple", "hc", "gdn", "qsa", "router", "shared", "experts", "head", "host", "draft"};
 
 // One meta.tensors entry (offsets in `meta.tensors` are relative to the gguf section).
 struct MetaTensor {
@@ -100,14 +102,14 @@ struct MetaTensor {
     int64_t cols = 0;
     int64_t row_bytes = 0;
     uint64_t bytes = 0;
-    uint64_t off_abs = 0;  // absolute offset in the pack file
+    const uint8_t* data = nullptr;   // in the mapped pack
 };
 
 struct DenseRow {
     int kind = 0;
     uint64_t src_off = 0;
     uint64_t src_bytes = 0;
-    uint64_t dst_off = 0;
+    const uint8_t* data = nullptr;   // in the mapped pack; null for a native row
     uint64_t dst_bytes = 0;
     int64_t ne0 = 0;
     int64_t ne1 = 0;
@@ -325,10 +327,18 @@ public:
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
+    int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
+    bool keep(int64_t position) override;
+    bool drafts() const override { return !o_.mtp.empty(); }
+    bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
-    void set_history(const int32_t* tokens, int64_t n) override { history_tokens_.assign(tokens, tokens + n); }
+    bool likeliest(int row, int32_t& token) override;
+    void set_history(const int32_t* tokens, int64_t n) override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override { position_ = position; }
+    void restored(int64_t position) override {
+        position_ = position;
+        forget_cells(position - 1);
+    }
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
@@ -342,7 +352,6 @@ private:
         int qsa_slot = -1;
         int gdn_slot = -1;
         GdnPlan gdn;
-        float* gdn_state = nullptr;
 
         // QSA layer plans/buffers
         QsaIndexPlan qsa_idx_plan;
@@ -400,9 +409,7 @@ private:
     // Pack mapping / tables
     platform::MappedFile map_;
     std::unique_ptr<basalt::GgufFile> gguf_;
-    uint64_t dense_off_ = 0, dense_bytes_ = 0;
-    uint64_t gguf_off_ = 0, gguf_bytes_ = 0;
-    uint64_t experts_off_ = 0, experts_bytes_ = 0;
+    uint64_t experts_off_ = 0;
     std::map<std::string, DenseRow> dense_rows_;
     std::map<std::string, MetaTensor> meta_tensors_;
     std::vector<ExpertLayoutRow> expert_layers_;
@@ -534,13 +541,78 @@ private:
     float* d_head_mixed_ = nullptr;
     float* d_router_logits_ = nullptr;
     float* d_logits_ = nullptr;
+    backend_ext::RowBest *d_best_ = nullptr, *h_best_ = nullptr;
+    int logits_from_ = 0, logits_rows_ = 0;   // the last chunk's rows in d_logits_, and whether h_logits_ holds them too
+    bool logits_on_host_ = false;
+    int32_t likeliest_[backend_ext::kRowTokens] = {};      // of those rows
     float* d_cos_ = nullptr;
     float* d_sin_ = nullptr;
     uint8_t* d_scratch_ = nullptr;
     uint64_t scratch_bytes_ = 0;
     int32_t* d_page_table_ = nullptr;
     float* d_gdn_state_all_ = nullptr;
+
+    // A window of drafts writes the GDN states beside those before it and logs what the recurrence took, so that keep()
+    // can run it again over fewer tokens.  The indexer's open blocks and the PLE history are copied before the window.
+    bool windows_ = false;
+    bool window_open_ = false;           // the chunk under way is such a window
+    int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
+    float* d_gdn_state_before_ = nullptr;
+    float* d_gdn_log_ = nullptr;         // [GDN layer]{h, raw, alpha, beta}, each [kRowTokens] rows
+    float* d_index_before_ = nullptr;    // [QSA layer][idx_block][idx_key_dim]
+    float* d_index_raw_ = nullptr;       // [QSA layer][kRowTokens][idx_key_dim]
+    float* d_ple_before_ = nullptr;
+    int64_t gdn_log_floats() const { return 2 * kRowTokens * (gm_.ssm_conv_channels + gm_.ssm_v_heads); }
+    float* gdn_state(const LayerRuntime& L, float* all) const {
+        return all + static_cast<uint64_t>(L.gdn_slot) * (gdn_state_bytes_ / sizeof(float));
+    }
+    bool keep_rows(int kept);
     uint64_t gdn_state_bytes_ = 0;
+
+    // The model's own draft layer (--mtp), on the card with the head. Its cell i pairs the residual stack after token i
+    // with token i + 1 and predicts token i + 2; the next cell of a chain takes the layer's own stack instead. It attends to
+    // its last cells only, so its K/V is a ring, and a cell that was never computed is left out.
+    struct Mtp {
+        std::unique_ptr<core::ModelFile> file;
+        platform::MappedFile map;
+        LinearPlan in;                       // [token | stream] -> the layer's stack
+        std::vector<float> token_norm;
+        const float* stack_norm = nullptr;
+        HcPlan out_hc;
+        WeightPlan head;                     // the main head's rows of head_ids, or all of them
+        std::vector<int32_t> head_ids;
+        std::vector<int32_t> head_row;       // of each token, -1: not in the draft head
+        size_t listed = 0, noted = 0;        // the list's rows, and the context's tokens given one after them
+        uint8_t *d_head = nullptr, *h_context = nullptr;
+        ExpertLayoutRow experts;
+        uint8_t* d_experts = nullptr;
+        uint64_t expert_place = 0;
+        QsaAttnPlan attn;
+        QsaKvPools cells;
+        std::vector<int32_t> known;          // the cells computed, ascending
+        float *d_tokens = nullptr, *d_stack = nullptr, *d_x = nullptr, *d_R = nullptr, *d_tail = nullptr;
+        float *d_logits = nullptr, *h_logits = nullptr;
+        float* h_tokens = nullptr;
+        int32_t *h_ids = nullptr, *d_ids = nullptr;   // each row's own cell, then the cells the last row attends to
+        int64_t window = 0;
+        // the main model's rows no cell was made of yet: `rows` of them in `R`, from position `at` on
+        const float* R = nullptr;
+        int64_t at = 0;
+        int rows = 0;
+    };
+    static constexpr int kMtpRows = 128;     // cells of a prompt computed together
+    static constexpr int kContextRows = 4096;   // tokens of the context the draft head holds beside its list, the newest ones
+    std::unique_ptr<Mtp> mtp_;
+    std::vector<int32_t> chunk_tokens_;      // the tokens of the last chunk
+    bool load_mtp();
+    bool load_mtp_head();
+    bool note_tokens(const int32_t* tokens, int n);
+    bool mtp_cells(const float* R, const int32_t* next, int64_t cell, int n, int32_t* id, float* chance);
+    bool mtp_follow(int64_t pos0, int rows, bool prompt);
+    bool mtp_draft(int32_t anchor, int64_t position, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made);
+    void forget_cells(int64_t from);
+    /// Books the stages marked since `before` as the draft layer's.
+    void book_draft(const double (&before)[kStageCount]);
 
     // QSA per-chunk buffers
     float* d_q_full_ = nullptr;
@@ -602,7 +674,11 @@ private:
     bool check_result(const backend::Result& r, const char* what);
     bool parse_pack();
     bool validate_request();
-    bool parse_meta_tensor(const std::string& name, const core::Json& t, MetaTensor& out);
+    bool parse_meta_tensor(const std::string& name, const core::Json& t, const uint8_t* section, uint64_t section_bytes, MetaTensor& out);
+    bool map_pack(const core::ModelFile& file, platform::MappedFile& map);
+    bool read_tensors(const core::ModelFile& file, const platform::MappedFile& map);
+    bool read_dense_index(const core::ModelFile& file, const platform::MappedFile& map, const std::string& pool);
+    bool read_expert_layout(const core::ModelFile& file, const std::string& section, int64_t first, std::vector<ExpertLayoutRow>& out);
     bool load_plans();
     bool allocate_runtime();
     bool upload_f32_vector(const std::string& name, int64_t count, const float*& out_ptr);
@@ -620,7 +696,8 @@ private:
     }
     bool resolve_hc_plan(const std::string& prefix, bool has_inject, HcPlan& out);
     bool resolve_linear(const std::string& name, int64_t rows, int64_t cols, TensorRole role, LinearPlan& out);
-    bool load_layer_weights();
+    QsaShape qsa_shape() const;
+    bool resolve_moe(const std::string& prefix, LayerRuntime& L);
     bool setup_global_plans();
     bool setup_layers();
     bool allocate_layer_states();
@@ -629,25 +706,33 @@ private:
     bool run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt);
     bool run_layer(int li, int rows, bool prompt);
     bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt);
+    bool append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows);
     bool run_moe_layer(LayerRuntime& L, int rows, bool prompt);
 
-    // One token takes few launches: a half's residual write waits for the launch that reads the stack next.
-    backend_ext::RowHcOpenArgs row_write_;
+    // A few tokens take few launches: a half's residual write waits for the launch that reads the stack next.
+    static constexpr int kRowTokens = backend_ext::kRowTokens;
+    backend_ext::RowHcOpenArgs row_write_[kRowTokens];
     cudaEvent_t routed_ready_ = nullptr;
     bool upload_part(int64_t li, const std::vector<int32_t>& experts, size_t part);
     bool read_ahead(int64_t li);
     uint8_t* stream_place(size_t part, size_t k) const { return d_stream_buf_ + (part * kStreamBlobs + k) * stream_blob_; }
-    bool run_row_layer(int li, bool prompt);
-    bool run_row_moe(LayerRuntime& L, bool prompt);
-    bool row_open(float* R, const HcPlan* plan);
-    bool row_hc_read(float* R, const HcPlan& plan, float* mixed, float* inject);
+    bool run_row_layer(int li, int rows, bool prompt);
+    bool run_row_moe(LayerRuntime& L, int rows, bool prompt);
+    bool row_open(float* R, const HcPlan* plan, int rows);
+    bool row_hc_read(float* R, const HcPlan& plan, float* mixed, float* inject, int rows);
     bool row_products(std::initializer_list<backend_ext::RowProduct> p, const char* what) {
         return row_products(p.begin(), static_cast<int>(p.size()), what);
     }
     bool row_products(const backend_ext::RowProduct* p, int n, const char* what);
-    static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out,
+    /// Over `tokens` packed rows of x into packed rows of out.
+    static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out, int tokens,
                                            backend_ext::RowPost post = backend_ext::RowPost::Plain);
-    bool compute_logits(int row, std::vector<float>& logits);
+    bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what);
+    bool norm(const float* x, const float* gamma, float* out, int64_t rows, int64_t cols, const char* what);
+    bool rope(float* x, const int32_t* pos, int64_t rows, int64_t width, const char* what);
+    bool split_query(int64_t rows);
+    bool compute_logits(int row);
+    bool best_of(const float* logits, int rows, int64_t cols);
     bool gather_ple_rows(const std::vector<int32_t>& seq, int rows, int64_t pos0);
     bool fill_and_upload_chunk_meta(int rows, int64_t pos0);
 };
@@ -693,7 +778,7 @@ void OldGpuQwen4Runtime::cleanup() {
     d_head_mixed_ = d_router_logits_ = d_logits_ = d_cos_ = d_sin_ = nullptr;
     d_scratch_ = nullptr;
     d_page_table_ = nullptr;
-    d_gdn_state_all_ = nullptr;
+    d_gdn_state_all_ = d_gdn_state_before_ = d_gdn_log_ = d_index_before_ = d_index_raw_ = d_ple_before_ = nullptr;
     d_q_full_ = d_qcur_ = d_kcur_ = d_vcur_ = d_attn_ = d_attn_gated_ = d_q_idx_ = d_idx_raw_ = nullptr;
     d_ids_ = d_steps_ = d_pos_input_ = d_pos_k_ = d_pos_q_ = d_pos_idx_ = nullptr;
     h_R_ = h_emb_ = h_ple_emb_ = h_mixed_ = h_host_slots_ = h_route_w_ = h_router_logits_ = h_logits_ = nullptr;
@@ -820,7 +905,8 @@ bool OldGpuQwen4Runtime::check_result(const backend::Result& r, const char* what
     return false;
 }
 
-bool OldGpuQwen4Runtime::parse_meta_tensor(const std::string& name, const core::Json& t, MetaTensor& out) {
+bool OldGpuQwen4Runtime::parse_meta_tensor(const std::string& name, const core::Json& t, const uint8_t* section,
+                                          uint64_t section_bytes, MetaTensor& out) {
     const core::Json* tid = t.get("type_id");
     const core::Json* sh = t.get("shape");
     const core::Json* off = t.get("offset");
@@ -853,11 +939,11 @@ bool OldGpuQwen4Runtime::parse_meta_tensor(const std::string& name, const core::
     }
     out.row_bytes = static_cast<int64_t>(out.bytes / static_cast<uint64_t>(out.rows));
     const uint64_t rel = off->u64();
-    if (rel > gguf_bytes_ || out.bytes > gguf_bytes_ - rel) {
+    if (rel > section_bytes || out.bytes > section_bytes - rel) {
         err_ = "meta.tensors['" + name + "'] lies outside the gguf section";
         return false;
     }
-    out.off_abs = gguf_off_ + rel;
+    out.data = section + rel;
     if (out.fmt == QuantFormat::Unknown) {
         err_ = "meta.tensors['" + name + "'] has unknown type id " + std::to_string(out.type_id);
         return false;
@@ -872,198 +958,211 @@ bool OldGpuQwen4Runtime::parse_meta_tensor(const std::string& name, const core::
     return true;
 }
 
-bool OldGpuQwen4Runtime::parse_pack() {
-    if (model_file_.part_paths().size() != 1) {
+/// Maps a pack for reading; its sections lie inside the file.
+bool OldGpuQwen4Runtime::map_pack(const core::ModelFile& file, platform::MappedFile& map) {
+    if (file.part_paths().size() != 1) {
         err_ = "multi-part packs are not supported by the old-GPU Qwen4 v1 runtime";
         return false;
     }
-    const core::ModelFile::Section* dense = model_file_.find("dense");
-    const core::ModelFile::Section* gguf = model_file_.find("gguf");
-    const core::ModelFile::Section* experts = model_file_.find("experts");
-    if (dense == nullptr || gguf == nullptr || experts == nullptr || dense->bytes == 0 || gguf->bytes == 0 ||
-        experts->bytes == 0) {
-        err_ = "pack lacks dense, gguf or experts section";
+    const std::string path = file.part_paths().front();
+    std::string why;
+    auto mapped = platform::MappedFile::open_ro(path, &why);
+    if (!mapped || mapped->data() == nullptr) {
+        err_ = "cannot map " + path + ": " + why;
         return false;
     }
-    dense_off_ = dense->offset;
-    dense_bytes_ = dense->bytes;
-    gguf_off_ = gguf->offset;
-    gguf_bytes_ = gguf->bytes;
-    experts_off_ = experts->offset;
-    experts_bytes_ = experts->bytes;
+    map = std::move(*mapped);
+    return true;
+}
 
-    const std::string path = model_file_.part_paths().front();
-    std::string map_err;
-    auto mapped = platform::MappedFile::open_ro(path, &map_err);
-    if (!mapped) {
-        err_ = "cannot map " + path + ": " + map_err;
+/// meta.tensors, into meta_tensors_.
+bool OldGpuQwen4Runtime::read_tensors(const core::ModelFile& file, const platform::MappedFile& map) {
+    const core::ModelFile::Section* section = file.find("gguf");
+    const core::Json* tensors = file.meta().get("tensors");
+    if (section == nullptr || section->offset > map.size() || section->bytes > map.size() - section->offset || tensors == nullptr ||
+        !tensors->is_object()) {
+        err_ = file.path() + " has no gguf section inside the file, or meta has no tensors object";
         return false;
     }
-    map_ = std::move(*mapped);
-    if (map_.data() == nullptr || dense_off_ > map_.size() || dense_bytes_ > map_.size() - dense_off_ ||
-        gguf_off_ > map_.size() || gguf_bytes_ > map_.size() - gguf_off_ || experts_off_ > map_.size() ||
-        experts_bytes_ > map_.size() - experts_off_) {
+    for (const auto& [name, t] : tensors->members) {
+        MetaTensor mt;
+        if (!parse_meta_tensor(name, t, map.data() + section->offset, section->bytes, mt)) return false;
+        meta_tensors_.emplace(name, mt);
+    }
+    return true;
+}
+
+/// The index of the section `pool`, into dense_rows_.
+bool OldGpuQwen4Runtime::read_dense_index(const core::ModelFile& file, const platform::MappedFile& map, const std::string& pool) {
+    const core::ModelFile::Section* section = file.find(pool);
+    if (section == nullptr || section->bytes == 0 || section->offset > map.size() || section->bytes > map.size() - section->offset) {
+        err_ = file.path() + " has no " + pool + " section inside the file";
+        return false;
+    }
+    const uint8_t* base = map.data() + section->offset;
+    std::vector<uint8_t> index_bytes;
+    if (!file.read(pool + ".index", index_bytes, err_)) return false;
+    std::istringstream in(std::string(index_bytes.begin(), index_bytes.end()));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        char name[256] = {0};
+        int part = 0, kind = 0;
+        unsigned long long src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
+        long long ne0 = 0, ne1 = 0;
+        const int n = std::sscanf(line.c_str(), "%255s %d %d %llu %llu %llu %llu %lld %lld", name, &part, &kind,
+                                  &src_off, &src_bytes, &dst_off, &dst_bytes, &ne0, &ne1);
+        if (n != 9) {
+            err_ = pool + ".index: malformed row: " + line;
+            return false;
+        }
+        if (part != 0) {
+            err_ = pool + ".index: row " + std::string(name) + " names file " + std::to_string(part) +
+                   "; this pack reader has one dense file";
+            return false;
+        }
+        DenseRow r;
+        r.kind = kind;
+        r.src_off = src_off;
+        r.src_bytes = src_bytes;
+        r.data = dst_bytes > 0 ? base + dst_off : nullptr;
+        r.dst_bytes = dst_bytes;
+        r.ne0 = ne0;
+        r.ne1 = ne1;
+        if (r.dst_bytes > 0) {
+            if (dst_bytes > section->bytes || dst_off > section->bytes - dst_bytes) {
+                err_ = pool + ".index: row " + std::string(name) + " lies outside the dense section";
+                return false;
+            }
+            if (r.kind != 2 && r.kind != 4 && r.kind != 5) {
+                err_ = pool + ".index: row " + std::string(name) + " uses dense kind " + std::to_string(r.kind) +
+                       " (this runtime supports raw F32 kind 2, BF16 kind 4 and F16 kind 5)";
+                return false;
+            }
+        } else if (r.kind != 0) {
+            err_ = pool + ".index: native row " + std::string(name) + " has nonzero kind " +
+                   std::to_string(r.kind);
+            return false;
+        }
+        dense_rows_.emplace(name, r);
+    }
+    return true;
+}
+
+/// The layout of an experts section (v5: a line per layer: layer gu_type down_type offset blob_bytes), whose layers are `first` on.
+bool OldGpuQwen4Runtime::read_expert_layout(const core::ModelFile& file, const std::string& section, int64_t first,
+                                            std::vector<ExpertLayoutRow>& out) {
+    const uint64_t bytes = file.find(section) != nullptr ? file.find(section)->bytes : 0;
+    std::vector<uint8_t> layout_bytes;
+    if (!file.read(section + ".layout", layout_bytes, err_)) return false;
+    std::istringstream in(std::string(layout_bytes.begin(), layout_bytes.end()));
+    std::string line;
+    bool header = false;
+    int64_t expected_layer = first;
+    uint64_t expected_offset = 0;
+    const int64_t end = first + static_cast<int64_t>(out.size());
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            if (line.find("experts v5") != std::string::npos) header = true;
+            continue;
+        }
+        if (!header) {
+            err_ = section + ".layout: data line before the '# experts v5' header";
+            return false;
+        }
+        std::istringstream ls(line);
+        int64_t layer = -1;
+        int gu_type = -1, down_type = -1;
+        uint64_t off = 0, blob = 0;
+        if (!(ls >> layer >> gu_type >> down_type >> off >> blob)) {
+            err_ = section + ".layout: malformed line: " + line;
+            return false;
+        }
+        std::string extra;
+        if (ls >> extra) {
+            err_ = section + ".layout: unsupported extra field in line: " + line;
+            return false;
+        }
+        if (layer != expected_layer || layer >= end) {
+            err_ = section + ".layout: layer " + std::to_string(layer) + " out of order (expected " +
+                   std::to_string(expected_layer) + ")";
+            return false;
+        }
+        if (gu_type < 0 || gu_type > 65535 || down_type < 0 || down_type > 65535) {
+            err_ = section + ".layout: unsupported type id in layer " + std::to_string(layer);
+            return false;
+        }
+        ExpertLayoutRow row;
+        row.gu_fmt = backend::quant_format_from_type(static_cast<uint16_t>(gu_type));
+        row.down_fmt = backend::quant_format_from_type(static_cast<uint16_t>(down_type));
+        if (row.gu_fmt == QuantFormat::Unknown || row.down_fmt == QuantFormat::Unknown) {
+            err_ = section + ".layout: unknown expert type in layer " + std::to_string(layer);
+            return false;
+        }
+        int64_t gu_row_bytes = 0, down_row_bytes = 0;
+        if (!row_bytes_for_format(row.gu_fmt, gm_.n_embd, gu_row_bytes, err_)) return false;
+        if (!row_bytes_for_format(row.down_fmt, gm_.n_ff, down_row_bytes, err_)) return false;
+        row.gu_bytes = static_cast<uint64_t>(2 * gm_.n_ff) * static_cast<uint64_t>(gu_row_bytes);
+        row.down_bytes = static_cast<uint64_t>(gm_.n_embd) * static_cast<uint64_t>(down_row_bytes);
+        if (row.gu_bytes + row.down_bytes != blob) {
+            err_ = section + ".layout: layer " + std::to_string(layer) + " blob " + std::to_string(blob) +
+                   " disagrees with gate_up+down bytes " + std::to_string(row.gu_bytes + row.down_bytes);
+            return false;
+        }
+        if (off != expected_offset) {
+            err_ = section + ".layout: layer " + std::to_string(layer) + " offset " + std::to_string(off) +
+                   " disagrees with cumulative offset " + std::to_string(expected_offset);
+            return false;
+        }
+        const uint64_t layer_total = blob * static_cast<uint64_t>(gm_.n_expert);
+        if (off > bytes || layer_total > bytes - off) {
+            err_ = section + ".layout: layer " + std::to_string(layer) + " runs past the section";
+            return false;
+        }
+        row.offset = off;
+        row.blob_bytes = blob;
+        out[static_cast<size_t>(layer - first)] = row;
+        expected_offset += layer_total;
+        ++expected_layer;
+    }
+    if (!header || expected_layer != end) {
+        err_ = section + ".layout: expected " + std::to_string(out.size()) + " layer lines, found " +
+               std::to_string(expected_layer - first);
+        return false;
+    }
+    if (expected_offset != bytes) {
+        err_ = section + ".layout: accounted bytes " + std::to_string(expected_offset) +
+               " disagree with the section " + std::to_string(bytes);
+        return false;
+    }
+    return true;
+}
+
+bool OldGpuQwen4Runtime::parse_pack() {
+    const core::ModelFile::Section* experts = model_file_.find("experts");
+    if (experts == nullptr || experts->bytes == 0) {
+        err_ = "pack lacks an experts section";
+        return false;
+    }
+    experts_off_ = experts->offset;
+    if (!map_pack(model_file_, map_)) return false;
+    if (experts_off_ > map_.size() || experts->bytes > map_.size() - experts_off_) {
         err_ = "pack sections run past the mapped file";
         return false;
     }
-
     try {
         gguf_.reset(new basalt::GgufFile(model_file_.path()));
     } catch (const std::exception& e) {
         err_ = std::string("cannot open the pack's GGUF view: ") + e.what();
         return false;
     }
-
-    // metadata tensors
-    const core::Json* tj = model_file_.meta().get("tensors");
-    if (tj == nullptr || !tj->is_object()) {
-        err_ = "meta has no tensors object";
+    expert_layers_.assign(static_cast<size_t>(gm_.n_layers), ExpertLayoutRow{});
+    if (!read_tensors(model_file_, map_) || !read_dense_index(model_file_, map_, "dense") ||
+        !read_expert_layout(model_file_, "experts", 0, expert_layers_))
         return false;
-    }
-    for (const auto& [name, t] : tj->members) {
-        MetaTensor mt;
-        if (!parse_meta_tensor(name, t, mt)) return false;
-        meta_tensors_.emplace(name, mt);
-    }
-
-    // dense.index
-    std::vector<uint8_t> index_bytes;
-    if (!model_file_.read("dense.index", index_bytes, err_)) return false;
-    {
-        std::istringstream in(std::string(index_bytes.begin(), index_bytes.end()));
-        std::string line;
-        while (std::getline(in, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty() || line[0] == '#') continue;
-            char name[256] = {0};
-            int file = 0, kind = 0;
-            unsigned long long src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
-            long long ne0 = 0, ne1 = 0;
-            const int n = std::sscanf(line.c_str(), "%255s %d %d %llu %llu %llu %llu %lld %lld", name, &file, &kind,
-                                      &src_off, &src_bytes, &dst_off, &dst_bytes, &ne0, &ne1);
-            if (n != 9) {
-                err_ = "dense.index: malformed row: " + line;
-                return false;
-            }
-            if (file != 0) {
-                err_ = "dense.index: row " + std::string(name) + " names file " + std::to_string(file) +
-                       "; this pack reader has one dense file";
-                return false;
-            }
-            DenseRow r;
-            r.kind = kind;
-            r.src_off = src_off;
-            r.src_bytes = src_bytes;
-            r.dst_off = dst_off;
-            r.dst_bytes = dst_bytes;
-            r.ne0 = ne0;
-            r.ne1 = ne1;
-            if (r.dst_bytes > 0) {
-                if (r.dst_bytes > dense_bytes_ || r.dst_off > dense_bytes_ - r.dst_bytes) {
-                    err_ = "dense.index: row " + std::string(name) + " lies outside the dense section";
-                    return false;
-                }
-                if (r.kind != 2 && r.kind != 4 && r.kind != 5) {
-                    err_ = "dense.index: row " + std::string(name) + " uses dense kind " + std::to_string(r.kind) +
-                           " (this runtime supports raw F32 kind 2, BF16 kind 4 and F16 kind 5)";
-                    return false;
-                }
-            } else if (r.kind != 0) {
-                err_ = "dense.index: native row " + std::string(name) + " has nonzero kind " +
-                       std::to_string(r.kind);
-                return false;
-            }
-            dense_rows_.emplace(name, r);
-        }
-    }
-
-    // experts.layout (v5: one line per layer: layer gu_type down_type offset blob_bytes)
-    std::vector<uint8_t> layout_bytes;
-    if (!model_file_.read("experts.layout", layout_bytes, err_)) return false;
-    {
-        std::istringstream in(std::string(layout_bytes.begin(), layout_bytes.end()));
-        std::string line;
-        bool header = false;
-        int64_t expected_layer = 0;
-        uint64_t expected_offset = 0;
-        expert_layers_.assign(static_cast<size_t>(gm_.n_layers), ExpertLayoutRow{});
-        while (std::getline(in, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            if (line[0] == '#') {
-                if (line.find("experts v5") != std::string::npos) header = true;
-                continue;
-            }
-            if (!header) {
-                err_ = "experts.layout: data line before the '# experts v5' header";
-                return false;
-            }
-            std::istringstream ls(line);
-            int64_t layer = -1;
-            int gu_type = -1, down_type = -1;
-            uint64_t off = 0, blob = 0;
-            if (!(ls >> layer >> gu_type >> down_type >> off >> blob)) {
-                err_ = "experts.layout: malformed line: " + line;
-                return false;
-            }
-            std::string extra;
-            if (ls >> extra) {
-                err_ = "experts.layout: unsupported extra field in line: " + line;
-                return false;
-            }
-            if (layer != expected_layer || layer < 0 || layer >= gm_.n_layers) {
-                err_ = "experts.layout: layer " + std::to_string(layer) + " out of order (expected " +
-                       std::to_string(expected_layer) + ")";
-                return false;
-            }
-            if (gu_type < 0 || gu_type > 65535 || down_type < 0 || down_type > 65535) {
-                err_ = "experts.layout: unsupported type id in layer " + std::to_string(layer);
-                return false;
-            }
-            ExpertLayoutRow row;
-            row.gu_fmt = backend::quant_format_from_type(static_cast<uint16_t>(gu_type));
-            row.down_fmt = backend::quant_format_from_type(static_cast<uint16_t>(down_type));
-            if (row.gu_fmt == QuantFormat::Unknown || row.down_fmt == QuantFormat::Unknown) {
-                err_ = "experts.layout: unknown expert type in layer " + std::to_string(layer);
-                return false;
-            }
-            int64_t gu_row_bytes = 0, down_row_bytes = 0;
-            if (!row_bytes_for_format(row.gu_fmt, gm_.n_embd, gu_row_bytes, err_)) return false;
-            if (!row_bytes_for_format(row.down_fmt, gm_.n_ff, down_row_bytes, err_)) return false;
-            row.gu_bytes = static_cast<uint64_t>(2 * gm_.n_ff) * static_cast<uint64_t>(gu_row_bytes);
-            row.down_bytes = static_cast<uint64_t>(gm_.n_embd) * static_cast<uint64_t>(down_row_bytes);
-            if (row.gu_bytes + row.down_bytes != blob) {
-                err_ = "experts.layout: layer " + std::to_string(layer) + " blob " + std::to_string(blob) +
-                       " disagrees with gate_up+down bytes " + std::to_string(row.gu_bytes + row.down_bytes);
-                return false;
-            }
-            if (off != expected_offset) {
-                err_ = "experts.layout: layer " + std::to_string(layer) + " offset " + std::to_string(off) +
-                       " disagrees with cumulative offset " + std::to_string(expected_offset);
-                return false;
-            }
-            const uint64_t layer_total = blob * static_cast<uint64_t>(gm_.n_expert);
-            if (off > experts_bytes_ || layer_total > experts_bytes_ - off) {
-                err_ = "experts.layout: layer " + std::to_string(layer) + " runs past the experts section";
-                return false;
-            }
-            row.offset = off;
-            row.blob_bytes = blob;
-            expert_layers_[static_cast<size_t>(layer)] = row;
-            expected_offset += layer_total;
-            ++expected_layer;
-        }
-        if (!header || expected_layer != gm_.n_layers) {
-            err_ = "experts.layout: expected " + std::to_string(gm_.n_layers) + " layer lines, found " +
-                   std::to_string(expected_layer);
-            return false;
-        }
-        if (expected_offset != experts_bytes_) {
-            err_ = "experts.layout: accounted bytes " + std::to_string(expected_offset) +
-                   " disagree with the experts section " + std::to_string(experts_bytes_);
-            return false;
-        }
-    }
 
     // token_embd and PLE table from meta.tensors
     {
@@ -1083,7 +1182,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         embed_rows_ = mt.rows;
         embed_cols_ = mt.cols;
         embed_row_bytes_ = mt.row_bytes;
-        embed_base_ = map_.data() + mt.off_abs;
+        embed_base_ = mt.data;
     }
     const auto table_it = meta_tensors_.find("per_layer_token_embd.weight");
     const bool has_ple_weights = dense_rows_.count("blk.1.ple_key.weight") != 0;
@@ -1107,7 +1206,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_rows_ = mt.rows;
         ple_table_cols_ = mt.cols;
         ple_table_row_bytes_ = mt.row_bytes;
-        ple_table_base_ = map_.data() + mt.off_abs;
+        ple_table_base_ = mt.data;
         has_ple_ = true;
         {
             std::string derr;
@@ -1174,12 +1273,12 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "vision/image input is not implemented in the old-GPU Qwen4 v1 runtime (text-only)";
         return false;
     }
-    if ((!o_.drafter.empty() && o_.drafter != "none") || (!o_.mtp.empty() || !o_.dflash2.empty() || !o_.dmtp.empty())) {
-        err_ = "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 runtime; run without a drafter";
+    if (!o_.drafter.empty() || !o_.dflash2.empty() || !o_.dmtp.empty()) {
+        err_ = "the old-GPU Qwen4 runtime drafts with the model's own draft layer only: --mtp FILE";
         return false;
     }
-    if (o_.spec > 0 || !o_.spec_oracle.empty()) {
-        err_ = "speculative decoding is not implemented in the old-GPU Qwen4 v1 runtime; use --spec 0";
+    if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty()) {
+        err_ = "--spec needs a drafter: --mtp FILE";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -1233,7 +1332,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         ext_.hc_read == nullptr || ext_.hc_write == nullptr || ext_.gdn_step == nullptr || ext_.gdn_chunk == nullptr ||
         ext_.qsa_index_append == nullptr || ext_.qsa_select == nullptr || ext_.qsa_decode_attn == nullptr ||
         ext_.qsa_prompt_attn == nullptr || ext_.shared_expert_gated == nullptr || ext_.row_products == nullptr ||
-        ext_.row_hc_open == nullptr || ext_.row_gdn == nullptr) {
+        ext_.row_hc_open == nullptr || ext_.row_gdn == nullptr || ext_.row_gdn_keep == nullptr ||
+        ext_.row_history_keep == nullptr || ext_.row_best == nullptr) {
         err_ = "qwen4exp backend extension is missing a required op";
         return false;
     }
@@ -1276,7 +1376,7 @@ bool OldGpuQwen4Runtime::upload_f32_vector(const std::string& name, int64_t coun
     }
     float* dev = alloc_dev<float>(static_cast<size_t>(count), name.c_str());
     if (dev == nullptr) return false;
-    if (!copy_h2d_async(dev, map_.data() + dense_off_ + r.dst_off, static_cast<size_t>(r.dst_bytes), name.c_str()))
+    if (!copy_h2d_async(dev, r.data, static_cast<size_t>(r.dst_bytes), name.c_str()))
         return false;
     if (!sync_stream(name.c_str())) return false;
     out_ptr = dev;
@@ -1323,7 +1423,7 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
                    std::to_string(cols) + ")";
             return false;
         }
-        view.data = map_.data() + dense_off_ + dr.dst_off;
+        view.data = dr.data;
         view.fmt = fmt;
         view.rows = rows;
         view.cols = cols;
@@ -1341,7 +1441,7 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
                    ") disagrees with requested (" + std::to_string(rows) + " x " + std::to_string(cols) + ")";
             return false;
         }
-        view.data = map_.data() + mt.off_abs;
+        view.data = mt.data;
         view.fmt = mt.fmt;
         view.rows = rows;
         view.cols = cols;
@@ -1451,8 +1551,40 @@ bool OldGpuQwen4Runtime::setup_global_plans() {
     return true;
 }
 
+QsaShape OldGpuQwen4Runtime::qsa_shape() const {
+    QsaShape s;
+    s.n_head = gm_.n_head;
+    s.n_head_kv = gm_.n_head_kv;
+    s.head_dim = gm_.head_dim;
+    s.n_rot = gm_.n_rot;
+    s.idx_n_head = gm_.idx_q_heads;
+    s.idx_dim = gm_.idx_key_dim;
+    s.idx_block = gm_.idx_block;
+    s.idx_top_k = gm_.idx_top_k;
+    s.page_size = kQsaPageSize;
+    return s;
+}
+
+/// A layer's router and shared expert.
+bool OldGpuQwen4Runtime::resolve_moe(const std::string& b, LayerRuntime& L) {
+    const int64_t N = gm_.n_embd, sff = gm_.shared_ff > 0 ? gm_.shared_ff : gm_.n_ff;
+    // router
+    if (!resolve_linear(b + "ffn_gate_inp.weight", gm_.n_expert, N, TensorRole::Router, L.router)) return false;
+
+    // shared expert
+    L.shared = SharedExpertGatedPlan{};
+    if (!resolve_pack_weight(b + "ffn_gate_shexp.weight", sff, N, TensorRole::Dense, L.shared.gate)) return false;
+    if (!resolve_pack_weight(b + "ffn_up_shexp.weight", sff, N, TensorRole::Dense, L.shared.up)) return false;
+    if (!resolve_pack_weight(b + "ffn_down_shexp.weight", N, sff, TensorRole::Dense, L.shared.down)) return false;
+    if (!resolve_pack_weight(b + "ffn_gate_inp_shexp.weight", 1, N, TensorRole::Dense, L.shared.gate_vec))
+        return false;
+    L.shared.n_embd = static_cast<int>(N);
+    L.shared.n_ff = static_cast<int>(sff);
+    return true;
+}
+
 bool OldGpuQwen4Runtime::setup_layers() {
-    layers_.assign(static_cast<size_t>(gm_.n_layers), LayerRuntime{});
+    layers_.assign(static_cast<size_t>(gm_.n_layers) + 1, LayerRuntime{});   // the last is the draft layer's
     n_qsa_ = 0;
     n_gdn_ = 0;
     const int64_t hc = gm_.hc;
@@ -1460,7 +1592,6 @@ bool OldGpuQwen4Runtime::setup_layers() {
     const int64_t D = hc * N;
     const int64_t LR = gm_.hc_lr;
     const int64_t n_ff_exp = gm_.n_ff;
-    const int64_t sff = gm_.shared_ff > 0 ? gm_.shared_ff : gm_.n_ff;
 
     // shared page table for the QSA pools (identity)
     kv_pages_ = (o_.max_context + kQsaPageSize - 1) / kQsaPageSize;
@@ -1477,19 +1608,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
         if (!sync_stream("QSA page table")) return false;
     }
 
-    const QsaShape shape = [&]() {
-        QsaShape s;
-        s.n_head = gm_.n_head;
-        s.n_head_kv = gm_.n_head_kv;
-        s.head_dim = gm_.head_dim;
-        s.n_rot = gm_.n_rot;
-        s.idx_n_head = gm_.idx_q_heads;
-        s.idx_dim = gm_.idx_key_dim;
-        s.idx_block = gm_.idx_block;
-        s.idx_top_k = gm_.idx_top_k;
-        s.page_size = kQsaPageSize;
-        return s;
-    }();
+    const QsaShape shape = qsa_shape();
 
     for (int64_t l = lo_; l < hi_; ++l) {
         LayerRuntime& L = layers_[static_cast<size_t>(l)];
@@ -1497,18 +1616,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
         if (!resolve_hc_plan(b + "hc_attn", true, L.hc_attn)) return false;
         if (!resolve_hc_plan(b + "hc_ffn", true, L.hc_ffn)) return false;
 
-        // router
-        if (!resolve_linear(b + "ffn_gate_inp.weight", gm_.n_expert, N, TensorRole::Router, L.router)) return false;
-
-        // shared expert
-        L.shared = SharedExpertGatedPlan{};
-        if (!resolve_pack_weight(b + "ffn_gate_shexp.weight", sff, N, TensorRole::Dense, L.shared.gate)) return false;
-        if (!resolve_pack_weight(b + "ffn_up_shexp.weight", sff, N, TensorRole::Dense, L.shared.up)) return false;
-        if (!resolve_pack_weight(b + "ffn_down_shexp.weight", N, sff, TensorRole::Dense, L.shared.down)) return false;
-        if (!resolve_pack_weight(b + "ffn_gate_inp_shexp.weight", 1, N, TensorRole::Dense, L.shared.gate_vec))
-            return false;
-        L.shared.n_embd = static_cast<int>(N);
-        L.shared.n_ff = static_cast<int>(sff);
+        if (!resolve_moe(b, L)) return false;
 
         // routed experts: host pointers (no device copy)
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(l)];
@@ -1621,10 +1729,18 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             err_ = std::string("cudaMemset GDN states failed: ") + cuda_text(cudaGetLastError());
             return false;
         }
-        for (LayerRuntime& L : layers_) {
-            if (L.gdn_slot >= 0)
-                L.gdn_state = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_gdn_state_all_) +
-                                                       static_cast<uint64_t>(L.gdn_slot) * gdn_state_bytes_);
+    }
+    if (windows_) {
+        const size_t index = static_cast<size_t>(n_qsa_ * gm_.idx_key_dim);
+        if (n_gdn_ > 0) {
+            d_gdn_state_before_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states before a window");
+            d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
+            if (d_gdn_state_before_ == nullptr || d_gdn_log_ == nullptr) return false;
+        }
+        if (n_qsa_ > 0) {
+            d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state before a window");
+            d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
+            if (d_index_before_ == nullptr || d_index_raw_ == nullptr) return false;
         }
     }
 
@@ -1768,6 +1884,10 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         if (!d_ple_emb_) return false;
         ple_hist_dev_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history");
         if (!ple_hist_dev_) return false;
+        if (windows_) {
+            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history before a window");
+            if (!d_ple_before_) return false;
+        }
         if (cudaMemsetAsync(ple_hist_dev_, 0, D * static_cast<size_t>(ple_history_rows_) * sizeof(float), stream_) !=
             cudaSuccess) {
             err_ = std::string("cudaMemset PLE history failed: ") + cuda_text(cudaGetLastError());
@@ -1778,11 +1898,12 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     d_hc_rs_ = alloc_dev<float>(P * static_cast<size_t>(gm_.hc), "hc rs");
     d_hc_inject_ = alloc_dev<float>(R * static_cast<size_t>(gm_.hc), "hc inject");
     d_hc_inject2_ = alloc_dev<float>(R * static_cast<size_t>(gm_.hc), "hc inject2");
-    d_head_mixed_ = alloc_dev<float>(N, "head mixed");
+    d_head_mixed_ = alloc_dev<float>(kRowTokens * N, "head mixed");
     d_router_logits_ = alloc_dev<float>(R * static_cast<size_t>(gm_.n_expert), "router logits");
-    d_logits_ = alloc_dev<float>(static_cast<size_t>(n_vocab_), "logits");
+    d_logits_ = alloc_dev<float>(kRowTokens * static_cast<size_t>(n_vocab_), "logits");
+    d_best_ = alloc_dev<backend_ext::RowBest>(kRowTokens, "likeliest tokens");
     if (!d_hc_lo_ || !d_hc_rs_ || !d_hc_inject_ || !d_hc_inject2_ || !d_head_mixed_ || !d_router_logits_ ||
-        !d_logits_)
+        !d_logits_ || !d_best_)
         return false;
 
     if (n_qsa_ > 0) {
@@ -1859,8 +1980,9 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     h_route_src_ = alloc_host<int32_t>(R * K, "pinned routing sources");
     h_items_ = alloc_host<backend_ext::ExpertItem>(R * K, "pinned expert items");
     h_router_logits_ = alloc_host<float>(R * static_cast<size_t>(gm_.n_expert), "pinned router logits");
-    h_logits_ = alloc_host<float>(static_cast<size_t>(n_vocab_), "pinned logits");
-    if (!h_R_ || !h_emb_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
+    h_logits_ = alloc_host<float>(kRowTokens * static_cast<size_t>(n_vocab_), "pinned logits");
+    h_best_ = alloc_host<backend_ext::RowBest>(kRowTokens, "pinned likeliest tokens");
+    if (!h_best_ || !h_R_ || !h_emb_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
         !h_router_logits_ || !h_logits_)
         return false;
     if (has_ple_) {
@@ -1928,6 +2050,7 @@ bool OldGpuQwen4Runtime::load_plans() {
     if (!setup_layers()) return false;
     if (!allocate_layer_states()) return false;
     if (!allocate_runtime()) return false;
+    if (!o_.mtp.empty() && hi_ == gm_.n_layers && !load_mtp()) return false;
     return fill_expert_tier();
 }
 
@@ -2079,6 +2202,7 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
         err_ = "internal: token sequence shorter than chunk";
         return false;
     }
+    chunk_tokens_.assign(seq.begin() + pos0, seq.begin() + pos0 + rows);
     const int64_t N = gm_.n_embd;
     const int64_t hc = gm_.hc;
     const int64_t D = hc * N;
@@ -2133,17 +2257,23 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         }
     }
     if (!mark(kStageHost)) return false;
-    row_write_ = {};
+    const bool few = rows <= kRowTokens;
+    window_open_ = windows_ && !prompt && few && rows > 1;
+    window_ = window_open_ ? rows : 0;
+    std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
+    logits_rows_ = 0;
     for (int64_t l = lo_; l < hi_; ++l) {
         const int li = static_cast<int>(l);
-        if (!(rows == 1 ? run_row_layer(li, prompt) : run_layer(li, rows, prompt))) return false;
+        if (!(few ? run_row_layer(li, rows, prompt) : run_layer(li, rows, prompt))) return false;
     }
-    if (rows == 1 && !row_open(d_R_, nullptr)) return false;
+    if (few && !row_open(d_R_, nullptr, rows)) return false;
+    if (window_open_) std::swap(d_gdn_state_all_, d_gdn_state_before_);
     if (!sync_stream("chunk end")) return false;
     if (tier_.valid()) {
         heat_.advance(rows);
         admit_misses();
     }
+    if (mtp_ != nullptr && !mtp_follow(pos0, rows, prompt)) return false;
     return next_ == nullptr || hand_over(rows, pos0, prompt);
 }
 
@@ -2154,6 +2284,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt) {
         return false;
     if (!mark(kStageHost)) return false;
     n.last_rows_ = rows;
+    n.chunk_tokens_ = chunk_tokens_;
     if (rows <= kCpuRows) {   // the CPU experts serve one card at a time
         if (n.take_over(rows, pos0, prompt)) return true;
         err_ = n.err_;
@@ -2182,16 +2313,74 @@ bool OldGpuQwen4Runtime::settle() {
 }
 
 bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
-    if (next_ == nullptr) {
-        const core::OnDevice on(dev_index_);
-        return compute_logits(row, out);
+    if (next_ != nullptr) {
+        if (!settle()) return false;
+        next_->stage_t0_ = std::chrono::steady_clock::now();
+        if (next_->logits(row, out)) return true;
+        err_ = next_->err_;
+        return false;
     }
-    if (!settle()) return false;
-    const core::OnDevice on(next_->dev_index_);
-    next_->stage_t0_ = std::chrono::steady_clock::now();
-    if (next_->compute_logits(row, out)) return true;
-    err_ = next_->err_;
-    return false;
+    const core::OnDevice on(dev_index_);
+    if (!compute_logits(row)) return false;
+    if (!logits_on_host_ && !copy_d2h_sync(h_logits_, d_logits_, static_cast<size_t>(logits_rows_ * n_vocab_) * sizeof(float), "logits D2H"))
+        return false;
+    logits_on_host_ = true;
+    const float* l = h_logits_ + (row - logits_from_) * n_vocab_;
+    out.assign(l, l + n_vocab_);
+    return true;
+}
+
+bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
+    if (next_ != nullptr) {
+        if (!settle()) return false;
+        next_->stage_t0_ = std::chrono::steady_clock::now();
+        if (next_->likeliest(row, token)) return true;
+        err_ = next_->err_;
+        return false;
+    }
+    const core::OnDevice on(dev_index_);
+    if (!compute_logits(row)) return false;
+    token = likeliest_[row - logits_from_];
+    return true;
+}
+
+bool OldGpuQwen4Runtime::hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what) {
+    backend_ext::HcReadArgs ha;
+    ha.R = R;
+    ha.apply = false;
+    ha.mixed = mixed;
+    ha.lo = d_hc_lo_;
+    ha.rs = d_hc_rs_;
+    ha.inject_out = inject;
+    ha.rows = rows;
+    ha.scratch = backend::Scratch{d_scratch_, scratch_bytes_};
+    ha.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    return check_result(ext_.hc_read(device_, plan, ha), what) && mark(kStageHc);
+}
+
+bool OldGpuQwen4Runtime::norm(const float* x, const float* gamma, float* out, int64_t rows, int64_t cols, const char* what) {
+    backend_ext::RmsNormArgs na;
+    na.x = x;
+    na.gamma = gamma;
+    na.out = out;
+    na.rows = static_cast<int>(rows);
+    na.cols = static_cast<int>(cols);
+    na.eps = eps_;
+    na.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    return check_result(ext_.rms_norm(device_, na), what);
+}
+
+bool OldGpuQwen4Runtime::rope(float* x, const int32_t* pos, int64_t rows, int64_t width, const char* what) {
+    backend_ext::RopeArgs ra;
+    ra.x = x;
+    ra.pos_dev = pos;
+    ra.cos_tab = d_cos_;
+    ra.sin_tab = d_sin_;
+    ra.rows = static_cast<int>(rows);
+    ra.head_dim = static_cast<int>(width);
+    ra.n_rot = static_cast<int>(gm_.n_rot);
+    ra.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    return check_result(ext_.rope(device_, ra), what);
 }
 
 bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
@@ -2200,19 +2389,6 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
 
     const int64_t N = gm_.n_embd, hc = gm_.hc, D = hc * N;
-    const auto hc_read = [&](HcPlan& plan, float* inject, int64_t r0, int n, const char* what) {
-        backend_ext::HcReadArgs ha;
-        ha.R = d_R_ + r0 * D;
-        ha.apply = false;
-        ha.mixed = d_mixed_ + r0 * N;
-        ha.lo = d_hc_lo_;
-        ha.rs = d_hc_rs_;
-        ha.inject_out = inject + r0 * hc;
-        ha.rows = n;
-        ha.scratch = scratch;
-        ha.stream = stream;
-        return check_result(ext_.hc_read(device_, plan, ha), what) && mark(kStageHc);
-    };
     const auto hc_write = [&](const float* inject, int64_t r0, int n, const char* what) {
         backend_ext::HcWriteArgs wa;
         wa.R = d_R_ + r0 * D;
@@ -2241,7 +2417,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block")) return false;
             if (!mark(kStagePle)) return false;
         }
-        if (!hc_read(L.hc_attn, d_hc_inject_, r0, n, "hc_read attn")) return false;
+        if (!hc_read(d_R_ + r0 * D, L.hc_attn, d_mixed_ + r0 * N, d_hc_inject_ + r0 * hc, n, "hc_read attn")) return false;
         if (L.is_qsa) {
             if (!run_qsa_layer(L, r0, n, prompt)) return false;
             if (!mark(kStageQsa)) return false;
@@ -2249,7 +2425,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             backend_ext::GdnArgs ga;
             ga.x = d_mixed_ + r0 * N;
             ga.out = d_block_out_ + r0 * N;
-            ga.state = L.gdn_state;
+            ga.state = gdn_state(L, d_gdn_state_all_);
             ga.rows = n;
             ga.scratch = scratch;
             ga.stream = stream;
@@ -2258,11 +2434,34 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!mark(kStageGdn)) return false;
         }
         if (!hc_write(d_hc_inject_, r0, n, "hc_write attn")) return false;
-        if (!hc_read(L.hc_ffn, d_hc_inject2_, r0, n, "hc_read ffn")) return false;
+        if (!hc_read(d_R_ + r0 * D, L.hc_ffn, d_mixed_ + r0 * N, d_hc_inject2_ + r0 * hc, n, "hc_read ffn")) return false;
     }
 
     if (!run_moe_layer(L, rows, prompt)) return false;
     return hc_write(d_hc_inject2_, 0, rows, "hc_write ffn");
+}
+
+/// The query half of each head's [query | gate] in d_q_full_, into d_qcur_.
+bool OldGpuQwen4Runtime::split_query(int64_t rows) {
+    const size_t half = static_cast<size_t>(gm_.head_dim) * sizeof(float);
+    const cudaError_t e = cudaMemcpy2DAsync(d_qcur_, half, d_q_full_, 2 * half, half, static_cast<size_t>(rows * gm_.n_head), cudaMemcpyDeviceToDevice,
+                                            stream_);
+    if (e != cudaSuccess) err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
+    return e == cudaSuccess;
+}
+
+/// The indexer keys of `rows` rows of the chunk from r0 on.
+bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows) {
+    backend_ext::QsaIndexArgs ia;
+    ia.raw_k = raw;
+    ia.pos_dev = d_pos_input_ + r0;
+    ia.pos_base = 0;
+    ia.cos_tab = d_cos_;
+    ia.sin_tab = d_sin_;
+    ia.buffers = L.qsa_ib;
+    ia.rows = rows;
+    ia.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    return check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append");
 }
 
 bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt) {
@@ -2283,10 +2482,18 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         return check_result(ext_.linear(device_, plan, la), what);
     };
     const float* x = d_mixed_ + r0 * gm_.n_embd;
-    if (rows == 1) {
-        if (!row_products({product(L.qsa_q_plan.weight, x, d_q_full_), product(L.qsa_k_plan.weight, x, d_kcur_),
-                           product(L.qsa_v_plan.weight, x, d_vcur_), product(L.qsa_idx_k_plan.weight, x, d_idx_raw_),
-                           product(L.qsa_idx_q_plan.weight, x, d_q_idx_)},
+    float* idx_raw = d_idx_raw_;
+    if (window_open_) {
+        const int64_t keys = L.qsa_slot * gm_.idx_key_dim;
+        idx_raw = d_index_raw_ + keys * kRowTokens;
+        if (!copy_dev_to_dev_async(d_index_before_ + keys * gm_.idx_block, L.qsa_ib.tail,
+                                   static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float), "indexer state"))
+            return false;
+    }
+    if (rows <= kRowTokens) {
+        if (!row_products({product(L.qsa_q_plan.weight, x, d_q_full_, rows), product(L.qsa_k_plan.weight, x, d_kcur_, rows),
+                           product(L.qsa_v_plan.weight, x, d_vcur_, rows), product(L.qsa_idx_k_plan.weight, x, idx_raw, rows),
+                           product(L.qsa_idx_q_plan.weight, x, d_q_idx_, rows)},
                           "qsa inputs"))
             return false;
     } else if (!linear(L.qsa_q_plan, x, d_q_full_, "qsa attn_q") || !linear(L.qsa_k_plan, x, d_kcur_, "qsa attn_k") ||
@@ -2295,64 +2502,15 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         return false;
     }
 
-    auto norm = [&](float* x, const float* gamma, int rws, int cols, const char* what) -> bool {
-        backend_ext::RmsNormArgs na;
-        na.x = x;
-        na.gamma = gamma;
-        na.out = x;
-        na.rows = rws;
-        na.cols = cols;
-        na.eps = eps_;
-        na.stream = stream;
-        return check_result(ext_.rms_norm(device_, na), what);
-    };
-    auto rope = [&](float* x, const int32_t* pos_dev, int rws, int width, const char* what) -> bool {
-        backend_ext::RopeArgs ra;
-        ra.x = x;
-        ra.pos_dev = pos_dev;
-        ra.cos_tab = d_cos_;
-        ra.sin_tab = d_sin_;
-        ra.rows = rws;
-        ra.head_dim = width;
-        ra.n_rot = static_cast<int>(gm_.n_rot);
-        ra.stream = stream;
-        return check_result(ext_.rope(device_, ra), what);
-    };
-
-    // K: norm + partial NEOX rope (n_head_kv rows per token)
-    if (!norm(d_kcur_, L.qsa_k_norm, rows * static_cast<int>(n_kv), static_cast<int>(hd), "qsa k norm")) return false;
-    if (!rope(d_kcur_, d_pos_k_ + r0 * n_kv, rows * static_cast<int>(n_kv), static_cast<int>(hd), "qsa k rope")) return false;
-
-    // q_full -> qcur (first half of each head's 2*head_dim block), then norm + rope
-    if (const cudaError_t e = cudaMemcpy2DAsync(d_qcur_, static_cast<size_t>(hd) * sizeof(float), d_q_full_,
-                                                static_cast<size_t>(2 * hd) * sizeof(float), static_cast<size_t>(hd) * sizeof(float),
-                                                static_cast<size_t>(rows * n_head), cudaMemcpyDeviceToDevice, stream_);
-        e != cudaSuccess) {
-        err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
-        return false;
-    }
-    if (!norm(d_qcur_, L.qsa_q_norm, rows * static_cast<int>(n_head), static_cast<int>(hd), "qsa q norm")) return false;
-    if (!rope(d_qcur_, d_pos_q_ + r0 * n_head, rows * static_cast<int>(n_head), static_cast<int>(hd), "qsa q rope")) return false;
-
-    // indexer query: norm + rope over idx_q_heads rows of idx_key_dim
-    if (!norm(d_q_idx_, L.qsa_iq_norm, rows * static_cast<int>(idx_heads), static_cast<int>(idim), "qsa indexer q norm"))
-        return false;
-    if (!rope(d_q_idx_, d_pos_idx_ + r0 * idx_heads, rows * static_cast<int>(idx_heads), static_cast<int>(idim), "qsa indexer q rope"))
+    if (!norm(d_kcur_, L.qsa_k_norm, d_kcur_, rows * n_kv, hd, "qsa k norm") || !rope(d_kcur_, d_pos_k_ + r0 * n_kv, rows * n_kv, hd, "qsa k rope") ||
+        !split_query(rows) || !norm(d_qcur_, L.qsa_q_norm, d_qcur_, rows * n_head, hd, "qsa q norm") ||
+        !rope(d_qcur_, d_pos_q_ + r0 * n_head, rows * n_head, hd, "qsa q rope") ||
+        !norm(d_q_idx_, L.qsa_iq_norm, d_q_idx_, rows * idx_heads, idim, "qsa indexer q norm") ||
+        !rope(d_q_idx_, d_pos_idx_ + r0 * idx_heads, rows * idx_heads, idim, "qsa indexer q rope"))
         return false;
 
     // indexer key append/pooling
-    {
-        backend_ext::QsaIndexArgs ia;
-        ia.raw_k = d_idx_raw_;
-        ia.pos_dev = d_pos_input_ + r0;
-        ia.pos_base = 0;
-        ia.cos_tab = d_cos_;
-        ia.sin_tab = d_sin_;
-        ia.buffers = L.qsa_ib;
-        ia.rows = rows;
-        ia.stream = stream;
-        if (!check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append")) return false;
-    }
+    if (!append_index(L, idx_raw, r0, rows)) return false;
     // block selection
     {
         backend_ext::QsaSelectArgs sa;
@@ -2392,11 +2550,12 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
     }
     // output projection from the gated attention rows
     float* out = d_block_out_ + r0 * gm_.n_embd;
-    if (rows == 1) return row_products({product(L.qsa_o_plan.weight, d_attn_gated_, out)}, "qsa attn_output");
+    if (rows <= kRowTokens) return row_products({product(L.qsa_o_plan.weight, d_attn_gated_, out, rows)}, "qsa attn_output");
     return linear(L.qsa_o_plan, d_attn_gated_, out, "qsa attn_output");
 }
 
-backend_ext::RowProduct OldGpuQwen4Runtime::product(const WeightPlan& w, const float* x, float* out, backend_ext::RowPost post) {
+backend_ext::RowProduct OldGpuQwen4Runtime::product(const WeightPlan& w, const float* x, float* out, int tokens,
+                                                     backend_ext::RowPost post) {
     backend_ext::RowProduct p;
     p.data = w.data;
     p.fmt = stored_format(w);
@@ -2406,6 +2565,10 @@ backend_ext::RowProduct OldGpuQwen4Runtime::product(const WeightPlan& w, const f
     p.x = x;
     p.out = out;
     p.post = post;
+    p.tokens = tokens;
+    p.x_stride = p.cols;
+    p.out_stride = post == backend_ext::RowPost::ExpertPair ? p.rows / 2 : post == backend_ext::RowPost::HcMix ? p.rows / 4 : p.rows;
+    p.aux_stride = p.rows;
     return p;
 }
 
@@ -2414,128 +2577,154 @@ bool OldGpuQwen4Runtime::row_products(const backend_ext::RowProduct* p, int n, c
 }
 
 /// The residual write that waits, if any, and with `plan` the normed stack at the head of the scratch.
-bool OldGpuQwen4Runtime::row_open(float* R, const HcPlan* plan) {
-    backend_ext::RowHcOpenArgs a = std::exchange(row_write_, {});
-    if (a.inj == nullptr && plan == nullptr) return true;
-    a.R = R;
-    a.hc = static_cast<int>(gm_.hc);
-    a.n_embd = static_cast<int>(gm_.n_embd);
-    a.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
-    if (plan != nullptr) {
+bool OldGpuQwen4Runtime::row_open(float* R, const HcPlan* plan, int rows) {
+    if (row_write_[0].inj == nullptr && plan == nullptr) return true;
+    const int64_t D = gm_.hc * gm_.n_embd;
+    for (int r = 0; r < rows; ++r) {
+        backend_ext::RowHcOpenArgs& a = row_write_[r];
+        a.R = R + r * D;
+        a.hc = static_cast<int>(gm_.hc);
+        a.n_embd = static_cast<int>(gm_.n_embd);
+        a.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+        if (plan == nullptr) continue;
         a.norm = static_cast<const float*>(plan->norm.data);
-        a.xn = reinterpret_cast<float*>(d_scratch_);
+        a.xn = reinterpret_cast<float*>(d_scratch_) + r * D;
         a.eps = plan->eps;
     }
-    return check_result(ext_.row_hc_open(device_, a), "row_hc_open");
+    const bool ok = check_result(ext_.row_hc_open(device_, row_write_, rows), "row_hc_open");
+    std::fill_n(row_write_, rows, backend_ext::RowHcOpenArgs{});
+    return ok;
 }
 
-bool OldGpuQwen4Runtime::row_hc_read(float* R, const HcPlan& plan, float* mixed, float* inject) {
-    if (!row_open(R, &plan)) return false;
+bool OldGpuQwen4Runtime::row_hc_read(float* R, const HcPlan& plan, float* mixed, float* inject, int rows) {
+    if (!row_open(R, &plan, rows)) return false;
     const float* xn = reinterpret_cast<const float*>(d_scratch_);
     const float inv_hc = 1.0f / static_cast<float>(gm_.hc);
-    backend_ext::RowProduct in[2] = {product(plan.down, xn, d_hc_lo_, backend_ext::RowPost::ScaledSilu)};
+    backend_ext::RowProduct in[2] = {product(plan.down, xn, d_hc_lo_, rows, backend_ext::RowPost::ScaledSilu)};
     in[0].scale = inv_hc;
-    if (inject != nullptr) in[1] = product(plan.inject, xn, inject);
+    if (inject != nullptr) in[1] = product(plan.inject, xn, inject, rows);
     in[0].as_bf16 = in[1].as_bf16 = plan.as_bf16;
-    backend_ext::RowProduct up = product(plan.up, d_hc_lo_, mixed, backend_ext::RowPost::HcMix);
+    backend_ext::RowProduct up = product(plan.up, d_hc_lo_, mixed, rows, backend_ext::RowPost::HcMix);
     up.scale = inv_hc;
     up.aux = xn;
     up.as_bf16 = plan.as_bf16;
     return row_products(in, inject != nullptr ? 2 : 1, "hc down") && row_products({up}, "hc up") && mark(kStageHc);
 }
 
-/// run_layer for one token.
-bool OldGpuQwen4Runtime::run_row_layer(int li, bool prompt) {
+/// run_layer for up to kRowTokens tokens.
+bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     LayerRuntime& L = layers_[static_cast<size_t>(li)];
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     if (has_ple_ && li == gm_.ple_layer) {
-        if (!row_open(d_R_, nullptr)) return false;
+        if (!row_open(d_R_, nullptr, rows)) return false;
+        if (window_open_ && !copy_dev_to_dev_async(d_ple_before_, ple_hist_dev_,
+                                                   static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float), "PLE history"))
+            return false;
         backend_ext::PleArgs pa;
         pa.emb = d_ple_emb_;
         pa.R = d_R_;
         pa.hist_rows = ple_hist_dev_;
-        pa.rows = 1;
+        pa.rows = rows;
         pa.scratch = backend::Scratch{d_scratch_, scratch_bytes_};
         pa.stream = stream;
         if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block") || !mark(kStagePle)) return false;
     }
-    if (!row_hc_read(d_R_, L.hc_attn, d_mixed_, d_hc_inject_)) return false;
+    if (!row_hc_read(d_R_, L.hc_attn, d_mixed_, d_hc_inject_, rows)) return false;
     if (L.is_qsa) {
-        if (!run_qsa_layer(L, 0, 1, prompt) || !mark(kStageQsa)) return false;
+        if (!run_qsa_layer(L, 0, rows, prompt) || !mark(kStageQsa)) return false;
     } else {
         const GdnPlan& g = L.gdn;
         const int64_t V = gm_.ssm_value_dim, HV = gm_.ssm_v_heads, S = gm_.ssm_state_size;
-        float* h = reinterpret_cast<float*>(d_scratch_);
-        float* z = h + gm_.ssm_conv_channels;
-        float* y = z + V;
-        float* alpha = y + V;
-        float* beta = alpha + HV;
-        backend_ext::RowProduct in = product(g.qkv, d_mixed_, h, backend_ext::RowPost::GdnConv);
+        const int64_t C = gm_.ssm_conv_channels;
+        float* y = reinterpret_cast<float*>(d_scratch_);
+        float* z = y + rows * V;
+        float* h = z + rows * V;   // then alpha and beta; a window logs them
+        float* alpha = h + rows * C;
+        float* beta = alpha + rows * HV;
+        float *state = gdn_state(L, d_gdn_state_all_), *state_out = nullptr, *raw = nullptr;
+        if (window_open_) {
+            h = d_gdn_log_ + L.gdn_slot * gdn_log_floats();
+            raw = h + kRowTokens * C;
+            alpha = raw + kRowTokens * C;
+            beta = alpha + kRowTokens * HV;
+            state_out = gdn_state(L, d_gdn_state_before_);
+        }
+        backend_ext::RowProduct in = product(g.qkv, d_mixed_, h, rows, backend_ext::RowPost::GdnConv);
         in.aux = static_cast<const float*>(g.conv.data);
-        in.state = L.gdn_state + S * HV * S;
-        if (!row_products({in, product(g.gate, d_mixed_, z), product(g.alpha, d_mixed_, alpha), product(g.beta, d_mixed_, beta)},
+        in.state = state + S * HV * S;
+        in.state_out = state_out != nullptr ? state_out + S * HV * S : nullptr;
+        in.raw = raw;
+        if (!row_products({in, product(g.gate, d_mixed_, z, rows), product(g.alpha, d_mixed_, alpha, rows),
+                           product(g.beta, d_mixed_, beta, rows)},
                           "gdn inputs") ||
-            !check_result(ext_.row_gdn(device_, g, {h, z, alpha, beta, L.gdn_state, y, stream}), "row_gdn") ||
-            !row_products({product(g.out, y, d_block_out_)}, "gdn output") || !mark(kStageGdn))
+            !check_result(ext_.row_gdn(device_, g, {h, z, alpha, beta, state, y, stream, rows, state_out}), "row_gdn") ||
+            !row_products({product(g.out, y, d_block_out_, rows)}, "gdn output") || !mark(kStageGdn))
             return false;
     }
-    row_write_.bo = d_block_out_;
-    row_write_.inj = d_hc_inject_;
-    return row_hc_read(d_R_, L.hc_ffn, d_mixed_, d_hc_inject2_) && run_row_moe(L, prompt);
+    for (int r = 0; r < rows; ++r) {
+        row_write_[r].bo = d_block_out_ + r * gm_.n_embd;
+        row_write_[r].inj = d_hc_inject_ + r * gm_.hc;
+    }
+    return row_hc_read(d_R_, L.hc_ffn, d_mixed_, d_hc_inject2_, rows) && run_row_moe(L, rows, prompt);
 }
 
-/// run_moe_layer for one token.  The shared expert's inputs run while the host routes.
-bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, bool prompt) {
+/// run_moe_layer for up to kRowTokens tokens.  The shared expert's inputs run while the host routes.
+bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     const int64_t N = gm_.n_embd, F = gm_.n_ff, li = &L - layers_.data();
-    const int top_k = static_cast<int>(gm_.n_expert_used);
+    const int top_k = static_cast<int>(gm_.n_expert_used), n_slots = rows * top_k;
     const auto queued = [&](cudaError_t e, const char* what) {
         if (e != cudaSuccess) err_ = std::string(what) + ": " + cuda_text(e);
         return e == cudaSuccess;
     };
     // the experts' activations, then the shared expert's gate, up and activation
     float* h = reinterpret_cast<float*>(d_scratch_);
-    float* gate = h + top_k * F;
-    float* up = gate + L.shared.n_ff;
-    float* act = up + L.shared.n_ff;
+    float* gate = h + n_slots * F;
+    float* up = gate + rows * L.shared.n_ff;
+    float* act = up + rows * L.shared.n_ff;
     float* shared_gate = d_hc_rs_;   // outlives the scratch: the residual write reads it
-    if (!row_products({product(L.router.weight, d_mixed_, d_router_logits_)}, "router") ||
-        !copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(N) * sizeof(float), "mixed D2H") ||
-        !copy_d2h_async(h_router_logits_, d_router_logits_, static_cast<size_t>(gm_.n_expert) * sizeof(float), "router logits D2H") ||
+    if (!row_products({product(L.router.weight, d_mixed_, d_router_logits_, rows)}, "router") ||
+        !copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(rows * N) * sizeof(float), "mixed D2H") ||
+        !copy_d2h_async(h_router_logits_, d_router_logits_, static_cast<size_t>(rows * gm_.n_expert) * sizeof(float), "router logits D2H") ||
         !queued(cudaEventRecord(routed_ready_, stream_), "router event") ||
-        !row_products({product(L.shared.gate, d_mixed_, gate), product(L.shared.up, d_mixed_, up),
-                       product(L.shared.gate_vec, d_mixed_, shared_gate)},
+        !row_products({product(L.shared.gate, d_mixed_, gate, rows), product(L.shared.up, d_mixed_, up, rows),
+                       product(L.shared.gate_vec, d_mixed_, shared_gate, rows)},
                       "shared expert inputs") ||
         !queued(cudaEventSynchronize(routed_ready_), "router"))
         return false;
     std::vector<int32_t> ids;
     std::vector<float> weights;
-    if (!router_topk_host(h_router_logits_, 1, static_cast<int>(gm_.n_expert), top_k, gm_.norm_topk, ids, weights, err_) ||
+    if (!router_topk_host(h_router_logits_, rows, static_cast<int>(gm_.n_expert), top_k, gm_.norm_topk, ids, weights, err_) ||
         !mark(kStageRouter))
         return false;
 
-    const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
-    backend_ext::RowProduct in[backend_ext::kRowSlots + 1], down[backend_ext::kRowSlots + 1];
-    int n = 0;
-    backend_ext::RowHcOpenArgs& w = row_write_;
-    w.inj = d_hc_inject2_;
-    w.n_slots = top_k;
-    w.shared = d_shared_out_;
-    w.shared_gate = shared_gate;
-    int first_miss = top_k, last_miss = -1;
-    for (int k = 0; k < top_k; ++k) {
-        const int32_t e = ids[static_cast<size_t>(k)];
-        w.weights[k] = weights[static_cast<size_t>(k)];
-        if (tier_.valid()) heat_.use(li, e, heat_.use_weight(0));
-        if (!on_card(li, e)) {
-            w.slots[k] = d_host_slots_ + k * N;
-            first_miss = std::min(first_miss, k);
-            last_miss = k;
-            if (tier_.valid()) cpu_misses_.emplace_back(static_cast<int32_t>(li), e);
+    const bool own = li == gm_.n_layers;   // the draft layer, whose experts are all on the card
+    const ExpertLayoutRow& ex = own ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
+    backend_ext::RowProduct in[kRowTokens * backend_ext::kRowSlots + 1], down[kRowTokens * backend_ext::kRowSlots + 1];
+    int n = 0, n_card = 0;   // experts on the card, and their slots so far
+    for (int r = 0; r < rows; ++r) {
+        row_write_[r].inj = d_hc_inject2_ + r * gm_.hc;
+        row_write_[r].n_slots = top_k;
+        row_write_[r].shared = d_shared_out_ + r * N;
+        row_write_[r].shared_gate = shared_gate + r;
+        const double heat = heat_.use_weight(r);
+        for (int k = 0; k < top_k; ++k) {
+            row_write_[r].weights[k] = weights[static_cast<size_t>(r * top_k + k)];
+            if (tier_.valid() && !own) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], heat);
+        }
+    }
+    int first_miss = n_slots, last_miss = -1;
+    for (int i = 0; i < n_slots; ++i) {
+        const int32_t e = ids[static_cast<size_t>(i)];
+        if (e < 0) continue;   // an earlier token's expert
+        if (!own && !on_card(li, e)) {
+            row_write_[i / top_k].slots[i % top_k] = d_host_slots_ + i * N;
+            first_miss = std::min(first_miss, i);
+            last_miss = i;
+            if (tier_.valid() && std::find(ids.begin(), ids.begin() + i, e) == ids.begin() + i)
+                cpu_misses_.emplace_back(static_cast<int32_t>(li), e);
             continue;
         }
-        w.slots[k] = d_card_slots_ + k * N;
-        ids[static_cast<size_t>(k)] = -1;
-        const uint8_t* blob = tier_.device_slot(heat_.slot_of(li, e));
+        const uint8_t* blob = own ? mtp_->d_experts + static_cast<uint64_t>(e) * mtp_->expert_place : tier_.device_slot(heat_.slot_of(li, e));
         WeightPlan gu, dn;
         gu.data = blob;
         gu.device_fmt = ex.gu_fmt;
@@ -2547,25 +2736,37 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, bool prompt) {
         dn.rows = N;
         dn.cols = F;
         dn.row_bytes = static_cast<int64_t>(ex.down_bytes) / N;
-        in[n] = product(gu, d_mixed_, h + k * F, backend_ext::RowPost::ExpertPair);
-        down[n] = product(dn, h + k * F, d_card_slots_ + k * N);
+        in[n] = product(gu, d_mixed_, h + n_card * F, 0, backend_ext::RowPost::ExpertPair);
+        down[n] = product(dn, h + n_card * F, d_card_slots_ + n_card * N, 0);
+        for (int j = i; j < n_slots; ++j) {   // the tokens that share it
+            if (ids[static_cast<size_t>(j)] != e) continue;
+            ids[static_cast<size_t>(j)] = -1;
+            row_write_[j / top_k].slots[j % top_k] = d_card_slots_ + n_card++ * N;
+            in[n].token[in[n].tokens++] = static_cast<uint8_t>(j / top_k);
+            ++down[n].tokens;
+        }
         ++n;
     }
-    routed_ += top_k;
-    routed_card_ += n;
+    if (!own) {
+        routed_ += n_slots;
+        routed_card_ += n_card;
+    }
     in[n].post = backend_ext::RowPost::SwiGlu;
-    in[n].rows = L.shared.n_ff;
+    in[n].rows = in[n].x_stride = in[n].aux_stride = in[n].out_stride = L.shared.n_ff;
+    in[n].tokens = rows;
     in[n].x = gate;
     in[n].aux = up;
     in[n].out = act;
-    down[n] = product(L.shared.down, act, d_shared_out_);
-    if (!row_products(in, n + 1, "expert inputs") || !row_products(down, n + 1, "expert outputs")) return false;
-    if (n < top_k) {
+    down[n] = product(L.shared.down, act, d_shared_out_, rows);
+    for (const auto& [p, what] : {std::pair{in, "expert inputs"}, std::pair{down, "expert outputs"}})
+        for (int i = 0; i <= n; i += backend_ext::kRowProducts)
+            if (!row_products(p + i, std::min(n + 1 - i, backend_ext::kRowProducts), what)) return false;
+    if (n_card < n_slots) {
         backend::CpuExpertArgs ca;
         ca.plan = &L.cpu;
         ca.x = h_mixed_;
         ca.slot_out = h_host_slots_;
-        ca.rows = 1;
+        ca.rows = rows;
         ca.ids = ids.data();
         ca.top_k = top_k;
         ca.n_threads = o_.pool_workers > 0 ? o_.pool_workers : 0;
@@ -2935,27 +3136,429 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     return true;
 }
 
-bool OldGpuQwen4Runtime::compute_logits(int row, std::vector<float>& logits) {
+/// The logits after row `row` of the last chunk, and its likeliest token: a decoded window's rows all at once.
+bool OldGpuQwen4Runtime::compute_logits(int row) {
+    if (row >= logits_from_ && row < logits_from_ + logits_rows_) return true;
     if (row < 0 || row >= last_rows_) {
         err_ = "internal: no such row for the head";
         return false;
     }
+    const bool few = last_rows_ <= kRowTokens;
+    const int from = few ? 0 : row, rows = few ? last_rows_ : 1;
+    logits_rows_ = 0;
+    logits_on_host_ = false;
+    if (!row_hc_read(d_R_ + static_cast<int64_t>(from) * gm_.hc * gm_.n_embd, out_hc_, d_head_mixed_, nullptr, rows) ||
+        !row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, rows)}, "head") || !best_of(d_logits_, rows, n_vocab_))
+        return false;
+    for (int r = 0; r < rows; ++r) likeliest_[r] = h_best_[r].index;
+    logits_from_ = from;
+    logits_rows_ = rows;
+    return mark(kStageHead);
+}
+
+/// The likeliest token of each row into h_best_; every logit is finite.
+bool OldGpuQwen4Runtime::best_of(const float* logits, int rows, int64_t cols) {
+    const backend_ext::RowBestArgs a{logits, d_best_, rows, static_cast<int>(cols), backend::Stream::from_native(reinterpret_cast<void*>(stream_))};
+    if (!check_result(ext_.row_best(device_, a), "row_best") ||
+        !copy_d2h_sync(h_best_, d_best_, static_cast<size_t>(rows) * sizeof(backend_ext::RowBest), "likeliest tokens D2H"))
+        return false;
+    for (int r = 0; r < rows; ++r)
+        if (h_best_[r].index < 0) {
+            err_ = "non-finite logits in row " + std::to_string(r) + " of " + std::to_string(rows);
+            return false;
+        }
+    return true;
+}
+
+/// Loads the draft layer: a pack of its own whose block follows the model's last.
+bool OldGpuQwen4Runtime::load_mtp() {
+    mtp_ = std::make_unique<Mtp>();
+    Mtp& m = *mtp_;
+    m.file = std::make_unique<core::ModelFile>();
+    std::vector<ExpertLayoutRow> experts(1);
+    if (!m.file->open(o_.mtp, err_) || !m.file->load_meta(err_) || !map_pack(*m.file, m.map) || !read_tensors(*m.file, m.map) ||
+        !read_dense_index(*m.file, m.map, "mtp/dense") || !read_expert_layout(*m.file, "mtp/experts", gm_.n_layers, experts))
+        return false;
+    m.experts = experts.front();
+    const int64_t N = gm_.n_embd, D = gm_.hc * N, HD = gm_.head_dim;
+    const std::string b = "blk." + std::to_string(gm_.n_layers) + ".";
+    LayerRuntime& L = layers_.back();
+    if (!resolve_hc_plan(b + "hc_attn", true, L.hc_attn) || !resolve_hc_plan(b + "hc_ffn", true, L.hc_ffn) || !resolve_moe(b, L) ||
+        !resolve_linear(b + "attn_q.weight", gm_.n_head * 2 * HD, N, TensorRole::Dense, L.qsa_q_plan) ||
+        !resolve_linear(b + "attn_k.weight", gm_.n_head_kv * HD, N, TensorRole::Dense, L.qsa_k_plan) ||
+        !resolve_linear(b + "attn_v.weight", gm_.n_head_kv * HD, N, TensorRole::Dense, L.qsa_v_plan) ||
+        !resolve_linear(b + "attn_output.weight", N, gm_.n_head * HD, TensorRole::Dense, L.qsa_o_plan) ||
+        !upload_f32_vector(b + "attn_q_norm.weight", HD, L.qsa_q_norm) || !upload_f32_vector(b + "attn_k_norm.weight", HD, L.qsa_k_norm) ||
+        !resolve_linear(b + "nextn.eh_proj.weight", N, 2 * N, TensorRole::Dense, m.in) ||
+        !upload_f32_vector(b + "nextn.hnorm.weight", D, m.stack_norm) || !resolve_hc_plan(b + "nextn.hc_head", false, m.out_hc))
+        return false;
+    const auto token_norm = dense_rows_.find(b + "nextn.enorm.weight");
+    if (token_norm == dense_rows_.end() || token_norm->second.kind != 2 || token_norm->second.ne0 != N) {
+        err_ = b + "nextn.enorm.weight is not raw F32[" + std::to_string(N) + "]";
+        return false;
+    }
+    m.token_norm.resize(static_cast<size_t>(N));
+    std::memcpy(m.token_norm.data(), token_norm->second.data, static_cast<size_t>(N) * sizeof(float));
+    if (!load_mtp_head()) return false;
+
+    const core::ModelFile::Section* section = m.file->find("mtp/experts");
+    if (section->offset > m.map.size() || section->bytes > m.map.size() - section->offset) {
+        err_ = o_.mtp + ": mtp/experts runs past the file";
+        return false;
+    }
+    m.expert_place = (m.experts.blob_bytes + 255) / 256 * 256;
+    const uint64_t n_expert = static_cast<uint64_t>(gm_.n_expert);
+    m.d_experts = alloc_dev_raw<uint8_t>(n_expert * m.expert_place + core::ExpertCache::kReadPast, "draft layer experts");
+    if (m.d_experts == nullptr) return false;
+    for (uint64_t e = 0; e < n_expert; ++e)
+        if (!copy_h2d_async(m.d_experts + e * m.expert_place, m.map.data() + section->offset + e * m.experts.blob_bytes, m.experts.blob_bytes,
+                            "draft layer experts"))
+            return false;
+
+    // the ring keeps the cells one token attends to and those of the chains after it
+    m.window = o_.mtp_window > 0 ? std::min(o_.mtp_window, o_.max_context) : o_.max_context;
+    const int64_t pages = std::min(kv_pages_, (m.window + 2 * kRowTokens + kQsaPageSize - 1) / kQsaPageSize + 1);
+    std::vector<int32_t> page_of(static_cast<size_t>(kv_pages_));
+    for (int64_t p = 0; p < kv_pages_; ++p) page_of[static_cast<size_t>(p)] = static_cast<int32_t>(p % pages);
+    int32_t* d_pages = alloc_dev<int32_t>(page_of.size(), "draft layer page table");
+    const size_t pool = static_cast<size_t>(pages * gm_.n_head_kv * kQsaPageSize * HD), T = kMtpRows;
+    m.attn.shape = qsa_shape();
+    m.attn.eps = eps_;
+    m.cells.k_pool = alloc_dev<uint16_t>(2 * pool, "draft layer K/V");
+    m.cells.v_pool = m.cells.k_pool + pool;
+    m.cells.page_table = d_pages;
+    m.d_tokens = alloc_dev<float>(T * static_cast<size_t>(N), "draft layer tokens");
+    m.d_stack = alloc_dev<float>(T * static_cast<size_t>(D), "draft layer stack");
+    m.d_x = alloc_dev<float>(T * static_cast<size_t>(2 * D), "draft layer input");
+    m.d_R = alloc_dev<float>(T * static_cast<size_t>(D), "draft layer residual");
+    m.d_tail = alloc_dev<float>(static_cast<size_t>(D), "last row");
+    const size_t head_rows = m.head_ids.empty() ? static_cast<size_t>(n_vocab_) : m.listed + kContextRows;
+    m.d_logits = alloc_dev<float>(head_rows, "draft logits");
+    m.h_logits = alloc_host<float>(head_rows, "pinned draft logits");
+    m.h_tokens = alloc_host<float>(T * static_cast<size_t>(N), "pinned draft layer tokens");
+    m.h_ids = alloc_host<int32_t>(static_cast<size_t>(m.window) + T, "pinned draft layer cells");
+    m.d_ids = alloc_dev<int32_t>(static_cast<size_t>(m.window) + T, "draft layer cells");
+    if (d_pages == nullptr || m.cells.k_pool == nullptr || !m.d_tokens || !m.d_stack || !m.d_x || !m.d_R || !m.d_tail || !m.d_logits || !m.h_logits || !m.h_tokens || !m.h_ids || !m.d_ids ||
+        !copy_h2d_async(d_pages, page_of.data(), page_of.size() * sizeof(int32_t), "draft layer page table") || !sync_stream("draft layer"))
+        return false;
+    basalt::log::info("basalt generate", "draft layer on CUDA%d: %zu head rows, %s", dev_index_,
+                      m.head_ids.empty() ? static_cast<size_t>(n_vocab_) : m.listed, o_.mtp.c_str());
+    return true;
+}
+
+/// The rows of the main head for the tokens the pack lists, so that a draft reads a part of it, and room for the context's.
+bool OldGpuQwen4Runtime::load_mtp_head() {
+    Mtp& m = *mtp_;
+    m.head = head_plan_.weight;
+    const auto source = meta_tensors_.find("output.weight");
+    if (m.file->find("mtp/draft_vocab") == nullptr || source == meta_tensors_.end() || source->second.fmt != stored_format(m.head)) return true;
+    std::vector<uint8_t> list;
+    if (!m.file->read("mtp/draft_vocab", list, err_)) return false;
+    m.head_ids.resize(list.size() / sizeof(int32_t));
+    std::memcpy(m.head_ids.data(), list.data(), m.head_ids.size() * sizeof(int32_t));
+    m.listed = m.head_ids.size();
+    m.head_row.assign(static_cast<size_t>(n_vocab_), -1);
+    const size_t row = static_cast<size_t>(source->second.row_bytes);
+    std::vector<uint8_t> rows(m.listed * row);
+    for (size_t i = 0; i < m.listed; ++i) {
+        const int32_t t = m.head_ids[i];
+        if (t < 0 || t >= n_vocab_) {
+            err_ = o_.mtp + ": mtp/draft_vocab names token " + std::to_string(t);
+            return false;
+        }
+        m.head_row[static_cast<size_t>(t)] = static_cast<int32_t>(i);
+        std::memcpy(rows.data() + i * row, source->second.data + static_cast<size_t>(t) * row, row);
+    }
+    m.d_head = alloc_dev_raw<uint8_t>(rows.size() + kContextRows * row + core::ExpertCache::kReadPast, "draft head");
+    m.h_context = alloc_host<uint8_t>(kContextRows * row, "pinned draft head rows");
+    if (m.d_head == nullptr || m.h_context == nullptr || !copy_h2d_async(m.d_head, rows.data(), rows.size(), "draft head") ||
+        !sync_stream("draft head"))
+        return false;
+    m.head.data = m.d_head;
+    m.head.rows = static_cast<int64_t>(m.listed);
+    m.head.row_bytes = static_cast<int64_t>(row);
+    return true;
+}
+
+/// A text repeats its own rare tokens, so the draft head takes those of the context its list lacks.
+bool OldGpuQwen4Runtime::note_tokens(const int32_t* tokens, int n) {
+    Mtp& m = *mtp_;
+    if (m.head_ids.empty()) return true;
+    const size_t row = static_cast<size_t>(m.head.row_bytes);
+    const uint8_t* source = meta_tensors_.at("output.weight").data;
+    for (int i = 0; i < n; ++i) {
+        const int32_t t = tokens[i];
+        if (t < 0 || t >= n_vocab_ || m.head_row[static_cast<size_t>(t)] >= 0) continue;
+        const size_t k = m.noted++ % kContextRows, at = m.listed + k;
+        if (at < m.head_ids.size()) m.head_row[static_cast<size_t>(m.head_ids[at])] = -1;
+        else m.head_ids.push_back(t);
+        m.head_ids[at] = t;
+        m.head_row[static_cast<size_t>(t)] = static_cast<int32_t>(at);
+        std::memcpy(m.h_context + k * row, source + static_cast<size_t>(t) * row, row);
+        if (!copy_h2d_async(m.d_head + at * row, m.h_context + k * row, row, "draft head row")) return false;
+    }
+    m.head.rows = static_cast<int64_t>(m.head_ids.size());
+    return true;
+}
+
+/// The draft layer's `n` cells from `cell` on: R holds the stack each starts from, `next` the token each pairs it with. With
+/// `id`, also the last one's draft and its chance; its stack is then the last row of d_R.
+bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t cell, int n, int32_t* id, float* chance) {
+    Mtp& m = *mtp_;
+    LayerRuntime& L = layers_.back();
+    const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    const backend::Scratch scratch{d_scratch_, scratch_bytes_};
+    const int64_t N = gm_.n_embd, hc = gm_.hc, D = hc * N, NH = gm_.n_head, NKV = gm_.n_head_kv, HD = gm_.head_dim;
+    const bool few = n <= kRowTokens;
+    const int last = n - 1;
+    for (int i = 0; i < n; ++i) {
+        float* e = m.h_tokens + i * N;
+        if (next[i] < 0 || next[i] >= n_vocab_ ||
+            !dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(next[i]) * static_cast<uint64_t>(embed_row_bytes_), embed_cols_,
+                                 embed_row_bytes_, e, err_)) {
+            err_ = "draft layer: token " + std::to_string(next[i]) + ": " + err_;
+            return false;
+        }
+        double sum = 0.0;
+        for (int64_t d = 0; d < N; ++d) sum += static_cast<double>(e[d]) * e[d];
+        const float scale = static_cast<float>(1.0 / std::sqrt(sum / static_cast<double>(N) + eps_));
+        for (int64_t d = 0; d < N; ++d) e[d] *= scale * m.token_norm[static_cast<size_t>(d)];
+        int32_t* step = h_steps_ + i * backend_ext::kQsaStepCount;
+        step[backend_ext::kQsaStepPos] = h_pos_input_[i] = static_cast<int32_t>(cell + i);
+        step[backend_ext::kQsaStepWidth] = 1;   // a row that only leaves its cell attends to itself
+        std::fill_n(h_pos_q_ + i * NH, NH, static_cast<int32_t>(cell + i));
+        std::fill_n(h_pos_k_ + i * NKV, NKV, static_cast<int32_t>(cell + i));
+        m.h_ids[i] = static_cast<int32_t>(cell + i);
+    }
+    forget_cells(cell);
+    m.known.insert(m.known.end(), m.h_ids, m.h_ids + n);
+    const size_t f = sizeof(float), rows = static_cast<size_t>(n);
+    const auto copy2d = [&](void* to, size_t to_pitch, const void* from, size_t from_pitch, size_t width, size_t height, cudaMemcpyKind kind) {
+        const cudaError_t e = cudaMemcpy2DAsync(to, to_pitch, from, from_pitch, width, height, kind, stream_);
+        if (e != cudaSuccess) err_ = std::string("draft layer input: ") + cuda_text(e);
+        return e == cudaSuccess;
+    };
+    size_t n_ids = rows;
+    if (id != nullptr) {
+        const auto from = std::upper_bound(m.known.begin(), m.known.end(), static_cast<int32_t>(cell + last - m.window));
+        std::copy(from, m.known.end(), m.h_ids + kMtpRows);
+        const size_t width = static_cast<size_t>(m.known.end() - from);
+        h_steps_[last * backend_ext::kQsaStepCount + backend_ext::kQsaStepWidth] = static_cast<int32_t>(width);
+        n_ids = kMtpRows + width;
+    }
+    if (!copy_h2d_async(m.d_ids, m.h_ids, n_ids * sizeof(int32_t), "draft layer cells") ||
+        !copy_h2d_async(d_steps_, h_steps_, rows * backend_ext::kQsaStepCount * sizeof(int32_t), "draft layer steps") ||
+        !copy_h2d_async(d_pos_k_, h_pos_k_, rows * static_cast<size_t>(NKV) * sizeof(int32_t), "draft layer positions") ||
+        !copy_h2d_async(d_pos_q_, h_pos_q_, rows * static_cast<size_t>(NH) * sizeof(int32_t), "draft layer positions") ||
+        !copy_h2d_async(m.d_tokens, m.h_tokens, rows * static_cast<size_t>(N) * f, "draft layer tokens") ||
+        !norm(R, m.stack_norm, m.d_stack, n, D, "draft layer stack norm") ||
+        !copy2d(m.d_x + N, static_cast<size_t>(2 * N) * f, m.d_stack, static_cast<size_t>(N) * f, static_cast<size_t>(N) * f, rows * static_cast<size_t>(hc),
+                cudaMemcpyDeviceToDevice))
+        return false;
+    for (int64_t s = 0; s < hc; ++s)
+        if (!copy2d(m.d_x + s * 2 * N, static_cast<size_t>(2 * D) * f, m.d_tokens, static_cast<size_t>(N) * f, static_cast<size_t>(N) * f, rows,
+                    cudaMemcpyDeviceToDevice))
+            return false;
+    const auto linear = [&](LinearPlan& plan, const float* x, float* out, int64_t count) {
+        backend_ext::LinearArgs la;
+        la.x = x;
+        la.out = out;
+        la.rows = static_cast<int>(count);
+        la.scratch = scratch;
+        la.stream = stream;
+        return check_result(ext_.linear(device_, plan, la), "draft layer linear");
+    };
+    if (few) {
+        backend_ext::RowProduct in[kRowTokens];
+        for (int i = 0; i < n; ++i) in[i] = product(m.in.weight, m.d_x + i * 2 * D, m.d_R + i * D, static_cast<int>(hc));
+        if (!row_products(in, n, "draft layer input") || !row_hc_read(m.d_R, L.hc_attn, d_mixed_, d_hc_inject_, n) ||
+            !row_products({product(L.qsa_k_plan.weight, d_mixed_, d_kcur_, n), product(L.qsa_v_plan.weight, d_mixed_, d_vcur_, n),
+                           product(L.qsa_q_plan.weight, d_mixed_ + last * N, d_q_full_ + last * 2 * NH * HD, 1)},
+                          "draft layer attention inputs"))
+            return false;
+    } else if (!linear(m.in, m.d_x, m.d_R, n * hc) || !hc_read(m.d_R, L.hc_attn, d_mixed_, d_hc_inject_, n, "draft layer hc_read") ||
+               !linear(L.qsa_k_plan, d_mixed_, d_kcur_, n) || !linear(L.qsa_v_plan, d_mixed_, d_vcur_, n)) {
+        return false;
+    }
+    if (!norm(d_kcur_, L.qsa_k_norm, d_kcur_, n * NKV, HD, "draft layer k norm") || !rope(d_kcur_, d_pos_k_, n * NKV, HD, "draft layer k rope") ||
+        !split_query(n) || !norm(d_qcur_, L.qsa_q_norm, d_qcur_, n * NH, HD, "draft layer q norm") ||
+        !rope(d_qcur_, d_pos_q_, n * NH, HD, "draft layer q rope"))
+        return false;
+    const auto attend = [&](int r0, int count, const int32_t* ids, int64_t cap) {
+        backend_ext::QsaAttnArgs aa;
+        aa.q = d_qcur_ + r0 * NH * HD;
+        aa.q_full = d_q_full_ + r0 * 2 * NH * HD;
+        aa.new_k = d_kcur_ + r0 * NKV * HD;
+        aa.new_v = d_vcur_ + r0 * NKV * HD;
+        aa.pools = m.cells;
+        aa.ids = ids;
+        aa.steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
+        aa.cap = cap;
+        aa.attn = d_attn_ + r0 * NH * HD;
+        aa.attn_gated = d_attn_gated_ + r0 * NH * HD;
+        aa.rows = count;
+        aa.scratch = scratch;
+        aa.stream = stream;
+        return check_result((few ? ext_.qsa_decode_attn : ext_.qsa_prompt_attn)(device_, m.attn, aa), "draft layer attention");
+    };
+    const int alone = id != nullptr ? last : n;
+    if ((alone > 0 && !attend(0, alone, m.d_ids, 1)) || (id != nullptr && !attend(last, 1, m.d_ids + kMtpRows, static_cast<int64_t>(n_ids) - kMtpRows))) return false;
+    if (id == nullptr) return sync_stream("draft layer cells");
+
+    row_write_[0].bo = d_block_out_;
+    row_write_[0].inj = d_hc_inject_ + last * hc;
+    float* R1 = m.d_R + last * D;
+    if (!row_products({product(L.qsa_o_plan.weight, d_attn_gated_ + last * NH * HD, d_block_out_, 1)}, "draft layer attention output") ||
+        !row_hc_read(R1, L.hc_ffn, d_mixed_, d_hc_inject2_, 1) || !run_row_moe(L, 1, false) ||
+        !row_hc_read(R1, m.out_hc, d_head_mixed_, nullptr, 1) || !row_products({product(m.head, d_head_mixed_, m.d_logits, 1)}, "draft head") ||
+        !copy_d2h_sync(m.h_logits, m.d_logits, static_cast<size_t>(m.head.rows) * f, "draft logits D2H"))
+        return false;
+    const float* best = std::max_element(m.h_logits, m.h_logits + m.head.rows);
+    double sum = 0.0;
+    for (int64_t i = 0; i < m.head.rows; ++i)
+        if (m.h_logits[i] > *best - 16.0f) sum += std::exp(m.h_logits[i] - *best);
+    *id = static_cast<int32_t>(best - m.h_logits);
+    if (!m.head_ids.empty()) *id = m.head_ids[static_cast<size_t>(*id)];
+    *chance = static_cast<float>(1.0 / sum);
+    return true;
+}
+
+void OldGpuQwen4Runtime::book_draft(const double (&before)[kStageCount]) {
+    double spent = 0.0;
+    for (int s = 0; s < kStageCount; ++s) spent += stage_ms_[s] - before[s];
+    std::copy(std::begin(before), std::end(before), std::begin(stage_ms_));
+    stage_ms_[kStageDraft] += spent;
+}
+
+/// After a chunk: a prompt's rows become cells, but the last, which waits for its next token; a decoded window's all wait,
+/// since some may be dropped.
+bool OldGpuQwen4Runtime::mtp_follow(int64_t pos0, int rows, bool prompt) {
+    Mtp& m = *mtp_;
+    if (!prompt) {
+        m.R = d_R_, m.at = pos0, m.rows = rows;
+        return true;
+    }
+    double before[kStageCount];
+    std::copy(std::begin(stage_ms_), std::end(stage_ms_), before);
     const int64_t D = gm_.hc * gm_.n_embd;
-    float* R = d_R_ + static_cast<size_t>(row) * static_cast<size_t>(D);
-    if (!row_hc_read(R, out_hc_, d_head_mixed_, nullptr) ||
-        !row_products({product(head_plan_.weight, d_head_mixed_, d_logits_)}, "head"))
+    if (!note_tokens(chunk_tokens_.data(), rows)) return false;
+    if (m.R == m.d_tail && m.rows == 1 && m.at == pos0 - 1 && !mtp_cells(m.d_tail, chunk_tokens_.data(), m.at, 1, nullptr, nullptr)) return false;
+    for (int r = 0; r < rows - 1; r += kMtpRows)
+        if (!mtp_cells(d_R_ + r * D, chunk_tokens_.data() + r + 1, pos0 + r, std::min(kMtpRows, rows - 1 - r), nullptr, nullptr)) return false;
+    if (!copy_dev_to_dev_async(m.d_tail, d_R_ + (rows - 1) * D, static_cast<size_t>(D) * sizeof(float), "last row") || !sync_stream("last row") ||
+        !mark(kStageHost))
         return false;
-    if (!copy_d2h_sync(h_logits_, d_logits_, static_cast<size_t>(n_vocab_) * sizeof(float), "head logits D2H"))
+    m.R = m.d_tail, m.at = pos0 + rows - 1, m.rows = 1;
+    book_draft(before);
+    return true;
+}
+
+bool OldGpuQwen4Runtime::mtp_draft(int32_t anchor, int64_t position, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance,
+                                   int& made) {
+    Mtp& m = *mtp_;
+    made = 0;
+    const int rows = static_cast<int>(position - m.at);
+    if (n < 1 || rows < 1 || rows > m.rows) return true;
+    stage_t0_ = std::chrono::steady_clock::now();
+    double before[kStageCount];
+    std::copy(std::begin(stage_ms_), std::end(stage_ms_), before);
+    int32_t next[kRowTokens];
+    for (int r = 0; r + 1 < rows; ++r) next[r] = chunk_tokens_[static_cast<size_t>(r) + 1];
+    next[rows - 1] = anchor;
+    if (!note_tokens(next, rows) || !mtp_cells(m.R, next, m.at, rows, ids, chance)) return false;
+    const float* R = m.d_R + (rows - 1) * gm_.hc * gm_.n_embd;
+    for (made = 1; made < n && position - 1 + made < o_.max_context && need(made, n); ++made) {
+        if (!mtp_cells(R, ids + made - 1, position - 1 + made, 1, ids + made, chance + made)) return false;
+        R = m.d_R;
+    }
+    forget_cells(position);   // the chain's cells stand on drafts
+    if (!mark(kStageHost)) return false;
+    book_draft(before);
+    return true;
+}
+
+bool OldGpuQwen4Runtime::draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) {
+    const core::OnDevice here(dev_index_);
+    if (next_ == nullptr) return mtp_draft(anchor, position_, n, need, ids, chance, made);
+    if (!settle()) return false;
+    const core::OnDevice on(next_->dev_index_);
+    if (next_->mtp_draft(anchor, position_, n, need, ids, chance, made)) return true;
+    err_ = next_->err_;
+    return false;
+}
+
+/// Drops the draft layer's cells from `from` on.
+void OldGpuQwen4Runtime::forget_cells(int64_t from) {
+    if (next_ != nullptr) return next_->forget_cells(from);
+    if (mtp_ == nullptr) return;
+    std::vector<int32_t>& known = mtp_->known;
+    known.erase(std::lower_bound(known.begin(), known.end(), static_cast<int32_t>(std::max<int64_t>(from, 0))), known.end());
+}
+
+/// The draft layer's cells below the first token that differs stay valid.
+void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
+    const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
+    forget_cells((mine - history_tokens_.begin()) - 1);
+    history_tokens_.assign(tokens, tokens + n);
+}
+
+bool OldGpuQwen4Runtime::keep(int64_t position) {
+    if (position == position_) return true;
+    const int64_t kept = window_ - (position_ - position);
+    if (position > position_ || kept < 1) {
+        err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(position_);
         return false;
-    for (int64_t i = 0; i < n_vocab_; ++i) {
-        if (!std::isfinite(h_logits_[i])) {
-            err_ = "head logits are non-finite at index " + std::to_string(i) + " (" +
-                   std::to_string(static_cast<double>(h_logits_[i])) + ")";
+    }
+    const core::OnDevice here(dev_index_);
+    if (!keep_rows(static_cast<int>(kept))) return false;
+    if (next_ != nullptr) {
+        const core::OnDevice on(next_->dev_index_);
+        if (!next_->keep_rows(static_cast<int>(kept))) {
+            err_ = next_->err_;
             return false;
         }
     }
-    logits.assign(h_logits_, h_logits_ + n_vocab_);
-    if (!mark(kStageHead)) return false;
+    position_ = position;
+    return true;
+}
+
+/// This card's recurrent state after the first `kept` tokens of the last window.
+bool OldGpuQwen4Runtime::keep_rows(int kept) {
+    const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    if (n_gdn_ > 0) {
+        std::vector<const GdnPlan*> plans;
+        for (const LayerRuntime& L : layers_)
+            if (L.gdn_slot >= 0) plans.push_back(&L.gdn);
+        const int64_t C = kRowTokens * gm_.ssm_conv_channels, HV = kRowTokens * gm_.ssm_v_heads;
+        backend_ext::RowGdnKeepArgs a;
+        a.plans = plans.data();
+        a.layers = static_cast<int>(plans.size());
+        a.before = d_gdn_state_before_;
+        a.state = d_gdn_state_all_;
+        a.state_stride = static_cast<int64_t>(gdn_state_bytes_ / sizeof(float));
+        a.h = d_gdn_log_;
+        a.raw = a.h + C;
+        a.alpha = a.raw + C;
+        a.beta = a.alpha + HV;
+        a.log_stride = gdn_log_floats();
+        a.kept = kept;
+        a.stream = stream;
+        if (!check_result(ext_.row_gdn_keep(device_, a), "row_gdn_keep")) return false;
+    }
+    for (LayerRuntime& L : layers_) {
+        if (!L.is_qsa) continue;
+        const int64_t keys = L.qsa_slot * gm_.idx_key_dim;
+        if (!copy_dev_to_dev_async(L.qsa_ib.tail, d_index_before_ + keys * gm_.idx_block,
+                                   static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float), "indexer state") ||
+            !append_index(L, d_index_raw_ + keys * kRowTokens, 0, kept))
+            return false;
+    }
+    if (has_ple_) {
+        const backend_ext::RowHistoryKeepArgs a{d_ple_before_, ple_hist_dev_, static_cast<int>(gm_.hc * gm_.n_embd),
+                                                static_cast<int>(ple_history_rows_), window_, kept, stream};
+        if (!check_result(ext_.row_history_keep(device_, a), "row_history_keep")) return false;
+    }
+    window_ = 0;
     return true;
 }
 
@@ -2997,6 +3600,7 @@ bool OldGpuQwen4Runtime::reset() {
         }
     history_tokens_.clear();
     position_ = 0;
+    forget_cells(0);
     return true;
 }
 
@@ -3078,6 +3682,7 @@ int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there)
     }
     for (size_t l = 0; l < experts.size(); ++l)
         experts[l] = static_cast<double>(expert_layers_[l].blob_bytes) * static_cast<double>(gm_.n_expert);
+    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes);
     const auto share = [&](int64_t from, int64_t to, double room) {
         double want = 0.0;
         for (int64_t l = from; l < to; ++l) {
@@ -3105,6 +3710,9 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         return code;
     };
     if (!validate_request()) return fail(2, err_);
+    if (o_.spec_oracle.empty() && !o_.mtp.empty() && o_.spec == 0) o_.spec = kRowTokens;
+    windows_ = o_.spec > 1;
+    if (next != nullptr) next->windows_ = windows_;
     if (!start()) return fail(1, err_);
     if (next != nullptr) {
         if (!next->start()) return fail(1, next->err_);
@@ -3144,11 +3752,12 @@ int OldGpuQwen4Runtime::generate() {
         }
         diag_logits = diag_guard.f;
     }
-    std::vector<float> logits;
-    auto write_diag_logits = [&]() -> bool {
+    std::vector<int64_t> oracle;
+    if (const auto code = program::cli::load_spec_oracle(o_.spec_oracle, oracle)) return *code;
+    std::vector<float> row_logits;
+    auto write_diag_logits = [&](int row) -> bool {
         if (diag_logits == nullptr) return true;
-        if (std::fwrite(logits.data(), sizeof(float), static_cast<size_t>(n_vocab_), diag_logits) !=
-            static_cast<size_t>(n_vocab_)) {
+        if (!logits(row, row_logits) || std::fwrite(row_logits.data(), sizeof(float), row_logits.size(), diag_logits) != row_logits.size()) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: writing --diag-logits failed");
             return false;
         }
@@ -3156,21 +3765,20 @@ int OldGpuQwen4Runtime::generate() {
     };
     for (int64_t p0 = 0; p0 < n_prompt;) {
         const int rows = static_cast<int>(std::min<int64_t>(chunk_rows_, n_prompt - p0));
-        const bool last = (p0 + rows == n_prompt);
         if (!feed(prompt.data() + p0, rows, true)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: prompt chunk at %lld: %s",
                                static_cast<long long>(p0), err_.c_str());
             return 1;
         }
         p0 += rows;
-        if (last) {
-            if (!this->logits(last_rows_ - 1, logits)) {
-                basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
-                return 1;
-            }
-        }
     }
-    if (!write_diag_logits()) return 1;
+    const int prompt_row = last_rows_ - 1;
+    int32_t next = -1;
+    if (!likeliest(prompt_row, next)) {
+        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
+        return 1;
+    }
+    if (!write_diag_logits(prompt_row)) return 1;
     const auto t_prompt = std::chrono::steady_clock::now();
     report_stages("prompt", n_prompt);
     if (next_ != nullptr) next_->report_stages("prompt, second card", n_prompt);
@@ -3183,42 +3791,83 @@ int OldGpuQwen4Runtime::generate() {
     sampling.top_k = o_.top_k;
     sampling.top_p = o_.top_p;
     sampling.seed = o_.seed;
-    const auto sample = [&](int32_t& token) {
+    const auto sample = [&](int row, int32_t& token) {
+        if (sampling.greedy) return likeliest(row, token);
         sampling.counter = produced.size();
-        return sample_host(logits.data(), static_cast<int>(n_vocab_), sampling, {}, token, err_);
+        return logits(row, row_logits) && model::sample_host(row_logits.data(), static_cast<int>(n_vocab_), sampling, {}, token, err_);
     };
-    int32_t next = -1;
-    if (!sample(next)) {
+    if (!sample(prompt_row, next)) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
         return 1;
     }
     produced.push_back(next);
+    int64_t windows = 0, drafts = 0, drafts_kept = 0;
+    spec::DraftPolicy policy(kRowTokens, 0.03, !o_.reproducible);
+    int32_t ids[kRowTokens] = {};
+    float chance[kRowTokens] = {};
+    int made = 0;   // drafts for the next window
+    const auto need = [&](int j, int n) { return policy.may_verify(chance, j - 1, n); };
+    const auto draft_ahead = [&]() {
+        const int64_t room = std::min(o_.max_new - static_cast<int64_t>(produced.size()), o_.max_context - position_) - 1;
+        if (draft(static_cast<int32_t>(produced.back()), static_cast<int>(std::min<int64_t>(window_rows() - 1, room)), need, ids, chance, made)) return true;
+        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: draft: %s", err_.c_str());
+        return false;
+    };
+    const bool drafting = this->drafts() && oracle.empty() && window_rows() > 1;
     bool stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
 
+    if (drafting && !stop && !draft_ahead()) return 1;
     while (!stop && static_cast<int64_t>(produced.size()) < o_.max_new) {
+        const auto t_round = std::chrono::steady_clock::now();
         const int64_t pos = position_;
         if (pos >= o_.max_context) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: ran out of context at position %lld",
                                static_cast<long long>(pos));
             return 2;
         }
-        const int32_t tok = static_cast<int32_t>(produced.back());
-        if (!feed(&tok, 1, false)) {
+        // the last token, then drafts of those after it
+        int32_t window[kRowTokens] = {static_cast<int32_t>(produced.back())};
+        const bool drafted = made > 0;
+        int rows = drafted ? policy.window(chance, made) : 1;
+        if (!oracle.empty())
+            rows = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>({window_rows(), o_.max_context - pos, o_.max_new - static_cast<int64_t>(produced.size()),
+                                                                            static_cast<int64_t>(oracle.size() - produced.size()) + 1})));
+        for (int r = 1; r < rows; ++r) {
+            window[r] = oracle.empty() ? ids[r - 1] : static_cast<int32_t>(oracle[produced.size() + static_cast<size_t>(r) - 1]);
+            if (o_.spec_corrupt > 0 && (drafts + r) % o_.spec_corrupt == 0) window[r] = static_cast<int32_t>((window[r] + 1) % n_vocab_);
+        }
+        if (!feed(window, rows, false)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: decode at %lld: %s",
                                static_cast<long long>(pos), err_.c_str());
             return 1;
         }
-        if (!this->logits(last_rows_ - 1, logits)) {
-            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
+        int kept = 0;
+        do {
+            if (!write_diag_logits(kept)) return 1;
+            if (!sample(kept, next)) {
+                basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
+                return 1;
+            }
+            produced.push_back(next);
+            stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
+            ++kept;
+        } while (!stop && kept < rows && window[kept] == next);
+        if (!keep(pos + kept)) {
+            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: dropping drafts: %s", err_.c_str());
             return 1;
         }
-        if (!write_diag_logits()) return 1;
-        if (!sample(next)) {
-            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
-            return 1;
-        }
-        produced.push_back(next);
-        stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
+        ++windows;
+        drafts += rows - 1;
+        drafts_kept += kept - 1;
+        if (!drafting) continue;
+        float stated[kRowTokens];
+        std::copy(std::begin(chance), std::end(chance), stated);
+        made = 0;
+        const bool again = !stop && policy.draft_next();
+        if (again && !draft_ahead()) return 1;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_round).count();
+        policy.observe_round(drafted, again, rows, kept, ms);
+        policy.observe_window(stated, rows, kept - 1, ms);
     }
     const auto t_end = std::chrono::steady_clock::now();
     report_stages("decode", static_cast<int64_t>(produced.size()) - 1);
@@ -3226,6 +3875,9 @@ int OldGpuQwen4Runtime::generate() {
     const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
     const auto ran = expert_counts();
+    if (windows_)
+        basalt::log::info("basalt generate", "drafts: %lld windows, %lld of %lld drafts kept", static_cast<long long>(windows),
+                          static_cast<long long>(drafts_kept), static_cast<long long>(drafts));
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, decode_ms, prefill_ms, ttft_ms);
     basalt::log::info("basalt generate",
                       "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "

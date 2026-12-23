@@ -164,6 +164,11 @@ the same with any list. Exactly sampled output keeps the model's distribution, b
 drafts decide which draws are made. Under `--relaxed-drafting` the list changes which drafts can be kept, so no
 equivalence holds.
 
+On the GPUs the old-GPU runtime serves, the draft layer is a pack of its own:
+`convert.py --gguf QWEN4.gguf --mtp-only --compat-bf16 --draft-vocab IDS --out MTP.basalt` writes it from a GGUF that holds the
+next-n block, and `--mtp MTP.basalt` loads it. Windows hold up to 4 tokens, the draft head adds the context's own tokens to its
+list, and the output is that of plain decode.
+
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
 configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's
 `--kv-resident` setting. The ring also holds the cells written ahead of the current token and, with per-slot stores,

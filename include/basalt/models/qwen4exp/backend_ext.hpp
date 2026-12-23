@@ -91,6 +91,9 @@ enum class OpBit : uint32_t {
     RowProducts = 1u << 16,
     RowHcOpen = 1u << 17,
     RowGdn = 1u << 18,
+    RowGdnKeep = 1u << 19,
+    RowHistoryKeep = 1u << 20,
+    RowBest = 1u << 21,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -101,7 +104,8 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
-    op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn);
+    op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -731,20 +735,24 @@ struct RoutedSumArgs {
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// One token: the steps of a layer in few launches.  Every result has the bits of the ops above run on one row.
+// One to kRowTokens tokens: the steps of a layer in few launches.  Every result has the bits of the ops above.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// What a product's sums s[r] = w[r] . x become.
+inline constexpr int kRowTokens = 4;
+
+/// What a product's sums s[r] = w[r] . x become, for each token.
 enum class RowPost : uint8_t {
     Plain,       ///< out[r] = s[r]
     ScaledSilu,  ///< out[r] = silu(s[r] * scale)
-    GdnConv,     ///< out[r] = silu(conv of channel r's history and s[r]); aux = taps F32 [rows][4], state = history [rows][3]
+    GdnConv,     ///< out[r] = silu(conv of channel r's history and s[r]); aux = taps F32 [rows][4], state = history [rows][3],
+                 ///< which the tokens advance in order
     ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
 };
 
-/// One matrix over one row.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// One matrix over the activations of `tokens` tokens; its weights are read once.  Token k reads x + token[k] * x_stride
+/// (SwiGlu: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
 struct RowProduct {
     const void* data = nullptr;   ///< device weight rows
     backend::QuantFormat fmt = backend::QuantFormat::Unknown;
@@ -755,20 +763,27 @@ struct RowProduct {
     float* out = nullptr;
     RowPost post = RowPost::Plain;
     float scale = 1.0f;
-    bool as_bf16 = false;         ///< HcPlan::as_bf16
     const float* aux = nullptr;
     float* state = nullptr;
+    float* state_out = nullptr;   ///< GdnConv: where the advanced history goes (null: in place)
+    float* raw = nullptr;         ///< GdnConv: also s, laid out as out (optional)
+    int tokens = 1;
+    int x_stride = 0;    ///< in floats, like the others; a multiple of 4
+    int out_stride = 0;
+    int aux_stride = 0;
+    uint8_t token[kRowTokens] = {0, 1, 2, 3};
+    bool as_bf16 = false;   ///< HcPlan::as_bf16
 };
 
 /// Up to kRowProducts independent products in one launch: none may read what another writes.
-inline constexpr int kRowProducts = 20;
+inline constexpr int kRowProducts = 33;
 struct RowProductsArgs {
     const RowProduct* products = nullptr;   ///< host
     int count = 0;
     backend::Stream stream;
 };
 
-/// The hyper-connection write of the half before and the norm of the read after it:
+/// The hyper-connection write of the half before and the norm of the read after it, for one token:
 ///   R[c,d] += bo[d] * 2 * sigmoid(inj[c] / hc)                          (when inj)
 ///   xn[c,d] = R[c,d] * norm[c,d] * rsqrt(mean_d R[c,d]^2 + eps)         (when xn)
 /// bo is an array, or the routed sum of `slots` plus the gated shared expert:
@@ -793,12 +808,58 @@ struct RowHcOpenArgs {
 
 /// The GDN step between its input and output projections: head norms of q and k, the recurrence, the closing norm and gate.
 struct RowGdnArgs {
-    const float* h = nullptr;       ///< [conv_channels], after the convolution
-    const float* z = nullptr;       ///< [v_heads * state_size]
-    const float* alpha = nullptr;   ///< [v_heads]
-    const float* beta = nullptr;    ///< [v_heads]
+    const float* h = nullptr;       ///< [tokens][conv_channels], after the convolution
+    const float* z = nullptr;       ///< [tokens][v_heads * state_size]
+    const float* alpha = nullptr;   ///< [tokens][v_heads]
+    const float* beta = nullptr;    ///< [tokens][v_heads]
     float* state = nullptr;         ///< GdnArgs::state
-    float* y = nullptr;             ///< [v_heads * state_size]
+    float* y = nullptr;             ///< [tokens][v_heads * state_size]
+    backend::Stream stream;
+    int tokens = 1;
+    float* state_out = nullptr;     ///< where the advanced state goes (null: in place); not the convolution's history
+};
+
+/// Takes the GDN layers of a card back to the first `kept` tokens of a window that ran with state_out: the state and the
+/// history they leave, from the state before the window and the window's log.  Layer l of `layers` is at l * state_stride
+/// and l * log_stride (floats) from the pointers.
+inline constexpr int kKeepLayers = 64;
+struct RowGdnKeepArgs {
+    const GdnPlan* const* plans = nullptr;   ///< host [layers], of one shape
+    int layers = 0;
+    const float* before = nullptr;   ///< GdnArgs::state before the window
+    float* state = nullptr;          ///< the same after it, out
+    int64_t state_stride = 0;
+    const float* h = nullptr;        ///< the window's RowGdnArgs::h, alpha and beta, and RowProduct::raw
+    const float* raw = nullptr;
+    const float* alpha = nullptr;
+    const float* beta = nullptr;
+    int64_t log_stride = 0;
+    int kept = 0;                    ///< 1..kRowTokens
+    backend::Stream stream;
+};
+
+/// The same for a history of `depth` >= `tokens` values a channel, newest last: the window appended `tokens`, `kept` stay.
+struct RowHistoryKeepArgs {
+    const float* before = nullptr;   ///< [channels][depth] before the window
+    float* history = nullptr;        ///< [channels][depth] after it, in/out
+    int channels = 0;
+    int depth = 0;
+    int tokens = 0;
+    int kept = 0;
+    backend::Stream stream;
+};
+
+/// The highest value of each of a few rows and its first index: best[r] = {value, index}, the index -1 when the row holds a
+/// value that is not finite.
+struct RowBest {
+    float value = 0.0f;
+    int32_t index = -1;
+};
+struct RowBestArgs {
+    const float* x = nullptr;        ///< [rows][cols]
+    RowBest* best = nullptr;         ///< device [rows]
+    int rows = 0;
+    int cols = 0;
     backend::Stream stream;
 };
 
@@ -842,8 +903,11 @@ struct Ops {
     backend::Result (*prompt_experts)(backend::Device& device, const RoutedExpertsPlan& plan,
                                       const PromptExpertsArgs& args) = nullptr;
     backend::Result (*row_products)(backend::Device& device, const RowProductsArgs& args) = nullptr;
-    backend::Result (*row_hc_open)(backend::Device& device, const RowHcOpenArgs& args) = nullptr;
+    backend::Result (*row_hc_open)(backend::Device& device, const RowHcOpenArgs* tokens, int count) = nullptr;
     backend::Result (*row_gdn)(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args) = nullptr;
+    backend::Result (*row_gdn_keep)(backend::Device& device, const RowGdnKeepArgs& args) = nullptr;
+    backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
+    backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
