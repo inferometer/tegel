@@ -7,12 +7,12 @@
 
 #include "basalt/backend/ext.hpp"
 
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/pascal/ext_pascal.hpp"
 #include "backend/arch/turing/ext_turing.hpp"
 #include "backend/arch/volta/ext_volta.hpp"
-#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/turing/ext_turing.hpp"
 #endif
@@ -58,10 +58,10 @@ float dot(const float* a, const float* b, int n) {
 }  // namespace
 
 basalt::backend::Result register_extensions() {
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY) || defined(BASALT_INFERRUM_PROFILE_MODERN)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY) || defined(BASALT_TEGEL_PROFILE_MODERN)
     constexpr std::size_t n = sizeof(kEntries) / sizeof(kEntries[0]);
     backend::Result first;
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     const backend::Result r_amp = backend::arch::ampere::register_extension_table(kEntries, n);
     const backend::Result r_vol = backend::arch::volta::register_extension_table(kEntries, n);
     const backend::Result r_tur = backend::arch::turing::register_extension_table(kEntries, n);

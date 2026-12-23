@@ -69,8 +69,8 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
     int ccx = 0, ccy = 0;
     if (!gdn_peer_supported(dev1, &ccx, &ccy)) {
         if (ccx > 0) {
-            // INFERRUM-BEGIN: old-GPU profiles allow mixed-arch GDN split; refusal names the profile's targets
-#if defined(BASALT_INFERRUM_OLDGPU)
+            // TEGEL-BEGIN: old-GPU profiles allow mixed-arch GDN split; refusal names the profile's targets
+#if defined(BASALT_TEGEL_OLDGPU)
             const std::string reason = basalt::core::cuda_cc_unsupported_reason(ccx, ccy);
             basalt::log::info("basalt verify", "GDN mixer split: off (CUDA%d is sm_%d%d; %s)", dev1, ccx, ccy,
                               reason.c_str());
@@ -78,7 +78,7 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
             basalt::log::info("basalt verify", "GDN mixer split: off (CUDA%d is sm_%d%d, GDN kernels run on %s only)",
                               dev1, ccx, ccy, basalt::core::cuda_cc_name().c_str());
 #endif
-            // INFERRUM-END
+            // TEGEL-END
         }
         return false;
     }

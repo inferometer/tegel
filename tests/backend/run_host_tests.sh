@@ -10,7 +10,7 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cxx="${CXX:-/usr/bin/g++}"
-build_dir="${BACKEND_TEST_BUILD_DIR:-/tmp/opencode/inferrum-backend-tests}"
+build_dir="${BACKEND_TEST_BUILD_DIR:-/tmp/opencode/tegel-backend-tests}"
 mkdir -p "${build_dir}"
 
 common_sources=(
@@ -46,7 +46,7 @@ for test in registry caps plan ext drafter cpu_expert; do
   "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"
   "${bin}" "$@"
 done
-# ZHA host test (layout/formula/restriction/reference checks; CUDA kernels tested by inferrum_zha_gpu_test)
+# ZHA host test (layout/formula/restriction/reference checks; CUDA kernels tested by tegel_zha_gpu_test)
 "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${repo_dir}/tests/backend/zha_test.cpp" \
   "${common_objs[@]}" -o "${build_dir}/backend_zha_test"
 "${build_dir}/backend_zha_test" "$@"

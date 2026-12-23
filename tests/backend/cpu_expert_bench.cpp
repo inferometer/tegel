@@ -11,7 +11,7 @@
 //   g++ -std=c++20 -O2 -I include -I src -mavx2 -mfma -mf16c -mno-avx512f -c src/backend/common/cpu_expert_avx2.cpp -o avx2.o
 //   g++ -std=c++20 -O2 -I include -I src tests/backend/cpu_expert_bench.cpp engine.o avx2.o -pthread -o cpu_expert_bench
 // Usage:
-//   ./cpu_expert_bench --model /mnt/models/inferrum-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.basalt
+//   ./cpu_expert_bench --model /mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.basalt
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/model_format.hpp"
 #include "backend/common/cpu_expert_run.hpp"

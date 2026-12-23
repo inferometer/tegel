@@ -1,10 +1,10 @@
 // src/model/multi_gpu.cpp - see include/basalt/model/multi_gpu.hpp.
 #include "basalt/model/multi_gpu.hpp"
 
-// INFERRUM-BEGIN: backend attachment and mixed-arch helpers
+// TEGEL-BEGIN: backend attachment and mixed-arch helpers
 #include "basalt/backend/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
-// INFERRUM-END
+// TEGEL-END
 
 #include <algorithm>
 #include <cmath>
@@ -292,7 +292,7 @@ std::string gpu_start_line(const GpuCards& c) {
     return line + " (" + sh.from + ")";
 }
 
-// INFERRUM-BEGIN: backend attachment and mixed-arch capability helpers
+// TEGEL-BEGIN: backend attachment and mixed-arch capability helpers
 bool attach_backend_devices(GpuCards& c, const std::vector<backend::Device*>& devices) {
     if (c.cards.size() != devices.size()) return false;
     for (size_t i = 0; i < devices.size(); ++i) c.cards[i].backend_device = devices[i];
@@ -343,7 +343,7 @@ bool cards_have_mixed_backends(const GpuCards& c) {
     }
     return differs;
 }
-// INFERRUM-END
+// TEGEL-END
 
 std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& parts) {
     std::string line;

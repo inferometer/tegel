@@ -14,7 +14,7 @@
 //   * include/basalt/models/qwen4exp/kernels/{ngram,rope}.hpp (host n-gram hash + float64 rope table).
 #include "basalt/models/qwen4exp/oldgpu_runtime.hpp"
 
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
@@ -2292,7 +2292,7 @@ int run_oldgpu_runtime(Options& o, const core::ModelFile& model_file, const core
 
 }  // namespace basalt::models::qwen4exp::oldgpu
 
-#else  // !BASALT_INFERRUM_OLDGPU
+#else  // !BASALT_TEGEL_OLDGPU
 
 #include "basalt/log.hpp"
 
@@ -2308,4 +2308,4 @@ int run_oldgpu_runtime(Options&, const core::ModelFile&, const core::ModelGeomet
 
 }  // namespace basalt::models::qwen4exp::oldgpu
 
-#endif  // BASALT_INFERRUM_OLDGPU
+#endif  // BASALT_TEGEL_OLDGPU

@@ -70,7 +70,7 @@ bool MtpDrafter::capture_cond(int T, int steps) {
 #if CUDART_VERSION >= 13000
         ok = cudaGraphAddNode(&node, top, &prev, nullptr, 1, &np) == cudaSuccess;
 #else
-        // INFERRUM: CUDA 12.x cudaGraphAddNode has no dependencyData parameter.
+        // TEGEL: CUDA 12.x cudaGraphAddNode has no dependencyData parameter.
         ok = cudaGraphAddNode(&node, top, &prev, 1, &np) == cudaSuccess;
 #endif
         if (!ok) break;

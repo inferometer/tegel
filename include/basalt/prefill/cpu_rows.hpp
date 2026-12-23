@@ -47,12 +47,12 @@ inline cudaError_t copy_cpu_inputs(float* host, const float* x, size_t width, co
 #if CUDART_VERSION >= 13000
     return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), runs, &attr, &first, 1, stream);
 #else
-    // INFERRUM-BEGIN: CUDA 12.9 batch API (non-const sources, trailing failIdx before the stream)
+    // TEGEL-BEGIN: CUDA 12.9 batch API (non-const sources, trailing failIdx before the stream)
     std::vector<void*> src_mut(runs);
     for (size_t i = 0; i < runs; ++i) src_mut[i] = const_cast<void*>(src[i]);
     size_t failed = 0;
     return cudaMemcpyBatchAsync(dst.data(), src_mut.data(), bytes.data(), runs, &attr, &first, 1, &failed, stream);
-    // INFERRUM-END
+    // TEGEL-END
 #endif
 }
 

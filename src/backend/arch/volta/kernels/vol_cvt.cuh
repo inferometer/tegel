@@ -8,7 +8,7 @@
 // avoided and accumulations stay FP32. `__nanosleep` exists on sm_70+; vol_sleep_hint() exposes it guarded for any
 // future spin loop (the generic kernels have none and never execute it).
 //
-// Adapted from the Inferrum Ampere backend's kernels/cvt_ampere.cuh (T4, fork-owned), itself derived from:
+// Adapted from the Tegel Ampere backend's kernels/cvt_ampere.cuh (T4, fork-owned), itself derived from:
 //   * 2TimesMeta/basalt-sm86-port patches/basalt-sm86-upstream-main.patch (MIT):
 //       narrow_bf16.cuh  exact software E4M3->bf16 and bf16x2 multiply fallback;
 //       fp4_cvt.cuh      software E2M1 magnitude table and E4M3 conversion fallback.

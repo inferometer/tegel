@@ -19,26 +19,26 @@ target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
-# INFERRUM-BEGIN: Qwen4 old-GPU portable extension kernels compiled for every profile arch (not the sm80/86
+# TEGEL-BEGIN: Qwen4 old-GPU portable extension kernels compiled for every profile arch (not the sm80/86
 # upstream subset); linked into model_qwen4exp so every executable that links the model gets the ops table.
-if(BASALT_INFERRUM_OLDGPU)
+if(BASALT_TEGEL_OLDGPU)
   add_library(model_qwen4exp_oldgpu_ext STATIC src/models/qwen4exp/backend_ext_kernels.cu
     src/models/qwen4exp/backend_ext_qsa.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
-    INFERRUM_KEEP_PROFILE_ARCHS TRUE)
+    TEGEL_KEEP_PROFILE_ARCHS TRUE)
   target_include_directories(model_qwen4exp_oldgpu_ext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings ${_gpu_runtime_target})
 endif()
-# INFERRUM-END
+# TEGEL-END
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
-  # INFERRUM-BEGIN: old-GPU Qwen4 extension table + host capability/format/memory planner
+  # TEGEL-BEGIN: old-GPU Qwen4 extension table + host capability/format/memory planner
   src/models/qwen4exp/backend_ext.cpp src/models/qwen4exp/oldgpu_plan.cpp
   src/models/qwen4exp/oldgpu_runtime.cpp
-  # INFERRUM-END
+  # TEGEL-END
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
@@ -89,12 +89,12 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
-# INFERRUM-BEGIN: qwen4exp old-GPU extension registration/planner links the old-GPU backend registries
-if(BASALT_INFERRUM_OLDGPU)
+# TEGEL-BEGIN: qwen4exp old-GPU extension registration/planner links the old-GPU backend registries
+if(BASALT_TEGEL_OLDGPU)
   target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext)
-  inferrum_link_backends(model_qwen4exp)
+  tegel_link_backends(model_qwen4exp)
 endif()
-# INFERRUM-END
+# TEGEL-END
 find_program(_qwen4exp_cuobjdump NAMES cuobjdump
   HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
 if(_qwen4exp_cuobjdump)
@@ -202,7 +202,7 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend)
   target_link_libraries(qwen4exp_oldgpu_plan_test PRIVATE basalt_backend_common warnings)
-  if(BASALT_INFERRUM_OLDGPU)
+  if(BASALT_TEGEL_OLDGPU)
     target_link_libraries(qwen4exp_oldgpu_plan_test PRIVATE model_qwen4exp_oldgpu_ext)
   endif()
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_plan_test)
@@ -214,7 +214,7 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_backend_ext_host_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_backend_ext_host_test PRIVATE basalt_backend_common warnings)
-  if(BASALT_INFERRUM_OLDGPU)
+  if(BASALT_TEGEL_OLDGPU)
     target_link_libraries(qwen4exp_backend_ext_host_test PRIVATE model_qwen4exp_oldgpu_ext)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_host_test)
   endif()
@@ -521,27 +521,27 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
-# INFERRUM-BEGIN: T5 dense stage-op adapter links backend common + per-arch backend libs (resolve_weight/prepare/registries)
-inferrum_link_backends(dense)
-# INFERRUM-END
+# TEGEL-BEGIN: T5 dense stage-op adapter links backend common + per-arch backend libs (resolve_weight/prepare/registries)
+tegel_link_backends(dense)
+# TEGEL-END
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp
-  # INFERRUM-BEGIN: qwen35 dense extension v1 (registration + host reference + portable CUDA kernels) (T5)
+  # TEGEL-BEGIN: qwen35 dense extension v1 (registration + host reference + portable CUDA kernels) (T5)
   src/models/qwen35/backend_ext.cpp src/models/qwen35/backend_ext_kernels.cu
-  # INFERRUM-END
+  # TEGEL-END
 )
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
-# INFERRUM-BEGIN: the qwen35 dense extension kernels are the T5 runtime path for qwen35 and must carry cubins for
+# TEGEL-BEGIN: the qwen35 dense extension kernels are the T5 runtime path for qwen35 and must carry cubins for
 # every old-GPU profile arch (sm_60..86), not the upstream sm80/86 subset used by other model CUDA targets.
-set_target_properties(model_qwen35 PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
-if(BASALT_INFERRUM_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+set_target_properties(model_qwen35 PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
+if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
-# INFERRUM-END
+# TEGEL-END
 if(BUILD_TESTING)
-  # INFERRUM-BEGIN: host-only dense backend plan/extension/dispatch-fallback tests (T5); old-GPU profiles only
+  # TEGEL-BEGIN: host-only dense backend plan/extension/dispatch-fallback tests (T5); old-GPU profiles only
   # because the test links the profile's arch backend libraries and exercises their extension registries.
-  if(BASALT_INFERRUM_OLDGPU)
+  if(BASALT_TEGEL_OLDGPU)
   add_executable(dense_backend_plan_test tests/dense/backend_plan_test.cpp tests/dense/qwen35_host_parity_test.cpp
     src/models/qwen35/backend_ext.cpp src/models/qwen35/backend_ext_kernels.cu)
   target_include_directories(dense_backend_plan_test PRIVATE
@@ -550,16 +550,16 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend)
   target_link_libraries(dense_backend_plan_test PRIVATE warnings ${_gpu_runtime_target})
-  # INFERRUM-BEGIN: this test compiles backend_ext_kernels.cu; keep the full profile arch list for it too.
-  set_target_properties(dense_backend_plan_test PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
-  if(BASALT_INFERRUM_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+  # TEGEL-BEGIN: this test compiles backend_ext_kernels.cu; keep the full profile arch list for it too.
+  set_target_properties(dense_backend_plan_test PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
+  if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
     set_target_properties(dense_backend_plan_test PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   endif()
-  # INFERRUM-END
+  # TEGEL-END
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS dense_backend_plan_test)
   basalt_cpu_test(NAME dense_backend_plan_test COMMAND dense_backend_plan_test)
-  endif()  # BASALT_INFERRUM_OLDGPU
-  # INFERRUM-END
+  endif()  # BASALT_TEGEL_OLDGPU
+  # TEGEL-END
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
   add_executable(qwen35_checkpoint_round_trip tests/models/qwen35/checkpoint_round_trip.cpp)

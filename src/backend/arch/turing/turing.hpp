@@ -1,4 +1,4 @@
-// src/backend/arch/turing/turing.hpp - internal contract of the Inferrum Turing (sm_75) backend.
+// src/backend/arch/turing/turing.hpp - internal contract of the Tegel Turing (sm_75) backend.
 //
 // Fork-owned. Everything here is private to src/backend/arch/turing/*; models interact only through the T0 backend
 // API (include/basalt/backend/**). No CUDA headers are included here so host-side callbacks and host tests can include

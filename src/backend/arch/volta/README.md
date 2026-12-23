@@ -1,6 +1,6 @@
 # Volta backend (`cuda-volta`, sm_70 / sm_72)
 
-Fork-owned Inferrum backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
+Fork-owned Tegel backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
 coverage + generic correctness fallbacks. There is no local Volta hardware on the kengamine box; this backend is
 verified by source compile, host tests and `cuobjdump` coverage only (no GPU execution). Ampere/Turing/Pascal have
 their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported targets (D1/D3) and refused by
@@ -214,16 +214,16 @@ basalt::backend::arch::volta::register_extension_table(kMyModelExt, 1);
 ## Donor attribution / licenses
 
 All borrowed code is MIT and adapted in place with attribution in file headers:
-- Basalt/Inferrum upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
+- Basalt/Tegel upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
   `include/basalt/models/qwen4exp/kernels/gdn.hpp` GDN equations/state layout.
 - llama.cpp / ggml (`3cf03257f2`, MIT, Copyright 2023-2026 The ggml authors) block layouts via
   `src/kernels/cpu/ggml/ggml_quants.c` (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_*`).
 - `2TimesMeta/basalt-sm86-port` `patches/basalt-sm86-upstream-main.patch` (MIT): software E2M1/E4M3/BF16 converters
   (`vol_cvt.cuh`), sm120a-only target stubbing/`*_supported` gating concepts (`capabilities.cpp`), non-cluster
   GDN/attention fallback concepts.
-- `dunkman/Basalt-Ampere` commit `ccb4bc08f` (MIT): matching Ampere conversion guards (copied through the Inferrum
+- `dunkman/Basalt-Ampere` commit `ccb4bc08f` (MIT): matching Ampere conversion guards (copied through the Tegel
   Ampere T4 backend and reduced to software-only paths here).
-- Inferrum T4 Ampere backend (`src/backend/arch/ampere/**`) and T7 Pascal backend
+- Tegel T4 Ampere backend (`src/backend/arch/ampere/**`) and T7 Pascal backend
   (`src/backend/arch/pascal/**`), both fork-owned: generic kernel/op/quant-math structure reused as the starting
   pattern for Volta; the sm86 tensor-core branch is removed and the dp4a warp GEMV/GEMM is used for Q8_0/I8.
 - `chris83-dev/lapilli-v100` (`include/basalt/kernels/volta_compat.cuh`, `volta_smem.hpp`, `volta_card.hpp`,

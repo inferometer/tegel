@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// INFERRUM-BEGIN: portable fallbacks for sm_60 (no __dp4a) and pre-sm_70 (no __nanosleep)
+// TEGEL-BEGIN: portable fallbacks for sm_60 (no __dp4a) and pre-sm_70 (no __nanosleep)
 namespace basalt::kernels::detail {
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
@@ -38,4 +38,4 @@ __device__ __forceinline__ void spin_pause() {
     __nanosleep(100);
 #endif
 }
-// INFERRUM-END
+// TEGEL-END

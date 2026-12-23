@@ -8,7 +8,7 @@ namespace basalt::models::qwen4exp::backend_ext::cuda {
 
 /// The model-owned portable CUDA op table (Phase 1 + QSA Phase 2: all 14 ops).  Defined in
 /// backend_ext_kernels.cu (Phase 1 ops) and backend_ext_qsa.cu (QSA entries via the functions below), compiled
-/// only for old-GPU profiles (INFERRUM_KEEP_PROFILE_ARCHS TRUE).
+/// only for old-GPU profiles (TEGEL_KEEP_PROFILE_ARCHS TRUE).
 const Ops& phase1_ops();
 
 // QSA op entry points implemented in backend_ext_qsa.cu.

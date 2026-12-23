@@ -4,9 +4,9 @@
 #include "serve.hpp"
 
 #include "basalt/log.hpp"
-// INFERRUM-BEGIN: old-GPU profile build code (0 in legacy/modern; 120/121 upstream)
+// TEGEL-BEGIN: old-GPU profile build code (0 in legacy/modern; 120/121 upstream)
 #include "basalt/core/cuda_cc.hpp"
-// INFERRUM-END
+// TEGEL-END
 #include "basalt/platform/cublas_library.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
@@ -76,9 +76,9 @@ MachineReport machine_report() {
     r.findings.back().id = "driver";
     for (const GpuCard& c : visible_gpus(r.cards_known))
         r.cards.push_back({c.smi, c.name, c.cc_major, c.cc_minor, (unsigned long long) (c.vram >> 20)});
-    // INFERRUM-BEGIN: pass kCudaCC (0 in old-GPU profiles, BASALT_CUDA_CC upstream) instead of the undefined old-GPU macro
+    // TEGEL-BEGIN: pass kCudaCC (0 in old-GPU profiles, BASALT_CUDA_CC upstream) instead of the undefined old-GPU macro
     r.findings.push_back(check_gpus(r.cards, r.cards_known, basalt::core::kCudaCC));
-    // INFERRUM-END
+    // TEGEL-END
     r.findings.back().id = "gpu";
     r.findings.push_back(check_cublas());
     r.findings.back().id = "cublas";

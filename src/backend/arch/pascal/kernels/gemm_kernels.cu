@@ -12,7 +12,7 @@
 //      integer sum with four scalar byte products. It is the GEMV/GEMM fallback for int8 weights on both cards
 //      (sm_61: SupportLevel::Native Q8_0/I8; sm_60: SupportLevel::Decode).
 //
-// Attribution: structure adapted from the Inferrum Ampere backend's kernels/gemm_kernels.cu (T4, fork-owned), whose
+// Attribution: structure adapted from the Tegel Ampere backend's kernels/gemm_kernels.cu (T4, fork-owned), whose
 // generic warp-dot path itself follows the Basalt/ggml block decoders and 2TimesMeta/basalt-sm86-port's sm86
 // fallback concepts (MIT). The sm86 `mma.sync.aligned.m16n8k32` branch is removed (no tensor cores on Pascal) and
 // replaced by the dp4a warp path described above; the dp4a instruction itself is the sm_61+ `__dp4a` intrinsic

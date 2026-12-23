@@ -1,5 +1,5 @@
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles: the SDSA indexer/attention kernels use Blackwell block-scaled FP8 MMA; refusing stubs
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles: the SDSA indexer/attention kernels use Blackwell block-scaled FP8 MMA; refusing stubs
 #include "basalt/models/mistral5/kernels.hpp"
 #include <stdexcept>
 namespace basalt::models::mistral5 {
@@ -1020,4 +1020,4 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
 
 }  // namespace basalt::models::mistral5
 
-#endif  // BASALT_INFERRUM_OLDGPU
+#endif  // BASALT_TEGEL_OLDGPU

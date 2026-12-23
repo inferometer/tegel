@@ -149,7 +149,7 @@ sections. `tools/convert/test_convert_mistral5.py` covers a synthetic four-block
 
 The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` + `model.cpp`); on a
 Blackwell sm_120/sm_121 card it loads and runs as the existing Mistral 5 pack does. On an old-GPU profile
-(`BASALT_INFERRUM_OLDGPU`, sm_60..86), the model cannot currently run past loading/staging: `sdsa.cu` compiles
+(`BASALT_TEGEL_OLDGPU`, sm_60..86), the model cannot currently run past loading/staging: `sdsa.cu` compiles
 refusing stubs for every sparse-attention/indexer entry point (`kv_store`, `idx_prepare`, `idx_panels`,
 `idx_panel_scores`, `idx_scores`, `idx_topk`, `sdsa_attend*`) because the implementation uses sm_120a FP8
 block-scaled MMA; `ops.cu` compiles the mbarrier/TMA `gdp_scan_prompt` kernel only for upstream profiles and its
