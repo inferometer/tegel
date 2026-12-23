@@ -13,6 +13,7 @@ ap.add_argument("--pack", required=True); ap.add_argument("--ref", required=True
 ap.add_argument("--smoke", action="store_true"); ap.add_argument("--top", type=int, default=256)
 ap.add_argument("--engine", default=str(Path(__file__).resolve().parents[2] / "bin" / "basalt"), help="the basalt binary (default: bin/basalt in the repo)"); ap.add_argument("--gpu", default="0")
 ap.add_argument("--max-context", type=int, default=5120); ap.add_argument("--ppl-t", type=int, default=16); ap.add_argument("--limit", type=int)
+ap.add_argument("--prompt", action="store_true", help="score the rows as a prompt read computes them, not as decode windows")
 a = ap.parse_args()
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
     if not os.path.isfile(path): ap.error(f"{what} {path}: no such file")
@@ -36,7 +37,7 @@ for n, c in enumerate(convs):
         open(os.path.join(a.out, f"conv_{c:04d}.txt"), "wb").write(b""); used.append(c); continue
     first_pos = nz[0]
     ids = ",".join(map(str, toks[c0:c1].tolist()))
-    eng.stdin.write(f"GEN 1 score={first_pos} score_top={a.top} ppl_t={a.ppl_t} {ids}\n"); eng.stdin.flush()
+    eng.stdin.write(f"GEN 1 score={first_pos} score_top={a.top} ppl_t={a.ppl_t}{" score_prompt=1" if a.prompt else ""} {ids}\n"); eng.stdin.flush()
     for line in eng.stdout:
         if line.startswith("ERR"): sys.exit(f"conv {c}: {line.strip()}")
         if line.startswith("DONE"): break

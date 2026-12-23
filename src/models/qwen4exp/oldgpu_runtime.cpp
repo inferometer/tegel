@@ -134,7 +134,6 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
     }
     std::vector<double> ex(static_cast<size_t>(n_expert));
     std::vector<float> p(static_cast<size_t>(n_expert));
-    std::vector<uint8_t> taken(static_cast<size_t>(n_expert));
     for (int r = row0; r < row0 + rows; ++r) {
         const float* l = logits + static_cast<size_t>(r) * static_cast<size_t>(n_expert);
         float mx = -INFINITY;
@@ -150,34 +149,27 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
         for (int e = 0; e < n_expert; ++e) sum += ex[static_cast<size_t>(e)];
         const float inv = static_cast<float>(1.0 / sum);
         for (int e = 0; e < n_expert; ++e) p[static_cast<size_t>(e)] = static_cast<float>(ex[static_cast<size_t>(e)] * static_cast<double>(inv));
-        std::fill(taken.begin(), taken.end(), 0);
-        for (int i = 0; i < top_k; ++i) {
-            float bv = -INFINITY;
-            int bi = n_expert;
-            for (int e = 0; e < n_expert; ++e) {
-                if (taken[static_cast<size_t>(e)]) continue;
-                if (p[static_cast<size_t>(e)] > bv) {
-                    bv = p[static_cast<size_t>(e)];
-                    bi = e;
+        // the top_k largest in order, the lowest expert first among equals: only a value above the last one kept goes in
+        float* w = weights.data() + static_cast<size_t>(r) * static_cast<size_t>(top_k);
+        int32_t* id = ids.data() + static_cast<size_t>(r) * static_cast<size_t>(top_k);
+        constexpr int kSpan = 16;
+        int kept = 0;
+        for (int from = 0; from < n_expert; from += kSpan) {
+            const int to = std::min(from + kSpan, n_expert);
+            float high = -INFINITY;
+            for (int e = from; e < to; ++e) high = p[static_cast<size_t>(e)] > high ? p[static_cast<size_t>(e)] : high;
+            if (kept == top_k && !(high > w[top_k - 1])) continue;
+            for (int e = from; e < to; ++e) {
+                const float v = p[static_cast<size_t>(e)];
+                if (kept == top_k && !(v > w[top_k - 1])) continue;
+                int at = kept < top_k ? kept++ : top_k - 1;
+                for (; at > 0 && v > w[at - 1]; --at) {
+                    w[at] = w[at - 1];
+                    id[at] = id[at - 1];
                 }
+                w[at] = v;
+                id[at] = e;
             }
-            if (bi >= n_expert) {
-                for (int e = 0; e < n_expert; ++e) {
-                    if (!taken[static_cast<size_t>(e)]) {
-                        bi = e;
-                        bv = 0.0f;
-                        break;
-                    }
-                }
-            }
-            if (bi >= n_expert) {
-                err = "router: fewer than top_k candidates";
-                return false;
-            }
-            const size_t at = static_cast<size_t>(r) * static_cast<size_t>(top_k) + static_cast<size_t>(i);
-            ids[at] = bi;
-            weights[at] = bv;
-            taken[static_cast<size_t>(bi)] = 1;
         }
         if (renorm) {
             double s = 0.0;
@@ -300,7 +292,7 @@ bool row_bytes_for_format(QuantFormat fmt, int64_t cols, int64_t& row_bytes, std
 }
 
 // The complete old-GPU Qwen4 runtime for one single-slot session.
-class OldGpuQwen4Runtime final : public Conversation {
+class OldGpuQwen4Runtime final : public model::Conversation {
 public:
     OldGpuQwen4Runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, const Card& card)
@@ -326,7 +318,6 @@ public:
     int run(std::unique_ptr<OldGpuQwen4Runtime> next);
 
     // Conversation
-    int device() const override { return dev_index_; }
     int64_t vocab() const override { return n_vocab_; }
     int64_t max_context() const override { return o_.max_context; }
     int64_t position() const override { return position_; }
@@ -334,7 +325,7 @@ public:
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
-    bool logits(std::vector<float>& out) override;
+    bool logits(int row, std::vector<float>& out) override;
     void set_history(const int32_t* tokens, int64_t n) override { history_tokens_.assign(tokens, tokens + n); }
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { position_ = position; }
@@ -442,6 +433,7 @@ private:
     static constexpr int kCopyHelpers = 3;
     core::CopyCrew crew_;
     cudaStream_t up_stream_ = nullptr;
+    cudaEvent_t routed_at_ = nullptr;    // a layer's router logits are on the host
     cudaEvent_t chunk_sent_ = nullptr;   // the chunk's rows are on the card: they go before the first layer's experts
     cudaEvent_t up_done_[kStreamParts] = {}, use_done_[kStreamParts] = {};
     int64_t ahead_layer_ = -1;                      // whose experts read_ahead sent
@@ -655,7 +647,7 @@ private:
     bool row_products(const backend_ext::RowProduct* p, int n, const char* what);
     static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out,
                                            backend_ext::RowPost post = backend_ext::RowPost::Plain);
-    bool compute_logits_last(int rows, std::vector<float>& logits);
+    bool compute_logits(int row, std::vector<float>& logits);
     bool gather_ple_rows(const std::vector<int32_t>& seq, int rows, int64_t pos0);
     bool fill_and_upload_chunk_meta(int rows, int64_t pos0);
 };
@@ -667,8 +659,10 @@ void OldGpuQwen4Runtime::cleanup() {
     if (prompt_products_) (void) ext_.prompt_products(device_, {});
     prompt_products_ = false;
     if (stream_ != nullptr) {
-        if (chunk_sent_ != nullptr) (void) cudaEventDestroy(chunk_sent_);
-        chunk_sent_ = nullptr;
+        for (cudaEvent_t* e : {&chunk_sent_, &routed_at_}) {
+            if (*e != nullptr) (void) cudaEventDestroy(*e);
+            *e = nullptr;
+        }
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
         (void) cudaStreamSynchronize(stream_);
@@ -1842,6 +1836,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     }
     cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
     if (made == cudaSuccess) made = cudaEventCreateWithFlags(&chunk_sent_, cudaEventDisableTiming);
+    if (made == cudaSuccess) made = cudaEventCreateWithFlags(&routed_at_, cudaEventDisableTiming);
     for (int h = 0; h < kStreamParts; ++h) {
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&use_done_[h], cudaEventDisableTiming);
@@ -2186,12 +2181,15 @@ bool OldGpuQwen4Runtime::settle() {
     return false;
 }
 
-bool OldGpuQwen4Runtime::logits(std::vector<float>& out) {
-    if (next_ == nullptr) return compute_logits_last(last_rows_, out);
+bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
+    if (next_ == nullptr) {
+        const core::OnDevice on(dev_index_);
+        return compute_logits(row, out);
+    }
     if (!settle()) return false;
     const core::OnDevice on(next_->dev_index_);
     next_->stage_t0_ = std::chrono::steady_clock::now();
-    if (next_->compute_logits_last(next_->last_rows_, out)) return true;
+    if (next_->compute_logits(row, out)) return true;
     err_ = next_->err_;
     return false;
 }
@@ -2835,17 +2833,11 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     if ((cpu_rows && !copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
                                      "mixed D2H")) ||
         !copy_d2h_async(h_router_logits_, d_router_logits_,
-                        static_cast<size_t>(rows) * static_cast<size_t>(n_expert) * sizeof(float), "router logits D2H") ||
-        !sync_stream("router"))
+                        static_cast<size_t>(rows) * static_cast<size_t>(n_expert) * sizeof(float), "router logits D2H"))
         return false;
-
-    std::vector<int32_t> ids;
-    std::vector<float> weights;
-    if (!router_topk_host(h_router_logits_, rows, static_cast<int>(n_expert), top_k, gm_.norm_topk, ids, weights,
-                          err_))
-        return false;
-
+    cudaError_t e = cudaEventRecord(routed_at_, stream_);
     if (!mark(kStageRouter)) return false;
+    // the card has the shared expert to run while the host routes
     for (int64_t r0 = 0; r0 < rows; r0 += piece_rows_) {
         backend_ext::SharedExpertGatedArgs sa;
         sa.x = d_mixed_ + r0 * N;
@@ -2856,6 +2848,17 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         if (!check_result(ext_.shared_expert_gated(device_, L.shared, sa), "shared_expert_gated")) return false;
     }
     if (!mark(kStageShared)) return false;
+    if (e == cudaSuccess) e = cudaEventSynchronize(routed_at_);
+    if (e != cudaSuccess) {
+        err_ = std::string("router logits: ") + cuda_text(e);
+        return false;
+    }
+
+    std::vector<int32_t> ids;
+    std::vector<float> weights;
+    if (!router_topk_host(h_router_logits_, rows, static_cast<int>(n_expert), top_k, gm_.norm_topk, ids, weights,
+                          err_))
+        return false;
 
     // The card runs the experts it holds and, when enough rows share the others, those too; the CPU runs the rest at
     // the same time.
@@ -2932,14 +2935,14 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     return true;
 }
 
-bool OldGpuQwen4Runtime::compute_logits_last(int rows, std::vector<float>& logits) {
-    if (rows <= 0) {
-        err_ = "internal: no rows for head";
+bool OldGpuQwen4Runtime::compute_logits(int row, std::vector<float>& logits) {
+    if (row < 0 || row >= last_rows_) {
+        err_ = "internal: no such row for the head";
         return false;
     }
     const int64_t D = gm_.hc * gm_.n_embd;
-    float* Rlast = d_R_ + static_cast<size_t>(rows - 1) * static_cast<size_t>(D);
-    if (!row_hc_read(Rlast, out_hc_, d_head_mixed_, nullptr) ||
+    float* R = d_R_ + static_cast<size_t>(row) * static_cast<size_t>(D);
+    if (!row_hc_read(R, out_hc_, d_head_mixed_, nullptr) ||
         !row_products({product(head_plan_.weight, d_head_mixed_, d_logits_)}, "head"))
         return false;
     if (!copy_d2h_sync(h_logits_, d_logits_, static_cast<size_t>(n_vocab_) * sizeof(float), "head logits D2H"))
@@ -2984,6 +2987,7 @@ bool OldGpuQwen4Runtime::reset() {
             return false;
         }
     }
+    const core::OnDevice on(dev_index_);
     core::RunningState s;
     running_state(s);
     for (const core::DeviceRegion& r : s.regions)
@@ -2997,6 +3001,7 @@ bool OldGpuQwen4Runtime::reset() {
 }
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
+    const core::OnDevice on(dev_index_);
     if (n <= kCpuRows && !settle()) return false;
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
@@ -3159,7 +3164,7 @@ int OldGpuQwen4Runtime::generate() {
         }
         p0 += rows;
         if (last) {
-            if (!this->logits(logits)) {
+            if (!this->logits(last_rows_ - 1, logits)) {
                 basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
                 return 1;
             }
@@ -3203,7 +3208,7 @@ int OldGpuQwen4Runtime::generate() {
                                static_cast<long long>(pos), err_.c_str());
             return 1;
         }
-        if (!this->logits(logits)) {
+        if (!this->logits(last_rows_ - 1, logits)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
             return 1;
         }

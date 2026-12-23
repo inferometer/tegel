@@ -38,6 +38,7 @@ struct CpuExpertPlan {
     int64_t down_expert_stride = 0;
     bool gated = true;
     uint32_t flags = 0;
+    float relu2_cap = 0.0f;   ///< ungated ReLU2: max(cap tanh(x / cap), 0)^2 (0: no cap)
 };
 
 struct CpuExpertArgs {

@@ -1,0 +1,58 @@
+// src/backend/common/mx_gemm.hpp - matrix products over MXFP8, BF16 and MXFP4 rows for cards without FP8 tensor cores.
+//
+// Every product is out[r] = x[r] * W^T, W [n_out][n_in] in packed rows, all device memory, and a pure enqueue on the
+// stream. A row's result does not depend on how many rows share the call or on its place among them. The functions
+// return false with `err` on a refused launch.
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace basalt::backend::mx {
+
+/// An MXFP8 block: 4 power-of-two scales (UE8M0), one per 32 values, then 128 E4M3 codes.
+constexpr int kMxfp8Values = 128, kMxfp8Bytes = 132;
+/// An MXFP4 block: a power-of-two scale (UE8M0), then 32 E2M1 codes, the first 16 in the low nibbles.
+constexpr int kMxfp4Values = 32, kMxfp4Bytes = 17;
+constexpr int64_t mxfp8_row_bytes(int64_t n_in) { return n_in / kMxfp8Values * kMxfp8Bytes; }
+constexpr int64_t mxfp4_row_bytes(int64_t n_in) { return n_in / kMxfp4Values * kMxfp4Bytes; }
+
+struct Mxfp8 {
+    const uint8_t* w = nullptr;
+    int n_out = 0, n_in = 0;   ///< n_in a multiple of 128
+    int top = 0;               ///< the largest scale's biased exponent (mxfp8_top)
+};
+/// Finds `m.top` from the rows in host memory. False when the scales span more than the tensor-core path holds exactly.
+bool mxfp8_top(const uint8_t* host, Mxfp8& m);
+
+/// FP32 products, a few rows: x [rows][n_in], out [rows][n_out].
+bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, std::string& err);
+/// Many rows on the FP16 tensor cores (FP32 products on a card without them): the weights exact, x rounded to FP16 in
+/// `scratch` (rows * n_in uint16).
+bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err);
+
+/// FP32 products with a BF16 matrix.
+bool bf16_rows(cudaStream_t s, const uint16_t* w, int n_out, int n_in, const float* x, float* out, int rows,
+               std::string& err);
+
+/// One row of a routed expert's product.
+struct Item {
+    const uint8_t* blob;
+    int32_t row;   ///< the row it reads
+    int32_t dst;   ///< the row it writes
+};
+/// Items in runs that share a blob: runs8 runs of 8, then runs4 of 4, runs2 of 2, and single items.
+struct Runs {
+    int n8 = 0, n4 = 0, n2 = 0, n1 = 0;
+    int items() const { return 8 * n8 + 4 * n4 + 2 * n2 + n1; }
+};
+/// The routed experts, up then down, in the arithmetic of expert_math.hpp (the host's experts give the same bits):
+///   h[i] = relu2_capped(up_i x[items[i].row]);  out[items[i].dst] = down_i h[i].
+/// A blob is up [n_ff][n_in] then down [n_in][n_ff], MXFP4 rows. h holds items * n_ff floats.
+bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,
+                   float* h, float* out, std::string& err);
+
+}  // namespace basalt::backend::mx

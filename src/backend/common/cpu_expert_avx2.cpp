@@ -121,6 +121,7 @@ struct NibbleFloats {
 constexpr NibbleFloats kIq4Nl({-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113});
 constexpr NibbleFloats kQ4Signed({-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7});
 constexpr NibbleFloats kQ2Pairs({-1, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0});
+constexpr NibbleFloats kMxfp4Doubled({0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12});
 constexpr NibbleFloats kQ4Unsigned({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
 
 /// The floats of 32 nibble codes, one per byte in the order the unpacks below undo: four elements at a time,
@@ -230,6 +231,20 @@ struct Q4_0Dec {
     static inline void group(const Tables&, const Block& k, const uint8_t* blk, int, Group& g) {
         nibble_floats(nibble_codes(blk + 2), kQ4Signed, g);
         scale_group(k.d, g);
+    }
+};
+
+struct MXFP4Dec {
+    static constexpr int kElems = 32, kBytes = 17;
+    /// Half the block's power of two: the table holds the codes' values doubled.
+    struct Block {
+        __m256 half;
+        Block(const Tables&, const uint8_t* blk)
+            : half(_mm256_set1_ps(std::bit_cast<float>(blk[0] < 2 ? 0x00200000u << blk[0] : (blk[0] - 1u) << 23))) {}
+    };
+    static inline void group(const Tables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        nibble_floats(nibble_codes(blk + 1), kMxfp4Doubled, g);
+        scale_group(k.half, g);
     }
 };
 
@@ -449,18 +464,34 @@ bool rows_impl(const uint8_t* w, int64_t row_bytes, int cols, const float* const
     return true;
 }
 
+/// exp(y) = scale * (1 + slope * r).
+inline void exp_parts(__m256 y, __m256& slope, __m256& r, __m256& scale) {
+    using namespace expert_math;
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(y, _mm256_set1_ps(kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    r = _mm256_fmadd_ps(n, _mm256_set1_ps(-kLn2Hi), y);
+    r = _mm256_fmadd_ps(n, _mm256_set1_ps(-kLn2Lo), r);
+    slope = _mm256_set1_ps(kExpC[0]);
+    for (int i = 1; i < 7; ++i) slope = _mm256_fmadd_ps(slope, r, _mm256_set1_ps(kExpC[i]));
+    scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23));
+}
+
 inline __m256 silu_ps(__m256 x) {
     using namespace expert_math;
-    __m256 y = _mm256_xor_ps(x, _mm256_set1_ps(-0.0f));
+    __m256 y = _mm256_xor_ps(x, _mm256_set1_ps(-0.0f)), slope, r, scale;
     y = _mm256_min_ps(_mm256_max_ps(y, _mm256_set1_ps(kExpLo)), _mm256_set1_ps(kExpHi));
-    const __m256 n = _mm256_round_ps(_mm256_mul_ps(y, _mm256_set1_ps(kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-kLn2Hi), y);
-    r = _mm256_fmadd_ps(n, _mm256_set1_ps(-kLn2Lo), r);
-    __m256 p = _mm256_set1_ps(kExpC[0]);
-    for (int i = 1; i < 7; ++i) p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kExpC[i]));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-    const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
-    return _mm256_div_ps(x, _mm256_fmadd_ps(p, _mm256_castsi256_ps(e), _mm256_set1_ps(1.0f)));
+    exp_parts(y, slope, r, scale);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    return _mm256_div_ps(x, _mm256_fmadd_ps(_mm256_fmadd_ps(slope, r, one), scale, one));
+}
+
+inline __m256 relu2_capped_ps(__m256 x, __m256 cap) {
+    const __m256 on = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GT_OQ);
+    __m256 y = _mm256_mul_ps(_mm256_set1_ps(2.0f), _mm256_div_ps(x, cap)), slope, r, scale;
+    y = _mm256_min_ps(_mm256_and_ps(y, on), _mm256_set1_ps(expert_math::kTanhHi));
+    exp_parts(y, slope, r, scale);
+    const __m256 m = _mm256_fmadd_ps(_mm256_mul_ps(slope, r), scale, _mm256_sub_ps(scale, _mm256_set1_ps(1.0f)));
+    const __m256 v = _mm256_mul_ps(cap, _mm256_div_ps(m, _mm256_add_ps(m, _mm256_set1_ps(2.0f))));
+    return _mm256_and_ps(_mm256_mul_ps(v, v), on);
 }
 
 }  // namespace
@@ -469,6 +500,7 @@ bool cpu_expert_rows_avx2(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, 
                           int nt, float* const* out, int rows) {
     switch (fmt) {
         case QuantFormat::Q4_0: return rows_impl<Q4_0Dec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::MXFP4: return rows_impl<MXFP4Dec>(w, row_bytes, cols, act, nt, out, rows);
         case QuantFormat::Q8_0: return rows_impl<Q8_0Dec>(w, row_bytes, cols, act, nt, out, rows);
         case QuantFormat::Q2_0: return rows_impl<Q2_0Dec>(w, row_bytes, cols, act, nt, out, rows);
         case QuantFormat::Q4_K: return rows_impl<Q4_KDec>(w, row_bytes, cols, act, nt, out, rows);
@@ -495,6 +527,17 @@ void cpu_expert_swiglu_avx2(const float* g, const float* u, float* out, int n) {
     std::memcpy(out + i, a, static_cast<size_t>(n - i) * sizeof(float));
 }
 
+void cpu_expert_relu2_capped_avx2(float* x, float cap, int n) {
+    const __m256 c = _mm256_set1_ps(cap);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(x + i, relu2_capped_ps(_mm256_loadu_ps(x + i), c));
+    if (i == n) return;
+    alignas(32) float a[8] = {};
+    std::memcpy(a, x + i, static_cast<size_t>(n - i) * sizeof(float));
+    _mm256_store_ps(a, relu2_capped_ps(_mm256_load_ps(a), c));
+    std::memcpy(x + i, a, static_cast<size_t>(n - i) * sizeof(float));
+}
+
 }  // namespace basalt::backend::common
 
 #else
@@ -505,6 +548,7 @@ bool cpu_expert_rows_avx2(QuantFormat, const uint8_t*, int64_t, int, const float
     return false;
 }
 void cpu_expert_swiglu_avx2(const float*, const float*, float*, int) {}
+void cpu_expert_relu2_capped_avx2(float*, float, int) {}
 
 }  // namespace basalt::backend::common
 
