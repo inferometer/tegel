@@ -282,7 +282,8 @@ bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool promp
         return false;
     gdp_conv_prep(proj_, width, b.gdp_conv, conv, rows, d, conv_, nullptr, ab_, abw, b.gdp_a_log, b.gdp_dt_bias, stream_);
     gdp_conv_commit(proj_, width, 0, conv, 1, rows, d, stream_);
-    gdp_scan(conv_, ab_, abw, state, state, rows, d, mix_, stream_);
+    if (prompt) prompt_scan(conv_, ab_, abw, state, rows, d, mix_, stream_);
+    else gdp_scan(conv_, ab_, abw, state, state, rows, d, mix_, stream_);
     gdp_gate_norm(mix_, proj_ + cc, width, b.gdp_norm, g_.rms_eps, rows, d, conv_, codes_, GdpCodes::Q8_1, stream_);
     return dense(b.gdp_out, conv_, out, rows, prompt, err);
 }
@@ -309,7 +310,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
             idx_topk(scores_, keys, pos + r, n, g_.top_k, keys, sel_, top_scratch_, stream_);
         }
         attend(proj_ + static_cast<size_t>(r) * static_cast<size_t>(width), width, pos + r, sel_, n, g_.top_k, scale, c, keys, attend_scratch_,
-               mix_ + static_cast<size_t>(r) * static_cast<size_t>(q), stream_);
+               mix_ + static_cast<size_t>(r) * static_cast<size_t>(q), prompt, stream_);
         r += n;
     }
     return dense(b.attn_out, mix_, out, rows, prompt, err);

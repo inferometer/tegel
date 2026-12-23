@@ -1,6 +1,8 @@
 // src/models/mistral5/oldgpu/kernels.cu - see kernels.hpp.
 #include "models/mistral5/oldgpu/kernels.hpp"
 
+#include "models/mistral5/oldgpu/attend_part.hpp"
+
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -13,7 +15,7 @@ namespace {
 
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr int kHeads = kSdsaMaxHeads, kIdxHeads = 4;
-constexpr int kChunk = 256;   ///< keys a block takes
+constexpr int kChunk = kAttendKeys;   ///< keys a block takes
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -167,17 +169,11 @@ __global__ void idx_scores_kernel(const float* __restrict__ qf, const float* __r
 
 // ---- attention --------------------------------------------------------------------------------------------------------
 
-/// One chunk's softmax state: per head the largest score, the sum of exp(score - largest) and the values' sum.
-struct Part {
-    float m[kHeads], l[kHeads];
-    float o[kHeads][kSdsaHeadDim];
-};
-
 __device__ __forceinline__ int64_t key_at(const int32_t* sel, int64_t i) { return sel ? sel[i] : i; }
 
 __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                               const int32_t* __restrict__ sel, int top_k, float scale, const uint16_t* __restrict__ kv,
-                              int chunks, Part* __restrict__ parts) {
+                              int chunks, AttendPart* __restrict__ parts) {
     __shared__ float4 sq[kHeads][kSdsaHeadDim / 4];
     __shared__ __align__(16) float p[kChunk][kHeads];
     __shared__ int32_t at[kChunk];
@@ -257,20 +253,20 @@ __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const i
             o[4 * g + 3] = fmaf(w.w, v, o[4 * g + 3]);
         }
     }
-    Part& out = parts[r * chunks + blockIdx.x];
+    AttendPart& out = parts[r * chunks + blockIdx.x];
     if (t < kHeads) out.m[t] = sm[t], out.l[t] = sl[t];
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) out.o[h][t] = o[h];
 }
 
 /// A block a (head, row): the chunks' states in order.
-__global__ void merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks, const Part* __restrict__ parts,
+__global__ void merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks, const AttendPart* __restrict__ parts,
                              float* __restrict__ out) {
     const int h = blockIdx.x, t = threadIdx.x;
     const size_t r = blockIdx.y;
     const int64_t n = min(static_cast<int64_t>(pos[r]) + 1, static_cast<int64_t>(top_k));
     const int used = static_cast<int>((n + kChunk - 1) / kChunk);
-    const Part* p = parts + r * chunks;
+    const AttendPart* p = parts + r * chunks;
     float top = -INFINITY, l = 0.0f, o = 0.0f;
     for (int c = 0; c < used; ++c) top = fmaxf(top, p[c].m[h]);
     for (int c = 0; c < used; ++c) {
@@ -408,15 +404,17 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     check("idx_scores");
 }
 
-size_t attend_scratch_bytes(int rows, int64_t keys) { return static_cast<size_t>(rows) * chunks_of(keys) * sizeof(Part); }
+size_t attend_scratch_bytes(int rows, int64_t keys) { return static_cast<size_t>(rows) * chunks_of(keys) * sizeof(AttendPart); }
 
 void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
-            const Cache& c, int64_t keys, void* scratch, float* out, void* stream) {
+            const Cache& c, int64_t keys, void* scratch, float* out, bool prompt, void* stream) {
     if (rows <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const int chunks = chunks_of(std::min<int64_t>(keys, top_k));
-    Part* parts = static_cast<Part*>(scratch);
-    attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
+    AttendPart* parts = static_cast<AttendPart*>(scratch);
+    static const bool cores = has_prompt_attend();
+    if (prompt && cores) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
+    else attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
     merge_kernel<<<dim3(kHeads, rows), kThreads, 0, s>>>(pos, top_k, chunks, parts, out);
     check("attend");
 }

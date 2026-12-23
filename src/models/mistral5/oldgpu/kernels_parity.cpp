@@ -322,7 +322,7 @@ void sparse_attention() {
     Dev<uint8_t> scr(oldgpu::attend_scratch_bytes(rows, top_k));
     Dev<float> out(static_cast<size_t>(rows) * heads * dim), out1(static_cast<size_t>(heads) * dim);
     const float scale = 0.0625f;
-    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, nullptr);
+    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, false, nullptr);
     std::vector<double> att(out.n);
     for (int r = 0; r < rows; ++r) {
         const int nk = std::min(pos[r] + 1, top_k);
@@ -345,8 +345,44 @@ void sparse_attention() {
     const std::vector<float> batch = out.host();
     const double e = row_error(batch, att, dim);
     expect(e < 2e-3, "attention error " + num(e));   // the FP16 cache rows
-    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, nullptr);
+    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, false, nullptr);
     expect(same(out1.host(), 0, batch, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "attention: a row alone has the same bits");
+    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, true, nullptr);
+    const std::vector<float> prompt = out.host();
+    const double p = row_error(prompt, std::vector<double>(batch.begin(), batch.end()), dim);
+    expect(p < 1e-5, "a prompt's attention against the FP32 one: " + num(p));
+    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, true, nullptr);
+    expect(same(out1.host(), 0, prompt, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "a prompt's attention: a row alone has the same bits");
+}
+
+/// The prompt's recurrence against gdp_scan, both in FP32, and against itself in two calls.
+void recurrence() {
+    GdpShape g;
+    g.heads = 6, g.n = 3;
+    const int rows = 300, cut = 171, ld = g.heads * (1 + g.n), width = g.out_cols();
+    std::vector<float> conv = normal(static_cast<size_t>(rows) * g.conv_cols()), ab = normal(static_cast<size_t>(rows) * ld);
+    const std::vector<float> state = normal(static_cast<size_t>(g.heads) * kGdpV * kGdpK, 0.1f);
+    for (int r = 0; r < rows; ++r) {
+        float* row = &conv[static_cast<size_t>(r) * g.conv_cols()];
+        for (int i = 0; i < g.heads * (1 + g.n); ++i) {   // q and k have unit length
+            double q = 0;
+            for (int c = 0; c < kGdpK; ++c) q += row[i * kGdpK + c] * row[i * kGdpK + c];
+            for (int c = 0; c < kGdpK; ++c) row[i * kGdpK + c] /= static_cast<float>(std::sqrt(q));
+        }
+        for (int i = 0; i < ld; ++i) {
+            float& x = ab[static_cast<size_t>(r) * ld + i];
+            x = i < g.heads ? 1.0f - 0.05f * std::fabs(x) : 2.0f / (1.0f + std::exp(-x));
+        }
+    }
+    Dev<float> dc(conv), da(ab), s0(state), s1(state), s2(state), o0(static_cast<size_t>(rows) * width), o1(o0.n), o2(o0.n);
+    gdp_scan(dc.p, da.p, ld, s0.p, s0.p, rows, g, o0.p, nullptr);
+    oldgpu::prompt_scan(dc.p, da.p, ld, s1.p, rows, g, o1.p, nullptr);
+    oldgpu::prompt_scan(dc.p, da.p, ld, s2.p, cut, g, o2.p, nullptr);
+    oldgpu::prompt_scan(dc.p + static_cast<size_t>(cut) * g.conv_cols(), da.p + static_cast<size_t>(cut) * ld, ld, s2.p, rows - cut, g, o2.p + static_cast<size_t>(cut) * width, nullptr);
+    const std::vector<float> a = o0.host(), b = o1.host(), sa = s0.host(), sb = s1.host();
+    const double e = row_error(b, std::vector<double>(a.begin(), a.end()), width), es = row_error(sb, std::vector<double>(sa.begin(), sa.end()), kGdpK);
+    expect(e < 1e-5 && es < 1e-5, "a prompt's recurrence against the FP32 scan: " + num(e) + ", state " + num(es));
+    expect(same(o2.host(), 0, b, 0, b.size()) && same(s2.host(), 0, sb, 0, sb.size()), "a prompt's recurrence in two calls has the same bits");
 }
 
 void expert_sum() {
@@ -432,7 +468,8 @@ int main() {
         dense_products();
         routed_experts();
         sparse_attention();
-        expert_sum();
+        recurrence();
+    expert_sum();
         router_and_layernorm();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));

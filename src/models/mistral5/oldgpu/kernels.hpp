@@ -30,8 +30,12 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 size_t attend_scratch_bytes(int rows, int64_t keys);
 /// Each row's attention over its keys: sel [rows][top_k] when pos[r] >= top_k, else 0..pos[r]. q [rows][16][256] at
 /// `ld_q` floats a row, into out [rows][16][256]. Keys go in fixed chunks, so a row's result is its own.
+/// `prompt`: on the FP16 tensor cores of a card that has them, within 1e-5 of the FP32 products.
 void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
-            const Cache& c, int64_t keys, void* scratch, float* out, void* stream);
+            const Cache& c, int64_t keys, void* scratch, float* out, bool prompt, void* stream);
+/// gdp_scan in place over a prompt's rows, faster and with other FP32 rounding. How the rows divide into calls does not
+/// change a bit.
+void prompt_scan(const float* conv, const float* ab, int64_t ld_ab, float* state, int rows, const GdpShape& s, float* out, void* stream);
 /// The router from its logits [rows][n_expert]: the k experts of largest sigmoid(logit) + bias (the lower index wins a
 /// tie), largest first, and their sigmoids over their sum, times scale. k at most 16, n_expert at most 512.
 void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids,
