@@ -2801,7 +2801,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
         if (b == 0) continue;
         // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
-            const int32_t slot = heat_.take(li, t.experts[k]);
+            const int32_t slot = heat_.take(li, t.experts[k], li);
             if (slot != core::ExpertHeat::kNone &&
                 !copy_dev_to_dev_async(tier_.device_slot(slot), stream_place(part, t.places[k]),
                                        blob_bytes + expert_tail(li), "expert admission"))
