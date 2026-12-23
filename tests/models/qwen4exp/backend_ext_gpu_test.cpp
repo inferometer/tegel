@@ -253,6 +253,28 @@ void test_hc() {
     for (int r = 0; r < rows; ++r) call(r, 1);
     same("hc_read mixed", fetch(dm, mixed.size()), gm);
     same("hc_read inject", fetch(di, io.size()), gi);
+    // a read that takes the write before it along, against the write and then the read
+    const float *bo = dev(randn(static_cast<size_t>(rows * N))), *pending = dev(randn(static_cast<size_t>(rows * hc)));
+    std::vector<float> want[3];
+    for (const bool fold : {false, true}) {
+        put(dR, R);
+        ext::HcReadArgs a;
+        a.R = dR, a.mixed = dm, a.lo = dl, a.rs = dr, a.inject_out = di, a.rows = rows;
+        a.scratch = {scr, sb}, a.stream = bstream();
+        if (fold) {
+            a.apply = true, a.bo_prev = bo, a.inj_prev = pending;
+        } else {
+            ext::HcWriteArgs wa;
+            wa.R = dR, wa.bo = bo, wa.inj = pending, wa.rows = rows, wa.hc = hc, wa.n_embd = N, wa.stream = bstream();
+            run(ops->hc_write(*device, wa), "hc_write");
+        }
+        run(ops->hc_read(*device, p, a), "hc_read after a write");
+        const std::vector<float> got[3] = {fetch(dR, R.size()), fetch(dm, mixed.size()), fetch(di, io.size())};
+        for (int i = 0; i < 3; ++i) {
+            if (!fold) want[i] = got[i];
+            else check(got[i] == want[i], "hc_read with the write folded in keeps the bits");
+        }
+    }
     free_all();
 }
 
@@ -783,8 +805,9 @@ void test_routed_experts() {
     }
 }
 
-/// The error of the products on 8-bit activations: at most `tol` of the output, and not zero, or another path ran.
-void compare_rounded(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double tol) {
+/// The error of the products on 8-bit activations: at most `most` of the output, and at least `least`, or another path ran.
+void compare_rounded(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double least,
+                     double most) {
     double ss = 0.0, ee = 0.0;
     for (size_t i = 0; i < want.size(); ++i) {
         const double e = static_cast<double>(got[i]) - want[i];
@@ -793,8 +816,8 @@ void compare_rounded(const std::string& what, const std::vector<float>& got, con
     }
     const double rel = std::sqrt(ee / std::max(ss, 1e-300));
     std::printf("  %-34s rms error/rms %.3e\n", what.c_str(), rel);
-    check(rel <= tol, what + " is within the activations' rounding");
-    check(rel > 1e-5, what + " ran on 8-bit activations");
+    check(rel <= most, what + " is within the activations' rounding");
+    check(rel >= least, what + " ran on 8-bit activations");
 }
 
 double micros(const std::function<void()>& f, int reps) {
@@ -804,6 +827,42 @@ double micros(const std::function<void()>& f, int reps) {
     for (int i = 0; i < reps; ++i) f();
     cu(cudaStreamSynchronize(stream), "bench");
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+}
+
+/// The hyper-connection read of a long chunk against the same rows in chunks of kFewRows.  Runs with the prompt products
+/// ready.
+void test_prompt_hc() {
+    const int rows = 130, hc = 4, N = 2048, LR = 256, D = hc * N;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
+               inj = mat(QuantFormat::Q8_0, hc, D);
+    float* R = dev(randn(static_cast<size_t>(rows * D)));
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    ext::HcPlan p;
+    p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d;
+    p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+    ext::HcReadArgs a;
+    a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
+    float *mixed = dev_zero<float>(static_cast<size_t>(rows * N)), *lo = dev_zero<float>(static_cast<size_t>(rows * LR)),
+          *rs = dev_zero<float>(static_cast<size_t>(rows * hc)), *io = dev_zero<float>(static_cast<size_t>(rows * hc));
+    const auto read = [&](int step) {
+        for (int r = 0; r < rows; r += step) {
+            a.R = R + r * D, a.mixed = mixed + r * N, a.lo = lo + r * LR, a.rs = rs + r * hc, a.inject_out = io + r * hc;
+            a.rows = std::min(step, rows - r);
+            run(ops->hc_read(*device, p, a), "hc_read of a prompt");
+        }
+        return std::vector<std::vector<float>>{fetch(mixed, static_cast<size_t>(rows * N)), fetch(lo, static_cast<size_t>(rows * LR)),
+                                               fetch(io, static_cast<size_t>(rows * hc))};
+    };
+    const auto want = read(ext::kFewRows);
+    const char* names[] = {"mixed", "lo", "inject"};
+    const auto got = read(rows);
+    for (size_t i = 0; i < 3; ++i) {
+        const std::string what = std::string("prompt hc_read ") + names[i];
+        compare_rounded(what, got[i], want[i], 5e-6, 5e-4);
+        // the worst value too: 1.1e-3 measured, on `mixed`, where the errors of two products meet
+        compare(what, got[i], want[i], 2e-3);
+    }
+    free_all();
 }
 
 void test_prompt_products() {
@@ -834,7 +893,8 @@ void test_prompt_products() {
         run(ops->linear(*device, p, a), "prompt linear");
         const std::string name = std::string("prompt linear ") + backend::quant_format_name(f);
         std::vector<float> all = fetch(a.out, want.size());
-        compare_rounded(name, all, want, 0.01);
+        // Q4_K and Q5_K tiles hold the weights' scales in FP16, which bounds them; the others are at the remainder's rounding
+        compare_rounded(name, all, want, 5e-6, f == QuantFormat::Q4_K || f == QuantFormat::Q5_K ? 1e-3 : 1e-4);
         a.rows = ext::kFewRows + 7;
         run(ops->linear(*device, p, a), "fewer prompt rows");
         all.resize(static_cast<size_t>(a.rows * outs));
@@ -845,6 +905,7 @@ void test_prompt_products() {
         compare(name + " few rows", fetch(a.out, want.size()), want, 2e-5);
         free_all();
     }
+    test_prompt_hc();
     struct Shape {
         QuantFormat gu, down;
         int N, F;
@@ -922,7 +983,7 @@ void test_prompt_products() {
         run(ops->prompt_experts(*device, p, a), "prompt_experts");
         const std::string name = std::string("prompt experts ") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
         const std::vector<float> all = fetch(a.out, want.size());
-        compare_rounded(name, all, want, 0.03);
+        compare_rounded(name, all, want, 1e-3, 0.03);
         for (int e = 0; e < a.n_experts; ++e) {   // each expert in a launch of its own
             ext::PromptExpertsArgs one = a;
             const int from = bounds[static_cast<size_t>(e)], n = bounds[static_cast<size_t>(e) + 1] - from;
