@@ -18,8 +18,8 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
         return Flow::next;
     }
     if (req_score >= 0) {   // the prompt is the stream up to the first scored row; the rest is forced
-        n = (decltype(n)) (req_score + 1);
-        max_new = (decltype(max_new)) (ppl->end() - ppl->first());
+        n = (decltype(n)) (req_score_prompt != 0 ? ppl->end() : req_score + 1);   // a prompt's last row is always decoded
+        max_new = (decltype(max_new)) (ppl->end() - (n - 1));
     }
     req_temperature = 0.0f;
     req_think_temperature = -1.0f;

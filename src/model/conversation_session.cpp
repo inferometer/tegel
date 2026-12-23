@@ -25,17 +25,25 @@ public:
             if (r.stop && r.stop()) break;
             const int n = std::min(c_.feed_rows(), r.n_tokens - at);
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
+            if (r.row_logits && at + n > r.logits_from && !c_.settle()) return {Status::Error, c_.error()};
+            for (int row = std::max(0, r.logits_from - at); r.row_logits && row < n; ++row) {
+                std::vector<float> l;
+                if (!c_.logits(row, l)) return {Status::Error, c_.error()};
+                if (!r.row_logits(at + row, std::move(l))) return {Status::Error, "a prompt row's logits were not taken"};
+            }
             at += n;
             if (r.progress) r.progress(at);
         }
         return c_.settle() ? Result{} : Result{Status::Error, c_.error()};
     }
 
+    bool prefill_row_logits() const override { return true; }
+
     Result decode_window(const DecodeRequest& r) override {
         if (r.n_tokens != 1 || r.drawn_drafts || r.tree_accepted != nullptr)
             return {Status::NotImplemented, "this runtime decodes one token at a time"};
         if (Result s = seek(r.pos, 1); !s.ok()) return s;
-        if (!c_.feed(r.tokens, 1, false) || !c_.logits(logits_)) return {Status::Error, c_.error()};
+        if (!c_.feed(r.tokens, 1, false) || !c_.logits(0, logits_)) return {Status::Error, c_.error()};
         params_ = r.sampling != nullptr ? *r.sampling : greedy();
         history_.clear();
         if (r.history != nullptr) history_.assign(r.history, r.history + r.history_len);

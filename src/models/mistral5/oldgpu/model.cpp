@@ -189,10 +189,10 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     return true;
 }
 
-bool Model::logits(std::vector<float>& out) {
-    if (last_rows_ == 0) return err_ = "no token was fed", false;
+bool Model::logits(int row, std::vector<float>& out) {
+    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
-    return stages_.back()->logits(last_rows_, out.data(), err_);
+    return stages_.back()->logits(row, out.data(), err_);
 }
 
 void Model::running_state(core::RunningState& s) const {

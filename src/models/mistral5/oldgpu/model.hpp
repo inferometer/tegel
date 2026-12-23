@@ -61,7 +61,7 @@ private:
     int feed_rows() const override { return kChunk; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
-    bool logits(std::vector<float>& out) override;
+    bool logits(int row, std::vector<float>& out) override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { pos_ = position; }
     model::ModelSession::ExpertCounts expert_counts() const override;

@@ -40,8 +40,8 @@ public:
     bool drain(std::string& err);
     /// The blocks over `rows` rows from position pos0, moving the state past them.
     bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
-    /// The last row's logits (the last stage).
-    bool logits(int rows, float* host, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage).
+    bool logits(int row, float* host, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }

@@ -381,12 +381,12 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     return false;
 }
 
-bool Stage::logits(int rows, float* host, std::string& err) try {
+bool Stage::logits(int row, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    const size_t last = static_cast<size_t>(rows - 1) * g_.n_embd;
+    const size_t at = static_cast<size_t>(row) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
-    stream_step(streams_ + last * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
+    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
     if (!mx::mxfp8_rows(stream_, head_, xa_, logits_, 1, err) ||
         !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(g_.n_vocab) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err))

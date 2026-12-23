@@ -90,6 +90,11 @@ std::string SessionRequest::rows_needed(int64_t from) const {
 // models without an image-start marker may place adjacent pictures in one contiguous pad run.
 Flow SessionRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
+    if (ppl != nullptr && req_score >= 0 && req_score_prompt != 0 && !rt_.session().prefill_row_logits()) {
+        std::printf("ERR score_prompt: this model's prompt read hands out no logits\n");
+        ppl = nullptr;
+        return Flow::next;
+    }
     if (!geni) return Flow::proceed;
     std::string bad;
     if (n <= 0) bad = "empty prompt";
@@ -297,6 +302,14 @@ Flow SessionRequest::read_to(int64_t to) {
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
         const int64_t base = at;
+        if (ppl != nullptr && req_score >= 0 && req_score_prompt != 0) {
+            if (at == read_from && at > req_score) {
+                std::printf("ERR score_prompt: the scored rows were already read (--prompt-cache 0)\n");
+                return Flow::next;
+            }
+            pr.logits_from = (int) std::max<int64_t>(0, req_score - at);
+            pr.row_logits = [this, base](int row, std::vector<float>&& l) { return ppl->score(base + row, std::move(l), runtime_.err); };
+        }
         pr.progress = [this, base](int k) {
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
             progress_line("PP", base + k);

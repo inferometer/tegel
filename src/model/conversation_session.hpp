@@ -28,8 +28,8 @@ public:
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
     virtual bool settle() = 0;
-    /// The logits after the last token fed.
-    virtual bool logits(std::vector<float>& out) = 0;
+    /// The logits after token `row` of the last feed(), whose work has settled.
+    virtual bool logits(int row, std::vector<float>& out) = 0;
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
