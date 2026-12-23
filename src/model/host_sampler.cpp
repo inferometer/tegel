@@ -1,12 +1,12 @@
-// src/models/qwen4exp/host_sampler.cpp - see host_sampler.hpp.
-#include "models/qwen4exp/host_sampler.hpp"
+// src/model/host_sampler.cpp - see host_sampler.hpp.
+#include "model/host_sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <numeric>
 
-namespace basalt::models::qwen4exp {
+namespace basalt::model {
 
 namespace {
 
@@ -120,4 +120,4 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
     return true;
 }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace basalt::model
