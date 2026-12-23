@@ -42,6 +42,11 @@ std::string driver_version_name() {
 
 Finding check_cublas() {
     const basalt::platform::CublasLibrary& lib = basalt::platform::cublas_library();
+    // INFERRUM-BEGIN: the old-GPU stages bring their own matrix kernels
+#if defined(BASALT_INFERRUM_OLDGPU)
+    if (!lib.loaded) return {false, "cuBLAS is not installed; the old-GPU runtimes do not need it", true};
+#endif
+    // INFERRUM-END
     if (!lib.loaded) return {true, basalt::platform::cublas_missing_line(lib)};
     return {false, "cuBLAS " + std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." +
                        std::to_string(lib.patch) + " (" + (lib.path.empty() ? lib.file : lib.path) + ")"};
