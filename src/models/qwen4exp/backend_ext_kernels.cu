@@ -313,7 +313,7 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
 // ---- Qwen4 GDN ------------------------------------------------------------------------------------------------
 
 constexpr int64_t kMaxConvKernel = 8;
-constexpr int64_t kMaxGdnState = 256;   ///< the recurrence holds 34 rows of it in shared memory
+constexpr int64_t kGdnState = 128;   ///< the state size the recurrence is built for
 
 /// Per channel over the rows in order: h = silu(conv(history, raw)); the history advances.  In place on qkv.
 __global__ void gdn_conv_kernel(MatView conv, float* qkv, float* hist, int64_t rows, int64_t C, int64_t K) {
@@ -363,52 +363,80 @@ struct GdnRecurrenceArgs {
 
 constexpr int kGdnColumns = 32;   ///< state columns of a block
 
-/// One block per 32 state columns of a value head, one thread per column; the rows run in order.  The columns are
-/// independent, so a block holds its own in shared memory for all the rows.
+/// One block per kGdnColumns state columns of a value head, one thread per column; the rows run in order.  A thread keeps
+/// its column in registers for all the rows.  Each row walks the column once: the step that updates an element also adds
+/// it to the row's output sum and to the next row's k . S, so three chains share the latency of one.  The rows ahead are
+/// read early: q and k into a shared ring, v, alpha and beta into registers.
+template <int S>
 __global__ void gdn_recurrence_kernel(GdnRecurrenceArgs a) {
-    extern __shared__ float smem[];
-    const int64_t hh = blockIdx.y;
-    const int c = threadIdx.x;
-    const int j = static_cast<int>(blockIdx.x) * kGdnColumns + c;
-    const int S = static_cast<int>(a.S);
-    const int64_t HK = a.HK, HV = a.HV, kh = hh % HK, step = HV * a.S;
-    float* s_q = smem;
-    float* s_k = smem + S;
-    float* st = smem + 2 * S + c;   // [S][kGdnColumns]
+    __shared__ float4 ring[4][2][S / 4];   // [row % 4][k, q]
+    const int c = threadIdx.x, hh = blockIdx.y, j = static_cast<int>(blockIdx.x) * kGdnColumns + c;
+    const int HV = static_cast<int>(a.HV), step = HV * S, rows = static_cast<int>(a.rows);
+    const int64_t kh = hh % a.HK;
     float* col = a.state + hh * S + j;
-    const bool live = j < S;
-    const float inv_sqrt_s = math::rsqrt_f32(static_cast<float>(S));
-    if (live)
-        for (int r = 0; r < S; ++r) st[r * kGdnColumns] = col[r * step];
-    for (int64_t t = 0; t < a.rows; ++t) {
-        const float* row = a.qkv + t * a.C;
-        for (int r = c; r < S; r += kGdnColumns) {
-            s_q[r] = row[kh * S + r];
-            s_k[r] = row[(HK + kh) * S + r];
+    const float inv_sqrt_s = math::rsqrt_f32(static_cast<float>(a.S));
+    const float dt = a.dt_bias[hh], sa = a.ssm_a[hh];
+    struct Ahead { float k[S / kGdnColumns], q[S / kGdnColumns]; };
+    const auto fetch = [&](int t) {
+        Ahead h;
+        const float* row = a.qkv + min(t, rows - 1) * a.C;
+#pragma unroll
+        for (int i = 0; i < S / kGdnColumns; ++i) h.k[i] = row[(a.HK + kh) * S + c + kGdnColumns * i], h.q[i] = row[kh * S + c + kGdnColumns * i];
+        return h;
+    };
+    const auto keep = [&](int t, const Ahead& h) {
+#pragma unroll
+        for (int i = 0; i < S / kGdnColumns; ++i) {
+            reinterpret_cast<float*>(ring[t & 3][0])[c + kGdnColumns * i] = h.k[i];
+            reinterpret_cast<float*>(ring[t & 3][1])[c + kGdnColumns * i] = h.q[i];
         }
-        __syncthreads();
-        if (live) {
-            const float v = row[(2 * HK + hh) * S + j];
-            const float gate = math::softplus(a.alpha[t * HV + hh] + a.dt_bias[hh]) * a.ssm_a[hh];
-            const float decay = math::exp_f32(gate);
-            const float be = math::sigmoid(a.beta[t * HV + hh]);
-            float sk = 0.0f;
-#pragma unroll 8
-            for (int r = 0; r < S; ++r) sk = fmaf(st[r * kGdnColumns], s_k[r], sk);
-            const float delta = (v - decay * sk) * be;
-            float osum = 0.0f;
-#pragma unroll 8
-            for (int r = 0; r < S; ++r) {
-                const float ns = fmaf(decay, st[r * kGdnColumns], s_k[r] * delta);
-                st[r * kGdnColumns] = ns;
-                osum = fmaf(ns, s_q[r], osum);
-            }
-            a.y[(t * HV + hh) * S + j] = osum * inv_sqrt_s;
+    };
+    struct Row { float v, alpha, beta; };
+    const auto inputs = [&](int t) {
+        t = min(t, rows - 1);
+        return Row{a.qkv[t * a.C + (2 * a.HK + hh) * S + j], a.alpha[t * a.HV + hh], a.beta[t * a.HV + hh]};
+    };
+    float st[S];
+#pragma unroll
+    for (int r = 0; r < S; ++r) st[r] = col[r * step];
+    Row in = inputs(0);
+    {
+        const Ahead h0 = fetch(0), h1 = fetch(1);
+        keep(0, h0), keep(1, h1);
+    }
+    __syncthreads();
+    float sk = 0.0f;
+#pragma unroll
+    for (int r = 0; r < S; r += 4) {
+        const float4 e = ring[0][0][r / 4];
+        sk = fmaf(st[r], e.x, sk), sk = fmaf(st[r + 1], e.y, sk), sk = fmaf(st[r + 2], e.z, sk), sk = fmaf(st[r + 3], e.w, sk);
+    }
+    for (int t = 0; t < rows; ++t) {
+        const Ahead ahead = fetch(t + 2);
+        const Row next = inputs(t + 1);
+        const float decay = math::exp_f32(math::softplus(in.alpha + dt) * sa);
+        const float delta = (in.v - decay * sk) * math::sigmoid(in.beta);
+        const float4 *k = ring[t & 3][0], *q = ring[t & 3][1], *kn = ring[(t + 1) & 3][0];
+        float osum = 0.0f;
+        sk = 0.0f;
+#pragma unroll
+        for (int r = 0; r < S; r += 4) {
+            const float4 kt = k[r / 4], qt = q[r / 4], nt = kn[r / 4];
+            const auto one = [&](int u, float ke, float qe, float ne) {
+                const float ns = fmaf(decay, st[r + u], ke * delta);
+                st[r + u] = ns;
+                osum = fmaf(ns, qe, osum);
+                sk = fmaf(ns, ne, sk);
+            };
+            one(0, kt.x, qt.x, nt.x), one(1, kt.y, qt.y, nt.y), one(2, kt.z, qt.z, nt.z), one(3, kt.w, qt.w, nt.w);
         }
+        a.y[(static_cast<int64_t>(t) * HV + hh) * S + j] = osum * inv_sqrt_s;
+        in = next;
+        keep(t + 2, ahead);
         __syncthreads();
     }
-    if (live)
-        for (int r = 0; r < S; ++r) col[r * step] = st[r * kGdnColumns];
+#pragma unroll
+    for (int r = 0; r < S; ++r) col[r * step] = st[r];
 }
 
 /// y = rms_norm(y head) * norm_w * act(z), one warp per (row, value head).
@@ -431,8 +459,9 @@ __global__ void gdn_close_kernel(float* y, const float* z, const float* norm_w, 
 
 Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (plan.n_embd <= 0 || plan.conv_channels <= 0 || plan.k_heads <= 0 || plan.v_heads <= 0 ||
-        plan.state_size <= 0 || plan.state_size > kMaxGdnState || plan.conv_kernel < 2 || plan.conv_kernel > kMaxConvKernel)
+        plan.conv_kernel < 2 || plan.conv_kernel > kMaxConvKernel)
         return err("gdn: invalid geometry");
+    if (plan.state_size != kGdnState) return refused("gdn: only a state size of 128 is supported");
     if (plan.v_heads % plan.k_heads != 0) return err("gdn: v_heads must be a multiple of k_heads");
     const int64_t S = plan.state_size, HK = plan.k_heads, HV = plan.v_heads;
     const int64_t V = HV * S, C = plan.conv_channels, K = plan.conv_kernel;
@@ -479,8 +508,8 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C, K);
     gdn_qk_norm_kernel<<<norm_blocks, kThreads, 0, stream>>>(qkv_buf, C, S, 2 * HK, rows * 2 * HK, plan.eps);
     GdnRecurrenceArgs ra{qkv_buf, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, rows, C, HK, HV, S};
-    const dim3 grid(static_cast<unsigned>((S + kGdnColumns - 1) / kGdnColumns), static_cast<unsigned>(HV));
-    gdn_recurrence_kernel<<<grid, kGdnColumns, static_cast<size_t>((2 + kGdnColumns) * S) * sizeof(float), stream>>>(ra);
+    const dim3 grid(static_cast<unsigned>(kGdnState / kGdnColumns), static_cast<unsigned>(HV));
+    gdn_recurrence_kernel<kGdnState><<<grid, kGdnColumns, 0, stream>>>(ra);
     gdn_close_kernel<<<close_blocks, kThreads, 0, stream>>>(y_buf, z_buf, plan.norm_w, S, rows * HV, plan.gate_silu,
                                                             plan.eps);
     if (Result r = launch_check("gdn"); !r.ok()) return r;
