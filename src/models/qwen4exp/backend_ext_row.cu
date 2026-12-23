@@ -157,18 +157,37 @@ __global__ void row_hc_open_kernel(RowHcOpenArgs a) {
     float* R = a.R + static_cast<int64_t>(c) * N;
     const float gw = a.inj != nullptr ? 2.0f * math::sigmoid(a.inj[c] / static_cast<float>(a.hc)) : 0.0f;
     const float sg = a.shared != nullptr ? math::sigmoid(a.shared_gate[0]) : 0.0f;
+    constexpr int U = 8, kStep = 256;   // elements of a thread read at once, and their distance
     float part = 0.0f;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) {
-        float v = R[d];
+    for (int d0 = threadIdx.x; d0 < N; d0 += U * kStep) {
+        float v[U], bo[U], in[U];
+        const auto load = [&](float (&to)[U], const float* from) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) to[u] = d0 + u * kStep < N ? from[d0 + u * kStep] : 0.0f;
+        };
+        load(v, R);
         if (a.inj != nullptr) {
-            float bo = 0.0f;
-            if (a.bo != nullptr) bo = a.bo[d];
-            for (int k = 0; k < a.n_slots; ++k) bo = fmaf(a.weights[k], a.slots[k][d], bo);
-            if (a.shared != nullptr) bo = __fadd_rn(bo, __fmul_rn(a.shared[d], sg));
-            v = fmaf(bo, gw, v);
-            R[d] = v;
+#pragma unroll
+            for (int u = 0; u < U; ++u) bo[u] = 0.0f;
+            if (a.bo != nullptr) load(bo, a.bo);
+            for (int k = 0; k < a.n_slots; ++k) {
+                load(in, a.slots[k]);
+#pragma unroll
+                for (int u = 0; u < U; ++u) bo[u] = fmaf(a.weights[k], in[u], bo[u]);
+            }
+            if (a.shared != nullptr) {
+                load(in, a.shared);
+#pragma unroll
+                for (int u = 0; u < U; ++u) bo[u] = __fadd_rn(bo[u], __fmul_rn(in[u], sg));
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                v[u] = fmaf(bo[u], gw, v[u]);
+                if (d0 + u * kStep < N) R[d0 + u * kStep] = v[u];
+            }
         }
-        part = fmaf(v, v, part);
+#pragma unroll
+        for (int u = 0; u < U; ++u) part = fmaf(v[u], v[u], part);
     }
     if (a.xn == nullptr) return;
     const float ss = block_sum_256(part);

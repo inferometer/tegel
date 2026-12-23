@@ -351,6 +351,19 @@ ROW_FN float dot(const uint8_t* w, const float* x, int cols) {
     return a[0] + a[1];
 }
 
+/// Element i of a row, in whole reads.
+template <QuantFormat F>
+ROW_FN float element(const uint8_t* w, int i) {
+    if constexpr (F == QuantFormat::F32) return __uint_as_float(u32(w + 4 * i));
+    else if constexpr (F == QuantFormat::BF16) return __uint_as_float(u16(w + 2 * i) << 16);
+    else if constexpr (F == QuantFormat::F16) return half(u16(w + 2 * i));
+    else {
+        static_assert(F == QuantFormat::Q8_0);
+        const uint8_t* block = w + 34 * (i >> 5);
+        return half(u16(block)) * static_cast<float>(static_cast<int8_t>(block[2 + (i & 31)]));
+    }
+}
+
 /// The same dot product with one lane to a thread, on thread 0 of the warp: for the formats without blocks of their own
 /// and few, long rows, where the lanes' chains and not the memory set the time.
 template <QuantFormat F>
@@ -361,11 +374,11 @@ ROW_FN float dot_lanes(const uint8_t* w, const float* x, int cols) {
     for (; i + kSpan <= cols + 31; i += kSpan) {
         float v[G], y[G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) v[g] = math::load_elem(w, F, i + 32 * g), y[g] = x[i + 32 * g];
+        for (int g = 0; g < G; ++g) v[g] = element<F>(w, i + 32 * g), y[g] = x[i + 32 * g];
 #pragma unroll
         for (int g = 0; g < G; ++g) a = fmaf(v[g], y[g], a);
     }
-    for (; i < cols; i += 32) a = fmaf(math::load_elem(w, F, i), x[i], a);
+    for (; i < cols; i += 32) a = fmaf(element<F>(w, i), x[i], a);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
     return a;
