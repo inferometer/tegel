@@ -890,6 +890,199 @@ void test_prompt_products() {
     }
 }
 
+ext::RowProduct product(const Mat& m, const float* x, float* out, ext::RowPost post = ext::RowPost::Plain) {
+    ext::RowProduct p;
+    p.data = m.d.data;
+    p.fmt = m.h.fmt;
+    p.row_bytes = m.d.row_bytes;
+    p.rows = static_cast<int>(m.d.rows);
+    p.cols = static_cast<int>(m.d.cols);
+    p.x = x;
+    p.out = out;
+    p.post = post;
+    return p;
+}
+
+void products(const std::vector<ext::RowProduct>& p) {
+    run(ops->row_products(*device, {p.data(), static_cast<int>(p.size()), bstream()}), "row_products");
+}
+
+void bits(const std::string& what, const std::vector<float>& got, const std::vector<float>& want) {
+    bool finite = true;
+    for (const float v : want) finite = finite && std::isfinite(v);
+    check(finite && got.size() == want.size() && std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
+          what + " has the batched op's bits");
+}
+
+/// The one-token steps against the batched ops, bit for bit.
+void test_row_products() {
+    const struct { QuantFormat f; int rows, cols; } shapes[] = {
+        {QuantFormat::F32, 70, 2048},     {QuantFormat::F16, 33, 2048},     {QuantFormat::BF16, 256, 8192},
+        {QuantFormat::BF16, 4, 320},      {QuantFormat::Q8_0, 2048, 4096},  {QuantFormat::Q8_0, 1, 2560},
+        {QuantFormat::Q4_K, 2048, 512},   {QuantFormat::Q5_K, 4096, 2048},  {QuantFormat::Q6_K, 8192, 256},
+        {QuantFormat::IQ2_XXS, 1280, 2560}, {QuantFormat::IQ2_XS, 1280, 2560}, {QuantFormat::IQ2_S, 1280, 2560},
+        {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
+        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640}};
+    std::vector<std::unique_ptr<Mat>> ms;
+    std::vector<ext::RowProduct> ps;
+    std::vector<std::vector<float>> want;
+    for (const auto& s : shapes) {
+        ms.push_back(mat(s.f, s.rows, s.cols));
+        const float* x = dev(randn(static_cast<size_t>(s.cols)));
+        float* y = dev_zero<float>(static_cast<size_t>(s.rows));
+        ext::LinearPlan p;
+        p.weight = ms.back()->d;
+        p.in_cols = s.cols;
+        p.out_rows = s.rows;
+        ext::LinearArgs a;
+        a.x = x;
+        a.out = y;
+        a.rows = 1;
+        a.stream = bstream();
+        run(ops->linear(*device, p, a), "linear");
+        want.push_back(fetch(y, static_cast<size_t>(s.rows)));
+        ps.push_back(product(*ms.back(), x, dev_zero<float>(static_cast<size_t>(s.rows))));
+    }
+    products(ps);
+    for (size_t i = 0; i < ps.size(); ++i)
+        bits(std::string("row product ") + backend::quant_format_name(ps[i].fmt), fetch(ps[i].out, want[i].size()), want[i]);
+    ext::RowProduct odd = ps[2];
+    odd.cols = 45;
+    check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses a width that is not whole lanes");
+    free_all();
+}
+
+void test_row_hc() {
+    const int hc = 4, N = 2048, LR = 256, D = hc * N;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::BF16, LR, D),
+               up = mat(QuantFormat::BF16, D, LR), inj = mat(QuantFormat::BF16, hc, D);
+    const std::vector<float> R = randn(static_cast<size_t>(D)), before = randn(hc);
+    const float *bo = dev(randn(N)), *prev = dev(before);
+    ext::HcPlan p;
+    p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d;
+    p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+    const uint64_t sb = ext::hc_scratch_bytes(1, hc, N);
+    float *R0 = dev(R), *R1 = dev(R), *m0 = dev_zero<float>(N), *m1 = dev_zero<float>(N), *i0 = dev_zero<float>(hc),
+          *i1 = dev_zero<float>(hc), *xn = dev_zero<float>(static_cast<size_t>(D)), *lo = dev_zero<float>(LR);
+    ext::HcWriteArgs w;
+    w.R = R0, w.bo = bo, w.inj = prev, w.rows = 1, w.hc = hc, w.n_embd = N, w.stream = bstream();
+    run(ops->hc_write(*device, w), "hc_write");
+    ext::HcReadArgs a;
+    a.R = R0, a.mixed = m0, a.lo = dev_zero<float>(LR), a.rs = dev_zero<float>(hc), a.inject_out = i0, a.rows = 1;
+    a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
+    run(ops->hc_read(*device, p, a), "hc_read");
+
+    ext::RowHcOpenArgs o;
+    o.R = R1, o.bo = bo, o.inj = prev, o.norm = static_cast<const float*>(norm->d.data), o.xn = xn;
+    o.hc = hc, o.n_embd = N, o.eps = p.eps, o.stream = bstream();
+    run(ops->row_hc_open(*device, o), "row_hc_open");
+    auto pd = product(*down, xn, lo, ext::RowPost::ScaledSilu);
+    pd.scale = 1.0f / hc;
+    products({pd, product(*inj, xn, i1)});
+    auto pu = product(*up, lo, m1, ext::RowPost::HcMix);
+    pu.scale = 1.0f / hc, pu.aux = xn;
+    products({pu});
+    bits("row hc residual", fetch(R1, static_cast<size_t>(D)), fetch(R0, static_cast<size_t>(D)));
+    bits("row hc inject", fetch(i1, hc), fetch(i0, hc));
+    bits("row hc mixed", fetch(m1, N), fetch(m0, N));
+    free_all();
+}
+
+void test_row_gdn() {
+    const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4;
+    const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q5_K, V, N), out = mat(QuantFormat::Q8_0, N, V),
+               al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
+    std::vector<float> sa(HV);
+    for (float& f : sa) f = -0.05f - 0.01f * static_cast<float>(rng() % 10);
+    const std::vector<float> st0 = randn(static_cast<size_t>(S * HV * S + C * (K - 1)), 0.1f);
+    ext::GdnPlan p;
+    p.qkv = qkv->d, p.gate = gate->d, p.out = out->d, p.alpha = al->d, p.beta = be->d, p.conv = conv->d;
+    p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(sa);
+    p.n_embd = N, p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = K, p.eps = 1e-6f;
+    const uint64_t sb = ext::gdn_scratch_bytes(1, C, HV, S);
+    float *s0 = dev(st0), *s1 = dev(st0), *y0 = dev_zero<float>(N), *y1 = dev_zero<float>(N), *h = dev_zero<float>(C),
+          *z = dev_zero<float>(V), *a0 = dev_zero<float>(HV), *b0 = dev_zero<float>(HV), *y = dev_zero<float>(V);
+    void* scr = dev_zero<uint8_t>(sb);
+    for (const bool silu : {false, true})
+        for (int t = 0; t < 3; ++t) {
+            p.gate_silu = silu;
+            const float* x = dev(randn(N));
+            ext::GdnArgs a;
+            a.x = x, a.out = y0, a.state = s0, a.rows = 1, a.scratch = {scr, sb}, a.stream = bstream();
+            run(ops->gdn_step(*device, p, a), "gdn_step");
+            auto in = product(*qkv, x, h, ext::RowPost::GdnConv);
+            in.aux = static_cast<const float*>(conv->d.data), in.state = s1 + S * HV * S;
+            products({in, product(*gate, x, z), product(*al, x, a0), product(*be, x, b0)});
+            run(ops->row_gdn(*device, p, {h, z, a0, b0, s1, y, bstream()}), "row_gdn");
+            products({product(*out, y, y1)});
+            bits("row gdn out", fetch(y1, N), fetch(y0, N));
+            bits("row gdn state", fetch(s1, st0.size()), fetch(s0, st0.size()));
+        }
+    free_all();
+}
+
+/// Experts, shared expert, routed sum and write of one token.
+void test_row_moe() {
+    const int N = 2048, F = 512, hc = 4, K = 8;
+    const auto g = mat(QuantFormat::Q8_0, F, N), u = mat(QuantFormat::Q5_K, F, N), d = mat(QuantFormat::Q8_0, N, F),
+               gv = mat(QuantFormat::BF16, 1, N);
+    const float* x = dev(randn(N));
+    ext::SharedExpertGatedPlan sp;
+    sp.gate = g->d, sp.up = u->d, sp.down = d->d, sp.gate_vec = gv->d, sp.n_embd = N, sp.n_ff = F;
+    const uint64_t sb = ext::routed_experts_scratch_bytes(K, F);
+    void* scr = dev_zero<uint8_t>(sb);
+    float *shared = dev_zero<float>(N), *slots = dev_zero<float>(static_cast<size_t>(K * N)), *bo = dev_zero<float>(N);
+    ext::SharedExpertGatedArgs sa;
+    sa.x = x, sa.out = shared, sa.rows = 1, sa.scratch = {scr, sb}, sa.stream = bstream();
+    run(ops->shared_expert_gated(*device, sp, sa), "shared");
+    std::vector<std::unique_ptr<Mat>> gu, dn;
+    std::vector<ext::RowProduct> in, down;
+    const std::vector<float> w = randn(K, 0.3f), R = randn(hc * N), inj = randn(hc);
+    const int64_t gb = math::row_bytes(QuantFormat::IQ4_XS, N) * 2 * F, db = math::row_bytes(QuantFormat::Q4_K, F) * N;
+    std::vector<uint8_t> blobs(static_cast<size_t>((gb + db) * K));
+    std::vector<ext::ExpertItem> items;
+    float *sg = dev_zero<float>(F), *su = dev_zero<float>(F), *sh = dev_zero<float>(F), *go = dev_zero<float>(1),
+          *so = dev_zero<float>(N), *mine = dev_zero<float>(static_cast<size_t>(K * N)), *h = dev_zero<float>(static_cast<size_t>(K * F));
+    for (int k = 0; k < K; ++k) {
+        gu.push_back(mat(QuantFormat::IQ4_XS, 2 * F, N));
+        dn.push_back(mat(QuantFormat::Q4_K, N, F));
+        std::memcpy(blobs.data() + k * (gb + db), gu.back()->raw.data(), static_cast<size_t>(gb));
+        std::memcpy(blobs.data() + k * (gb + db) + gb, dn.back()->raw.data(), static_cast<size_t>(db));
+        in.push_back(product(*gu.back(), x, h + k * F, ext::RowPost::ExpertPair));
+        down.push_back(product(*dn.back(), h + k * F, mine + k * N));
+    }
+    const uint8_t* dblobs = dev(blobs);
+    for (int k = 0; k < K; ++k) items.push_back({dblobs + k * (gb + db), 0});
+    ext::RoutedExpertsArgs ra;
+    ra.x = x, ra.items = dev(items), ra.out = slots, ra.n_items = K, ra.scratch = {scr, sb}, ra.stream = bstream();
+    run(ops->routed_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, ra), "routed_experts");
+    std::vector<int32_t> src(K);
+    for (int k = 0; k < K; ++k) src[static_cast<size_t>(k)] = k;
+    ext::RoutedSumArgs rs;
+    rs.card = rs.host = slots, rs.weights = dev(w), rs.src = dev(src), rs.out = bo, rs.rows = 1, rs.top_k = K, rs.n_embd = N;
+    rs.stream = bstream();
+    run(ops->routed_sum(*device, rs), "routed_sum");
+    run(ops->add_rows(*device, {shared, bo, N, bstream()}), "add_rows");
+    float *R0 = dev(R), *R1 = dev(R);
+    const float* di = dev(inj);
+    run(ops->hc_write(*device, {R0, bo, di, 1, hc, N, bstream()}), "hc_write");
+
+    products({product(*g, x, sg), product(*u, x, su), product(*gv, x, go)});
+    ext::RowProduct act;
+    act.post = ext::RowPost::SwiGlu, act.rows = F, act.x = sg, act.aux = su, act.out = sh;
+    in.push_back(act);
+    products(in);
+    down.push_back(product(*d, sh, so));
+    products(down);
+    bits("row experts", fetch(mine, static_cast<size_t>(K * N)), fetch(slots, static_cast<size_t>(K * N)));
+    ext::RowHcOpenArgs o;
+    o.R = R1, o.inj = di, o.n_slots = K, o.shared = so, o.shared_gate = go, o.hc = hc, o.n_embd = N, o.stream = bstream();
+    for (int k = 0; k < K; ++k) o.slots[k] = mine + k * N, o.weights[k] = w[static_cast<size_t>(k)];
+    run(ops->row_hc_open(*device, o), "row_hc_open");
+    bits("row moe residual", fetch(R1, R.size()), fetch(R0, R.size()));
+    free_all();
+}
+
 /// Kernel microbenchmark: weight bytes read per second at the A3B widths.
 void bench_linear() {
     const int N = 2048, outs = 8192;
@@ -949,6 +1142,10 @@ int main(int argc, char** argv) {
     test_qsa_attention();
     test_qsa_select();
     test_prompt_products();
+    test_row_products();
+    test_row_hc();
+    test_row_gdn();
+    test_row_moe();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
     return fails == 0 ? 0 : 1;

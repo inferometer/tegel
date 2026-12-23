@@ -88,6 +88,9 @@ enum class OpBit : uint32_t {
     SharedExpertGated = 1u << 13,
     RoutedExperts = 1u << 14,
     RoutedSum = 1u << 15,
+    RowProducts = 1u << 16,
+    RowHcOpen = 1u << 17,
+    RowGdn = 1u << 18,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -97,7 +100,8 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::HcRead) | op_bit(OpBit::HcWrite) | op_bit(OpBit::GdnStep) | op_bit(OpBit::GdnChunk) |
     op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
-    op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum);
+    op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+    op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -719,6 +723,77 @@ struct RoutedSumArgs {
     backend::Stream stream;
 };
 
+// ---------------------------------------------------------------------------------------------------------------
+// One token: the steps of a layer in few launches.  Every result has the bits of the ops above run on one row.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What a product's sums s[r] = w[r] . x become.
+enum class RowPost : uint8_t {
+    Plain,       ///< out[r] = s[r]
+    ScaledSilu,  ///< out[r] = silu(s[r] * scale)
+    GdnConv,     ///< out[r] = silu(conv of channel r's history and s[r]); aux = taps F32 [rows][4], state = history [rows][3]
+    ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
+    HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
+    SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
+};
+
+/// One matrix over one row.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+struct RowProduct {
+    const void* data = nullptr;   ///< device weight rows
+    backend::QuantFormat fmt = backend::QuantFormat::Unknown;
+    int64_t row_bytes = 0;
+    int rows = 0;
+    int cols = 0;
+    const float* x = nullptr;
+    float* out = nullptr;
+    RowPost post = RowPost::Plain;
+    float scale = 1.0f;
+    const float* aux = nullptr;
+    float* state = nullptr;
+};
+
+/// Up to kRowProducts independent products in one launch: none may read what another writes.
+inline constexpr int kRowProducts = 20;
+struct RowProductsArgs {
+    const RowProduct* products = nullptr;   ///< host
+    int count = 0;
+    backend::Stream stream;
+};
+
+/// The hyper-connection write of the half before and the norm of the read after it:
+///   R[c,d] += bo[d] * 2 * sigmoid(inj[c] / hc)                          (when inj)
+///   xn[c,d] = R[c,d] * norm[c,d] * rsqrt(mean_d R[c,d]^2 + eps)         (when xn)
+/// bo is an array, or the routed sum of `slots` plus the gated shared expert:
+///   bo[d] = (sum over k ascending of weights[k] * slots[k][d]) + shared[d] * sigmoid(shared_gate[0])
+inline constexpr int kRowSlots = 16;
+struct RowHcOpenArgs {
+    float* R = nullptr;
+    const float* bo = nullptr;
+    const float* inj = nullptr;
+    const float* slots[kRowSlots] = {};
+    float weights[kRowSlots] = {};
+    int n_slots = 0;
+    const float* shared = nullptr;
+    const float* shared_gate = nullptr;
+    const float* norm = nullptr;    ///< F32 [hc * n_embd]
+    float* xn = nullptr;
+    int hc = 0;
+    int n_embd = 0;
+    float eps = 0.0f;
+    backend::Stream stream;
+};
+
+/// The GDN step between its input and output projections: head norms of q and k, the recurrence, the closing norm and gate.
+struct RowGdnArgs {
+    const float* h = nullptr;       ///< [conv_channels], after the convolution
+    const float* z = nullptr;       ///< [v_heads * state_size]
+    const float* alpha = nullptr;   ///< [v_heads]
+    const float* beta = nullptr;    ///< [v_heads]
+    float* state = nullptr;         ///< GdnArgs::state
+    float* y = nullptr;             ///< [v_heads * state_size]
+    backend::Stream stream;
+};
+
 /// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
 /// Every op that decodes a WeightPlan matrix uses this same set and returns a clear refusal for any other format.
 bool linear_format_supported(backend::QuantFormat fmt);
@@ -758,6 +833,9 @@ struct Ops {
     backend::Result (*prompt_products)(backend::Device& device, const PromptProductsArgs& args) = nullptr;
     backend::Result (*prompt_experts)(backend::Device& device, const RoutedExpertsPlan& plan,
                                       const PromptExpertsArgs& args) = nullptr;
+    backend::Result (*row_products)(backend::Device& device, const RowProductsArgs& args) = nullptr;
+    backend::Result (*row_hc_open)(backend::Device& device, const RowHcOpenArgs& args) = nullptr;
+    backend::Result (*row_gdn)(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
@@ -771,7 +849,7 @@ uint32_t required_ops(const Geometry& geometry);
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
 /// an upstream profile returns NotImplemented without side effects.  The table holds every portable CUDA
 /// op (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
-/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum) in old-GPU builds.
+/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum and the row ops) in old-GPU builds.
 backend::Result register_extensions();
 
 /// The model-owned extension table pointer (every portable CUDA op in old-GPU builds, all-null in upstream

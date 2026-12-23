@@ -11,6 +11,7 @@
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
+#include "models/qwen4exp/backend_ext_reduce.cuh"
 
 #include <cuda_runtime.h>
 
@@ -24,6 +25,7 @@ namespace basalt::models::qwen4exp::backend_ext {
 namespace {
 
 using math::QuantFormat;
+using cuda::block_sum_256;
 using detail::MatView;
 using backend::Result;
 
@@ -47,27 +49,6 @@ bool view_of(const backend::WeightPlan& plan, MatView& out, const char* what, Re
     if (detail::make_plan_view(plan, out, why, what)) return true;
     failure = refused(why);
     return false;
-}
-
-/// Block-wide sum for a 256-thread block; returns the total on every thread.  The final eight warp sums are added
-/// by thread 0 in a fixed order (no masked shuffle out of range; all 32 lanes of each warp take part in the first
-/// reduction).
-__device__ __forceinline__ float block_sum_256(float v) {
-    __shared__ float s[8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    if (lane == 0) s[warp] = v;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < 8; ++w) total += s[w];
-        s[0] = total;
-    }
-    __syncthreads();
-    const float total = s[0];
-    __syncthreads();
-    return total;
 }
 
 __device__ __forceinline__ float flat_elem(MatView m, int64_t idx) {
@@ -783,6 +764,7 @@ const Ops& portable_ops() {
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
+        &row_products_op, &row_hc_open_op, &row_gdn_op,
     };
     return ops;
 }
