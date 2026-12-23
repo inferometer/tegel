@@ -7,6 +7,9 @@
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
+#if defined(BASALT_INFERRUM_OLDGPU)
+#include "models/mistral5/oldgpu/model.hpp"
+#endif
 
 #include "pretok_cased.hpp"
 
@@ -26,7 +29,11 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+#if defined(BASALT_INFERRUM_OLDGPU)
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+#else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(); }
+#endif
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
 
     // the routing of 28 held-out chat, code and prose prompts, 512 greedy tokens each (the 28 MoE layers and the MTP
@@ -65,6 +72,12 @@ public:
         t.name = "tekken";
         return {pretokenizer(), t};
     }
+#if defined(BASALT_INFERRUM_OLDGPU)
+    program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
+    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "mistral5: no dry run for this card's runtime"; }
+    int max_slots() const override { return 1; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+#else
     // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { mistral5::plan_memory(ask, out); }
@@ -75,6 +88,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+#endif
     // --draft-vocab: the MTP head's tokens
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != model::Flag::draft_vocab) return false;
@@ -83,8 +97,10 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+#if !defined(BASALT_INFERRUM_OLDGPU)
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
+#endif
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

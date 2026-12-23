@@ -1,6 +1,6 @@
 #if defined(BASALT_INFERRUM_OLDGPU)
 // INFERRUM-BEGIN: old-GPU profiles: the SDSA indexer/attention kernels use Blackwell block-scaled FP8 MMA; refusing stubs
-// (oldgpu/attention.cu has their counterparts). The top-k below is common.
+// (oldgpu/kernels.cu has their counterparts). The top-k below is common.
 #include "basalt/models/mistral5/kernels.hpp"
 #include <stdexcept>
 namespace basalt::models::mistral5 {

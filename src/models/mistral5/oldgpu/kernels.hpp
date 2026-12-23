@@ -32,6 +32,12 @@ size_t attend_scratch_bytes(int rows, int64_t keys);
 /// `ld_q` floats a row, into out [rows][16][256]. Keys go in fixed chunks, so a row's result is its own.
 void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
             const Cache& c, int64_t keys, void* scratch, float* out, void* stream);
+/// The router from its logits [rows][n_expert]: the k experts of largest sigmoid(logit) + bias (the lower index wins a
+/// tie), largest first, and their sigmoids over their sum, times scale. k at most 16, n_expert at most 512.
+void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids,
+           float* weights, void* stream);
+/// out[r] = (x[r] - mean) / sqrt(var + eps) * w + b over rows of n values, a multiple of 256, at most 4096.
+void layernorm(const float* x, const float* w, const float* b, int rows, int n, float eps, float* out, void* stream);
 /// latent_combine over pairs whose rows are on the card (e) or, where off[r * k + j] is set, in mapped host memory
 /// (host), at the same index.
 void latent_combine_split(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k,

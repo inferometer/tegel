@@ -7,7 +7,7 @@ target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 if(BASALT_INFERRUM_OLDGPU)   # the sparse attention's counterparts for cards without FP8 tensor cores
-  target_sources(mistral5_kernels PRIVATE src/models/mistral5/oldgpu/attention.cu)
+  target_sources(mistral5_kernels PRIVATE src/models/mistral5/oldgpu/kernels.cu)
   target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
   set_target_properties(mistral5_kernels PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
@@ -20,6 +20,11 @@ target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+if(BASALT_INFERRUM_OLDGPU)
+  target_sources(model_mistral5 PRIVATE src/models/mistral5/oldgpu/model.cpp src/models/mistral5/oldgpu/stage.cpp
+    src/models/mistral5/oldgpu/experts.cpp)
+  target_link_libraries(model_mistral5 PUBLIC basalt_backend_common)
+endif()
 
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp

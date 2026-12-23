@@ -1,4 +1,4 @@
-// src/models/mistral5/oldgpu/attention.cu - see kernels.hpp.
+// src/models/mistral5/oldgpu/kernels.cu - see kernels.hpp.
 #include "models/mistral5/oldgpu/kernels.hpp"
 
 #include <cuda_fp8.h>
@@ -281,6 +281,76 @@ __global__ void merge_kernel(const int32_t* __restrict__ pos, int top_k, int chu
     out[(r * kHeads + h) * kSdsaHeadDim + t] = o / l;
 }
 
+// ---- router and layernorm ---------------------------------------------------------------------------------------------
+
+__global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n, int k, float scale,
+                             int32_t* __restrict__ ids, float* __restrict__ weights) {
+    const size_t r = blockIdx.x;
+    const int t = threadIdx.x;
+    float key[2], sig[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int e = t + i * kThreads;
+        sig[i] = e < n ? 1.0f / (1.0f + __expf(-logits[r * n + e])) : 0.0f;
+        key[i] = e < n ? sig[i] + bias[e] : -INFINITY;
+    }
+    __shared__ float best[kWarps], picked[16];
+    __shared__ int who[kWarps];
+    for (int j = 0; j < k; ++j) {
+        const float mine = fmaxf(key[0], key[1]);
+        const float top = warp_max(mine);
+        int at = mine == top ? (key[0] == top ? t : t + kThreads) : 1 << 20;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) at = min(at, __shfl_xor_sync(0xffffffffu, at, o));
+        if ((t & 31) == 0) best[t >> 5] = top, who[t >> 5] = at;
+        __syncthreads();
+        float b = best[0];
+        int w = who[0];
+#pragma unroll
+        for (int i = 1; i < kWarps; ++i)
+            if (best[i] > b || (best[i] == b && who[i] < w)) b = best[i], w = who[i];
+        __syncthreads();
+        if (w % kThreads == t) {
+            picked[j] = sig[w / kThreads];
+            key[w / kThreads] = -INFINITY;
+            ids[r * k + j] = w;
+        }
+        __syncthreads();
+    }
+    if (t >= k) return;
+    float sum = 0.0f;
+    for (int j = 0; j < k; ++j) sum += picked[j];
+    weights[r * k + t] = picked[t] / (sum + 1e-20f) * scale;
+}
+
+__device__ float block_sum(float v, float* part) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) s += part[i];
+    __syncthreads();
+    return s;
+}
+
+__global__ void layernorm_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+                                 int n, float eps, float* __restrict__ out) {
+    constexpr int kMax = 16;
+    __shared__ float part[kWarps];
+    const float* xr = x + static_cast<size_t>(blockIdx.x) * n;
+    float v[kMax], s = 0.0f, q = 0.0f;
+    const int m = n / kThreads;
+    for (int i = 0; i < m; ++i) v[i] = xr[threadIdx.x + i * kThreads], s += v[i];
+    const float mean = block_sum(s, part) / static_cast<float>(n);
+    for (int i = 0; i < m; ++i) q += (v[i] - mean) * (v[i] - mean);
+    const float inv = 1.0f / sqrtf(block_sum(q, part) / static_cast<float>(n) + eps);
+    for (int i = 0; i < m; ++i) {
+        const int c = threadIdx.x + i * kThreads;
+        out[static_cast<size_t>(blockIdx.x) * n + c] = (v[i] - mean) * inv * w[c] + b[c];
+    }
+}
+
 // ---- the routed experts' sum ------------------------------------------------------------------------------------------
 
 __global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
@@ -301,13 +371,7 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
 #pragma unroll
     for (int i = 0; i < kMax; ++i) sq = fmaf(s[i], s[i], sq);
     __shared__ float part[kWarps];
-    sq = warp_sum(sq);
-    if ((t & 31) == 0) part[t >> 5] = sq;
-    __syncthreads();
-    float total = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kWarps; ++i) total += part[i];
-    const float inv = 1.0f / sqrtf(total / static_cast<float>(width) + eps);
+    const float inv = 1.0f / sqrtf(block_sum(sq, part) / static_cast<float>(width) + eps);
     for (int i = 0, c = t; c < width; ++i, c += kThreads) out[r * width + c] = s[i] * inv * norm[c];
 }
 
@@ -350,6 +414,21 @@ void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel
     attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
     merge_kernel<<<dim3(kHeads, rows), kThreads, 0, s>>>(pos, top_k, chunks, parts, out);
     check("attend");
+}
+
+void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids, float* weights,
+           void* stream) {
+    if (rows <= 0) return;
+    if (n_expert > 2 * kThreads || k > 16) throw std::runtime_error("mistral5 route: too many experts");
+    route_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(logits, bias, n_expert, k, scale, ids, weights);
+    check("route");
+}
+
+void layernorm(const float* x, const float* w, const float* b, int rows, int n, float eps, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (n % kThreads != 0 || n > 16 * kThreads) throw std::runtime_error("mistral5 layernorm: unsupported width");
+    layernorm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, b, n, eps, out);
+    check("layernorm");
 }
 
 void latent_combine_split(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k, int width,
