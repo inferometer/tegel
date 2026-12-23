@@ -42,19 +42,23 @@ public:
     }
 
     Result decode_window(const model::DecodeRequest& r) override {
-        if (r.n_tokens != 1 || r.drawn_drafts || r.tree_accepted != nullptr)
-            return {Status::NotImplemented, "the old-GPU Qwen4 runtime decodes one token at a time"};
+        if (r.n_tokens < 1 || r.n_tokens > c_.window_rows() || r.tree_accepted != nullptr)
+            return {Status::NotImplemented, "the old-GPU Qwen4 runtime decodes up to " + std::to_string(c_.window_rows()) + " tokens at a time"};
         const core::OnDevice on(c_.device());
-        if (Result s = seek(r.pos, 1); !s.ok()) return s;
-        if (!c_.feed(r.tokens, 1, false) || !c_.logits(logits_, 1)) return {Status::Error, c_.error()};
+        if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        if (!c_.feed(r.tokens, r.n_tokens, false) || !c_.logits(logits_, r.n_tokens)) return {Status::Error, c_.error()};
+        window_rows_ = r.n_tokens;
         params_ = r.sampling != nullptr ? *r.sampling : greedy();
         history_.clear();
-        if (r.history != nullptr) history_.assign(r.history, r.history + r.history_len);
-        int32_t token = -1;
-        if (Result s = draw(nullptr, bias_.empty() ? nullptr : bias_.data(), token); !s.ok()) return s;
-        if (r.next_token != nullptr) *r.next_token = token;
-        if (r.row_tokens != nullptr) *r.row_tokens = token;
-        if (r.logits != nullptr) std::copy(logits_.begin(), logits_.end(), r.logits);
+        history_len_ = r.history != nullptr ? r.history_len : 0;
+        if (r.history != nullptr) history_.assign(r.history, r.history + r.n_tokens * r.history_len);
+        for (int row = 0; row < r.n_tokens; ++row) {
+            int32_t token = -1;
+            if (Result s = draw(row, nullptr, bias_.empty() ? nullptr : bias_.data(), token); !s.ok()) return s;
+            if (r.next_token != nullptr) *r.next_token = token;
+            if (r.row_tokens != nullptr) r.row_tokens[row] = token;
+        }
+        if (r.logits != nullptr) std::copy_n(row_logits(r.n_tokens - 1), c_.vocab(), r.logits);
         return {};
     }
 
@@ -65,38 +69,44 @@ public:
     }
 
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
-        if (row != 0 || logits_.empty()) return no_row();
-        return draw(allow_mask, bias != nullptr ? bias : bias_.empty() ? nullptr : bias_.data(), token);
+        if (!has_row(row)) return no_row();
+        return draw(row, allow_mask, bias != nullptr ? bias : bias_.empty() ? nullptr : bias_.data(), token);
     }
 
     Result copy_logits(int row, float* out) override {
-        if (row != 0 || logits_.empty()) return no_row();
-        std::copy(logits_.begin(), logits_.end(), out);
+        if (!has_row(row)) return no_row();
+        std::copy_n(row_logits(row), c_.vocab(), out);
         return {};
     }
 
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
-        if (row0 != 0 || n != 1 || logits_.empty()) return no_row();
-        const float peak = *std::max_element(logits_.begin(), logits_.end());
-        double sum = 0.0;
-        for (const float l : logits_) sum += std::exp(static_cast<double>(l) - peak);
-        const float norm = static_cast<float>(peak + std::log(sum));
-        out[0] = logits_[static_cast<size_t>(picks[0])] - norm;
-        out[1] = norm;
-        top = std::min(top, kernels::kLogprobMaxTop);
-        std::vector<int32_t> ids(logits_.size());
-        std::iota(ids.begin(), ids.end(), 0);
-        const int listed = std::min<int>(top, static_cast<int>(ids.size()));
-        std::partial_sort(ids.begin(), ids.begin() + listed, ids.end(), [&](int32_t a, int32_t b) {
-            const float la = logits_[static_cast<size_t>(a)], lb = logits_[static_cast<size_t>(b)];
-            return la != lb ? la > lb : a < b;
-        });
-        for (int j = 0; j < top; ++j) {
-            const int32_t id = j < listed ? ids[static_cast<size_t>(j)] : -1;
-            std::memcpy(out + 2 + 2 * j, &id, sizeof id);
-            out[3 + 2 * j] = id >= 0 ? logits_[static_cast<size_t>(id)] - norm : -INFINITY;
-        }
+        if (n < 1 || !has_row(row0) || !has_row(row0 + n - 1)) return no_row();
+        for (int t = 0; t < n; ++t) logprobs(row_logits(row0 + t), picks[t], top, out + t * kernels::kLogprobStride);
         return {};
+    }
+
+    int max_window() const override { return c_.window_rows(); }
+    bool copy_drafts() const override { return c_.window_rows() > 1; }
+
+    Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+        if (!c_.drafts()) return {Status::NotImplemented, "no draft layer is loaded"};
+        const core::OnDevice on(c_.device());
+        if (!c_.keep(pos)) return {Status::Error, c_.error()};
+        anchor_ = anchor;
+        n_drafts_ = std::min(n, c_.window_rows() - 1);
+        return {};
+    }
+
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
+        const core::OnDevice on(c_.device());
+        const int most = std::min(n_drafts_, max_n);
+        const auto more = [&](int made, int of) { return !need || need(conf, made - 1, of); };
+        return c_.draft(anchor_, most, more, ids, conf, n) ? Result{} : Result{Status::Error, c_.error()};
+    }
+
+    Result decode_kept(ModelSession* const*, const int* kept, int) override {
+        const core::OnDevice on(c_.device());
+        return c_.keep(c_.position() - static_cast<int64_t>(window_rows_) + kept[0]) ? Result{} : Result{Status::Error, c_.error()};
     }
 
     size_t running_bytes() const override {
@@ -130,33 +140,65 @@ private:
         p.greedy = true;
         return p;
     }
-    static Result no_row() { return {Status::NotImplemented, "only the last decoded row's logits are kept"}; }
+    static Result no_row() { return {Status::NotImplemented, "only the last window's logits are kept"}; }
+    bool has_row(int row) const { return row >= 0 && static_cast<int64_t>(row + 1) * c_.vocab() <= static_cast<int64_t>(logits_.size()); }
+    const float* row_logits(int row) const { return logits_.data() + row * c_.vocab(); }
+
+    /// The pick's log probability and the row's likeliest tokens (basalt/kernels/logprobs.hpp).
+    void logprobs(const float* logits, int32_t pick, int top, float* out) const {
+        const float peak = *std::max_element(logits, logits + c_.vocab());
+        double sum = 0.0;
+        for (int64_t i = 0; i < c_.vocab(); ++i) sum += std::exp(static_cast<double>(logits[i]) - peak);
+        const float norm = static_cast<float>(peak + std::log(sum));
+        out[0] = logits[pick] - norm;
+        out[1] = norm;
+        top = std::min(top, kernels::kLogprobMaxTop);
+        std::vector<int32_t> ids(static_cast<size_t>(c_.vocab()));
+        std::iota(ids.begin(), ids.end(), 0);
+        const int listed = std::min<int>(top, static_cast<int>(ids.size()));
+        std::partial_sort(ids.begin(), ids.begin() + listed, ids.end(), [&](int32_t a, int32_t b) {
+            const float la = logits[a], lb = logits[b];
+            return la != lb ? la > lb : a < b;
+        });
+        for (int j = 0; j < top; ++j) {
+            const int32_t id = j < listed ? ids[static_cast<size_t>(j)] : -1;
+            std::memcpy(out + 2 + 2 * j, &id, sizeof id);
+            out[3 + 2 * j] = id >= 0 ? logits[id] - norm : -INFINITY;
+        }
+    }
 
     Result seek(int64_t pos, int64_t n) {
         if (pos < 0 || pos + n > c_.max_context())
             return {Status::Refused, "the request runs past the context of " + std::to_string(c_.max_context()) + " tokens"};
         logits_.clear();
         if (pos == c_.position()) return {};
+        if (pos > 0 && pos < c_.position() && pos > c_.position() - window_rows_)   // the last window's rows past it were dropped
+            return c_.keep(pos) ? Result{} : Result{Status::Error, c_.error()};
         if (pos == 0) return c_.reset() ? Result{} : Result{Status::Error, c_.error()};
         return {Status::Error, "the request starts at position " + std::to_string(pos) + " but the state is at " +
                                    std::to_string(c_.position())};
     }
 
-    Result draw(const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    Result draw(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
         HostDraw d;
         d.bias = bias;
         d.allow_mask = allow_mask;
-        d.history = history_.empty() ? nullptr : history_.data();
-        d.history_len = static_cast<int>(history_.size());
+        d.history = history_.empty() ? nullptr : history_.data() + row * history_len_;
+        d.history_len = history_len_;
+        kernels::SamplerParams p = params_;
+        p.counter += static_cast<uint64_t>(row);
         std::string err;
-        if (!sample_host(logits_.data(), static_cast<int>(c_.vocab()), params_, d, token, err)) return {Status::Error, err};
+        if (!sample_host(row_logits(row), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
         return {};
     }
 
     Conversation& c_;
     std::string kv_;
     std::vector<float> logits_, bias_;
-    std::vector<int32_t> history_;
+    std::vector<int32_t> history_;   // of every row of the window
+    int history_len_ = 0, window_rows_ = 0;
+    int32_t anchor_ = -1;            // what draft_end() drafts from
+    int n_drafts_ = 0;
     kernels::SamplerParams params_;
 };
 

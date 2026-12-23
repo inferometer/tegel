@@ -61,6 +61,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::prefill_until: o.prefill_until = value.number; break;
     case Flag::dump_final_r: o.dump_final_r = text; break;
     case Flag::spec_corrupt: o.spec_corrupt = (int) value.number; break;
+    case Flag::mtp: o.mtp = text; break;
     case Flag::mtp_window: o.mtp_window = value.number; break;
     case Flag::adapt_every: o.adapt_every = (int) value.number; o.adapt_every_given = true; break;
     case Flag::adapt_decay: o.adapt_decay = (float) value.real; o.adapt_decay_set = true; break;

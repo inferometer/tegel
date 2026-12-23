@@ -8,6 +8,7 @@
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,12 @@ public:
     virtual int window_rows() const = 0;
     /// Drops the tokens from `position` on, all of them of the last window but not its first.
     virtual bool keep(int64_t position) = 0;
+    /// Whether draft() has a drafter behind it.
+    virtual bool drafts() const = 0;
+    /// Up to `n` tokens expected after `anchor`, the token at position(), each with its estimated chance to be right; `need`
+    /// (index, count) says from the chances so far whether another is worth making. `made` is 0 where the drafter lacks what
+    /// it reads. A draft never changes the output, only how much of a window keep() leaves.
+    virtual bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) = 0;
     /// The logits after each of the last `rows` tokens fed.
     virtual bool logits(std::vector<float>& out, int rows) = 0;
     /// The tokens below a position the state is about to be restored at.
