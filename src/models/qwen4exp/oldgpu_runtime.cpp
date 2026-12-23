@@ -125,18 +125,16 @@ struct ExpertLayoutRow {
 //   softmax over ALL experts (float64 exp/sum, float inv, p[e] = float(exp[e] * inv)),
 //   stable descending top_k with ties broken by ASCENDING expert id,
 //   optional renormalisation of the selected weights with ggml's 2^-14 lower clamp.
-bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
+bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
                       std::vector<float>& weights, std::string& err) {
     if (rows <= 0 || n_expert <= 0 || top_k <= 0 || top_k > n_expert || top_k > 64) {
         err = "router: invalid geometry";
         return false;
     }
-    ids.assign(static_cast<size_t>(rows) * static_cast<size_t>(top_k), 0);
-    weights.assign(static_cast<size_t>(rows) * static_cast<size_t>(top_k), 0.0f);
     std::vector<double> ex(static_cast<size_t>(n_expert));
     std::vector<float> p(static_cast<size_t>(n_expert));
     std::vector<uint8_t> taken(static_cast<size_t>(n_expert));
-    for (int r = 0; r < rows; ++r) {
+    for (int r = row0; r < row0 + rows; ++r) {
         const float* l = logits + static_cast<size_t>(r) * static_cast<size_t>(n_expert);
         float mx = -INFINITY;
         for (int e = 0; e < n_expert; ++e) {
@@ -191,6 +189,32 @@ bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bo
             }
         }
     }
+    return true;
+}
+
+/// The routing of every row, a prompt's rows spread over a few threads.
+bool router_topk_host(const float* logits, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
+                      std::vector<float>& weights, std::string& err) {
+    constexpr int kRowsPerThread = 128, kMaxThreads = 6;
+    const size_t slots = static_cast<size_t>(std::max(rows, 0)) * static_cast<size_t>(std::max(top_k, 0));
+    ids.assign(slots, 0);
+    weights.assign(slots, 0.0f);
+    const int parts = std::clamp(std::min(rows / kRowsPerThread, static_cast<int>(std::thread::hardware_concurrency()) / 2), 1, kMaxThreads);
+    std::vector<std::string> errs(static_cast<size_t>(parts));
+    std::vector<char> ok(static_cast<size_t>(parts), 0);
+    const auto part = [&](int p) {
+        const int from = static_cast<int>(int64_t{rows} * p / parts), to = static_cast<int>(int64_t{rows} * (p + 1) / parts);
+        ok[static_cast<size_t>(p)] = router_topk_rows(logits, from, to - from, n_expert, top_k, renorm, ids, weights, errs[static_cast<size_t>(p)]);
+    };
+    std::vector<std::thread> others;
+    for (int p = 1; p < parts; ++p) others.emplace_back(part, p);
+    part(0);
+    for (std::thread& t : others) t.join();
+    for (int p = 0; p < parts; ++p)
+        if (!ok[static_cast<size_t>(p)]) {
+            err = errs[static_cast<size_t>(p)];
+            return false;
+        }
     return true;
 }
 
