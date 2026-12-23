@@ -1,5 +1,5 @@
 // src/backend/common/codec/codec.hpp - common quant codec: format metadata, old-GPU form policy, scalar reference
-// decoders/quantizers/repack and the CodecOps installer shared by every Inferrum arch backend.
+// decoders/quantizers/repack and the CodecOps installer shared by every Tegel arch backend.
 //
 // This is fork-owned host code (no CUDA headers) shared by all old-GPU backends (pascal/volta/turing/ampere) and
 // usable by host tests. T4/T6/T7 can install the common CodecOps with install_codec(); device kernels that implement
@@ -75,7 +75,7 @@ namespace basalt::backend::codec {
 
 // ---- arch profile and support policy ---------------------------------------------------------------------------
 
-/// CUDA generation families targeted by Inferrum (Pascal through Ampere). A future HIP backend maps to Unknown and
+/// CUDA generation families targeted by Tegel (Pascal through Ampere). A future HIP backend maps to Unknown and
 /// gets the capability-driven policy.
 enum class ArchFamily : uint8_t { Unknown = 0, Pascal, Volta, Turing, Ampere };
 

@@ -4,7 +4,7 @@
 // Pure C++ (no CUDA headers) so the same formulas compile on the host (g++) and inside nvcc device code. The scalar
 // decoders follow the canonical oracle in include/basalt/artifact/dequant.hpp (MIT, Basalt) and the ggml reference
 // dequantizers in src/kernels/cpu/ggml/ggml_quants.c (MIT, llama.cpp commit 3cf03257f2, Copyright (c) 2023-2026 The
-// ggml authors). Software E2M1/E4M3/BF16 conversion helpers follow the Inferrum Ampere backend's quant_math.hpp
+// ggml authors). Software E2M1/E4M3/BF16 conversion helpers follow the Tegel Ampere backend's quant_math.hpp
 // (T4, fork-owned; itself adapted from 2TimesMeta/basalt-sm86-port's sm86 patch, MIT, and dunkman/Basalt-Ampere,
 // MIT); see THIRD_PARTY_LICENSES. Copied for the Pascal backend because Pascal has no hardware BF16/FP8/FP4
 // conversion either (and no tensor cores), so every non-element format is decoded in software inside the generic

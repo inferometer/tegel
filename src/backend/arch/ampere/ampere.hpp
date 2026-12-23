@@ -1,4 +1,4 @@
-// src/backend/arch/ampere/ampere.hpp - internal contract of the Inferrum Ampere (sm_80/sm_86) backend.
+// src/backend/arch/ampere/ampere.hpp - internal contract of the Tegel Ampere (sm_80/sm_86) backend.
 //
 // Fork-owned. Everything here is private to src/backend/arch/ampere/*; models interact only through the T0 backend
 // API (include/basalt/backend/**). No CUDA headers are included here so host-side callbacks and host tests can include

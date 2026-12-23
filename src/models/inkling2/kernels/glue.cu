@@ -10,7 +10,7 @@
 // kConvRing).
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/prefetch.hpp"  // INFERRUM
+#include "basalt/kernels/prefetch.hpp"  // TEGEL
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
@@ -233,9 +233,9 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         if (pj >= 0) {
             const int w = which == 2 ? kWidth : kKvHeads * kHeadDim;
             const float* ring = which == 0 ? a.ring_k : which == 1 ? a.ring_v : a.ring_a;
-            // INFERRUM-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
+            // TEGEL-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
             basalt::kernels::bulk_prefetch_l2(ring + (size_t) (pj % kConvRing) * w, (uint64_t) w * 4);
-            // INFERRUM-END
+            // TEGEL-END
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
@@ -251,9 +251,9 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
         const uint64_t take = min(kPiece, end - start);
-        // INFERRUM-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
+        // TEGEL-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
         basalt::kernels::bulk_prefetch_l2(base + start, take);
-        // INFERRUM-END
+        // TEGEL-END
     }
 }
 

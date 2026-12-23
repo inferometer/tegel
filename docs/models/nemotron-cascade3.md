@@ -35,7 +35,7 @@ tokenizer is pixtral/tekken (single digit, no contractions, `ignore_merges`).
 - **Tokenizer / chat**: ChatML `<|im_start|>`/`<|im_end|>`, ` thinking...`, Qwen-family
   `<tool_call><function=...>` calls.
 
-## Status in Inferrum
+## Status in Tegel
 
 The model is registered as `nemotronh` with `nemotron_h_moe`/`nemotron_h` aliases, one card and one slot, `--kv fp16`.
 `plan.hpp` builds the T0 stage descriptors from the pack geometry: `RouterPlan.route_flags = kRouteBiasSelectionOnly`,
@@ -44,7 +44,7 @@ NoPE `RopeDesc.rot_dim = 0`, gateless ReLU^2 `MoePlan`/`SharedExpertPlan` with `
 `state_bytes = 2,170,880`, `kMixerFlagNoDtClamp`). The old-GPU backend prepare functions are exercised against these
 Cascade 3 shapes in `nemotronh_test`.
 
-On an old-GPU build (`INFERRUM_PROFILE=legacy|modern`) `NemotronModel::plan` opens the single backend device, resolves
+On an old-GPU build (`TEGEL_PROFILE=legacy|modern`) `NemotronModel::plan` opens the single backend device, resolves
 every non-expert weight through the backend codec (the release is F32/Q8_0 dense plus Q8_0 shared expert; Q4_0 `[up|down]`
 experts stay in the mapped host pack and are **not** uploaded to VRAM), prepares the stage plans and maps the pack. The
 session (`session.cpp`) runs eager single-row decode and prompt chunks up to 256 rows through the backend

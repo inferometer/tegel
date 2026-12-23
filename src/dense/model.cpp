@@ -73,7 +73,7 @@ std::string Geometry::check(bool backend_gdn) const {
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
         return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
     if (gdn_layers() > 0 && !backend_gdn) {
-        // INFERRUM: old-GPU builds replace the upstream sm_90 prompt/window GDN kernels with refusing
+        // TEGEL: old-GPU builds replace the upstream sm_90 prompt/window GDN kernels with refusing
         // stubs; when a backend Device is attached the plan builder validates those layers itself.
         if (!kernels::gdn_prompt_supported(gdn_state, gdn_k_heads, gdn_v_heads, gdn_conv)) return "GDN geometry not supported";
         if (!kernels::dec_gdn_rec_supported(n_embd)) return "GDN window kernel not built for this width";
@@ -160,14 +160,14 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += block_scratch_floats(g, bd, rows);
     size_t wp, wt;
     wgemm_need(g, rows, wp, wt);
-    // INFERRUM-BEGIN: T5 backend mixer scratch region (T4 layout) bytes, +256 for its arena start alignment
+    // TEGEL-BEGIN: T5 backend mixer scratch region (T4 layout) bytes, +256 for its arena start alignment
     size_t backend_mixer_bytes = 0;
     if (g.gdn_layers() > 0) {
         const size_t C = (size_t) g.conv_channels(), VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
         const auto a256 = [](size_t v) { return (v + 255) & ~(size_t) 255; };
         backend_mixer_bytes = a256(W * C * 4) + a256(W * VD * 4) + 2 * a256(W * HV * 4) + W * VD * 4 + 256;
     }
-    // INFERRUM-END
+    // TEGEL-END
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256 + backend_mixer_bytes;
 }
 
@@ -178,9 +178,9 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t keep = 6 * T * H * 4 + H * 4 +
                         std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
-    // INFERRUM-BEGIN: +512 bytes for the 256-byte gate/beta slot rounding of the backend mixer scratch reuse (T5)
+    // TEGEL-BEGIN: +512 bytes for the 256-byte gate/beta slot rounding of the backend mixer scratch reuse (T5)
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) + 512 : 0;
-    // INFERRUM-END
+    // TEGEL-END
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
                                         : 0;
@@ -422,7 +422,7 @@ bool Model::ensure_chunk(std::string& err) {
     b.hmax = pre_arena.take<float>(T);
     const size_t phase = pre_arena.mark();
     if (gg.gdn_layers()) {
-        // INFERRUM-BEGIN: allocate in the T4 mixer scratch order (qkv, z, gate, beta, o_work) with gate/beta slots
+        // TEGEL-BEGIN: allocate in the T4 mixer scratch order (qkv, z, gate, beta, o_work) with gate/beta slots
         // rounded to 256 bytes so the contiguous span is usable as a backend MixerArgs scratch region (T5); upstream
         // kernels read the same fields through their pointers and are unaffected.
         b.qkv = pre_arena.take<float>(T * C);
@@ -436,7 +436,7 @@ bool Model::ensure_chunk(std::string& err) {
         b.ab = pre_arena.take<float>(T * 2 * HV);
         b.work = pre_arena.take_bytes(kernels::gdn_work_bytes(T, HV));
         pre_arena.rewind(phase);
-        // INFERRUM-END
+        // TEGEL-END
     }
     if (gg.attn_layers()) {
         b.qfull = pre_arena.take<float>(T * 2 * AQ);
@@ -650,7 +650,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->o = o;
     m->rows = window_rows(o.sessions);
     m->batch.set_slots(o.sessions);
-    // INFERRUM-BEGIN: an attached backend Device may supply the GDN path when the old-GPU
+    // TEGEL-BEGIN: an attached backend Device may supply the GDN path when the old-GPU
     // upstream prompt/window kernels are refusing stubs (T5), so defer the upstream GDN check.
     const bool backend_requested = backend_detail::backend_mode_from_env() != backend_detail::BackendMode::Off &&
                                    !o.backend_devices.empty();
@@ -658,7 +658,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": " + e;
         return nullptr;
     }
-    // INFERRUM-END
+    // TEGEL-END
     // the adapter refuses these at its flags; a caller of this stack that skips them gets the reason here, not cells
     // misread: the write's Hadamard transform and kv4_to_int8 take a head as one transform's width, the format lives in
     // the int8 buffers, and streamed cells are only ever read as int8
@@ -670,7 +670,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
-    // INFERRUM-BEGIN: backend stage-op plan selection (T5)
+    // TEGEL-BEGIN: backend stage-op plan selection (T5)
     {
         const backend_detail::BackendMode mode = backend_detail::backend_mode_from_env();
         const bool want_backend = mode != backend_detail::BackendMode::Off && !o.backend_devices.empty();
@@ -715,14 +715,14 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             }
         }
     }
-    // INFERRUM-BEGIN: if backend planning fell back, the upstream dense kernels must accept the geometry.
+    // TEGEL-BEGIN: if backend planning fell back, the upstream dense kernels must accept the geometry.
     if (!m->backend && backend_requested) {
         if (const std::string e = g.check(false); !e.empty()) {
             err = o.arch + ": " + e + " (backend GDN path unavailable)";
             return nullptr;
         }
     }
-    // INFERRUM-END
+    // TEGEL-END
     if (cudaEventCreateWithFlags(&m->ws_done, cudaEventDisableTiming) != cudaSuccess) {
         (void) cudaGetLastError();
         err = o.arch + ": creating the workspace sync event failed";
@@ -827,7 +827,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
     if (g.gdn_layers() > 0) {
-        // INFERRUM-BEGIN: contiguous T4-layout mixer scratch for the backend stage path (windows); same section order
+        // TEGEL-BEGIN: contiguous T4-layout mixer scratch for the backend stage path (windows); same section order
         // and 256-byte alignment as the prompt chunk's b.qkv..b.y region and the T4 mixer_partition contract (T5)
         {
             const size_t C = (size_t) g.conv_channels(), VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
@@ -835,7 +835,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             const size_t bytes = a256(W * C * 4) + a256(W * VD * 4) + 2 * a256(W * HV * 4) + W * VD * 4;
             b.mixer_scratch = static_cast<float*>(a.take_bytes(bytes));
         }
-        // INFERRUM-END
+        // TEGEL-END
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
         const size_t ng = (size_t) m->n_gdn;
         b.rec_qkv = a.take<float>(ng * W * (size_t) g.conv_channels());

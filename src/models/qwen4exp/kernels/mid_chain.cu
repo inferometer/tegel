@@ -1,5 +1,5 @@
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles: mid_chain includes the TMA/cluster hc_fused/gdn_window sources; refusing stub
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles: mid_chain includes the TMA/cluster hc_fused/gdn_window sources; refusing stub
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/log.hpp"
 #include <cstdlib>
@@ -869,4 +869,4 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 
 }  // namespace basalt::kernels
 
-#endif  // BASALT_INFERRUM_OLDGPU
+#endif  // BASALT_TEGEL_OLDGPU

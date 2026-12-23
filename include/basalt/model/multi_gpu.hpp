@@ -12,11 +12,11 @@
 #include <string>
 #include <vector>
 
-// INFERRUM-BEGIN: per-card backend handle and mixed-arch helpers (backend boundary)
+// TEGEL-BEGIN: per-card backend handle and mixed-arch helpers (backend boundary)
 namespace basalt::backend {
 class Device;
 }
-// INFERRUM-END
+// TEGEL-END
 
 namespace basalt::model {
 
@@ -28,9 +28,9 @@ struct GpuCards {
         int index = 0;                  ///< the number the user types for it in gpu
         std::string label;              ///< "GPU 1 (RTX 5060 Ti)", that number and the name
         uint64_t free = 0;              ///< bytes free at start, before any load
-        // INFERRUM-BEGIN: process-owned backend::Device for this card (filled by startup/T5; null until attached)
+        // TEGEL-BEGIN: process-owned backend::Device for this card (filled by startup/T5; null until attached)
         backend::Device* backend_device = nullptr;
-        // INFERRUM-END
+        // TEGEL-END
     };
     program::GpuMode mode = program::GpuMode::One;
     std::vector<Card> cards;
@@ -104,7 +104,7 @@ std::string peer_holds_nothing(const GpuCards& c, size_t card, const std::string
 /// hold, and every card reads one layer at least.
 std::vector<int> stage_cuts(const GpuCards& c, int n_layers, int lo);
 
-// ---- INFERRUM-BEGIN: backend attachment and mixed-arch capability helpers (no CUDA calls) ----------------
+// ---- TEGEL-BEGIN: backend attachment and mixed-arch capability helpers (no CUDA calls) ----------------
 
 /// Attaches process-owned backend devices in card order; false (cards unchanged) when the sizes differ. Null entries
 /// are allowed and clear the card's handle.
@@ -121,7 +121,7 @@ bool cards_have_homogeneous_backend(const GpuCards& c);
 /// True when every card has a backend_device attached and at least two use different Backend objects (mixed arch).
 bool cards_have_mixed_backends(const GpuCards& c);
 
-// ---- INFERRUM-END ------------------------------------------------------------------------------------------
+// ---- TEGEL-END ------------------------------------------------------------------------------------------
 
 // ---- the start lines
 

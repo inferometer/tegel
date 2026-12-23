@@ -19,10 +19,10 @@
 #include "basalt/backend/ops.hpp"
 #include "basalt/backend/plan.hpp"
 #include "backend/fake_backend.hpp"
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/turing/ext_turing.hpp"
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
 #include "backend/arch/pascal/ext_pascal.hpp"
 #include "backend/arch/volta/ext_volta.hpp"
 #endif
@@ -224,7 +224,7 @@ Geometry a3b_geometry() {
     return g;
 }
 
-// Byte sizes of the real local pack /mnt/models/inferrum-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt.
+// Byte sizes of the real local pack /mnt/models/tegel-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt.
 PackSurvey local_a3b_pack() {
     PackSurvey p;
     p.geo = a3b_geometry();
@@ -319,20 +319,20 @@ void test_abi_metadata() {
     check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
           "implemented_ops derives from non-null pointers");
 
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     check(implemented_ops(extension_ops()) == kAllOps,
           "extension table implements every op (Phase 1 + QSA Phase 2)");
 #else
     check(implemented_ops(extension_ops()) == 0, "upstream profile keeps an empty old-GPU extension table");
 #endif
     const Result reg = register_extensions();
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     check(reg.ok(), "register_extensions registers the all-ops table");
     check(backend::arch::ampere::extension_lookup("qwen4exp", kVersion) == extension_ops(),
           "Ampere registry returns the model extension table");
     check(backend::arch::turing::extension_lookup("qwen4exp", kVersion) == extension_ops(),
           "Turing registry returns the model extension table");
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     check(backend::arch::pascal::extension_lookup("qwen4exp", kVersion) == extension_ops(),
           "Pascal registry returns the model extension table");
     check(backend::arch::volta::extension_lookup("qwen4exp", kVersion) == extension_ops(),
@@ -453,7 +453,7 @@ void test_planner_refusals() {
     }
     // 2b. The real Phase 1+2 extension table registers every op, so the planner accepts the local pack in both
     // supported KV modes (runtime wiring is still refused in engine_run, not by the planner).
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     {
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, extension_ops(), free8)}, text_options());
         check(p.supported, "real all-ops extension table supports the local A3B pack (fp16 KV)");

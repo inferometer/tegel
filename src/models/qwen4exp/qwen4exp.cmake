@@ -65,8 +65,8 @@ set(_model_qwen4exp_kernels_sources
   src/models/qwen4exp/kernels/tp_allreduce.cu
   src/models/qwen4exp/kernels/tp_head.cu
 )
-# INFERRUM-BEGIN: old-GPU profiles replace the TMA/mbarrier fused hyper-connection TUs with refusing-capability stubs
-if(BASALT_INFERRUM_OLDGPU)
+# TEGEL-BEGIN: old-GPU profiles replace the TMA/mbarrier fused hyper-connection TUs with refusing-capability stubs
+if(BASALT_TEGEL_OLDGPU)
   list(REMOVE_ITEM _model_qwen4exp_kernels_sources
     src/models/qwen4exp/kernels/hc_fused.cu
     src/models/qwen4exp/kernels/hc_fused_a3b.cu)
@@ -74,14 +74,14 @@ if(BASALT_INFERRUM_OLDGPU)
     src/oldgpu/stubs/qwen4exp_hc_fused_stub.cu
     src/oldgpu/stubs/qwen4exp_hc_fused_a3b_stub.cu)
 endif()
-# INFERRUM-END
+# TEGEL-END
 add_library(model_qwen4exp_kernels STATIC ${_model_qwen4exp_kernels_sources})
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
 # src is added to its includes for the shared fp4_cvt.cuh.
-# INFERRUM-BEGIN: old-GPU profiles replace the Blackwell/Ada conversion and FP8 mix targets with refusing stubs
-if(BASALT_INFERRUM_OLDGPU)
+# TEGEL-BEGIN: old-GPU profiles replace the Blackwell/Ada conversion and FP8 mix targets with refusing stubs
+if(BASALT_TEGEL_OLDGPU)
   set(_qwen4exp_prompt_attn_srcs src/oldgpu/stubs/qwen4exp_prompt_attn_stub.cu)
   set(_qwen4exp_peer_tiles_srcs src/oldgpu/stubs/qwen4exp_peer_tiles_stub.cu)
   set(_qwen4exp_hc_fp8_mix_srcs src/oldgpu/stubs/qwen4exp_hc_fp8_mix_stub.cu)
@@ -107,7 +107,7 @@ target_link_libraries(model_qwen4exp_peer_tiles PUBLIC kernels kernels_cpu)
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
 add_library(model_qwen4exp_hc_fp8_mix STATIC ${_qwen4exp_hc_fp8_mix_srcs})
 set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
-# INFERRUM-END
+# TEGEL-END
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8

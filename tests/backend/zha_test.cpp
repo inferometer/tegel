@@ -2,7 +2,7 @@
 //
 // Covers row/summary/scratch/leaf formulas, validation refusals (explicit Result instead of exceptions), capability
 // flags and a host double-precision reference simulation of summary recomputation (rebuild after restore).
-// The CUDA kernels and ZhaCache lifecycle are exercised by inferrum_zha_gpu_test on a real GPU.
+// The CUDA kernels and ZhaCache lifecycle are exercised by tegel_zha_gpu_test on a real GPU.
 #include "zha_reference.hpp"
 
 #include "basalt/backend/stages/zha.hpp"

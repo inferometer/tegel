@@ -901,8 +901,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-#if defined(BASALT_INFERRUM_OLDGPU)
-    // INFERRUM: a tile is never split, so its sums do not depend on how many others share the launch.
+#if defined(BASALT_TEGEL_OLDGPU)
+    // TEGEL: a tile is never split, so its sums do not depend on how many others share the launch.
     const bool whole = true;
     GGML_UNUSED(tiles_efficiency_percent);
 #else
