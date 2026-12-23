@@ -5,10 +5,8 @@
 #pragma once
 
 #include "backend/common/mx_gemm.hpp"
-#include "basalt/core/copy_crew.hpp"
-#include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_card.hpp"
 #include "basalt/core/expert_heat.hpp"
-#include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "models/mistral5/oldgpu/prompt_experts.hpp"
 #include "models/mistral5/pack.hpp"
@@ -70,9 +68,9 @@ public:
     /// On return the card's pairs are queued on the stream and the CPU's are in host_out.
     bool run(const Call& c, std::string& err);
 
-    int64_t slots() const { return cache_.slots(); }
+    int64_t slots() const { return card_.places(); }
     int64_t total() const { return s_.n_layers == 0 ? 0 : static_cast<int64_t>(s_.n_layers) * s_.geo->n_expert; }
-    int64_t bytes() const { return cache_.bytes(); }
+    int64_t bytes() const { return card_.bytes(); }
     uint64_t held_bytes() const { return static_cast<uint64_t>(places_) * blob_bytes_; }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
@@ -87,6 +85,7 @@ private:
     backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, BlobOf blob_of);
     bool launch(const Call& c, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
     bool stream_missing(const Call& c, std::vector<Group>& g, std::string& err);
+    bool admit(int layer, const std::vector<Group>& g, const std::vector<const uint8_t*>& dev, std::string& err);
     /// The pairs of `ids` (-1: not among them), whose blobs lie `blob_bytes_` apart from `base` on.
     bool on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(s_.geo->n_expert) + static_cast<size_t>(expert); }
@@ -100,40 +99,20 @@ private:
     /// Queues the copy of the expert in `slot` to RAM place `p` before its successor overwrites it.
     bool bring_back(int32_t slot, size_t expert, int32_t p, std::string& err);
 
-    static constexpr int kStageBlobs = 16;       ///< experts a staging buffer holds
-    static constexpr int kStages = 8;            ///< what read_ahead sends at most
-    static constexpr int kHostStages = 3;
+    static constexpr int kParts = 8;             ///< what read_ahead sends at most
     static constexpr int kAheadRows = 512;
     static constexpr int kMaxItems = 4096;       ///< pairs a launch takes: the hidden rows' buffer
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
-    static constexpr int kUploads = 4;           ///< admissions under way at once
-    static constexpr int kCopyHelpers = 3;
     static constexpr int kCpuRows = 256;
     static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, on its int8 cores if it has them
 
-    struct Stage {
-        uint8_t* dev = nullptr;
-        cudaEvent_t copied = nullptr, used = nullptr;
-        std::vector<int32_t> experts;            ///< by place
-    };
-    struct HostStage {                           ///< for the experts the bus cannot read where they are
-        uint8_t* mem = nullptr;
-        cudaEvent_t copied = nullptr;
-    };
-    /// Queues the copies of a layer's experts into `b`, after the last launch that reads it.
-    bool send(Stage& b, int layer, std::vector<int32_t> experts, std::string& err);
+    core::ExpertCard::Source source(int layer, int expert) const { return {expert, blob(layer, expert), place_[key(layer, expert)] >= 0}; }
+
     Setup s_;
     int n_in_ = 0, n_ff_ = 0, k_ = 0;
     size_t blob_bytes_ = 0;
-    core::ExpertCache cache_;
     core::ExpertHeat heat_;
-    core::ExpertUploads uploads_;
-    core::CopyCrew crew_;
-    cudaStream_t copy_ = nullptr;
-    Stage stage_[kStages];
-    HostStage host_stage_[kHostStages];
-    unsigned next_stage_ = 0, next_host_ = 0;
-    int ahead_ = 0;                              ///< stages from next_stage_ on that read_ahead filled
+    core::ExpertCard card_;
     backend::mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
     int n_items_ = 0;
     float* hidden_ = nullptr;

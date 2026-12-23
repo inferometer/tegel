@@ -1,0 +1,99 @@
+// include/basalt/core/expert_card.hpp - one card's routed experts: the places that hold some of them, and a ring of upload
+// parts that bring a prompt's others.
+//
+// It moves bytes and nothing else: which expert goes where, and the arithmetic on them, are its owner's. Every copy runs
+// beside the owner's stream, which waits only for the part it is about to read.
+#pragma once
+
+#include "basalt/core/copy_crew.hpp"
+#include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_uploads.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::core {
+
+class ExpertCard {
+public:
+    static constexpr int kPartExperts = 16;
+    static constexpr int kUploads = 4;           ///< experts on their way into places beside decoded tokens
+
+    struct Setup {
+        int device = 0;
+        cudaStream_t stream = nullptr;           ///< the owner's, on which the experts are read
+        size_t blob_bytes = 0;                   ///< an expert's room: the largest one's bytes
+        int parts = 0;
+    };
+    /// An expert's bytes in host memory. `pinned`: the card's link can read them where they are.
+    struct Source {
+        int32_t expert = 0;
+        const uint8_t* from = nullptr;
+        bool pinned = false;
+    };
+    struct Part {
+        std::vector<int32_t> experts;            ///< in the order they lie
+        const uint8_t* blob(size_t i) const { return dev + i * stride; }
+
+        uint8_t* dev = nullptr;
+        size_t stride = 0;
+        cudaEvent_t copied = nullptr, read = nullptr;
+    };
+
+    ExpertCard() = default;
+    ~ExpertCard() { close(); }
+    ExpertCard(const ExpertCard&) = delete;
+    ExpertCard& operator=(const ExpertCard&) = delete;
+
+    /// Every call runs with the card current.
+    bool open(const Setup& s, std::string& err);
+    void close();
+    static size_t part_bytes(size_t blob_bytes) { return kPartExperts * blob_bytes; }
+
+    /// One place for each of `from`, filled with it, any host memory.
+    bool fill(const std::vector<const uint8_t*>& from, int64_t n_layers, int64_t n_expert, std::string& err);
+    int64_t places() const { return cache_.slots(); }
+    int64_t bytes() const { return cache_.bytes(); }
+    uint8_t* place(int32_t p) { return cache_.device_slot(p); }
+    /// Whether place `p` holds the expert last sent there.
+    bool holds(int32_t p) const { return uploads_.holds(p); }
+    ExpertUploads& uploads() { return uploads_; }
+
+    /// Fills the ring's next part, at most kPartExperts and at most parts() of them ahead of take().
+    bool send(const std::vector<Source>& experts, std::string& err);
+    int parts() const { return static_cast<int>(ring_.size()); }
+    /// Parts sent and not taken.
+    int ahead() const { return ahead_; }
+    void forget_ahead() { ahead_ = 0; }
+    /// The oldest part sent, for one read: wait() before the first kernel that reads it, done() behind the last. A part
+    /// nothing reads needs neither.
+    Part& take();
+    bool wait(const Part& p, std::string& err);
+    bool done(const Part& p, std::string& err);
+
+private:
+    struct HostPart {                            ///< for bytes the link cannot read where they are
+        uint8_t* mem = nullptr;
+        cudaEvent_t copied = nullptr;
+    };
+    static constexpr int kHostParts = 3;
+    static constexpr int kCopyHelpers = 3;
+    bool ready(HostPart& h, std::string& err);
+
+    Setup s_;
+    ExpertCache cache_;
+    ExpertUploads uploads_;
+    CopyCrew crew_;
+    cudaStream_t copy_ = nullptr;
+    uint8_t* ring_mem_ = nullptr;
+    std::vector<Part> ring_;
+    HostPart host_[kHostParts];
+    unsigned next_ = 0, next_host_ = 0;
+    int ahead_ = 0;
+};
+
+}  // namespace basalt::core
