@@ -621,6 +621,7 @@ def convert_mtp(a) -> None:
         kv, tensors = source_tensors(model)
         tensors = [x for x in tensors if x[4].type_name not in S.FLOAT]
         dense, experts = S.Dense(model, a.compat_bf16, arch), S.Experts(model, [block])
+        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, len(kv.get("tokenizer.ggml.tokens") or []) or None) if a.draft_vocab else None
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -632,6 +633,8 @@ def convert_mtp(a) -> None:
         job.bytes("mtp/dense.index", dense.index_text())
         job.chunks("mtp/experts", experts.chunks(), experts.total)
         job.bytes("mtp/experts.layout", experts.layout_text())
+        if draft_vocab is not None:
+            job.bytes("mtp/draft_vocab", draft_vocab)
         job.bytes("meta", json.dumps({
             "format": "basalt", "version": 2, "name": a.name, "converter": {"tool": "tools/convert/convert.py"},
             "sources": [source_record(p) for p in model.paths],
@@ -685,7 +688,7 @@ def main():
     ap.add_argument("--mtp-only", action="store_true",
                     help="with a qwen4exp --gguf and --out: only the GGUF's next-n draft layer, as a pack for the engine's --mtp")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
-    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
+    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source or --mtp-only)")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
@@ -800,7 +803,7 @@ def main():
     if a.mtp_only:
         if not a.gguf or not a.out or a.sections_from or a.mmproj or a.mtp_source or a.checkpoint or a.splice or a.into or a.verify \
                 or a.dspark or a.dfly or a.nvfp4 or a.hf_dir or a.dry_run:
-            ap.error("--mtp-only takes --gguf, --out, --name, --compat-bf16 and --force")
+            ap.error("--mtp-only takes --gguf, --out, --draft-vocab, --name, --compat-bf16 and --force")
         a.name = a.name or f"{A.gguf_stem(a.gguf[0])} MTP"
         convert_mtp(a)
         return
