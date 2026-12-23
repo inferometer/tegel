@@ -962,15 +962,34 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 }
 
+// What a product costs with tiles of config.J activation rows, to compare tile widths by.
+static int64_t mmq_tile_cost(const mmq_args & args, const ggml_cuda_mmq_config & config, const int nsm) {
+    const int64_t J = config.J;
+    const int64_t ntiles_x = (args.ncols_opt + J - 1) / J;
+#if defined(BASALT_INFERRUM_OLDGPU)
+    // INFERRUM: a tile is one block, so a product of few tiles leaves most of the card idle, and matrices of few rows each
+    // fill little of a wide tile. The card runs nsm tiles at a time; a tile takes its J rows and a fixed part, unpacking
+    // the weights, worth about 55 more. Several matrices: their rows divide into whole tiles and half a tile over each.
+    if (args.ncols_opt == args.ncols_max) {
+        const int64_t n = args.nchannels_y * args.nsamples_y;
+        const int64_t ntiles = (args.nrows_x + config.I - 1) / config.I * (n == 1 ? ntiles_x : args.ncols_y / J + (n + 1) / 2);
+        return (ntiles + nsm - 1) / nsm * (J + 55);
+    }
+#else
+    GGML_UNUSED(nsm);
+#endif
+    return ntiles_x;
+}
+
 template <ggml_type type, bool fallback>
 void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id    = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
-    int J_best        = 0;
-    int ntiles_J_best = INT_MAX;
+    int     J_best    = 0;
+    int64_t cost_best = INT64_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    for (int J = 8; J <= 128; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -980,11 +999,11 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
             continue;
         }
 
-        const int ntiles_x = (args.ncols_opt + config.J - 1) / config.J;
+        const int64_t cost = mmq_tile_cost(args, config, ggml_cuda_info().devices[id].nsm);
 
-        if (ntiles_x < ntiles_J_best) {
-            J_best = J;
-            ntiles_J_best = ntiles_x;
+        if (cost < cost_best) {
+            J_best    = J;
+            cost_best = cost;
         }
     }
 
