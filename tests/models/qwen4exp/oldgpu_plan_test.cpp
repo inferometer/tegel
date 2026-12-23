@@ -570,6 +570,11 @@ void test_planner_success_and_memory_math() {
     const PackSurvey pack = local_a3b_pack();
     check(pack.gguf_dense_bytes() == 2463727616ull, "gguf dense bytes = gguf - PLE table");
     check(pack.dense_load_bytes() == 3273380352ull, "dense load = dense + gguf dense");
+    {
+        PackSurvey held = pack;
+        held.host_tensor_bytes = 500 * kMiB;
+        check(held.dense_load_bytes() == pack.dense_load_bytes() - 500 * kMiB, "gguf tensors no card loads are not counted");
+    }
 
     FakeDevice f;
     check(f.init(8, 6, true), "fake sm86 device for success test");
@@ -614,6 +619,13 @@ void test_planner_success_and_memory_math() {
                   "slots sum across cards");
             check(two.expert_slots_vram > p.expert_slots_vram, "second card increases total VRAM expert slots");
         }
+        PlanOptions o = text_options();
+        o.split = true;
+        const uint64_t small = 3 * kGiB;   // less than the dense weights and the reserve, more than half of them
+        const OldGpuPlan split = plan_oldgpu(pack, {survey_for(*f.dev, ext, small), survey_for(*f75.dev, &g_ops, small)}, o);
+        check(split.supported && split.cards[0].dense_required_bytes == pack.dense_load_bytes() / 2 &&
+                  split.cards[1].dense_required_bytes == pack.dense_load_bytes() / 2,
+              "a split divides the dense weights over the cards");
     }
 
     // INT8 KV accepted by old-GPU QSA v1.

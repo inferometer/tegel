@@ -1,4 +1,4 @@
-// src/models/qwen4exp/oldgpu_runtime.cpp - Qwen4 old-GPU text runtime (single card, single slot).
+// src/models/qwen4exp/oldgpu_runtime.cpp - Qwen4 old-GPU text runtime (one card or a layer split over two, single slot).
 //
 // This is the model-owned forward loop for old GPUs, behind the command line (generate) and the server
 // (oldgpu_session.hpp).  It deliberately does not touch the upstream Blackwell
@@ -31,7 +31,9 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/copy_crew.hpp"
 #include "basalt/core/expert_heat.hpp"
+#include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
@@ -59,6 +61,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -259,20 +262,27 @@ bool row_bytes_for_format(QuantFormat fmt, int64_t cols, int64_t& row_bytes, std
 class OldGpuQwen4Runtime final : public Conversation {
 public:
     OldGpuQwen4Runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, backend::Device& device, const backend_ext::Ops& ext)
+                       float model_eps, const Card& card)
         : o_(o),
           model_file_(model_file),
           gm_(gm),
           n_vocab_(n_vocab),
           eps_(model_eps),
-          device_(device),
-          ext_(ext) {}
-    ~OldGpuQwen4Runtime() override { cleanup(); }
+          device_(*card.device),
+          ext_(*card.ops),
+          hi_(gm.n_layers) {}
+    ~OldGpuQwen4Runtime() override {
+        (void) join();
+        next_.reset();
+        const core::OnDevice on(dev_index_);
+        cleanup();
+    }
 
     OldGpuQwen4Runtime(const OldGpuQwen4Runtime&) = delete;
     OldGpuQwen4Runtime& operator=(const OldGpuQwen4Runtime&) = delete;
 
-    int run();
+    /// Runs the model on this card, or with `next` its first layers here and the rest there.
+    int run(std::unique_ptr<OldGpuQwen4Runtime> next);
 
     // Conversation
     int device() const override { return dev_index_; }
@@ -282,13 +292,14 @@ public:
     bool reset() override;
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
-    bool logits(std::vector<float>& out) override { return compute_logits_last(last_rows_, out); }
+    bool settle() override;
+    bool logits(std::vector<float>& out) override;
     void set_history(const int32_t* tokens, int64_t n) override { history_tokens_.assign(tokens, tokens + n); }
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { position_ = position; }
     model::ModelSession::ExpertCounts expert_counts() const override;
-    model::ModelSession::CardExperts card_experts() const override;
-    uint64_t kv_bytes() const override { return kv_bytes_; }
+    std::vector<model::ModelSession::CardExperts> card_experts() const override;
+    std::vector<model::ModelSession::CardKv> card_kv() const override;
     const std::string& error() const override { return err_; }
 
 private:
@@ -332,6 +343,19 @@ private:
     backend::Device& device_;
     const backend_ext::Ops& ext_;
 
+    // The layers this card runs, and the card that runs those after them. A long prompt chunk runs there on a thread of
+    // its own while this card starts the next one.
+    int64_t lo_ = 0, hi_ = 0;
+    std::unique_ptr<OldGpuQwen4Runtime> next_;
+    std::thread behind_;        // the chunk under way on this card, started by the card before it
+    bool behind_ok_ = true;
+    bool start();
+    int64_t split_layer(uint64_t free_here, uint64_t free_there) const;
+    bool run_stage(int rows, int64_t pos0, bool prompt);
+    bool hand_over(int rows, int64_t pos0, bool prompt);
+    bool take_over(int rows, int64_t pos0, bool prompt);
+    bool join();
+
     std::string err_;
     bool timing_ = false;
     double stage_ms_[kStageCount] = {};
@@ -353,10 +377,15 @@ private:
 
     // Routed experts resident on the card (whole pack blobs); the CPU runs the rest from the mapped section
     core::ExpertCache tier_;    // the slots' memory
-    core::ExpertHeat heat_;     // who is in which slot
-    static constexpr int kSwapsPerStep = 8;   // uploads into the tier after a chunk whose misses ran on the CPU
+    core::ExpertHeat heat_;     // who is in which slot, or on the way there
+    static constexpr int kUploads = 24;       // experts on their way into the tier at once
+    core::ExpertUploads uploads_;
+    bool on_card(int64_t layer, int64_t expert) const {
+        const int32_t slot = heat_.slot_of(layer, expert);
+        return slot != core::ExpertHeat::kNone && uploads_.holds(slot);
+    }
     std::vector<std::pair<int32_t, int32_t>> cpu_misses_;
-    bool admit_misses();
+    void admit_misses();
     int64_t routed_ = 0, routed_card_ = 0;
     bool fill_expert_tier();
 
@@ -366,6 +395,9 @@ private:
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
     uint64_t stream_blob_ = 0;                // bytes from one blob to the next
+    uint8_t* h_stream_buf_ = nullptr;         // its pinned twin, filled by the crew
+    static constexpr int kCopyHelpers = 3;
+    core::CopyCrew crew_;
     cudaStream_t up_stream_ = nullptr;
     cudaEvent_t up_done_[2] = {}, use_done_[2] = {};
     bool run_card_experts(LayerRuntime& L, const int32_t* ids, int rows, int top_k, bool stream_misses, int& n_items);
@@ -530,6 +562,8 @@ private:
 };
 
 void OldGpuQwen4Runtime::cleanup() {
+    uploads_.close();
+    crew_.close();
     if (stream_ != nullptr) {
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
@@ -1046,8 +1080,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "draft vocabularies are not implemented in the old-GPU Qwen4 v1 runtime";
         return false;
     }
-    if (o_.gpus.cards.size() != 1) {
-        err_ = "the old-GPU Qwen4 v1 runtime runs one card; select a single card with --gpu 0";
+    if (o_.gpus.cards.size() > 2 || (o_.gpus.cards.size() == 2 && o_.gpus.mode != program::GpuMode::Split)) {
+        err_ = "the old-GPU Qwen4 runtime runs one card, or two with --gpu-mode split";
         return false;
     }
     const std::string kv = o_.kv.empty() ? std::string("fp16") : o_.kv;
@@ -1269,10 +1303,11 @@ bool OldGpuQwen4Runtime::setup_global_plans() {
     const int64_t hc = gm_.hc;
     const int64_t N = gm_.n_embd;
     const int64_t D = hc * N;
-    if (!resolve_hc_plan("output_hc", false, out_hc_)) return false;
+    const bool last = hi_ == gm_.n_layers;
+    if (last && !resolve_hc_plan("output_hc", false, out_hc_)) return false;
 
     // Head output weight: logical rows = n_vocab, cols = n_embd.
-    if (!resolve_linear("output.weight", n_vocab_, N, TensorRole::Head, head_plan_)) return false;
+    if (last && !resolve_linear("output.weight", n_vocab_, N, TensorRole::Head, head_plan_)) return false;
 
     if (has_ple_) {
         ple_plan_ = PlePlan{};
@@ -1339,7 +1374,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
         return s;
     }();
 
-    for (int64_t l = 0; l < gm_.n_layers; ++l) {
+    for (int64_t l = lo_; l < hi_; ++l) {
         LayerRuntime& L = layers_[static_cast<size_t>(l)];
         const std::string b = "blk." + std::to_string(l) + ".";
         if (!resolve_hc_plan(b + "hc_attn", true, L.hc_attn)) return false;
@@ -1469,7 +1504,7 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             return false;
         }
         for (LayerRuntime& L : layers_) {
-            if (!L.is_qsa)
+            if (L.gdn_slot >= 0)
                 L.gdn_state = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_gdn_state_all_) +
                                                        static_cast<uint64_t>(L.gdn_slot) * gdn_state_bytes_);
         }
@@ -1655,10 +1690,13 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         for (const LayerRuntime& L : layers_)
             if (L.is_qsa) scratch = std::max(scratch, backend_ext::qsa_attn_scratch_bytes(piece_rows_, L.qsa_attn_plan.shape, cap_));
     }
-    for (const ExpertLayoutRow& ex : expert_layers_) stream_blob_ = std::max<uint64_t>(stream_blob_, ex.blob_bytes);
+    for (int64_t l = lo_; l < hi_; ++l)
+        stream_blob_ = std::max<uint64_t>(stream_blob_, expert_layers_[static_cast<size_t>(l)].blob_bytes);
     stream_blob_ = (stream_blob_ + 255ull) & ~255ull;
     d_stream_buf_ = alloc_dev_raw<uint8_t>(2 * kStreamBlobs * stream_blob_ + core::ExpertCache::kReadPast, "expert upload buffer");
-    if (d_stream_buf_ == nullptr) return false;
+    h_stream_buf_ = alloc_host<uint8_t>(2 * kStreamBlobs * stream_blob_, "pinned expert upload buffer");
+    if (d_stream_buf_ == nullptr || h_stream_buf_ == nullptr) return false;
+    crew_.open(kCopyHelpers);
     cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
     for (int h = 0; h < 2; ++h) {
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
@@ -1703,6 +1741,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
 }
 
 bool OldGpuQwen4Runtime::load_plans() {
+    has_ple_ = has_ple_ && lo_ <= gm_.ple_layer && gm_.ple_layer < hi_;
     if (has_ple_ && ext_.ple_block == nullptr) {
         err_ = "qwen4exp backend extension is missing ple_block";
         return false;
@@ -1726,6 +1765,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         for (int64_t e = 0; e < gm_.n_expert; ++e)
             for (int64_t l = 0; l < gm_.n_layers; ++l) ranked.emplace_back(static_cast<int32_t>(l), static_cast<int32_t>(e));
     }
+    std::erase_if(ranked, [&](const auto& r) { return r.first < lo_ || r.first >= hi_; });
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         err_ = "cannot read the card's free memory";
@@ -1759,9 +1799,10 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
                 return false;
         }
         if (!sync_stream("expert tier fill")) return false;
+        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_)) return false;
     }
-    basalt::log::info("basalt generate", "experts: %zu of %lld in VRAM (%.2f GiB, %s)", slots,
-                      static_cast<long long>(gm_.n_layers * gm_.n_expert), static_cast<double>(used) / 1073741824.0,
+    basalt::log::info("basalt generate", "layers %lld-%lld on CUDA%d, experts: %zu of %zu in VRAM (%.2f GiB, %s)",
+                      static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), dev_index_, slots, ranked.size(), static_cast<double>(used) / 1073741824.0,
                       o_.expert_profile.empty() ? "no profile" : "ranked by the profile");
     return true;
 }
@@ -1887,19 +1928,69 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
                             "PLE emb"))
             return false;
     }
+    return run_stage(rows, pos0, prompt);
+}
+
+/// This card's layers over the rows in d_R_, then the next card's.
+bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
+    if (!uploads_.collect(false, err_)) return false;
     if (n_qsa_ > 0) {
         if (!fill_and_upload_chunk_meta(rows, pos0)) return false;
     }
     if (!mark(kStageHost)) return false;
-    for (int64_t l = 0; l < gm_.n_layers; ++l) {
+    for (int64_t l = lo_; l < hi_; ++l) {
         if (!run_layer(static_cast<int>(l), rows, prompt)) return false;
     }
+    if (!sync_stream("chunk end")) return false;
     if (tier_.valid()) {
         heat_.advance(rows);
-        if (!admit_misses()) return false;
+        admit_misses();
     }
-    if (!sync_stream("chunk end")) return false;
+    return next_ == nullptr || hand_over(rows, pos0, prompt);
+}
+
+bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt) {
+    OldGpuQwen4Runtime& n = *next_;
+    if (!settle()) return false;
+    if (!copy_d2h_sync(n.h_R_, d_R_, static_cast<size_t>(rows * gm_.hc * gm_.n_embd) * sizeof(float), "R to the next card"))
+        return false;
+    if (!mark(kStageHost)) return false;
+    n.last_rows_ = rows;
+    if (rows <= kCpuRows) {   // the CPU experts serve one card at a time
+        if (n.take_over(rows, pos0, prompt)) return true;
+        err_ = n.err_;
+        return false;
+    }
+    n.behind_ = std::thread([&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
     return true;
+}
+
+bool OldGpuQwen4Runtime::take_over(int rows, int64_t pos0, bool prompt) {
+    const core::OnDevice on(dev_index_);
+    stage_t0_ = std::chrono::steady_clock::now();
+    return copy_h2d_async(d_R_, h_R_, static_cast<size_t>(rows * gm_.hc * gm_.n_embd) * sizeof(float), "R from the card before") &&
+           run_stage(rows, pos0, prompt);
+}
+
+bool OldGpuQwen4Runtime::join() {
+    if (behind_.joinable()) behind_.join();
+    return std::exchange(behind_ok_, true);
+}
+
+bool OldGpuQwen4Runtime::settle() {
+    if (next_ == nullptr || next_->join()) return true;
+    err_ = next_->err_;
+    return false;
+}
+
+bool OldGpuQwen4Runtime::logits(std::vector<float>& out) {
+    if (next_ == nullptr) return compute_logits_last(last_rows_, out);
+    if (!settle()) return false;
+    const core::OnDevice on(next_->dev_index_);
+    next_->stage_t0_ = std::chrono::steady_clock::now();
+    if (next_->compute_logits_last(next_->last_rows_, out)) return true;
+    err_ = next_->err_;
+    return false;
 }
 
 bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
@@ -2104,23 +2195,21 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
 }
 
 /// Uploads the hottest experts the CPU just ran into the tier.  The stream orders each copy after the slot's last reader.
-bool OldGpuQwen4Runtime::admit_misses() {
+/// Starts the hottest of the last chunk's CPU misses on their way into the tier. The chunk's device work has ended.
+void OldGpuQwen4Runtime::admit_misses() {
     const auto hotter = [&](const auto& a, const auto& b) {
         const double x = heat_.heat(a.first, a.second), y = heat_.heat(b.first, b.second);
         return x != y ? x > y : a < b;
     };
-    const size_t n = std::min<size_t>(kSwapsPerStep, cpu_misses_.size());
+    const size_t n = std::min(static_cast<size_t>(uploads_.room()), cpu_misses_.size());
     std::partial_sort(cpu_misses_.begin(), cpu_misses_.begin() + static_cast<std::ptrdiff_t>(n), cpu_misses_.end(), hotter);
     for (size_t i = 0; i < n; ++i) {
         const auto [l, e] = cpu_misses_[i];
         const int32_t slot = heat_.take(l, e);
-        if (slot == core::ExpertHeat::kNone) continue;
-        if (!tier_.fill_slot(slot, expert_blob(l, e), stream_, err_,
-                             static_cast<int64_t>(expert_layers_[static_cast<size_t>(l)].blob_bytes)))
-            return false;
+        if (slot != core::ExpertHeat::kNone)
+            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes);
     }
     cpu_misses_.clear();
-    return true;
 }
 
 /// Runs the resident experts, then with `stream_misses` the others in batches of kStreamBlobs, and names each routed
@@ -2143,7 +2232,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
     std::vector<Batch> batches(1);
     for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e) {
         if (by_expert[static_cast<size_t>(e)].empty()) continue;
-        if (heat_.slot_of(li, e) != core::ExpertHeat::kNone) {
+        if (on_card(li, e)) {
             batches[0].experts.push_back(e);
         } else if (stream_misses) {
             if (batches.size() == 1 || batches.back().experts.size() == kStreamBlobs) batches.emplace_back();
@@ -2193,12 +2282,16 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, i
         if (t.calls.empty()) continue;
         const size_t half = b & 1;
         if (b > 0) {
-            if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[half], 0), "expert stream wait")) return false;
+            const size_t at = half * kStreamBlobs * stream_blob_;
+            if (!queued(cudaEventSynchronize(up_done_[half]), "expert upload buffer")) return false;
+            std::vector<core::CopyCrew::Piece> pieces;
             for (size_t k = 0; k < t.experts.size(); ++k)
-                if (!queued(cudaMemcpyAsync(d_stream_buf_ + (half * kStreamBlobs + k) * stream_blob_,
-                                            expert_blob(li, t.experts[k]), blob_bytes, cudaMemcpyHostToDevice, up_stream_),
-                            "expert upload"))
-                    return false;
+                pieces.push_back({h_stream_buf_ + at + k * stream_blob_, expert_blob(li, t.experts[k]), blob_bytes});
+            crew_.copy(pieces);
+            if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[half], 0), "expert stream wait") ||
+                !queued(cudaMemcpyAsync(d_stream_buf_ + at, h_stream_buf_ + at, t.experts.size() * stream_blob_,
+                                        cudaMemcpyHostToDevice, up_stream_), "expert upload"))
+                return false;
             if (!queued(cudaEventRecord(up_done_[half], up_stream_), "expert upload event") ||
                 !queued(cudaStreamWaitEvent(stream_, up_done_[half], 0), "expert upload wait"))
                 return false;
@@ -2280,7 +2373,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     for (size_t i = 0; i < n_slots; ++i) {
         h_route_w_[i] = weights[i];
         h_route_src_[i] = -1;
-        if (heat_.slot_of(li, ids[i]) != core::ExpertHeat::kNone) continue;
+        if (on_card(li, ids[i])) continue;
         ++miss_slots;
         if (std::exchange(seen[static_cast<size_t>(ids[i])], uint8_t{1}) != 0) continue;
         ++misses;
@@ -2293,6 +2386,8 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
             const double w = heat_.use_weight(r);
             for (int k = 0; k < top_k; ++k) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], w);
         }
+    // streamed experts enter the tier on this stream, so the places on their way are settled first
+    if (stream_misses && !uploads_.collect(true, err_)) return false;
     int n_items = 0;
     if (!run_card_experts(L, ids.data(), rows, top_k, stream_misses, n_items)) return false;
     for (size_t i = 0; i < n_slots; ++i)
@@ -2400,9 +2495,23 @@ void OldGpuQwen4Runtime::running_state(core::RunningState& s) const {
         s.regions.push_back({ple_hist_dev_, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
     for (const LayerRuntime& L : layers_)   // the open block's keys, then the dead key
         if (L.is_qsa) s.regions.push_back({L.qsa_ib.tail, static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float)});
+    if (next_ == nullptr) return;
+    core::RunningState there;
+    next_->running_state(there);
+    s.peer_regions = std::move(there.regions);
+    s.peer_stream = there.stream;
+    s.peer_device = next_->dev_index_;
 }
 
 bool OldGpuQwen4Runtime::reset() {
+    if (next_ != nullptr) {
+        const core::OnDevice on(next_->dev_index_);
+        if (!settle()) return false;
+        if (!next_->reset()) {
+            err_ = next_->err_;
+            return false;
+        }
+    }
     core::RunningState s;
     running_state(s);
     for (const core::DeviceRegion& r : s.regions)
@@ -2416,6 +2525,7 @@ bool OldGpuQwen4Runtime::reset() {
 }
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
+    if (n <= kCpuRows && !settle()) return false;
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
         return false;
@@ -2432,38 +2542,101 @@ model::ModelSession::ExpertCounts OldGpuQwen4Runtime::expert_counts() const {
     model::ModelSession::ExpertCounts c;
     c.hits = routed_card_;
     c.lookups = routed_;
+    if (next_ == nullptr) return c;
+    const auto there = next_->expert_counts();
+    c.hits += there.hits;
+    c.lookups += there.lookups;
     return c;
 }
 
-model::ModelSession::CardExperts OldGpuQwen4Runtime::card_experts() const {
-    return {dev_index_, tier_.slots(), static_cast<uint64_t>(tier_.bytes())};
+std::vector<model::ModelSession::CardExperts> OldGpuQwen4Runtime::card_experts() const {
+    std::vector<model::ModelSession::CardExperts> all = {{dev_index_, tier_.slots(), static_cast<uint64_t>(tier_.bytes())}};
+    if (next_ != nullptr) all.push_back(next_->card_experts().front());
+    return all;
 }
 
-int OldGpuQwen4Runtime::run() {
+std::vector<model::ModelSession::CardKv> OldGpuQwen4Runtime::card_kv() const {
+    std::vector<model::ModelSession::CardKv> all = {{dev_index_, kv_bytes_}};
+    if (next_ != nullptr) all.push_back(next_->card_kv().front());
+    return all;
+}
+
+/// Opens the card's stream, checks the request and reads the pack's tables.
+bool OldGpuQwen4Runtime::start() {
     dev_index_ = device_.caps().device_index;
-    if (dev_index_ < 0) {
-        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: backend device has no CUDA ordinal");
-        return 2;
-    }
-    const cudaError_t se = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
-    if (se != cudaSuccess || stream_ == nullptr) {
+    const core::OnDevice on(dev_index_);
+    if (const cudaError_t e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking); e != cudaSuccess) {
         stream_ = nullptr;
-        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: cannot create stream: %s", cuda_text(se));
-        return 1;
-    }
-    if (!validate_request()) {
-        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", err_.c_str());
-        return 2;
-    }
-    if (!parse_pack()) {
-        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", err_.c_str());
-        return 1;
-    }
-    if (!load_plans()) {
-        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", err_.c_str());
-        return 1;
+        err_ = std::string("cannot create stream: ") + cuda_text(e);
+        return false;
     }
     timing_ = basalt::core::diagnostics().decode_timing;
+    return parse_pack();
+}
+
+/// The first layer of the second card: gpu-share's part of the layers, or where the cards hold the same share of their
+/// experts, so neither is the one that waits for the host.
+int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there) const {
+    const int64_t least_cut = gm_.ple_layer + 1;   // the n-gram rows are gathered on the first card
+    const model::GpuCards& g = o_.gpus;
+    if (g.diag_cut > 0 || !g.given.empty()) {
+        const int64_t cut = g.diag_cut > 0 ? g.diag_cut : std::llround(g.given.front() * static_cast<double>(gm_.n_layers));
+        return std::clamp<int64_t>(cut, least_cut, gm_.n_layers - 1);
+    }
+    std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0), experts(dense);
+    double head = 0.0;
+    const auto count = [&](const std::string& name, uint64_t bytes) {
+        int layer = -1;
+        if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers)
+            dense[static_cast<size_t>(layer)] += static_cast<double>(bytes);
+        else if (name.rfind("output", 0) == 0) head += static_cast<double>(bytes);
+    };
+    for (const auto& [name, row] : dense_rows_) {
+        const auto native = meta_tensors_.find(name);
+        count(name, row.dst_bytes > 0 ? row.dst_bytes : native != meta_tensors_.end() ? native->second.bytes : 0);
+    }
+    for (size_t l = 0; l < experts.size(); ++l)
+        experts[l] = static_cast<double>(expert_layers_[l].blob_bytes) * static_cast<double>(gm_.n_expert);
+    const auto share = [&](int64_t from, int64_t to, double room) {
+        double want = 0.0;
+        for (int64_t l = from; l < to; ++l) {
+            room -= dense[static_cast<size_t>(l)];
+            want += experts[static_cast<size_t>(l)];
+        }
+        return room / want;
+    };
+    int64_t best = least_cut;
+    double best_share = -INFINITY;
+    for (int64_t cut = least_cut; cut < gm_.n_layers; ++cut) {
+        const double least = std::min(share(0, cut, static_cast<double>(free_here)),
+                                      share(cut, gm_.n_layers, static_cast<double>(free_there) - head));
+        if (least > best_share) {
+            best_share = least;
+            best = cut;
+        }
+    }
+    return best;
+}
+
+int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
+    const auto fail = [&](int code, const std::string& why) {
+        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", why.c_str());
+        return code;
+    };
+    if (!validate_request()) return fail(2, err_);
+    if (!start()) return fail(1, err_);
+    if (next != nullptr) {
+        if (!next->start()) return fail(1, next->err_);
+        size_t here = 0, there = 0, total = 0;
+        cudaError_t e = core::gpu_mem_info(&here, &total);
+        const core::OnDevice on(next->dev_index_);
+        if (e == cudaSuccess) e = core::gpu_mem_info(&there, &total);
+        if (e != cudaSuccess) return fail(1, "cannot read the cards' free memory");
+        hi_ = next->lo_ = split_layer(here, there);
+        if (!next->load_plans()) return fail(1, next->err_);
+    }
+    if (!load_plans()) return fail(1, err_);
+    next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
     return generate();
 }
@@ -2519,6 +2692,7 @@ int OldGpuQwen4Runtime::generate() {
     if (!write_diag_logits()) return 1;
     const auto t_prompt = std::chrono::steady_clock::now();
     report_stages("prompt", n_prompt);
+    if (next_ != nullptr) next_->report_stages("prompt, second card", n_prompt);
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
 
     std::vector<int64_t> produced;
@@ -2567,29 +2741,31 @@ int OldGpuQwen4Runtime::generate() {
     }
     const auto t_end = std::chrono::steady_clock::now();
     report_stages("decode", static_cast<int64_t>(produced.size()) - 1);
+    if (next_ != nullptr) next_->report_stages("decode, second card", static_cast<int64_t>(produced.size()) - 1);
     const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
+    const auto ran = expert_counts();
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, decode_ms, prefill_ms, ttft_ms);
     basalt::log::info("basalt generate",
                       "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "
                       "%.1f%% of the routed experts ran on the card",
                       static_cast<long long>(n_prompt), static_cast<long long>(produced.size()),
-                      routed_ > 0 ? 100.0 * static_cast<double>(routed_card_) / static_cast<double>(routed_) : 0.0);
+                      ran.lookups > 0 ? 100.0 * static_cast<double>(ran.hits) / static_cast<double>(ran.lookups) : 0.0);
     return 0;
 }
 
 }  // namespace
 
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, backend::Device& device, const backend_ext::Ops& ext) {
-    const int dev_index = device.caps().device_index;
-    if (dev_index < 0) {
-        basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: backend device has no CUDA ordinal");
-        return 2;
-    }
-    const core::OnDevice on(dev_index);
-    OldGpuQwen4Runtime rt(o, model_file, gm, n_vocab, model_eps, device, ext);
-    return rt.run();
+                       float model_eps, const std::vector<Card>& cards) {
+    for (const Card& c : cards)
+        if (c.device->caps().device_index < 0) {
+            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: backend device has no CUDA ordinal");
+            return 2;
+        }
+    const core::OnDevice on(cards.front().device->caps().device_index);
+    const auto make = [&](const Card& c) { return std::make_unique<OldGpuQwen4Runtime>(o, model_file, gm, n_vocab, model_eps, c); };
+    return make(cards.front())->run(cards.size() > 1 ? make(cards[1]) : nullptr);
 }
 
 }  // namespace basalt::models::qwen4exp::oldgpu
@@ -2600,8 +2776,7 @@ int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::Mode
 
 namespace basalt::models::qwen4exp::oldgpu {
 
-int run_oldgpu_runtime(Options&, core::ModelFile&, const core::ModelGeometry&, int64_t, float,
-                       backend::Device&, const backend_ext::Ops&) {
+int run_oldgpu_runtime(Options&, core::ModelFile&, const core::ModelGeometry&, int64_t, float, const std::vector<Card>&) {
     basalt::log::error("basalt generate",
                        "old-GPU Qwen4 execution needs a legacy/modern old-GPU profile build (this build has no "
                        "old-GPU Qwen4 runtime)");

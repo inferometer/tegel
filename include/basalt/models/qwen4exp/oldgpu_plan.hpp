@@ -60,6 +60,7 @@ struct PackSurvey {
     uint64_t dense_bytes = 0;
     uint64_t gguf_bytes = 0;        ///< includes the PLE table (`gguf` section holds non-expert source tensors)
     uint64_t ple_table_bytes = 0;   ///< per_layer_token_embd.weight bytes inside `gguf` (host-read n-gram table)
+    uint64_t host_tensor_bytes = 0; ///< other `gguf` bytes no card loads: the token embedding, tensors `dense` holds converted
     uint64_t experts_bytes = 0;
     uint64_t hc8_bytes = 0;
     uint64_t vision_bytes = 0;
@@ -85,7 +86,7 @@ struct PackSurvey {
     bool has_hc8_section = false;
     bool has_hc_fp8_section = false; ///< pack carries Blackwell hc_fp8 rows (not supported by old-GPU v1)
 
-    /// Bytes of active dense weights (dense section + non-PLE gguf tensors) the main card loads.
+    /// Bytes of active dense weights (dense section + the gguf tensors read in their own form) the cards load.
     uint64_t dense_load_bytes() const;
     uint64_t gguf_dense_bytes() const;
 };
@@ -103,6 +104,7 @@ struct DeviceSurvey {
 struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
     std::string kv = "fp16";
+    bool split = false;               ///< the layers are divided over the cards, and the dense weights with them
     bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
     bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
@@ -113,7 +115,7 @@ struct PlanOptions {
 struct CardPlan {
     std::string label;                ///< "NVIDIA GeForce RTX 3070 (sm_86)"
     uint64_t vram_budget_bytes = 0;   ///< memory budget after reserve
-    uint64_t dense_required_bytes = 0;///< dense load placed on this card (main card only)
+    uint64_t dense_required_bytes = 0;///< dense load placed on this card (the main card's, or an even share of a split)
     uint64_t expert_slots = 0;        ///< expert blobs this card's remaining VRAM holds
     uint64_t expert_bytes_in_vram = 0;
     std::vector<std::string> refusals;

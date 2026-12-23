@@ -146,6 +146,9 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
+An old-GPU build runs Qwen3.8-Flash-Next and Qwen4-35B-A3B on one card or split over two, of any two architectures it covers.
+Without `gpu-share` the cut is where both cards hold the same share of their layers' experts; with it, the share is of the layers.
+
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 

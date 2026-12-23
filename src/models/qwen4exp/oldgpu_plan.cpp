@@ -236,7 +236,8 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
 }
 
 uint64_t PackSurvey::gguf_dense_bytes() const {
-    return gguf_bytes > ple_table_bytes ? gguf_bytes - ple_table_bytes : (ple_table_bytes == 0 ? gguf_bytes : 0);
+    const uint64_t host = ple_table_bytes + host_tensor_bytes;
+    return gguf_bytes > host ? gguf_bytes - host : 0;
 }
 
 uint64_t PackSurvey::dense_load_bytes() const { return dense_bytes + gguf_dense_bytes(); }
@@ -310,7 +311,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         const DeviceSurvey& survey = cards[ci];
         CardPlan card;
         card.label = card_label(survey);
-        card.dense_required_bytes = ci == 0 ? dense_load : 0;
+        card.dense_required_bytes = options.split ? dense_load / cards.size() : ci == 0 ? dense_load : 0;
 
         if (survey.device == nullptr) {
             add_refusal(card, "no backend::Device attached/opened for this card");
@@ -371,13 +372,13 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
             }
         }
 
-        // Memory budget: main card holds dense weights, every card can hold expert slots.
+        // Memory budget: dense weights, then expert slots.
         const uint64_t raw = survey.free_bytes != 0 ? survey.free_bytes
                                                      : (survey.device != nullptr ? survey.device->caps().mem_bytes : 0);
         card.vram_budget_bytes =
             raw > options.vram_reserve_bytes ? raw - options.vram_reserve_bytes : 0;
-        if (ci == 0 && survey.device != nullptr && dense_load > card.vram_budget_bytes) {
-            add_refusal(card, "dense weights " + gib(dense_load) + " exceed this card's VRAM budget " +
+        if (survey.device != nullptr && card.dense_required_bytes > card.vram_budget_bytes) {
+            add_refusal(card, "dense weights " + gib(card.dense_required_bytes) + " exceed this card's VRAM budget " +
                                   gib(card.vram_budget_bytes) + " after the " + gib(options.vram_reserve_bytes) +
                                   " reserve (dense host offload is not part of v1)");
         }
@@ -434,7 +435,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     }
     out << "\n";
     out << "  weights: dense section " << gib(pack.dense_bytes) << " + gguf dense " << gib(pack.gguf_dense_bytes())
-        << " = " << gib(dense_load) << " on the main card; PLE table " << gib(pack.ple_table_bytes)
+        << " = " << gib(dense_load) << (options.split ? " divided over the cards" : " on the main card") << "; PLE table " << gib(pack.ple_table_bytes)
         << (pack.has_ple_table ? " (host n-gram table)" : " (none)");
     if (pack.has_vision_pack) out << "; vision pack " << gib(pack.vision_bytes) << " (unused by v1)";
     if (pack.has_hc8_section) out << "; hc8 copies " << gib(pack.hc8_bytes) << " (optional)";

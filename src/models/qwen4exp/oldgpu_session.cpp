@@ -37,6 +37,7 @@ public:
             at += n;
             if (r.progress) r.progress(at);
         }
+        if (!c_.settle()) return {Status::Error, c_.error()};
         return {};
     }
 
@@ -119,8 +120,8 @@ public:
     }
 
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
-    std::vector<CardExperts> experts_by_card() const override { return {c_.card_experts()}; }
-    std::vector<CardKv> kv_by_card() const override { return {{c_.device(), c_.kv_bytes()}}; }
+    std::vector<CardExperts> experts_by_card() const override { return c_.card_experts(); }
+    std::vector<CardKv> kv_by_card() const override { return c_.card_kv(); }
     std::string info_words() const override { return "kv=" + kv_; }
 
 private:

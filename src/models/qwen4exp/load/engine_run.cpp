@@ -224,15 +224,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     const basalt::core::Json* tid = t.get("type_id");
                     if (tid == nullptr) continue;
                     const QF fmt = basalt::backend::quant_format_from_type(static_cast<uint16_t>(tid->u64()));
+                    const basalt::core::Json* size = t.get("bytes");
+                    const uint64_t bytes = size != nullptr ? size->u64() : 0;
                     if (name == "per_layer_token_embd.weight") {
                         survey.ple_table_fmt = fmt;
-                        const basalt::core::Json* bytes = t.get("bytes");
-                        survey.ple_table_bytes = bytes != nullptr ? bytes->u64() : 0;
+                        survey.ple_table_bytes = bytes;
                         survey.has_ple_table = true;
                         continue;
                     }
                     if (name == "token_embd.weight") {
                         survey.embedding_fmt = fmt;
+                        survey.host_tensor_bytes += bytes;
                         continue;
                     }
                     if (name == "output.weight") {
@@ -240,7 +242,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                         continue;
                     }
                     if (name.find("_exps.") != std::string::npos) continue;
-                    if (dense_stored.count(name) != 0) continue;
+                    if (dense_stored.count(name) != 0) {
+                        survey.host_tensor_bytes += bytes;
+                        continue;
+                    }
                     if (dense_native.count(name) == 0) continue;
                     if (fmt != QF::Unknown) survey.gguf_formats.push_back(fmt);
                 }
@@ -274,6 +279,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             oldgpu::PlanOptions popts;
             popts.kv = o.kv.empty() ? "fp16" : o.kv;
+            popts.split = o.gpus.mode == basalt::program::GpuMode::Split;
             popts.vision_requested = o.vision;
             popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
             // the runtime captures no graphs and allocates everything before its expert tier, so the least reserve is enough
@@ -290,11 +296,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return 2;
             }
             basalt::log::info("basalt generate", "%s", plan.reason.c_str());
-            if (card_surveys.empty() || card_surveys.front().device == nullptr ||
-                card_surveys.front().extension == nullptr) {
+            std::vector<oldgpu::Card> run_cards;
+            for (const oldgpu::DeviceSurvey& ds : card_surveys) run_cards.push_back({ds.device, ds.extension});
+            if (run_cards.empty() || std::any_of(run_cards.begin(), run_cards.end(), [](const oldgpu::Card& c) {
+                    return c.device == nullptr || c.ops == nullptr;
+                })) {
                 basalt::log::error("basalt generate",
-                                   "old-GPU Qwen4 runtime: the plan passed but no usable backend device/extension is "
-                                   "attached to the main card");
+                                   "old-GPU Qwen4 runtime: the plan passed but a card has no usable backend device/extension");
                 return 2;
             }
             o.vram_reserve_mib = static_cast<int>(reserve_mib);
@@ -304,8 +312,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 uint64_t bytes = 0;
                 if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) o.expert_profile = prof;
             }
-            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, *card_surveys.front().device,
-                                              *card_surveys.front().extension);
+            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards);
         }
 #endif
         // INFERRUM-END
