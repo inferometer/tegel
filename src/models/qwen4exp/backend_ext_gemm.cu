@@ -7,6 +7,7 @@
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <string>
 
@@ -295,6 +296,55 @@ __global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64
     warp_dot<F, Round, J, M>(w, row_bytes, cols, o, out_rows, xt, ot);
 }
 
+/// A long batch against weights a lane reads one at a time.  Nothing but the reads bounds it, so a warp takes a tile large
+/// enough for five products a read, and reads kWideSteps groups of 32 elements before it uses them.
+constexpr int kWideThreads = 128, kWideTokens = 16, kWideRows = 8, kWideSteps = 2;
+
+template <QuantFormat F, bool Round>
+__global__ void gemm_wide_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64_t out_rows, const float* x,
+                                 float* out) {
+    const int64_t o = (static_cast<int64_t>(blockIdx.x) * (kWideThreads / 32) + (threadIdx.x >> 5)) * kWideRows;
+    if (o >= out_rows) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t t = static_cast<int64_t>(blockIdx.y) * kWideTokens;
+    float acc[kWideRows][kWideTokens];
+#pragma unroll
+    for (int m = 0; m < kWideRows; ++m)
+#pragma unroll
+        for (int j = 0; j < kWideTokens; ++j) acc[m][j] = 0.0f;
+    for (int base = 0; base < cols; base += 32 * kWideSteps) {
+        float xk[kWideSteps][kWideTokens], v[kWideSteps][kWideRows];
+#pragma unroll
+        for (int n = 0; n < kWideSteps; ++n) {
+            const int at = base + 32 * n;
+            const bool in = at + lane < cols;
+#pragma unroll
+            for (int j = 0; j < kWideTokens; ++j) xk[n][j] = in ? x[(t + j) * cols + at + lane] : 0.0f;
+#pragma unroll
+            for (int m = 0; m < kWideRows; ++m) {
+                v[n][m] = 0.0f;
+                if (!in) continue;
+                Lane<F> l;
+                l.block(w + min(o + m, out_rows - 1) * row_bytes + at / 32 * Lane<F>::kBytes, lane);
+                v[n][m] = Round ? math::round_bf16(l.at(0)) : l.at(0);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < kWideSteps; ++n)
+#pragma unroll
+            for (int m = 0; m < kWideRows; ++m)
+#pragma unroll
+                for (int j = 0; j < kWideTokens; ++j) acc[m][j] = fmaf(v[n][m], xk[n][j], acc[m][j]);
+    }
+#pragma unroll
+    for (int m = 0; m < kWideRows; ++m)
+#pragma unroll
+        for (int j = 0; j < kWideTokens; ++j) {
+            const float a = lane_sum(acc[m][j]);
+            if (lane == 0 && o + m < out_rows) out[(t + j) * out_rows + o + m] = a;
+        }
+}
+
 /// J neighbouring items share a blob.
 template <QuantFormat F, int J>
 __global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64_t row_bytes, int cols, int64_t out_rows,
@@ -324,6 +374,15 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
     constexpr int64_t kMaxY = 65535;
     const int cols = static_cast<int>(w.cols);
     int64_t t = 0;
+    if constexpr (Lane<F>::kSpan == 32) {
+        while (rows - t >= kWideTokens) {
+            const int64_t groups = std::min((rows - t) / kWideTokens, kMaxY);
+            constexpr int64_t n = kWideThreads / 32 * kWideRows;
+            gemm_wide_kernel<F, Round><<<dim3(static_cast<unsigned>((w.rows + n - 1) / n), static_cast<unsigned>(groups)), kWideThreads, 0, s>>>(
+                w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
+            t += groups * kWideTokens;
+        }
+    }
     while (rows - t >= kGroup) {
         int64_t groups = (rows - t) / kGroup;
         if (groups > kMaxY) groups = kMaxY;
