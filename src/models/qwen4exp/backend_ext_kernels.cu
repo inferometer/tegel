@@ -312,28 +312,39 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
 
 // ---- Qwen4 GDN ------------------------------------------------------------------------------------------------
 
-constexpr int64_t kMaxConvKernel = 8;
+constexpr int kGdnConv = 4;           ///< the convolution length the kernel is built for
 constexpr int64_t kGdnState = 128;   ///< the state size the recurrence is built for
 
-/// Per channel over the rows in order: h = silu(conv(history, raw)); the history advances.  In place on qkv.
-__global__ void gdn_conv_kernel(MatView conv, float* qkv, float* hist, int64_t rows, int64_t C, int64_t K) {
+/// Per channel over the rows in order: h = silu(conv(history, raw)); the history advances.  In place on qkv.  A thread
+/// has a channel, so it reads kAhead rows at once: they, not the arithmetic, take the time.
+__global__ void gdn_conv_kernel(MatView conv, float* qkv, float* hist, int64_t rows, int64_t C) {
+    constexpr int kAhead = 8, H = kGdnConv - 1;
     const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    const int64_t H = K - 1;
     const uint8_t* cw = conv.data + c * conv.row_bytes;
-    float w[kMaxConvKernel], h[kMaxConvKernel];
-    for (int64_t k = 0; k < K; ++k) w[k] = math::load_elem(cw, conv.fmt, k);
-    for (int64_t k = 0; k < H; ++k) h[k] = hist[c * H + k];
-    for (int64_t t = 0; t < rows; ++t) {
-        const float raw = qkv[t * C + c];
-        float sum = 0.0f;
-        for (int64_t k = 0; k < H; ++k) sum = fmaf(h[k], w[k], sum);
-        sum = fmaf(raw, w[H], sum);
-        for (int64_t k = 0; k + 1 < H; ++k) h[k] = h[k + 1];
-        h[H - 1] = raw;
-        qkv[t * C + c] = math::silu(sum);
-    }
-    for (int64_t k = 0; k < H; ++k) hist[c * H + k] = h[k];
+    float w[kGdnConv], h[H + kAhead];   // the last H raw rows, then the rows being read
+#pragma unroll
+    for (int k = 0; k < kGdnConv; ++k) w[k] = math::load_elem(cw, conv.fmt, k);
+#pragma unroll
+    for (int k = 0; k < H; ++k) h[k] = hist[c * H + k];
+    const auto step = [&]<int N>(int64_t t) {
+#pragma unroll
+        for (int n = 0; n < N; ++n) h[H + n] = qkv[(t + n) * C + c];
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < kGdnConv; ++k) sum = fmaf(h[n + k], w[k], sum);
+            qkv[(t + n) * C + c] = math::silu(sum);
+        }
+#pragma unroll
+        for (int k = 0; k < H; ++k) h[k] = h[k + N];
+    };
+    int64_t t = 0;
+    for (; t + kAhead <= rows; t += kAhead) step.template operator()<kAhead>(t);
+    for (; t < rows; ++t) step.template operator()<1>(t);
+#pragma unroll
+    for (int k = 0; k < H; ++k) hist[c * H + k] = h[k];
 }
 
 /// L2 norm of the q and k heads, one warp per (row, head).
@@ -459,9 +470,10 @@ __global__ void gdn_close_kernel(float* y, const float* z, const float* norm_w, 
 
 Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (plan.n_embd <= 0 || plan.conv_channels <= 0 || plan.k_heads <= 0 || plan.v_heads <= 0 ||
-        plan.conv_kernel < 2 || plan.conv_kernel > kMaxConvKernel)
+        plan.conv_kernel <= 0)
         return err("gdn: invalid geometry");
     if (plan.state_size != kGdnState) return refused("gdn: only a state size of 128 is supported");
+    if (plan.conv_kernel != kGdnConv) return refused("gdn: only a convolution over 4 rows is supported");
     if (plan.v_heads % plan.k_heads != 0) return err("gdn: v_heads must be a multiple of k_heads");
     const int64_t S = plan.state_size, HK = plan.k_heads, HV = plan.v_heads;
     const int64_t V = HV * S, C = plan.conv_channels, K = plan.conv_kernel;
@@ -505,7 +517,7 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
     if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;
     if (!grid_blocks(rows * HV, kWarps, close_blocks, e, "gdn close")) return e;
-    gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C, K);
+    gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C);
     gdn_qk_norm_kernel<<<norm_blocks, kThreads, 0, stream>>>(qkv_buf, C, S, 2 * HK, rows * 2 * HK, plan.eps);
     GdnRecurrenceArgs ra{qkv_buf, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, rows, C, HK, HV, S};
     const dim3 grid(static_cast<unsigned>(kGdnState / kGdnColumns), static_cast<unsigned>(HV));
