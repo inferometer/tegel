@@ -253,6 +253,28 @@ void test_hc() {
     for (int r = 0; r < rows; ++r) call(r, 1);
     same("hc_read mixed", fetch(dm, mixed.size()), gm);
     same("hc_read inject", fetch(di, io.size()), gi);
+    // a read that takes the write before it along, against the write and then the read
+    const float *bo = dev(randn(static_cast<size_t>(rows * N))), *pending = dev(randn(static_cast<size_t>(rows * hc)));
+    std::vector<float> want[3];
+    for (const bool fold : {false, true}) {
+        put(dR, R);
+        ext::HcReadArgs a;
+        a.R = dR, a.mixed = dm, a.lo = dl, a.rs = dr, a.inject_out = di, a.rows = rows;
+        a.scratch = {scr, sb}, a.stream = bstream();
+        if (fold) {
+            a.apply = true, a.bo_prev = bo, a.inj_prev = pending;
+        } else {
+            ext::HcWriteArgs wa;
+            wa.R = dR, wa.bo = bo, wa.inj = pending, wa.rows = rows, wa.hc = hc, wa.n_embd = N, wa.stream = bstream();
+            run(ops->hc_write(*device, wa), "hc_write");
+        }
+        run(ops->hc_read(*device, p, a), "hc_read after a write");
+        const std::vector<float> got[3] = {fetch(dR, R.size()), fetch(dm, mixed.size()), fetch(di, io.size())};
+        for (int i = 0; i < 3; ++i) {
+            if (!fold) want[i] = got[i];
+            else check(got[i] == want[i], "hc_read with the write folded in keeps the bits");
+        }
+    }
     free_all();
 }
 
