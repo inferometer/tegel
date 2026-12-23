@@ -26,6 +26,7 @@
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/cpu.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/artifact/dequant.hpp"
@@ -70,6 +71,10 @@ const char* cuda_text(cudaError_t e) {
 }
 
 constexpr int64_t kQsaPageSize = 4;
+
+// --decode-timing: wall time per stage.  Each mark waits for the stream, so the total is slower than an untimed run.
+enum Stage : int { kStagePle, kStageHc, kStageGdn, kStageQsa, kStageRouter, kStageShared, kStageExperts, kStageHead, kStageHost, kStageCount };
+constexpr const char* kStageNames[kStageCount] = {"ple", "hc", "gdn", "qsa", "router", "shared", "experts", "head", "host"};
 
 // One meta.tensors entry (offsets in `meta.tensors` are relative to the gguf section).
 struct MetaTensor {
@@ -400,6 +405,11 @@ private:
     const backend_ext::Ops& ext_;
 
     std::string err_;
+    bool timing_ = false;
+    double stage_ms_[kStageCount] = {};
+    std::chrono::steady_clock::time_point stage_t0_;
+    bool mark(Stage stage);
+    void report_stages(const char* phase, int64_t tokens);
     int dev_index_ = -1;
     cudaStream_t stream_ = nullptr;
 
@@ -630,6 +640,30 @@ bool OldGpuQwen4Runtime::sync_stream(const char* what) {
         return false;
     }
     return true;
+}
+
+bool OldGpuQwen4Runtime::mark(Stage stage) {
+    if (!timing_) return true;
+    if (!sync_stream(kStageNames[stage])) return false;
+    const auto now = std::chrono::steady_clock::now();
+    stage_ms_[stage] += std::chrono::duration<double, std::milli>(now - stage_t0_).count();
+    stage_t0_ = now;
+    return true;
+}
+
+void OldGpuQwen4Runtime::report_stages(const char* phase, int64_t tokens) {
+    if (!timing_ || tokens <= 0) return;
+    std::string line;
+    double total = 0.0;
+    for (int i = 0; i < kStageCount; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, " %s %.3f", kStageNames[i], stage_ms_[i] / static_cast<double>(tokens));
+        line += buf;
+        total += stage_ms_[i];
+        stage_ms_[i] = 0.0;
+    }
+    basalt::log::info("basalt generate", "stage ms per token, %s (%lld tokens, synced):%s total %.3f", phase,
+                      static_cast<long long>(tokens), line.c_str(), total / static_cast<double>(tokens));
 }
 
 bool OldGpuQwen4Runtime::copy_h2d_async(void* dst, const void* src, size_t bytes, const char* what) {
@@ -1792,6 +1826,7 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
     if (n_qsa_ > 0) {
         if (!fill_and_upload_chunk_meta(rows, pos0)) return false;
     }
+    if (!mark(kStageHost)) return false;
     for (int64_t l = 0; l < gm_.n_layers; ++l) {
         if (!run_layer(static_cast<int>(l), rows, prompt)) return false;
     }
@@ -1814,6 +1849,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         pa.scratch = scratch;
         pa.stream = stream;
         if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block")) return false;
+        if (!mark(kStagePle)) return false;
     }
 
     // HC read (attention half)
@@ -1829,10 +1865,12 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         ha.scratch = scratch;
         ha.stream = stream;
         if (!check_result(ext_.hc_read(device_, L.hc_attn, ha), "hc_read attn")) return false;
+        if (!mark(kStageHc)) return false;
     }
 
     if (L.is_qsa) {
         if (!run_qsa_layer(L, rows, prompt)) return false;
+        if (!mark(kStageQsa)) return false;
     } else {
         backend_ext::GdnArgs ga;
         ga.x = d_mixed_;
@@ -1843,6 +1881,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         ga.stream = stream;
         const backend::Result r = prompt ? ext_.gdn_chunk(device_, L.gdn, ga) : ext_.gdn_step(device_, L.gdn, ga);
         if (!check_result(r, "gdn")) return false;
+        if (!mark(kStageGdn)) return false;
     }
 
     // HC write (attention half result)
@@ -1856,6 +1895,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         wa.n_embd = static_cast<int>(gm_.n_embd);
         wa.stream = stream;
         if (!check_result(ext_.hc_write(device_, wa), "hc_write attn")) return false;
+        if (!mark(kStageHc)) return false;
     }
 
     // HC read (FFN half)
@@ -1871,6 +1911,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         ha.scratch = scratch;
         ha.stream = stream;
         if (!check_result(ext_.hc_read(device_, L.hc_ffn, ha), "hc_read ffn")) return false;
+        if (!mark(kStageHc)) return false;
     }
 
     if (!run_moe_layer(L, rows, prompt)) return false;
@@ -1886,6 +1927,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         wa.n_embd = static_cast<int>(gm_.n_embd);
         wa.stream = stream;
         if (!check_result(ext_.hc_write(device_, wa), "hc_write ffn")) return false;
+        if (!mark(kStageHc)) return false;
     }
     return true;
 }
@@ -2057,6 +2099,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
                           err_))
         return false;
 
+    if (!mark(kStageRouter)) return false;
     // shared expert on GPU (overlaps the host CPU experts below in principle; both are enqueued/serialized safely)
     {
         backend_ext::SharedExpertGatedArgs sa;
@@ -2066,6 +2109,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         sa.scratch = scratch;
         sa.stream = stream;
         if (!check_result(ext_.shared_expert_gated(device_, L.shared, sa), "shared_expert_gated")) return false;
+        if (!mark(kStageShared)) return false;
     }
 
     // host-backed routed experts through OpTable::cpu (direct mapped pack pointers, no device copy of blobs)
@@ -2106,6 +2150,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
                                static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
                                "moe block_out copy"))
         return false;
+    if (!mark(kStageExperts)) return false;
     return true;
 }
 
@@ -2150,6 +2195,7 @@ bool OldGpuQwen4Runtime::compute_logits_last(int rows, std::vector<float>& logit
         }
     }
     logits.assign(h_logits_, h_logits_ + n_vocab_);
+    if (!mark(kStageHead)) return false;
     return true;
 }
 
@@ -2182,7 +2228,9 @@ int OldGpuQwen4Runtime::run() {
     const int64_t n_prompt = static_cast<int64_t>(history_tokens_.size());
     rng_.seed(o_.seed);
 
+    timing_ = basalt::core::diagnostics().decode_timing;
     const auto t0 = std::chrono::steady_clock::now();
+    stage_t0_ = t0;
     std::FILE* diag_logits = nullptr;
     struct DiagLogitsGuard {
         std::FILE* f = nullptr;
@@ -2227,6 +2275,7 @@ int OldGpuQwen4Runtime::run() {
     }
     if (!write_diag_logits()) return 1;
     const auto t_prompt = std::chrono::steady_clock::now();
+    report_stages("prompt", n_prompt);
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
 
     std::vector<int64_t> produced;
@@ -2266,6 +2315,7 @@ int OldGpuQwen4Runtime::run() {
         stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
     }
     const auto t_end = std::chrono::steady_clock::now();
+    report_stages("decode", static_cast<int64_t>(produced.size()) - 1);
     const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, total_ms, prefill_ms, ttft_ms);
