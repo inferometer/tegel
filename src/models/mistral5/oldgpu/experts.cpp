@@ -105,8 +105,10 @@ bool RoutedExperts::hold(std::string& err) {
         room = core::ram_tier_room(hm, reserve, true, keep);
     }
     int64_t places = static_cast<int64_t>(std::min(room, want) / blob_bytes_);
-    // copies of residents from half of the RAM still free, unless another stage has yet to load its experts
-    if (room > want && s_.n_layers == s_.geo->n_moe) places += std::min(slots_, static_cast<int64_t>((room - want) / 2 / blob_bytes_));
+    // copies of residents, unless another stage has yet to load its experts: from half of the RAM still free, and none that
+    // takes the available memory under the floor
+    if (room > want + 2 * blob_bytes_ && hm.available > want + kFreeBesideCopies && s_.n_layers == s_.geo->n_moe)
+        places += std::min({slots_, static_cast<int64_t>((room - want) / 2 / blob_bytes_), static_cast<int64_t>((hm.available - want - kFreeBesideCopies) / blob_bytes_)});
     const int64_t n = places - spare;
     const uint64_t bytes = static_cast<uint64_t>(places) * blob_bytes_;
     const auto mapped = [&](const std::string& why) {

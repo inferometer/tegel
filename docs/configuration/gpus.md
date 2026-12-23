@@ -149,6 +149,10 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 An old-GPU build runs Qwen3.8-Flash-Next and Qwen4-35B-A3B on one card or split over two, of any two architectures it covers.
 Without `gpu-share` the cut is where both cards hold the same share of their layers' experts; with it, the share is of the layers.
 
+An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
+and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`
+each card runs a block of layers. Two cards need the mode named, as for every model.
+
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 

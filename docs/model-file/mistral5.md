@@ -145,16 +145,8 @@ It re-runs the plan (using the `compat_bf16` mode recorded in `meta.conversions`
 alignment, compares `meta` and every tensor/expert byte with the regenerated conversion, and checks the tokenizer
 sections. `tools/convert/test_convert_mistral5.py` covers a synthetic four-block GGUF end to end.
 
-### Runtime and old-GPU gaps
+### Runtime
 
-The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` + `model.cpp`); on a
-Blackwell sm_120/sm_121 card it loads and runs as the existing Mistral 5 pack does. On an old-GPU profile
-(`BASALT_INFERRUM_OLDGPU`, sm_60..86), the model cannot currently run past loading/staging: `sdsa.cu` compiles
-refusing stubs for every sparse-attention/indexer entry point (`kv_store`, `idx_prepare`, `idx_panels`,
-`idx_panel_scores`, `idx_scores`, `idx_topk`, `sdsa_attend*`) because the implementation uses sm_120a FP8
-block-scaled MMA; `ops.cu` compiles the mbarrier/TMA `gdp_scan_prompt` kernel only for upstream profiles and its
-old-GPU entry throws (`needs sm_90 mbarrier/TMA`); `streams.cu` keeps the cluster-free `step_rows_kernel<false>`
-path. Old-GPU builds also stub the MXFP8/window prompt GEMM targets (see `docs/oldgpu/BUILD.md`). Running this pack
-on pre-Blackwell cards therefore needs a real old-GPU backend for the sparse attention/indexer, the DeltaProduct
-prompt scan, and the MXFP8/window products; the converter output itself has no such dependency (the `gguf` tensors
-are the engine's standard MXFP8/BF16/F32 forms and `experts` are standard MXFP4).
+The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` and `model.cpp`). An upstream build
+runs it as the Mistral 5 pack above. An old-GPU build runs it with the backend in `src/models/mistral5/oldgpu`, on one card
+or two; [GPUs](../configuration/gpus.md) says which two-card mode to choose.
