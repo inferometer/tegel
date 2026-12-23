@@ -95,7 +95,9 @@ void RoutedExperts::drop_ram() {
 bool RoutedExperts::hold(std::string& err) {
     if (in_file_ == 0) return true;
     const int64_t spare = ExpertCard::kUploads * static_cast<int64_t>(sides_.size());
-    const uint64_t want = static_cast<uint64_t>(in_file_ + spare) * blob_bytes_, reserve = core::plan_reserve(platform::ram_reserve());
+    // copies of residents too, unless another stage has yet to load its experts
+    const int64_t most = s_.n_layers == s_.geo->n_moe ? total() : in_file_;
+    const uint64_t want = static_cast<uint64_t>(most + spare) * blob_bytes_, reserve = core::plan_reserve(platform::ram_reserve());
     platform::HostMemory hm;
     uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, reserve, true) : 0;
     if (room < want) {
@@ -111,7 +113,9 @@ bool RoutedExperts::hold(std::string& err) {
     };
     if (n <= 0) return mapped("not enough free RAM to hold them");
     if (!ram_.allocate(bytes, true, true, false)) return mapped("their RAM was refused");
-    std::vector<std::pair<int32_t, int32_t>> held(s_.ranked.begin() + slots_, s_.ranked.begin() + slots_ + n);
+    // the experts off the cards, then copies of the residents that will leave first
+    const int64_t off = std::min(n, in_file_);
+    std::vector<std::pair<int32_t, int32_t>> held(s_.ranked.begin() + slots_ - (n - off), s_.ranked.begin() + slots_ + off);
     std::sort(held.begin(), held.end());   // neighbours in the file are read together
     core::LoadPlan plan;
     const int file = plan.file(s_.file.path);
@@ -133,7 +137,7 @@ bool RoutedExperts::hold(std::string& err) {
     for (int64_t p = n; p < places; ++p) spare_.push_back(static_cast<int32_t>(p));
     arriving_.assign(static_cast<size_t>(places), 0);
     places_ = places;
-    in_file_ -= n;
+    in_file_ -= off;
     if (in_file_ > 0) basalt::log::warn("basalt mistral5", "%lld experts are read from the mapped file: the RAM holds no more", static_cast<long long>(in_file_));
     return true;
 }
@@ -188,12 +192,10 @@ bool RoutedExperts::begin(bool prompt, std::string& err) {
         const int32_t slot = heat_.take(layer, e);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, e), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
-        if (place_[in] >= 0) {
-            if (place_[out] < 0) {
-                if (!bring_back(slot, out, spare_.back(), err)) return false;
-                spare_.pop_back();
-                back = true;
-            }
+        if (place_[out] < 0 && place_[in] >= 0) {
+            if (!bring_back(slot, out, spare_.back(), err)) return false;
+            spare_.pop_back();
+            back = true;
             landing_.emplace_back(slot, in);
         }
         starts.push_back({slot, blob(layer, e)});
@@ -302,14 +304,10 @@ std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int la
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, g[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
         ExpertCard::Stay e{at[i], slot - side.first, nullptr};
-        if (const int32_t p = std::exchange(place_[in], -1); p >= 0) {
-            if (place_[out] >= 0) {
-                spare_.push_back(p);
-            } else {
-                place_[out] = p;
-                arriving_[static_cast<size_t>(p)] = 1;
-                e.keep = place(p);
-            }
+        if (place_[out] < 0 && place_[in] >= 0) {
+            const int32_t p = place_[out] = std::exchange(place_[in], -1);
+            arriving_[static_cast<size_t>(p)] = 1;
+            e.keep = place(p);
         }
         v.push_back(e);
     }

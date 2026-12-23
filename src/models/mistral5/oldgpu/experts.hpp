@@ -1,8 +1,9 @@
 // src/models/mistral5/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
 // prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, and
 // a long chunk runs on the card alone, so where an expert runs never shows in the output. The experts off the card are
-// held in page-locked RAM, as many as fit; one that leaves the card takes the RAM of the one that replaced it. A helper
-// card, if there is one, holds the next most used and computes those and its share of a prompt's others.
+// held in page-locked RAM, as many as fit, and what room is left keeps copies of residents; a resident without one goes
+// back to RAM when it is replaced, into the place of the expert that replaced it. A helper card, if there is one, holds the
+// next most used and computes those and its share of a prompt's others.
 #pragma once
 
 #include "basalt/core/expert_heat.hpp"
@@ -41,7 +42,7 @@ public:
     /// Loads the first experts of the ranking into what the card has free beyond `keep_free` bytes.
     bool fill(uint64_t keep_free, std::string& err);
 
-    /// Reads the experts off the card into page-locked RAM, as many as leave the RAM reserve free.
+    /// Reads the experts off the cards, then the coldest residents, into page-locked RAM, as many as leave the RAM reserve free.
     bool hold(std::string& err);
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
