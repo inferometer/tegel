@@ -615,7 +615,9 @@ private:
     bool allocate_runtime();
     bool upload_f32_vector(const std::string& name, int64_t count, const float*& out_ptr);
 
-    bool resolve_pack_weight(const std::string& name, int64_t rows, int64_t cols, TensorRole role, WeightPlan& out);
+    bool resolve_pack_weight(const std::string& name, int64_t rows, int64_t cols, TensorRole role, WeightPlan& out,
+                             bool from_source = false);
+    bool has_bf16_source(const std::string& name) const;
     static QuantFormat stored_format(const WeightPlan& p) {
         return p.device_fmt != QuantFormat::Unknown ? p.device_fmt : p.source_fmt;
     }
@@ -1287,8 +1289,16 @@ bool OldGpuQwen4Runtime::upload_f32_vector(const std::string& name, int64_t coun
     return true;
 }
 
+/// Whether the dense section's `name` is the BF16 rounding of a tensor the pack also holds in its smaller source format.
+bool OldGpuQwen4Runtime::has_bf16_source(const std::string& name) const {
+    const auto dense = dense_rows_.find(name);
+    const auto source = meta_tensors_.find(name);
+    return dense != dense_rows_.end() && dense->second.dst_bytes > 0 && dense->second.kind == 4 &&
+           source != meta_tensors_.end() && backend_ext::rounds_to_bf16(source->second.fmt);
+}
+
 bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t rows, int64_t cols, TensorRole role,
-                                            WeightPlan& out) {
+                                            WeightPlan& out, bool from_source) {
     if (rows <= 0 || cols <= 0) {
         err_ = name + ": invalid requested shape";
         return false;
@@ -1300,7 +1310,7 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
         return false;
     }
     const DenseRow& dr = dit->second;
-    if (dr.dst_bytes > 0) {
+    if (dr.dst_bytes > 0 && !from_source) {
         QuantFormat fmt = QuantFormat::Unknown;
         int64_t elem_bytes = 0;
         switch (dr.kind) {
@@ -1387,10 +1397,12 @@ bool OldGpuQwen4Runtime::resolve_hc_plan(const std::string& prefix, bool has_inj
     const std::string um = prefix + "_up.weight";
     const std::string im = prefix + "_inject.weight";
     if (!resolve_pack_weight(nm, 1, D, TensorRole::Dense, out.norm) || !needs_f32(out.norm, nm)) return false;
-    if (!resolve_pack_weight(dm, gm_.hc_lr, D, TensorRole::Dense, out.down)) return false;
-    if (!resolve_pack_weight(um, D, gm_.hc_lr, TensorRole::Dense, out.up)) return false;
+    const bool source = has_bf16_source(dm) && has_bf16_source(um) && (!has_inject || has_bf16_source(im));
+    out.as_bf16 = source;
+    if (!resolve_pack_weight(dm, gm_.hc_lr, D, TensorRole::Dense, out.down, source)) return false;
+    if (!resolve_pack_weight(um, D, gm_.hc_lr, TensorRole::Dense, out.up, source)) return false;
     if (has_inject) {
-        if (!resolve_pack_weight(im, hc, D, TensorRole::Dense, out.inject)) return false;
+        if (!resolve_pack_weight(im, hc, D, TensorRole::Dense, out.inject, source)) return false;
     } else {
         out.inject = WeightPlan{};
     }
@@ -2426,9 +2438,11 @@ bool OldGpuQwen4Runtime::row_hc_read(float* R, const HcPlan& plan, float* mixed,
     backend_ext::RowProduct in[2] = {product(plan.down, xn, d_hc_lo_, backend_ext::RowPost::ScaledSilu)};
     in[0].scale = inv_hc;
     if (inject != nullptr) in[1] = product(plan.inject, xn, inject);
+    in[0].as_bf16 = in[1].as_bf16 = plan.as_bf16;
     backend_ext::RowProduct up = product(plan.up, d_hc_lo_, mixed, backend_ext::RowPost::HcMix);
     up.scale = inv_hc;
     up.aux = xn;
+    up.as_bf16 = plan.as_bf16;
     return row_products(in, inject != nullptr ? 2 : 1, "hc down") && row_products({up}, "hc up") && mark(kStageHc);
 }
 

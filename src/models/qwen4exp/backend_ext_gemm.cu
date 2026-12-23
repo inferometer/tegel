@@ -237,7 +237,7 @@ struct Lane<QuantFormat::IQ3_S> : LaneGrid {
 };
 
 /// out[j][o + m] = xt[j] . (row o + m of w) for the warp's M rows and J tokens.
-template <QuantFormat F, int J, int M>
+template <QuantFormat F, bool Round, int J, int M>
 __device__ __forceinline__ void warp_dot(const uint8_t* w, int64_t row_bytes, int cols, int64_t o, int64_t out_rows,
                                          const float* const (&xt)[J], float* const (&out)[J]) {
     const int lane = threadIdx.x & 31;
@@ -263,7 +263,7 @@ __device__ __forceinline__ void warp_dot(const uint8_t* w, int64_t row_bytes, in
             for (int j = 0; j < J; ++j) xk[j] = xt[j][k];
 #pragma unroll
             for (int m = 0; m < M; ++m) {
-                const float v = r[m].at(g);
+                const float v = Round ? math::round_bf16(r[m].at(g)) : r[m].at(g);
 #pragma unroll
                 for (int j = 0; j < J; ++j) acc[m][j] = fmaf(v, xk[j], acc[m][j]);
             }
@@ -278,7 +278,7 @@ __device__ __forceinline__ void warp_dot(const uint8_t* w, int64_t row_bytes, in
         }
 }
 
-template <QuantFormat F, int J>
+template <QuantFormat F, bool Round, int J>
 __global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64_t out_rows, const float* x,
                             float* out) {
     constexpr int M = kRowsPerWarp<J>;
@@ -292,7 +292,7 @@ __global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64
         xt[j] = x + t * cols;
         ot[j] = out + t * out_rows;
     }
-    warp_dot<F, J, M>(w, row_bytes, cols, o, out_rows, xt, ot);
+    warp_dot<F, Round, J, M>(w, row_bytes, cols, o, out_rows, xt, ot);
 }
 
 /// J neighbouring items share a blob.
@@ -310,7 +310,7 @@ __global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64
         xt[j] = x + (by_row ? items[i + j].row : i + j) * cols;
         ot[j] = out + (i + j) * out_rows;
     }
-    warp_dot<F, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
+    warp_dot<F, false, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
 }
 
 template <int J>
@@ -319,7 +319,7 @@ unsigned row_blocks(int64_t out_rows) {
     return static_cast<unsigned>((out_rows + n - 1) / n);
 }
 
-template <QuantFormat F>
+template <QuantFormat F, bool Round>
 Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* out, int64_t rows, const char* what) {
     constexpr int64_t kMaxY = 65535;
     const int cols = static_cast<int>(w.cols);
@@ -327,12 +327,12 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
     while (rows - t >= kGroup) {
         int64_t groups = (rows - t) / kGroup;
         if (groups > kMaxY) groups = kMaxY;
-        gemm_kernel<F, kGroup><<<dim3(row_blocks<kGroup>(w.rows), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
+        gemm_kernel<F, Round, kGroup><<<dim3(row_blocks<kGroup>(w.rows), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
             w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
         t += groups * kGroup;
     }
     if (t < rows)
-        gemm_kernel<F, 1><<<dim3(row_blocks<1>(w.rows), static_cast<unsigned>(rows - t)), kThreads, 0, s>>>(
+        gemm_kernel<F, Round, 1><<<dim3(row_blocks<1>(w.rows), static_cast<unsigned>(rows - t)), kThreads, 0, s>>>(
             w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return {};
@@ -400,7 +400,12 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
     if (reinterpret_cast<uintptr_t>(w.data) % align != 0 || static_cast<uintptr_t>(w.row_bytes) % align != 0)
         return bad("weight rows are not aligned");
     if (prompt_covers(w, rows)) return prompt_product(s, w, x, out, rows);
-    return for_format(w.fmt, what, [&]<QuantFormat F>() { return launch<F>(s, w, x, out, rows, what); });
+    if (w.as_bf16 && !rounds_to_bf16(w.fmt)) return bad("the weights have no BF16 form");
+    return for_format(w.fmt, what, [&]<QuantFormat F>() {
+        if constexpr (rounds_to_bf16(F))
+            if (w.as_bf16) return launch<F, true>(s, w, x, out, rows, what);
+        return launch<F, false>(s, w, x, out, rows, what);
+    });
 }
 
 Result gemm_items(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t n, const int (&in_runs)[3],

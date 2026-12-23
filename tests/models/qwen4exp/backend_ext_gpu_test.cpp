@@ -256,6 +256,62 @@ void test_hc() {
     free_all();
 }
 
+/// The BF16 rounding of `m`, as a matrix.
+std::unique_ptr<Mat> rounded(const Mat& m) {
+    auto r = mat(QuantFormat::BF16, m.h.rows, m.h.cols);
+    const int64_t rb = math::row_bytes(m.h.fmt, m.h.cols);
+    for (int64_t i = 0; i < m.h.rows * m.h.cols; ++i) {
+        const float v = math::round_bf16(math::load_elem(m.raw.data() + i / m.h.cols * rb, m.h.fmt, i % m.h.cols));
+        std::memcpy(r->raw.data() + 2 * i, reinterpret_cast<const char*>(&v) + 2, 2);
+    }
+    r->d.data = dev(r->raw);
+    return r;
+}
+
+/// A read from as_bf16 matrices has the bits of the read from their rounded copies, batched and one row at a time.
+void test_hc_as_bf16() {
+    const int rows = 11, hc = 4, N = 2048, LR = 256, D = hc * N;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
+               inj = mat(QuantFormat::Q8_0, hc, D), down16 = rounded(*down), up16 = rounded(*up), inj16 = rounded(*inj);
+    float* R = dev(randn(static_cast<size_t>(rows * D)));
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    uint8_t* scr = dev_zero<uint8_t>(sb);
+    std::vector<float> want[3];
+    for (const bool as : {false, true}) {
+        ext::HcPlan p;
+        p.norm = norm->d, p.down = (as ? down : down16)->d, p.up = (as ? up : up16)->d, p.inject = (as ? inj : inj16)->d;
+        p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f, p.as_bf16 = as;
+        ext::HcReadArgs a;
+        a.R = R, a.mixed = dev_zero<float>(rows * N), a.lo = dev_zero<float>(rows * LR), a.rs = dev_zero<float>(rows * hc);
+        a.inject_out = dev_zero<float>(rows * hc), a.rows = rows, a.scratch = {scr, sb}, a.stream = bstream();
+        run(ops->hc_read(*device, p, a), "hc_read");
+        const std::vector<float> got[3] = {fetch(a.mixed, rows * N), fetch(a.lo, rows * LR), fetch(a.inject_out, rows * hc)};
+        for (int i = 0; i < 3; ++i) {
+            if (as) same("hc_read as bf16", got[i], want[i]);
+            else want[i] = got[i];
+        }
+    }
+    const float *x = dev(randn(D)), *lo = dev(randn(LR)), *xn = dev(randn(D));
+    const auto products = [&](bool as) {
+        const auto one = [&](const Mat& m, const float* in, int n, ext::RowPost post) {
+            ext::RowProduct p;
+            p.data = m.d.data, p.fmt = m.h.fmt, p.row_bytes = m.d.row_bytes, p.rows = static_cast<int>(m.h.rows);
+            p.cols = static_cast<int>(m.h.cols), p.x = in, p.out = dev_zero<float>(static_cast<size_t>(n)), p.post = post;
+            p.scale = 0.25f, p.aux = xn, p.as_bf16 = as;
+            return p;
+        };
+        const ext::RowProduct ps[3] = {one(as ? *down : *down16, x, LR, ext::RowPost::ScaledSilu),
+                                       one(as ? *inj : *inj16, x, hc, ext::RowPost::Plain),
+                                       one(as ? *up : *up16, lo, N, ext::RowPost::HcMix)};
+        run(ops->row_products(*device, {ps, 3, bstream()}), "row_products");
+        std::vector<float> all = fetch(ps[0].out, LR);
+        for (const auto& more : {fetch(ps[1].out, hc), fetch(ps[2].out, N)}) all.insert(all.end(), more.begin(), more.end());
+        return all;
+    };
+    same("row products as bf16", products(true), products(false));
+    free_all();
+}
+
 void test_gdn() {
     const int rows = 10, N = 512, S = 128, HK = 4, HV = 8, V = HV * S, C = (2 * HK + HV) * S, K = 4;
     const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q8_0, V, N), out = mat(QuantFormat::Q4_K, N, V),
@@ -1153,6 +1209,7 @@ int main(int argc, char** argv) {
     std::printf("device %d: %s sm_%d%d\n", ordinal, d->caps().name.c_str(), d->caps().cc_major, d->caps().cc_minor);
     test_linear();
     test_hc();
+    test_hc_as_bf16();
     test_gdn();
     test_ple();
     test_shared();

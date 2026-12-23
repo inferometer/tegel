@@ -27,13 +27,8 @@ ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
 ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
-/// The nearest BF16 value, ties to even.
-ROW_FN float to_bf16(float v) {
-    const uint32_t u = __float_as_uint(v);
-    return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
-}
 template <bool Round>
-ROW_FN float stored(float v) { return Round ? to_bf16(v) : v; }
+ROW_FN float stored(float v) { return Round ? math::round_bf16(v) : v; }
 
 /// Thread t's view of G groups of 32 elements: `read` issues the reads, `at(g, v)` gives elements 32 g + 4 t + {0..3}.
 template <QuantFormat F, int G, bool Round = false>
@@ -366,7 +361,7 @@ ROW_FN float element(const uint8_t* w, int i) {
 
 /// The same dot product with one lane to a thread, on thread 0 of the warp: for the formats without blocks of their own
 /// and few, long rows, where the lanes' chains and not the memory set the time.
-template <QuantFormat F>
+template <QuantFormat F, bool Round = false>
 ROW_FN float dot_lanes(const uint8_t* w, const float* x, int cols) {
     constexpr int G = kSpan / 32;
     float a = 0.0f;
@@ -374,11 +369,11 @@ ROW_FN float dot_lanes(const uint8_t* w, const float* x, int cols) {
     for (; i + kSpan <= cols + 31; i += kSpan) {
         float v[G], y[G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) v[g] = element<F>(w, i + 32 * g), y[g] = x[i + 32 * g];
+        for (int g = 0; g < G; ++g) v[g] = stored<Round>(element<F>(w, i + 32 * g)), y[g] = x[i + 32 * g];
 #pragma unroll
         for (int g = 0; g < G; ++g) a = fmaf(v[g], y[g], a);
     }
-    for (; i < cols; i += 32) a = fmaf(element<F>(w, i), x[i], a);
+    for (; i < cols; i += 32) a = fmaf(stored<Round>(element<F>(w, i)), x[i], a);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
     return a;
