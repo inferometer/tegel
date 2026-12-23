@@ -32,9 +32,13 @@ struct TopRadixShared {
 };
 
 __device__ __forceinline__ void hist_add_warp(uint32_t* hist, bool valid, uint32_t bin, int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700   // no match_any
+    if (valid) atomicAdd(&hist[bin], 1u);
+#else
     const uint32_t k = valid ? bin : 0xffffffffu;
     const uint32_t m = __match_any_sync(0xffffffffu, k);
     if (valid && lane == (__ffs(m) - 1)) atomicAdd(&hist[bin], (uint32_t) __popc(m));
+#endif
 }
 
 // Parallel reverse suffix scan over 2048 bins (2 bins/thread across 1024 threads).

@@ -1,0 +1,367 @@
+// src/models/mistral5/oldgpu/kernels_parity.cpp - the old-GPU products and sparse attention against host references, on
+// every visible card, and each row alone against the same row in a batch.
+#include "backend/common/cpu_expert_run.hpp"
+#include "backend/common/mx_gemm.hpp"
+#include "models/mistral5/oldgpu/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace basalt::models::mistral5;
+namespace mx = basalt::backend::mx;
+namespace bb = basalt::backend;
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (!ok) ++failures;
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+}
+
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n;
+    explicit Dev(size_t count) : n(count) {
+        if (cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)) != cudaSuccess) std::printf("out of device memory\n"), std::exit(1);
+    }
+    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice); }
+    Dev(const Dev&) = delete;
+    ~Dev() { cudaFree(p); }
+    std::vector<T> host() const {
+        std::vector<T> v(n);
+        cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        return v;
+    }
+};
+
+std::mt19937 rng(7);
+std::vector<float> normal(size_t n, float s = 1.0f) {
+    std::normal_distribution<float> d(0.0f, s);
+    std::vector<float> v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+}
+double e4m3(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const double v = e ? std::ldexp(8 + m, e - 10) : std::ldexp(m, -9);
+    return c & 128 ? -v : v;
+}
+/// The largest error over the largest reference value of a row.
+double row_error(const std::vector<float>& got, const std::vector<double>& want, size_t width) {
+    double worst = 0;
+    for (size_t r = 0; r * width < want.size(); ++r) {
+        double top = 0, err = 0;
+        for (size_t i = r * width; i < (r + 1) * width; ++i) {
+            top = std::max(top, std::fabs(want[i]));
+            err = std::max(err, std::isfinite(got[i]) ? std::fabs(got[i] - want[i]) : INFINITY);
+        }
+        worst = std::max(worst, err / std::max(top, 1e-30));
+    }
+    return worst;
+}
+std::string num(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.2g", v);
+    return b;
+}
+bool same(const std::vector<float>& a, size_t at, const std::vector<float>& b, size_t bt, size_t n) {
+    return std::memcmp(a.data() + at, b.data() + bt, n * sizeof(float)) == 0;
+}
+
+void dense_products() {
+    std::string err;
+    for (const auto& [n_out, n_in] : {std::pair{200, 3072}, std::pair{3072, 1536}}) {
+        const int rows = 131;
+        std::vector<uint8_t> w(static_cast<size_t>(n_out) * mx::mxfp8_row_bytes(n_in));
+        std::vector<double> wd(static_cast<size_t>(n_out) * n_in);
+        for (int o = 0; o < n_out; ++o)
+            for (int b = 0; b < n_in / 128; ++b) {
+                uint8_t* p = w.data() + o * mx::mxfp8_row_bytes(n_in) + b * mx::kMxfp8Bytes;
+                for (int s = 0; s < 4; ++s) p[s] = static_cast<uint8_t>(b % 7 == 3 && s == 1 ? 98 : 112 + rng() % 9);
+                for (int i = 0; i < 128; ++i) {
+                    uint8_t c = static_cast<uint8_t>(rng());
+                    if ((c & 127) == 127) c ^= 1;   // no NaN
+                    p[4 + i] = c;
+                    wd[static_cast<size_t>(o) * n_in + b * 128 + i] = std::ldexp(e4m3(c), p[i / 32] - 127);
+                }
+            }
+        std::vector<float> x = normal(static_cast<size_t>(rows) * n_in);
+        std::vector<double> want(static_cast<size_t>(rows) * n_out);
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < n_out; ++o) {
+                double a = 0;
+                for (int i = 0; i < n_in; ++i) a += wd[static_cast<size_t>(o) * n_in + i] * x[static_cast<size_t>(r) * n_in + i];
+                want[static_cast<size_t>(r) * n_out + o] = a;
+            }
+        Dev<uint8_t> dw(w);
+        Dev<float> dx(x), out(want.size()), one(static_cast<size_t>(n_out));
+        Dev<uint16_t> scratch(x.size());
+        mx::Mxfp8 m{dw.p, n_out, n_in, 0};
+        expect(mx::mxfp8_top(w.data(), m) && m.top == 120, "mxfp8 scale range");
+        const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
+        mx::mxfp8_rows(nullptr, m, dx.p, out.p, rows, err);
+        double e = row_error(out.host(), want, n_out);
+        expect(err.empty() && e < 2e-6, "mxfp8 rows" + shape + " error " + num(e));
+        mx::mxfp8_batch(nullptr, m, dx.p, out.p, rows, scratch.p, err);
+        const std::vector<float> batch = out.host();
+        e = row_error(batch, want, n_out);
+        expect(err.empty() && e < 5e-4, "mxfp8 batch" + shape + " error " + num(e));
+        bool alone = true;
+        for (const int r : {0, 17, 130}) {
+            mx::mxfp8_batch(nullptr, m, dx.p + static_cast<size_t>(r) * n_in, one.p, 1, scratch.p, err);
+            alone &= same(one.host(), 0, batch, static_cast<size_t>(r) * n_out, n_out);
+        }
+        expect(alone, "mxfp8 batch: a row alone has the same bits");
+
+        std::vector<uint16_t> bw(static_cast<size_t>(n_out) * n_in);
+        const std::vector<float> f = normal(bw.size(), 0.02f);
+        for (size_t i = 0; i < bw.size(); ++i) {
+            uint32_t u;
+            std::memcpy(&u, &f[i], 4);
+            bw[i] = static_cast<uint16_t>(u >> 16);
+        }
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < n_out; ++o) {
+                double a = 0;
+                for (int i = 0; i < n_in; ++i) {
+                    const uint32_t u = static_cast<uint32_t>(bw[static_cast<size_t>(o) * n_in + i]) << 16;
+                    float v;
+                    std::memcpy(&v, &u, 4);
+                    a += static_cast<double>(v) * x[static_cast<size_t>(r) * n_in + i];
+                }
+                want[static_cast<size_t>(r) * n_out + o] = a;
+            }
+        Dev<uint16_t> dbw(bw);
+        mx::bf16_rows(nullptr, dbw.p, n_out, n_in, dx.p, out.p, rows, err);
+        const std::vector<float> bb = out.host();
+        e = row_error(bb, want, n_out);
+        expect(err.empty() && e < 2e-6, "bf16 rows" + shape + " error " + num(e));
+        mx::bf16_rows(nullptr, dbw.p, n_out, n_in, dx.p + 5 * n_in, one.p, 1, err);
+        expect(same(one.host(), 0, bb, static_cast<size_t>(5) * n_out, n_out), "bf16 rows: a row alone has the same bits");
+    }
+}
+
+void routed_experts() {
+    const int n_in = 768, n_ff = 4096, experts = 3, rows = 15;
+    const size_t blob = static_cast<size_t>(n_ff) * mx::mxfp4_row_bytes(n_in) + static_cast<size_t>(n_in) * mx::mxfp4_row_bytes(n_ff);
+    std::vector<uint8_t> w(blob * experts);
+    for (size_t b = 0; b < w.size() / 17; ++b) {
+        for (int i = 1; i < 17; ++i) w[b * 17 + i] = static_cast<uint8_t>(rng());
+        w[b * 17] = static_cast<uint8_t>(b % 101 == 0 ? b % 2 : 117 + rng() % 4);
+    }
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * n_in, 1.5f);
+    std::vector<int32_t> ids(rows);
+    for (int r = 0; r < rows; ++r) ids[static_cast<size_t>(r)] = 1;   // one run of each length
+    bb::CpuExpertPlan plan;
+    plan.n_embd = n_in, plan.n_ff = n_ff, plan.n_expert = experts;
+    plan.gate_up_fmt = plan.down_fmt = bb::QuantFormat::MXFP4;
+    plan.up_weights = w.data();
+    plan.down_weights = w.data() + static_cast<size_t>(n_ff) * mx::mxfp4_row_bytes(n_in);
+    plan.up_expert_stride = plan.down_expert_stride = static_cast<int64_t>(blob);
+    plan.gated = false, plan.flags = static_cast<uint32_t>(bb::ActivationKind::ReLU2), plan.relu2_cap = 16.0f;
+    std::vector<float> host(static_cast<size_t>(rows) * n_in), unused(host.size()), ones(rows, 1.0f);
+    bb::CpuExpertArgs a;
+    a.plan = &plan, a.x = x.data(), a.out = unused.data(), a.slot_out = host.data(), a.rows = rows, a.ids = ids.data();
+    a.weights = ones.data(), a.top_k = 1;
+    const bb::Result res = bb::common::run_cpu_expert(a, "parity");
+    expect(res.ok(), "host experts " + res.message);
+
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(x), h(static_cast<size_t>(rows) * n_ff), out(host.size());
+    std::vector<mx::Item> items;
+    for (int r = 0; r < rows; ++r) items.push_back({dw.p + blob, r, rows - 1 - r});
+    Dev<mx::Item> di(items);
+    std::string err;
+    mx::mxfp4_experts(nullptr, di.p, {1, 1, 1, 1}, n_in, n_ff, 16.0f, dx.p, h.p, out.p, err);
+    const std::vector<float> got = out.host();
+    bool bits = err.empty(), finite = true;
+    for (int r = 0; r < rows; ++r) bits &= same(got, static_cast<size_t>(rows - 1 - r) * n_in, host, static_cast<size_t>(r) * n_in, n_in);
+    double size = 0;
+    for (const float v : host) finite &= std::isfinite(v), size += std::fabs(v);
+    expect(finite && size > 0, "host experts are finite and not zero");
+    expect(bits, "card and host experts have the same bits");
+}
+
+void sparse_attention() {
+    const int n = 5000, top_k = 2048, heads = 16, dim = kSdsaHeadDim, H = 4, rows = 11;
+    const size_t ld = static_cast<size_t>(heads + 2) * dim;
+    const std::vector<float> kv = normal(static_cast<size_t>(n) * 2 * dim), q = normal(rows * ld);
+    const std::vector<float> kw = normal(static_cast<size_t>(n) * 144), iq = normal(static_cast<size_t>(rows) * H * kIdxDim);
+    const std::vector<float> kn = normal(kIdxDim), kb = normal(kIdxDim, 0.1f);
+    Dev<float> dkv(kv), dq(q), dkw(kw), diq(iq), dkn(kn), dkb(kb);
+    Dev<float> any(static_cast<size_t>(n) * H * kIdxDim), anyw(static_cast<size_t>(n) * H);
+    Dev<uint16_t> ckv(static_cast<size_t>(n) * 2 * dim);
+    Dev<uint8_t> cidx(static_cast<size_t>(n) * kIdxRowBytes);
+    const oldgpu::Cache c{ckv.p, cidx.p};
+    oldgpu::kv_store(dkv.p, dkv.p + dim, 2 * dim, 0, n, c, nullptr);
+    oldgpu::idx_prepare(any.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, n, 0, 0.0f, c, any.p, anyw.p, nullptr);
+
+    // the queries: rows at the last positions, one early
+    std::vector<int32_t> pos(rows);
+    std::iota(pos.begin(), pos.end(), n - rows);
+    pos[0] = 700, pos[1] = 2500;
+    Dev<int32_t> dpos(pos), sel(static_cast<size_t>(rows) * top_k);
+    Dev<float> qf(static_cast<size_t>(rows) * H * kIdxDim), qw(static_cast<size_t>(rows) * H);
+    Dev<uint8_t> spare(static_cast<size_t>(rows) * kIdxRowBytes);
+    oldgpu::idx_prepare(diq.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, rows, H, 0.05f, {nullptr, spare.p}, qf.p, qw.p, nullptr);
+    Dev<float> scores(static_cast<size_t>(rows) * n);
+    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, scores.p, n, nullptr);
+
+    // host: the release's rounding of keys and queries
+    const auto round8 = [](const double* v, double* out) {
+        double a = 0;
+        for (int i = 0; i < kIdxDim; ++i) a = std::max(a, std::fabs(v[i]));
+        const double s = std::exp2(std::ceil(std::log2(a / 448.0)));
+        for (int i = 0; i < kIdxDim; ++i) {
+            const double t = std::fabs(v[i] / s);
+            const int e = std::max(-6, static_cast<int>(std::floor(std::log2(std::max(t, 1e-30)))));
+            const double u = std::ldexp(1.0, e - 3);
+            out[i] = std::copysign(std::nearbyint(t / u) * u, v[i]) * s;
+        }
+    };
+    std::vector<double> key(static_cast<size_t>(n) * kIdxDim), qry(static_cast<size_t>(rows) * H * kIdxDim), want(static_cast<size_t>(rows) * n);
+    for (int i = 0; i < n; ++i) {
+        double v[kIdxDim], mean = 0, var = 0;
+        for (int d = 0; d < kIdxDim; ++d) mean += kw[static_cast<size_t>(i) * 144 + d];
+        mean /= kIdxDim;
+        for (int d = 0; d < kIdxDim; ++d) var += std::pow(kw[static_cast<size_t>(i) * 144 + d] - mean, 2);
+        for (int d = 0; d < kIdxDim; ++d) v[d] = (kw[static_cast<size_t>(i) * 144 + d] - mean) / std::sqrt(var / kIdxDim + 1e-6) * kn[d] + kb[d];
+        round8(v, &key[static_cast<size_t>(i) * kIdxDim]);
+    }
+    for (int h = 0; h < rows * H; ++h) {
+        double v[kIdxDim];
+        for (int d = 0; d < kIdxDim; ++d) v[d] = iq[static_cast<size_t>(h) * kIdxDim + d];
+        round8(v, &qry[static_cast<size_t>(h) * kIdxDim]);
+    }
+    const std::vector<float> got = scores.host();
+    double worst = 0, top = 0;
+    bool masked = true;
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < n; ++i) {
+            const size_t at = static_cast<size_t>(r) * n + i;
+            if (i > pos[r]) {
+                masked &= got[at] == -INFINITY;
+                continue;
+            }
+            for (int h = 0; h < H; ++h) {
+                double d = 0;
+                for (int k = 0; k < kIdxDim; ++k) d += qry[(static_cast<size_t>(r) * H + h) * kIdxDim + k] * key[static_cast<size_t>(i) * kIdxDim + k];
+                want[at] += std::max(d, 0.0) * kw[static_cast<size_t>(r) * 144 + kIdxDim + h] * 0.05;
+            }
+            worst = std::max(worst, std::fabs(got[at] - want[at])), top = std::max(top, std::fabs(want[at]));
+        }
+    // a code on a rounding tie may go either way after the FP32 layernorm
+    expect(masked, "indexer scores: keys past the row are out");
+    expect(worst < 2e-3 * top, "indexer scores error " + num(worst / top));
+    Dev<float> alone(n);
+    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, nullptr);
+    double diff = 0;
+    const std::vector<float> one = alone.host();
+    for (int i = 0; i <= pos[5]; ++i) diff = std::max<double>(diff, std::fabs(one[i] - got[5 * static_cast<size_t>(n) + i]));
+    expect(diff == 0, "indexer scores: a row alone has the same bits, difference " + num(diff));
+
+    Dev<uint8_t> top_scr(std::max<size_t>(idx_topk_scratch_bytes(rows, top_k, n), 1));
+    idx_topk(scores.p, n, dpos.p, rows, top_k, n, sel.p, top_scr.p, nullptr);
+    const std::vector<int32_t> picked = sel.host();
+    bool chosen = true;
+    for (int r = 1; r < rows; ++r) {
+        std::vector<int32_t> o(static_cast<size_t>(pos[r]) + 1);
+        std::iota(o.begin(), o.end(), 0);
+        const float* s = got.data() + static_cast<size_t>(r) * n;
+        std::stable_sort(o.begin(), o.end(), [&](int32_t a, int32_t b) { return s[a] > s[b]; });
+        o.resize(top_k);
+        std::sort(o.begin(), o.end());
+        chosen &= std::equal(o.begin(), o.end(), picked.begin() + static_cast<size_t>(r) * top_k);
+    }
+    expect(chosen, "the indexer's top keys");
+
+    Dev<uint8_t> scr(oldgpu::attend_scratch_bytes(rows, top_k));
+    Dev<float> out(static_cast<size_t>(rows) * heads * dim), out1(static_cast<size_t>(heads) * dim);
+    const float scale = 0.0625f;
+    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, nullptr);
+    std::vector<double> att(out.n);
+    for (int r = 0; r < rows; ++r) {
+        const int nk = std::min(pos[r] + 1, top_k);
+        for (int h = 0; h < heads; ++h) {
+            std::vector<double> s(nk);
+            const auto key_of = [&](int i) { return static_cast<size_t>(pos[r] >= top_k ? picked[static_cast<size_t>(r) * top_k + i] : i); };
+            for (int i = 0; i < nk; ++i)
+                for (int d = 0; d < dim; ++d) s[i] += scale * q[r * ld + h * dim + d] * kv[key_of(i) * 2 * dim + d];
+            const double m = *std::max_element(s.begin(), s.end());
+            double l = 0;
+            double* o = &att[(static_cast<size_t>(r) * heads + h) * dim];
+            for (int i = 0; i < nk; ++i) {
+                const double p = std::exp(s[i] - m);
+                l += p;
+                for (int d = 0; d < dim; ++d) o[d] += p * kv[key_of(i) * 2 * dim + dim + d];
+            }
+            for (int d = 0; d < dim; ++d) o[d] /= l;
+        }
+    }
+    const std::vector<float> batch = out.host();
+    const double e = row_error(batch, att, dim);
+    expect(e < 2e-3, "attention error " + num(e));   // the FP16 cache rows
+    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, nullptr);
+    expect(same(out1.host(), 0, batch, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "attention: a row alone has the same bits");
+}
+
+void expert_sum() {
+    const int rows = 5, k = 10, width = 768;
+    const std::vector<float> e = normal(static_cast<size_t>(rows) * k * width), w = normal(static_cast<size_t>(rows) * k), norm = normal(width);
+    std::vector<uint8_t> off(static_cast<size_t>(rows) * k);
+    std::vector<float> card = e;
+    float* host = nullptr;
+    cudaHostAlloc(reinterpret_cast<void**>(&host), e.size() * 4, cudaHostAllocMapped);
+    std::fill(host, host + e.size(), NAN);
+    for (size_t p = 0; p < off.size(); ++p)
+        if ((off[p] = rng() & 1)) {
+            std::copy_n(&e[p * width], width, host + p * width);
+            std::fill_n(&card[p * width], width, NAN);
+        }
+    std::vector<double> want(static_cast<size_t>(rows) * width);
+    for (int r = 0; r < rows; ++r) {
+        double sq = 0;
+        double* o = &want[static_cast<size_t>(r) * width];
+        for (int c = 0; c < width; ++c) {
+            for (int j = 0; j < k; ++j) o[c] += static_cast<double>(w[r * k + j]) * e[(static_cast<size_t>(r) * k + j) * width + c];
+            sq += o[c] * o[c];
+        }
+        for (int c = 0; c < width; ++c) o[c] *= norm[c] / std::sqrt(sq / width + 1e-5);
+    }
+    Dev<float> de(card), dw(w), dn(norm), out(want.size());
+    Dev<uint8_t> doff(off);
+    oldgpu::latent_combine_split(de.p, host, doff.p, dw.p, rows, k, width, dn.p, 1e-5f, out.p, nullptr);
+    const double err = row_error(out.host(), want, width);
+    expect(err < 1e-6, "routed experts' sum error " + num(err));
+    cudaFreeHost(host);
+}
+
+}  // namespace
+
+int main() {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
+    for (int d = 0; d < cards; ++d) {
+        cudaDeviceProp p;
+        cudaGetDeviceProperties(&p, d);
+        cudaSetDevice(d);
+        std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
+        dense_products();
+        routed_experts();
+        sparse_attention();
+        expert_sum();
+        const cudaError_t e = cudaGetLastError();
+        expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));
+    }
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures != 0;
+}
