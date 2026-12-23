@@ -92,6 +92,9 @@ std::vector<uint8_t> make_weights(QuantFormat fmt, int rows, int cols) {
             case QuantFormat::Q2_0:
                 put16(out, base, 0x0C00);  // finite fp16 scale
                 break;
+            case QuantFormat::MXFP4:
+                out[base] = static_cast<uint8_t>(b % 9 == 0 ? b % 2 : 114 + b % 7);
+                break;
             default:
                 break;
         }
@@ -648,36 +651,45 @@ void test_q4_0_64_block_and_multi_row() {
     run_layout_case("Q4_0 ungated 192x128 rows=8 n_threads=6", l, 8, 3, 6, 5e-4f);
 }
 
+#if defined(__GNUC__) && (defined(__x86_64__))
+constexpr int kAvxCols = 512;
+std::vector<float> avx_rows() {
+    std::vector<float> x(static_cast<size_t>(kAvxCols) * 3);
+    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 3000.0f;
+    return x;
+}
+void check_avx2_rows(QuantFormat fmt, const std::vector<float>& x) {
+    const int cols = kAvxCols, rows = 5;
+    const std::vector<uint8_t> w = make_weights(fmt, rows, cols);
+    const int64_t rb = common::cpu_detail::format_row_bytes(fmt, cols);
+    for (int nt = 1; nt <= 3; ++nt) {
+        std::vector<float> out(static_cast<size_t>(rows * nt));
+        const float* act[3];
+        float* dst[3];
+        for (int t = 0; t < nt; ++t) {
+            act[t] = x.data() + t * cols;
+            dst[t] = out.data() + t * rows;
+        }
+        check(common::cpu_expert_rows_avx2(fmt, w.data(), rb, cols, act, nt, dst, rows), "format has an AVX2 kernel");
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < rows; ++r) {
+                const float ref = common::cpu_detail::dot_row(fmt, w.data() + r * rb, cols, act[t]);
+                check(std::isfinite(ref) && std::memcmp(&ref, &dst[t][r], 4) == 0,
+                      (std::string(quant_format_name(fmt)) + " AVX2 row has the oracle's bits").c_str());
+            }
+    }
+}
+#endif
+
 // Every AVX2 row kernel gives the scalar oracle's bits, whatever the number of tokens it serves at once.
 void test_avx2_rows_have_the_oracle_bits() {
 #if defined(__GNUC__) && (defined(__x86_64__))
     if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
-    const int cols = 512, rows = 5;
-    std::vector<float> x(static_cast<size_t>(cols) * 3);
-    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 3000.0f;
+    const std::vector<float> x = avx_rows();
     const QuantFormat fmts[] = {QuantFormat::Q4_0,    QuantFormat::Q8_0,   QuantFormat::Q2_0,   QuantFormat::Q4_K,
                                 QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
                                 QuantFormat::IQ2_S,   QuantFormat::IQ3_XXS, QuantFormat::IQ3_S};
-    for (const QuantFormat fmt : fmts) {
-        const std::vector<uint8_t> w = make_weights(fmt, rows, cols);
-        const int64_t rb = common::cpu_detail::format_row_bytes(fmt, cols);
-        for (int nt = 1; nt <= 3; ++nt) {
-            std::vector<float> out(static_cast<size_t>(rows * nt));
-            const float* act[3];
-            float* dst[3];
-            for (int t = 0; t < nt; ++t) {
-                act[t] = x.data() + t * cols;
-                dst[t] = out.data() + t * rows;
-            }
-            check(common::cpu_expert_rows_avx2(fmt, w.data(), rb, cols, act, nt, dst, rows), "format has an AVX2 kernel");
-            for (int t = 0; t < nt; ++t)
-                for (int r = 0; r < rows; ++r) {
-                    const float ref = common::cpu_detail::dot_row(fmt, w.data() + r * rb, cols, act[t]);
-                    check(std::isfinite(ref) && std::memcmp(&ref, &dst[t][r], 4) == 0,
-                          (std::string(quant_format_name(fmt)) + " AVX2 row has the oracle's bits").c_str());
-                }
-        }
-    }
+    for (const QuantFormat fmt : fmts) check_avx2_rows(fmt, x);
     std::vector<float> g, u, h;
     for (float v = -120.0f; v < 120.0f; v += 0.0173f) g.push_back(v);
     for (const float v : {0.0f, -0.0f, 1e-30f, -1e-30f, 3e4f, -3e4f}) g.push_back(v);
@@ -690,6 +702,22 @@ void test_avx2_rows_have_the_oracle_bits() {
         const double x64 = g[i], want = x64 / (1.0 + std::exp(-x64));
         check(std::fabs(ref - want) <= 3e-7 * std::fabs(want) + 1e-30, "SiLU is within a few ulp");
     }
+    h = g;
+    common::cpu_expert_relu2_capped_avx2(h.data(), 16.0f, static_cast<int>(h.size()));
+    for (size_t i = 0; i < g.size(); ++i) {
+        const float ref = expert_math::relu2_capped(g[i], 16.0f);
+        check(std::memcmp(&ref, &h[i], 4) == 0, "capped ReLU2 vector has the scalar's bits");
+        const double t = g[i] > 0 ? 16.0 * std::tanh(static_cast<double>(g[i]) / 16.0) : 0.0;
+        check(std::fabs(ref - t * t) <= 1e-6 * t * t + 1e-37, "capped ReLU2 is within a few ulp");
+    }
+#endif
+}
+
+// Last, so the cases before it keep their random weights.
+void test_mxfp4_rows() {
+#if defined(__GNUC__) && (defined(__x86_64__))
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    check_avx2_rows(QuantFormat::MXFP4, avx_rows());
 #endif
 }
 
@@ -750,6 +778,7 @@ int main() {
     test_refusals_and_layout_rules();
     test_q4_0_64_block_and_multi_row();
     test_qfn_lowbit_expert_formats();
+    test_mxfp4_rows();
     if (failures == 0) {
         std::printf("PASS backend_cpu_expert_test\n");
         return 0;

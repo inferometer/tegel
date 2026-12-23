@@ -5,7 +5,7 @@
 //   * a row dot keeps 32 FP32 lanes (lane l takes elements l, l + 32, ... with one FMA each) and adds them pairwise at
 //     distance 16, 8, 4, 2, 1;
 //   * a weight is rounded as in lowbit_decode.hpp (K-quants with a minimum use one FMA);
-//   * SiLU is the polynomial below, built from FMAs only.
+//   * SiLU and the capped squared ReLU are the polynomials below, built from FMAs only.
 #pragma once
 
 #include <cmath>
@@ -23,6 +23,7 @@ namespace basalt::backend::expert_math {
 inline constexpr int kLanes = 32;
 
 inline constexpr float kExpLo = -87.0f, kExpHi = 88.0f;
+inline constexpr float kTanhHi = 40.0f;   ///< twice tanh's argument, past which tanh is 1
 inline constexpr float kLog2e = 1.44269504088896341f;
 inline constexpr float kLn2Hi = 0.693359375f, kLn2Lo = -2.12194440e-4f;
 inline constexpr float kExpC[7] = {1.9875691500e-4f, 1.3981999507e-3f, 8.3334519073e-3f, 4.1665795894e-2f,
@@ -36,15 +37,28 @@ EXPERT_HD inline float fma32(float a, float b, float c) {
 #endif
 }
 
-EXPERT_HD inline float exp_poly(float r) {
+/// (exp(r) - 1) / r.
+EXPERT_HD inline float exp_slope(float r) {
     float p = 1.9875691500e-4f;
     p = fma32(p, r, 1.3981999507e-3f);
     p = fma32(p, r, 8.3334519073e-3f);
     p = fma32(p, r, 4.1665795894e-2f);
     p = fma32(p, r, 1.6666665459e-1f);
     p = fma32(p, r, 5.0000001201e-1f);
-    p = fma32(p, r, 1.0f);
     return fma32(p, r, 1.0f);
+}
+EXPERT_HD inline float exp_poly(float r) { return fma32(exp_slope(r), r, 1.0f); }
+
+/// 2^n for a normal result.
+EXPERT_HD inline float pow2(int32_t n) {
+    const uint32_t bits = static_cast<uint32_t>(n + 127) << 23;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#else
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+#endif
 }
 
 /// x / (1 + exp(-x)), the exponent clamped to the normal range.
@@ -59,14 +73,25 @@ EXPERT_HD inline float silu(float x) {
 #endif
     float r = fma32(n, -kLn2Hi, y);
     r = fma32(n, -kLn2Lo, r);
-    const uint32_t bits = static_cast<uint32_t>(static_cast<int32_t>(n) + 127) << 23;
-    float scale;
+    return x / fma32(exp_poly(r), pow2(static_cast<int32_t>(n)), 1.0f);
+}
+
+/// max(cap * tanh(x / cap), 0)^2.  tanh(y) = m / (m + 2) with m = exp(2y) - 1, which keeps small y exact.
+EXPERT_HD inline float relu2_capped(float x, float cap) {
+    if (!(x > 0.0f)) return 0.0f;
+    float y = 2.0f * (x / cap);
+    y = y > kTanhHi ? kTanhHi : y;
 #if defined(__CUDA_ARCH__)
-    scale = __uint_as_float(bits);
+    const float n = rintf(y * kLog2e);
 #else
-    std::memcpy(&scale, &bits, sizeof scale);
+    const float n = std::nearbyint(y * kLog2e);
 #endif
-    return x / fma32(exp_poly(r), scale, 1.0f);
+    float r = fma32(n, -kLn2Hi, y);
+    r = fma32(n, -kLn2Lo, r);
+    const float scale = pow2(static_cast<int32_t>(n));
+    const float m = fma32(exp_slope(r) * r, scale, scale - 1.0f);
+    const float v = cap * (m / (m + 2.0f));
+    return v * v;
 }
 
 }  // namespace basalt::backend::expert_math
