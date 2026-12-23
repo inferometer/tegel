@@ -1,11 +1,13 @@
 // src/backend/common/cpu_expert_avx2.cpp - AVX2/AVX/F16C row kernels for the shared CPU expert engine.
 //
 // Built with the AVX2 ISA flags (cmake/backend_targets.cmake sets them on this source); the engine calls these only
-// after its runtime probe succeeds. Q4_0/Q8_0/Q4_K/IQ4_XS blocks are decoded straight to FP32 vectors and dotted
-// against FP32 activations, matching the scalar oracle's values (only the FP32 summation order differs) without an
-// activation-quantization step. A row is decoded once and reused across up to two tokens; the token chunk is the
-// only loop nest dimension that changes with nt, so a token's output is independent of nt and of the thread count.
+// after its runtime probe succeeds. Every format decodes 32 weights at a time straight to FP32 and dots them against
+// FP32 activations (no activation quantization) in the lane and reduction order of expert_math.hpp, so a row has the
+// same bits as the scalar oracle and the cards' expert kernel. A row is decoded once and reused across up to two
+// tokens; a token's output is independent of nt and of the thread count.
 #include "backend/common/cpu_expert_kernels.hpp"
+#include "backend/common/expert_math.hpp"
+#include "backend/common/lowbit_decode.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -47,104 +49,100 @@ inline float hsum_ps(__m256 v) {
     return _mm_cvtss_f32(res);
 }
 
-// Four independent accumulator chains per token keep the FMA latency off the critical path; the final reduction
-// adds them pairwise into one horizontal sum.
-template <int NT>
-struct Acc4 {
-    __m256 a0, a1, a2, a3;
-    __m256 b0, b1, b2, b3;
+/// The 32 weights of one group, in element order.
+struct Group {
+    __m256 v[4];
+};
 
-    void clear() {
-        a0 = a1 = a2 = a3 = _mm256_setzero_ps();
-        if constexpr (NT == 2) b0 = b1 = b2 = b3 = _mm256_setzero_ps();
+inline __m256 i8_ps(__m128i low8) { return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low8)); }
+
+inline void group_i8(__m128i a, __m128i b, __m256 scale, Group& g) {
+    g.v[0] = _mm256_mul_ps(i8_ps(a), scale);
+    g.v[1] = _mm256_mul_ps(i8_ps(_mm_srli_si128(a, 8)), scale);
+    g.v[2] = _mm256_mul_ps(i8_ps(b), scale);
+    g.v[3] = _mm256_mul_ps(i8_ps(_mm_srli_si128(b, 8)), scale);
+}
+
+inline void nibbles(__m128i q, __m128i& lo, __m128i& hi) {
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    lo = _mm_and_si128(q, mask);
+    hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+}
+
+inline __m128i iq4nl_table() {
+    alignas(16) static const int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                     1,    13,   25,  38,  53,  69,  89,  113};
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(kValues));
+}
+
+/// Eight grid magnitudes times `scale`, negated where `signs` has the element's bit.
+inline __m256 grid_ps(__m128i mags, uint8_t signs, __m256 scale) {
+    const __m256i bit = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256i neg = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(signs), bit),
+                                         _mm256_set1_epi32(static_cast<int>(0x80000000u)));
+    const __m256 w = _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mags)));
+    return _mm256_xor_ps(w, _mm256_castsi256_ps(neg));
+}
+inline __m128i grid8(uint64_t g) { return _mm_cvtsi64_si128(static_cast<long long>(g)); }
+inline __m128i grid4x2(uint32_t a, uint32_t b) { return grid8(static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << 32)); }
+
+inline uint32_t u32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+
+/// f(0), f(1), f(2), f(3): a loop the compiler cannot leave rolled.
+template <typename F>
+inline void four(F f) {
+    f(0);
+    f(1);
+    f(2);
+    f(3);
+}
+
+// One decoder per format: kElems / kBytes of a block, and group(blk, i, g) for its i-th group of 32.
+struct Q4_0Dec {
+    static constexpr int kElems = 32, kBytes = 18;
+    static inline void group(const uint8_t* blk, int, Group& g) {
+        __m128i lo, hi;
+        nibbles(load16(blk + 2), lo, hi);
+        const __m128i eight = _mm_set1_epi8(8);
+        group_i8(_mm_sub_epi8(lo, eight), _mm_sub_epi8(hi, eight), _mm256_set1_ps(half_to_f32(u16(blk))), g);
     }
 };
 
-inline void fma_one(__m256& acc, __m256 w, const float* x) {
-    acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x), acc);
-}
-
-template <int NT>
-inline void add0(Acc4<NT>& acc, __m256 w, const float* const* act, size_t off) {
-    fma_one(acc.a0, w, act[0] + off);
-    if constexpr (NT == 2) fma_one(acc.b0, w, act[1] + off);
-}
-template <int NT>
-inline void add1(Acc4<NT>& acc, __m256 w, const float* const* act, size_t off) {
-    fma_one(acc.a1, w, act[0] + off);
-    if constexpr (NT == 2) fma_one(acc.b1, w, act[1] + off);
-}
-template <int NT>
-inline void add2(Acc4<NT>& acc, __m256 w, const float* const* act, size_t off) {
-    fma_one(acc.a2, w, act[0] + off);
-    if constexpr (NT == 2) fma_one(acc.b2, w, act[1] + off);
-}
-template <int NT>
-inline void add3(Acc4<NT>& acc, __m256 w, const float* const* act, size_t off) {
-    fma_one(acc.a3, w, act[0] + off);
-    if constexpr (NT == 2) fma_one(acc.b3, w, act[1] + off);
-}
-
-template <int NT>
-inline void finish(const Acc4<NT>& acc, float* const* out, int r) {
-    const __m256 sa = _mm256_add_ps(_mm256_add_ps(acc.a0, acc.a1), _mm256_add_ps(acc.a2, acc.a3));
-    out[0][r] = hsum_ps(sa);
-    if constexpr (NT == 2) {
-        const __m256 sb = _mm256_add_ps(_mm256_add_ps(acc.b0, acc.b1), _mm256_add_ps(acc.b2, acc.b3));
-        out[1][r] = hsum_ps(sb);
+struct Q8_0Dec {
+    static constexpr int kElems = 32, kBytes = 34;
+    static inline void group(const uint8_t* blk, int, Group& g) {
+        group_i8(load16(blk + 2), load16(blk + 18), _mm256_set1_ps(half_to_f32(u16(blk))), g);
     }
-}
+};
 
-// ---- Q4_0: 18-byte block {fp16 d; 16 nibble bytes; low nibble = element 0..15, high = 16..31} -------------------
-template <int NT>
-inline void q4_0_row(const uint8_t* row, int nb, const float* const* act, float* const* out, int r) {
-    Acc4<NT> acc;
-    acc.clear();
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + static_cast<size_t>(b) * 18;
-        const __m256 dv = _mm256_set1_ps(half_to_f32(u16(blk)));
-        const __m128i qb = load16(blk + 2);
-        const __m128i mask = _mm_set1_epi8(0x0F);
-        const __m128i eight = _mm_set1_epi8(8);
-        const __m128i lo = _mm_sub_epi8(_mm_and_si128(qb, mask), eight);
-        const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(qb, 4), mask), eight);
-        const size_t base = static_cast<size_t>(b) * 32;
-        __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), dv);
-        add0(acc, w, act, base + 0);
-        w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), dv);
-        add1(acc, w, act, base + 8);
-        w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv);
-        add2(acc, w, act, base + 16);
-        w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), dv);
-        add3(acc, w, act, base + 24);
+struct IQ4_NLDec {
+    static constexpr int kElems = 32, kBytes = 18;
+    static inline void group(const uint8_t* blk, int, Group& g) {
+        __m128i lo, hi;
+        nibbles(load16(blk + 2), lo, hi);
+        const __m128i t = iq4nl_table();
+        group_i8(_mm_shuffle_epi8(t, lo), _mm_shuffle_epi8(t, hi), _mm256_set1_ps(half_to_f32(u16(blk))), g);
     }
-    finish(acc, out, r);
-}
+};
 
-// ---- Q8_0: 34-byte block {fp16 d; int8 qs[32]} ------------------------------------------------------------------
-template <int NT>
-inline void q8_0_row(const uint8_t* row, int nb, const float* const* act, float* const* out, int r) {
-    Acc4<NT> acc;
-    acc.clear();
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + static_cast<size_t>(b) * 34;
-        const __m256 dv = _mm256_set1_ps(half_to_f32(u16(blk)));
-        const __m128i q0 = load16(blk + 2);
-        const __m128i q1 = load16(blk + 18);
-        const size_t base = static_cast<size_t>(b) * 32;
-        __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), dv);
-        add0(acc, w, act, base + 0);
-        w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), dv);
-        add1(acc, w, act, base + 8);
-        w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), dv);
-        add2(acc, w, act, base + 16);
-        w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), dv);
-        add3(acc, w, act, base + 24);
+struct Q2_0Dec {
+    static constexpr int kElems = 64, kBytes = 18;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        const __m256 d = _mm256_set1_ps(half_to_f32(u16(blk)));
+        const __m256i shift = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+        four([&](int k) {
+            const __m256i code = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(u16(blk + 2 + 8 * i + 2 * k)), shift),
+                                                  _mm256_set1_epi32(3));
+            g.v[k] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(code, _mm256_set1_epi32(1))), d);
+        });
     }
-    finish(acc, out, r);
-}
+};
 
-// ---- Q4_K: 144-byte 256-value block {fp16 d; fp16 dmin; scales[12]; qs[128]} ------------------------------------
+// Local, not the shared inline: this file's ISA flags must not reach a function the scalar path links.
 inline void q4k_scale_min(int j, const uint8_t* q, int& sc, int& m) {
     if (j < 4) {
         sc = q[j] & 63;
@@ -155,165 +153,200 @@ inline void q4k_scale_min(int j, const uint8_t* q, int& sc, int& m) {
     }
 }
 
-inline __m256 q4k_chunk(__m128i bytes8, bool high, __m256 scale, __m256 minv) {
-    __m128i nib;
-    if (high)
-        nib = _mm_and_si128(_mm_srli_epi16(bytes8, 4), _mm_set1_epi8(0x0F));
-    else
-        nib = _mm_and_si128(bytes8, _mm_set1_epi8(0x0F));
-    const __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(nib));
-    return _mm256_sub_ps(_mm256_mul_ps(qf, scale), minv);
+struct Q4_KDec {
+    static constexpr int kElems = 256, kBytes = 144;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        int sc = 0, m = 0;
+        q4k_scale_min(i, blk + 4, sc, m);
+        const __m256 scale = _mm256_set1_ps(half_to_f32(u16(blk)) * static_cast<float>(sc));
+        const __m256 minv = _mm256_set1_ps(half_to_f32(u16(blk + 2)) * static_cast<float>(m));
+        const uint8_t* q = blk + 16 + static_cast<size_t>(i >> 1) * 32;
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
+        const __m256i nib = _mm256_and_si256((i & 1) ? _mm256_srli_epi16(raw, 4) : raw, _mm256_set1_epi8(0x0F));
+        const __m128i lo = _mm256_castsi256_si128(nib), hi = _mm256_extracti128_si256(nib, 1);
+        const auto w = [&](__m128i b) { return _mm256_fmsub_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b)), minv); };
+        g.v[0] = w(lo);
+        g.v[1] = w(_mm_srli_si128(lo, 8));
+        g.v[2] = w(hi);
+        g.v[3] = w(_mm_srli_si128(hi, 8));
+    }
+};
+
+struct IQ4_XSDec {
+    static constexpr int kElems = 256, kBytes = 136;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        const int ls = ((blk[4 + i / 2] >> (4 * (i % 2))) & 0x0F) | (((u16(blk + 2) >> (2 * i)) & 3) << 4);
+        const __m256 scale = _mm256_set1_ps(half_to_f32(u16(blk)) * static_cast<float>(ls - 32));
+        __m128i lo, hi;
+        nibbles(load16(blk + 8 + static_cast<size_t>(i) * 16), lo, hi);
+        const __m128i t = iq4nl_table();
+        group_i8(_mm_shuffle_epi8(t, lo), _mm_shuffle_epi8(t, hi), scale, g);
+    }
+};
+
+struct IQ2_XXSDec {
+    static constexpr int kElems = 256, kBytes = 66;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        const uint8_t* p = blk + 2 + 8 * i;
+        const uint32_t signs = u32(p + 4);
+        const __m256 s = _mm256_set1_ps(half_to_f32(u16(blk)) * (0.5f + static_cast<float>(signs >> 28)) * 0.25f);
+        four([&](int l) {
+            g.v[l] = grid_ps(grid8(iq2xxs_grid[p[l]]), ksigns_iq2xs[(signs >> (7 * l)) & 127u], s);
+        });
+    }
+};
+
+/// The scales of IQ2_XS and IQ2_S: a low and a high nibble, each for 16 elements.
+inline void iq2_scales(const uint8_t* blk, uint8_t sc, __m256& lo, __m256& hi) {
+    const float d = half_to_f32(u16(blk));
+    lo = _mm256_set1_ps(d * (0.5f + static_cast<float>(sc & 0x0F)) * 0.25f);
+    hi = _mm256_set1_ps(d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f);
 }
 
-template <int NT>
-inline void q4_k_row(const uint8_t* row, int nb, const float* const* act, float* const* out, int r) {
-    Acc4<NT> acc;
-    acc.clear();
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + static_cast<size_t>(b) * 144;
-        const float d = half_to_f32(u16(blk));
-        const float mn = half_to_f32(u16(blk + 2));
-        const uint8_t* scales = blk + 4;
-        const uint8_t* q = blk + 16;
-        const size_t blk_base = static_cast<size_t>(b) * 256;
-        for (int g = 0; g < 4; ++g) {
-            int sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-            q4k_scale_min(2 * g, scales, sc0, m0);
-            q4k_scale_min(2 * g + 1, scales, sc1, m1);
-            const __m256 scale0 = _mm256_set1_ps(d * static_cast<float>(sc0));
-            const __m256 min0 = _mm256_set1_ps(mn * static_cast<float>(m0));
-            const __m256 scale1 = _mm256_set1_ps(d * static_cast<float>(sc1));
-            const __m256 min1 = _mm256_set1_ps(mn * static_cast<float>(m1));
-            const uint8_t* qg = q + static_cast<size_t>(g) * 32;
-            const size_t gbase = blk_base + static_cast<size_t>(g) * 64;
-            // Low 32 values: qg bytes 0..31 low nibbles (elements 0..31 of the 64-value group).
-            __m256 w = q4k_chunk(load8(qg + 0), false, scale0, min0);
-            add0(acc, w, act, gbase + 0);
-            w = q4k_chunk(load8(qg + 8), false, scale0, min0);
-            add1(acc, w, act, gbase + 8);
-            w = q4k_chunk(load8(qg + 16), false, scale0, min0);
-            add2(acc, w, act, gbase + 16);
-            w = q4k_chunk(load8(qg + 24), false, scale0, min0);
-            add3(acc, w, act, gbase + 24);
-            // High 32 values: same qg bytes high nibbles (elements 32..63).
-            w = q4k_chunk(load8(qg + 0), true, scale1, min1);
-            add0(acc, w, act, gbase + 32);
-            w = q4k_chunk(load8(qg + 8), true, scale1, min1);
-            add1(acc, w, act, gbase + 40);
-            w = q4k_chunk(load8(qg + 16), true, scale1, min1);
-            add2(acc, w, act, gbase + 48);
-            w = q4k_chunk(load8(qg + 24), true, scale1, min1);
-            add3(acc, w, act, gbase + 56);
+struct IQ2_XSDec {
+    static constexpr int kElems = 256, kBytes = 74;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        __m256 lo, hi;
+        iq2_scales(blk, blk[66 + i], lo, hi);
+        four([&](int l) {
+            const uint16_t q = u16(blk + 2 + 8 * i + 2 * l);
+            g.v[l] = grid_ps(grid8(iq2xs_grid[q & 511u]), ksigns_iq2xs[q >> 9], l < 2 ? lo : hi);
+        });
+    }
+};
+
+struct IQ2_SDec {
+    static constexpr int kElems = 256, kBytes = 82;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        __m256 lo, hi;
+        iq2_scales(blk, blk[74 + i], lo, hi);
+        const uint8_t* q = blk + 2 + 4 * i;
+        const uint32_t qh = blk[66 + i];
+        four([&](int l) {
+            g.v[l] = grid_ps(grid8(iq2s_grid[q[l] | ((qh << (8 - 2 * l)) & 0x300u)]), q[32 + l], l < 2 ? lo : hi);
+        });
+    }
+};
+
+struct IQ3_XXSDec {
+    static constexpr int kElems = 256, kBytes = 98;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        const uint32_t aux = u32(blk + 66 + 4 * i);
+        const __m256 s = _mm256_set1_ps(half_to_f32(u16(blk)) * (0.5f + static_cast<float>(aux >> 28)) * 0.5f);
+        const uint8_t* q = blk + 2 + 8 * i;
+        four([&](int l) {
+            g.v[l] = grid_ps(grid4x2(iq3xxs_grid[q[2 * l]], iq3xxs_grid[q[2 * l + 1]]),
+                             ksigns_iq2xs[(aux >> (7 * l)) & 127u], s);
+        });
+    }
+};
+
+struct IQ3_SDec {
+    static constexpr int kElems = 256, kBytes = 110;
+    static inline void group(const uint8_t* blk, int i, Group& g) {
+        const int sc = (blk[106 + (i >> 1)] >> (4 * (i & 1))) & 0x0F;
+        const __m256 s = _mm256_set1_ps(half_to_f32(u16(blk)) * static_cast<float>(1 + 2 * sc));
+        const uint8_t* q = blk + 2 + 8 * i;
+        const uint32_t qh = blk[66 + i];
+        four([&](int l) {
+            g.v[l] = grid_ps(grid4x2(iq3s_grid[q[2 * l] | ((qh << (8 - 2 * l)) & 256u)],
+                                     iq3s_grid[q[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u)]),
+                             blk[74 + 4 * i + l], s);
+        });
+    }
+};
+
+/// One token's accumulators, 32 lanes.  Named members, not an array: they must live in registers at every
+/// optimisation level.
+struct Acc {
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    inline void add(const Group& g, const float* x) {
+        a0 = _mm256_fmadd_ps(g.v[0], _mm256_loadu_ps(x), a0);
+        a1 = _mm256_fmadd_ps(g.v[1], _mm256_loadu_ps(x + 8), a1);
+        a2 = _mm256_fmadd_ps(g.v[2], _mm256_loadu_ps(x + 16), a2);
+        a3 = _mm256_fmadd_ps(g.v[3], _mm256_loadu_ps(x + 24), a3);
+    }
+    /// Lanes added at distance 16, 8, 4, 2, 1.
+    inline float sum() const { return hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3))); }
+};
+
+template <typename Dec, int NT>
+inline void dot_rows(const uint8_t* row, int cols, const float* const* act, float* const* out, int r) {
+    Acc s0, s1;
+    const float* x0 = act[0];
+    const float* x1 = act[NT - 1];
+    constexpr int kGroups = Dec::kElems / 32;
+    for (int b = 0; b < cols / Dec::kElems; ++b) {
+        const uint8_t* blk = row + static_cast<size_t>(b) * Dec::kBytes;
+        for (int i = 0; i < kGroups; ++i) {
+            Group g;
+            Dec::group(blk, i, g);
+            const size_t at = static_cast<size_t>(b * kGroups + i) * 32;
+            s0.add(g, x0 + at);
+            if constexpr (NT == 2) s1.add(g, x1 + at);
         }
     }
-    finish(acc, out, r);
+    out[0][r] = s0.sum();
+    if constexpr (NT == 2) out[1][r] = s1.sum();
 }
 
-// ---- IQ4_XS: 136-byte 256-value block {fp16 d; u16 scales_h; u8 scales_l[4]; u8 qs[128]} ------------------------
-inline __m256i iq4nl_table256() {
-    alignas(16) static const int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                                     1,    13,   25,  38,  53,  69,  89,  113};
-    __m128i t;
-    std::memcpy(&t, kValues, sizeof t);
-    return _mm256_broadcastsi128_si256(t);
-}
-
-template <int NT>
-inline void iq4_xs_row(const uint8_t* row, int nb, const float* const* act, float* const* out, int r) {
-    Acc4<NT> acc;
-    acc.clear();
-    const __m256i table = iq4nl_table256();
-    const __m128i mask = _mm_set1_epi8(0x0F);
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + static_cast<size_t>(b) * 136;
-        const float d = half_to_f32(u16(blk));
-        const uint16_t scales_h = u16(blk + 2);
-        const uint8_t* scales_l = blk + 4;
-        const uint8_t* qs = blk + 8;
-        const size_t blk_base = static_cast<size_t>(b) * 256;
-        for (int ib = 0; ib < 8; ++ib) {
-            const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
-                           (((scales_h >> (2 * ib)) & 3) << 4);
-            const __m256 scale = _mm256_set1_ps(d * static_cast<float>(ls - 32));
-            const __m128i qb = load16(qs + static_cast<size_t>(ib) * 16);
-            const __m128i lo = _mm_and_si128(qb, mask);
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask);
-            const __m256i codes = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-            const __m256i vals = _mm256_shuffle_epi8(table, codes);
-            const __m128i v0 = _mm256_castsi256_si128(vals);
-            const __m128i v1 = _mm256_extracti128_si256(vals, 1);
-            const size_t base = blk_base + static_cast<size_t>(ib) * 32;
-            __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0)), scale);
-            add0(acc, w, act, base + 0);
-            w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0, 8))), scale);
-            add1(acc, w, act, base + 8);
-            w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v1)), scale);
-            add2(acc, w, act, base + 16);
-            w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v1, 8))), scale);
-            add3(acc, w, act, base + 24);
-        }
-    }
-    finish(acc, out, r);
-}
-
-// One row for up to two tokens; token chunks of two run row-major inside the outer rows loop so one weight row stays
-// hot in L1 while its tokens are processed.
-template <typename Op>
-inline void rows_impl(const uint8_t* w, int64_t row_bytes, int nb, const float* const* act, int nt, float* const* out,
-                      int rows) {
-    if (nt <= 0 || rows <= 0) return;
+// Token pairs run row-major inside the row loop so one weight row stays hot while its tokens are processed.
+template <typename Dec>
+bool rows_impl(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt, float* const* out,
+               int rows) {
+    if (cols % Dec::kElems != 0) return false;
     for (int r = 0; r < rows; ++r) {
         const uint8_t* row = w + static_cast<size_t>(r) * static_cast<size_t>(row_bytes);
-        for (int t = 0; t + 1 < nt; t += 2) Op::template row<2>(row, nb, act + t, out + t, r);
-        if (nt & 1) Op::template row<1>(row, nb, act + (nt - 1), out + (nt - 1), r);
+        for (int t = 0; t + 1 < nt; t += 2) dot_rows<Dec, 2>(row, cols, act + t, out + t, r);
+        if (nt & 1) dot_rows<Dec, 1>(row, cols, act + (nt - 1), out + (nt - 1), r);
     }
+    return true;
 }
 
-struct Q4_0Op {
-    template <int NT>
-    static inline void row(const uint8_t* r, int nb, const float* const* act, float* const* out, int ri) {
-        q4_0_row<NT>(r, nb, act, out, ri);
-    }
-};
-struct Q8_0Op {
-    template <int NT>
-    static inline void row(const uint8_t* r, int nb, const float* const* act, float* const* out, int ri) {
-        q8_0_row<NT>(r, nb, act, out, ri);
-    }
-};
-struct Q4_KOp {
-    template <int NT>
-    static inline void row(const uint8_t* r, int nb, const float* const* act, float* const* out, int ri) {
-        q4_k_row<NT>(r, nb, act, out, ri);
-    }
-};
-struct IQ4_XSOp {
-    template <int NT>
-    static inline void row(const uint8_t* r, int nb, const float* const* act, float* const* out, int ri) {
-        iq4_xs_row<NT>(r, nb, act, out, ri);
-    }
-};
+inline __m256 silu_ps(__m256 x) {
+    using namespace expert_math;
+    __m256 y = _mm256_xor_ps(x, _mm256_set1_ps(-0.0f));
+    y = _mm256_min_ps(_mm256_max_ps(y, _mm256_set1_ps(kExpLo)), _mm256_set1_ps(kExpHi));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(y, _mm256_set1_ps(kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-kLn2Hi), y);
+    r = _mm256_fmadd_ps(n, _mm256_set1_ps(-kLn2Lo), r);
+    __m256 p = _mm256_set1_ps(kExpC[0]);
+    for (int i = 1; i < 7; ++i) p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kExpC[i]));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+    return _mm256_div_ps(x, _mm256_fmadd_ps(p, _mm256_castsi256_ps(e), _mm256_set1_ps(1.0f)));
+}
 
 }  // namespace
 
-void cpu_expert_rows_q4_0_avx2(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt,
-                               float* const* out, int rows) {
-    rows_impl<Q4_0Op>(w, row_bytes, cols / 32, act, nt, out, rows);
+bool cpu_expert_rows_avx2(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols, const float* const* act,
+                          int nt, float* const* out, int rows) {
+    switch (fmt) {
+        case QuantFormat::Q4_0: return rows_impl<Q4_0Dec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::Q8_0: return rows_impl<Q8_0Dec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::Q2_0: return rows_impl<Q2_0Dec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::Q4_K: return rows_impl<Q4_KDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ4_NL: return rows_impl<IQ4_NLDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ4_XS: return rows_impl<IQ4_XSDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ2_XXS: return rows_impl<IQ2_XXSDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ2_XS: return rows_impl<IQ2_XSDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ2_S: return rows_impl<IQ2_SDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ3_XXS: return rows_impl<IQ3_XXSDec>(w, row_bytes, cols, act, nt, out, rows);
+        case QuantFormat::IQ3_S: return rows_impl<IQ3_SDec>(w, row_bytes, cols, act, nt, out, rows);
+        default: return false;
+    }
 }
 
-void cpu_expert_rows_q8_0_avx2(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt,
-                               float* const* out, int rows) {
-    rows_impl<Q8_0Op>(w, row_bytes, cols / 32, act, nt, out, rows);
-}
-
-void cpu_expert_rows_q4_k_avx2(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt,
-                               float* const* out, int rows) {
-    rows_impl<Q4_KOp>(w, row_bytes, cols / 256, act, nt, out, rows);
-}
-
-void cpu_expert_rows_iq4_xs_avx2(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt,
-                                 float* const* out, int rows) {
-    rows_impl<IQ4_XSOp>(w, row_bytes, cols / 256, act, nt, out, rows);
+void cpu_expert_swiglu_avx2(const float* g, const float* u, float* out, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(silu_ps(_mm256_loadu_ps(g + i)), _mm256_loadu_ps(u + i)));
+    if (i == n) return;
+    alignas(32) float a[8] = {}, b[8] = {};
+    std::memcpy(a, g + i, static_cast<size_t>(n - i) * sizeof(float));
+    std::memcpy(b, u + i, static_cast<size_t>(n - i) * sizeof(float));
+    _mm256_store_ps(a, _mm256_mul_ps(silu_ps(_mm256_load_ps(a)), _mm256_load_ps(b)));
+    std::memcpy(out + i, a, static_cast<size_t>(n - i) * sizeof(float));
 }
 
 }  // namespace basalt::backend::common
@@ -322,10 +355,10 @@ void cpu_expert_rows_iq4_xs_avx2(const uint8_t* w, int64_t row_bytes, int cols, 
 
 namespace basalt::backend::common {
 
-void cpu_expert_rows_q4_0_avx2(const uint8_t*, int64_t, int, const float* const*, int, float* const*, int) {}
-void cpu_expert_rows_q8_0_avx2(const uint8_t*, int64_t, int, const float* const*, int, float* const*, int) {}
-void cpu_expert_rows_q4_k_avx2(const uint8_t*, int64_t, int, const float* const*, int, float* const*, int) {}
-void cpu_expert_rows_iq4_xs_avx2(const uint8_t*, int64_t, int, const float* const*, int, float* const*, int) {}
+bool cpu_expert_rows_avx2(QuantFormat, const uint8_t*, int64_t, int, const float* const*, int, float* const*, int) {
+    return false;
+}
+void cpu_expert_swiglu_avx2(const float*, const float*, float*, int) {}
 
 }  // namespace basalt::backend::common
 

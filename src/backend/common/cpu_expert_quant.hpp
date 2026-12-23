@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/backend/types.hpp"
+#include "backend/common/expert_math.hpp"
 #include "backend/common/lowbit_decode.hpp"
 
 #include <cmath>
@@ -296,7 +297,7 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
             const uint8_t sc = scales[8 * n128 + g];
             const float dl = d * static_cast<float>(sc & 0x0F);
             const float ml = mn * static_cast<float>(sc >> 4);
-            return dl * static_cast<float>(code) - ml;
+            return std::fma(dl, static_cast<float>(code), -ml);
         }
         case QuantFormat::Q3_K: {
             const float d_all = fp16_to_f32(rd16(blk + 108));
@@ -327,7 +328,7 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
             q4k_scale_min(2 * g64 + (high ? 1 : 0), scales, sc, m);
             const uint8_t b = q[g64 * 32 + (sub & 31)];
             const int qv = high ? (b >> 4) : (b & 0x0F);
-            return d * static_cast<float>(sc) * static_cast<float>(qv) - mn * static_cast<float>(m);
+            return std::fma(d * static_cast<float>(sc), static_cast<float>(qv), -(mn * static_cast<float>(m)));
         }
         case QuantFormat::Q5_K: {
             const float d = fp16_to_f32(rd16(blk));
@@ -345,7 +346,7 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
             const int qv = high ? (b >> 4) : (b & 0x0F);
             const uint8_t mask = static_cast<uint8_t>(high ? (2u << (2 * g64)) : (1u << (2 * g64)));
             const int hb = (qh[l] & mask) ? 16 : 0;
-            return d * static_cast<float>(sc) * static_cast<float>(qv + hb) - mn * static_cast<float>(m);
+            return std::fma(d * static_cast<float>(sc), static_cast<float>(qv + hb), -(mn * static_cast<float>(m)));
         }
         case QuantFormat::Q6_K: {
             const float d = fp16_to_f32(rd16(blk + 208));
@@ -420,35 +421,24 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
     }
 }
 
-// Scalar row dot product (the correctness reference and fallback for non-SIMD formats). Mirrors the old per-arch
-// host_dot_row arithmetic: block/element order, no activation quantization.
+// Scalar row dot product (the correctness reference and fallback for non-SIMD formats), in the lane and reduction order
+// of expert_math.hpp.
 inline float dot_row(QuantFormat fmt, const uint8_t* row, int64_t cols, const float* x) {
     int elems = 0, bytes = 0;
     if (!format_geometry(fmt, elems, bytes)) return 0.0f;
-    if (format_is_element(fmt)) {
-        float acc = 0.0f;
-        for (int64_t j = 0; j < cols; ++j) {
-            acc += decode_elem(fmt, row + j * bytes, 0) * x[j];
-        }
-        return acc;
+    float lane[expert_math::kLanes] = {};
+    for (int64_t j = 0; j < cols; ++j) {
+        const float w = decode_elem(fmt, row + (j / elems) * bytes, static_cast<int>(j % elems));
+        lane[j % expert_math::kLanes] = std::fma(w, x[j], lane[j % expert_math::kLanes]);
     }
-    const int64_t nb = (cols + elems - 1) / elems;
-    float acc = 0.0f;
-    for (int64_t b = 0; b < nb; ++b) {
-        const uint8_t* bp = row + b * bytes;
-        const int64_t base = b * elems;
-        for (int i = 0; i < elems; ++i) {
-            const int64_t j = base + i;
-            if (j >= cols) break;
-            acc += decode_elem(fmt, bp, i) * x[j];
-        }
-    }
-    return acc;
+    for (int off = expert_math::kLanes / 2; off > 0; off /= 2)
+        for (int l = 0; l < off; ++l) lane[l] += lane[l + off];
+    return lane[0];
 }
 
 // ---- activations (no clamp/softcap fields exist in CpuExpertPlan) ------------------------------------------------
 
-inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
+using expert_math::silu;
 
 inline float gelu(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.70710678118654752440f)); }
 

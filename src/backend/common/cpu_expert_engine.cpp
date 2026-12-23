@@ -4,17 +4,19 @@
 //   * validates and resolves a CpuExpertPlan exactly like the old scalar bridge;
 //   * groups each call's (row, top-k slot) assignments by expert and runs the up/gate projection, activation, down
 //     projection and weighted reduction in three phases, parallelized over output-row tasks with a persistent pool;
-//   * calls AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS row kernels (cpu_expert_avx2.cpp) when this CPU supports AVX2/FMA/F16C,
-//     with the scalar decoder in cpu_expert_quant.hpp as fallback/parity oracle for every other supported format;
+//   * calls the AVX2 row kernels (cpu_expert_avx2.cpp) when this CPU supports AVX2/FMA/F16C, with the scalar decoder in
+//     cpu_expert_quant.hpp as parity oracle and as fallback for the formats without one;
 //   * keeps weights as direct host pointers from CpuExpertPlan (no per-call device copies, no per-layer blob copies)
 //     and reuses per-thread scratch buffers, keeping outputs bitwise independent of thread count.
 #include "backend/common/cpu_expert_run.hpp"
 
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -79,6 +81,22 @@ int default_threads() {
 
 // ---- persistent worker pool (created lazily on the first multi-threaded call) -----------------------------------
 
+/// How long a worker or the caller polls before it sleeps: longer than the gap between the regions of one layer.
+constexpr std::chrono::microseconds kSpin{200};
+
+/// Polls `done` for kSpin; false when it stayed false.
+template <typename Pred>
+bool spin_until(Pred done) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        for (int i = 0; i < 32; ++i) {
+            if (done()) return true;
+            platform::cpu_relax();
+        }
+        if (std::chrono::steady_clock::now() - t0 >= kSpin) return done();
+    }
+}
+
 class ExpertThreadPool {
 public:
     explicit ExpertThreadPool(int max_threads)
@@ -93,7 +111,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
-            ++gen_;
+            gen_.fetch_add(1);
         }
         cv_.notify_all();
         for (std::thread& t : threads_) {
@@ -110,26 +128,27 @@ public:
         int use = n_threads < 1 ? 1 : n_threads;
         const int cap = n_workers_ + 1;
         if (use > cap) use = cap;
+        Job job(total, chunk, fn, ctx);
         if (use <= 1 || n_workers_ == 0) {
-            Job job(total, chunk, fn, ctx);
             work_loop(&job);
             return;
         }
         std::lock_guard<std::mutex> serial(run_mu_);
-        Job job(total, chunk, fn, ctx);
         {
+            // Every worker answers every job, so job_ and active_workers_ hold still while one is pending.
             std::lock_guard<std::mutex> lk(mu_);
             job_ = &job;
             active_workers_ = use - 1;
-            pending_ = n_workers_;
-            ++gen_;
+            pending_.store(n_workers_);
+            gen_.fetch_add(1);
         }
         cv_.notify_all();
         work_loop(&job);
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [this] { return pending_ == 0; });
-        job_ = nullptr;
-        active_workers_ = 0;
+        const auto done = [this] { return pending_.load() == 0; };
+        if (!spin_until(done)) {
+            std::unique_lock<std::mutex> lk(mu_);
+            done_cv_.wait(lk, done);
+        }
     }
 
 private:
@@ -156,36 +175,32 @@ private:
     void worker(int id) {
         uint64_t seen = 0;
         for (;;) {
-            Job* job = nullptr;
-            bool active = false;
-            {
+            const auto posted = [this, &seen] { return gen_.load() != seen; };
+            if (!spin_until(posted)) {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this, seen] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                job = job_;
-                active = id < active_workers_;
+                cv_.wait(lk, posted);
             }
-            if (active && job != nullptr) work_loop(job);
-            {
+            seen = gen_.load();
+            if (stop_.load()) return;
+            if (id < active_workers_) work_loop(job_);
+            if (pending_.fetch_sub(1) == 1) {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (pending_ > 0) --pending_;
-                if (pending_ == 0) done_cv_.notify_one();
+                done_cv_.notify_one();
             }
         }
     }
 
     int n_workers_ = 0;
-    std::vector<std::thread> threads_;
     std::mutex run_mu_;
     std::mutex mu_;
     std::condition_variable cv_;
     std::condition_variable done_cv_;
-    uint64_t gen_ = 0;
-    bool stop_ = false;
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> pending_{0};
+    std::atomic<bool> stop_{false};
     Job* job_ = nullptr;
     int active_workers_ = 0;
-    int pending_ = 0;
+    std::vector<std::thread> threads_;  // last: the workers use everything above
 };
 
 ExpertThreadPool& thread_pool() {
@@ -213,36 +228,8 @@ void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn) {
 void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt,
                  float* const* out, int rows) {
     if (nt <= 0 || rows <= 0) return;
-    if (cpu_expert_avx2_available()) {
-        switch (fmt) {
-            case QuantFormat::Q4_0:
-                if (cols > 0 && cols % 32 == 0) {
-                    cpu_expert_rows_q4_0_avx2(w, row_bytes, cols, act, nt, out, rows);
-                    return;
-                }
-                break;
-            case QuantFormat::Q8_0:
-                if (cols > 0 && cols % 32 == 0) {
-                    cpu_expert_rows_q8_0_avx2(w, row_bytes, cols, act, nt, out, rows);
-                    return;
-                }
-                break;
-            case QuantFormat::Q4_K:
-                if (cols > 0 && cols % 256 == 0) {
-                    cpu_expert_rows_q4_k_avx2(w, row_bytes, cols, act, nt, out, rows);
-                    return;
-                }
-                break;
-            case QuantFormat::IQ4_XS:
-                if (cols > 0 && cols % 256 == 0) {
-                    cpu_expert_rows_iq4_xs_avx2(w, row_bytes, cols, act, nt, out, rows);
-                    return;
-                }
-                break;
-            default:
-                break;
-        }
-    }
+    if (cols > 0 && cpu_expert_avx2_available() && cpu_expert_rows_avx2(fmt, w, row_bytes, cols, act, nt, out, rows))
+        return;
     for (int t = 0; t < nt; ++t) {
         for (int r = 0; r < rows; ++r) {
             const uint8_t* row = w + static_cast<size_t>(r) * static_cast<size_t>(row_bytes);
@@ -378,7 +365,12 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
                      static_cast<size_t>(task.r0);
         const float* g = gate_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const float* u = up_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
-        for (int j = 0; j < len; ++j) dst[j] = cpu_detail::activation_gated(ctx.activation, g[j], u[j]);
+        const bool swiglu = ctx.activation == ActivationKind::SwiGLU || ctx.activation == ActivationKind::SiLU;
+        if (swiglu && cpu_expert_avx2_available()) {
+            cpu_expert_swiglu_avx2(g, u, dst, len);
+        } else {
+            for (int j = 0; j < len; ++j) dst[j] = cpu_detail::activation_gated(ctx.activation, g[j], u[j]);
+        }
     }
 }
 
@@ -417,7 +409,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
 
     const CpuExpertPlan* plan = args.plan;
     if (plan == nullptr) return fail("null plan");
-    if (args.x == nullptr || args.out == nullptr || args.ids == nullptr || args.rows <= 0) {
+    if (args.x == nullptr || (args.out == nullptr && args.slot_out == nullptr) || args.ids == nullptr || args.rows <= 0) {
         return fail("null x/out/ids or invalid rows");
     }
     if (args.top_k <= 0) return fail("top_k must be positive");
@@ -474,7 +466,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         static_cast<int64_t>(top_k) * (static_cast<int64_t>(n_ff) + static_cast<int64_t>(n_embd)) * 4;
     constexpr int64_t kScratchBudget = 64ll << 20;
     int block_rows = args.rows;
-    if (per_row_scratch > 0) {
+    if (args.slot_out == nullptr && per_row_scratch > 0) {
         const int64_t max_rows = kScratchBudget / per_row_scratch;
         if (max_rows < 1) {
             block_rows = 1;
@@ -555,9 +547,9 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         const size_t ff_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_ff);
         const size_t delta_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_embd);
         if (ff_scratch.size() < ff_n) ff_scratch.resize(ff_n);
-        if (delta_scratch.size() < delta_n) delta_scratch.resize(delta_n);
+        if (args.slot_out == nullptr && delta_scratch.size() < delta_n) delta_scratch.resize(delta_n);
         ctx.ff = ff_scratch.data();
-        ctx.delta = delta_scratch.data();
+        ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.data();
         ctx.offsets = offsets.data();
         ctx.slots = slot_flat.data();
 
@@ -594,6 +586,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
                          });
         }
 
+        if (args.slot_out != nullptr) continue;
         // Phase C: weighted reduction over k in fixed ascending order, overwriting out[row][d].
         const int64_t total_out = static_cast<int64_t>(m) * n_embd;
         auto reduce_range = [&](int64_t b, int64_t e) {

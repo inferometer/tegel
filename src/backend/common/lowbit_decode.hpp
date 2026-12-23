@@ -12,6 +12,7 @@
 
 #include "lowbit_geometry.hpp"
 
+#include <cmath>
 #include <cstdint>
 
 #if defined(__CUDACC__)
@@ -97,6 +98,14 @@ LOWBIT_HD inline float e4m3_to_f32(uint8_t b) {
         v = static_cast<float>(8 + m) * bits_f32(static_cast<uint32_t>(e - 10 + 127) << 23);
     }
     return sign ? -v : v;
+}
+
+LOWBIT_HD inline float fma_f32(float a, float b, float c) {
+#if defined(__CUDA_ARCH__)
+    return fmaf(a, b, c);
+#else
+    return std::fma(a, b, c);
+#endif
 }
 
 LOWBIT_HD inline float iq4nl_value(uint8_t code) {
@@ -216,7 +225,7 @@ LOWBIT_HD inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx)
             const uint8_t sc = scales[8 * n128 + g];
             const float dl = d * static_cast<float>(sc & 0x0F);
             const float ml = mn * static_cast<float>(sc >> 4);
-            return dl * static_cast<float>(code) - ml;
+            return fma_f32(dl, static_cast<float>(code), -ml);
         }
         case QuantFormat::Q3_K: {
             const float d_all = fp16_to_f32(ld16(blk + 108));
@@ -247,7 +256,7 @@ LOWBIT_HD inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx)
             q4k_scale_min(2 * g64 + (high ? 1 : 0), scales, sc, m);
             const uint8_t b = q[g64 * 32 + (sub & 31)];
             const int qv = high ? (b >> 4) : (b & 0x0F);
-            return d * static_cast<float>(sc) * static_cast<float>(qv) - mn * static_cast<float>(m);
+            return fma_f32(d * static_cast<float>(sc), static_cast<float>(qv), -(mn * static_cast<float>(m)));
         }
         case QuantFormat::Q5_K: {
             const float d = fp16_to_f32(ld16(blk));
@@ -265,7 +274,7 @@ LOWBIT_HD inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx)
             const int qv = high ? (b >> 4) : (b & 0x0F);
             const uint8_t mask = static_cast<uint8_t>(high ? (2u << (2 * g64)) : (1u << (2 * g64)));
             const int hb = (qh[l] & mask) ? 16 : 0;
-            return d * static_cast<float>(sc) * static_cast<float>(qv + hb) - mn * static_cast<float>(m);
+            return fma_f32(d * static_cast<float>(sc), static_cast<float>(qv + hb), -(mn * static_cast<float>(m)));
         }
         case QuantFormat::Q6_K: {
             const float d = fp16_to_f32(ld16(blk + 208));

@@ -4,7 +4,9 @@
 // independent scalar dequantizer from include/basalt/artifact/dequant.hpp.
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/expert_math.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 
@@ -101,17 +103,17 @@ float ref_dot(QuantFormat fmt, const uint8_t* row, int cols, const float* x) {
     int elems = 0, bytes = 0;
     if (!common::cpu_detail::format_geometry(fmt, elems, bytes)) return 0.0f;
     if (fmt == QuantFormat::F32) {
-        float acc = 0.0f;
+        double acc = 0.0;
         for (int j = 0; j < cols; ++j) {
             float v;
             std::memcpy(&v, row + j * 4, 4);
-            acc += v * x[j];
+            acc += static_cast<double>(v) * x[j];
         }
-        return acc;
+        return static_cast<float>(acc);
     }
     const int nb = (cols + elems - 1) / elems;
     std::vector<float> tmp(static_cast<size_t>(elems));
-    float acc = 0.0f;
+    double acc = 0.0;
     for (int b = 0; b < nb; ++b) {
         const uint8_t* bp = row + static_cast<size_t>(b * bytes);
         switch (fmt) {
@@ -135,10 +137,10 @@ float ref_dot(QuantFormat fmt, const uint8_t* row, int cols, const float* x) {
         for (int i = 0; i < elems; ++i) {
             const int j = b * elems + i;
             if (j >= cols) break;
-            acc += tmp[static_cast<size_t>(i)] * x[j];
+            acc += static_cast<double>(tmp[static_cast<size_t>(i)]) * x[j];
         }
     }
-    return acc;
+    return static_cast<float>(acc);
 }
 
 float act_gated(ActivationKind act, float g, float u) {
@@ -646,9 +648,102 @@ void test_q4_0_64_block_and_multi_row() {
     run_layout_case("Q4_0 ungated 192x128 rows=8 n_threads=6", l, 8, 3, 6, 5e-4f);
 }
 
+// Every AVX2 row kernel gives the scalar oracle's bits, whatever the number of tokens it serves at once.
+void test_avx2_rows_have_the_oracle_bits() {
+#if defined(__GNUC__) && (defined(__x86_64__))
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    const int cols = 512, rows = 5;
+    std::vector<float> x(static_cast<size_t>(cols) * 3);
+    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 3000.0f;
+    const QuantFormat fmts[] = {QuantFormat::Q4_0,    QuantFormat::Q8_0,   QuantFormat::Q2_0,   QuantFormat::Q4_K,
+                                QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
+                                QuantFormat::IQ2_S,   QuantFormat::IQ3_XXS, QuantFormat::IQ3_S};
+    for (const QuantFormat fmt : fmts) {
+        const std::vector<uint8_t> w = make_weights(fmt, rows, cols);
+        const int64_t rb = common::cpu_detail::format_row_bytes(fmt, cols);
+        for (int nt = 1; nt <= 3; ++nt) {
+            std::vector<float> out(static_cast<size_t>(rows * nt));
+            const float* act[3];
+            float* dst[3];
+            for (int t = 0; t < nt; ++t) {
+                act[t] = x.data() + t * cols;
+                dst[t] = out.data() + t * rows;
+            }
+            check(common::cpu_expert_rows_avx2(fmt, w.data(), rb, cols, act, nt, dst, rows), "format has an AVX2 kernel");
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < rows; ++r) {
+                    const float ref = common::cpu_detail::dot_row(fmt, w.data() + r * rb, cols, act[t]);
+                    check(std::isfinite(ref) && std::memcmp(&ref, &dst[t][r], 4) == 0,
+                          (std::string(quant_format_name(fmt)) + " AVX2 row has the oracle's bits").c_str());
+                }
+        }
+    }
+    std::vector<float> g, u, h;
+    for (float v = -120.0f; v < 120.0f; v += 0.0173f) g.push_back(v);
+    for (const float v : {0.0f, -0.0f, 1e-30f, -1e-30f, 3e4f, -3e4f}) g.push_back(v);
+    u.assign(g.size(), 1.0f);
+    h.resize(g.size());
+    common::cpu_expert_swiglu_avx2(g.data(), u.data(), h.data(), static_cast<int>(g.size()));
+    for (size_t i = 0; i < g.size(); ++i) {
+        const float ref = expert_math::silu(g[i]);
+        check(std::memcmp(&ref, &h[i], 4) == 0, "SiLU vector has the scalar's bits");
+        const double x64 = g[i], want = x64 / (1.0 + std::exp(-x64));
+        check(std::fabs(ref - want) <= 3e-7 * std::fabs(want) + 1e-30, "SiLU is within a few ulp");
+    }
+#endif
+}
+
+// slot_out holds each slot's own output: their weighted sum is `out`, and a skipped slot is left alone.
+void test_slot_outputs() {
+    const int n_embd = 256, n_ff = 256, rows = 3, top_k = 2;
+    const std::vector<uint8_t> gu = make_weights(QuantFormat::IQ4_XS, 4 * 2 * n_ff, n_embd);
+    const std::vector<uint8_t> down = make_weights(QuantFormat::Q4_K, 4 * n_embd, n_ff);
+    CpuExpertPlan p;
+    p.n_embd = n_embd;
+    p.n_ff = n_ff;
+    p.n_expert = 4;
+    p.gate_up_fmt = QuantFormat::IQ4_XS;
+    p.down_fmt = QuantFormat::Q4_K;
+    p.gate_up_weights = gu.data();
+    p.down_weights = down.data();
+    p.gated = true;
+    std::vector<float> x(rows * n_embd), out(rows * n_embd), slots(rows * top_k * n_embd, 7.0f);
+    for (float& f : x) f = (static_cast<float>(rng32() % 2001) - 1000.0f) / 5000.0f;
+    const int32_t ids[] = {2, 0, 1, -1, 3, 2};
+    const float w[] = {0.75f, 0.25f, 0.5f, 0.5f, 0.6f, 0.4f};
+    CpuExpertArgs a;
+    a.plan = &p;
+    a.x = x.data();
+    a.out = out.data();
+    a.rows = rows;
+    a.ids = ids;
+    a.weights = w;
+    a.top_k = top_k;
+    a.n_threads = 4;
+    check(common::run_cpu_expert(a, "test").ok(), "summed run ok");
+    a.out = nullptr;
+    a.slot_out = slots.data();
+    check(common::run_cpu_expert(a, "test").ok(), "slot run ok");
+    bool sum_ok = true, kept = true;
+    for (int r = 0; r < rows; ++r)
+        for (int d = 0; d < n_embd; ++d) {
+            float s = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                const float v = slots[static_cast<size_t>((r * top_k + k) * n_embd + d)];
+                if (ids[r * top_k + k] < 0) kept = kept && v == 7.0f;
+                else s += w[r * top_k + k] * v;
+            }
+            sum_ok = sum_ok && s == out[static_cast<size_t>(r * n_embd + d)];
+        }
+    check(sum_ok, "weighted slot outputs add up to out");
+    check(kept, "a skipped slot is not written");
+}
+
 }  // namespace
 
 int main() {
+    test_avx2_rows_have_the_oracle_bits();
+    test_slot_outputs();
     test_q4_0_ungated_relu2();
     test_gated_formats();
     test_scalar_and_activations();

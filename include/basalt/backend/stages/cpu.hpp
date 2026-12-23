@@ -44,8 +44,11 @@ struct CpuExpertArgs {
     const CpuExpertPlan* plan = nullptr;
     const float* x = nullptr;         ///< host or device [rows][n_embd] (host path reads host/page-locked rows)
     float* out = nullptr;             ///< [rows][n_embd] (device or host per backend contract)
+    float* slot_out = nullptr;        ///< optional host [rows][top_k][n_embd]: each computed slot's own unweighted
+                                      ///< output goes here and `out` stays untouched; skipped slots are not written
     int rows = 0;
-    const int32_t* ids = nullptr;     ///< [rows][top_k] selected expert ids (host or device per backend contract)
+    const int32_t* ids = nullptr;     ///< [rows][top_k] selected expert ids (host or device per backend contract);
+                                      ///< a negative id is skipped
     const float* weights = nullptr;   ///< [rows][top_k] routing weights
     int top_k = 0;
     int n_threads = 0;                ///< 0: backend default worker count
