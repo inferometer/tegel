@@ -74,9 +74,12 @@ bool Stage::f32(const std::string& name, int64_t n, const float*& out, std::stri
     out = static_cast<const float*>(tensor(name, kF32, static_cast<uint64_t>(n) * 4, err));
     return out != nullptr;
 }
-bool Stage::bf16(const std::string& name, int64_t n_out, int64_t n_in, const uint16_t*& out, std::string& err) {
-    out = static_cast<const uint16_t*>(tensor(name, kBf16, static_cast<uint64_t>(n_out * n_in) * 2, err));
-    return out != nullptr;
+bool Stage::bf16(const std::string& name, int64_t n_out, int64_t n_in, mx::Bf16& out, std::string& err) {
+    out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
+    out.w = static_cast<const uint16_t*>(tensor(name, kBf16, static_cast<uint64_t>(n_out * n_in) * 2, err));
+    if (out.w == nullptr) return false;
+    mx::bf16_top(reinterpret_cast<const uint16_t*>(s_.file + s_.pack->find(name)->offset), out);
+    return true;
 }
 bool Stage::mxfp8(const std::string& name, int64_t n_out, int64_t n_in, mx::Mxfp8& out, std::string& err) {
     out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
@@ -255,6 +258,14 @@ bool Stage::dense(const mx::Mxfp8& m, const float* x, float* out, int rows, bool
     return prompt ? mx::mxfp8_batch(stream_, m, x, out, rows, half_, err) : mx::mxfp8_rows(stream_, m, x, out, rows, err);
 }
 
+/// A chunk's rows go kPiece at a time: what the FP16 copy of x holds.
+bool Stage::dense(const mx::Bf16& m, const float* x, float* out, int rows, bool prompt, std::string& err) {
+    if (!prompt) return mx::bf16_rows(stream_, m, x, out, rows, err);
+    for (int r = 0; r < rows; r += kPiece)
+        if (!mx::bf16_batch(stream_, m, x + static_cast<size_t>(r) * static_cast<size_t>(m.n_in), out + static_cast<size_t>(r) * static_cast<size_t>(m.n_out), std::min(kPiece, rows - r), half_, err)) return false;
+    return true;
+}
+
 bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err) {
     if (!dense(b.up, x, proj_, rows, prompt, err)) return false;
     relu2(proj_, proj_, static_cast<int64_t>(rows) * b.up.n_out, g_.clamp, stream_);
@@ -267,7 +278,7 @@ bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool promp
     float* state = gdp_state_ + static_cast<size_t>(b.state) * d.heads * kGdpV * kGdpK;
     float* conv = conv_state_ + static_cast<size_t>(b.state) * (d.conv - 1) * cc;
     if (!dense(b.gdp_in, x, proj_, rows, prompt, err) ||
-        !mx::bf16_rows(stream_, b.gdp_ab, static_cast<int>(abw), g_.n_embd, x, ab_, rows, err))
+        !dense(b.gdp_ab, x, ab_, rows, prompt, err))
         return false;
     gdp_conv_prep(proj_, width, b.gdp_conv, conv, rows, d, conv_, nullptr, ab_, abw, b.gdp_a_log, b.gdp_dt_bias, stream_);
     gdp_conv_commit(proj_, width, 0, conv, 1, rows, d, stream_);
@@ -282,7 +293,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
                   idx_ + static_cast<size_t>(b.state) * static_cast<size_t>(s_.context) * kIdxRowBytes};
     layernorm(x, b.q_norm, b.q_norm_b, rows, g_.n_embd, g_.idx_eps, xln_, stream_);
     if (!dense(b.qkv, x, proj_, rows, prompt, err) || !dense(b.idx_q, xln_, iq_, rows, prompt, err) ||
-        !mx::bf16_rows(stream_, b.idx_kw, idx_kw_cols_, g_.n_embd, x, kw_, rows, err))
+        !dense(b.idx_kw, x, kw_, rows, prompt, err))
         return false;
     kv_store(proj_ + q, proj_ + q + g_.head_dim, width, pos0, rows, c, stream_);
     idx_prepare(iq_, kw_, idx_kw_cols_, b.k_norm, b.k_norm_b, g_.idx_eps, pos0, rows, g_.idx_heads,
@@ -305,10 +316,10 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
 }
 
 /// The rows' experts, weights and latent inputs, and their copies on the way to the host.
-bool Stage::route_rows(const Block& b, int rows, std::string& err) {
-    if (!mx::bf16_rows(stream_, b.router, g_.n_expert, g_.n_embd, xr_, rlog_, rows, err)) return false;
+bool Stage::route_rows(const Block& b, int rows, bool prompt, std::string& err) {
+    if (!dense(b.router, xr_, rlog_, rows, prompt, err)) return false;
     route(rlog_, b.router_bias, rows, g_.n_expert, g_.n_used, g_.routed_scale, ids_, weights_, stream_);
-    return mx::bf16_rows(stream_, b.lat_down, g_.n_latent, g_.n_embd, xr_, lat_, rows, err) &&
+    return dense(b.lat_down, xr_, lat_, rows, prompt, err) &&
            good(cudaMemcpyAsync(ids_h_, ids_, static_cast<size_t>(rows) * g_.n_used * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) &&
            good(cudaMemcpyAsync(lat_h_, lat_, static_cast<size_t>(rows) * g_.n_latent * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) &&
            good(cudaEventRecord(routed_ev_, stream_), "the routes", err);
@@ -323,7 +334,7 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, std::string& err
     c.ids = ids_h_, c.x = lat_, c.host_x = lat_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     latent_combine_split(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_latent, b.lat_norm, g_.rms_eps, lat_, stream_);
-    return mx::bf16_rows(stream_, b.lat_up, g_.n_embd, g_.n_latent, lat_, routed_, rows, err);
+    return dense(b.lat_up, lat_, routed_, rows, prompt, err);
 }
 
 bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
@@ -357,7 +368,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
         if (b.kind != Kind::Mlp) {
             if (b.moe >= 0) {
                 step({read(b.moe_read, b.moe_norm, xr_), read(b.attn.read, b.attn_norm, xa_)});
-                if (!route_rows(b, rows, err)) return false;
+                if (!route_rows(b, rows, prompt, err)) return false;
             } else {
                 step({read(b.attn.read, b.attn_norm, xa_)});
             }

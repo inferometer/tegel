@@ -34,9 +34,18 @@ bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int 
 /// `scratch` (rows * n_in uint16).
 bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err);
 
-/// FP32 products with a BF16 matrix.
-bool bf16_rows(cudaStream_t s, const uint16_t* w, int n_out, int n_in, const float* x, float* out, int rows,
-               std::string& err);
+struct Bf16 {
+    const uint16_t* w = nullptr;
+    int n_out = 0, n_in = 0;   ///< n_in a multiple of 32
+    int top = 0;               ///< the largest weight's biased exponent (bf16_top)
+};
+/// Finds `m.top` from the rows in host memory.
+void bf16_top(const uint16_t* host, Bf16& m);
+
+/// FP32 products, a few rows.
+bool bf16_rows(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, std::string& err);
+/// Many rows on the FP16 tensor cores, as mxfp8_batch: weights under 2^-29 of the largest round, x rounds to FP16.
+bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err);
 
 /// One row of a routed expert's product.
 struct Item {

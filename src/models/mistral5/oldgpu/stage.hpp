@@ -67,15 +67,15 @@ private:
         backend::mx::Mxfp8 up, down;           ///< the dense MLP, or the shared expert
         // DeltaProduct
         backend::mx::Mxfp8 gdp_in, gdp_out;
-        const uint16_t* gdp_ab = nullptr;
+        backend::mx::Bf16 gdp_ab;
         const float *gdp_conv = nullptr, *gdp_a_log = nullptr, *gdp_dt_bias = nullptr, *gdp_norm = nullptr;
         // sparse attention
         backend::mx::Mxfp8 qkv, attn_out, idx_q;
-        const uint16_t* idx_kw = nullptr;
+        backend::mx::Bf16 idx_kw;
         const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
         // router
         const float *moe_read = nullptr, *moe_norm = nullptr, *router_bias = nullptr, *lat_norm = nullptr;
-        const uint16_t *router = nullptr, *lat_down = nullptr, *lat_up = nullptr;
+        backend::mx::Bf16 router, lat_down, lat_up;
     };
 
     template <class T>
@@ -84,17 +84,18 @@ private:
     bool take_host(T*& p, size_t count, std::string& err);
     const void* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool bf16(const std::string& name, int64_t n_out, int64_t n_in, const uint16_t*& out, std::string& err);
+    bool bf16(const std::string& name, int64_t n_out, int64_t n_in, backend::mx::Bf16& out, std::string& err);
     bool mxfp8(const std::string& name, int64_t n_out, int64_t n_in, backend::mx::Mxfp8& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
 
     bool dense(const backend::mx::Mxfp8& m, const float* x, float* out, int rows, bool prompt, std::string& err);
+    bool dense(const backend::mx::Bf16& m, const float* x, float* out, int rows, bool prompt, std::string& err);
     bool mlp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err);
     bool gdp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool prompt, std::string& err);
-    bool route_rows(const Block& b, int rows, std::string& err);
+    bool route_rows(const Block& b, int rows, bool prompt, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, std::string& err);
 
     Setup s_;

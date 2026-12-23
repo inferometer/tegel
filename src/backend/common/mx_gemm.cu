@@ -109,39 +109,66 @@ __device__ __forceinline__ void mma16(float (&c)[4], const uint32_t (&a)[4], uin
 #endif
 }
 
-/// A tile of kTileRows rows by kTileOut outputs. The weights are the codes times 2^(scale - top), so one accumulator
+/// Eight neighbouring weights of a row, step k and quarter `part` of it, and their FP16 values over 2^(top - 142).
+struct Fp8Weights {
+    uint32_t c0, c1, s;
+    static __device__ constexpr size_t row_bytes(int n_in) { return static_cast<size_t>(n_in / kMxfp8Values) * kMxfp8Bytes; }
+    __device__ __forceinline__ void load(const uint8_t* row, int k, int part) {
+        const uint8_t* blk = row + (k >> 2) * kMxfp8Bytes;
+        const uint32_t* codes = reinterpret_cast<const uint32_t*>(blk + 4) + 8 * (k & 3) + 2 * part;
+        c0 = codes[0], c1 = codes[1];
+        s = blk[k & 3];
+    }
+    __device__ __forceinline__ void store(__half2* ws, int top) const {
+        const int e = static_cast<int>(s) - top + 15;   // 1.75 * 2^15 is the largest weight
+        const __half2 f = __float2half2_rn(e < -24 ? 0.0f : __uint_as_float(static_cast<uint32_t>(e + 127) << 23));
+        ws[0] = __hmul2(e4m3x2((c0 & 0xffu) | ((c0 & 0xff00u) << 8)), f);
+        ws[1] = __hmul2(e4m3x2(((c0 >> 16) & 0xffu) | ((c0 >> 8) & 0xff0000u)), f);
+        ws[2] = __hmul2(e4m3x2((c1 & 0xffu) | ((c1 & 0xff00u) << 8)), f);
+        ws[3] = __hmul2(e4m3x2(((c1 >> 16) & 0xffu) | ((c1 >> 8) & 0xff0000u)), f);
+    }
+    static constexpr int kShift = 8;   ///< e4m3x2's
+};
+struct Bf16Weights {
+    uint32_t c[4];
+    static __device__ constexpr size_t row_bytes(int n_in) { return static_cast<size_t>(n_in) * 2; }
+    __device__ __forceinline__ void load(const uint8_t* row, int k, int part) {
+        const uint4 v = reinterpret_cast<const uint4*>(row)[4 * k + part];
+        c[0] = v.x, c[1] = v.y, c[2] = v.z, c[3] = v.w;
+    }
+    __device__ __forceinline__ void store(__half2* ws, int top) const {
+        const float f = __uint_as_float(static_cast<uint32_t>(15 - top + 127 + 127) << 23);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ws[i] = __floats2half2_rn(__uint_as_float(c[i] << 16) * f, __uint_as_float(c[i] & 0xffff0000u) * f);
+    }
+    static constexpr int kShift = 0;
+};
+
+/// A tile of kTileRows rows by kTileOut outputs. The weights are scaled by one power of two (top), so one accumulator
 /// takes every block; warp i holds 16 rows against all of the tile's outputs.
-__global__ void __launch_bounds__(kThreads) mxfp8_mma_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, int top,
+template <class W>
+__global__ void __launch_bounds__(kThreads) weights_mma_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, int top,
                                                              const uint16_t* __restrict__ x, float* __restrict__ out,
                                                              int rows) {
     __shared__ Tile tile[2];
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int o0 = blockIdx.x * kTileOut, r0 = blockIdx.y * kTileRows;
-    const size_t rb = static_cast<size_t>(n_in / kMxfp8Values) * kMxfp8Bytes;
+    const size_t rb = W::row_bytes(n_in);
     const int xrow = t >> 1, wrow = t >> 2, part = t & 3;
     const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<size_t>(min(r0 + xrow, rows - 1)) * n_in) + 2 * (t & 1);
     const uint8_t* wp = w + min(o0 + wrow, n_out - 1) * rb;
     const int steps = n_in / kStep;
 
     uint4 xa, xb;
-    uint32_t c0, c1, s;
+    W wk;
     const auto load = [&](int k) {
         xa = xp[4 * k], xb = xp[4 * k + 1];
-        const uint8_t* blk = wp + (k >> 2) * kMxfp8Bytes;
-        const uint32_t* codes = reinterpret_cast<const uint32_t*>(blk + 4) + 8 * (k & 3) + 2 * part;
-        c0 = codes[0], c1 = codes[1];
-        s = blk[k & 3];
+        wk.load(wp, k, part);
     };
     const auto store = [&](Tile& d) {
         uint4* xs = reinterpret_cast<uint4*>(d.x[xrow]) + 2 * (t & 1);
         xs[0] = xa, xs[1] = xb;
-        const int e = static_cast<int>(s) - top + 15;   // 1.75 * 2^15 is the largest weight
-        const __half2 f = __float2half2_rn(e < -24 ? 0.0f : __uint_as_float(static_cast<uint32_t>(e + 127) << 23));
-        __half2* ws = reinterpret_cast<__half2*>(d.w[wrow]) + 4 * part;
-        ws[0] = __hmul2(e4m3x2((c0 & 0xffu) | ((c0 & 0xff00u) << 8)), f);
-        ws[1] = __hmul2(e4m3x2(((c0 >> 16) & 0xffu) | ((c0 >> 8) & 0xff0000u)), f);
-        ws[2] = __hmul2(e4m3x2((c1 & 0xffu) | ((c1 & 0xff00u) << 8)), f);
-        ws[3] = __hmul2(e4m3x2(((c1 >> 16) & 0xffu) | ((c1 >> 8) & 0xff0000u)), f);
+        wk.store(reinterpret_cast<__half2*>(d.w[wrow]) + 4 * part, top);
     };
 
     float acc[kTileOut / 8][4];
@@ -168,7 +195,7 @@ __global__ void __launch_bounds__(kThreads) mxfp8_mma_kernel(const uint8_t* __re
             mma16(acc[j], a1, b[2], b[3]);
         }
     }
-    const float unit = __uint_as_float(static_cast<uint32_t>(top - 127 - 15 + 8 + 127) << 23);
+    const float unit = __uint_as_float(static_cast<uint32_t>(top - 127 - 15 + W::kShift + 127) << 23);
     const int g = lane >> 2, c = 2 * (lane & 3);
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -312,6 +339,13 @@ bool tensor_cores() {
            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
 }
 
+template <class W>
+void launch_mma(cudaStream_t s, const uint8_t* w, int n_out, int n_in, int top, const float* x, float* out, int rows, uint16_t* scratch) {
+    const int64_t n = static_cast<int64_t>(rows) * n_in;
+    to_half_kernel<<<value_blocks(n), kThreads, 0, s>>>(x, scratch, n);
+    weights_mma_kernel<W><<<dim3((n_out + kTileOut - 1) / kTileOut, (rows + kTileRows - 1) / kTileRows), kThreads, 0, s>>>(w, n_out, n_in, top, scratch, out, rows);
+}
+
 }  // namespace
 
 bool mxfp8_top(const uint8_t* host, Mxfp8& m) {
@@ -342,22 +376,32 @@ bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int
     if (rows <= 0) return true;
     static const bool cores = tensor_cores();
     if (!cores) return mxfp8_rows(s, m, x, out, rows, err);
-    const int64_t n = static_cast<int64_t>(rows) * m.n_in;
-    to_half_kernel<<<value_blocks(n), kThreads, 0, s>>>(x, scratch, n);
-    mxfp8_mma_kernel<<<dim3((m.n_out + kTileOut - 1) / kTileOut, (rows + kTileRows - 1) / kTileRows), kThreads, 0, s>>>(
-        m.w, m.n_out, m.n_in, m.top, scratch, out, rows);
+    launch_mma<Fp8Weights>(s, m.w, m.n_out, m.n_in, m.top, x, out, rows, scratch);
     return launched("mxfp8_batch", err);
 }
 
-bool bf16_rows(cudaStream_t s, const uint16_t* w, int n_out, int n_in, const float* x, float* out, int rows,
-               std::string& err) {
-    const uint8_t* b = reinterpret_cast<const uint8_t*>(w);
+void bf16_top(const uint16_t* host, Bf16& m) {
+    int hi = 0;
+    for (int64_t i = 0; i < static_cast<int64_t>(m.n_out) * m.n_in; ++i) hi = std::max(hi, (host[i] >> 7) & 255);
+    m.top = std::max(hi, 16);
+}
+
+bool bf16_rows(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, std::string& err) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(m.w);
     const int groups = rows / 8, rest = rows % 8;
-    if (groups > 0) bf16_kernel<8><<<dim3(lane_blocks<8>(n_out), groups), kThreads, 0, s>>>(b, n_out, n_in, x, out);
+    if (groups > 0) bf16_kernel<8><<<dim3(lane_blocks<8>(m.n_out), groups), kThreads, 0, s>>>(b, m.n_out, m.n_in, x, out);
     const size_t at = static_cast<size_t>(rows - rest);
     if (rest > 0)
-        bf16_kernel<1><<<dim3(lane_blocks<1>(n_out), rest), kThreads, 0, s>>>(b, n_out, n_in, x + at * n_in, out + at * n_out);
+        bf16_kernel<1><<<dim3(lane_blocks<1>(m.n_out), rest), kThreads, 0, s>>>(b, m.n_out, m.n_in, x + at * m.n_in, out + at * m.n_out);
     return launched("bf16_rows", err);
+}
+
+bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err) {
+    if (rows <= 0) return true;
+    static const bool cores = tensor_cores();
+    if (!cores) return bf16_rows(s, m, x, out, rows, err);
+    launch_mma<Bf16Weights>(s, reinterpret_cast<const uint8_t*>(m.w), m.n_out, m.n_in, m.top, x, out, rows, scratch);
+    return launched("bf16_batch", err);
 }
 
 bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,

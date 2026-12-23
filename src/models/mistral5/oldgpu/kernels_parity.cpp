@@ -142,12 +142,20 @@ void dense_products() {
                 want[static_cast<size_t>(r) * n_out + o] = a;
             }
         Dev<uint16_t> dbw(bw);
-        mx::bf16_rows(nullptr, dbw.p, n_out, n_in, dx.p, out.p, rows, err);
+        mx::Bf16 bm{dbw.p, n_out, n_in, 0};
+        mx::bf16_top(bw.data(), bm);
+        mx::bf16_rows(nullptr, bm, dx.p, out.p, rows, err);
         const std::vector<float> bb = out.host();
         e = row_error(bb, want, n_out);
         expect(err.empty() && e < 2e-6, "bf16 rows" + shape + " error " + num(e));
-        mx::bf16_rows(nullptr, dbw.p, n_out, n_in, dx.p + 5 * n_in, one.p, 1, err);
+        mx::bf16_rows(nullptr, bm, dx.p + 5 * n_in, one.p, 1, err);
         expect(same(one.host(), 0, bb, static_cast<size_t>(5) * n_out, n_out), "bf16 rows: a row alone has the same bits");
+        mx::bf16_batch(nullptr, bm, dx.p, out.p, rows, scratch.p, err);
+        const std::vector<float> bt = out.host();
+        e = row_error(bt, want, n_out);
+        expect(err.empty() && e < 5e-4, "bf16 batch" + shape + " error " + num(e));
+        mx::bf16_batch(nullptr, bm, dx.p + static_cast<size_t>(130) * n_in, one.p, 1, scratch.p, err);
+        expect(same(one.host(), 0, bt, static_cast<size_t>(130) * n_out, n_out), "bf16 batch: a row alone has the same bits");
     }
 }
 
@@ -204,9 +212,18 @@ void routed_experts() {
     std::vector<oldgpu::PromptExperts::Work> work;
     for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});
     oldgpu::PromptExperts pe;
-    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, err);
+    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, false, err);
     const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
     expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
+
+    // as a helper returns them: packed, then each row to its pair's place
+    std::vector<int32_t> order;
+    for (const std::vector<int32_t>& p : pairs) order.insert(order.end(), p.begin(), p.end());
+    Dev<int32_t> dorder(order);
+    Dev<float> tight(static_cast<size_t>(rows) * n_in), back(static_cast<size_t>(rows) * n_in);
+    const bool again = pe.run(nullptr, work, dx.p, h.p, tight.p, true, err);
+    oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
+    expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed results moved back have the same bits");
 }
 
 void sparse_attention() {
