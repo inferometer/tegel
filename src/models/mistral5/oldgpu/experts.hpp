@@ -4,8 +4,10 @@
 #pragma once
 
 #include "backend/common/mx_gemm.hpp"
+#include "basalt/core/copy_crew.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_heat.hpp"
+#include "basalt/core/expert_uploads.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -25,6 +27,7 @@ public:
         const ExpertLayer* layers = nullptr;                 ///< this card's MoE layers
         int n_layers = 0;
         int max_rows = 0;
+        int device = 0;
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
         cudaStream_t stream = nullptr;                       ///< the stage's
     };
@@ -34,6 +37,12 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Loads the first experts of the ranking into what the card has free beyond `keep_free` bytes.
     bool fill(uint64_t keep_free, std::string& err);
+
+    /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
+    /// used more than residents start on their way into the tier. A prompt waits for them.
+    bool begin(bool prompt, std::string& err);
+    /// After its layers.
+    void end(int rows) { heat_.advance(rows); }
 
     /// One layer's rows. `ids`, `host_x` and `off` are host memory the card's queued work no longer touches.
     struct Call {
@@ -48,8 +57,6 @@ public:
     };
     /// On return the card's pairs are queued on the stream and the CPU's are in host_out.
     bool run(const Call& c, std::string& err);
-    /// A decoded token is done: experts it missed that are now used more than residents take their places.
-    bool admit(std::string& err);
 
     int64_t slots() const { return cache_.slots(); }
     int64_t total() const { return s_.n_layers == 0 ? 0 : static_cast<int64_t>(s_.n_layers) * s_.geo->n_expert; }
@@ -76,7 +83,8 @@ private:
     static constexpr int kStages = 3;
     static constexpr int kMaxItems = 4096;       ///< pairs a launch takes: the hidden rows' buffer
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
-    static constexpr int kAdmitPerToken = 2;
+    static constexpr int kUploads = 4;           ///< admissions under way at once
+    static constexpr int kCopyHelpers = 3;
     static constexpr int kCpuRows = 256;
 
     struct Stage {
@@ -88,6 +96,8 @@ private:
     size_t blob_bytes_ = 0;
     core::ExpertCache cache_;
     core::ExpertHeat heat_;
+    core::ExpertUploads uploads_;
+    core::CopyCrew crew_;
     cudaStream_t copy_ = nullptr;
     Stage stage_[kStages];
     int next_stage_ = 0;
@@ -96,7 +106,7 @@ private:
     float* hidden_ = nullptr;
     std::vector<int32_t> cpu_ids_;
     std::vector<float> ones_, unused_;
-    std::vector<std::pair<int, int>> missed_;    ///< this token's
+    std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()
     int64_t lookups_ = 0, hits_ = 0;
 };
 

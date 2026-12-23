@@ -3,6 +3,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/spin_wait.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -200,6 +201,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     e.layers = n_moe_ > 0 ? &s.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
     e.n_layers = n_moe_;
     e.max_rows = s.chunk;
+    e.device = s.device;
     e.stream = stream_;
     for (const auto& [layer, expert] : s.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
@@ -244,10 +246,6 @@ bool Stage::take_streams(const float* host, int rows, std::string& err) {
 bool Stage::give_streams(float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
     return good(cudaMemcpyAsync(host, streams_, static_cast<size_t>(rows) * kStreams * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the streams", err) && drain(err);
-}
-bool Stage::token_done(std::string& err) {
-    const core::OnDevice on(s_.device);
-    return experts_.admit(err);
 }
 bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
 
@@ -316,7 +314,7 @@ bool Stage::route_rows(const Block& b, int rows, std::string& err) {
 
 bool Stage::experts_done(const Block& b, int rows, bool prompt, std::string& err) {
     cudaError_t e;
-    while ((e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady) {}
+    for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
     c.layer = b.moe, c.rows = rows, c.prompt = prompt;
@@ -332,7 +330,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
-    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err)) return false;
+    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, err)) return false;
     chunk_pos_ = pos0;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
     if (!good(cudaMemcpyAsync(pos_, pos_h_, static_cast<size_t>(rows) * 4, cudaMemcpyHostToDevice, stream_), "the positions", err)) return false;
@@ -376,6 +374,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
         upd = upd_, upd2 = b.moe >= 0 ? routed_ : nullptr, to = b.ffn;
     }
     if (upd != nullptr) step({});
+    experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
 } catch (const std::exception& e) {
     err = e.what();

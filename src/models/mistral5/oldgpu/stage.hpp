@@ -42,7 +42,6 @@ public:
     bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
     /// The last row's logits (the last stage).
     bool logits(int rows, float* host, std::string& err);
-    bool token_done(std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }

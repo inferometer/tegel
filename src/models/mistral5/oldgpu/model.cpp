@@ -183,9 +183,6 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (prompt) second_->queue(n, pos_);
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, err_)) return false;
     }
-    if (!prompt)
-        for (Stage* t : stages_)
-            if (!t->token_done(err_)) return false;
     pos_ += n;
     last_rows_ = n;
     return true;
