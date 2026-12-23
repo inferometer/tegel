@@ -70,7 +70,23 @@ int main() {
     ok &= cudaStreamSynchronize(s) == cudaSuccess;
     for (size_t i = 0; i < kept.size(); ++i) ok &= same(kept[i], want[i]);
     check(ok, "every part read holds what was sent");
+    // experts that stay: the ones they replace go back to host memory, then the ring moves on
+    std::vector<ExpertCard::Source> part;
+    for (int i = 0; i < 8; ++i) part.push_back({50 + i, pinned + (size_t) (50 + i) * kBlob, true});
+    uint8_t* home = nullptr;
+    ok = cudaHostAlloc((void**) &home, 8 * kBlob, cudaHostAllocDefault) == cudaSuccess && c.send(part, err);
+    {
+        ExpertCard::Part& p = c.take();
+        std::vector<ExpertCard::Stay> stay;
+        for (int i = 0; i < 8; ++i) stay.push_back({(size_t) (7 - i), i * 3, i % 2 ? home + (size_t) i * kBlob : nullptr});
+        ok &= c.wait(p, err) && c.done(p, stay, err);
+        for (int r = 0; r < kParts; ++r) ok &= c.send({{0, pinned, true}}, err) && c.done(c.take(), err);
+        ok &= c.settled(err);
+        for (int i = 0; i < 8; ++i) ok &= same(c.place(i * 3), 57 - i) && (i % 2 == 0 || std::equal(home + (size_t) i * kBlob, home + (size_t) (i + 1) * kBlob, loose.begin() + (std::ptrdiff_t) ((size_t) (39 - i * 3) * kBlob)));
+    }
+    check(ok, "an expert that stays takes the place, and the one before it is back in host memory");
     c.close();
+    cudaFreeHost(home);
     cudaFree(room);
     cudaFreeHost(pinned);
     cudaStreamDestroy(s);

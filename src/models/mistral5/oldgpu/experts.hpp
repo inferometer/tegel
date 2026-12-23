@@ -85,7 +85,7 @@ private:
     std::vector<std::vector<Group>> deal(std::vector<Group> coming) const;
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
     bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
-    bool admit(int layer, const std::vector<Group>& g, const std::vector<const uint8_t*>& dev, std::string& err);
+    std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
     bool settle_arrivals(std::string& err);
     /// The pairs of `ids` (-1: not among them), whose blobs lie `blob_bytes_` apart from `base` on.
     bool on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err);
@@ -125,7 +125,8 @@ private:
     int64_t places_ = 0, in_file_ = 0;
     std::vector<int32_t> place_;                 ///< by expert: its RAM place, or -1
     std::vector<int32_t> spare_;                 ///< RAM places no expert has
-    std::vector<uint8_t> arriving_;              ///< by RAM place: a copy into it is queued on the stream
+    std::vector<uint8_t> arriving_;              ///< by RAM place: a copy into it is queued
+    bool moved_ = false;                         ///< experts are on their way into places or RAM
     std::vector<size_t> owner_;                  ///< by slot
     std::vector<std::pair<int32_t, size_t>> landing_;   ///< (slot, expert) uploads whose RAM place is still read
 };

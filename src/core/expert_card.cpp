@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 namespace basalt::core {
 
@@ -19,6 +20,7 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 bool ExpertCard::open(const Setup& s, std::string& err) {
     s_ = s;
     if (!good(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
+        !good(cudaStreamCreateWithFlags(&stay_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
         !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), static_cast<size_t>(s.parts) * part_bytes(s.blob_bytes)), "the experts' upload buffer", err))
         return false;
     ring_.resize(static_cast<size_t>(s.parts));
@@ -41,7 +43,8 @@ bool ExpertCard::open(const Setup& s, std::string& err) {
 void ExpertCard::close() {
     uploads_.close();
     crew_.close();
-    if (copy_ != nullptr) cudaStreamSynchronize(copy_);
+    for (cudaStream_t c : {copy_, stay_})
+        if (c != nullptr) cudaStreamSynchronize(c);
     for (Part& p : ring_) {
         if (p.copied != nullptr) cudaEventDestroy(p.copied);
         if (p.read != nullptr) cudaEventDestroy(p.read);
@@ -54,8 +57,8 @@ void ExpertCard::close() {
         if (h.copied != nullptr) cudaEventDestroy(h.copied);
         h = {};
     }
-    if (copy_ != nullptr) cudaStreamDestroy(copy_);
-    copy_ = nullptr;
+    for (cudaStream_t* c : {&copy_, &stay_})
+        if (*c != nullptr) cudaStreamDestroy(std::exchange(*c, nullptr));
     cache_.close();
 }
 
@@ -124,5 +127,16 @@ ExpertCard::Part& ExpertCard::take() {
 }
 bool ExpertCard::wait(const Part& p, std::string& err) { return good(cudaStreamWaitEvent(s_.stream, p.copied, 0), "an expert copy", err); }
 bool ExpertCard::done(const Part& p, std::string& err) { return good(cudaEventRecord(p.read, s_.stream), "the experts' kernels", err); }
+bool ExpertCard::done(const Part& p, const std::vector<Stay>& stay, std::string& err) {
+    if (!done(p, err)) return false;
+    if (stay.empty()) return true;
+    if (!good(cudaStreamWaitEvent(stay_, p.read, 0), "an expert's place", err)) return false;
+    for (const Stay& e : stay)
+        if ((e.keep != nullptr && !good(cudaMemcpyAsync(e.keep, place(e.place), s_.blob_bytes, cudaMemcpyDeviceToHost, stay_), "an expert's way back", err)) ||
+            !good(cudaMemcpyAsync(place(e.place), p.blob(e.at), s_.blob_bytes, cudaMemcpyDeviceToDevice, stay_), "an expert's place", err))
+            return false;
+    return good(cudaEventRecord(p.read, stay_), "an expert's place", err);
+}
+bool ExpertCard::settled(std::string& err) { return good(cudaStreamSynchronize(stay_), "the experts' places", err); }
 
 }  // namespace basalt::core

@@ -77,6 +77,15 @@ public:
     Part& take();
     bool wait(const Part& p, std::string& err);
     bool done(const Part& p, std::string& err);
+    /// done(), and the part's experts that stay: each takes its place, whose expert first goes back to `keep` (null: it is
+    /// in host memory already). Beside the owner's stream, which may not read those places again before settled().
+    struct Stay {
+        size_t at = 0;                           ///< in the part
+        int32_t place = 0;
+        uint8_t* keep = nullptr;                 ///< page-locked
+    };
+    bool done(const Part& p, const std::vector<Stay>& stay, std::string& err);
+    bool settled(std::string& err);
 
 private:
     struct HostPart {                            ///< for bytes the link cannot read where they are
@@ -91,7 +100,7 @@ private:
     ExpertCache cache_;
     ExpertUploads uploads_;
     CopyCrew crew_;
-    cudaStream_t copy_ = nullptr;
+    cudaStream_t copy_ = nullptr, stay_ = nullptr;
     uint8_t* ring_mem_ = nullptr;
     std::vector<Part> ring_;
     HostPart host_[kHostParts];
