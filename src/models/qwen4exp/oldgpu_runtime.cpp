@@ -429,6 +429,15 @@ private:
     core::ExpertCache tier_;
     int64_t routed_ = 0, routed_card_ = 0;
     bool fill_expert_tier();
+
+    // Experts the tier lacks pass through two halves of a device buffer: one uploads while the other computes
+    static constexpr int kStreamBlobs = 16;   // blobs in a half
+    static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
+    uint8_t* d_stream_buf_ = nullptr;
+    uint64_t stream_blob_ = 0;                // bytes from one blob to the next
+    cudaStream_t up_stream_ = nullptr;
+    cudaEvent_t up_done_[2] = {}, use_done_[2] = {};
+    bool run_card_experts(LayerRuntime& L, const int32_t* ids, int rows, int top_k, bool stream_misses, int& n_items);
     const uint8_t* expert_blob(int64_t layer, int64_t expert) const {
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
         return map_.data() + experts_off_ + ex.offset + static_cast<uint64_t>(expert) * ex.blob_bytes;
@@ -584,7 +593,14 @@ private:
 
 void OldGpuQwen4Runtime::cleanup() {
     if (stream_ != nullptr) {
+        if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
+        up_stream_ = nullptr;
         (void) cudaStreamSynchronize(stream_);
+        for (int h = 0; h < 2; ++h) {
+            if (up_done_[h] != nullptr) (void) cudaEventDestroy(up_done_[h]);
+            if (use_done_[h] != nullptr) (void) cudaEventDestroy(use_done_[h]);
+            up_done_[h] = use_done_[h] = nullptr;
+        }
         for (WeightPlan* p : resolved_plans_)
             if (p != nullptr) backend::release_weight(device_, *p);
         resolved_plans_.clear();
@@ -1608,7 +1624,7 @@ bool OldGpuQwen4Runtime::build_rope_tables() {
 }
 
 bool OldGpuQwen4Runtime::allocate_runtime() {
-    chunk_rows_ = std::min<int64_t>(64, std::max<int64_t>(1, o_.max_context));
+    chunk_rows_ = std::min<int64_t>(512, std::max<int64_t>(1, o_.max_context));
     cap_ = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
     max_blocks_ = static_cast<int64_t>(o_.max_context / gm_.idx_block) + 2;
     if (cap_ <= 0 || max_blocks_ <= 0) {
@@ -1691,8 +1707,22 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     scratch = std::max(scratch, backend_ext::shared_expert_scratch_bytes(chunk_rows_, sff));
     scratch = std::max(scratch, backend_ext::routed_experts_scratch_bytes(chunk_rows_ * gm_.n_expert_used, gm_.n_ff));
     if (n_qsa_ > 0) {
-        scratch = std::max(scratch, backend_ext::qsa_select_scratch_bytes(chunk_rows_,
-                                                                                                    max_blocks_));
+        scratch = std::max(scratch, backend_ext::qsa_select_scratch_bytes(chunk_rows_, max_blocks_));
+        for (const LayerRuntime& L : layers_)
+            if (L.is_qsa) scratch = std::max(scratch, backend_ext::qsa_attn_scratch_bytes(chunk_rows_, L.qsa_attn_plan.shape, cap_));
+    }
+    for (const ExpertLayoutRow& ex : expert_layers_) stream_blob_ = std::max<uint64_t>(stream_blob_, ex.blob_bytes);
+    stream_blob_ = (stream_blob_ + 255ull) & ~255ull;
+    d_stream_buf_ = alloc_dev_raw<uint8_t>(2 * kStreamBlobs * stream_blob_ + core::ExpertCache::kReadPast, "expert upload buffer");
+    if (d_stream_buf_ == nullptr) return false;
+    cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
+    for (int h = 0; h < 2; ++h) {
+        if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
+        if (made == cudaSuccess) made = cudaEventCreateWithFlags(&use_done_[h], cudaEventDisableTiming);
+    }
+    if (made != cudaSuccess) {
+        err_ = std::string("expert upload stream: ") + cuda_text(made);
+        return false;
     }
     scratch_bytes_ = (scratch + 255ull) & ~255ull;
     if (scratch_bytes_ < 256) scratch_bytes_ = 256;
@@ -2150,6 +2180,96 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int rows, bool prompt) {
     return true;
 }
 
+/// Runs the resident experts, then with `stream_misses` the others in batches of kStreamBlobs, and names each routed
+/// slot's output in h_route_src_.
+bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, int rows, int top_k, bool stream_misses,
+                                          int& n_items) {
+    const int64_t li = &L - layers_.data();
+    const int32_t n_slots = rows * top_k;
+    std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(gm_.n_expert));
+    for (int32_t i = 0; i < n_slots; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
+
+    struct Batch {
+        int from = 0, count = 0;
+        int in_runs[3] = {0, 0, 0};
+        std::vector<int32_t> experts;   // to upload, in buffer order
+    };
+    std::vector<Batch> batches(1);
+    for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e) {
+        if (by_expert[static_cast<size_t>(e)].empty()) continue;
+        if (tier_.valid() && tier_.slot_of(li, e) != core::kNotResident) {
+            batches[0].experts.push_back(e);
+        } else if (stream_misses) {
+            if (batches.size() == 1 || batches.back().experts.size() == kStreamBlobs) batches.emplace_back();
+            batches.back().experts.push_back(e);
+        }
+    }
+    n_items = 0;
+    for (size_t b = 0; b < batches.size(); ++b) {
+        Batch& t = batches[b];
+        t.from = n_items;
+        std::vector<int32_t> done(t.experts.size(), 0);
+        for (int step = 0; step < 4; ++step) {
+            const int len = 8 >> step, before = n_items;
+            for (size_t k = 0; k < t.experts.size(); ++k) {
+                const int32_t e = t.experts[k];
+                const std::vector<int32_t>& at = by_expert[static_cast<size_t>(e)];
+                const uint8_t* blob = b == 0 ? tier_.device_slot(tier_.slot_of(li, e))
+                                             : d_stream_buf_ + ((b & 1) * kStreamBlobs + k) * stream_blob_;
+                for (; static_cast<int32_t>(at.size()) - done[k] >= len; done[k] += len)
+                    for (int j = 0; j < len; ++j) {
+                        const int32_t i = at[static_cast<size_t>(done[k] + j)];
+                        h_items_[n_items] = {blob, i / top_k};
+                        h_route_src_[i] = n_items++;
+                    }
+            }
+            if (step < 3) t.in_runs[step] = n_items - before;
+        }
+        t.count = n_items - t.from;
+    }
+    if (n_items == 0) return true;
+    if (!copy_h2d_async(d_items_, h_items_, static_cast<size_t>(n_items) * sizeof(backend_ext::ExpertItem), "expert items"))
+        return false;
+
+    backend_ext::RoutedExpertsPlan rp;
+    rp.gate_up_fmt = L.cpu.gate_up_fmt;
+    rp.down_fmt = L.cpu.down_fmt;
+    rp.n_embd = L.cpu.n_embd;
+    rp.n_ff = L.cpu.n_ff;
+    const auto queued = [&](cudaError_t e, const char* what) {
+        if (e != cudaSuccess) err_ = std::string(what) + ": " + cuda_text(e);
+        return e == cudaSuccess;
+    };
+    const size_t blob_bytes = expert_layers_[static_cast<size_t>(li)].blob_bytes;
+    for (size_t b = 0; b < batches.size(); ++b) {
+        const Batch& t = batches[b];
+        if (t.count == 0) continue;
+        const size_t half = b & 1;
+        if (b > 0) {
+            if (!queued(cudaStreamWaitEvent(up_stream_, use_done_[half], 0), "expert stream wait")) return false;
+            for (size_t k = 0; k < t.experts.size(); ++k)
+                if (!queued(cudaMemcpyAsync(d_stream_buf_ + (half * kStreamBlobs + k) * stream_blob_,
+                                            expert_blob(li, t.experts[k]), blob_bytes, cudaMemcpyHostToDevice, up_stream_),
+                            "expert upload"))
+                    return false;
+            if (!queued(cudaEventRecord(up_done_[half], up_stream_), "expert upload event") ||
+                !queued(cudaStreamWaitEvent(stream_, up_done_[half], 0), "expert upload wait"))
+                return false;
+        }
+        backend_ext::RoutedExpertsArgs ra;
+        ra.x = d_mixed_;
+        ra.items = d_items_ + t.from;
+        ra.out = d_card_slots_ + static_cast<int64_t>(t.from) * gm_.n_embd;
+        ra.n_items = t.count;
+        std::copy(std::begin(t.in_runs), std::end(t.in_runs), std::begin(ra.in_runs));
+        ra.scratch = backend::Scratch{d_scratch_, scratch_bytes_};
+        ra.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+        if (!check_result(ext_.routed_experts(device_, rp, ra), "routed_experts")) return false;
+        if (b > 0 && !queued(cudaEventRecord(use_done_[half], stream_), "expert use event")) return false;
+    }
+    return true;
+}
+
 bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
@@ -2181,24 +2301,6 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         return false;
 
     if (!mark(kStageRouter)) return false;
-    // Split the routed experts: the card runs those it holds, the CPU the rest at the same time.
-    const int64_t li = &L - layers_.data();
-    const size_t n_slots = static_cast<size_t>(rows) * static_cast<size_t>(top_k);
-    int n_items = 0;
-    for (size_t i = 0; i < n_slots; ++i) {
-        const int32_t slot = tier_.valid() ? tier_.slot_of(li, ids[i]) : core::kNotResident;
-        h_route_w_[i] = weights[i];
-        h_route_src_[i] = -1;
-        if (slot == core::kNotResident) continue;
-        h_items_[n_items] = {tier_.device_slot(slot), static_cast<int64_t>(i) / top_k};
-        h_route_src_[i] = n_items++;
-        ids[i] = -1;
-    }
-    routed_ += static_cast<int64_t>(n_slots);
-    routed_card_ += n_items;
-    if (!copy_h2d_async(d_route_w_, h_route_w_, n_slots * sizeof(float), "routing weights") ||
-        !copy_h2d_async(d_route_src_, h_route_src_, n_slots * sizeof(int32_t), "routing sources"))
-        return false;
     {
         backend_ext::SharedExpertGatedArgs sa;
         sa.x = d_mixed_;
@@ -2210,23 +2312,29 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         if (!mark(kStageShared)) return false;
     }
 
-    if (n_items > 0) {
-        if (!copy_h2d_async(d_items_, h_items_, static_cast<size_t>(n_items) * sizeof(backend_ext::ExpertItem), "expert items"))
-            return false;
-        backend_ext::RoutedExpertsPlan rp;
-        rp.gate_up_fmt = L.cpu.gate_up_fmt;
-        rp.down_fmt = L.cpu.down_fmt;
-        rp.n_embd = L.cpu.n_embd;
-        rp.n_ff = L.cpu.n_ff;
-        backend_ext::RoutedExpertsArgs ra;
-        ra.x = d_mixed_;
-        ra.items = d_items_;
-        ra.out = d_card_slots_;
-        ra.n_items = n_items;
-        ra.scratch = scratch;
-        ra.stream = stream;
-        if (!check_result(ext_.routed_experts(device_, rp, ra), "routed_experts")) return false;
+    // The card runs the experts it holds and, when enough rows share the others, those too; the CPU runs the rest at
+    // the same time.
+    const int64_t li = &L - layers_.data();
+    const size_t n_slots = static_cast<size_t>(rows) * static_cast<size_t>(top_k);
+    std::vector<uint8_t> seen(static_cast<size_t>(n_expert), 0);
+    size_t miss_slots = 0, misses = 0;
+    for (size_t i = 0; i < n_slots; ++i) {
+        h_route_w_[i] = weights[i];
+        h_route_src_[i] = -1;
+        if (tier_.valid() && tier_.slot_of(li, ids[i]) != core::kNotResident) continue;
+        ++miss_slots;
+        misses += seen[static_cast<size_t>(ids[i])]++ == 0 ? 1 : 0;
     }
+    const bool stream_misses = misses > 0 && miss_slots >= kStreamRows * misses;
+    int n_items = 0;
+    if (!run_card_experts(L, ids.data(), rows, top_k, stream_misses, n_items)) return false;
+    for (size_t i = 0; i < n_slots; ++i)
+        if (h_route_src_[i] >= 0) ids[i] = -1;
+    routed_ += static_cast<int64_t>(n_slots);
+    routed_card_ += n_items;
+    if (!copy_h2d_async(d_route_w_, h_route_w_, n_slots * sizeof(float), "routing weights") ||
+        !copy_h2d_async(d_route_src_, h_route_src_, n_slots * sizeof(int32_t), "routing sources"))
+        return false;
     if (static_cast<size_t>(n_items) < n_slots) {
         backend::CpuExpertArgs ca;
         ca.plan = &L.cpu;
@@ -2431,9 +2539,9 @@ int OldGpuQwen4Runtime::run() {
     }
     const auto t_end = std::chrono::steady_clock::now();
     report_stages("decode", static_cast<int64_t>(produced.size()) - 1);
-    const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+    const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
-    basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, total_ms, prefill_ms, ttft_ms);
+    basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, decode_ms, prefill_ms, ttft_ms);
     basalt::log::info("basalt generate",
                       "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "
                       "%.1f%% of the routed experts ran on the card",

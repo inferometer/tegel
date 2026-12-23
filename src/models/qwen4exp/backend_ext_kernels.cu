@@ -734,10 +734,10 @@ Result routed_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (!grid_blocks(n * F, kThreads, blocks, e, "routed_experts")) return e;
     const cuda::ItemMatrix mg{plan.gate_up_fmt, 0, 2 * F, N};
     const cuda::ItemMatrix md{plan.down_fmt, 2 * F * math::row_bytes(plan.gate_up_fmt, N), N, F};
-    if (Result r = cuda::gemm_items(stream, mg, args.items, n, args.x, true, gu, "routed gate/up"); !r.ok()) return r;
+    if (Result r = cuda::gemm_items(stream, mg, args.items, n, args.in_runs, args.x, true, gu, "routed gate/up"); !r.ok()) return r;
     expert_act_kernel<<<blocks, kThreads, 0, stream>>>(gu, h, F, n * F);
     if (Result r = launch_check("routed_experts"); !r.ok()) return r;
-    return cuda::gemm_items(stream, md, args.items, n, h, false, args.out, "routed down");
+    return cuda::gemm_items(stream, md, args.items, n, args.in_runs, h, false, args.out, "routed down");
 }
 
 Result routed_sum_op(backend::Device&, const RoutedSumArgs& args) {

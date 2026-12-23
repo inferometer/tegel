@@ -529,6 +529,14 @@ struct QsaAttnPlan {
 /// Attn output is device FP32 [rows][n_head][head_dim]; q_full is [rows][n_head][2*head_dim], second half gate.
 /// new_k/new_v are [rows][n_head_kv][head_dim] FP32 (already normed/rotated).  Arithmetic is capture-safe:
 /// no host readback, no allocation, no synchronization.
+inline constexpr int64_t kQsaAttnTile = 256;  ///< selected cells one tile of the attention reads
+
+/// Scratch bytes QsaAttnArgs::scratch needs: every tile's maximum, weight sum and weighted value.
+inline constexpr uint64_t qsa_attn_scratch_bytes(int64_t rows, const QsaShape& s, int64_t cap) {
+    const int64_t tiles = (cap + kQsaAttnTile - 1) / kQsaAttnTile;
+    return (static_cast<uint64_t>(rows * s.n_head * tiles * (s.head_dim + 2)) * 4ull + 255ull) & ~255ull;
+}
+
 struct QsaAttnArgs {
     const float* q = nullptr;           ///< device [rows][n_head][head_dim] FP32 (query half, normed+rotated)
     const float* q_full = nullptr;      ///< optional device [rows][n_head][2*head_dim] (for gate; null if ungated)
@@ -658,6 +666,8 @@ struct RoutedExpertsArgs {
     const ExpertItem* items = nullptr;  ///< device [n_items]
     float* out = nullptr;               ///< device [n_items][n_embd]
     int n_items = 0;
+    /// How many leading items come as runs of 8, then of 4, then of 2 items that share a blob; the rest are single.
+    int in_runs[3] = {0, 0, 0};
     backend::Scratch scratch;
     backend::Stream stream;
 };

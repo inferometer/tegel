@@ -416,6 +416,8 @@ struct QsaAttnKernelArgs {
     const int32_t* page_table;
     float* attn;
     float* attn_gated;
+    float* tiles;  // [rows * n_head][n_tiles][head_dim + 2]: weighted values, maximum, weight sum
+    int64_t n_tiles;
     int64_t rows;
     int64_t n_head;
     int64_t n_head_kv;
@@ -423,93 +425,114 @@ struct QsaAttnKernelArgs {
     int64_t head_dim;
     int64_t page_size;
     int64_t cap;
-    int kv_mode;  // 0 F16, 1 INT8
 };
 
-__global__ void qsa_attn_kernel(QsaAttnKernelArgs a) {
-    extern __shared__ float smem[];
-    float* acc = smem;               // head_dim
-    float* red = smem + a.head_dim;  // 8 warp sums
-    const int64_t bid = blockIdx.x;
-    if (bid >= a.rows * a.n_head) return;
-    const int64_t row = bid / a.n_head;
-    const int64_t head = bid - row * a.n_head;
-    const int tid = threadIdx.x;
-    float* out = a.attn + (row * a.n_head + head) * a.head_dim;
-    const int32_t width_raw = a.steps[row * kQsaStepCount + kQsaStepWidth];
-    if (width_raw <= 0) {
-        for (int64_t d = tid; d < a.head_dim; d += blockDim.x) {
-            out[d] = 0.0f;
-            if (a.attn_gated != nullptr) a.attn_gated[(row * a.n_head + head) * a.head_dim + d] = 0.0f;
-        }
-        return;
+/// Element d of physical pool row `prow`, for K or V.
+template <bool Int8>
+__device__ __forceinline__ float pool_value(const uint16_t* f16, const int8_t* q8, const uint16_t* q8_scale, int64_t prow,
+                                            int64_t head_dim, int d) {
+    if constexpr (!Int8) {
+        return __half2float(__ushort_as_half(f16[prow * head_dim + d]));
+    } else {
+        const float sc = __half2float(__ushort_as_half(q8_scale[prow * (head_dim / 64) + d / 64]));
+        return finite_f32(sc) ? static_cast<float>(q8[prow * head_dim + d]) * sc : 0.0f;
     }
-    const int64_t width = width_raw > a.cap ? a.cap : static_cast<int64_t>(width_raw);
-    const int64_t kv = head / a.group;
-    const float* qhead = a.q + (row * a.n_head + head) * a.head_dim;
-    const float scale = rsqrt_f32(static_cast<float>(a.head_dim));
-    const int64_t groups = a.head_dim / 64;
-    for (int64_t d = tid; d < a.head_dim; d += blockDim.x) acc[d] = 0.0f;
+}
 
+/// One tile of one head's selected cells: a softmax over the tile, normalised by its own maximum.  A warp owns every
+/// eighth cell and a lane every 32nd element.
+template <bool Int8>
+__global__ void qsa_attn_tile_kernel(QsaAttnKernelArgs a) {
+    extern __shared__ float smem[];
+    constexpr int kTile = static_cast<int>(kQsaAttnTile);
+    float* weight = smem;       // [kTile]
+    float* acc = smem + kTile;  // [8][head_dim]
+    __shared__ int32_t rows_of[kTile];
+    __shared__ float red[8];
+    const int64_t tile = blockIdx.x;
+    const int64_t hr = blockIdx.y;
+    const int64_t row = hr / a.n_head, head = hr % a.n_head;
+    const int64_t width = min(static_cast<int64_t>(a.steps[row * kQsaStepCount + kQsaStepWidth]), a.cap);
+    const int64_t left = width - tile * kTile;
+    if (left <= 0) return;
+    const int cells = static_cast<int>(min(left, static_cast<int64_t>(kTile)));
+    const int32_t* ids = a.ids + row * a.cap + tile * kTile;
+    const float* q = a.q + hr * a.head_dim;
+    const int D = static_cast<int>(a.head_dim);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float scale = rsqrt_f32(static_cast<float>(D));
+
+    if (tid < cells) {
+        const int32_t cell = ids[tid];
+        const int32_t page = cell < 0 ? -1 : a.page_table[cell / a.page_size];
+        rows_of[tid] = page < 0 ? -1
+                                : static_cast<int32_t>((page * a.n_head_kv + head / a.group) * a.page_size +
+                                                       cell % a.page_size);
+    }
+    __syncthreads();
+    for (int j = warp; j < cells; j += 8) {
+        const int32_t prow = rows_of[j];
+        float dot = 0.0f;
+        if (prow >= 0)
+            for (int d = lane; d < D; d += 32)
+                dot = fmaf(pool_value<Int8>(a.k_pool, a.k_q, a.k_scale, prow, D, d), q[d], dot);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        if (lane == 0) weight[j] = prow >= 0 ? dot * scale : -INFINITY;
+    }
+    __syncthreads();
+    float m = tid < cells ? weight[tid] : -INFINITY;
+    for (int off = 16; off > 0; off >>= 1) m = max_f32(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    for (int w = 0; w < 8; ++w) m = max_f32(m, red[w]);
+    __syncthreads();
+    if (tid < cells) weight[tid] = m == -INFINITY ? 0.0f : math::exp_f32(weight[tid] - m);
+    for (int d = tid; d < 8 * D; d += 256) acc[d] = 0.0f;
+    __syncthreads();
+    float* mine = acc + warp * D;
+    for (int j = warp; j < cells; j += 8) {
+        const int32_t prow = rows_of[j];
+        if (prow < 0) continue;
+        const float p = weight[j];
+        for (int d = lane; d < D; d += 32)
+            mine[d] = fmaf(p, pool_value<Int8>(a.v_pool, a.v_q, a.v_scale, prow, D, d), mine[d]);
+    }
+    __syncthreads();
+    float* out = a.tiles + (hr * a.n_tiles + tile) * (D + 2);
+    for (int d = tid; d < D; d += 256) {
+        float v = 0.0f;
+        for (int w = 0; w < 8; ++w) v += acc[w * D + d];
+        out[d] = v;
+    }
+    const float l = block_sum_256_qsa(tid < cells ? weight[tid] : 0.0f, red);
+    if (tid == 0) {
+        out[D] = m;
+        out[D + 1] = l;
+    }
+}
+
+/// Joins a head's tiles: each is rescaled from its own maximum to the head's.
+__global__ void qsa_attn_join_kernel(QsaAttnKernelArgs a) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t D = a.head_dim;
+    if (i >= a.rows * a.n_head * D) return;
+    const int64_t hr = i / D, d = i % D, row = hr / a.n_head;
+    const int64_t width = min(static_cast<int64_t>(a.steps[row * kQsaStepCount + kQsaStepWidth]), a.cap);
+    const int64_t tiles = width > 0 ? (width + kQsaAttnTile - 1) / kQsaAttnTile : 0;
+    const float* t = a.tiles + hr * a.n_tiles * (D + 2);
     float m = -INFINITY;
-    float l = 0.0f;
-    for (int64_t j = 0; j < width; ++j) {
-        const int32_t cell = a.ids[row * a.cap + j];
-        if (cell < 0) continue;
-        const int64_t page = a.page_table[cell / a.page_size];
-        if (page < 0) continue;
-        const int64_t prow = (page * a.n_head_kv + kv) * a.page_size + (cell % a.page_size);
-        float part = 0.0f;
-        if (a.kv_mode == 0) {
-            for (int64_t d = tid; d < a.head_dim; d += blockDim.x) {
-                const float k = fp16_bits_to_f32(a.k_pool[prow * a.head_dim + d]);
-                part = fmaf(k, qhead[d], part);
-            }
-        } else {
-            for (int64_t d = tid; d < a.head_dim; d += blockDim.x) {
-                float sc = fp16_bits_to_f32(a.k_scale[prow * groups + d / 64]);
-                if (!finite_f32(sc)) sc = 0.0f;
-                const float k = static_cast<float>(a.k_q[prow * a.head_dim + d]) * sc;
-                part = fmaf(k, qhead[d], part);
-            }
+    for (int64_t k = 0; k < tiles; ++k) m = max_f32(m, t[k * (D + 2) + D]);
+    float v = 0.0f, l = 0.0f;
+    if (m != -INFINITY)
+        for (int64_t k = 0; k < tiles; ++k) {
+            const float* tk = t + k * (D + 2);
+            const float w = math::exp_f32(tk[D] - m);
+            v = fmaf(w, tk[d], v);
+            l = fmaf(w, tk[D + 1], l);
         }
-        const float score = block_sum_256_qsa(part, red) * scale;
-        float m_new, alpha_f, p_f;
-        if (m == -INFINITY) {
-            m_new = score;
-            alpha_f = 0.0f;
-            p_f = 1.0f;
-        } else {
-            m_new = max_f32(m, score);
-            alpha_f = math::exp_f32(m - m_new);
-            p_f = math::exp_f32(score - m_new);
-        }
-        l = l * alpha_f + p_f;
-        m = m_new;
-        if (a.kv_mode == 0) {
-            for (int64_t d = tid; d < a.head_dim; d += blockDim.x) {
-                const float v = fp16_bits_to_f32(a.v_pool[prow * a.head_dim + d]);
-                acc[d] = fmaf(acc[d], alpha_f, p_f * v);
-            }
-        } else {
-            for (int64_t d = tid; d < a.head_dim; d += blockDim.x) {
-                float sc = fp16_bits_to_f32(a.v_scale[prow * groups + d / 64]);
-                if (!finite_f32(sc)) sc = 0.0f;
-                const float v = static_cast<float>(a.v_q[prow * a.head_dim + d]) * sc;
-                acc[d] = fmaf(acc[d], alpha_f, p_f * v);
-            }
-        }
-    }
-    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-    const float* gbase = a.q_full != nullptr ? a.q_full + (row * a.n_head + head) * 2 * a.head_dim + a.head_dim
-                                             : nullptr;
-    for (int64_t d = tid; d < a.head_dim; d += blockDim.x) {
-        const float raw = acc[d] * inv;
-        out[d] = raw;
-        if (a.attn_gated != nullptr) {
-            a.attn_gated[(row * a.n_head + head) * a.head_dim + d] = raw * math::sigmoid(gbase[d]);
-        }
-    }
+    const float raw = l > 0.0f ? v / l : 0.0f;
+    a.attn[i] = raw;
+    if (a.attn_gated != nullptr) a.attn_gated[i] = raw * math::sigmoid(a.q_full[hr * 2 * D + D + d]);
 }
 
 // ---- host launchers -------------------------------------------------------------------------------------------
@@ -656,15 +679,22 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
             return err(std::string(who) + ": INT8 pools need k_q, v_q, k_scale and v_scale");
     }
     const int64_t D = plan.shape.head_dim;
-    if ((D + 8) * static_cast<int64_t>(sizeof(float)) > 48 * 1024)
+    // the tile kernel's dynamic part: a weight per cell and one row of values per warp
+    const size_t smem = static_cast<size_t>(kQsaAttnTile + 8 * D) * sizeof(float);
+    if (smem + kQsaAttnTile * sizeof(int32_t) + 8 * sizeof(float) > 48 * 1024)
         return err(std::string(who) + ": head_dim exceeds the portable kernel shared-memory limit");
     const int64_t n_head = plan.shape.n_head;
     const int64_t n_head_kv = plan.shape.n_head_kv;
     const int64_t rows = args.rows;
     if (rows > std::numeric_limits<int64_t>::max() / n_head)
         return err(std::string(who) + ": rows * n_head overflows");
-    if (rows * n_head > std::numeric_limits<int32_t>::max())
-        return err(std::string(who) + ": rows * n_head exceeds CUDA grid dimension");
+    if (rows * n_head > 65535) return err(std::string(who) + ": rows * n_head exceeds CUDA grid dimension");
+    if (const uint64_t need = qsa_attn_scratch_bytes(rows, plan.shape, args.cap);
+        args.scratch.data == nullptr || args.scratch.bytes < need)
+        return err(std::string(who) + ": scratch too small/absent (needs " + std::to_string(need) + " bytes)");
+    Result join_err;
+    unsigned join_blocks = 0;
+    if (!grid_blocks(rows * n_head * D, join_blocks, join_err, who)) return join_err;
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     // Append active rows' K/V first; attention reads the updated pools afterwards on the same stream.
@@ -713,6 +743,7 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
         if (Result r = launch_check("qsa attention append int8"); !r.ok()) return r;
     }
 
+    const int64_t tiles = (args.cap + kQsaAttnTile - 1) / kQsaAttnTile;
     QsaAttnKernelArgs ka{args.q,
                          args.q_full,
                          args.new_k,
@@ -728,17 +759,22 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
                          args.pools.page_table,
                          args.attn,
                          args.attn_gated,
+                         static_cast<float*>(args.scratch.data),
+                         tiles,
                          rows,
                          n_head,
                          n_head_kv,
                          n_head / n_head_kv,
                          D,
                          plan.shape.page_size,
-                         args.cap,
-                         plan.kv_mode == QsaKvMode::INT8 ? 1 : 0};
-    const unsigned blocks = static_cast<unsigned>(rows * n_head);
-    const size_t smem = static_cast<size_t>((D + 8) * sizeof(float));
-    qsa_attn_kernel<<<blocks, 256, smem, stream>>>(ka);
+                         args.cap};
+    const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(rows * n_head));
+    if (plan.kv_mode == QsaKvMode::INT8)
+        qsa_attn_tile_kernel<true><<<grid, 256, smem, stream>>>(ka);
+    else
+        qsa_attn_tile_kernel<false><<<grid, 256, smem, stream>>>(ka);
+    if (Result r = launch_check("qsa attention tiles"); !r.ok()) return r;
+    qsa_attn_join_kernel<<<join_blocks, 256, 0, stream>>>(ka);
     return launch_check("qsa attention");
 }
 

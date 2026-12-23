@@ -223,7 +223,8 @@ if(BUILD_TESTING)
   # the Phase 1 CUDA kernels against the host scalar reference, on a visible card (exit 77 without one)
   if(BASALT_INFERRUM_OLDGPU)
     add_executable(qwen4exp_backend_ext_gpu_test tests/models/qwen4exp/backend_ext_gpu_test.cpp
-      src/models/qwen4exp/backend_ext_host.cpp src/models/qwen4exp/backend_ext.cpp)
+      src/models/qwen4exp/backend_ext_host.cpp src/models/qwen4exp/backend_ext_qsa_host.cpp
+      src/models/qwen4exp/backend_ext.cpp)
     target_include_directories(qwen4exp_backend_ext_gpu_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)

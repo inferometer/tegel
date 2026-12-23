@@ -405,6 +405,109 @@ void test_shared() {
     }
 }
 
+/// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
+void test_qsa_attention() {
+    const int64_t H = 16, KV = 4, D = 128, PS = 256, pages = 9, cap = 2051;
+    const int rows = 5;
+    const int widths[rows] = {3, 256, 257, 1500, 2051};
+    for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
+        const std::string name = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
+        const size_t n = static_cast<size_t>(pages * KV * PS * D);
+        std::vector<int32_t> table(static_cast<size_t>(pages));
+        for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 4 + 1) % pages);
+        table[2] = -1;
+        std::vector<uint16_t> k16(n), v16(n), ks(n / 64), vs(n / 64);
+        std::vector<int8_t> k8(n), v8(n);
+        const std::vector<float> rk = randn(n), rv = randn(n);
+        for (size_t i = 0; i < n; ++i) {
+            k16[i] = math::f32_to_fp16(rk[i]);
+            v16[i] = math::f32_to_fp16(rv[i]);
+            k8[i] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, rk[i] * 32.0f)));
+            v8[i] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, rv[i] * 32.0f)));
+        }
+        for (size_t i = 0; i < n / 64; ++i) {
+            ks[i] = math::f32_to_fp16(0.03f + 0.0001f * static_cast<float>(i % 50));
+            vs[i] = math::f32_to_fp16(0.02f + 0.0001f * static_cast<float>(i % 70));
+        }
+        const size_t nq = static_cast<size_t>(rows * H * D), nk = static_cast<size_t>(rows * KV * D);
+        const std::vector<float> q = randn(nq), qf = randn(2 * nq), kk = randn(nk), vv = randn(nk);
+        std::vector<int32_t> ids(static_cast<size_t>(rows * cap), -1), steps(static_cast<size_t>(rows * ext::kQsaStepCount));
+        for (int r = 0; r < rows; ++r) {
+            const int pos = static_cast<int>(pages * PS) - rows + r;
+            int32_t* st = steps.data() + r * ext::kQsaStepCount;
+            st[ext::kQsaStepPos] = pos;
+            st[ext::kQsaStepNKv] = pos + 1;
+            st[ext::kQsaStepNBid] = (pos + 1) / 4;
+            st[ext::kQsaStepWidth] = widths[r];
+            for (int j = 0; j < widths[r]; ++j)
+                ids[static_cast<size_t>(r * cap + j)] = pos - widths[r] + 1 + j;
+        }
+        ext::QsaAttnPlan plan;
+        plan.shape.n_head = H;
+        plan.shape.n_head_kv = KV;
+        plan.shape.head_dim = D;
+        plan.shape.page_size = PS;
+        plan.kv_mode = mode;
+        std::vector<float> want(nq), want_g(nq);
+        ext::QsaAttnArgs h;
+        h.q = q.data();
+        h.q_full = qf.data();
+        h.new_k = kk.data();
+        h.new_v = vv.data();
+        h.ids = ids.data();
+        h.steps = steps.data();
+        h.cap = cap;
+        h.attn = want.data();
+        h.attn_gated = want_g.data();
+        h.rows = rows;
+        ext::QsaAttnArgs d = h;
+        d.pools = {mode, dev(k16), dev(v16), dev(k8), dev(v8), dev(ks), dev(vs), dev(table)};
+        h.pools = {mode, k16.data(), v16.data(), k8.data(), v8.data(), ks.data(), vs.data(), table.data()};
+        check(ext::host::qsa_prompt_attn(plan, h).ok(), name + " host reference runs");
+        float *da = dev_zero<float>(nq), *dg = dev_zero<float>(nq);
+        const uint64_t sb = ext::qsa_attn_scratch_bytes(rows, plan.shape, cap);
+        d.q = dev(q);
+        d.q_full = dev(qf);
+        d.new_k = dev(kk);
+        d.new_v = dev(vv);
+        d.ids = dev(ids);
+        d.steps = dev(steps);
+        d.attn = da;
+        d.attn_gated = dg;
+        d.scratch = {dev_zero<uint8_t>(sb), sb};
+        d.stream = bstream();
+        run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
+        const auto ga = fetch(da, nq), gg = fetch(dg, nq);
+        compare(name + " attention", ga, want, 2e-5);
+        compare(name + " gated", gg, want_g, 2e-5);
+        for (int r = 0; r < rows; ++r) {
+            ext::QsaAttnArgs o = d;
+            o.rows = 1;
+            o.q += r * H * D;
+            o.q_full += r * H * 2 * D;
+            o.new_k += r * KV * D;
+            o.new_v += r * KV * D;
+            o.ids += r * cap;
+            o.steps += r * ext::kQsaStepCount;
+            o.attn += r * H * D;
+            o.attn_gated += r * H * D;
+            run(ops->qsa_decode_attn(*device, plan, o), "qsa_decode_attn");
+        }
+        same(name + " attention", fetch(da, nq), ga);
+        same(name + " gated", fetch(dg, nq), gg);
+        ext::QsaAttnArgs o = d;
+        o.rows = 1;
+        o.ids += (rows - 1) * cap;
+        o.steps += (rows - 1) * ext::kQsaStepCount;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) ops->qsa_decode_attn(*device, plan, o);
+        cu(cudaStreamSynchronize(stream), "bench");
+        std::printf("  bench %s 1 row over %lld cells: %.1f us\n", name.c_str(), static_cast<long long>(cap),
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
+        free_all();
+    }
+}
+
 /// A card runs an expert to the bits of the CPU engine, so a sum may mix both; it does not depend on where each ran.
 void test_routed_experts() {
     struct Shape {
@@ -473,6 +576,34 @@ void test_routed_experts() {
         for (const float v : slots) finite = finite && std::isfinite(v);
         check(finite, name + " expert outputs are finite");
         check(std::memcmp(got.data(), slots.data(), slots.size() * 4) == 0, name + " card expert has the CPU's bits");
+
+        // the same items as runs that share a blob
+        {
+            std::vector<ext::ExpertItem> runs;
+            std::vector<float> want_runs;
+            const int lens[] = {8, 8, 4, 2, 2, 1, 1, 1};
+            int e = 0;
+            for (const int len : lens) {
+                for (int j = 0; j < len; ++j) runs.push_back({dblobs + e * (gb + db), j % rows});
+                e = (e + 1) % n_expert;
+            }
+            ext::RoutedExpertsArgs s1 = a;
+            const uint64_t rb = ext::routed_experts_scratch_bytes(static_cast<int64_t>(runs.size()), sh.F);
+            const size_t rn = runs.size() * static_cast<size_t>(sh.N);
+            s1.items = dev(runs);
+            s1.n_items = static_cast<int>(runs.size());
+            s1.scratch = {dev_zero<uint8_t>(rb), rb};
+            s1.out = dev_zero<float>(rn);
+            run(ops->routed_experts(*device, p, s1), "routed_experts single");
+            const auto single = fetch(s1.out, rn);
+            ext::RoutedExpertsArgs s8 = s1;
+            s8.in_runs[0] = 16;
+            s8.in_runs[1] = 4;
+            s8.in_runs[2] = 4;
+            s8.out = dev_zero<float>(rn);
+            run(ops->routed_experts(*device, p, s8), "routed_experts runs");
+            same("routed experts in runs", fetch(s8.out, rn), single);
+        }
 
         const float* host_slots = dev(slots);
         std::vector<std::vector<float>> sums;
@@ -571,6 +702,7 @@ int main(int argc, char** argv) {
     test_ple();
     test_shared();
     test_routed_experts();
+    test_qsa_attention();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
     return fails == 0 ? 0 : 1;
