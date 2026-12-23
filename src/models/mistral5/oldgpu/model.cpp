@@ -137,7 +137,12 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kMistral5Reserve.mib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
-    if (req.gpus.cards.size() > 1) {
+    const bool helper = req.gpus.mode == program::GpuMode::Peer, split = !helper && req.gpus.cards.size() > 1;
+    if (helper) {
+        if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
+        s.helper = req.gpus.cards.at(1).device;
+    }
+    if (split) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
         s.last = cut_blocks(g, share);
@@ -145,7 +150,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
-    if (req.gpus.cards.size() > 1) {
+    if (split) {
         s.device = req.gpus.cards[1].device;
         s.first = std::exchange(s.last, static_cast<int>(g.blocks.size()));
         second_ = std::make_unique<SecondStage>();
@@ -156,6 +161,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB",
                           t->device(), t->blocks(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB);
+    if (helper)
+        for (const auto& side : first_->experts().sides())
+            basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
+                              static_cast<long long>(side->card.places()), 100.0 * side->link);
     return {};
 }
 
@@ -212,7 +221,8 @@ model::ModelSession::ExpertCounts Model::expert_counts() const {
 
 std::vector<model::ModelSession::CardExperts> Model::card_experts() const {
     std::vector<model::ModelSession::CardExperts> v;
-    for (const Stage* s : stages_) v.push_back({s->device(), s->experts().slots(), static_cast<uint64_t>(s->experts().bytes())});
+    for (const Stage* s : stages_)
+        for (const auto& side : s->experts().sides()) v.push_back({side->device(), side->card.places(), static_cast<uint64_t>(side->card.bytes())});
     return v;
 }
 

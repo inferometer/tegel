@@ -49,7 +49,7 @@ bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
 template <class T>
 bool Stage::take_host(T*& p, size_t count, std::string& err) {
     void* v = nullptr;
-    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped), "page-locked memory", err)) return false;
+    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable), "page-locked memory", err)) return false;
     owned_host_.push_back(v);
     p = static_cast<T*>(v);
     return true;
@@ -203,6 +203,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     e.n_layers = n_moe_;
     e.max_rows = s.chunk;
     e.device = s.device;
+    e.helper = s.helper;
     e.stream = stream_;
     for (const auto& [layer, expert] : s.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);

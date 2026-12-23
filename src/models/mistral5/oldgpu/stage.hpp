@@ -22,6 +22,7 @@ public:
         const Pack* pack = nullptr;
         const uint8_t* file = nullptr;     ///< the pack in host memory
         int device = 0;
+        int helper = -1;                   ///< a card that computes routed experts for this one
         int first = 0, last = 0;           ///< blocks [first, last)
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most

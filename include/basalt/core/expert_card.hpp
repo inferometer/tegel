@@ -63,6 +63,9 @@ public:
     bool holds(int32_t p) const { return uploads_.holds(p); }
     ExpertUploads& uploads() { return uploads_; }
 
+    /// Bytes a second its link brings from page-locked memory, timed over the ring; nothing may be ahead in it.
+    bool time_link(double& speed, std::string& err);
+
     /// Fills the ring's next part, at most kPartExperts and at most parts() of them ahead of take().
     bool send(const std::vector<Source>& experts, std::string& err);
     int parts() const { return static_cast<int>(ring_.size()); }

@@ -2,6 +2,7 @@
 #include "basalt/core/expert_card.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 namespace basalt::core {
 
@@ -76,6 +77,18 @@ bool ExpertCard::fill(const std::vector<const uint8_t*>& from, int64_t n_layers,
         if (!good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     }
     return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err);
+}
+
+bool ExpertCard::time_link(double& speed, std::string& err) {
+    constexpr int kTimes = 4;
+    const size_t n = part_bytes(s_.blob_bytes);
+    if (!good(cudaStreamSynchronize(copy_), "timing the link", err)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kTimes; ++i)
+        if (!good(cudaMemcpyAsync(ring_[0].dev, host_[0].mem, n, cudaMemcpyHostToDevice, copy_), "timing the link", err)) return false;
+    if (!good(cudaStreamSynchronize(copy_), "timing the link", err)) return false;
+    speed = kTimes * static_cast<double>(n) / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
 }
 
 bool ExpertCard::send(const std::vector<Source>& experts, std::string& err) {

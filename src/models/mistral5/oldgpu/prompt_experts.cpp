@@ -45,7 +45,7 @@ bool PromptExperts::open(const Geometry& g, int most, int total, std::string& er
     return true;
 }
 
-bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, std::string& err) {
+bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, bool packed, std::string& err) {
     if (work.empty()) return true;
     const size_t n = work.size();
     size_t pairs = 0, longest = 0;
@@ -62,7 +62,7 @@ bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const flo
         up[e] = work[e].blob;
         down[e] = work[e].blob + up_bytes;
         bounds[e] = i;
-        for (const int32_t p : *work[e].pairs) from[i] = p / k_, to[i++] = p;
+        for (const int32_t p : *work[e].pairs) from[i] = p / k_, to[i] = packed ? i : p, ++i;
     }
     bounds[n] = i;
 

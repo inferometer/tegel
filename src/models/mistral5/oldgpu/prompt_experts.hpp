@@ -30,8 +30,9 @@ public:
     bool open(const Geometry& g, int most, int total, std::string& err);
     /// The work queued before has run.
     void begin() { used_ = 0; }
-    /// out[p] = expert(x[p / n_used]) for the work's pairs, at most `most` of them. `hidden`: most * n_ff_exp floats.
-    bool run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, std::string& err);
+    /// out[p] = expert(x[p / n_used]) for the work's pairs p, at most `most` of them; `packed`: the i-th pair in out[i].
+    /// `hidden`: most * n_ff_exp floats.
+    bool run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, bool packed, std::string& err);
 
 private:
     int n_in_ = 0, n_ff_ = 0, k_ = 0;

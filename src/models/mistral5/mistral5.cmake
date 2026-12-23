@@ -23,7 +23,7 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session 
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 if(BASALT_INFERRUM_OLDGPU)
   target_sources(model_mistral5 PRIVATE src/models/mistral5/oldgpu/model.cpp src/models/mistral5/oldgpu/stage.cpp
-    src/models/mistral5/oldgpu/experts.cpp)
+    src/models/mistral5/oldgpu/experts.cpp src/models/mistral5/oldgpu/expert_side.cpp)
   target_link_libraries(model_mistral5 PUBLIC basalt_backend_common)
 endif()
 
