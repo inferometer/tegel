@@ -963,7 +963,7 @@ void test_prompt_products() {
     }
 }
 
-ext::RowProduct product(const Mat& m, const float* x, float* out, ext::RowPost post = ext::RowPost::Plain) {
+ext::RowProduct product(const Mat& m, const float* x, float* out, int tokens = 1, ext::RowPost post = ext::RowPost::Plain) {
     ext::RowProduct p;
     p.data = m.d.data;
     p.fmt = m.h.fmt;
@@ -973,6 +973,10 @@ ext::RowProduct product(const Mat& m, const float* x, float* out, ext::RowPost p
     p.x = x;
     p.out = out;
     p.post = post;
+    p.tokens = tokens;
+    p.x_stride = p.cols;
+    p.out_stride = post == ext::RowPost::ExpertPair ? p.rows / 2 : post == ext::RowPost::HcMix ? p.rows / 4 : p.rows;
+    p.aux_stride = p.rows;
     return p;
 }
 
@@ -987,7 +991,9 @@ void bits(const std::string& what, const std::vector<float>& got, const std::vec
           what + " has the batched op's bits");
 }
 
-/// The one-token steps against the batched ops, bit for bit.
+std::string tokens_name(int T) { return " tokens " + std::to_string(T); }
+
+/// The steps for a few tokens against the batched ops, bit for bit.  Token k reads row (k + 1) % T.
 void test_row_products() {
     const struct { QuantFormat f; int rows, cols; } shapes[] = {
         {QuantFormat::F32, 70, 2048},     {QuantFormat::F16, 33, 2048},     {QuantFormat::BF16, 256, 8192},
@@ -997,31 +1003,44 @@ void test_row_products() {
         {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
         {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640}};
     std::vector<std::unique_ptr<Mat>> ms;
-    std::vector<ext::RowProduct> ps;
-    std::vector<std::vector<float>> want;
-    for (const auto& s : shapes) {
-        ms.push_back(mat(s.f, s.rows, s.cols));
-        const float* x = dev(randn(static_cast<size_t>(s.cols)));
-        float* y = dev_zero<float>(static_cast<size_t>(s.rows));
+    for (const auto& s : shapes) ms.push_back(mat(s.f, s.rows, s.cols));
+    const auto linear = [&](const Mat& m, const float* x, int T) {
         ext::LinearPlan p;
-        p.weight = ms.back()->d;
-        p.in_cols = s.cols;
-        p.out_rows = s.rows;
+        p.weight = m.d;
+        p.in_cols = m.d.cols;
+        p.out_rows = m.d.rows;
         ext::LinearArgs a;
         a.x = x;
-        a.out = y;
-        a.rows = 1;
+        a.out = dev_zero<float>(static_cast<size_t>(T * m.d.rows));
+        a.rows = T;
         a.stream = bstream();
         run(ops->linear(*device, p, a), "linear");
-        want.push_back(fetch(y, static_cast<size_t>(s.rows)));
-        ps.push_back(product(*ms.back(), x, dev_zero<float>(static_cast<size_t>(s.rows))));
+        return fetch(a.out, static_cast<size_t>(T * m.d.rows));
+    };
+    for (int T = 1; T <= ext::kRowTokens + 1; ++T) {   // the last round mixes token counts in one launch
+        std::vector<ext::RowProduct> ps;
+        std::vector<std::vector<float>> want;
+        for (size_t i = 0; i < ms.size(); ++i) {
+            const int n = T <= ext::kRowTokens ? T : 1 + static_cast<int>(i % ext::kRowTokens);
+            const int cols = static_cast<int>(ms[i]->d.cols);
+            const std::vector<float> x = randn(static_cast<size_t>(n * cols));
+            std::vector<float> turned(x.end() - cols, x.end());
+            turned.insert(turned.end(), x.begin(), x.end() - cols);
+            want.push_back(linear(*ms[i], dev(x), n));
+            ps.push_back(product(*ms[i], dev(turned), dev_zero<float>(want.back().size()), n));
+            for (int k = 0; k < n; ++k) ps.back().token[k] = static_cast<uint8_t>((k + 1) % n);
+        }
+        products(ps);
+        for (size_t i = 0; i < ps.size(); ++i)
+            bits(std::string("row product ") + backend::quant_format_name(ps[i].fmt) + tokens_name(ps[i].tokens),
+                 fetch(ps[i].out, want[i].size()), want[i]);
+        ext::RowProduct odd = ps[2];
+        odd.cols = 45;
+        check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses a width that is not whole lanes");
+        odd = ps[2];
+        odd.tokens = ext::kRowTokens + 1;
+        check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses more tokens than it takes");
     }
-    products(ps);
-    for (size_t i = 0; i < ps.size(); ++i)
-        bits(std::string("row product ") + backend::quant_format_name(ps[i].fmt), fetch(ps[i].out, want[i].size()), want[i]);
-    ext::RowProduct odd = ps[2];
-    odd.cols = 45;
-    check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses a width that is not whole lanes");
     free_all();
 }
 
@@ -1029,40 +1048,47 @@ void test_row_hc() {
     const int hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::BF16, LR, D),
                up = mat(QuantFormat::BF16, D, LR), inj = mat(QuantFormat::BF16, hc, D);
-    const std::vector<float> R = randn(static_cast<size_t>(D)), before = randn(hc);
-    const float *bo = dev(randn(N)), *prev = dev(before);
-    ext::HcPlan p;
-    p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d;
-    p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
-    const uint64_t sb = ext::hc_scratch_bytes(1, hc, N);
-    float *R0 = dev(R), *R1 = dev(R), *m0 = dev_zero<float>(N), *m1 = dev_zero<float>(N), *i0 = dev_zero<float>(hc),
-          *i1 = dev_zero<float>(hc), *xn = dev_zero<float>(static_cast<size_t>(D)), *lo = dev_zero<float>(LR);
-    ext::HcWriteArgs w;
-    w.R = R0, w.bo = bo, w.inj = prev, w.rows = 1, w.hc = hc, w.n_embd = N, w.stream = bstream();
-    run(ops->hc_write(*device, w), "hc_write");
-    ext::HcReadArgs a;
-    a.R = R0, a.mixed = m0, a.lo = dev_zero<float>(LR), a.rs = dev_zero<float>(hc), a.inject_out = i0, a.rows = 1;
-    a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
-    run(ops->hc_read(*device, p, a), "hc_read");
+    for (int T = 1; T <= ext::kRowTokens; ++T) {
+        const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T * N), TH = static_cast<size_t>(T * hc);
+        const std::vector<float> R = randn(TD), before = randn(TH);
+        const float *bo = dev(randn(TN)), *prev = dev(before);
+        ext::HcPlan p;
+        p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d;
+        p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+        const uint64_t sb = ext::hc_scratch_bytes(T, hc, N);
+        float *R0 = dev(R), *R1 = dev(R), *m0 = dev_zero<float>(TN), *m1 = dev_zero<float>(TN), *i0 = dev_zero<float>(TH),
+              *i1 = dev_zero<float>(TH), *xn = dev_zero<float>(TD), *lo = dev_zero<float>(static_cast<size_t>(T * LR));
+        ext::HcWriteArgs w;
+        w.R = R0, w.bo = bo, w.inj = prev, w.rows = T, w.hc = hc, w.n_embd = N, w.stream = bstream();
+        run(ops->hc_write(*device, w), "hc_write");
+        ext::HcReadArgs a;
+        a.R = R0, a.mixed = m0, a.lo = dev_zero<float>(static_cast<size_t>(T * LR)), a.rs = dev_zero<float>(TH);
+        a.inject_out = i0, a.rows = T, a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
+        run(ops->hc_read(*device, p, a), "hc_read");
 
-    ext::RowHcOpenArgs o;
-    o.R = R1, o.bo = bo, o.inj = prev, o.norm = static_cast<const float*>(norm->d.data), o.xn = xn;
-    o.hc = hc, o.n_embd = N, o.eps = p.eps, o.stream = bstream();
-    run(ops->row_hc_open(*device, o), "row_hc_open");
-    auto pd = product(*down, xn, lo, ext::RowPost::ScaledSilu);
-    pd.scale = 1.0f / hc;
-    products({pd, product(*inj, xn, i1)});
-    auto pu = product(*up, lo, m1, ext::RowPost::HcMix);
-    pu.scale = 1.0f / hc, pu.aux = xn;
-    products({pu});
-    bits("row hc residual", fetch(R1, static_cast<size_t>(D)), fetch(R0, static_cast<size_t>(D)));
-    bits("row hc inject", fetch(i1, hc), fetch(i0, hc));
-    bits("row hc mixed", fetch(m1, N), fetch(m0, N));
+        std::vector<ext::RowHcOpenArgs> o(static_cast<size_t>(T));
+        for (int t = 0; t < T; ++t) {
+            ext::RowHcOpenArgs& q = o[static_cast<size_t>(t)];
+            q.R = R1 + t * D, q.bo = bo + t * N, q.inj = prev + t * hc, q.xn = xn + t * D;
+            q.norm = static_cast<const float*>(norm->d.data);
+            q.hc = hc, q.n_embd = N, q.eps = p.eps, q.stream = bstream();
+        }
+        run(ops->row_hc_open(*device, o.data(), T), "row_hc_open");
+        auto pd = product(*down, xn, lo, T, ext::RowPost::ScaledSilu);
+        pd.scale = 1.0f / hc;
+        products({pd, product(*inj, xn, i1, T)});
+        auto pu = product(*up, lo, m1, T, ext::RowPost::HcMix);
+        pu.scale = 1.0f / hc, pu.aux = xn;
+        products({pu});
+        bits("row hc residual" + tokens_name(T), fetch(R1, TD), fetch(R0, TD));
+        bits("row hc inject" + tokens_name(T), fetch(i1, TH), fetch(i0, TH));
+        bits("row hc mixed" + tokens_name(T), fetch(m1, TN), fetch(m0, TN));
+    }
     free_all();
 }
 
 void test_row_gdn() {
-    const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4;
+    const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4, M = ext::kRowTokens;
     const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q5_K, V, N), out = mat(QuantFormat::Q8_0, N, V),
                al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
     std::vector<float> sa(HV);
@@ -1072,87 +1098,229 @@ void test_row_gdn() {
     p.qkv = qkv->d, p.gate = gate->d, p.out = out->d, p.alpha = al->d, p.beta = be->d, p.conv = conv->d;
     p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(sa);
     p.n_embd = N, p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = K, p.eps = 1e-6f;
-    const uint64_t sb = ext::gdn_scratch_bytes(1, C, HV, S);
-    float *s0 = dev(st0), *s1 = dev(st0), *y0 = dev_zero<float>(N), *y1 = dev_zero<float>(N), *h = dev_zero<float>(C),
-          *z = dev_zero<float>(V), *a0 = dev_zero<float>(HV), *b0 = dev_zero<float>(HV), *y = dev_zero<float>(V);
+    const uint64_t sb = ext::gdn_scratch_bytes(M, C, HV, S);
+    const auto rows = [&](int n) { return dev_zero<float>(static_cast<size_t>(M * n)); };
+    float *s0 = dev(st0), *s1 = dev(st0), *y0 = rows(N), *y1 = rows(N), *h = rows(C), *z = rows(V), *a0 = rows(HV), *b0 = rows(HV),
+          *y = rows(V);
     void* scr = dev_zero<uint8_t>(sb);
     for (const bool silu : {false, true})
-        for (int t = 0; t < 3; ++t) {
+        for (int T = 1; T <= M; ++T) {
             p.gate_silu = silu;
-            const float* x = dev(randn(N));
+            const float* x = dev(randn(static_cast<size_t>(T * N)));
             ext::GdnArgs a;
-            a.x = x, a.out = y0, a.state = s0, a.rows = 1, a.scratch = {scr, sb}, a.stream = bstream();
+            a.x = x, a.out = y0, a.state = s0, a.rows = T, a.scratch = {scr, sb}, a.stream = bstream();
             run(ops->gdn_step(*device, p, a), "gdn_step");
-            auto in = product(*qkv, x, h, ext::RowPost::GdnConv);
+            auto in = product(*qkv, x, h, T, ext::RowPost::GdnConv);
             in.aux = static_cast<const float*>(conv->d.data), in.state = s1 + S * HV * S;
-            products({in, product(*gate, x, z), product(*al, x, a0), product(*be, x, b0)});
-            run(ops->row_gdn(*device, p, {h, z, a0, b0, s1, y, bstream()}), "row_gdn");
-            products({product(*out, y, y1)});
-            bits("row gdn out", fetch(y1, N), fetch(y0, N));
-            bits("row gdn state", fetch(s1, st0.size()), fetch(s0, st0.size()));
+            products({in, product(*gate, x, z, T), product(*al, x, a0, T), product(*be, x, b0, T)});
+            run(ops->row_gdn(*device, p, {h, z, a0, b0, s1, y, bstream(), T}), "row_gdn");
+            products({product(*out, y, y1, T)});
+            const size_t n = static_cast<size_t>(T * N);
+            bits("row gdn out" + tokens_name(T), fetch(y1, n), fetch(y0, n));
+            bits("row gdn state" + tokens_name(T), fetch(s1, st0.size()), fetch(s0, st0.size()));
         }
     free_all();
 }
 
-/// Experts, shared expert, routed sum and write of one token.
+/// A window cut short leaves what the kept tokens alone would have.
+void test_row_keep() {
+    const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4, M = ext::kRowTokens, L = 3;
+    const auto qkv = mat(QuantFormat::Q5_K, C, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
+    const int64_t SB = S * V + C * (K - 1), LOG = 2 * M * (C + HV);
+    std::vector<ext::GdnPlan> plans(L);
+    std::vector<const ext::GdnPlan*> at;
+    for (ext::GdnPlan& p : plans) {
+        p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(std::vector<float>(HV, -0.05f));
+        p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = K, p.eps = 1e-6f;
+        at.push_back(&p);
+    }
+    const float *x = dev(randn(static_cast<size_t>(M * N))), *z = dev(randn(static_cast<size_t>(M * V)));
+    float *before = dev(randn(static_cast<size_t>(L * SB), 0.1f)), *after = dev_zero<float>(static_cast<size_t>(L * SB)),
+          *log = dev(randn(static_cast<size_t>(L * LOG))), *y = dev_zero<float>(static_cast<size_t>(M * V));
+    // T tokens of layer l, into the log and `to`
+    const auto window = [&](int l, int T, float* to) {
+        float *h = log + l * LOG, *raw = h + M * C, *alpha = raw + M * C, *beta = alpha + M * HV, *from = before + l * SB;
+        auto in = product(*qkv, x, h, T, ext::RowPost::GdnConv);
+        in.aux = static_cast<const float*>(conv->d.data), in.state = from + S * V, in.state_out = to + S * V, in.raw = raw;
+        products({in});
+        run(ops->row_gdn(*device, plans[static_cast<size_t>(l)], {h, z, alpha, beta, from, y, bstream(), T, to}), "row_gdn");
+    };
+    for (int T = 2; T <= M; ++T)
+        for (int kept = 1; kept < T; ++kept) {
+            std::vector<float> want;
+            for (int l = 0; l < L; ++l) {
+                window(l, kept, after + l * SB);
+                const std::vector<float> one = fetch(after + l * SB, static_cast<size_t>(SB));
+                want.insert(want.end(), one.begin(), one.end());
+                window(l, T, after + l * SB);
+            }
+            ext::RowGdnKeepArgs a;
+            a.plans = at.data(), a.layers = L, a.before = before, a.state = after, a.state_stride = SB, a.h = log, a.raw = log + M * C;
+            a.alpha = a.raw + M * C, a.beta = a.alpha + M * HV, a.log_stride = LOG, a.kept = kept, a.stream = bstream();
+            run(ops->row_gdn_keep(*device, a), "row_gdn_keep");
+            bits("row gdn keep " + std::to_string(kept) + " of" + tokens_name(T), fetch(after, want.size()), want);
+        }
+    const int D = 700, H = 9;
+    const std::vector<float> all = randn(static_cast<size_t>(D * (H + M)));
+    const auto last = [&](int n) {   // the history after n tokens
+        std::vector<float> v;
+        for (int c = 0; c < D; ++c)
+            for (int i = 0; i < H; ++i) v.push_back(all[static_cast<size_t>(c * (H + M) + n + i)]);
+        return v;
+    };
+    for (int kept = 0; kept <= M; ++kept) {
+        float* history = dev(last(M));
+        run(ops->row_history_keep(*device, {dev(last(0)), history, D, H, M, kept, bstream()}), "row_history_keep");
+        bits("row history keep " + std::to_string(kept), fetch(history, static_cast<size_t>(D * H)), last(kept));
+    }
+    free_all();
+}
+
+std::vector<ext::RowBest> fetch_best(const ext::RowBest* d, size_t n) {
+    std::vector<float> raw = fetch(reinterpret_cast<const float*>(d), 2 * n);
+    std::vector<ext::RowBest> h(n);
+    std::memcpy(h.data(), raw.data(), n * sizeof(ext::RowBest));
+    return h;
+}
+
+void test_row_best() {
+    for (const int cols : {1, 4095, 24007, 248320}) {
+        std::vector<float> x = randn(static_cast<size_t>(4 * cols));
+        const size_t n = static_cast<size_t>(cols);
+        for (size_t i = 0; i < n; ++i) x[n + i] = -1.0f - std::fabs(x[n + i]);   // all negative
+        x[2 * n + n / 3] = x[2 * n + n - 1] = 50.0f;                              // a tie
+        ext::RowBest* best = dev_zero<ext::RowBest>(4);
+        const float* d = dev(x);
+        run(ops->row_best(*device, {d, best, 4, cols, bstream()}), "row_best");
+        const std::vector<ext::RowBest> got = fetch_best(best, 4);
+        bool ok = true;
+        for (size_t r = 0; r < 4; ++r) {
+            const auto from = x.begin() + static_cast<std::ptrdiff_t>(r * n);
+            const auto at = std::max_element(from, from + cols);
+            ok = ok && got[r].index == at - from && got[r].value == *at;
+        }
+        check(ok, "row best of " + std::to_string(cols));
+        for (const float bad : {NAN, INFINITY, -INFINITY}) {
+            x[n - 1] = bad;
+            run(ops->row_best(*device, {dev(x), best, 2, cols, bstream()}), "row_best");
+            const std::vector<ext::RowBest> two = fetch_best(best, 2);
+            check(two[0].index == -1 && two[1].index >= 0, "row best flags a value that is not finite");
+        }
+        free_all();
+    }
+}
+
+/// Experts, shared expert, routed sum and write.  Every expert serves a different set of the tokens.
 void test_row_moe() {
     const int N = 2048, F = 512, hc = 4, K = 8;
     const auto g = mat(QuantFormat::Q8_0, F, N), u = mat(QuantFormat::Q5_K, F, N), d = mat(QuantFormat::Q8_0, N, F),
                gv = mat(QuantFormat::BF16, 1, N);
-    const float* x = dev(randn(N));
-    ext::SharedExpertGatedPlan sp;
-    sp.gate = g->d, sp.up = u->d, sp.down = d->d, sp.gate_vec = gv->d, sp.n_embd = N, sp.n_ff = F;
-    const uint64_t sb = ext::routed_experts_scratch_bytes(K, F);
-    void* scr = dev_zero<uint8_t>(sb);
-    float *shared = dev_zero<float>(N), *slots = dev_zero<float>(static_cast<size_t>(K * N)), *bo = dev_zero<float>(N);
-    ext::SharedExpertGatedArgs sa;
-    sa.x = x, sa.out = shared, sa.rows = 1, sa.scratch = {scr, sb}, sa.stream = bstream();
-    run(ops->shared_expert_gated(*device, sp, sa), "shared");
-    std::vector<std::unique_ptr<Mat>> gu, dn;
-    std::vector<ext::RowProduct> in, down;
-    const std::vector<float> w = randn(K, 0.3f), R = randn(hc * N), inj = randn(hc);
     const int64_t gb = math::row_bytes(QuantFormat::IQ4_XS, N) * 2 * F, db = math::row_bytes(QuantFormat::Q4_K, F) * N;
+    std::vector<std::unique_ptr<Mat>> gu, dn;
     std::vector<uint8_t> blobs(static_cast<size_t>((gb + db) * K));
-    std::vector<ext::ExpertItem> items;
-    float *sg = dev_zero<float>(F), *su = dev_zero<float>(F), *sh = dev_zero<float>(F), *go = dev_zero<float>(1),
-          *so = dev_zero<float>(N), *mine = dev_zero<float>(static_cast<size_t>(K * N)), *h = dev_zero<float>(static_cast<size_t>(K * F));
     for (int k = 0; k < K; ++k) {
         gu.push_back(mat(QuantFormat::IQ4_XS, 2 * F, N));
         dn.push_back(mat(QuantFormat::Q4_K, N, F));
         std::memcpy(blobs.data() + k * (gb + db), gu.back()->raw.data(), static_cast<size_t>(gb));
         std::memcpy(blobs.data() + k * (gb + db) + gb, dn.back()->raw.data(), static_cast<size_t>(db));
-        in.push_back(product(*gu.back(), x, h + k * F, ext::RowPost::ExpertPair));
-        down.push_back(product(*dn.back(), h + k * F, mine + k * N));
     }
     const uint8_t* dblobs = dev(blobs);
-    for (int k = 0; k < K; ++k) items.push_back({dblobs + k * (gb + db), 0});
-    ext::RoutedExpertsArgs ra;
-    ra.x = x, ra.items = dev(items), ra.out = slots, ra.n_items = K, ra.scratch = {scr, sb}, ra.stream = bstream();
-    run(ops->routed_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, ra), "routed_experts");
-    std::vector<int32_t> src(K);
-    for (int k = 0; k < K; ++k) src[static_cast<size_t>(k)] = k;
-    ext::RoutedSumArgs rs;
-    rs.card = rs.host = slots, rs.weights = dev(w), rs.src = dev(src), rs.out = bo, rs.rows = 1, rs.top_k = K, rs.n_embd = N;
-    rs.stream = bstream();
-    run(ops->routed_sum(*device, rs), "routed_sum");
-    run(ops->add_rows(*device, {shared, bo, N, bstream()}), "add_rows");
-    float *R0 = dev(R), *R1 = dev(R);
-    const float* di = dev(inj);
-    run(ops->hc_write(*device, {R0, bo, di, 1, hc, N, bstream()}), "hc_write");
+    for (int T = 1; T <= ext::kRowTokens; ++T) {
+        const auto rows = [&](int n) { return dev_zero<float>(static_cast<size_t>(T * n)); };
+        const float* x = dev(randn(static_cast<size_t>(T * N)));
+        ext::SharedExpertGatedPlan sp;
+        sp.gate = g->d, sp.up = u->d, sp.down = d->d, sp.gate_vec = gv->d, sp.n_embd = N, sp.n_ff = F;
+        const uint64_t sb = ext::routed_experts_scratch_bytes(T * K, F);
+        void* scr = dev_zero<uint8_t>(sb);
+        float *shared = rows(N), *slots = rows(K * N), *bo = rows(N);
+        ext::SharedExpertGatedArgs sa;
+        sa.x = x, sa.out = shared, sa.rows = T, sa.scratch = {scr, sb}, sa.stream = bstream();
+        run(ops->shared_expert_gated(*device, sp, sa), "shared");
 
-    products({product(*g, x, sg), product(*u, x, su), product(*gv, x, go)});
-    ext::RowProduct act;
-    act.post = ext::RowPost::SwiGlu, act.rows = F, act.x = sg, act.aux = su, act.out = sh;
-    in.push_back(act);
-    products(in);
-    down.push_back(product(*d, sh, so));
-    products(down);
-    bits("row experts", fetch(mine, static_cast<size_t>(K * N)), fetch(slots, static_cast<size_t>(K * N)));
-    ext::RowHcOpenArgs o;
-    o.R = R1, o.inj = di, o.n_slots = K, o.shared = so, o.shared_gate = go, o.hc = hc, o.n_embd = N, o.stream = bstream();
-    for (int k = 0; k < K; ++k) o.slots[k] = mine + k * N, o.weights[k] = w[static_cast<size_t>(k)];
-    run(ops->row_hc_open(*device, o), "row_hc_open");
-    bits("row moe residual", fetch(R1, R.size()), fetch(R0, R.size()));
+        // expert k serves token t unless bit t of k is set; token 0 of one token has them all
+        std::vector<ext::ExpertItem> items;
+        std::vector<ext::RowProduct> in, down;
+        std::vector<int32_t> src(static_cast<size_t>(T * K), 0);
+        const std::vector<float> w = randn(static_cast<size_t>(T * K), 0.3f), R = randn(static_cast<size_t>(T * hc * N)),
+                                 inj = randn(static_cast<size_t>(T * hc));
+        std::vector<float> used(static_cast<size_t>(T * K), 0.0f);
+        float *sg = rows(F), *su = rows(F), *sh = rows(F), *go = rows(1), *so = rows(N), *mine = rows(K * N), *h = rows(K * F);
+        for (int k = 0; k < K; ++k) {
+            const int at = static_cast<int>(items.size());
+            auto pi = product(*gu[static_cast<size_t>(k)], x, h + at * F, 0, ext::RowPost::ExpertPair);
+            auto po = product(*dn[static_cast<size_t>(k)], h + at * F, mine + at * N, 0);
+            for (int t = 0; t < T; ++t) {
+                if (T > 1 && ((k >> t) & 1) != 0) continue;
+                src[static_cast<size_t>(t * K + k)] = static_cast<int32_t>(items.size());
+                used[static_cast<size_t>(t * K + k)] = w[static_cast<size_t>(t * K + k)];
+                items.push_back({dblobs + k * (gb + db), t});
+                pi.token[pi.tokens++] = static_cast<uint8_t>(t);
+                ++po.tokens;
+            }
+            if (pi.tokens > 0) in.push_back(pi), down.push_back(po);
+        }
+        const int n = static_cast<int>(items.size());
+        ext::RoutedExpertsArgs ra;
+        ra.x = x, ra.items = dev(items), ra.out = slots, ra.n_items = n, ra.scratch = {scr, sb}, ra.stream = bstream();
+        run(ops->routed_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, ra), "routed_experts");
+        ext::RoutedSumArgs rs;
+        rs.card = rs.host = slots, rs.weights = dev(used), rs.src = dev(src), rs.out = bo, rs.rows = T, rs.top_k = K, rs.n_embd = N;
+        rs.stream = bstream();
+        run(ops->routed_sum(*device, rs), "routed_sum");
+        run(ops->add_rows(*device, {shared, bo, static_cast<int64_t>(T) * N, bstream()}), "add_rows");
+        float *R0 = dev(R), *R1 = dev(R);
+        const float* di = dev(inj);
+        run(ops->hc_write(*device, {R0, bo, di, T, hc, N, bstream()}), "hc_write");
+
+        products({product(*g, x, sg, T), product(*u, x, su, T), product(*gv, x, go, T)});
+        ext::RowProduct act;
+        act.post = ext::RowPost::SwiGlu, act.rows = act.x_stride = act.out_stride = act.aux_stride = F;
+        act.x = sg, act.aux = su, act.out = sh, act.tokens = T;
+        in.push_back(act);
+        products(in);
+        down.push_back(product(*d, sh, so, T));
+        products(down);
+        bits("row experts" + tokens_name(T), fetch(mine, static_cast<size_t>(n * N)), fetch(slots, static_cast<size_t>(n * N)));
+        std::vector<ext::RowHcOpenArgs> o(static_cast<size_t>(T));
+        for (int t = 0; t < T; ++t) {
+            ext::RowHcOpenArgs& q = o[static_cast<size_t>(t)];
+            q.R = R1 + t * hc * N, q.inj = di + t * hc, q.n_slots = K, q.shared = so + t * N, q.shared_gate = go + t;
+            q.hc = hc, q.n_embd = N, q.stream = bstream();
+            for (int k = 0; k < K; ++k)
+                q.slots[k] = mine + src[static_cast<size_t>(t * K + k)] * N, q.weights[k] = used[static_cast<size_t>(t * K + k)];
+        }
+        run(ops->row_hc_open(*device, o.data(), T), "row_hc_open");
+        bits("row moe residual" + tokens_name(T), fetch(R1, R.size()), fetch(R0, R.size()));
+    }
+    free_all();
+}
+
+/// What each further token adds to a product, and to the recurrence.
+void bench_row_tokens() {
+    const struct { QuantFormat f; int rows, cols; } shapes[] = {{QuantFormat::Q6_K, 65536, 2048}, {QuantFormat::Q5_K, 8192, 2048},
+                                                                {QuantFormat::BF16, 256, 8192}, {QuantFormat::IQ4_XS, 8192, 2048}};
+    for (const auto& s : shapes) {
+        const auto m = mat(s.f, s.rows, s.cols);
+        const float* x = dev(randn(static_cast<size_t>(ext::kRowTokens * s.cols)));
+        float* y = dev_zero<float>(static_cast<size_t>(ext::kRowTokens) * static_cast<size_t>(s.rows));
+        std::printf("  bench row product %-7s %dx%d us by tokens:", backend::quant_format_name(s.f), s.rows, s.cols);
+        for (int T = 1; T <= ext::kRowTokens; ++T) std::printf(" %.1f", micros([&] { products({product(*m, x, y, T)}); }, 50));
+        std::printf("\n");
+        free_all();
+    }
+    const int S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, M = ext::kRowTokens;
+    ext::GdnPlan p;
+    p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(std::vector<float>(HV, -0.05f));
+    p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = 4, p.eps = 1e-6f;
+    const auto rows = [&](int n) { return dev(randn(static_cast<size_t>(M * n))); };
+    const ext::RowGdnArgs a{rows(C), rows(V), rows(HV), rows(HV), dev(randn(static_cast<size_t>(S * V), 0.1f)), rows(V), bstream()};
+    std::printf("  bench row_gdn us by tokens:");
+    for (int T = 1; T <= M; ++T) {
+        ext::RowGdnArgs b = a;
+        b.tokens = T;
+        std::printf(" %.1f", micros([&] { ops->row_gdn(*device, p, b); }, 50));
+    }
+    std::printf("\n");
     free_all();
 }
 
@@ -1221,7 +1389,10 @@ int main(int argc, char** argv) {
     test_row_products();
     test_row_hc();
     test_row_gdn();
+    test_row_keep();
+    test_row_best();
     test_row_moe();
+    bench_row_tokens();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
     return fails == 0 ? 0 : 1;

@@ -6,6 +6,7 @@
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
         [--dense-q6k] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --gguf QWEN4-00001-of-0000N.gguf --mtp-only --out MTP.basalt [--compat-bf16] [--name NAME] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
@@ -604,6 +605,58 @@ def checkpoint_model_type(d: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
+def convert_mtp(a) -> None:
+    """--mtp-only: the GGUF's next-n draft layer as a pack of its own. Its sections are those of a pack with the layer inside
+    (mtp/dense, mtp/experts, its quantized matrices in `gguf` and meta.tensors), so an engine reads both alike."""
+    out = Path(a.out)
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    paths = source_paths(a.gguf)
+    arch = A.for_architecture(source_architecture(paths[0]))
+    if arch.name != "qwen4exp":
+        die(f"--mtp-only takes a qwen4exp GGUF, not {arch.name}")
+    try:
+        model = S.SourceModel(paths)
+        block = arch.mtp_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
+        kv, tensors = source_tensors(model)
+        tensors = [x for x in tensors if x[4].type_name not in S.FLOAT]
+        dense, experts = S.Dense(model, a.compat_bf16, arch), S.Experts(model, [block])
+        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, len(kv.get("tokenizer.ggml.tokens") or []) or None) if a.draft_vocab else None
+    except S.ConvertError as e:
+        die(str(e))
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+        job.chunks("mtp/dense", dense.chunks())
+        job.bytes("mtp/dense.index", dense.index_text())
+        job.chunks("mtp/experts", experts.chunks(), experts.total)
+        job.bytes("mtp/experts.layout", experts.layout_text())
+        if draft_vocab is not None:
+            job.bytes("mtp/draft_vocab", draft_vocab)
+        job.bytes("meta", json.dumps({
+            "format": "basalt", "version": 2, "name": a.name, "converter": {"tool": "tools/convert/convert.py"},
+            "sources": [source_record(p) for p in model.paths],
+            "gguf_kv": {k: v for k, v in kv.items() if k.startswith(("general.", "qwen4exp."))},
+            "tensors": {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape], "bytes": size, "offset": off}
+                        for (n, _, _, size, t), off in zip(tensors, offs)},
+            "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+            "license": arch.license(kv),
+            "mtp": {"source": "gguf", "layers": [block], "format": "as stored in the GGUF", "sections": list(MTP_LAYER_SECTIONS)},
+        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            w.f.close()
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
@@ -632,8 +685,10 @@ def main():
                          "is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, ...; one section over it is an error")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch "
                     "(qwen35: the standalone MTP GGUF file instead)")
+    ap.add_argument("--mtp-only", action="store_true",
+                    help="with a qwen4exp --gguf and --out: only the GGUF's next-n draft layer, as a pack for the engine's --mtp")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
-    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
+    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source or --mtp-only)")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
@@ -745,6 +800,13 @@ def main():
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
     ):
         ap.error("--dry-run goes with --gguf conversion only")
+    if a.mtp_only:
+        if not a.gguf or not a.out or a.sections_from or a.mmproj or a.mtp_source or a.checkpoint or a.splice or a.into or a.verify \
+                or a.dspark or a.dfly or a.nvfp4 or a.hf_dir or a.dry_run:
+            ap.error("--mtp-only takes --gguf, --out, --draft-vocab, --name, --compat-bf16 and --force")
+        a.name = a.name or f"{A.gguf_stem(a.gguf[0])} MTP"
+        convert_mtp(a)
+        return
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
