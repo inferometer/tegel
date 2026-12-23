@@ -468,8 +468,7 @@ void test_shared() {
 }
 
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
-/// Up to kFewRows rows a row alone has the same bits.  More rows take the prompt attention: weights and INT8 values are
-/// rounded to FP16, half of 2^-10 each of values up to 4 where the output's rms is 0.3.
+/// Up to kFewRows rows a row alone has the same bits.  More rows take the prompt attention, close but not equal.
 void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
     const int64_t PS = 256, pages = 9, cap = 2051;
     const int widths[] = {3, 256, 257, 1500, 2051};
@@ -544,8 +543,8 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
         d.stream = bstream();
         run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
-        compare(name + " attention", ga, want, few ? 2e-5 : 1e-2);
-        compare(name + " gated", gg, want_g, few ? 2e-5 : 1e-2);
+        compare(name + " attention", ga, want, 2e-5);
+        compare(name + " gated", gg, want_g, 2e-5);
         if (!few) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);
