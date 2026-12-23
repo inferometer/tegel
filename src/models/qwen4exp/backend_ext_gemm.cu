@@ -1,9 +1,9 @@
 // src/models/qwen4exp/backend_ext_gemm.cu - portable batched matrix product over packed weight rows.
 //
-// One warp owns one output row.  Lane l reads elements l, l+32, ...: 32 neighbours share a sub-block, so a lane reads a
-// block's header once and then only its own codes.  A weight is decoded once and applied to a group of tokens.  The
-// lane order, the reduction order and each weight's rounding are those of backend/common/expert_math.hpp.  Plain sm_60+
-// CUDA.
+// A warp owns a few output rows.  Lane l reads elements l, l+32, ...: 32 neighbours share a sub-block, so a lane reads a
+// block's header once and then only its own codes.  A weight is decoded once for a group of tokens and an activation is
+// read once for the warp's rows.  The lane order, the reduction order and each weight's rounding are those of
+// backend/common/expert_math.hpp, so neither grouping reaches the result.  Plain sm_60+ CUDA.
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 
 #include <limits>
@@ -18,6 +18,9 @@ using backend::Result;
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
 constexpr int kGroup = 8;  ///< tokens served by one weight decode
+/// Output rows of a warp: a single token is bound by reading weights, a group by reading activations.
+template <int J>
+constexpr int kRowsPerWarp = J == 1 ? 1 : 4;
 
 __device__ __forceinline__ uint32_t rd16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 __device__ __forceinline__ float half_at(const uint8_t* p) { return __half2float(__ushort_as_half(static_cast<uint16_t>(rd16(p)))); }
@@ -43,73 +46,104 @@ __device__ __forceinline__ void k_header(const uint8_t* blk, float& d, float& m,
     for (int i = 0; i < 3; ++i) q[i] = rd16(blk + 4 + 4 * i) | (rd16(blk + 6 + 4 * i) << 16);
 }
 
-/// f(k, weight) for this lane's elements of one row, k ascending.
-template <QuantFormat F, typename Fn>
-__device__ __forceinline__ void for_lane(const uint8_t* row, int cols, int lane, Fn f) {
-    if constexpr (F == QuantFormat::F32) {
-        for (int k = lane; k < cols; k += 32) f(k, reinterpret_cast<const float*>(row)[k]);
-    } else if constexpr (F == QuantFormat::BF16) {
-        for (int k = lane; k < cols; k += 32) f(k, __uint_as_float(rd16(row + 2 * k) << 16));
-    } else if constexpr (F == QuantFormat::F16) {
-        for (int k = lane; k < cols; k += 32) f(k, half_at(row + 2 * k));
-    } else if constexpr (F == QuantFormat::Q8_0) {
-        for (int k = lane; k < cols; k += 32, row += 34)
-            f(k, static_cast<float>(static_cast<int8_t>(row[2 + lane])) * half_at(row));
-    } else if constexpr (F == QuantFormat::Q4_K || F == QuantFormat::Q5_K) {
-        constexpr bool five = F == QuantFormat::Q5_K;
-        for (int base = 0; base < cols; base += 256, row += five ? 176 : 144) {
-            float d, m;
-            uint32_t q[3];
-            k_header(row, d, m, q);
-            const uint32_t high = five ? row[16 + lane] : 0u;
-            const uint8_t* codes = row + (five ? 48 : 16) + lane;
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const uint32_t b = codes[32 * g];
-                float scale, minv;
-                k_scale_min(q, 2 * g, d, m, scale, minv);
-                f(base + 64 * g + lane, fmaf(scale, static_cast<float>((b & 15u) | (((high >> (2 * g)) & 1u) << 4)), -minv));
-                k_scale_min(q, 2 * g + 1, d, m, scale, minv);
-                f(base + 64 * g + 32 + lane,
-                  fmaf(scale, static_cast<float>((b >> 4) | (((high >> (2 * g + 1)) & 1u) << 4)), -minv));
-            }
-        }
-    } else if constexpr (F == QuantFormat::Q6_K) {
-        for (int base = 0; base < cols; base += 256, row += 210) {
-            const float d = half_at(row + 208);
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const uint32_t b0 = row[64 * h + lane], b1 = row[64 * h + 32 + lane], top = row[128 + 32 * h + lane];
-                const int8_t* sc = reinterpret_cast<const int8_t*>(row + 192 + 8 * h + (lane >> 4));
-#pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const uint32_t b = (g & 1) ? b1 : b0;
-                    const int code = static_cast<int>(((g < 2 ? b : b >> 4) & 15u) | (((top >> (2 * g)) & 3u) << 4)) - 32;
-                    f(base + 128 * h + 32 * g + lane, d * static_cast<float>(sc[2 * g]) * static_cast<float>(code));
-                }
-            }
-        }
-    } else if constexpr (F == QuantFormat::IQ4_XS) {
-        const int at = 8 + (lane & 15), shift = lane < 16 ? 0 : 4;
-        for (int base = 0; base < cols; base += 256, row += 136) {
-            const float d = half_at(row);
-            const uint32_t hi = rd16(row + 2), lo = rd16(row + 4) | (rd16(row + 6) << 16);
-#pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                const int ls = static_cast<int>(((lo >> (4 * g)) & 15u) | (((hi >> (2 * g)) & 3u) << 4)) - 32;
-                f(base + 32 * g + lane, d * static_cast<float>(ls) *
-                                            backend::lowbit::iq4nl_value(static_cast<uint8_t>((row[at + 16 * g] >> shift) & 15u)));
-            }
-        }
-    } else {
-        constexpr int elems = static_cast<int>(math::block_elems(F));
-        constexpr int bytes = static_cast<int>(math::block_bytes(F));
-        for (int k = lane; k < cols; k += 32) {
-            const unsigned uk = static_cast<unsigned>(k);
-            f(k, backend::lowbit::decode_elem(F, row + (uk / elems) * bytes, static_cast<int>(uk % elems)));
+/// One lane's view of a weight row: `block` reads what its elements of the block at `p` share, then `at(g)`, g
+/// ascending, is element 32 * g + lane.  kSpan elements a block.
+template <QuantFormat F>
+struct Lane {
+    static constexpr int kSpan = math::block_elems(F) < 32 ? 32 : static_cast<int>(math::block_elems(F));
+    static constexpr int kBytes = static_cast<int>(math::block_bytes(F)) * (kSpan / static_cast<int>(math::block_elems(F)));
+    const uint8_t* p;
+    int lane;
+    __device__ __forceinline__ void block(const uint8_t* at, int l) { p = at, lane = l; }
+    __device__ __forceinline__ float at(int g) {
+        if constexpr (F == QuantFormat::F32) return reinterpret_cast<const float*>(p)[lane];
+        else if constexpr (F == QuantFormat::BF16) return __uint_as_float(rd16(p + 2 * lane) << 16);
+        else if constexpr (F == QuantFormat::F16) return half_at(p + 2 * lane);
+        else {
+            constexpr unsigned elems = static_cast<unsigned>(math::block_elems(F));
+            const unsigned k = static_cast<unsigned>(32 * g + lane);
+            return backend::lowbit::decode_elem(F, p + (k / elems) * math::block_bytes(F), static_cast<int>(k % elems));
         }
     }
-}
+};
+
+template <>
+struct Lane<QuantFormat::Q8_0> {
+    static constexpr int kSpan = 32, kBytes = 34;
+    float v;
+    __device__ __forceinline__ void block(const uint8_t* p, int lane) {
+        v = static_cast<float>(static_cast<int8_t>(p[2 + lane])) * half_at(p);
+    }
+    __device__ __forceinline__ float at(int) { return v; }
+};
+
+/// Q4_K, and Q5_K with its plane of fifth bits.
+template <bool Five>
+struct LaneK {
+    static constexpr int kSpan = 256, kBytes = Five ? 176 : 144;
+    const uint8_t* codes;
+    float d, m;
+    uint32_t q[3], high, b;
+    __device__ __forceinline__ void block(const uint8_t* p, int lane) {
+        k_header(p, d, m, q);
+        high = Five ? p[16 + lane] : 0u;
+        codes = p + (Five ? 48 : 16) + lane;
+    }
+    __device__ __forceinline__ float at(int g) {
+        if ((g & 1) == 0) b = codes[16 * g];
+        float scale, minv;
+        k_scale_min(q, g, d, m, scale, minv);
+        const uint32_t code = ((g & 1) ? b >> 4 : b & 15u) | (((high >> g) & 1u) << 4);
+        return fmaf(scale, static_cast<float>(code), -minv);
+    }
+};
+template <> struct Lane<QuantFormat::Q4_K> : LaneK<false> {};
+template <> struct Lane<QuantFormat::Q5_K> : LaneK<true> {};
+
+template <>
+struct Lane<QuantFormat::Q6_K> {
+    static constexpr int kSpan = 256, kBytes = 210;
+    const uint8_t* p;
+    int lane;
+    float d;
+    uint32_t b0, b1, top;
+    __device__ __forceinline__ void block(const uint8_t* at, int l) {
+        p = at, lane = l;
+        d = half_at(p + 208);
+    }
+    __device__ __forceinline__ float at(int g) {
+        const int h = g >> 2, i = g & 3;
+        if (i == 0) {
+            b0 = p[64 * h + lane];
+            b1 = p[64 * h + 32 + lane];
+            top = p[128 + 32 * h + lane];
+        }
+        const uint32_t b = (i & 1) ? b1 : b0;
+        const int code = static_cast<int>(((i < 2 ? b : b >> 4) & 15u) | (((top >> (2 * i)) & 3u) << 4)) - 32;
+        return d * static_cast<float>(static_cast<int8_t>(p[192 + 2 * g + (lane >> 4)])) * static_cast<float>(code);
+    }
+};
+
+template <>
+struct Lane<QuantFormat::IQ4_XS> {
+    static constexpr int kSpan = 256, kBytes = 136;
+    const uint8_t* codes;
+    int shift;
+    float d;
+    uint32_t hi, lo;
+    __device__ __forceinline__ void block(const uint8_t* p, int lane) {
+        d = half_at(p);
+        hi = rd16(p + 2);
+        lo = rd16(p + 4) | (rd16(p + 6) << 16);
+        codes = p + 8 + (lane & 15);
+        shift = lane < 16 ? 0 : 4;
+    }
+    __device__ __forceinline__ float at(int g) {
+        const int ls = static_cast<int>(((lo >> (4 * g)) & 15u) | (((hi >> (2 * g)) & 3u) << 4)) - 32;
+        return d * static_cast<float>(ls) *
+               backend::lowbit::iq4nl_value(static_cast<uint8_t>((codes[16 * g] >> shift) & 15u));
+    }
+};
 
 /// Lanes added at distance 16, 8, 4, 2, 1; the sum is lane 0's.
 __device__ __forceinline__ float lane_sum(float a) {
@@ -118,69 +152,103 @@ __device__ __forceinline__ float lane_sum(float a) {
     return a;
 }
 
+/// out[j][o + m] = xt[j] . (row o + m of w) for the warp's M rows and J tokens.
+template <QuantFormat F, int J, int M>
+__device__ __forceinline__ void warp_dot(const uint8_t* w, int64_t row_bytes, int cols, int64_t o, int64_t out_rows,
+                                         const float* const (&xt)[J], float* const (&out)[J]) {
+    const int lane = threadIdx.x & 31;
+    const uint8_t* row[M];
+    float acc[M][J];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        row[m] = w + min(o + m, out_rows - 1) * row_bytes;
+#pragma unroll
+        for (int j = 0; j < J; ++j) acc[m][j] = 0.0f;
+    }
+    using L = Lane<F>;
+    for (int base = 0, blk = 0; base < cols; base += L::kSpan, blk += L::kBytes) {
+        L r[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) r[m].block(row[m] + blk, lane);
+#pragma unroll
+        for (int g = 0; g < L::kSpan / 32; ++g) {
+            const int k = base + 32 * g + lane;
+            if (L::kSpan == 32 && k >= cols) break;
+            float xk[J];
+#pragma unroll
+            for (int j = 0; j < J; ++j) xk[j] = xt[j][k];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float v = r[m].at(g);
+#pragma unroll
+                for (int j = 0; j < J; ++j) acc[m][j] = fmaf(v, xk[j], acc[m][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const float a = lane_sum(acc[m][j]);
+            if (lane == 0 && o + m < out_rows) out[j][o + m] = a;
+        }
+}
+
 template <QuantFormat F, int J>
 __global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64_t out_rows, const float* x,
                             float* out) {
-    const int lane = threadIdx.x & 31;
-    const int64_t o = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
+    constexpr int M = kRowsPerWarp<J>;
+    const int64_t o = (static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5)) * M;
     if (o >= out_rows) return;
-    const int64_t t0 = static_cast<int64_t>(blockIdx.y) * J;
-    const float* xt = x + t0 * cols;
-    float acc[J];
-#pragma unroll
-    for (int j = 0; j < J; ++j) acc[j] = 0.0f;
-    for_lane<F>(w + o * row_bytes, cols, lane, [&](int k, float v) {
-#pragma unroll
-        for (int j = 0; j < J; ++j) acc[j] = fmaf(v, xt[static_cast<int64_t>(j) * cols + k], acc[j]);
-    });
+    const float* xt[J];
+    float* ot[J];
 #pragma unroll
     for (int j = 0; j < J; ++j) {
-        const float a = lane_sum(acc[j]);
-        if (lane == 0) out[(t0 + j) * out_rows + o] = a;
+        const int64_t t = static_cast<int64_t>(blockIdx.y) * J + j;
+        xt[j] = x + t * cols;
+        ot[j] = out + t * out_rows;
     }
+    warp_dot<F, J, M>(w, row_bytes, cols, o, out_rows, xt, ot);
 }
 
 /// J neighbouring items share a blob.
 template <QuantFormat F, int J>
 __global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64_t row_bytes, int cols, int64_t out_rows,
                                   const float* x, bool by_row, float* out) {
-    const int lane = threadIdx.x & 31;
-    const int64_t o = static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
+    constexpr int M = kRowsPerWarp<J>;
+    const int64_t o = (static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5)) * M;
     if (o >= out_rows) return;
     const int64_t i = static_cast<int64_t>(blockIdx.y) * J;
     const float* xt[J];
-    float acc[J];
+    float* ot[J];
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         xt[j] = x + (by_row ? items[i + j].row : i + j) * cols;
-        acc[j] = 0.0f;
+        ot[j] = out + (i + j) * out_rows;
     }
-    for_lane<F>(items[i].blob + offset + o * row_bytes, cols, lane, [&](int k, float v) {
-#pragma unroll
-        for (int j = 0; j < J; ++j) acc[j] = fmaf(v, xt[j][k], acc[j]);
-    });
-#pragma unroll
-    for (int j = 0; j < J; ++j) {
-        const float a = lane_sum(acc[j]);
-        if (lane == 0) out[(i + j) * out_rows + o] = a;
-    }
+    warp_dot<F, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
+}
+
+template <int J>
+unsigned row_blocks(int64_t out_rows) {
+    constexpr int64_t n = kWarps * kRowsPerWarp<J>;
+    return static_cast<unsigned>((out_rows + n - 1) / n);
 }
 
 template <QuantFormat F>
 Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* out, int64_t rows, const char* what) {
-    const int64_t bx = (w.rows + kWarps - 1) / kWarps;
     constexpr int64_t kMaxY = 65535;
     const int cols = static_cast<int>(w.cols);
     int64_t t = 0;
     while (rows - t >= kGroup) {
         int64_t groups = (rows - t) / kGroup;
         if (groups > kMaxY) groups = kMaxY;
-        gemm_kernel<F, kGroup><<<dim3(static_cast<unsigned>(bx), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
+        gemm_kernel<F, kGroup><<<dim3(row_blocks<kGroup>(w.rows), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
             w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
         t += groups * kGroup;
     }
     if (t < rows)
-        gemm_kernel<F, 1><<<dim3(static_cast<unsigned>(bx), static_cast<unsigned>(rows - t)), kThreads, 0, s>>>(
+        gemm_kernel<F, 1><<<dim3(row_blocks<1>(w.rows), static_cast<unsigned>(rows - t)), kThreads, 0, s>>>(
             w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return {};
@@ -191,8 +259,7 @@ template <QuantFormat F, int J>
 void launch_runs(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t from, int64_t n, const float* x,
                  bool by_row, float* out) {
     if (n <= 0) return;
-    const unsigned bx = static_cast<unsigned>((m.rows + kWarps - 1) / kWarps);
-    gemm_items_kernel<F, J><<<dim3(bx, static_cast<unsigned>(n / J)), kThreads, 0, s>>>(
+    gemm_items_kernel<F, J><<<dim3(row_blocks<J>(m.rows), static_cast<unsigned>(n / J)), kThreads, 0, s>>>(
         items + from, m.offset, math::row_bytes(F, m.cols), static_cast<int>(m.cols), m.rows,
         by_row ? x : x + from * m.cols, by_row, out + from * m.rows);
 }
