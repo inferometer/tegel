@@ -83,6 +83,8 @@ backend::Result stub_routed_sum(backend::Device&, const RoutedSumArgs&) { return
 backend::Result stub_row_products(backend::Device&, const RowProductsArgs&) { return {}; }
 backend::Result stub_row_hc_open(backend::Device&, const RowHcOpenArgs*, int) { return {}; }
 backend::Result stub_row_gdn(backend::Device&, const GdnPlan&, const RowGdnArgs&) { return {}; }
+backend::Result stub_row_gdn_keep(backend::Device&, const RowGdnKeepArgs&) { return {}; }
+backend::Result stub_row_history_keep(backend::Device&, const RowHistoryKeepArgs&) { return {}; }
 
 Ops full_ops() {
     Ops o;
@@ -105,6 +107,8 @@ Ops full_ops() {
     o.row_products = &stub_row_products;
     o.row_hc_open = &stub_row_hc_open;
     o.row_gdn = &stub_row_gdn;
+    o.row_gdn_keep = &stub_row_gdn_keep;
+    o.row_history_keep = &stub_row_history_keep;
     return o;
 }
 

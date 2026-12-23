@@ -26,6 +26,7 @@
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
+#include "program/cli/tokens.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/plan.hpp"
@@ -325,6 +326,8 @@ public:
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
+    int window_rows() const override { return windows_ ? kRowTokens : 1; }
+    bool keep(int64_t position) override;
     bool logits(std::vector<float>& out, int rows) override;
     void set_history(const int32_t* tokens, int64_t n) override { history_tokens_.assign(tokens, tokens + n); }
     void running_state(core::RunningState& s) const override;
@@ -342,7 +345,6 @@ private:
         int qsa_slot = -1;
         int gdn_slot = -1;
         GdnPlan gdn;
-        float* gdn_state = nullptr;
 
         // QSA layer plans/buffers
         QsaIndexPlan qsa_idx_plan;
@@ -534,6 +536,22 @@ private:
     uint64_t scratch_bytes_ = 0;
     int32_t* d_page_table_ = nullptr;
     float* d_gdn_state_all_ = nullptr;
+
+    // A window of drafts writes the GDN states beside those before it and logs what the recurrence took, so that keep()
+    // can run it again over fewer tokens.  The indexer's open blocks and the PLE history are copied before the window.
+    bool windows_ = false;
+    bool window_open_ = false;           // the chunk under way is such a window
+    int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
+    float* d_gdn_state_before_ = nullptr;
+    float* d_gdn_log_ = nullptr;         // [GDN layer]{h, raw, alpha, beta}, each [kRowTokens] rows
+    float* d_index_before_ = nullptr;    // [QSA layer][idx_block][idx_key_dim]
+    float* d_index_raw_ = nullptr;       // [QSA layer][kRowTokens][idx_key_dim]
+    float* d_ple_before_ = nullptr;
+    int64_t gdn_log_floats() const { return 2 * kRowTokens * (gm_.ssm_conv_channels + gm_.ssm_v_heads); }
+    float* gdn_state(const LayerRuntime& L, float* all) const {
+        return all + static_cast<uint64_t>(L.gdn_slot) * (gdn_state_bytes_ / sizeof(float));
+    }
+    bool keep_rows(int kept);
     uint64_t gdn_state_bytes_ = 0;
 
     // QSA per-chunk buffers
@@ -619,6 +637,7 @@ private:
     bool run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt);
     bool run_layer(int li, int rows, bool prompt);
     bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt);
+    bool append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows);
     bool run_moe_layer(LayerRuntime& L, int rows, bool prompt);
 
     // A few tokens take few launches: a half's residual write waits for the launch that reads the stack next.
@@ -678,7 +697,7 @@ void OldGpuQwen4Runtime::cleanup() {
     d_head_mixed_ = d_router_logits_ = d_logits_ = d_cos_ = d_sin_ = nullptr;
     d_scratch_ = nullptr;
     d_page_table_ = nullptr;
-    d_gdn_state_all_ = nullptr;
+    d_gdn_state_all_ = d_gdn_state_before_ = d_gdn_log_ = d_index_before_ = d_index_raw_ = d_ple_before_ = nullptr;
     d_q_full_ = d_qcur_ = d_kcur_ = d_vcur_ = d_attn_ = d_attn_gated_ = d_q_idx_ = d_idx_raw_ = nullptr;
     d_ids_ = d_steps_ = d_pos_input_ = d_pos_k_ = d_pos_q_ = d_pos_idx_ = nullptr;
     h_R_ = h_emb_ = h_ple_emb_ = h_mixed_ = h_host_slots_ = h_route_w_ = h_router_logits_ = h_logits_ = nullptr;
@@ -1158,8 +1177,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 runtime; run without a drafter";
         return false;
     }
-    if (o_.spec > 0 || !o_.spec_oracle.empty()) {
-        err_ = "speculative decoding is not implemented in the old-GPU Qwen4 v1 runtime; use --spec 0";
+    if (o_.spec > 1 && o_.spec_oracle.empty()) {
+        err_ = "the old-GPU Qwen4 runtime has no drafter; use --spec 0";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -1213,7 +1232,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         ext_.hc_read == nullptr || ext_.hc_write == nullptr || ext_.gdn_step == nullptr || ext_.gdn_chunk == nullptr ||
         ext_.qsa_index_append == nullptr || ext_.qsa_select == nullptr || ext_.qsa_decode_attn == nullptr ||
         ext_.qsa_prompt_attn == nullptr || ext_.shared_expert_gated == nullptr || ext_.row_products == nullptr ||
-        ext_.row_hc_open == nullptr || ext_.row_gdn == nullptr) {
+        ext_.row_hc_open == nullptr || ext_.row_gdn == nullptr || ext_.row_gdn_keep == nullptr ||
+        ext_.row_history_keep == nullptr) {
         err_ = "qwen4exp backend extension is missing a required op";
         return false;
     }
@@ -1591,10 +1611,18 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             err_ = std::string("cudaMemset GDN states failed: ") + cuda_text(cudaGetLastError());
             return false;
         }
-        for (LayerRuntime& L : layers_) {
-            if (L.gdn_slot >= 0)
-                L.gdn_state = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_gdn_state_all_) +
-                                                       static_cast<uint64_t>(L.gdn_slot) * gdn_state_bytes_);
+    }
+    if (windows_) {
+        const size_t index = static_cast<size_t>(n_qsa_ * gm_.idx_key_dim);
+        if (n_gdn_ > 0) {
+            d_gdn_state_before_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states before a window");
+            d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
+            if (d_gdn_state_before_ == nullptr || d_gdn_log_ == nullptr) return false;
+        }
+        if (n_qsa_ > 0) {
+            d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state before a window");
+            d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
+            if (d_index_before_ == nullptr || d_index_raw_ == nullptr) return false;
         }
     }
 
@@ -1738,6 +1766,10 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         if (!d_ple_emb_) return false;
         ple_hist_dev_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history");
         if (!ple_hist_dev_) return false;
+        if (windows_) {
+            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history before a window");
+            if (!d_ple_before_) return false;
+        }
         if (cudaMemsetAsync(ple_hist_dev_, 0, D * static_cast<size_t>(ple_history_rows_) * sizeof(float), stream_) !=
             cudaSuccess) {
             err_ = std::string("cudaMemset PLE history failed: ") + cuda_text(cudaGetLastError());
@@ -2091,12 +2123,15 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     }
     if (!mark(kStageHost)) return false;
     const bool few = rows <= kRowTokens;
+    window_open_ = windows_ && !prompt && few && rows > 1;
+    window_ = window_open_ ? rows : 0;
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     for (int64_t l = lo_; l < hi_; ++l) {
         const int li = static_cast<int>(l);
         if (!(few ? run_row_layer(li, rows, prompt) : run_layer(li, rows, prompt))) return false;
     }
     if (few && !row_open(d_R_, nullptr, rows)) return false;
+    if (window_open_) std::swap(d_gdn_state_all_, d_gdn_state_before_);
     if (!sync_stream("chunk end")) return false;
     if (tier_.valid()) {
         heat_.advance(rows);
@@ -2203,7 +2238,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             backend_ext::GdnArgs ga;
             ga.x = d_mixed_ + r0 * N;
             ga.out = d_block_out_ + r0 * N;
-            ga.state = L.gdn_state;
+            ga.state = gdn_state(L, d_gdn_state_all_);
             ga.rows = n;
             ga.scratch = scratch;
             ga.stream = stream;
@@ -2217,6 +2252,20 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
 
     if (!run_moe_layer(L, rows, prompt)) return false;
     return hc_write(d_hc_inject2_, 0, rows, "hc_write ffn");
+}
+
+/// The indexer keys of `rows` rows of the chunk from r0 on.
+bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows) {
+    backend_ext::QsaIndexArgs ia;
+    ia.raw_k = raw;
+    ia.pos_dev = d_pos_input_ + r0;
+    ia.pos_base = 0;
+    ia.cos_tab = d_cos_;
+    ia.sin_tab = d_sin_;
+    ia.buffers = L.qsa_ib;
+    ia.rows = rows;
+    ia.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    return check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append");
 }
 
 bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt) {
@@ -2237,9 +2286,17 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         return check_result(ext_.linear(device_, plan, la), what);
     };
     const float* x = d_mixed_ + r0 * gm_.n_embd;
+    float* idx_raw = d_idx_raw_;
+    if (window_open_) {
+        const int64_t keys = L.qsa_slot * gm_.idx_key_dim;
+        idx_raw = d_index_raw_ + keys * kRowTokens;
+        if (!copy_dev_to_dev_async(d_index_before_ + keys * gm_.idx_block, L.qsa_ib.tail,
+                                   static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float), "indexer state"))
+            return false;
+    }
     if (rows <= kRowTokens) {
         if (!row_products({product(L.qsa_q_plan.weight, x, d_q_full_, rows), product(L.qsa_k_plan.weight, x, d_kcur_, rows),
-                           product(L.qsa_v_plan.weight, x, d_vcur_, rows), product(L.qsa_idx_k_plan.weight, x, d_idx_raw_, rows),
+                           product(L.qsa_v_plan.weight, x, d_vcur_, rows), product(L.qsa_idx_k_plan.weight, x, idx_raw, rows),
                            product(L.qsa_idx_q_plan.weight, x, d_q_idx_, rows)},
                           "qsa inputs"))
             return false;
@@ -2295,18 +2352,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         return false;
 
     // indexer key append/pooling
-    {
-        backend_ext::QsaIndexArgs ia;
-        ia.raw_k = d_idx_raw_;
-        ia.pos_dev = d_pos_input_ + r0;
-        ia.pos_base = 0;
-        ia.cos_tab = d_cos_;
-        ia.sin_tab = d_sin_;
-        ia.buffers = L.qsa_ib;
-        ia.rows = rows;
-        ia.stream = stream;
-        if (!check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append")) return false;
-    }
+    if (!append_index(L, idx_raw, r0, rows)) return false;
     // block selection
     {
         backend_ext::QsaSelectArgs sa;
@@ -2411,6 +2457,9 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     if (has_ple_ && li == gm_.ple_layer) {
         if (!row_open(d_R_, nullptr, rows)) return false;
+        if (window_open_ && !copy_dev_to_dev_async(d_ple_before_, ple_hist_dev_,
+                                                   static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float), "PLE history"))
+            return false;
         backend_ext::PleArgs pa;
         pa.emb = d_ple_emb_;
         pa.R = d_R_;
@@ -2426,18 +2475,29 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     } else {
         const GdnPlan& g = L.gdn;
         const int64_t V = gm_.ssm_value_dim, HV = gm_.ssm_v_heads, S = gm_.ssm_state_size;
-        float* h = reinterpret_cast<float*>(d_scratch_);
-        float* z = h + rows * gm_.ssm_conv_channels;
-        float* y = z + rows * V;
-        float* alpha = y + rows * V;
+        const int64_t C = gm_.ssm_conv_channels;
+        float* y = reinterpret_cast<float*>(d_scratch_);
+        float* z = y + rows * V;
+        float* h = z + rows * V;   // then alpha and beta; a window logs them
+        float* alpha = h + rows * C;
         float* beta = alpha + rows * HV;
+        float *state = gdn_state(L, d_gdn_state_all_), *state_out = nullptr, *raw = nullptr;
+        if (window_open_) {
+            h = d_gdn_log_ + L.gdn_slot * gdn_log_floats();
+            raw = h + kRowTokens * C;
+            alpha = raw + kRowTokens * C;
+            beta = alpha + kRowTokens * HV;
+            state_out = gdn_state(L, d_gdn_state_before_);
+        }
         backend_ext::RowProduct in = product(g.qkv, d_mixed_, h, rows, backend_ext::RowPost::GdnConv);
         in.aux = static_cast<const float*>(g.conv.data);
-        in.state = L.gdn_state + S * HV * S;
+        in.state = state + S * HV * S;
+        in.state_out = state_out != nullptr ? state_out + S * HV * S : nullptr;
+        in.raw = raw;
         if (!row_products({in, product(g.gate, d_mixed_, z, rows), product(g.alpha, d_mixed_, alpha, rows),
                            product(g.beta, d_mixed_, beta, rows)},
                           "gdn inputs") ||
-            !check_result(ext_.row_gdn(device_, g, {h, z, alpha, beta, L.gdn_state, y, stream, rows}), "row_gdn") ||
+            !check_result(ext_.row_gdn(device_, g, {h, z, alpha, beta, state, y, stream, rows, state_out}), "row_gdn") ||
             !row_products({product(g.out, y, d_block_out_, rows)}, "gdn output") || !mark(kStageGdn))
             return false;
     }
@@ -2899,6 +2959,65 @@ bool OldGpuQwen4Runtime::compute_logits(int rows, int last, std::vector<float>& 
     return mark(kStageHead);
 }
 
+bool OldGpuQwen4Runtime::keep(int64_t position) {
+    if (position == position_) return true;
+    const int64_t kept = window_ - (position_ - position);
+    if (position > position_ || kept < 1) {
+        err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(position_);
+        return false;
+    }
+    if (!keep_rows(static_cast<int>(kept))) return false;
+    if (next_ != nullptr) {
+        const core::OnDevice on(next_->dev_index_);
+        if (!next_->keep_rows(static_cast<int>(kept))) {
+            err_ = next_->err_;
+            return false;
+        }
+    }
+    position_ = position;
+    return true;
+}
+
+/// This card's recurrent state after the first `kept` tokens of the last window.
+bool OldGpuQwen4Runtime::keep_rows(int kept) {
+    const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    if (n_gdn_ > 0) {
+        std::vector<const GdnPlan*> plans;
+        for (const LayerRuntime& L : layers_)
+            if (L.gdn_slot >= 0) plans.push_back(&L.gdn);
+        const int64_t C = kRowTokens * gm_.ssm_conv_channels, HV = kRowTokens * gm_.ssm_v_heads;
+        backend_ext::RowGdnKeepArgs a;
+        a.plans = plans.data();
+        a.layers = static_cast<int>(plans.size());
+        a.before = d_gdn_state_before_;
+        a.state = d_gdn_state_all_;
+        a.state_stride = static_cast<int64_t>(gdn_state_bytes_ / sizeof(float));
+        a.h = d_gdn_log_;
+        a.raw = a.h + C;
+        a.alpha = a.raw + C;
+        a.beta = a.alpha + HV;
+        a.log_stride = gdn_log_floats();
+        a.kept = kept;
+        a.stream = stream;
+        if (!check_result(ext_.row_gdn_keep(device_, a), "row_gdn_keep")) return false;
+    }
+    for (LayerRuntime& L : layers_) {
+        if (!L.is_qsa) continue;
+        const int64_t keys = L.qsa_slot * gm_.idx_key_dim;
+        if (!copy_dev_to_dev_async(L.qsa_ib.tail, d_index_before_ + keys * gm_.idx_block,
+                                   static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float), "indexer state") ||
+            !append_index(L, d_index_raw_ + keys * kRowTokens, 0, kept))
+            return false;
+    }
+    if (has_ple_) {
+        const backend_ext::RowHistoryKeepArgs a{d_ple_before_, ple_hist_dev_, static_cast<int>(gm_.hc * gm_.n_embd),
+                                                static_cast<int>(ple_history_rows_), window_, kept, stream};
+        if (!check_result(ext_.row_history_keep(device_, a), "row_history_keep")) return false;
+    }
+    window_ = 0;
+    return true;
+}
+
 /// The recurrent state in device memory. The K/V cells and the indexer's complete blocks go by position, so they stay valid
 /// below any position the state is taken back to.
 void OldGpuQwen4Runtime::running_state(core::RunningState& s) const {
@@ -3043,6 +3162,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         return code;
     };
     if (!validate_request()) return fail(2, err_);
+    windows_ = o_.spec > 1;
+    if (next != nullptr) next->windows_ = windows_;
     if (!start()) return fail(1, err_);
     if (next != nullptr) {
         if (!next->start()) return fail(1, next->err_);
@@ -3082,10 +3203,12 @@ int OldGpuQwen4Runtime::generate() {
         }
         diag_logits = diag_guard.f;
     }
+    std::vector<int64_t> oracle;
+    if (const auto code = program::cli::load_spec_oracle(o_.spec_oracle, oracle)) return *code;
     std::vector<float> logits;
-    auto write_diag_logits = [&]() -> bool {
+    auto write_diag_logits = [&](int row) -> bool {
         if (diag_logits == nullptr) return true;
-        if (std::fwrite(logits.data(), sizeof(float), static_cast<size_t>(n_vocab_), diag_logits) !=
+        if (std::fwrite(logits.data() + row * n_vocab_, sizeof(float), static_cast<size_t>(n_vocab_), diag_logits) !=
             static_cast<size_t>(n_vocab_)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: writing --diag-logits failed");
             return false;
@@ -3108,7 +3231,7 @@ int OldGpuQwen4Runtime::generate() {
             }
         }
     }
-    if (!write_diag_logits()) return 1;
+    if (!write_diag_logits(0)) return 1;
     const auto t_prompt = std::chrono::steady_clock::now();
     report_stages("prompt", n_prompt);
     if (next_ != nullptr) next_->report_stages("prompt, second card", n_prompt);
@@ -3121,16 +3244,17 @@ int OldGpuQwen4Runtime::generate() {
     sampling.top_k = o_.top_k;
     sampling.top_p = o_.top_p;
     sampling.seed = o_.seed;
-    const auto sample = [&](int32_t& token) {
+    const auto sample = [&](int row, int32_t& token) {
         sampling.counter = produced.size();
-        return sample_host(logits.data(), static_cast<int>(n_vocab_), sampling, {}, token, err_);
+        return sample_host(logits.data() + row * n_vocab_, static_cast<int>(n_vocab_), sampling, {}, token, err_);
     };
     int32_t next = -1;
-    if (!sample(next)) {
+    if (!sample(0, next)) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
         return 1;
     }
     produced.push_back(next);
+    int64_t windows = 0, drafts = 0, drafts_kept = 0;
     bool stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
 
     while (!stop && static_cast<int64_t>(produced.size()) < o_.max_new) {
@@ -3140,23 +3264,42 @@ int OldGpuQwen4Runtime::generate() {
                                static_cast<long long>(pos));
             return 2;
         }
-        const int32_t tok = static_cast<int32_t>(produced.back());
-        if (!feed(&tok, 1, false)) {
+        // the last token, then drafts of those after it
+        int32_t window[kRowTokens] = {static_cast<int32_t>(produced.back())};
+        const int most = static_cast<int>(std::min<int64_t>({std::max(1, std::min(o_.spec, window_rows())), o_.max_context - pos,
+                                                             o_.max_new - static_cast<int64_t>(produced.size())}));
+        int rows = 1;
+        for (; rows < most && produced.size() - 1 + static_cast<size_t>(rows) < oracle.size(); ++rows) {
+            window[rows] = static_cast<int32_t>(oracle[produced.size() - 1 + static_cast<size_t>(rows)]);
+            ++drafts;
+            if (o_.spec_corrupt > 0 && drafts % o_.spec_corrupt == 0) window[rows] = static_cast<int32_t>((window[rows] + 1) % n_vocab_);
+        }
+        if (!feed(window, rows, false)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: decode at %lld: %s",
                                static_cast<long long>(pos), err_.c_str());
             return 1;
         }
-        if (!this->logits(logits, 1)) {
+        if (!this->logits(logits, rows)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: head: %s", err_.c_str());
             return 1;
         }
-        if (!write_diag_logits()) return 1;
-        if (!sample(next)) {
-            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
+        int kept = 0;
+        do {
+            if (!write_diag_logits(kept)) return 1;
+            if (!sample(kept, next)) {
+                basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());
+                return 1;
+            }
+            produced.push_back(next);
+            stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
+            ++kept;
+        } while (!stop && kept < rows && window[kept] == next);
+        if (!keep(pos + kept)) {
+            basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: dropping drafts: %s", err_.c_str());
             return 1;
         }
-        produced.push_back(next);
-        stop = o_.stop_eos && std::find(o_.eos_ids.begin(), o_.eos_ids.end(), static_cast<int64_t>(next)) != o_.eos_ids.end();
+        ++windows;
+        drafts_kept += kept - 1;
     }
     const auto t_end = std::chrono::steady_clock::now();
     report_stages("decode", static_cast<int64_t>(produced.size()) - 1);
@@ -3164,6 +3307,9 @@ int OldGpuQwen4Runtime::generate() {
     const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
     const auto ran = expert_counts();
+    if (windows_)
+        basalt::log::info("basalt generate", "drafts: %lld windows, %lld of %lld drafts kept", static_cast<long long>(windows),
+                          static_cast<long long>(drafts_kept), static_cast<long long>(drafts));
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, decode_ms, prefill_ms, ttft_ms);
     basalt::log::info("basalt generate",
                       "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "

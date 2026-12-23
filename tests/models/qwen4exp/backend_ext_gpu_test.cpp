@@ -1049,6 +1049,60 @@ void test_row_gdn() {
     free_all();
 }
 
+/// A window cut short leaves what the kept tokens alone would have.
+void test_row_keep() {
+    const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4, M = ext::kRowTokens, L = 3;
+    const auto qkv = mat(QuantFormat::Q5_K, C, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
+    const int64_t SB = S * V + C * (K - 1), LOG = 2 * M * (C + HV);
+    std::vector<ext::GdnPlan> plans(L);
+    std::vector<const ext::GdnPlan*> at;
+    for (ext::GdnPlan& p : plans) {
+        p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(std::vector<float>(HV, -0.05f));
+        p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = K, p.eps = 1e-6f;
+        at.push_back(&p);
+    }
+    const float *x = dev(randn(static_cast<size_t>(M * N))), *z = dev(randn(static_cast<size_t>(M * V)));
+    float *before = dev(randn(static_cast<size_t>(L * SB), 0.1f)), *after = dev_zero<float>(static_cast<size_t>(L * SB)),
+          *log = dev(randn(static_cast<size_t>(L * LOG))), *y = dev_zero<float>(static_cast<size_t>(M * V));
+    // T tokens of layer l, into the log and `to`
+    const auto window = [&](int l, int T, float* to) {
+        float *h = log + l * LOG, *raw = h + M * C, *alpha = raw + M * C, *beta = alpha + M * HV, *from = before + l * SB;
+        auto in = product(*qkv, x, h, T, ext::RowPost::GdnConv);
+        in.aux = static_cast<const float*>(conv->d.data), in.state = from + S * V, in.state_out = to + S * V, in.raw = raw;
+        products({in});
+        run(ops->row_gdn(*device, plans[static_cast<size_t>(l)], {h, z, alpha, beta, from, y, bstream(), T, to}), "row_gdn");
+    };
+    for (int T = 2; T <= M; ++T)
+        for (int kept = 1; kept < T; ++kept) {
+            std::vector<float> want;
+            for (int l = 0; l < L; ++l) {
+                window(l, kept, after + l * SB);
+                const std::vector<float> one = fetch(after + l * SB, static_cast<size_t>(SB));
+                want.insert(want.end(), one.begin(), one.end());
+                window(l, T, after + l * SB);
+            }
+            ext::RowGdnKeepArgs a;
+            a.plans = at.data(), a.layers = L, a.before = before, a.state = after, a.state_stride = SB, a.h = log, a.raw = log + M * C;
+            a.alpha = a.raw + M * C, a.beta = a.alpha + M * HV, a.log_stride = LOG, a.kept = kept, a.stream = bstream();
+            run(ops->row_gdn_keep(*device, a), "row_gdn_keep");
+            bits("row gdn keep " + std::to_string(kept) + " of" + tokens_name(T), fetch(after, want.size()), want);
+        }
+    const int D = 700, H = 9;
+    const std::vector<float> all = randn(static_cast<size_t>(D * (H + M)));
+    const auto last = [&](int n) {   // the history after n tokens
+        std::vector<float> v;
+        for (int c = 0; c < D; ++c)
+            for (int i = 0; i < H; ++i) v.push_back(all[static_cast<size_t>(c * (H + M) + n + i)]);
+        return v;
+    };
+    for (int kept = 0; kept <= M; ++kept) {
+        float* history = dev(last(M));
+        run(ops->row_history_keep(*device, {dev(last(0)), history, D, H, M, kept, bstream()}), "row_history_keep");
+        bits("row history keep " + std::to_string(kept), fetch(history, static_cast<size_t>(D * H)), last(kept));
+    }
+    free_all();
+}
+
 /// Experts, shared expert, routed sum and write.  Every expert serves a different set of the tokens.
 void test_row_moe() {
     const int N = 2048, F = 512, hc = 4, K = 8;
@@ -1225,6 +1279,7 @@ int main(int argc, char** argv) {
     test_row_products();
     test_row_hc();
     test_row_gdn();
+    test_row_keep();
     test_row_moe();
     bench_row_tokens();
     bench_linear();

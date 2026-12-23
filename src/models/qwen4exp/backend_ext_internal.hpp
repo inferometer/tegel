@@ -21,5 +21,7 @@ backend::Result qsa_prompt_attn_op(backend::Device& device, const QsaAttnPlan& p
 backend::Result row_products_op(backend::Device& device, const RowProductsArgs& args);
 backend::Result row_hc_open_op(backend::Device& device, const RowHcOpenArgs* tokens, int count);
 backend::Result row_gdn_op(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args);
+backend::Result row_gdn_keep_op(backend::Device& device, const RowGdnKeepArgs& args);
+backend::Result row_history_keep_op(backend::Device& device, const RowHistoryKeepArgs& args);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

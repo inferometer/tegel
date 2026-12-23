@@ -121,6 +121,25 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     product_dot(p, x, live ? r : 0, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
+    if (p.post == RowPost::GdnConv) {
+        if (!lead) return;
+        const float* w = p.aux + r * kConvTaps;
+        const float* h = p.state + r * (kConvTaps - 1);
+        float h0 = h[0], h1 = h[1], h2 = h[2];
+#pragma unroll
+        for (int k = 0; k < V; ++k) {
+            float sum = fmaf(h0, w[0], 0.0f);
+            sum = fmaf(h1, w[1], sum);
+            sum = fmaf(h2, w[2], sum);
+            sum = fmaf(s[k], w[3], sum);
+            h0 = h1, h1 = h2, h2 = s[k];
+            p.out[k * p.out_stride + r] = math::silu(sum);
+            if (p.raw != nullptr) p.raw[k * p.out_stride + r] = s[k];
+        }
+        float* to = (p.state_out != nullptr ? p.state_out : p.state) + r * (kConvTaps - 1);
+        to[0] = h0, to[1] = h1, to[2] = h2;
+        return;
+    }
 #pragma unroll
     for (int k = 0; k < V; ++k) {
         float* out = p.out + k * p.out_stride;
@@ -130,19 +149,6 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
                 break;
             case RowPost::ScaledSilu:
                 if (lead) out[r] = math::silu(s[k] * p.scale);
-                break;
-            case RowPost::GdnConv:
-                if (lead) {
-                    const float* w = p.aux + r * kConvTaps;
-                    float* h = p.state + r * (kConvTaps - 1);
-                    const float h0 = h[0], h1 = h[1], h2 = h[2];
-                    float sum = fmaf(h0, w[0], 0.0f);
-                    sum = fmaf(h1, w[1], sum);
-                    sum = fmaf(h2, w[2], sum);
-                    sum = fmaf(s[k], w[3], sum);
-                    h[0] = h1, h[1] = h2, h[2] = s[k];
-                    out[r] = math::silu(sum);
-                }
                 break;
             case RowPost::ExpertPair: {
                 const float up = __shfl_down_sync(0xFFFFFFFFu, s[k], row::kRowThreads);
@@ -269,11 +275,40 @@ __device__ __forceinline__ float head_square_sum(const float* v) {
     return __shfl_sync(0xFFFFFFFFu, part, 0);
 }
 
-/// One block per value head, one thread per state column.  The column stays in registers from the first token to the last.
+/// One token's update of a state column, which is all of a thread's: S registers.  s_k and with Out s_q get the head norms
+/// of k and q.  Returns the column's product with q.
+template <int S, bool Out>
+__device__ __forceinline__ float advance_column(float (&st)[S], const float* h, int HK, int hh, float alpha, float beta, float dt_bias,
+                                                float ssm_a, float eps, float* s_q, float* s_k) {
+    const int kh = hh % HK, j = threadIdx.x;
+    if constexpr (Out) {
+        const float* hq = h + static_cast<int64_t>(kh) * S;
+        s_q[j] = hq[j] * math::rsqrt_f32(head_square_sum<S>(hq) + eps);
+    }
+    const float* hk = h + static_cast<int64_t>(HK + kh) * S;
+    s_k[j] = hk[j] * math::rsqrt_f32(head_square_sum<S>(hk) + eps);
+    __syncthreads();
+    const float v = h[static_cast<int64_t>(2 * HK + hh) * S + j];
+    const float gate = math::softplus(alpha + dt_bias) * ssm_a;
+    const float decay = math::exp_f32(gate);
+    float sk = 0.0f;
+#pragma unroll
+    for (int r = 0; r < S; ++r) sk = fmaf(st[r], s_k[r], sk);
+    const float delta = (v - decay * sk) * math::sigmoid(beta);
+    float osum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < S; ++r) {
+        st[r] = fmaf(decay, st[r], s_k[r] * delta);
+        if constexpr (Out) osum = fmaf(st[r], s_q[r], osum);
+    }
+    return osum;
+}
+
+/// One block per value head, one thread per state column.
 template <int S>
 __global__ void row_gdn_kernel(RowGdnKernelArgs k) {
     __shared__ float s_q[S], s_k[S], s_y[S];
-    const int hh = blockIdx.x, kh = hh % k.HK, j = threadIdx.x;
+    const int hh = blockIdx.x, j = threadIdx.x;
     const RowGdnArgs& a = k.a;
     const int64_t C = static_cast<int64_t>(2 * k.HK + k.HV) * S, V = static_cast<int64_t>(k.HV) * S;
     const int64_t at = static_cast<int64_t>(hh) * S + j;
@@ -281,27 +316,8 @@ __global__ void row_gdn_kernel(RowGdnKernelArgs k) {
 #pragma unroll
     for (int r = 0; r < S; ++r) st[r] = a.state[r * V + at];
     for (int t = 0; t < a.tokens; ++t) {
-        const float* h = a.h + t * C;
-        const float* hq = h + static_cast<int64_t>(kh) * S;
-        const float* hk = h + static_cast<int64_t>(k.HK + kh) * S;
-        const float iq = math::rsqrt_f32(head_square_sum<S>(hq) + k.eps), ik = math::rsqrt_f32(head_square_sum<S>(hk) + k.eps);
-        s_q[j] = hq[j] * iq;
-        s_k[j] = hk[j] * ik;
-        __syncthreads();
-        const float v = h[static_cast<int64_t>(2 * k.HK) * S + at];
-        const float gate = math::softplus(a.alpha[t * k.HV + hh] + k.dt_bias[hh]) * k.ssm_a[hh];
-        const float decay = math::exp_f32(gate);
-        const float be = math::sigmoid(a.beta[t * k.HV + hh]);
-        float sk = 0.0f;
-#pragma unroll
-        for (int r = 0; r < S; ++r) sk = fmaf(st[r], s_k[r], sk);
-        const float delta = (v - decay * sk) * be;
-        float osum = 0.0f;
-#pragma unroll
-        for (int r = 0; r < S; ++r) {
-            st[r] = fmaf(decay, st[r], s_k[r] * delta);
-            osum = fmaf(st[r], s_q[r], osum);
-        }
+        const float osum = advance_column<S, true>(st, a.h + t * C, k.HK, hh, a.alpha[t * k.HV + hh], a.beta[t * k.HV + hh],
+                                                   k.dt_bias[hh], k.ssm_a[hh], k.eps, s_q, s_k);
         s_y[j] = osum * math::rsqrt_f32(k.state_size);
         __syncthreads();
         const float scale = math::rsqrt_f32(head_square_sum<S>(s_y) / static_cast<float>(S) + k.eps);
@@ -309,8 +325,62 @@ __global__ void row_gdn_kernel(RowGdnKernelArgs k) {
         a.y[t * V + at] = ((s_y[j] * scale) * k.norm_w[j]) * (k.gate_silu ? math::silu(z) : math::sigmoid(z));
         __syncthreads();
     }
+    float* to = a.state_out != nullptr ? a.state_out : a.state;
 #pragma unroll
-    for (int r = 0; r < S; ++r) a.state[r * V + at] = st[r];
+    for (int r = 0; r < S; ++r) to[r * V + at] = st[r];
+}
+
+// ---- windows cut short ------------------------------------------------------------------------------------------
+
+struct GdnKeepKernelArgs {
+    RowGdnKeepArgs a;
+    const float* dt_bias[kKeepLayers];
+    const float* ssm_a[kKeepLayers];
+    int HK, HV;
+    float eps;
+};
+
+/// One block per value head and layer.
+template <int S>
+__global__ void row_gdn_keep_kernel(GdnKeepKernelArgs k) {
+    __shared__ float s_k[S];
+    const RowGdnKeepArgs& a = k.a;
+    const int hh = blockIdx.x, l = blockIdx.y;
+    const int64_t C = static_cast<int64_t>(2 * k.HK + k.HV) * S, V = static_cast<int64_t>(k.HV) * S;
+    const int64_t at = static_cast<int64_t>(hh) * S + threadIdx.x, log = l * a.log_stride;
+    const float* from = a.before + l * a.state_stride;
+    float* to = a.state + l * a.state_stride;
+    float st[S];
+#pragma unroll
+    for (int r = 0; r < S; ++r) st[r] = from[r * V + at];
+    for (int t = 0; t < a.kept; ++t) {
+        advance_column<S, false>(st, a.h + log + t * C, k.HK, hh, a.alpha[log + t * k.HV + hh], a.beta[log + t * k.HV + hh],
+                                 k.dt_bias[l][hh], k.ssm_a[l][hh], k.eps, nullptr, s_k);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < S; ++r) to[r * V + at] = st[r];
+    constexpr int H = kConvTaps - 1;
+    for (int64_t c = at; c < C; c += V)   // the convolution's channels, shared out over the blocks
+        for (int i = 0; i < H; ++i) {
+            const int n = a.kept + i;
+            to[S * V + c * H + i] = n < H ? from[S * V + c * H + n] : a.raw[log + (n - H) * C + c];
+        }
+}
+
+constexpr int kHistoryDepth = 16;
+
+__global__ void row_history_keep_kernel(RowHistoryKeepArgs a) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= a.channels) return;
+    const float* before = a.before + static_cast<int64_t>(c) * a.depth;
+    float* history = a.history + static_cast<int64_t>(c) * a.depth;
+    float v[kHistoryDepth];
+    for (int i = 0; i < a.depth; ++i) {
+        const int n = a.kept + i;
+        v[i] = n < a.depth ? before[n] : history[n - a.tokens];
+    }
+    for (int i = 0; i < a.depth; ++i) history[i] = v[i];
 }
 
 Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
@@ -392,6 +462,32 @@ Result row_gdn_op(backend::Device&, const GdnPlan& plan, const RowGdnArgs& args)
                               plan.eps, plan.gate_silu};
     row_gdn_kernel<128><<<static_cast<unsigned>(plan.v_heads), 128, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
     return launch_check("row_gdn");
+}
+
+Result row_gdn_keep_op(backend::Device&, const RowGdnKeepArgs& args) {
+    if (args.plans == nullptr || args.before == nullptr || args.state == nullptr || args.before == args.state || args.h == nullptr ||
+        args.raw == nullptr || args.alpha == nullptr || args.beta == nullptr)
+        return err("row_gdn_keep: invalid argument");
+    if (args.layers < 1 || args.layers > kKeepLayers || args.kept < 1 || args.kept > kRowTokens)
+        return err("row_gdn_keep: invalid counts");
+    const GdnPlan& p = *args.plans[0];
+    if (p.state_size != 128 || p.conv_kernel != kConvTaps) return refused("row_gdn_keep: unsupported shape");
+    GdnKeepKernelArgs ka;
+    ka.a = args;
+    ka.HK = p.k_heads, ka.HV = p.v_heads, ka.eps = p.eps;
+    for (int l = 0; l < args.layers; ++l) ka.dt_bias[l] = args.plans[l]->dt_bias, ka.ssm_a[l] = args.plans[l]->ssm_a;
+    const dim3 grid(static_cast<unsigned>(p.v_heads), static_cast<unsigned>(args.layers));
+    row_gdn_keep_kernel<128><<<grid, 128, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    return launch_check("row_gdn_keep");
+}
+
+Result row_history_keep_op(backend::Device&, const RowHistoryKeepArgs& args) {
+    if (args.before == nullptr || args.history == nullptr || args.channels <= 0 || args.depth > kHistoryDepth ||
+        args.tokens > args.depth || args.kept < 0 || args.kept > args.tokens)
+        return err("row_history_keep: invalid argument");
+    const unsigned blocks = static_cast<unsigned>((args.channels + 255) / 256);
+    row_history_keep_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args);
+    return launch_check("row_history_keep");
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

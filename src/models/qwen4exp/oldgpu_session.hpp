@@ -37,6 +37,10 @@ public:
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
     virtual bool settle() = 0;
+    /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
+    virtual int window_rows() const = 0;
+    /// Drops the tokens from `position` on, all of them of the last window but not its first.
+    virtual bool keep(int64_t position) = 0;
     /// The logits after each of the last `rows` tokens fed.
     virtual bool logits(std::vector<float>& out, int rows) = 0;
     /// The tokens below a position the state is about to be restored at.

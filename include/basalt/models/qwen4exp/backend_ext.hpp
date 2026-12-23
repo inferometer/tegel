@@ -91,6 +91,8 @@ enum class OpBit : uint32_t {
     RowProducts = 1u << 16,
     RowHcOpen = 1u << 17,
     RowGdn = 1u << 18,
+    RowGdnKeep = 1u << 19,
+    RowHistoryKeep = 1u << 20,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -101,7 +103,8 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
-    op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn);
+    op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
+    op_bit(OpBit::RowHistoryKeep);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -754,6 +757,8 @@ struct RowProduct {
     float scale = 1.0f;
     const float* aux = nullptr;
     float* state = nullptr;
+    float* state_out = nullptr;   ///< GdnConv: where the advanced history goes (null: in place)
+    float* raw = nullptr;         ///< GdnConv: also s, laid out as out (optional)
     int tokens = 1;
     int x_stride = 0;    ///< in floats, like the others; a multiple of 4
     int out_stride = 0;
@@ -762,7 +767,7 @@ struct RowProduct {
 };
 
 /// Up to kRowProducts independent products in one launch: none may read what another writes.
-inline constexpr int kRowProducts = 36;
+inline constexpr int kRowProducts = 33;
 struct RowProductsArgs {
     const RowProduct* products = nullptr;   ///< host
     int count = 0;
@@ -802,6 +807,37 @@ struct RowGdnArgs {
     float* y = nullptr;             ///< [tokens][v_heads * state_size]
     backend::Stream stream;
     int tokens = 1;
+    float* state_out = nullptr;     ///< where the advanced state goes (null: in place); not the convolution's history
+};
+
+/// Takes the GDN layers of a card back to the first `kept` tokens of a window that ran with state_out: the state and the
+/// history they leave, from the state before the window and the window's log.  Layer l of `layers` is at l * state_stride
+/// and l * log_stride (floats) from the pointers.
+inline constexpr int kKeepLayers = 64;
+struct RowGdnKeepArgs {
+    const GdnPlan* const* plans = nullptr;   ///< host [layers], of one shape
+    int layers = 0;
+    const float* before = nullptr;   ///< GdnArgs::state before the window
+    float* state = nullptr;          ///< the same after it, out
+    int64_t state_stride = 0;
+    const float* h = nullptr;        ///< the window's RowGdnArgs::h, alpha and beta, and RowProduct::raw
+    const float* raw = nullptr;
+    const float* alpha = nullptr;
+    const float* beta = nullptr;
+    int64_t log_stride = 0;
+    int kept = 0;                    ///< 1..kRowTokens
+    backend::Stream stream;
+};
+
+/// The same for a history of `depth` >= `tokens` values a channel, newest last: the window appended `tokens`, `kept` stay.
+struct RowHistoryKeepArgs {
+    const float* before = nullptr;   ///< [channels][depth] before the window
+    float* history = nullptr;        ///< [channels][depth] after it, in/out
+    int channels = 0;
+    int depth = 0;
+    int tokens = 0;
+    int kept = 0;
+    backend::Stream stream;
 };
 
 /// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
@@ -846,6 +882,8 @@ struct Ops {
     backend::Result (*row_products)(backend::Device& device, const RowProductsArgs& args) = nullptr;
     backend::Result (*row_hc_open)(backend::Device& device, const RowHcOpenArgs* tokens, int count) = nullptr;
     backend::Result (*row_gdn)(backend::Device& device, const GdnPlan& plan, const RowGdnArgs& args) = nullptr;
+    backend::Result (*row_gdn_keep)(backend::Device& device, const RowGdnKeepArgs& args) = nullptr;
+    backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
