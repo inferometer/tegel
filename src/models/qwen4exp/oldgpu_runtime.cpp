@@ -134,7 +134,6 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
     }
     std::vector<double> ex(static_cast<size_t>(n_expert));
     std::vector<float> p(static_cast<size_t>(n_expert));
-    std::vector<uint8_t> taken(static_cast<size_t>(n_expert));
     for (int r = row0; r < row0 + rows; ++r) {
         const float* l = logits + static_cast<size_t>(r) * static_cast<size_t>(n_expert);
         float mx = -INFINITY;
@@ -150,34 +149,27 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
         for (int e = 0; e < n_expert; ++e) sum += ex[static_cast<size_t>(e)];
         const float inv = static_cast<float>(1.0 / sum);
         for (int e = 0; e < n_expert; ++e) p[static_cast<size_t>(e)] = static_cast<float>(ex[static_cast<size_t>(e)] * static_cast<double>(inv));
-        std::fill(taken.begin(), taken.end(), 0);
-        for (int i = 0; i < top_k; ++i) {
-            float bv = -INFINITY;
-            int bi = n_expert;
-            for (int e = 0; e < n_expert; ++e) {
-                if (taken[static_cast<size_t>(e)]) continue;
-                if (p[static_cast<size_t>(e)] > bv) {
-                    bv = p[static_cast<size_t>(e)];
-                    bi = e;
+        // the top_k largest in order, the lowest expert first among equals: only a value above the last one kept goes in
+        float* w = weights.data() + static_cast<size_t>(r) * static_cast<size_t>(top_k);
+        int32_t* id = ids.data() + static_cast<size_t>(r) * static_cast<size_t>(top_k);
+        constexpr int kSpan = 16;
+        int kept = 0;
+        for (int from = 0; from < n_expert; from += kSpan) {
+            const int to = std::min(from + kSpan, n_expert);
+            float high = -INFINITY;
+            for (int e = from; e < to; ++e) high = p[static_cast<size_t>(e)] > high ? p[static_cast<size_t>(e)] : high;
+            if (kept == top_k && !(high > w[top_k - 1])) continue;
+            for (int e = from; e < to; ++e) {
+                const float v = p[static_cast<size_t>(e)];
+                if (kept == top_k && !(v > w[top_k - 1])) continue;
+                int at = kept < top_k ? kept++ : top_k - 1;
+                for (; at > 0 && v > w[at - 1]; --at) {
+                    w[at] = w[at - 1];
+                    id[at] = id[at - 1];
                 }
+                w[at] = v;
+                id[at] = e;
             }
-            if (bi >= n_expert) {
-                for (int e = 0; e < n_expert; ++e) {
-                    if (!taken[static_cast<size_t>(e)]) {
-                        bi = e;
-                        bv = 0.0f;
-                        break;
-                    }
-                }
-            }
-            if (bi >= n_expert) {
-                err = "router: fewer than top_k candidates";
-                return false;
-            }
-            const size_t at = static_cast<size_t>(r) * static_cast<size_t>(top_k) + static_cast<size_t>(i);
-            ids[at] = bi;
-            weights[at] = bv;
-            taken[static_cast<size_t>(bi)] = 1;
         }
         if (renorm) {
             double s = 0.0;
@@ -442,6 +434,7 @@ private:
     static constexpr int kCopyHelpers = 3;
     core::CopyCrew crew_;
     cudaStream_t up_stream_ = nullptr;
+    cudaEvent_t routed_at_ = nullptr;    // a layer's router logits are on the host
     cudaEvent_t chunk_sent_ = nullptr;   // the chunk's rows are on the card: they go before the first layer's experts
     cudaEvent_t up_done_[kStreamParts] = {}, use_done_[kStreamParts] = {};
     int64_t ahead_layer_ = -1;                      // whose experts read_ahead sent
@@ -667,8 +660,10 @@ void OldGpuQwen4Runtime::cleanup() {
     if (prompt_products_) (void) ext_.prompt_products(device_, {});
     prompt_products_ = false;
     if (stream_ != nullptr) {
-        if (chunk_sent_ != nullptr) (void) cudaEventDestroy(chunk_sent_);
-        chunk_sent_ = nullptr;
+        for (cudaEvent_t* e : {&chunk_sent_, &routed_at_}) {
+            if (*e != nullptr) (void) cudaEventDestroy(*e);
+            *e = nullptr;
+        }
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
         (void) cudaStreamSynchronize(stream_);
@@ -1842,6 +1837,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     }
     cudaError_t made = cudaStreamCreateWithFlags(&up_stream_, cudaStreamNonBlocking);
     if (made == cudaSuccess) made = cudaEventCreateWithFlags(&chunk_sent_, cudaEventDisableTiming);
+    if (made == cudaSuccess) made = cudaEventCreateWithFlags(&routed_at_, cudaEventDisableTiming);
     for (int h = 0; h < kStreamParts; ++h) {
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&up_done_[h], cudaEventDisableTiming);
         if (made == cudaSuccess) made = cudaEventCreateWithFlags(&use_done_[h], cudaEventDisableTiming);
@@ -2835,17 +2831,11 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     if ((cpu_rows && !copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
                                      "mixed D2H")) ||
         !copy_d2h_async(h_router_logits_, d_router_logits_,
-                        static_cast<size_t>(rows) * static_cast<size_t>(n_expert) * sizeof(float), "router logits D2H") ||
-        !sync_stream("router"))
+                        static_cast<size_t>(rows) * static_cast<size_t>(n_expert) * sizeof(float), "router logits D2H"))
         return false;
-
-    std::vector<int32_t> ids;
-    std::vector<float> weights;
-    if (!router_topk_host(h_router_logits_, rows, static_cast<int>(n_expert), top_k, gm_.norm_topk, ids, weights,
-                          err_))
-        return false;
-
+    cudaError_t e = cudaEventRecord(routed_at_, stream_);
     if (!mark(kStageRouter)) return false;
+    // the card has the shared expert to run while the host routes
     for (int64_t r0 = 0; r0 < rows; r0 += piece_rows_) {
         backend_ext::SharedExpertGatedArgs sa;
         sa.x = d_mixed_ + r0 * N;
@@ -2856,6 +2846,17 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         if (!check_result(ext_.shared_expert_gated(device_, L.shared, sa), "shared_expert_gated")) return false;
     }
     if (!mark(kStageShared)) return false;
+    if (e == cudaSuccess) e = cudaEventSynchronize(routed_at_);
+    if (e != cudaSuccess) {
+        err_ = std::string("router logits: ") + cuda_text(e);
+        return false;
+    }
+
+    std::vector<int32_t> ids;
+    std::vector<float> weights;
+    if (!router_topk_host(h_router_logits_, rows, static_cast<int>(n_expert), top_k, gm_.norm_topk, ids, weights,
+                          err_))
+        return false;
 
     // The card runs the experts it holds and, when enough rows share the others, those too; the CPU runs the rest at
     // the same time.
