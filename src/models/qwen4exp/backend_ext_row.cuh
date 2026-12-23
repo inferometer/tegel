@@ -308,10 +308,8 @@ struct Span<QuantFormat::IQ3_S, 8> : SpanGrid {
 };
 
 template <typename S, int G, int V>
-ROW_FN void accumulate(const uint8_t* w, const float* const (&x)[V], int at, int t, float (&a)[V][4]) {
-    S s;
+ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, float (&a)[V][4]) {
     float4 xk[V][G];
-    s.read(w, t);
 #pragma unroll
     for (int k = 0; k < V; ++k)
 #pragma unroll
@@ -331,18 +329,41 @@ ROW_FN void accumulate(const uint8_t* w, const float* const (&x)[V], int at, int
 }
 
 /// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
-/// The weights are read and decoded once.  Every thread of the warp calls it; the groups may differ in w and x.
-template <QuantFormat F, bool Round = false, int V>
+/// The weights are read and decoded once,
+/// `Ahead`: each span's while the one before is summed, which long rows gain from.  Every thread of the warp calls it; the groups may differ in w and x.
+template <QuantFormat F, bool Ahead, bool Round = false, int V>
 ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
     const int t = threadIdx.x & (kRowThreads - 1);
     float a[V][4] = {};
     int at = 0;
     using S = Span<F, 8, Round>;
-    for (; cols - at >= kSpan; at += kSpan, w += S::kBytes) accumulate<S, 8>(w, x, at, t, a);
+    if constexpr (Ahead) {
+        if (cols >= kSpan) {
+            S s, next;
+            s.read(w, t);
+            for (w += S::kBytes; cols - at >= 2 * kSpan; at += kSpan, w += S::kBytes) {
+                next.read(w, t);
+                accumulate<S, 8>(s, x, at, t, a);
+                s = next;
+            }
+            accumulate<S, 8>(s, x, at, t, a);
+            at += kSpan;
+        }
+    } else {
+        for (; cols - at >= kSpan; at += kSpan, w += S::kBytes) {
+            S s;
+            s.read(w, t);
+            accumulate<S, 8>(s, x, at, t, a);
+        }
+    }
     if constexpr (math::block_elems(F) < kSpan) {
         constexpr int G = math::block_elems(F) <= 32 ? 1 : static_cast<int>(math::block_elems(F) / 32);
         using T = Span<F, G, Round>;
-        for (; at < cols; at += 32 * G, w += T::kBytes) accumulate<T, G>(w, x, at, t, a);
+        for (; at < cols; at += 32 * G, w += T::kBytes) {
+            T s;
+            s.read(w, t);
+            accumulate<T, G>(s, x, at, t, a);
+        }
     }
 #pragma unroll
     for (int k = 0; k < V; ++k) {
