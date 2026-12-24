@@ -83,10 +83,12 @@ int run_conv_cache_test() {
             if (chain.size() > 24) chain.erase(chain.begin() + (std::ptrdiff_t) spaced_victim(chain, chain.size()));
         }
         const uint64_t gib = 1ull << 30, state = 64ull << 20;
-        const auto big = share_ram(48 * gib, 64 * gib, state, 65536), tight = share_ram(4 * gib, 32 * gib, state, 262144);
-        check(big.checkpoints == 12 && big.every == 8192 && big.parked == 8 * gib - 12 * state, "RAM to spare: a checkpoint every 8K tokens, an eighth of the machine in all");
-        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == gib / 2, "little left: a quarter of it, the checkpoints wider apart");
-        check(share_ram(0, 32 * gib, state, 65536).parked == 0, "none left: nothing is parked");
+        const auto big = share_ram(48 * gib, 64 * gib, state, 65536, gib), tight = share_ram(4 * gib, 32 * gib, state, 262144, 0);
+        check(big.checkpoints == 12 && big.every == 8192 && big.parked == 8 * gib - 16 * state, "RAM to spare: a checkpoint every 8K tokens, an eighth of the machine in all");
+        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == 9 * state, "little left: a quarter of it, the checkpoints wider apart");
+        check(share_ram(4 * gib, 32 * gib, state, 262144, 2 * gib).parked == 2 * gib + 9 * state && share_ram(gib, 32 * gib, state, 262144, 2 * gib).parked == gib,
+              "one conversation of a whole context fits where the RAM is there");
+        check(share_ram(0, 32 * gib, state, 65536, gib).parked == 0, "none left: nothing is parked");
         int64_t gap = 0;
         for (size_t i = 1; i < chain.size(); ++i) gap = std::max(gap, chain[i] - chain[i - 1]);
         check(chain.size() == 24 && chain.front() == 0 && chain[20] == 118500 && gap <= 2 * 120000 / 19, "a long chat's checkpoints stay spread");

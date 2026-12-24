@@ -43,29 +43,6 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
-/// The host RAM conversations take where no flag says it.
-struct RamShare {
-    int checkpoints = 0;     ///< the live conversation's checkpoints
-    int64_t every = 0;       ///< the most tokens a prompt read leaves between them
-    uint64_t parked = 0;     ///< bytes for the conversations that left the cards, their checkpoints included
-};
-
-/// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, since a
-/// model may read its experts through the page cache, which counts as usable. The checkpoints of `state` bytes take half at
-/// most: a context of them kEvery tokens apart and as many as half of that again for its last turns; with less room they are
-/// spaced wider.
-inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context) {
-    constexpr int64_t kEvery = 8192, kLeast = 4;
-    const uint64_t all = std::min(usable / 4, machine / 8);
-    const int64_t fit = state == 0 ? 0 : (int64_t) (all / 2 / state), wanted = context * 3 / 2 / kEvery;
-    RamShare s;
-    s.checkpoints = (int) std::max(kLeast, std::min(std::max<int64_t>(wanted, 6), fit));
-    s.every = std::max(kEvery, context * 3 / 2 / s.checkpoints);
-    const uint64_t held = (uint64_t) s.checkpoints * state;
-    s.parked = all > held ? all - held : 0;
-    return s;
-}
-
 /// The item to drop from a chain that keeps checkpoints all along its conversation: `lengths` are the items', ascending.  The
 /// root, the latest ones (the last turns, which are edited and asked again most) and `anchor` (an index, or n) stay; of the
 /// others the one whose neighbours are closest together leaves, so that what an edit reads again stays evenly small.
@@ -94,6 +71,31 @@ inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (slots == 1) return (size_t) prompt_cache + kSlotCheckpoints;
     return (size_t) (2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots);
 }
+/// The host RAM conversations take where no flag says it.
+struct RamShare {
+    int checkpoints = 0;     ///< the live conversation's checkpoints
+    int64_t every = 0;       ///< the most tokens a prompt read leaves between them
+    uint64_t parked = 0;     ///< bytes for the conversations that left the cards, their checkpoints included
+};
+
+/// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, since a
+/// model may read its experts through the page cache, which counts as usable. The checkpoints of `state` bytes take half at
+/// most: a context of them kEvery tokens apart and as many as half of that again for its last turns; with less room they are
+/// spaced wider. The parked ones get the rest, and at least the room for one conversation of a full context, `cells` bytes
+/// and its checkpoints, so that a long one is not refused outright; each park still leaves the free-RAM floor alone.
+inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context, uint64_t cells) {
+    constexpr int64_t kEvery = 8192, kLeast = 4;
+    const uint64_t all = std::min(usable / 4, machine / 8);
+    const int64_t fit = state == 0 ? 0 : (int64_t) (all / 2 / state), wanted = context * 3 / 2 / kEvery;
+    RamShare s;
+    s.checkpoints = (int) std::max(kLeast, std::min(std::max<int64_t>(wanted, 6), fit));
+    s.every = std::max(kEvery, context * 3 / 2 / s.checkpoints);
+    const uint64_t held = (pool_most(s.checkpoints, 1) + 1) * state;   // the page-locked pool, a save's block included
+    const uint64_t whole = cells + (uint64_t) (s.checkpoints + 1) * state;
+    s.parked = std::max(all > held ? all - held : 0, std::min(usable, whole));
+    return s;
+}
+
 /// The checkpoints every chain of a server holds together (the solo session's and every batch slot's) under a pool of
 /// `pool_bytes`: as many as it fits past the one a save fills before the least recently used leaves, and no more than
 /// the chains can hold (pool_most).  A checkpoint with no bytes takes nothing from the pool.  0: the pool fits fewer

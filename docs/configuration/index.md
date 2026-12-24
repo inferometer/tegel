@@ -240,7 +240,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked. On old GPUs the default is on for Qwen4-35B-A3B and Flash-Next: with the checkpoints, a quarter of the RAM left after the load and at most an eighth of the machine's. |
+| `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked. On old GPUs the default is on for Qwen4-35B-A3B and Flash-Next: with the checkpoints, a quarter of the RAM left after the load and at most an eighth of the machine's, but room for one conversation of a full context where the RAM is there. |
 | `conversation-cache-prefault-mib` | entry or engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
 | `conversation-cache-slots` | entry or engine | integer | 4 | Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget. |
 | `conversation-cache-min-free-mib` | entry or engine | MiB | 2560 | Physical RAM kept free when parking. |
