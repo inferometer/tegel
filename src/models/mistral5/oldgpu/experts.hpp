@@ -38,6 +38,8 @@ public:
     };
     ~RoutedExperts();
 
+    /// Device bytes open() takes on card `i`: the main card, then the helper.
+    static uint64_t bytes(const Setup& s, size_t i);
     /// The staging buffers; the resident experts come after everything else has its memory (fill).
     bool open(const Setup& s, std::string& err);
     /// Loads the first experts of the ranking into what the card has free beyond `keep_free` bytes.
@@ -79,6 +81,8 @@ public:
     int64_t hits() const { return hits_; }
 
 private:
+    /// A side for each card.
+    static std::vector<ExpertSide::Setup> sides_of(const Setup& s);
     using Group = ExpertSide::Group;
     ExpertSide& side_of(int32_t slot) const { return *sides_[sides_.size() > 1 && slot >= sides_[1]->first ? 1 : 0]; }
     bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }

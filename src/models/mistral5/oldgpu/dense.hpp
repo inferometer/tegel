@@ -33,6 +33,8 @@ public:
     ~Dense();
     Dense(const Dense&) = delete;
     Dense& operator=(const Dense&) = delete;
+    /// Device bytes open() takes.
+    static uint64_t bytes(int rows, int n_in, bool q8);
     /// Room for `rows` rows of `n_in` values; `q8`: Q8_0 matrices come too.
     bool open(int rows, int n_in, bool q8, std::string& err);
     /// Readies a matrix's int8 products where the card has them.

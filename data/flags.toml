@@ -82,7 +82,7 @@ exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row
 gpu.flag = {value = "A,B,..|all", type = "string"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them (within CUDA_VISIBLE_DEVICES when\nset): exactly these, the first the main card; all = every visible card, in order.\nDefault: GPU 0 alone"
 gpu-mode.flag = {value = "MODE", type = "string"}
-gpu-mode.help = "what two or more GPUs do together, required with them: peer (the main card runs\nevery layer and the others help), split (the layers are divided) or tensor"
+gpu-mode.help = "what two or more GPUs do together, required with them: peer (the main card runs\nevery layer and the others help), split (the layers are divided), tensor or auto\n(peer or split, by what fits; Mistral 5 Nano on an old-GPU build)"
 gpu-share.flag = {value = "A,B,..", type = "string"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu\n(like 3,1); not with one card"
 gpu-plan.help = "print the GPU choice as one JSON line and exit (no model needed)"
@@ -521,8 +521,8 @@ gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
 gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
 gpu-mode.flag = {scope = "entry"}
-gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)"
-gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
+gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), auto (peer or split by what fits, for a model that chooses), tensor or pool (one replica per GPU)"
+gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"auto\"` (Mistral 5 Nano, old-GPU build), `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
 gpu-share.flag = {scope = "entry"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu (3,1); default: by the mode"
 gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}

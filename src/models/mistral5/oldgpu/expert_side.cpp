@@ -34,6 +34,13 @@ ExpertSide::~ExpertSide() {
     if (s_.helper && s_.stream != nullptr) cudaStreamDestroy(s_.stream);
 }
 
+uint64_t ExpertSide::bytes(const Setup& s) {
+    const uint64_t rows = static_cast<uint64_t>(s.max_rows), pairs = rows * static_cast<uint64_t>(s.geo->n_used), most = static_cast<uint64_t>(most_items(s));
+    const uint64_t in = static_cast<uint64_t>(s.geo->n_latent), ff = static_cast<uint64_t>(s.geo->n_ff_exp);
+    return static_cast<uint64_t>(s.parts) * core::ExpertCard::part_bytes(s.blob_bytes) + pairs * sizeof(mx::Item) + most * ff * 4 +
+           (s.helper ? (rows + most) * in * 4 : 0) + (s.int8 ? PromptExperts::bytes(*s.geo, most_items(s)) : 0);
+}
+
 bool ExpertSide::open(const Setup& s, std::string& err) {
     s_ = s;
     n_in_ = s.geo->n_latent, n_ff_ = s.geo->n_ff_exp, k_ = s.geo->n_used;
@@ -43,7 +50,7 @@ bool ExpertSide::open(const Setup& s, std::string& err) {
         if (!good(cudaStreamCreateWithFlags(&s_.stream, cudaStreamNonBlocking), "the helper's stream", err)) return false;
     }
     auto& mem = backend::WeightMemory::instance();
-    const size_t pairs = static_cast<size_t>(s.max_rows) * k_, most = std::min(static_cast<size_t>(most_items()), pairs);
+    const size_t pairs = static_cast<size_t>(s.max_rows) * k_, most = static_cast<size_t>(most_items(s));
     const auto take = [&](auto*& p, size_t n, const char* what) { return good(mem.alloc(reinterpret_cast<void**>(&p), n * sizeof(*p)), what, err); };
     if (!card.open({s.device, s_.stream, s.blob_bytes, s.parts}, err) ||
         !good(cudaHostAlloc(reinterpret_cast<void**>(&items_h_), pairs * sizeof(mx::Item), cudaHostAllocDefault), "the experts' items", err) ||
@@ -94,7 +101,7 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     if (s_.helper && !std::exchange(has_x_, true)) move_rows(r.host_x, x_, nullptr, r.rows, n_in_, s_.stream);
     for (size_t from = 0; from < g.size();) {
         size_t to = from, pairs = 0;
-        while (to < g.size() && (to == from || pairs + g[to].pairs.size() <= static_cast<size_t>(most_items()))) pairs += g[to++].pairs.size();
+        while (to < g.size() && (to == from || pairs + g[to].pairs.size() <= static_cast<size_t>(most_items(s_)))) pairs += g[to++].pairs.size();
         if (r.rounded) {
             std::vector<PromptExperts::Work> work;
             int at = n_back_;

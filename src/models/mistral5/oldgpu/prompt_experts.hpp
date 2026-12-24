@@ -26,6 +26,8 @@ public:
 
     /// Whether the current card runs the products.
     static bool covers(const Geometry& g);
+    /// Device bytes open() takes.
+    static uint64_t bytes(const Geometry& g, int most);
     /// `most`: the pairs of one launch. `total`: the pairs between two begin() calls, over at most n_expert experts.
     bool open(const Geometry& g, int most, int total, std::string& err);
     /// The work queued before has run.

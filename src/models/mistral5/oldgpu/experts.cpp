@@ -30,28 +30,42 @@ RoutedExperts::~RoutedExperts() {
     drop_ram();
 }
 
-bool RoutedExperts::open(const Setup& s, std::string& err) {
-    s_ = s;
-    n_in_ = s.geo->n_latent, n_ff_ = s.geo->n_ff_exp, k_ = s.geo->n_used;
-    if (s.n_layers == 0) return true;
-    blob_bytes_ = s.layers[0].blob_bytes;
+std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
+    std::vector<ExpertSide::Setup> sides;
+    if (s.n_layers == 0) return sides;
     std::vector<int> cards = {s.device};
     if (s.helper >= 0) cards.push_back(s.helper);
     ExpertSide::Setup e;
-    e.geo = s.geo, e.max_rows = s.max_rows, e.stream = s.stream, e.blob_bytes = blob_bytes_;
+    e.geo = s.geo, e.max_rows = s.max_rows, e.stream = s.stream, e.blob_bytes = s.layers[0].blob_bytes;
     // every card computes a long chunk alike
     e.int8 = s.max_rows > kSharedRows && std::all_of(cards.begin(), cards.end(), [&](int d) {
         const core::OnDevice on(d);
         return PromptExperts::covers(*s.geo);
     });
     for (const int d : cards) {
-        e.device = d, e.helper = !sides_.empty();
+        e.device = d, e.helper = !sides.empty();
         // full chunks keep the main card's experts waiting for the layer's other work, so its link runs further ahead
         e.parts = s.full_chunks && cards.size() > 1 && !e.helper ? kLongRing : kRing;
+        sides.push_back(e);
+    }
+    return sides;
+}
+
+uint64_t RoutedExperts::bytes(const Setup& s, size_t i) {
+    const std::vector<ExpertSide::Setup> sides = sides_of(s);
+    return i < sides.size() ? ExpertSide::bytes(sides[i]) : 0;
+}
+
+bool RoutedExperts::open(const Setup& s, std::string& err) {
+    s_ = s;
+    n_in_ = s.geo->n_latent, n_ff_ = s.geo->n_ff_exp, k_ = s.geo->n_used;
+    if (s.n_layers == 0) return true;
+    blob_bytes_ = s.layers[0].blob_bytes;
+    for (const ExpertSide::Setup& e : sides_of(s)) {
+        int8_ = e.int8;
         sides_.push_back(std::make_unique<ExpertSide>());
         if (!sides_.back()->open(e, err)) return false;
     }
-    int8_ = e.int8;
     sent_.assign(static_cast<size_t>(s.geo->n_expert), -1);
     ones_.assign(static_cast<size_t>(kCpuRows) * k_, 1.0f);
     unused_.resize(static_cast<size_t>(kCpuRows) * n_in_);

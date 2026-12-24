@@ -39,6 +39,7 @@ Stage::~Stage() {
 
 template <class T>
 bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
+    if (counting_) return counted_ += count * sizeof(T) + backend::WeightMemory::kAlign, true;
     void* v = nullptr;
     if (!good(backend::WeightMemory::instance().alloc(&v, count * sizeof(T)), what, err)) return false;
     owned_.push_back(v);
@@ -48,6 +49,7 @@ bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
 
 template <class T>
 bool Stage::take_host(T*& p, size_t count, std::string& err) {
+    if (counting_) return true;
     void* v = nullptr;
     if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable), "page-locked memory", err)) return false;
     owned_host_.push_back(v);
@@ -64,6 +66,7 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
         return nullptr;
     }
     uint8_t* d = nullptr;
+    if (counting_) return (void) take(d, bytes, name.c_str(), err), s_.file + t->offset;
     if (!take(d, bytes, name.c_str(), err) ||
         !good(cudaMemcpy(d, s_.file + t->offset, bytes, cudaMemcpyHostToDevice), name.c_str(), err))
         return nullptr;
@@ -81,7 +84,7 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
     out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), err);
     if (out.w == nullptr) return false;
     q8_ = q8_ || out.type == kQ8;
-    if (find_top(s_.file + t->offset, out)) return true;
+    if (counting_ || find_top(s_.file + t->offset, out)) return true;
     err = name + ": its scales span more than the FP16 products hold";
     return false;
 }
@@ -154,6 +157,8 @@ bool Stage::buffers(std::string& err) {
     const size_t cc = static_cast<size_t>(d.conv_cols()), q = static_cast<size_t>(g_.n_head) * g_.head_dim, iq = static_cast<size_t>(g_.idx_heads) * g_.idx_dim;
     const size_t widest = std::max<size_t>({static_cast<size_t>(g_.n_ff), cc + static_cast<size_t>(d.out_cols()), q + 2 * static_cast<size_t>(g_.head_dim)});
     const char* what = "the chunk's buffers";
+    const int widest_in = std::max(g_.n_embd, g_.n_ff);
+    counted_ += counting_ ? Dense::bytes(s_.chunk, widest_in, q8_) : 0;
     const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * d.heads * kGdpV * kGdpK, "the recurrent state", err) &&
                        take(conv_state_, static_cast<size_t>(n_gdp_) * (d.conv - 1) * cc, "the recurrent state", err) &&
                        take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
@@ -167,7 +172,7 @@ bool Stage::buffers(std::string& err) {
           take(pairs_, R * k * L, what, err) && take(pos_, R, what, err) && take(ids_, R * k, what, err) &&
           take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
           take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
-          dense_.open(s_.chunk, static_cast<int>(std::max<size_t>(E, static_cast<size_t>(g_.n_ff))), q8_, err) && take(rlog_, R * g_.n_expert, what, err)))
+          (counting_ || dense_.open(s_.chunk, widest_in, q8_, err)) && take(rlog_, R * g_.n_expert, what, err)))
         return false;
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
     if (n_sdsa_ > 0) {
@@ -188,6 +193,33 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
+RoutedExperts::Setup Stage::experts_setup() const {
+    RoutedExperts::Setup e;
+    e.geo = &g_;
+    e.blobs = s_.file + s_.pack->experts_range.offset;
+    e.file = s_.pack->experts_range;
+    e.layers = n_moe_ > 0 ? &s_.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
+    e.n_layers = n_moe_;
+    e.max_rows = s_.chunk;
+    e.full_chunks = s_.context > s_.chunk;
+    e.device = s_.device;
+    e.helper = s_.helper;
+    e.stream = stream_;
+    for (const auto& [layer, expert] : s_.ranked)
+        if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
+    return e;
+}
+
+bool Stage::need(const Setup& s, Need& n, std::string& err) {
+    Stage t;
+    t.counting_ = true;
+    t.s_ = s, t.g_ = s.pack->geo;
+    if (!t.load(err) || !t.buffers(err)) return false;
+    const RoutedExperts::Setup e = t.experts_setup();
+    n.main = t.counted_ + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    return true;
+}
+
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
@@ -200,20 +232,7 @@ bool Stage::open(const Setup& s, std::string& err) {
         for (Matrix* m : {&b.up, &b.down, &b.gdp_in, &b.gdp_out, &b.gdp_ab, &b.qkv, &b.attn_out, &b.idx_q, &b.idx_kw, &b.idx_k, &b.idx_w, &b.router,
                           &b.lat_down, &b.lat_up})
             if (m->w != nullptr) dense_.load(*m);
-    RoutedExperts::Setup e;
-    e.geo = &g_;
-    e.blobs = s.file + s.pack->experts_range.offset;
-    e.file = s.pack->experts_range;
-    e.layers = n_moe_ > 0 ? &s.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
-    e.n_layers = n_moe_;
-    e.max_rows = s.chunk;
-    e.full_chunks = s.context > s.chunk;
-    e.device = s.device;
-    e.helper = s.helper;
-    e.stream = stream_;
-    for (const auto& [layer, expert] : s.ranked)
-        if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
-    return experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+    return experts_.open(experts_setup(), err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
 bool Stage::reset(std::string& err) {

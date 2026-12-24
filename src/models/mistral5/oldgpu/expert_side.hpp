@@ -20,7 +20,6 @@ namespace basalt::models::mistral5::oldgpu {
 
 class ExpertSide {
 public:
-
     struct Setup {
         const Geometry* geo = nullptr;
         int max_rows = 0;
@@ -44,6 +43,8 @@ public:
     };
 
     ~ExpertSide();
+    /// Device bytes open() takes.
+    static uint64_t bytes(const Setup& s);
     bool open(const Setup& s, std::string& err);
     bool helper() const { return s_.helper; }
     int device() const { return s_.device; }
@@ -62,7 +63,7 @@ public:
 
 private:
     /// Pairs a launch takes, the hidden rows' buffer: any expert's of a chunk, and many experts' of a short one.
-    int most_items() const { return std::max(4096, s_.max_rows); }
+    static int most_items(const Setup& s) { return std::min(std::max(4096, s.max_rows), s.max_rows * s.geo->n_used); }
 
     backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, const std::vector<const uint8_t*>& blobs);
 

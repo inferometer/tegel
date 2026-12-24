@@ -29,6 +29,10 @@ bool PromptExperts::covers(const Geometry& g) {
            mmq::read_past_bytes(kMxfp4, g.n_ff_exp) == 0 && mmq::fits(kMxfp4, g.n_ff_exp) && mmq::fits(kMxfp4, g.n_latent);
 }
 
+uint64_t PromptExperts::bytes(const Geometry& g, int most) {
+    return mmq::q8_bytes(most, std::max(g.n_latent, g.n_ff_exp)) + static_cast<uint64_t>(most) * 4;
+}
+
 bool PromptExperts::open(const Geometry& g, int most, int total, std::string& err) {
     n_in_ = g.n_latent, n_ff_ = g.n_ff_exp, k_ = g.n_used, cap_ = g.clamp;
     // a launch's tables: two pointers and a bound an expert and one more bound, two rows a pair

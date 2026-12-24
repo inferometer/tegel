@@ -1,6 +1,6 @@
 # GPUs
 
-Three settings say how a run uses its cards. The engine never picks a mode or a cut for you: `gpu-mode` decides, `gpu-share` sets
+Three settings say how a run uses its cards. The engine never picks a mode for you unless you ask (`gpu-mode auto`): `gpu-mode` decides, `gpu-share` sets
 the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `auto` (Mistral 5 Nano on an old-GPU build), `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -151,7 +151,9 @@ Without `gpu-share` the cut is where both cards hold the same share of their lay
 
 An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
 and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`
-each card runs a block of layers. Two cards need the mode named, as for every model. Choose `peer`: on an RTX 3070 with an
+each card runs a block of layers. Two cards need the mode named, as for every model. The main card's
+layers, context and buffers must fit it for `peer`, which a long `--max-context` can prevent; that start is refused with the
+sizes. `gpu-mode auto` computes them before the load and takes `peer` when they fit, else `split`. Prefer `peer`: on an RTX 3070 with an
 RTX 2070 SUPER a cold 65,535-token prompt read at 1,613 tok/s and decoded at 37.5, against 1,407 and 34.0 split.
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs

@@ -32,6 +32,11 @@ public:
     };
     ~Stage();
     bool open(const Setup& s, std::string& err);
+    /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
+    struct Need {
+        uint64_t main = 0, helper = 0;
+    };
+    static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
 
     /// The rows' streams from their tokens, or as the stage before left them (host memory).
@@ -89,6 +94,8 @@ private:
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
+    /// The stage's setup in the experts' terms.
+    RoutedExperts::Setup experts_setup() const;
     bool load(std::string& err);
     bool buffers(std::string& err);
 
@@ -101,6 +108,8 @@ private:
 
     Setup s_;
     Geometry g_;
+    bool counting_ = false;              ///< take() counts and gives nothing (need)
+    uint64_t counted_ = 0;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;

@@ -56,6 +56,11 @@ Dense::~Dense() {
         if (p != nullptr) mem.free(p);
 }
 
+uint64_t Dense::bytes(int rows, int n_in, bool q8) {
+    const uint64_t n = static_cast<uint64_t>(std::min(rows, kPiece));
+    return n * static_cast<uint64_t>(n_in) * 2 + (q8 ? 2 * mmq::q8_bytes(static_cast<int64_t>(n), n_in) + n * 12 + 8 : 0);
+}
+
 bool Dense::open(int rows, int n_in, bool q8, std::string& err) {
     rows = std::min(rows, kPiece);
     auto& mem = backend::WeightMemory::instance();
