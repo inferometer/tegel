@@ -15,7 +15,7 @@
 #include "backend/fake_backend.hpp"
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/turing/ext_turing.hpp"
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
 #include "backend/arch/pascal/ext_pascal.hpp"
 #include "backend/arch/volta/ext_volta.hpp"
 #endif
@@ -34,7 +34,7 @@ const Backend& make_backend();
 namespace basalt::backend::arch::turing {
 const Backend& make_backend();
 }
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
 namespace basalt::backend::arch::pascal {
 const Backend& make_backend();
 }
@@ -257,7 +257,7 @@ void test_gdn_requires_extension_auto_and_force() {
         check(contains(why, "no matching dense extension") && contains(why, "gdn_step") &&
                   contains(why, "gdn_chunk") && contains(why, "never used as a fallback"),
               "GDN refusal names missing extension callbacks and no-fallback contract");
-        check(contains(why, "INFERRUM_DENSE_BACKEND=force") || contains(why, "force"),
+        check(contains(why, "TEGEL_DENSE_BACKEND=force") || contains(why, "force"),
               "GDN refusal says force does not bypass convention requirement");
         check(refused.layers.empty() && refused.ext == nullptr && !refused.ext_gdn,
               "refused GDN plan leaves no plan/extension dispatch selected");
@@ -991,7 +991,7 @@ void test_qwen35_extension_registration() {
     };
     check_registry(amp::make_backend(), cuda::CudaArch::Sm86, "ampere sm86 extension registry device");
     check_registry(backend::arch::turing::make_backend(), cuda::CudaArch::Sm75, "turing sm75 extension registry device");
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     check_registry(backend::arch::pascal::make_backend(), cuda::CudaArch::Sm61, "pascal sm61 extension registry device");
     check_registry(backend::arch::volta::make_backend(), cuda::CudaArch::Sm70, "volta sm70 extension registry device");
 #endif
@@ -1135,7 +1135,7 @@ void test_qwen35_extension_registration() {
         check(!mismatch, "arch extension plan has no generic GDN mismatch warning");
     };
     check_plan_for(backend::arch::turing::make_backend(), cuda::CudaArch::Sm75, "turing plan device");
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     check_plan_for(backend::arch::pascal::make_backend(), cuda::CudaArch::Sm61, "pascal plan device");
     check_plan_for(backend::arch::volta::make_backend(), cuda::CudaArch::Sm70, "volta plan device");
 #endif
@@ -1169,7 +1169,7 @@ void test_qwen35_registry_clear_and_force_paths() {
     // mismatched generic T4 GDN).
     backend::arch::ampere::clear_extension_registry();
     backend::arch::turing::clear_extension_registry();
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     backend::arch::pascal::clear_extension_registry();
     backend::arch::volta::clear_extension_registry();
 #endif

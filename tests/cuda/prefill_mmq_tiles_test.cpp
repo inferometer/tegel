@@ -317,7 +317,7 @@ bool format(Rig& rig, ggml_type t, bool list) {
             const uint64_t part = rig.launch(w, cnt, 8, "without prefix", list, st);
             if (full != part) throw std::runtime_error(std::string(ggml_type_name(t)) + " group changed without prefix");
         }
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
         if (t == GGML_TYPE_Q2_K) continue;   // its activations have no remainder
         mmq::load((int) t, W, false, true);
         rig.remainder = true;

@@ -27,7 +27,7 @@ CMake host test (auto-registered by `cmake/backend_targets.cmake` as `backend_ba
   -DCMAKE_C_COMPILER=/home/shogo/opt/gcc-13-local/bin/gcc-13 \
   -DCMAKE_CXX_COMPILER=/home/shogo/opt/gcc-13-local/bin/g++-13 \
   -DCMAKE_CUDA_HOST_COMPILER=/home/shogo/opt/gcc-13-local/bin/g++-13 \
-  -DINFERRUM_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON
+  -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON
 ninja -C build-legacy backend_backend_codec_test
 (cd build-legacy && /usr/bin/ctest --output-on-failure -R backend_backend_codec_test)
 ```

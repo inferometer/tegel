@@ -20,7 +20,7 @@ if [[ "${profile}" == "modern" ]]; then
   cc_default="/usr/bin/gcc"
   cuda_compiler="${cuda_root}/bin/nvcc"
   archs="75-real;80-real;86-real"
-  config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}" -DINFERRUM_PROFILE=modern
+  config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}" -DTEGEL_PROFILE=modern
            -DCMAKE_CUDA_ARCHITECTURES="${archs}" -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON )
 elif [[ "${profile}" == "legacy" ]]; then
   cuda_root="/home/shogo/opt/cuda-12.9"
@@ -29,7 +29,7 @@ elif [[ "${profile}" == "legacy" ]]; then
   cuda_compiler="${cuda_root}/bin/nvcc"
   config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}"
            -DCMAKE_C_COMPILER="${cc_default}" -DCMAKE_CXX_COMPILER="${cxx_default}"
-           -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DINFERRUM_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
+           -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
            -DBUILD_TESTING=ON )
 else
   echo "unknown profile '${profile}' (expected modern or legacy)" >&2

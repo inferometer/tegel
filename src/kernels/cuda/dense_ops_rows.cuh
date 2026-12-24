@@ -360,17 +360,17 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
-// INFERRUM-BEGIN: old-GPU profiles have no thread-block clusters (sm_90+); GP_S=1 keeps the same K order on one block
-#if defined(BASALT_INFERRUM_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles have no thread-block clusters (sm_90+); GP_S=1 keeps the same K order on one block
+#if defined(BASALT_TEGEL_OLDGPU)
 constexpr int GP_S = 1, GP_TT = 64;
-#define INFERRUM_GP_CLUSTER_ATTR
+#define TEGEL_GP_CLUSTER_ATTR
 #else
 constexpr int GP_S = 8, GP_TT = 64;
-#define INFERRUM_GP_CLUSTER_ATTR __cluster_dims__(1, 1, GP_S)
+#define TEGEL_GP_CLUSTER_ATTR __cluster_dims__(1, 1, GP_S)
 #endif
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
-__global__ void INFERRUM_GP_CLUSTER_ATTR __launch_bounds__(128)
+__global__ void TEGEL_GP_CLUSTER_ATTR __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
@@ -458,8 +458,8 @@ __global__ void INFERRUM_GP_CLUSTER_ATTR __launch_bounds__(128)
         *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
         *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
     }
-// INFERRUM-BEGIN: local-sum path for old-GPU profiles (GP_S = 1, no cluster barriers)
-#if defined(BASALT_INFERRUM_OLDGPU)
+// TEGEL-BEGIN: local-sum path for old-GPU profiles (GP_S = 1, no cluster barriers)
+#if defined(BASALT_TEGEL_OLDGPU)
     const float* remote[1] = {part};
 #else
     cg::cluster_group cluster = cg::this_cluster();
@@ -479,10 +479,10 @@ __global__ void INFERRUM_GP_CLUSTER_ATTR __launch_bounds__(128)
         gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
     cluster.sync();   // no block leaves while another still reads its partial sums
 #endif
-    // INFERRUM-END
+    // TEGEL-END
 }
 
 }  // namespace

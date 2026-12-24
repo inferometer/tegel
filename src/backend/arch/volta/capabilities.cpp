@@ -3,7 +3,7 @@
 //
 // The reference donor for old-card gating is 2TimesMeta/basalt-sm86-port (MIT) patch sections 4-5 (stub the
 // sm120a-only FP4/FP8/MXFP8 targets and make the Blackwell/Ada-only *_supported helpers return false so generic
-// fallbacks run), carried into the Inferrum Ampere backend's capabilities.cpp (T4, fork-owned) and the Pascal
+// fallbacks run), carried into the Tegel Ampere backend's capabilities.cpp (T4, fork-owned) and the Pascal
 // backend's capabilities.cpp (T7). Volta hardware facts:
 //   * FP16 tensor cores (HMMA/WMMA m8n8k4/m16n16k16) exist on sm_70/sm_72; this generic-first backend does not emit
 //     any tensor-core kernels yet (`tensor_core_f16_supported` hardware fact true, `tensor_core_f16_kernels_used`

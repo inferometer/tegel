@@ -893,8 +893,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-#if defined(BASALT_INFERRUM_OLDGPU)
-    // INFERRUM: a tile is never split, so its sums do not depend on how many others share the launch.
+#if defined(BASALT_TEGEL_OLDGPU)
+    // TEGEL: a tile is never split, so its sums do not depend on how many others share the launch.
     const bool whole = true;
     GGML_UNUSED(tiles_efficiency_percent);
 #else
@@ -947,8 +947,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // A tile size without a config (half of them) has no kernel and no launch code: mul_mat_q_switch_J never picks it.
     if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
         GGML_ABORT("mul_mat_q: no config for J=%d", J);
-#if defined(BASALT_INFERRUM_OLDGPU)
-    } else if (args.y2 != nullptr) {   // INFERRUM
+#if defined(BASALT_TEGEL_OLDGPU)
+    } else if (args.y2 != nullptr) {   // TEGEL
         GGML_ASSERT(args.x_ptrs == nullptr);
         launch_mul_mat_q_impl<type, J, fallback, false, true>(ctx, args, stream);
 #endif
@@ -963,8 +963,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 static int64_t mmq_tile_cost(const mmq_args & args, const ggml_cuda_mmq_config & config, const int nsm) {
     const int64_t J = config.J;
     const int64_t ntiles_x = (args.ncols_opt + J - 1) / J;
-#if defined(BASALT_INFERRUM_OLDGPU)
-    // INFERRUM: a tile is one block, so a product of few tiles leaves most of the card idle, and matrices of few rows each
+#if defined(BASALT_TEGEL_OLDGPU)
+    // TEGEL: a tile is one block, so a product of few tiles leaves most of the card idle, and matrices of few rows each
     // fill little of a wide tile. The card runs nsm tiles at a time; a tile takes its J rows and a fixed part, unpacking
     // the weights, worth about 55 more. Several matrices: their rows divide into whole tiles and half a tile over each.
     if (args.ncols_opt == args.ncols_max) {
@@ -1083,7 +1083,7 @@ static void mul_mat_q_load_J(const size_t smpbo, bool pointer_weights, bool rema
                 // Flat weights and per-expert pointers use distinct kernels but share the stream-k fixup.
                 ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false>);
                 mul_mat_q_raise_smem<type, J, fallback, false>(nbytes_shared);
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
                 if (remainder) {
                     ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false, true>);
                     mul_mat_q_raise_smem<type, J, fallback, false, true>(nbytes_shared);

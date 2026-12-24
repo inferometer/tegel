@@ -1,13 +1,13 @@
-# Inferrum toolchain: canonical dev container
+# Tegel toolchain: canonical dev container
 
-Inferrum builds two release artifacts from one tree (DECISIONS.md D8/D9):
+Tegel builds two release artifacts from one tree (DECISIONS.md D8/D9):
 
 | profile | toolkit | target arches | artifact |
 | --- | --- | --- | --- |
 | `legacy` | CUDA 12.9.86 | `60-real;61-real;70-real;72-real;75-real;80-real;86-real` | Pascal through Ampere (primary sm_61/75/86) |
 | `modern` | CUDA 13.0.88 | `75-real;80-real;86-real` | Turing + Ampere (no Pascal/Volta) |
 
-**The canonical build/test toolchain is the Inferrum dev container**: Ubuntu 24.04 (glibc 2.39),
+**The canonical build/test toolchain is the Tegel dev container**: Ubuntu 24.04 (glibc 2.39),
 distro GCC/g++-13, CMake, Ninja, Python 3 + numpy, and CUDA 12.9/13. Do **not** use the
 host-extracted `/home/shogo/opt/gcc-13-local` compiler or host-patched CUDA headers for canonical
 builds; the container scripts never reference either. (Older host-path examples still visible in
@@ -19,7 +19,7 @@ Fork-owned files:
 
 - `.devcontainer/Dockerfile` — image definition (base `mcr.microsoft.com/devcontainers/base:ubuntu-24.04`).
 - `.devcontainer/devcontainer.json` — VS Code / devcontainer CLI configuration (repo mounted at
-  `/workspaces/inferrum`, host CUDA toolkits mounted read-only, `remoteUser: vscode`,
+  `/workspaces/tegel`, host CUDA toolkits mounted read-only, `remoteUser: vscode`,
   `postCreateCommand` runs `tools/oldgpu/setup-cuda-overlays.sh`).
 - `tools/oldgpu/setup-cuda-overlays.sh` — creates clean-header CUDA toolkit overlay roots inside the
   container (see §2).
@@ -32,11 +32,11 @@ Image built and verified on 2026-12-22 (branch `oldgpu/devcontainer`, base `afc2
 
 | item | value |
 | --- | --- |
-| image | `inferrum-devcontainer:ubuntu-24.04` |
+| image | `tegel-devcontainer:ubuntu-24.04` |
 | image id | `sha256:6ecedb45e118f56317624c688676ddcfcc8e5128235b8b9be592557870c7fe57` |
 | image size | 1.08 GB (`1078690492` bytes); base image layer ~712 MB + apt toolchain layer 367 MB |
-| container name | `inferrum-devcontainer` (override with `INFERRUM_DEV_CONTAINER` for parallel worktrees) |
-| workspace | `/workspaces/inferrum` (host repo bind mount) |
+| container name | `tegel-devcontainer` (override with `TEGEL_DEV_CONTAINER` for parallel worktrees) |
+| workspace | `/workspaces/tegel` (host repo bind mount) |
 | user | `vscode` (uid/gid 1000) |
 | OS / libc | Ubuntu 24.04.3 LTS, glibc 2.39 |
 | C/C++ | distro `g++-13` / `gcc-13` 13.3.0 (default `/usr/bin/g++` is also GCC 13) |
@@ -44,7 +44,7 @@ Image built and verified on 2026-12-22 (branch `oldgpu/devcontainer`, base `afc2
 | Python | 3.12.3, numpy 1.26.4, pytest 7.4.4, venv, regex |
 | installed extras | `build-essential ca-certificates curl git pkg-config zstd` |
 | CUDA mounts | host `/home/shogo/opt/cuda-12.9` (9.4 GB) and `/home/shogo/opt/cuda-13.0` (7.1 GB) bind-mounted read-only at `/opt/cuda-12.9` and `/opt/cuda-13.0` |
-| overlay roots | `/opt/inferrum/toolkits/cuda-12.9-clean` (27 MB) and `cuda-13.0-clean` (30 MB) inside the container writable layer |
+| overlay roots | `/opt/tegel/toolkits/cuda-12.9-clean` (27 MB) and `cuda-13.0-clean` (30 MB) inside the container writable layer |
 
 No `docker builder prune` was run. The host Docker build cache was already ~24.3 GB before this work
 and measured 24.66 GB after the image build; root filesystem free space stayed ~14 GB.
@@ -77,7 +77,7 @@ creates a lightweight overlay toolkit root for each toolkit:
   6 substitutions for CUDA 12.9, 2 for CUDA 13.0).
 - Verifies `nvcc --version` and that the overlay header has no C23 exception specifier.
 
-All canonical build commands point `CMAKE_CUDA_COMPILER` at the overlay (`/opt/inferrum/toolkits/cuda-12.9-clean/bin/nvcc`
+All canonical build commands point `CMAKE_CUDA_COMPILER` at the overlay (`/opt/tegel/toolkits/cuda-12.9-clean/bin/nvcc`
 or `cuda-13.0-clean/bin/nvcc`), so no build depends on the host-patched header. Verified hashes in
 the container are the pristine `2f2189…` (12.9) and `decdc2…` (13.0). A clean machine without the
 `.orig-*` backups or with a clean toolkit header works through the same script.
@@ -92,53 +92,53 @@ needed later.
 ### 3.1 Host helper (recommended)
 
 Run from the repo checkout (any checkout/worktree containing `.devcontainer/` and `tools/oldgpu/`;
-the script mounts its own repo root at `/workspaces/inferrum`):
+the script mounts its own repo root at `/workspaces/tegel`):
 
 ```sh
-cd /home/shogo/inferrum          # or any Inferrum worktree
+cd /home/shogo/tegel          # or any Tegel worktree
 tools/oldgpu/container.sh build-image
 tools/oldgpu/container.sh up
-tools/oldgpu/container.sh build legacy /tmp/inferrum-build-legacy
-tools/oldgpu/container.sh build modern /tmp/inferrum-build-modern
+tools/oldgpu/container.sh build legacy /tmp/tegel-build-legacy
+tools/oldgpu/container.sh build modern /tmp/tegel-build-modern
 tools/oldgpu/container.sh verify
 tools/oldgpu/container.sh status
 tools/oldgpu/container.sh down
 ```
 
-Environment overrides: `INFERRUM_DEV_IMAGE`, `INFERRUM_DEV_CONTAINER` (needed if two worktrees run
+Environment overrides: `TEGEL_DEV_IMAGE`, `TEGEL_DEV_CONTAINER` (needed if two worktrees run
 containers at the same time), `CUDA_12_9_ROOT`, `CUDA_13_0_ROOT`. If a container with the chosen
 name already mounts a different workspace path, `container.sh up` refuses and asks you to `down`
-it or choose another name. `container.sh down` removes only the named Inferrum container; it never
+it or choose another name. `container.sh down` removes only the named Tegel container; it never
 touches `trusting_pascal` or other containers.
 
 ### 3.2 Equivalent raw Docker commands
 
 ```sh
-cd /home/shogo/inferrum
+cd /home/shogo/tegel
 
-docker build -t inferrum-devcontainer:ubuntu-24.04 -f .devcontainer/Dockerfile .devcontainer
+docker build -t tegel-devcontainer:ubuntu-24.04 -f .devcontainer/Dockerfile .devcontainer
 
-docker run -d --name inferrum-devcontainer --hostname inferrum-devcontainer \
+docker run -d --name tegel-devcontainer --hostname tegel-devcontainer \
   --user vscode \
-  -v "$PWD:/workspaces/inferrum" \
+  -v "$PWD:/workspaces/tegel" \
   -v /home/shogo/opt/cuda-12.9:/opt/cuda-12.9:ro \
   -v /home/shogo/opt/cuda-13.0:/opt/cuda-13.0:ro \
-  -w /workspaces/inferrum \
-  inferrum-devcontainer:ubuntu-24.04 sleep infinity
+  -w /workspaces/tegel \
+  tegel-devcontainer:ubuntu-24.04 sleep infinity
 
-docker exec -u vscode -w /workspaces/inferrum inferrum-devcontainer \
+docker exec -u vscode -w /workspaces/tegel tegel-devcontainer \
   bash tools/oldgpu/setup-cuda-overlays.sh
 
-docker exec -u vscode -w /workspaces/inferrum inferrum-devcontainer \
-  bash tools/oldgpu/build-profile.sh legacy /tmp/inferrum-build-legacy
+docker exec -u vscode -w /workspaces/tegel tegel-devcontainer \
+  bash tools/oldgpu/build-profile.sh legacy /tmp/tegel-build-legacy
 
-docker exec -u vscode -w /workspaces/inferrum inferrum-devcontainer \
-  bash tools/oldgpu/build-profile.sh modern /tmp/inferrum-build-modern
+docker exec -u vscode -w /workspaces/tegel tegel-devcontainer \
+  bash tools/oldgpu/build-profile.sh modern /tmp/tegel-build-modern
 
-docker exec -u vscode -w /workspaces/inferrum inferrum-devcontainer \
+docker exec -u vscode -w /workspaces/tegel tegel-devcontainer \
   bash tools/oldgpu/verify-in-container.sh
 
-docker rm -f inferrum-devcontainer
+docker rm -f tegel-devcontainer
 ```
 
 ### 3.3 Exact configure/build/test commands inside the container
@@ -146,85 +146,85 @@ docker rm -f inferrum-devcontainer
 Legacy (CUDA 12.9 + distro g++-13):
 
 ```sh
-/usr/bin/cmake -S /workspaces/inferrum -B /tmp/inferrum-build-legacy -G Ninja \
+/usr/bin/cmake -S /workspaces/tegel -B /tmp/tegel-build-legacy -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-13 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
-  -DCMAKE_CUDA_COMPILER=/opt/inferrum/toolkits/cuda-12.9-clean/bin/nvcc \
+  -DCMAKE_CUDA_COMPILER=/opt/tegel/toolkits/cuda-12.9-clean/bin/nvcc \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 \
-  -DINFERRUM_PROFILE=legacy \
+  -DTEGEL_PROFILE=legacy \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 
-/usr/bin/cmake --build /tmp/inferrum-build-legacy -j "$(nproc)" --target \
+/usr/bin/cmake --build /tmp/tegel-build-legacy -j "$(nproc)" --target \
   basalt_backend_common basalt_backend_pascal basalt_backend_volta \
   basalt_backend_turing basalt_backend_ampere \
   backend_backend_caps_test backend_backend_codec_test backend_backend_ext_test \
   backend_backend_plan_test backend_backend_registry_test backend_host_gating_test \
-  inferrum_arch_probe
+  tegel_arch_probe
 
 for t in backend_backend_caps_test backend_backend_codec_test backend_backend_ext_test \
          backend_backend_plan_test backend_backend_registry_test backend_host_gating_test; do
-  /tmp/inferrum-build-legacy/$t
+  /tmp/tegel-build-legacy/$t
 done
 
 python3 tools/backend/check_arch_coverage.py --profile legacy \
-  --cuobjdump /opt/inferrum/toolkits/cuda-12.9-clean/bin/cuobjdump \
-  /tmp/inferrum-build-legacy/inferrum_arch_probe
+  --cuobjdump /opt/tegel/toolkits/cuda-12.9-clean/bin/cuobjdump \
+  /tmp/tegel-build-legacy/tegel_arch_probe
 ```
 
 Modern (CUDA 13 + distro g++-13):
 
 ```sh
-/usr/bin/cmake -S /workspaces/inferrum -B /tmp/inferrum-build-modern -G Ninja \
+/usr/bin/cmake -S /workspaces/tegel -B /tmp/tegel-build-modern -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-13 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
-  -DCMAKE_CUDA_COMPILER=/opt/inferrum/toolkits/cuda-13.0-clean/bin/nvcc \
+  -DCMAKE_CUDA_COMPILER=/opt/tegel/toolkits/cuda-13.0-clean/bin/nvcc \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 \
-  -DINFERRUM_PROFILE=modern \
+  -DTEGEL_PROFILE=modern \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 
-/usr/bin/cmake --build /tmp/inferrum-build-modern -j "$(nproc)" --target \
+/usr/bin/cmake --build /tmp/tegel-build-modern -j "$(nproc)" --target \
   basalt_backend_common basalt_backend_turing basalt_backend_ampere \
   backend_backend_caps_test backend_backend_codec_test backend_backend_ext_test \
   backend_backend_plan_test backend_backend_registry_test backend_host_gating_test \
-  inferrum_arch_probe
+  tegel_arch_probe
 
 for t in backend_backend_caps_test backend_backend_codec_test backend_backend_ext_test \
          backend_backend_plan_test backend_backend_registry_test backend_host_gating_test; do
-  /tmp/inferrum-build-modern/$t
+  /tmp/tegel-build-modern/$t
 done
 
 python3 tools/backend/check_arch_coverage.py --profile modern \
-  --cuobjdump /opt/inferrum/toolkits/cuda-13.0-clean/bin/cuobjdump \
-  /tmp/inferrum-build-modern/inferrum_arch_probe
+  --cuobjdump /opt/tegel/toolkits/cuda-13.0-clean/bin/cuobjdump \
+  /tmp/tegel-build-modern/tegel_arch_probe
 ```
 
 `tools/oldgpu/build-profile.sh <legacy|modern> [build-dir]` runs exactly these steps, and
 `tools/oldgpu/verify-in-container.sh` runs the version/overlay checks plus both profiles from fresh
-temporary build directories. `-DINFERRUM_PROFILE=auto` also selects these profiles automatically
-from the CUDA version (CUDA 12.9 -> legacy, CUDA 13 -> modern). `-DINFERRUM_PROFILE=upstream` is
+temporary build directories. `-DTEGEL_PROFILE=auto` also selects these profiles automatically
+from the CUDA version (CUDA 12.9 -> legacy, CUDA 13 -> modern). `-DTEGEL_PROFILE=upstream` is
 only for upstream Blackwell donor builds.
 
 ## 4. Verification evidence (inside the container, 2026-12-22)
 
-Run via `tools/oldgpu/container.sh verify` (container `inferrum-devcontainer`, image
-`inferrum-devcontainer:ubuntu-24.04`, 1m17s wall):
+Run via `tools/oldgpu/container.sh verify` (container `tegel-devcontainer`, image
+`tegel-devcontainer:ubuntu-24.04`, 1m17s wall):
 
 - Versions: Ubuntu 24.04.3 LTS, glibc 2.39, `g++-13`/`g++` 13.3.0, cmake 3.28.3, ninja 1.11.1,
   python3 3.12.3, numpy 1.26.4.
 - Clean headers: CUDA 12.9 clean overlay sha256 `2f2189d1…a2ed4f`, CUDA 13.0 clean overlay sha256
   `decdc28e…916ff8` (both match the pristine headers; both toolkit overlays compile `.cu` sources on
   Ubuntu 24.04 without the host glibc-C23 patch).
-- Legacy configure: `-- inferrum: profile legacy, CUDA 12.9.86, CUDA arch
+- Legacy configure: `-- tegel: profile legacy, CUDA 12.9.86, CUDA arch
   60-real;61-real;70-real;72-real;75-real;80-real;86-real`; `basalt_backend_common`,
   `basalt_backend_pascal`, `basalt_backend_volta`, `basalt_backend_turing`,
-  `basalt_backend_ampere`, all six backend host test executables and `inferrum_arch_probe` built.
-- Modern configure: `-- inferrum: profile modern, CUDA 13.0.88, CUDA arch 75-real;80-real;86-real`;
+  `basalt_backend_ampere`, all six backend host test executables and `tegel_arch_probe` built.
+- Modern configure: `-- tegel: profile modern, CUDA 13.0.88, CUDA arch 75-real;80-real;86-real`;
   `basalt_backend_common`, `basalt_backend_turing`, `basalt_backend_ampere`, all six backend host
-  tests and `inferrum_arch_probe` built.
+  tests and `tegel_arch_probe` built.
 - Host tests: `backend_backend_caps_test`, `backend_backend_codec_test`,
   `backend_backend_ext_test`, `backend_backend_plan_test`, `backend_backend_registry_test`,
   `backend_host_gating_test` all exit 0 in both profiles (`host_gating_test: ok`); build is
@@ -254,7 +254,7 @@ Run via `tools/oldgpu/container.sh verify` (container `inferrum-devcontainer`, i
 - Proper host fix when someone has root: install `nvidia-container-toolkit`, then either
   `sudo nvidia-ctk runtime configure --runtime=docker` or
   `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, and restart Docker; verify with
-  `docker run --rm --gpus all inferrum-devcontainer:ubuntu-24.04 nvidia-smi -L`.
+  `docker run --rm --gpus all tegel-devcontainer:ubuntu-24.04 nvidia-smi -L`.
 
 **Safe container-side alternative (no host changes; verified with `nvidia-smi`, no GPU compute):**
 
@@ -269,7 +269,7 @@ docker run --rm \
   -v /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.620.73.04:/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.620.73.04:ro \
   -v /usr/lib/x86_64-linux-gnu/libcuda.so.1:/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro \
   -v /usr/lib/x86_64-linux-gnu/libcuda.so.620.73.04:/usr/lib/x86_64-linux-gnu/libcuda.so.620.73.04:ro \
-  inferrum-devcontainer:ubuntu-24.04 \
+  tegel-devcontainer:ubuntu-24.04 \
   nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
 ```
 

@@ -21,9 +21,9 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t blockbytes = block ? (size_t) block_session_bytes(g, m.w.dflash) : 0;
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
-    // INFERRUM-BEGIN: backend path advances GDN state in place (no draft/verify), so no alternate state buffer (T5)
+    // TEGEL-BEGIN: backend path advances GDN state in place (no draft/verify), so no alternate state buffer (T5)
     const bool alt = !m.backend_active() && (!pooled || m.sessions_made++ == 0);
-    // INFERRUM-END
+    // TEGEL-END
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
@@ -82,7 +82,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     size_t cell_next = 0;
     if (pooled) {
         const std::vector<uint64_t> per = pool_cells(g, m.o);
-        // INFERRUM-BEGIN: backend attention kernels address cells as slot * (n_kv * head_dim) and do not read
+        // TEGEL-BEGIN: backend attention kernels address cells as slot * (n_kv * head_dim) and do not read
         // KvCacheView::cell_stride; give each cache its own pooled range so its stride equals its packed row bytes.
         // (All fp16 attention caches have the same row bytes; drafting is disabled on the migrated path so there is
         // no MTP cache in this list.)  The per-position byte total is unchanged.
@@ -96,7 +96,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         } else if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) {
             return false;
         }
-        // INFERRUM-END
+        // TEGEL-END
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
     const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
@@ -227,9 +227,9 @@ void free_state(SessionState& st) {
 
 Session::~Session() {
     if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
-    // INFERRUM-BEGIN: release the backend sampler scratch (T5)
+    // TEGEL-BEGIN: release the backend sampler scratch (T5)
     if (be_sample_scratch_) cudaFree(be_sample_scratch_);
-    // INFERRUM-END
+    // TEGEL-END
     st_.peer.reset();
     free_state(st_);
     if (done_) cudaEventDestroy(done_);

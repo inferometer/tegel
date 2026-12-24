@@ -23,8 +23,8 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
-// INFERRUM-BEGIN: old-GPU Qwen4 capability/format/memory gate (model-owned extension planner)
-#if defined(BASALT_INFERRUM_OLDGPU)
+// TEGEL-BEGIN: old-GPU Qwen4 capability/format/memory gate (model-owned extension planner)
+#if defined(BASALT_TEGEL_OLDGPU)
 #include "basalt/backend/cuda/probe.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/ext.hpp"
@@ -37,7 +37,7 @@
 #include <set>
 #include <sstream>
 #endif
-// INFERRUM-END
+// TEGEL-END
 
 namespace basalt::models::qwen4exp {
 
@@ -106,8 +106,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
-        // INFERRUM-BEGIN: old-GPU Qwen4 capability/format/memory gate
-#if defined(BASALT_INFERRUM_OLDGPU)
+        // TEGEL-BEGIN: old-GPU Qwen4 capability/format/memory gate
+#if defined(BASALT_TEGEL_OLDGPU)
         {
             using QF = basalt::backend::QuantFormat;
             // Register the model-owned Phase 1 extension tables once at loader start (idempotent; the gate still
@@ -315,7 +315,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards);
         }
 #endif
-        // INFERRUM-END
+        // TEGEL-END
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)
@@ -425,8 +425,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         tp.active = true;
         tp.dev = o.gpus.cards[1].device;
         // both halves run the main card's kernels: any two cards of the build's architecture
-        // INFERRUM-BEGIN: old-GPU profiles gate tensor cards per device by profile capability and backend-family equality
-#if defined(BASALT_INFERRUM_OLDGPU)
+        // TEGEL-BEGIN: old-GPU profiles gate tensor cards per device by profile capability and backend-family equality
+#if defined(BASALT_TEGEL_OLDGPU)
         int m0 = 0, n0 = 0, m1 = 0, n1 = 0;
         auto cc_of = [](int d, int& major, int& minor) {
             return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
@@ -463,7 +463,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                          basalt::core::cuda_cc_name() + " only");
         }
 #endif
-        // INFERRUM-END
+        // TEGEL-END
         // TP=2 holds 100% of experts across the 2 GPUs (50% each): adaptive swaps are not needed
         o.adapt_every = 0;
         o.adapt_swaps = 0;
@@ -486,8 +486,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (split_want && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
             !basalt::core::cuda_cc_is_ours(major, minor)) {
-            // INFERRUM-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
-#if defined(BASALT_INFERRUM_OLDGPU)
+            // TEGEL-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
+#if defined(BASALT_TEGEL_OLDGPU)
             basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(d) + " is sm_" +
                                                                       std::to_string(major * 10 + minor) + "; " +
                                                                       basalt::core::cuda_cc_unsupported_reason(major, minor));
@@ -497,7 +497,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                                                       ", the prompt layers' kernels are " +
                                                                       basalt::core::cuda_cc_name() + " only");
 #endif
-            // INFERRUM-END
+            // TEGEL-END
             split_want = false;
         }
     }
