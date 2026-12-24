@@ -2,9 +2,9 @@
 #include "model/host_sampler.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
-#include <numeric>
 
 namespace basalt::model {
 
@@ -31,6 +31,100 @@ const char* unsupported(const kernels::SamplerParams& p) {
     if (p.think_temperature >= 0.0f) return "a separate thinking temperature";
     return nullptr;
 }
+
+constexpr int kLanes = 8, kBlock = 512;
+
+/// exp(x) for x <= 0, zero under -700: plain arithmetic, so that a loop over it runs in vector registers.
+inline double exp_neg(double x) {
+    const double c = x > -700.0 ? x : -700.0;
+    const double shifted = c * 1.4426950408889634 + 0x1.8p52, n = shifted - 0x1.8p52;
+    const double r = (c - n * 0x1.62e42feep-1) - n * 0x1.a39ef35793c76p-33;
+    double e = 1.0 / 479001600 * r + 1.0 / 39916800;
+    e = e * r + 1.0 / 3628800;
+    e = e * r + 1.0 / 362880;
+    e = e * r + 1.0 / 40320;
+    e = e * r + 1.0 / 5040;
+    e = e * r + 1.0 / 720;
+    e = e * r + 1.0 / 120;
+    e = e * r + 1.0 / 24;
+    e = e * r + 1.0 / 6;
+    e = e * r + 0.5;
+    e = (e * r + 1.0) * r + 1.0;
+    const double scaled = std::bit_cast<double>(std::bit_cast<uint64_t>(e) + (std::bit_cast<uint64_t>(shifted) << 52));
+    return x > -700.0 ? scaled : 0.0;
+}
+
+float largest(const float* l, int n) {
+    float m[kLanes];
+    std::fill_n(m, kLanes, -INFINITY);
+    int v = 0;
+    for (; v + kLanes <= n; v += kLanes)
+        for (int j = 0; j < kLanes; ++j) m[j] = l[v + j] > m[j] ? l[v + j] : m[j];
+    for (; v < n; ++v) m[0] = l[v] > m[0] ? l[v] : m[0];
+    return *std::max_element(m, m + kLanes);
+}
+
+/// The sum of every token's weight: a million or more operations a draw, hence the build for AVX2 beside the plain one.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((target_clones("avx2", "default")))
+#endif
+double total_weight(const float* l, int n, double top, double temperature) {
+    double lane[kLanes] = {}, w[kBlock];
+    for (int from = 0; from < n; from += kBlock) {
+        const int m = std::min(kBlock, n - from);
+        for (int i = 0; i < m; ++i) w[i] = exp_neg((static_cast<double>(l[from + i]) - top) / temperature);
+        std::fill(w + m, w + kBlock, 0.0);
+        for (int i = 0; i < kBlock; i += kLanes)
+            for (int j = 0; j < kLanes; ++j) lane[j] += w[i + j];
+    }
+    double sum = 0.0;
+    for (const double x : lane) sum += x;
+    return sum;
+}
+
+/// The tokens best first, ties to the lower id. A draw needs few of them, so they are taken in bands below the best logit.
+class Ranked {
+public:
+    Ranked(const float* l, int n, float top, double temperature)
+        : l_(l), n_(n), top_(top), step_(static_cast<float>(8.0 * temperature)) {}
+
+    int32_t at(int i) {
+        while (static_cast<int>(order_.size()) <= i) {
+            while (heap_.empty()) widen();
+            std::pop_heap(heap_.begin(), heap_.end(), After{l_});
+            order_.push_back(heap_.back());
+            heap_.pop_back();
+        }
+        return order_[static_cast<size_t>(i)];
+    }
+
+private:
+    struct After {
+        const float* l;
+        bool operator()(int32_t a, int32_t b) const { return l[a] != l[b] ? l[a] < l[b] : a > b; }
+    };
+    void widen() {
+        const float above = cut_, next = top_ - step_;
+        cut_ = bands_++ < 3 && next < above ? next : -INFINITY;
+        step_ *= 4.0f;
+        const bool rest = cut_ == -INFINITY;
+        for (int from = 0; from < n_; from += kBlock) {
+            const int to = std::min(from + kBlock, n_);
+            int inside = 0;
+            for (int v = from; v < to; ++v) inside += static_cast<int>(rest || l_[v] >= cut_) & static_cast<int>(!(l_[v] >= above));
+            if (inside == 0) continue;
+            for (int v = from; v < to; ++v)
+                if ((rest || l_[v] >= cut_) && !(l_[v] >= above)) heap_.push_back(v);
+        }
+        std::make_heap(heap_.begin(), heap_.end(), After{l_});
+    }
+
+    const float* l_;
+    int n_;
+    float top_, step_, cut_ = INFINITY;
+    int bands_ = 0;
+    std::vector<int32_t> heap_, order_;
+};
 
 }  // namespace
 
@@ -60,38 +154,27 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
         }
         logits = changed.data();
     }
-    const int best = static_cast<int>(std::max_element(logits, logits + n_vocab) - logits);
-    if (!std::isfinite(logits[best])) {
+    const float highest = largest(logits, n_vocab);
+    if (!std::isfinite(highest)) {
         err = "no token is left to draw";
         return false;
     }
     if (greedy) {
-        token = best;
+        token = static_cast<int32_t>(std::find(logits, logits + n_vocab, highest) - logits);
         return true;
     }
 
-    const double top = logits[best], temperature = p.temperature;
-    const auto weight = [&](int32_t v) { return std::exp((static_cast<double>(logits[v]) - top) / temperature); };
-    // the tokens in order, best first and ties to the lower id, taken from a heap as far as the draw needs them
-    std::vector<int32_t> heap(static_cast<size_t>(n_vocab)), order;
-    std::iota(heap.begin(), heap.end(), 0);
-    const auto after = [&](int32_t a, int32_t b) { return logits[a] != logits[b] ? logits[a] < logits[b] : a > b; };
-    std::make_heap(heap.begin(), heap.end(), after);
-    const auto at = [&](int i) {
-        while (static_cast<int>(order.size()) <= i) {
-            std::pop_heap(heap.begin(), heap.end(), after);
-            order.push_back(heap.back());
-            heap.pop_back();
-        }
-        return order[static_cast<size_t>(i)];
-    };
+    const double top = highest, temperature = p.temperature;
+    const auto weight = [&](int32_t v) { return exp_neg((static_cast<double>(logits[v]) - top) / temperature); };
+    Ranked ranked(logits, n_vocab, highest, temperature);
+    const auto at = [&](int i) { return ranked.at(i); };
 
     const int listed = kernels::sampler_list_len(p.top_k, n_vocab);
     double total = 0.0;
     if (listed < n_vocab)
         for (int i = 0; i < listed; ++i) total += weight(at(i));
     else
-        for (int32_t v = 0; v < n_vocab; ++v) total += weight(v);
+        total = total_weight(logits, n_vocab, top, temperature);
 
     int kept = listed;
     double mass = total;
