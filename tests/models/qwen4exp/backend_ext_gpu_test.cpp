@@ -584,9 +584,9 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
 
 /// Block selection against the host reference: short, partial-block, tied and long rows.
 void test_qsa_select() {
-    const int64_t ID = 128, IH = 4, BL = 4, mb = 2600, topk = 2048, cap = topk + BL - 1;
-    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999};
-    const int rows = 8;
+    const int64_t ID = 128, IH = 4, BL = 4, mb = 8256, topk = 2048, cap = topk + BL - 1;
+    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999, 32003};
+    const int rows = 9;
     for (const bool ties : {false, true}) {
         std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID));
         const std::vector<float> dead = randn(static_cast<size_t>(ID));
@@ -635,11 +635,11 @@ void test_qsa_select() {
             check(std::equal(got.begin() + r * cap, got.begin() + (r + 1) * cap, want.begin() + r * cap),
                   "qsa_select row of " + std::to_string(n_kvs[r]) + (ties ? " cells, tied" : " cells"));
         d.rows = 1;
-        d.steps += 7 * 4;
+        d.steps += 8 * 4;
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) ops->qsa_select(*device, plan, d);
         cu(cudaStreamSynchronize(stream), "bench");
-        std::printf("  bench qsa_select 1 row of 9999 cells: %.1f us\n",
+        std::printf("  bench qsa_select 1 row of 32003 cells: %.1f us\n",
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
         free_all();
     }
