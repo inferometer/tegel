@@ -4,8 +4,10 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/conversation_stream.hpp"
 #include "basalt/model/adapter.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +15,19 @@
 #include <vector>
 
 namespace basalt::model {
+
+/// One layer's cells below a position: `shape` as a parked copy records them, with empty buffers, and where each buffer's
+/// bytes lie on `device` (keys, values, their scales, the indexer's pooled rows).  A smaller position's bytes are the front
+/// of a larger one's.
+struct ConversationCells {
+    struct Part {
+        uint8_t* at = nullptr;
+        size_t bytes = 0;
+    };
+    core::ConversationKv shape;
+    std::array<Part, 5> parts;
+    int device = -1;
+};
 
 /// Every call makes the devices it uses current itself. A call that returns false leaves its reason in error().
 class Conversation {
@@ -53,6 +68,16 @@ public:
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
+    /// The layers' cells below `positions`; none for a runtime whose conversations cannot be parked.
+    virtual std::vector<ConversationCells> cells(int64_t positions) const { (void) positions; return {}; }
+    /// The positions behind one pooled row of cells().
+    virtual int64_t pooled_cells() const { return 1; }
+    /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have
+    /// landed when it returns. Several threads may call it at once.
+    virtual bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+        (void) device; (void) to; (void) from; (void) bytes; (void) to_host;
+        return false;
+    }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;

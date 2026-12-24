@@ -339,6 +339,9 @@ public:
         position_ = position;
         forget_cells(position - 1);
     }
+    std::vector<model::ConversationCells> cells(int64_t positions) const override;
+    int64_t pooled_cells() const override { return gm_.idx_block; }
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
@@ -3709,23 +3712,69 @@ bool OldGpuQwen4Runtime::keep_rows(int kept) {
     return true;
 }
 
-/// The recurrent state in device memory. The K/V cells and the indexer's complete blocks go by position, so they stay valid
+/// The recurrent state in device memory, layer by layer: its bytes are the same wherever the cards divide the layers, so
+/// a stored conversation outlives another division. The K/V cells and the indexer's complete blocks go by position, so they stay valid
 /// below any position the state is taken back to.
 void OldGpuQwen4Runtime::running_state(core::RunningState& s) const {
     s = core::RunningState{};
     s.stream = stream_;
-    if (n_gdn_ > 0)
-        s.regions.push_back({d_gdn_state_all_, static_cast<size_t>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_))});
     if (ple_hist_dev_ != nullptr)
         s.regions.push_back({ple_hist_dev_, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
-    for (const LayerRuntime& L : layers_)   // the open block's keys, then the dead key
-        if (L.is_qsa) s.regions.push_back({L.qsa_ib.tail, static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float)});
+    for (const LayerRuntime& L : layers_) {
+        if (L.gdn_slot >= 0) s.regions.push_back({gdn_state(L, d_gdn_state_all_), static_cast<size_t>(gdn_state_bytes_)});
+        if (L.is_qsa) s.regions.push_back({L.qsa_ib.tail, static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float)});   // the open block's keys, then the dead key
+    }
     if (next_ == nullptr) return;
     core::RunningState there;
     next_->running_state(there);
     s.peer_regions = std::move(there.regions);
     s.peer_stream = there.stream;
     s.peer_device = next_->dev_index_;
+}
+
+/// The QSA layers' K/V pages, which lie in the order of their positions, and the indexer's rows.
+std::vector<model::ConversationCells> OldGpuQwen4Runtime::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    const size_t cells = static_cast<size_t>((positions + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize);
+    const size_t rows = static_cast<size_t>(positions / gm_.idx_block + 1), heads = static_cast<size_t>(gm_.n_head_kv);
+    for (const LayerRuntime& L : layers_) {
+        if (!L.is_qsa) continue;
+        const QsaKvPools& pools = L.qsa_pools;
+        model::ConversationCells& c = all.emplace_back();
+        c.device = dev_index_;
+        c.shape.format = static_cast<int>(pools.mode);
+        c.shape.cells = static_cast<int64_t>(cells);
+        c.shape.heads = gm_.n_head_kv;
+        c.shape.head_dim = gm_.head_dim;
+        c.shape.page_size = kQsaPageSize;
+        c.shape.pooled_rows = static_cast<int64_t>(rows);
+        c.shape.idx_dim = gm_.idx_key_dim;
+        const auto part = [](const auto* at, size_t n) {
+            return model::ConversationCells::Part{reinterpret_cast<uint8_t*>(const_cast<std::remove_cv_t<std::remove_pointer_t<decltype(at)>>*>(at)), n * sizeof *at};
+        };
+        const size_t values = cells * heads * static_cast<size_t>(gm_.head_dim), scales = cells * heads * static_cast<size_t>(gm_.head_dim / 64);
+        if (pools.mode == QsaKvMode::F16) {
+            c.parts[0] = part(pools.k_pool, values);
+            c.parts[1] = part(pools.v_pool, values);
+        } else {
+            c.parts[0] = part(pools.k_q, values);
+            c.parts[1] = part(pools.v_q, values);
+            c.parts[2] = part(pools.k_scale, scales);
+            c.parts[3] = part(pools.v_scale, scales);
+        }
+        c.parts[4] = part(L.qsa_ib.pooled, rows * static_cast<size_t>(gm_.idx_key_dim));
+    }
+    if (next_ == nullptr) return all;
+    std::vector<model::ConversationCells> there = next_->cells(positions);
+    std::move(there.begin(), there.end(), std::back_inserter(all));
+    return all;
+}
+
+bool OldGpuQwen4Runtime::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    if (device != dev_index_) return next_ != nullptr && next_->copy_cells(device, to, from, bytes, to_host);
+    const core::OnDevice on(dev_index_);
+    return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
+           cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
 bool OldGpuQwen4Runtime::reset() {

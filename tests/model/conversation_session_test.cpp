@@ -1,7 +1,9 @@
 // tests/model/conversation_session_test.cpp - the logits a prompt read hands out, over a conversation that only counts.
 #include "model/conversation_session.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 using namespace basalt::model;
@@ -12,7 +14,7 @@ static void check(bool ok, const char* what) {
 }
 
 /// Takes three tokens a feed; a row's logits are its position and its token.
-class Counting final : public Conversation {
+class Counting : public Conversation {
 public:
     int64_t vocab() const override { return 2; }
     int64_t max_context() const override { return 100; }
@@ -94,6 +96,103 @@ static void windows() {
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
 }
 
+/// Two layers' cells, two bytes a position each and a pooled row for every four, on two devices.
+class Parking final : public Counting {
+public:
+    std::vector<uint8_t> k[2], v[2], pooled[2];
+    bool refuse = false;
+    Parking() {
+        for (int l = 0; l < 2; ++l)
+            for (auto* b : {&k[l], &v[l], &pooled[l]}) b->assign(102, 0);
+    }
+    void fill(int by) {
+        for (int l = 0; l < 2; ++l)
+            for (size_t i = 0; i < 102; ++i) k[l][i] = (uint8_t) (i * 3 + by + l), v[l][i] = (uint8_t) (i * 5 + by + l), pooled[l][i] = (uint8_t) (i * 7 + by + l);
+    }
+    int64_t pooled_cells() const override { return 4; }
+    std::vector<ConversationCells> cells(int64_t positions) const override {
+        std::vector<ConversationCells> all(2);
+        for (int l = 0; l < 2; ++l) {
+            ConversationCells& c = all[(size_t) l];
+            c.device = l;
+            c.shape.cells = (positions + 1) / 2 * 2;
+            c.shape.page_size = 2;
+            c.shape.heads = c.shape.head_dim = c.shape.idx_dim = 1;
+            c.shape.pooled_rows = positions / 4 + 1;
+            c.parts[0] = {const_cast<uint8_t*>(k[l].data()), (size_t) c.shape.cells};
+            c.parts[1] = {const_cast<uint8_t*>(v[l].data()), (size_t) c.shape.cells};
+            c.parts[4] = {const_cast<uint8_t*>(pooled[l].data()), (size_t) c.shape.pooled_rows};
+        }
+        return all;
+    }
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool) override {
+        if (refuse || device < 0 || device > 1) return false;
+        std::memcpy(to, from, bytes);
+        return true;
+    }
+};
+
+/// A stored copy handed over a few bytes at a time.
+class Pieces final : public basalt::core::ConversationKvRead {
+public:
+    explicit Pieces(const std::vector<basalt::core::ConversationKvSource>& from) : from_(from) {}
+    size_t layers() const override { return from_.size(); }
+    uint64_t bytes(size_t layer, int part) const override { return from_[layer].parts[(size_t) part].size; }
+    bool read(const basalt::core::ConversationKvSink& sink, std::string&) override {
+        for (size_t l = 0; l < from_.size(); ++l)
+            for (int p = 0; p < 5; ++p)
+                for (uint64_t at = 0; at < bytes(l, p); at += 3) {
+                    uint8_t piece[3];
+                    const uint64_t n = std::min<uint64_t>(3, bytes(l, p) - at);
+                    if (!from_[l].parts[(size_t) p].read(at, piece, n) || !sink(l, p, at, piece, n)) return false;
+                }
+        return true;
+    }
+
+private:
+    const std::vector<basalt::core::ConversationKvSource>& from_;
+};
+
+/// A conversation's cells leave and come back, whole, cut shorter, and in pieces.
+static void parking() {
+    Parking c, d;
+    const auto s = make_conversation_session(c, "none"), t = make_conversation_session(d, "none");
+    std::vector<basalt::core::ConversationKv> kv;
+    check(s->streams_cells() && s->disk_row_cells() == 4 && s->cells_bytes(9) == 2 * (10 + 10 + 3), "the cells below a position are counted");
+    c.fill(1);
+    check(s->save_cells(kv, 9).ok() && kv.size() == 2 && kv[1].k.size() == 10 && kv[1].pooled.size() == 3, "the cells are copied out");
+    check(t->restore_cells(kv, 9).ok(), "and into another session");
+    const auto same = [&](size_t cells, size_t rows) {
+        bool ok = true;
+        for (int l = 0; l < 2; ++l) {
+            for (size_t i = 0; i < 102; ++i) ok &= d.k[l][i] == (i < cells ? c.k[l][i] : 0) && d.v[l][i] == (i < cells ? c.v[l][i] : 0);
+            for (size_t i = 0; i < 102; ++i) ok &= d.pooled[l][i] == (i < rows ? c.pooled[l][i] : 0);
+        }
+        return ok;
+    };
+    check(same(10, 3), "each cell lands in its place and none past them");
+    d = Parking();
+    check(t->restore_cells(kv, 5).ok() && same(6, 2), "a copy gives the cells below a smaller position");
+    check(!t->restore_cells(kv, 20).ok() && !t->restore_cells(kv, 101).ok(), "but not above its own");
+    auto other = kv;
+    other[0].head_dim = 2;
+    check(!t->restore_cells(other, 5).ok(), "another layout is refused");
+    other = kv;
+    other.pop_back();
+    check(!t->restore_cells(other, 5).ok(), "and so is another number of layers");
+    std::vector<basalt::core::ConversationKvSource> from;
+    d = Parking();
+    check(s->cells_source(from, 9).ok(), "the cells are read where they are");
+    Pieces pieces(from);
+    check(t->restore_cells_read(kv, pieces, 9).ok() && same(10, 3), "and taken in pieces");
+    check(!t->restore_cells_read(kv, pieces, 5).ok(), "of the position asked for only");
+    d.refuse = true;
+    check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && !t->save_cells(kv, 9).ok(), "a failed copy is an error");
+    Counting none;
+    const auto n = make_conversation_session(none, "none");
+    check(!n->streams_cells() && n->cells_bytes(9) == 0 && n->save_cells(kv, 9).status == Status::NotImplemented, "a conversation without cells is not parked");
+}
+
 int main() {
     Counting c;
     const auto s = make_conversation_session(c, "none");
@@ -122,6 +221,7 @@ int main() {
     r.row_logits = [](int row, std::vector<float>&&) { return row < 4; };
     check(!s->prefill_chunk(r).ok(), "a refused row ends the read with an error");
     windows();
+    parking();
     std::printf("conversation_session_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
