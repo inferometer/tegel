@@ -68,16 +68,16 @@ inline size_t slot_checkpoints(int64_t prompt_cache) {
     return prompt_cache > (int64_t) kSlotCheckpoints ? (size_t) prompt_cache : kSlotCheckpoints;
 }
 
-/// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
-/// solo chain and slot 0's slot_checkpoints(prompt_cache) (slot 0 is the solo session: no request sets the solo chain
+/// The most checkpoints the pool reserves for the chains together.  `slots` 0: the solo chain alone, `prompt_cache`.
+/// One slot: the solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain
 /// aside).  More slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, and
-/// slot_checkpoints(prompt_cache) in every slot.
+/// kSlotCheckpoints in every slot.  Individual slots may still retain up to slot_checkpoints(prompt_cache) when the
+/// pool has spare capacity.
 inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
     if (slots <= 0) return (size_t) prompt_cache;
-    const uint64_t per_slot = slot_checkpoints(prompt_cache);
-    if (slots == 1) return (size_t) ((uint64_t) prompt_cache + per_slot);
-    return (size_t) (2 * (uint64_t) prompt_cache + per_slot * (uint64_t) slots);
+    if (slots == 1) return (size_t) prompt_cache + kSlotCheckpoints;
+    return (size_t) (2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots);
 }
 /// Of the RAM that is free, the page cache for `in_file` bytes of weights that every token may read from their file, which
 /// conversations leave alone: half at most, since a file larger than the RAM is read from the drive either way.
