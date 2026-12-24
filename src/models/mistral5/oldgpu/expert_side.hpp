@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,7 +20,6 @@ namespace basalt::models::mistral5::oldgpu {
 
 class ExpertSide {
 public:
-    static constexpr int kMaxItems = 4096;       ///< pairs a launch takes: the hidden rows' buffer
 
     struct Setup {
         const Geometry* geo = nullptr;
@@ -61,6 +61,9 @@ public:
     double link = 1.0;                           ///< its share of the uploads, by its link's speed
 
 private:
+    /// Pairs a launch takes, the hidden rows' buffer: any expert's of a chunk, and many experts' of a short one.
+    int most_items() const { return std::max(4096, s_.max_rows); }
+
     backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, const std::vector<const uint8_t*>& blobs);
 
     Setup s_;

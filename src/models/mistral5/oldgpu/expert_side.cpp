@@ -43,7 +43,7 @@ bool ExpertSide::open(const Setup& s, std::string& err) {
         if (!good(cudaStreamCreateWithFlags(&s_.stream, cudaStreamNonBlocking), "the helper's stream", err)) return false;
     }
     auto& mem = backend::WeightMemory::instance();
-    const size_t pairs = static_cast<size_t>(s.max_rows) * k_, most = std::min<size_t>(kMaxItems, pairs);
+    const size_t pairs = static_cast<size_t>(s.max_rows) * k_, most = std::min(static_cast<size_t>(most_items()), pairs);
     const auto take = [&](auto*& p, size_t n, const char* what) { return good(mem.alloc(reinterpret_cast<void**>(&p), n * sizeof(*p)), what, err); };
     if (!card.open({s.device, s_.stream, s.blob_bytes, s.parts}, err) ||
         !good(cudaHostAlloc(reinterpret_cast<void**>(&items_h_), pairs * sizeof(mx::Item), cudaHostAllocDefault), "the experts' items", err) ||
@@ -94,7 +94,7 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     if (s_.helper && !std::exchange(has_x_, true)) move_rows(r.host_x, x_, nullptr, r.rows, n_in_, s_.stream);
     for (size_t from = 0; from < g.size();) {
         size_t to = from, pairs = 0;
-        while (to < g.size() && (to == from || pairs + g[to].pairs.size() <= kMaxItems)) pairs += g[to++].pairs.size();
+        while (to < g.size() && (to == from || pairs + g[to].pairs.size() <= static_cast<size_t>(most_items()))) pairs += g[to++].pairs.size();
         if (r.rounded) {
             std::vector<PromptExperts::Work> work;
             int at = n_back_;

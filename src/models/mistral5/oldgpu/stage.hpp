@@ -121,7 +121,6 @@ private:
     float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
     float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;
     int32_t *pos_ = nullptr, *ids_ = nullptr, *iota_ = nullptr;
-    uint16_t* emb_ = nullptr;
     // a piece's rows
     float *proj_ = nullptr, *conv_ = nullptr, *ab_ = nullptr, *mix_ = nullptr, *kw_ = nullptr, *xln_ = nullptr, *iq_ = nullptr;
     float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr, *rlog_ = nullptr;

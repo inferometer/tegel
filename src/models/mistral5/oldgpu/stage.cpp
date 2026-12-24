@@ -170,7 +170,6 @@ bool Stage::buffers(std::string& err) {
           take(half_, P * std::max<size_t>(E, static_cast<size_t>(g_.n_ff)), what, err) && take(rlog_, R * g_.n_expert, what, err)))
         return false;
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
-    if (s_.first == 0 && !take(emb_, R * E, what, err)) return false;
     if (n_sdsa_ > 0) {
         uint8_t *a = nullptr, *b = nullptr;
         if (!(take(kw_, P * idx_kw_cols_, what, err) && take(xln_, P * E, what, err) && take(iq_, P * iq, what, err) && take(qf_, P * iq, what, err) &&
@@ -240,8 +239,9 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
         std::memcpy(reinterpret_cast<uint8_t*>(emb_h_) + static_cast<size_t>(r) * row, table + static_cast<size_t>(tokens[r]) * row, row);
     }
-    if (!good(cudaMemcpyAsync(emb_, emb_h_, static_cast<size_t>(rows) * row, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
-    embed_streams(emb_, iota_, rows, g_.n_embd, streams_, stream_);
+    uint16_t* emb = reinterpret_cast<uint16_t*>(upd_);   // no block has written its update yet
+    if (!good(cudaMemcpyAsync(emb, emb_h_, static_cast<size_t>(rows) * row, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
+    embed_streams(emb, iota_, rows, g_.n_embd, streams_, stream_);
     return true;
 }
 
