@@ -7,7 +7,7 @@
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 #include "models/mistral5/oldgpu/model.hpp"
 #endif
 
@@ -29,7 +29,7 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(); }
@@ -72,7 +72,7 @@ public:
         t.name = "tekken";
         return {pretokenizer(), t};
     }
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     program::GpuModes gpu_modes() const override { return {0, 2, 0, false}; }   // the second card holds the later blocks
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "mistral5: no dry run for this card's runtime"; }
     int max_slots() const override { return 1; }
@@ -97,7 +97,7 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
 #endif

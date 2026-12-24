@@ -1,6 +1,6 @@
 // include/basalt/kernels/prefetch.hpp - L2 read-ahead of a device range.
 //
-// INFERRUM-BEGIN: cp.async.bulk.prefetch.L2 is sm_90+; on older targets the same range is warmed with ordinary
+// TEGEL-BEGIN: cp.async.bulk.prefetch.L2 is sm_90+; on older targets the same range is warmed with ordinary
 // prefetch.global.L2 hints (a backoff hint either way: correctness never depends on a line having landed).
 #pragma once
 
@@ -21,4 +21,4 @@ __device__ __forceinline__ void bulk_prefetch_l2(const void* p, uint64_t bytes) 
 }
 
 }  // namespace basalt::kernels
-// INFERRUM-END
+// TEGEL-END

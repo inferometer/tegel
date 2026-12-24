@@ -6,7 +6,7 @@
 
 #include "basalt/kernels/gdn_commit.cuh"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/prefetch.hpp"  // INFERRUM
+#include "basalt/kernels/prefetch.hpp"  // TEGEL
 #include "basalt/kernels/wait_abort.hpp"
 
 #include <cuda_runtime.h>
@@ -474,9 +474,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
-                // INFERRUM-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
+                // TEGEL-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
                 basalt::kernels::bulk_prefetch_l2(src, take & ~15ull);
-                // INFERRUM-END
+                // TEGEL-END
                 last = src + (take & ~15ull) - 16;
             }
             o += take;

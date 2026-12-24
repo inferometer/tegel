@@ -1,13 +1,13 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
-# INFERRUM-BEGIN: old-GPU profiles: the block-scaled MXFP8 target stub (its functions refuse loudly)
-if(BASALT_INFERRUM_OLDGPU)
+# TEGEL-BEGIN: old-GPU profiles: the block-scaled MXFP8 target stub (its functions refuse loudly)
+if(BASALT_TEGEL_OLDGPU)
   set(_museglimmer_stq_mxfp8_src src/oldgpu/stubs/museglimmer_stq_mxfp8_stub.cu)
 else()
   set(_museglimmer_stq_mxfp8_src src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
 endif()
 add_library(museglimmer_stq_mxfp8 STATIC ${_museglimmer_stq_mxfp8_src})
 set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # block-scaled mxf8f6f4 mma
-# INFERRUM-END
+# TEGEL-END
 target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu

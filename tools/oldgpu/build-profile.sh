@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# build-profile.sh - configure, build and run the Inferrum legacy/modern backend toolchain
+# build-profile.sh - configure, build and run the Tegel legacy/modern backend toolchain
 # inside the dev container.
 #
 # Usage (inside the container): bash tools/oldgpu/build-profile.sh <legacy|modern> [build-dir]
-# Default build dir: <repo>/build-<profile>. Pass e.g. /tmp/inferrum-build-legacy for a throwaway build.
+# Default build dir: <repo>/build-<profile>. Pass e.g. /tmp/tegel-build-legacy for a throwaway build.
 #
-# Legacy uses the clean-header CUDA 12.9 overlay (/opt/inferrum/toolkits/cuda-12.9-clean/bin/nvcc),
-# modern uses CUDA 13.0 (/opt/inferrum/toolkits/cuda-13.0-clean/bin/nvcc), both with distro
+# Legacy uses the clean-header CUDA 12.9 overlay (/opt/tegel/toolkits/cuda-12.9-clean/bin/nvcc),
+# modern uses CUDA 13.0 (/opt/tegel/toolkits/cuda-13.0-clean/bin/nvcc), both with distro
 # /usr/bin/g++-13 and /usr/bin/gcc-13 (no host-extracted compiler, no host-patched headers).
 set -euo pipefail
 
@@ -17,7 +17,7 @@ fi
 profile="$1"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 build="${2:-$repo/build-$profile}"
-toolkits="${INFERRUM_TOOLKIT_OVERLAY_DIR:-/opt/inferrum/toolkits}"
+toolkits="${TEGEL_TOOLKIT_OVERLAY_DIR:-/opt/tegel/toolkits}"
 
 case "$profile" in
   legacy)
@@ -49,7 +49,7 @@ jobs="${JOBS:-$(nproc)}"
   -DCMAKE_CXX_COMPILER="$cxx" \
   -DCMAKE_CUDA_COMPILER="$nvcc" \
   -DCMAKE_CUDA_HOST_COMPILER="$cxx" \
-  -DINFERRUM_PROFILE="$profile" \
+  -DTEGEL_PROFILE="$profile" \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 
@@ -65,7 +65,7 @@ targets=(
   backend_backend_registry_test
   backend_host_gating_test
   backend_zha_test
-  inferrum_arch_probe
+  tegel_arch_probe
 )
 if [ "$profile" = legacy ]; then
   targets+=(basalt_backend_pascal basalt_backend_volta)
@@ -91,4 +91,4 @@ echo "== dense_backend_plan_test"
 "$build/dense_backend_plan_test"
 
 python3 "$repo/tools/backend/check_arch_coverage.py" \
-  --profile "$profile" --cuobjdump "$cuobjdump" "$build/inferrum_arch_probe"
+  --profile "$profile" --cuobjdump "$cuobjdump" "$build/tegel_arch_probe"

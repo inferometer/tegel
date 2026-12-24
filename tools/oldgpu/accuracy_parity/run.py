@@ -37,16 +37,16 @@ import sys
 # Model paths local to the old-GPU test box (override with --models-root if needed).
 MODELS = {
     "qwen4": {
-        "basalt": "/mnt/models/inferrum-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt",
+        "basalt": "/mnt/models/tegel-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt",
         "gguf": "/home/shogo/models/gsq/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
     },
     "qwen38": {
-        "basalt": "/mnt/models/inferrum-models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.preserve.basalt",
-        "gguf": "/mnt/models/inferrum-models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.gguf",
+        "basalt": "/mnt/models/tegel-models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.preserve.basalt",
+        "gguf": "/mnt/models/tegel-models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.gguf",
     },
     "nemotron": {
-        "basalt": "/mnt/models/inferrum-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.basalt",
-        "gguf": "/mnt/models/inferrum-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.gguf",
+        "basalt": "/mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.basalt",
+        "gguf": "/mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.gguf",
     },
 }
 
@@ -176,7 +176,7 @@ def compare_logits(ref_path, bas_path, n_divergence, all_match):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--basalt", default="/home/shogo/inferrum/bin/basalt")
+    ap.add_argument("--basalt", default="/home/shogo/tegel/bin/basalt")
     ap.add_argument("--out-dir", default="/home/shogo/runs/infero-fork/accuracy/parity")
     ap.add_argument("--llama-src", default="/home/shogo/llama-nemochonk")
     ap.add_argument("--llama-lib", default="/home/shogo/llama-nemochonk/build-cuda/bin")

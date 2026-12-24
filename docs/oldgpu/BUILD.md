@@ -1,4 +1,4 @@
-# Inferrum old-GPU build (CUDA 12.9 legacy + CUDA 13 modern)
+# Tegel old-GPU build (CUDA 12.9 legacy + CUDA 13 modern)
 
 Fork-owned build documentation for the two release profiles (DECISIONS.md D8/D9). Toolchain
 installation (local g++-13, CUDA 12.9 glibc math header patch) is in
@@ -7,7 +7,7 @@ broken on the kengamine box.
 
 ## Profiles and arch lists
 
-| `INFERRUM_PROFILE` | resolved from | `CMAKE_CUDA_ARCHITECTURES` | per-arch backend libs | notes |
+| `TEGEL_PROFILE` | resolved from | `CMAKE_CUDA_ARCHITECTURES` | per-arch backend libs | notes |
 | --- | --- | --- | --- | --- |
 | `auto` (default) | CUDA < 13 -> `legacy`; CUDA >= 13 -> `modern` | profile default | profile default | see below |
 | `legacy` | explicit | `60-real;61-real;70-real;72-real;75-real;80-real;86-real` | `pascal` (`60/61`), `volta` (`70/72`), `turing` (`75`), `ampere` (`80/86`) | CUDA 12.9 only; cuBLAS 12 has sm_60/61/70/75/80/86 |
@@ -17,13 +17,13 @@ broken on the kengamine box.
 `-DCMAKE_CUDA_ARCHITECTURES=<subset>` may narrow a profile (e.g. `-DCMAKE_CUDA_ARCHITECTURES=86-real`
 for a quick sm_86 dev configure); only sm_60/61/70/72/75/80/86 are accepted, with the profile's
 subset applied to the per-arch backend libraries. sm_89/90/100/103/110/120/121 are rejected in
-old-GPU profiles (use `-DINFERRUM_PROFILE=upstream` for upstream Blackwell donor builds).
+old-GPU profiles (use `-DTEGEL_PROFILE=upstream` for upstream Blackwell donor builds).
 
 `cmake/oldgpu.cmake` validates every arch against `nvcc --list-gpu-arch` and `--list-gpu-code`,
 sets `BASALT_CUDA_ARCHS` (numeric list), `BASALT_CUDA_ARCH_IMAGES` (`sm_XX` list),
 `BASALT_CUDA_ARCH_A` (profile arch list for upstream targets that request it), and defines
-`BASALT_INFERRUM_OLDGPU=1`, `BASALT_INFERRUM_PROFILE_LEGACY=1` or
-`BASALT_INFERRUM_PROFILE_MODERN=1`. It also fails early on CUDA 12.x + GCC > 14 and on the
+`BASALT_TEGEL_OLDGPU=1`, `BASALT_TEGEL_PROFILE_LEGACY=1` or
+`BASALT_TEGEL_PROFILE_MODERN=1`. It also fails early on CUDA 12.x + GCC > 14 and on the
 CUDA 12.x + glibc C23 math header conflict.
 
 ## Configure commands
@@ -31,13 +31,13 @@ CUDA 12.x + glibc C23 math header conflict.
 Legacy (CUDA 12.9, g++-13 local):
 
 ```sh
-/usr/bin/cmake -S /home/shogo/inferrum-wt/t1-build -B build-legacy -G Ninja \
+/usr/bin/cmake -S /home/shogo/tegel-wt/t1-build -B build-legacy -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=/home/shogo/opt/cuda-12.9/bin/nvcc \
   -DCMAKE_C_COMPILER=/home/shogo/opt/gcc-13-local/bin/gcc-13 \
   -DCMAKE_CXX_COMPILER=/home/shogo/opt/gcc-13-local/bin/g++-13 \
   -DCMAKE_CUDA_HOST_COMPILER=/home/shogo/opt/gcc-13-local/bin/g++-13 \
-  -DINFERRUM_PROFILE=legacy \
+  -DTEGEL_PROFILE=legacy \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 ```
@@ -45,10 +45,10 @@ Legacy (CUDA 12.9, g++-13 local):
 Modern (CUDA 13.0, system g++-15 or local g++-13):
 
 ```sh
-/usr/bin/cmake -S /home/shogo/inferrum-wt/t1-build -B build-modern -G Ninja \
+/usr/bin/cmake -S /home/shogo/tegel-wt/t1-build -B build-modern -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=/home/shogo/opt/cuda-13.0/bin/nvcc \
-  -DINFERRUM_PROFILE=modern \
+  -DTEGEL_PROFILE=modern \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 ```
@@ -60,15 +60,15 @@ all models.
 Expected configure lines:
 
 ```
--- inferrum: profile legacy, CUDA 12.9.86, CUDA arch 60-real;61-real;70-real;72-real;75-real;80-real;86-real
--- inferrum: backend libs basalt_backend_pascal;basalt_backend_volta;basalt_backend_turing;basalt_backend_ampere;basalt_backend_common (profile legacy; builtin: .../generated/builtin_backends.inc)
+-- tegel: profile legacy, CUDA 12.9.86, CUDA arch 60-real;61-real;70-real;72-real;75-real;80-real;86-real
+-- tegel: backend libs basalt_backend_pascal;basalt_backend_volta;basalt_backend_turing;basalt_backend_ampere;basalt_backend_common (profile legacy; builtin: .../generated/builtin_backends.inc)
 ```
 
 and for modern:
 
 ```
--- inferrum: profile modern, CUDA 13.0.88, CUDA arch 75-real;80-real;86-real
--- inferrum: backend libs basalt_backend_turing;basalt_backend_ampere;basalt_backend_common
+-- tegel: profile modern, CUDA 13.0.88, CUDA arch 75-real;80-real;86-real
+-- tegel: backend libs basalt_backend_turing;basalt_backend_ampere;basalt_backend_common
 ```
 
 ## CMake scaffold (fork-owned files)
@@ -78,9 +78,9 @@ Files added/changed by T1:
 - `cmake/oldgpu.cmake` (new): profiles, arch validation, toolchain/header checks.
 - `cmake/backend_targets.cmake` (new): per-arch backend static libraries, generated
   `builtin_backends.inc`, link helper, backend host tests, arch probe and coverage targets.
-- `cmake/target_arch.cmake` (marked `INFERRUM-BEGIN/END` seam): calls
+- `cmake/target_arch.cmake` (marked `TEGEL-BEGIN/END` seam): calls
   `basalt_oldgpu_target_arch()` for non-`upstream` profiles; the upstream single-CC block is kept
-  intact behind `INFERRUM_PROFILE=upstream`.
+  intact behind `TEGEL_PROFILE=upstream`.
 - `cmake/requirements.cmake` (marked seam): accepts CUDA >= 12.9 for old-GPU profiles and rejects
   CUDA 12.x + GCC > 14 with a one-line message; calls the pre-project toolchain checks.
 - `CMakeLists.txt` (marked seams): includes `oldgpu.cmake` before `requirements.cmake` and
@@ -88,7 +88,7 @@ Files added/changed by T1:
 - CUDA 12.9 runtime API port: `include/basalt/prefill/cpu_rows.hpp`,
   `src/models/deepseek41/prompt_host.cpp` (CUDA 13's 8-argument `cudaMemcpyBatchAsync` vs CUDA
   12.9's 9-argument form with `size_t* failIdx`; 12.9 path passes `failIdx` and mutable source
-  pointers; marked `INFERRUM-BEGIN/END`). `include/basalt/core/memcpy_batch.hpp` was already
+  pointers; marked `TEGEL-BEGIN/END`). `include/basalt/core/memcpy_batch.hpp` was already
   guarded by `CUDART_VERSION >= 13000` and is unchanged.
 - `tools/backend/arch_probe.cu`: tiny EXCLUDE_FROM_ALL CUDA target compiled for the active
   profile arches (proves all profile arches compile and produces a fatbin for coverage checks).
@@ -112,7 +112,7 @@ Files added/changed by T1:
 - `<build>/generated/builtin_backends.inc` — one `BASALT_BUILT_BACKEND(<family>)` line per
   enabled family that has real sources; an empty file (comment only) until T4/T6/T7 add backends.
 - `BASALT_BACKEND_ARCH_LIBS` / `BASALT_BACKEND_LIBS` cache variables.
-- `inferrum_link_backends(<target>)` — links the backend libraries with a
+- `tegel_link_backends(<target>)` — links the backend libraries with a
   `$<LINK_GROUP:RESCAN,...>` on GNU/Clang linkers (registry in common calls per-arch
   `make_backend()`, arch libs call common helpers). The deferred finalize function links
   `basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`, `basalt-load`, `basalt-plan`,
@@ -124,8 +124,8 @@ Files added/changed by T1:
 
 The T0 drafter capability/arm descriptors and KV ZHA opt-in contract (D0) are documented in
 [BACKEND-API.md](BACKEND-API.md).
-- `inferrum_arch_probe` (EXCLUDE_FROM_ALL) and custom targets `inferrum_probe_coverage`,
-  `inferrum_arch_coverage` (optimistically run the coverage script on the probe or `basalt`).
+- `tegel_arch_probe` (EXCLUDE_FROM_ALL) and custom targets `tegel_probe_coverage`,
+  `tegel_arch_coverage` (optimistically run the coverage script on the probe or `basalt`).
 
 Notes for T0/T2/T4/T6/T7:
 - T0's `src/backend/{registry,device,plan}.cpp`, `src/backend/common/**`,
@@ -150,23 +150,23 @@ a real CUDA fatbin probe. Both profiles succeed on this box:
   basalt_backend_common basalt_backend_pascal basalt_backend_volta \
   basalt_backend_turing basalt_backend_ampere \
   platform_compiler_test kernels_header_tests spec_tests \
-  cublas_library inferrum_arch_probe
+  cublas_library tegel_arch_probe
 
 # modern (CUDA 13 + system g++-15)
 /usr/bin/cmake --build build-modern -j 4 --target \
-  basalt_backend_common platform_compiler_test kernels_header_tests inferrum_arch_probe
+  basalt_backend_common platform_compiler_test kernels_header_tests tegel_arch_probe
 ```
 
-The legacy build produced `sm_60,61,70,72,75,80,86` cubins in `inferrum_arch_probe`; the modern
+The legacy build produced `sm_60,61,70,72,75,80,86` cubins in `tegel_arch_probe`; the modern
 build produced `sm_75,80,86`. Run the coverage tool or CMake targets:
 
 ```sh
 python3 tools/backend/check_arch_coverage.py --profile legacy \
-  --cuobjdump /home/shogo/opt/cuda-12.9/bin/cuobjdump build-legacy/inferrum_arch_probe
+  --cuobjdump /home/shogo/opt/cuda-12.9/bin/cuobjdump build-legacy/tegel_arch_probe
 python3 tools/backend/check_arch_coverage.py --profile modern \
-  --cuobjdump /home/shogo/opt/cuda-13.0/bin/cuobjdump build-modern/inferrum_arch_probe
-/usr/bin/cmake --build build-legacy --target inferrum_probe_coverage
-/usr/bin/cmake --build build-legacy --target inferrum_arch_coverage   # needs full basalt binary
+  --cuobjdump /home/shogo/opt/cuda-13.0/bin/cuobjdump build-modern/tegel_arch_probe
+/usr/bin/cmake --build build-legacy --target tegel_probe_coverage
+/usr/bin/cmake --build build-legacy --target tegel_arch_coverage   # needs full basalt binary
 ```
 
 `check_arch_coverage.py` options: `--profile legacy|modern`, `--arches 60,61,...`, `--forbid
@@ -193,8 +193,8 @@ Compatibility guards were also syntax-checked with both toolkits:
 ## Old-GPU full build (wave 3, agent-buildfix)
 
 The full `basalt` executable links under the old-GPU profiles. The reference upstream/Blackwell
-profile (`INFERRUM_PROFILE=upstream`) is unchanged: every source substitution and arch override
-below is gated on `BASALT_INFERRUM_OLDGPU`.
+profile (`TEGEL_PROFILE=upstream`) is unchanged: every source substitution and arch override
+below is gated on `BASALT_TEGEL_OLDGPU`.
 
 ### Blocker fixes
 
@@ -215,7 +215,7 @@ below is gated on `BASALT_INFERRUM_OLDGPU`.
   `verify_kernels_gdn.cuh` / `attn_chain_kernel.cuh` / `hc_fused_prims.cuh`, inkling2
   `glue.cu`/`ops.cu`).
 - **`src/kernels/cuda/dense_ops_rows.cuh`**: `gdn_gating_proj_kernel` has a cluster-free
-  `GP_S = 1` path under `BASALT_INFERRUM_OLDGPU` (no `__cluster_dims__` / `cg::this_cluster`);
+  `GP_S = 1` path under `BASALT_TEGEL_OLDGPU` (no `__cluster_dims__` / `cg::this_cluster`);
   same K order and arithmetic, deterministic.
 - **Stubbed Blackwell/TMA/cluster prompt and model targets** (`src/oldgpu/stubs/`, selected in
   CMake only for old-GPU profiles; original sources are kept unchanged for upstream builds):
@@ -253,16 +253,16 @@ below is gated on `BASALT_INFERRUM_OLDGPU`.
   - `deepseek41`: `index_key_kernel` has a cluster-free fallback with the same launch geometry and
     reduction order; MXFP4 tensor-core indexer kernels are excluded and the `Fp8` indexer path
     refuses on old-GPU (the Fp16 indexer path remains).
-- **CMake arch policy**: `cmake/oldgpu.cmake` derives `INFERRUM_UPSTREAM_CUDA_ARCHS` (the profile's
+- **CMake arch policy**: `cmake/oldgpu.cmake` derives `TEGEL_UPSTREAM_CUDA_ARCHS` (the profile's
   sm_80/86 subset); `cmake/backend_targets.cmake` applies it through a deferred function to
   upstream CUDA targets (shared kernels, prefill libs, model libs), while per-family backend
-  libraries, `core`, and `inferrum_arch_probe` keep the full profile arch list
-  (`INFERRUM_KEEP_PROFILE_ARCHS`). Upstream/Blackwell single-CC builds are untouched.
+  libraries, `core`, and `tegel_arch_probe` keep the full profile arch list
+  (`TEGEL_KEEP_PROFILE_ARCHS`). Upstream/Blackwell single-CC builds are untouched.
 
 ### Verified builds and host tests
 
 - **Full executable, modern profile (default arches sm_75/80/86)** (`CUDA 13.0.88`, system
-  g++ 15.2, `-DINFERRUM_PROFILE=modern -DBUILD_TESTING=ON -DBASALT_PYTHON_ENV=OFF`):
+  g++ 15.2, `-DTEGEL_PROFILE=modern -DBUILD_TESTING=ON -DBASALT_PYTHON_ENV=OFF`):
   `ninja basalt` builds all 11 model libraries and links `bin/basalt` (v0.10.0, 260 MB).
   `qwen4exp_kernel_stack.hpp` is generated (1248-byte stack limit).
   `bin/basalt --version` and `--list-flags` pass; `check_arch_coverage.py --profile modern`
@@ -275,7 +275,7 @@ below is gated on `BASALT_INFERRUM_OLDGPU`.
   `kernels_header_tests`), plus `version_flag_test`, `list_flags_test`, 10 `qwen4exp_*_test` host
   tests, `tokenizer_test`, `flag_rules_test`, `vision_preprocess_test`; `inkling2_tokenizer_test`
   skips (needs external vocab/pack files).
-- **Legacy toolchain check** (`CUDA 12.9.86`, local g++-13, `-DINFERRUM_PROFILE=legacy`):
+- **Legacy toolchain check** (`CUDA 12.9.86`, local g++-13, `-DTEGEL_PROFILE=legacy`):
   `core` builds with cubins for sm_60/61/70/72/75/80/86; `region_copy.cu` and `iq_kernels.cu` also
   verified directly for sm_60 (and region_copy for sm_75/sm_86).
 - **Legacy profile (`CUDA 12.9.86`, local g++-13, default arches `sm_60;61;70;72;75;80;86`)**:

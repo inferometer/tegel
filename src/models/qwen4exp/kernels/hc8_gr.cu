@@ -1,5 +1,5 @@
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles: the cluster hc8 path is not built (false -> BF16 fused_gr fallback)
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles: the cluster hc8 path is not built (false -> BF16 fused_gr fallback)
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 namespace basalt::kernels {
 bool hc8_gr_read_multi(const FusedGrArgs*, int, int64_t, int64_t, void*) { return false; }
@@ -389,4 +389,4 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 
 }  // namespace basalt::kernels
 
-#endif  // BASALT_INFERRUM_OLDGPU
+#endif  // BASALT_TEGEL_OLDGPU
