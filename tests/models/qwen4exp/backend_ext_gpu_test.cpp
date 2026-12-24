@@ -1063,7 +1063,8 @@ void test_row_products() {
         {QuantFormat::Q4_K, 2048, 512},   {QuantFormat::Q5_K, 4096, 2048},  {QuantFormat::Q6_K, 8192, 256},
         {QuantFormat::IQ2_XXS, 1280, 2560}, {QuantFormat::IQ2_XS, 1280, 2560}, {QuantFormat::IQ2_S, 1280, 2560},
         {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
-        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640}};
+        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::Q8_0, 600, 2080}};   // rows of an odd number of blocks, every other one off a word
     std::vector<std::unique_ptr<Mat>> ms;
     for (const auto& s : shapes) ms.push_back(mat(s.f, s.rows, s.cols));
     const auto linear = [&](const Mat& m, const float* x, int T) {

@@ -460,7 +460,6 @@ Result row_products_op(backend::Device&, const RowProductsArgs& args) {
                 return refused("row_products: unsupported weight format");
             if (p.data == nullptr || p.cols <= 0 || p.cols % 32 != 0 || p.cols % math::block_elems(p.fmt) != 0)
                 return refused("row_products: unsupported matrix shape");
-            if (p.fmt == QuantFormat::Q8_0 && p.cols % 64 != 0) return refused("row_products: Q8_0 rows of an odd number of blocks");
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");

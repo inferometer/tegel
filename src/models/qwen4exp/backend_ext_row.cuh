@@ -81,15 +81,20 @@ struct Span<QuantFormat::Q8_0, G, Round> {
     uint32_t d[G], q[G];
     ROW_FN void read(const uint8_t* p, int t) {
         if constexpr (kWholeWords && G == 8) {
-            // two blocks are 17 words: a scale, 32 codes and a scale over words 0 to 8, 32 codes in words 9 to 16
+            // Two blocks are 17 words: a scale, 32 codes and a scale over words 0 to 8, 32 codes in words 9 to 16.  The odd
+            // rows of a matrix with an odd number of blocks a row begin half a word late, and there the codes that
+            // straddled words are whole and the others straddle.
+            const bool late = (reinterpret_cast<uintptr_t>(p) & 2) != 0;
 #pragma unroll
             for (int g = 0; g < G; g += 2) {
-                const uint8_t* b = p + 34 * g;
-                const uint32_t first = u32(b + 4 * t), middle = u32(b + 32);
-                const uint32_t after = of_thread(first, (t + 1) & 7);
-                q[g] = __funnelshift_rc(first, t == 7 ? middle : after, 16);
-                q[g + 1] = u32(b + 36 + 4 * t);
-                d[g] = of_thread(first, 0) & 0xffffu, d[g + 1] = middle >> 16;
+                const uint8_t* b = p + 34 * g - (late ? 2 : 0);
+                const uint32_t one = u32(b + 4 * t + (late ? 4 : 0)), two = u32(b + 36 + 4 * t);
+                const uint32_t edge = u32(b + (!late ? 32 : t == 0 ? 0 : 68));
+                const uint32_t split = late ? two : one, whole = late ? one : two, after = of_thread(split, (t + 1) & 7);
+                const uint32_t joined = __funnelshift_rc(split, t == 7 ? edge : after, 16), low = of_thread(split, 0) & 0xffffu;
+                const uint32_t high = of_thread(edge, 0) >> 16;
+                q[g] = late ? whole : joined, q[g + 1] = late ? joined : whole;
+                d[g] = late ? high : low, d[g + 1] = late ? low : high;
             }
         } else {
 #pragma unroll
