@@ -118,7 +118,7 @@ NvmlCards read_nvml() {
 }  // namespace
 
 const char* gpu_mode_name(GpuMode m) {
-    return m == GpuMode::Peer ? "peer" : m == GpuMode::Split ? "split" : m == GpuMode::Tensor ? "tensor" : "";
+    return m == GpuMode::Peer ? "peer" : m == GpuMode::Split ? "split" : m == GpuMode::Tensor ? "tensor" : m == GpuMode::Auto ? "auto" : "";
 }
 
 bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err) {
@@ -147,9 +147,9 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err) {
     out = GpuMode::One;
     const std::string t = trim(text);
     if (t.empty()) return true;
-    for (GpuMode m : {GpuMode::Peer, GpuMode::Split, GpuMode::Tensor})
+    for (GpuMode m : {GpuMode::Peer, GpuMode::Split, GpuMode::Tensor, GpuMode::Auto})
         if (t == gpu_mode_name(m)) { out = m; return true; }
-    err = "gpu-mode \"" + t + "\": expected peer, split or tensor; see docs/configuration/gpus.md";
+    err = "gpu-mode \"" + t + "\": expected peer, split, tensor or auto; see docs/configuration/gpus.md";
     return false;
 }
 
@@ -357,7 +357,8 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, const std::vector<GpuCard>& visible) {
     if (c.mode == GpuMode::One) return {};
     const char* name = gpu_mode_name(c.mode);
-    const int most = c.mode == GpuMode::Peer ? m.peer : c.mode == GpuMode::Split ? m.split : m.tensor;
+    const int both = m.chooses ? std::min(m.peer, m.split) : 0;
+    const int most = c.mode == GpuMode::Peer ? m.peer : c.mode == GpuMode::Split ? m.split : c.mode == GpuMode::Auto ? both : m.tensor;
     const std::string head = std::string("gpu-mode ") + name + ": " + model;
     if (most == 0) {
         std::string runs;
@@ -378,7 +379,7 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
     // TEGEL-BEGIN: old-GPU profile peers are gated per-device by profile capability, not by legacy PEER_ADA flags
 #if defined(BASALT_TEGEL_OLDGPU)
     (void) m;
-    for (size_t i = 1; c.mode == GpuMode::Peer && i < c.cards.size(); ++i) {
+    for (size_t i = 1; (c.mode == GpuMode::Peer || c.mode == GpuMode::Auto) && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
         if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
             !core::cuda_cc_peer_compiled(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))

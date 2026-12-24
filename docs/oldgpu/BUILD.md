@@ -247,7 +247,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
   - `mistral5`: `sdsa.cu` old-GPU branch refuses (Blackwell FP8 block-scaled MMA); `ops.cu`
     builds the mbarrier/TMA `gdp_scan_prompt_kernel` only for upstream profiles and the old-GPU
     entry throws; `streams.cu` excludes the cluster `step_kernel` and uses the cluster-free
-    `step_rows_kernel<false>` path.
+    `step_rows_kernel<false>` path. The upstream runtime is not used here: old-GPU builds run the model with
+    `src/models/mistral5/oldgpu`.
   - `inkling2`: the cluster `attn_fused_kernel` is excluded under old-GPU; `attention_window`
     uses the existing split decode attention path.
   - `deepseek41`: `index_key_kernel` has a cluster-free fallback with the same launch geometry and

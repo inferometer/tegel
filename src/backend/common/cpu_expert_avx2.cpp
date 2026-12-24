@@ -415,36 +415,31 @@ struct Acc {
     inline float sum() const { return hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3))); }
 };
 
-/// Dots of R rows with T tokens.  Two accumulator sets at a time keep the additions from waiting on each other.
-template <typename Dec, int R, int T>
-inline void dot_rows(const Tables& t, const uint8_t* row, int64_t row_bytes, int cols, const float* const* act,
-                     float* const* out, int r) {
-    static_assert(R * T <= 2);
+/// Dots of one row with T tokens.  A lone token takes a row at a time as well: decoding a group takes longer than its
+/// additions wait on each other, and the memory's prefetcher follows one row better than two.
+template <typename Dec, int T>
+inline void dot_row(const Tables& t, const uint8_t* row, int cols, const float* const* act, float* const* out, int r) {
+    static_assert(T == 1 || T == 2);
     Acc s0, s1;
     const float* x0 = act[0];
     const float* x1 = act[T - 1];
     constexpr int kGroups = Dec::kElems / 32;
     for (int b = 0; b < cols / Dec::kElems; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * Dec::kBytes;
-        const typename Dec::Block k0(t, blk), k1(t, blk + (R - 1) * row_bytes);
+        const typename Dec::Block k(t, blk);
         for (int i = 0; i < kGroups; ++i) {
             const size_t at = static_cast<size_t>(b * kGroups + i) * 32;
             Group g;
-            Dec::group(t, k0, blk, i, g);
+            Dec::group(t, k, blk, i, g);
             s0.add(g, x0 + at);
             if constexpr (T == 2) s1.add(g, x1 + at);
-            if constexpr (R == 2) {
-                Dec::group(t, k1, blk + row_bytes, i, g);
-                s1.add(g, x0 + at);
-            }
         }
     }
     out[0][r] = s0.sum();
     if constexpr (T == 2) out[1][r] = s1.sum();
-    if constexpr (R == 2) out[0][r + 1] = s1.sum();
 }
 
-// Token pairs share a decoded row; a lone token takes two rows at a time.
+// Token pairs share a decoded row.
 template <typename Dec>
 bool rows_impl(const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt, float* const* out,
                int rows) {
@@ -453,14 +448,9 @@ bool rows_impl(const uint8_t* w, int64_t row_bytes, int cols, const float* const
     const auto row = [&](int r) { return w + static_cast<size_t>(r) * static_cast<size_t>(row_bytes); };
     if (nt > 1)
         for (int r = 0; r < rows; ++r)
-            for (int t = 0; t + 1 < nt; t += 2)
-                dot_rows<Dec, 1, 2>(tab, row(r), row_bytes, cols, act + t, out + t, r);
-    if (nt & 1) {
-        int r = 0;
-        for (; r + 1 < rows; r += 2)
-            dot_rows<Dec, 2, 1>(tab, row(r), row_bytes, cols, act + (nt - 1), out + (nt - 1), r);
-        if (r < rows) dot_rows<Dec, 1, 1>(tab, row(r), row_bytes, cols, act + (nt - 1), out + (nt - 1), r);
-    }
+            for (int t = 0; t + 1 < nt; t += 2) dot_row<Dec, 2>(tab, row(r), cols, act + t, out + t, r);
+    if (nt & 1)
+        for (int r = 0; r < rows; ++r) dot_row<Dec, 1>(tab, row(r), cols, act + (nt - 1), out + (nt - 1), r);
     return true;
 }
 

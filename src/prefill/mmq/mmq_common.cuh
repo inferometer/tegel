@@ -25,8 +25,8 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-#error "the MMQ kernels need int8 tensor cores: compute capability 7.5 or newer"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#error "the MMQ kernels need int8 dot products: compute capability 6.1 or newer"
 #endif
 
 #define WARP_SIZE 32

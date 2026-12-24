@@ -12,7 +12,7 @@
 
 namespace basalt::core {
 
-/// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `kHalfLife` tokens; an
+/// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `half_life` tokens; an
 /// expert takes the coldest place that is large enough for it once it is hotter than the one there by `kMargin`.
 class ExpertHeat {
 public:
@@ -22,10 +22,13 @@ public:
 
     /// `ranked`: (layer, expert), hottest first.  The first `slots` start resident, pair i in place i, and the order
     /// breaks ties until experts have been used.  `layer_size`: the size class of each layer's experts, 0 the smallest
-    /// (empty: all alike); a place has the class of the expert it starts with.
+    /// (empty: all alike); a place has the class of the expert it starts with.  `second_card`: the places from it on are
+    /// another card's (kNone: one card has them all).
     void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked,
-              std::vector<int32_t> layer_size = {}) {
+              std::vector<int32_t> layer_size = {}, double half_life = kHalfLife, int32_t second_card = kNone) {
+        second_card_ = second_card;
         n_expert_ = n_expert;
+        half_life_ = half_life;
         weight_ = 1.0;
         const size_t n = static_cast<size_t>(n_layers * n_expert);
         heat_.assign(n, 0.0);
@@ -35,7 +38,7 @@ public:
         if (layer_size_.empty()) layer_size_.assign(static_cast<size_t>(n_layers), 0);
         size_.assign(static_cast<size_t>(slots), 0);
         sizes_ = static_cast<size_t>(*std::max_element(layer_size_.begin(), layer_size_.end())) + 1;
-        coldest_.assign(static_cast<size_t>(n_layers) * sizes_, {});
+        coldest_.assign(static_cast<size_t>(n_layers) * sizes_ * cards(), {});
         for (size_t i = 0; i < ranked.size(); ++i) {
             const size_t k = key(ranked[i].first, ranked[i].second);
             heat_[k] = 1e-3 * (1.0 - static_cast<double>(i) / static_cast<double>(n));
@@ -51,7 +54,7 @@ public:
     double heat(int64_t layer, int64_t expert) const { return heat_[key(layer, expert)] / weight_; }
 
     /// What one use by the token `ahead` places after the last `advance` adds.
-    double use_weight(int64_t ahead) const { return weight_ * std::exp2(static_cast<double>(ahead) / kHalfLife); }
+    double use_weight(int64_t ahead) const { return weight_ * std::exp2(static_cast<double>(ahead) / half_life_); }
     void use(int64_t layer, int64_t expert, double weight) { heat_[key(layer, expert)] += weight; }
 
     void advance(int64_t tokens) {
@@ -66,15 +69,17 @@ public:
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
     /// `last_layer`: only the layers up to it give up places.  Within a long chunk the later ones have yet to add their
-    /// uses, so their experts look cold just before they are needed.
-    int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max()) {
+    /// uses, so their experts look cold just before they are needed.  `card`: only its places, 0 or 1 (kNone: any).
+    int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(), int card = kNone) {
         const size_t k = key(layer, expert);
         if (owner_.empty() || slot_[k] != kNone) return kNone;
         Places* from = nullptr;
-        const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_;
+        const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_ * cards();
         for (size_t c = 0; c < end; ++c) {
             Places& p = coldest_[c];
-            if (p.empty() || c % sizes_ < static_cast<size_t>(layer_size_[static_cast<size_t>(layer)])) continue;
+            if (p.empty() || c / cards() % sizes_ < static_cast<size_t>(layer_size_[static_cast<size_t>(layer)]) ||
+                (card != kNone && c % cards() != static_cast<size_t>(card)))
+                continue;
             // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
             while (p.top().first != heat_[owner_[static_cast<size_t>(p.top().second)]]) {
                 const int32_t s = p.top().second;
@@ -98,6 +103,7 @@ private:
 
     using Entry = std::pair<double, int32_t>;   // (heat when queued, place), one per place
     int64_t n_expert_ = 0;
+    double half_life_ = kHalfLife;
     double weight_ = 1.0;
     std::vector<double> heat_;
     std::vector<int32_t> slot_;
@@ -106,9 +112,12 @@ private:
     std::vector<int32_t> layer_size_;   // by layer
     std::vector<int32_t> size_;         // by place
     size_t sizes_ = 1;
-    std::vector<Places> coldest_;       // by the resident's layer, then the place's size
+    std::vector<Places> coldest_;       // by the resident's layer, then the place's size, then its card
+    int32_t second_card_ = kNone;
+    size_t cards() const { return second_card_ == kNone ? 1 : 2; }
     Places& places_of(size_t place) {
-        return coldest_[owner_[place] / static_cast<size_t>(n_expert_) * sizes_ + static_cast<size_t>(size_[place])];
+        const size_t card = second_card_ != kNone && place >= static_cast<size_t>(second_card_) ? 1 : 0;
+        return coldest_[(owner_[place] / static_cast<size_t>(n_expert_) * sizes_ + static_cast<size_t>(size_[place])) * cards() + card];
     }
 };
 

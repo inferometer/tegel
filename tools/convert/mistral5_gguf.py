@@ -47,7 +47,7 @@ import quant_codecs as QC
 ARCH = "mistral5"
 SOURCE_ARCHES = ("nemochonk", "mistral5")
 PREFIXES = ("nemochonk.", "mistral5.")
-PACK_TYPE_ID = {"F32": 0, "BF16": 30, "MXFP8": 46}
+PACK_TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "MXFP8": 46}
 FLOAT_TYPES = frozenset({"F32", "F16", "BF16"})
 MXFP4_ID, MXFP8_ID, BF16_ID, F32_ID = 39, 46, 30, 0
 STREAMS = 3

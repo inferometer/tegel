@@ -119,6 +119,12 @@ llama.cpp's NemoChonk converter bakes release transforms into the GGUF; this con
   example IQ2_S/IQ3_S/Q3_K/Q2_K) keeps its MXFP4 layers bit-exact and dequantizes/re-encodes the others to MXFP4 only
   with `--compat-bf16` (recorded in `meta.conversions.experts` and `meta.experts.source_types`); without the flag the
   conversion refuses naming the tensor and type instead of relabelling bytes.
+- Without `--compat-bf16` a dense matrix whose sources are all Q8_0 keeps their bytes (type 8), with its rows reordered
+  and joined as above, and the indexer's keys and weights are two tensors (`idx_k`, `idx_w`): the pack then has the
+  GGUF's own values. The old-GPU backend reads these; the main backend needs
+  the MXFP8 and BF16 forms, so its packs need the flag. The reason to keep them: the release's dense matrices are BF16,
+  and over all rows of its output head and one layer's shared expert the GGUF's Q8_0 values are 0.55 % (rms) from them,
+  the pack made with the flag 2.7 %, because it rounds a second time to three mantissa bits.
 - Any GGUF type change that rounds or dequantizes (K/IQ/Q8_0 dense -> MXFP8/BF16/F32, float -> MXFP8, non-MXFP4
   experts) requires `--compat-bf16`. Exact forms (F32 copy/transform, F16/BF16 -> F32 widening, BF16 copy, or
   F32 -> BF16 when all low 16 bits are zero) do not. Unsupported tensors, `nextn_predict_layers`/MTP blocks, vision
@@ -145,16 +151,8 @@ It re-runs the plan (using the `compat_bf16` mode recorded in `meta.conversions`
 alignment, compares `meta` and every tensor/expert byte with the regenerated conversion, and checks the tokenizer
 sections. `tools/convert/test_convert_mistral5.py` covers a synthetic four-block GGUF end to end.
 
-### Runtime and old-GPU gaps
+### Runtime
 
-The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` + `model.cpp`); on a
-Blackwell sm_120/sm_121 card it loads and runs as the existing Mistral 5 pack does. On an old-GPU profile
-(`BASALT_TEGEL_OLDGPU`, sm_60..86), the model cannot currently run past loading/staging: `sdsa.cu` compiles
-refusing stubs for every sparse-attention/indexer entry point (`kv_store`, `idx_prepare`, `idx_panels`,
-`idx_panel_scores`, `idx_scores`, `idx_topk`, `sdsa_attend*`) because the implementation uses sm_120a FP8
-block-scaled MMA; `ops.cu` compiles the mbarrier/TMA `gdp_scan_prompt` kernel only for upstream profiles and its
-old-GPU entry throws (`needs sm_90 mbarrier/TMA`); `streams.cu` keeps the cluster-free `step_rows_kernel<false>`
-path. Old-GPU builds also stub the MXFP8/window prompt GEMM targets (see `docs/oldgpu/BUILD.md`). Running this pack
-on pre-Blackwell cards therefore needs a real old-GPU backend for the sparse attention/indexer, the DeltaProduct
-prompt scan, and the MXFP8/window products; the converter output itself has no such dependency (the `gguf` tensors
-are the engine's standard MXFP8/BF16/F32 forms and `experts` are standard MXFP4).
+The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` and `model.cpp`). An upstream build
+runs it as the Mistral 5 pack above. An old-GPU build runs it with the backend in `src/models/mistral5/oldgpu`, on one card
+or two; [GPUs](../configuration/gpus.md) says which two-card mode to choose.

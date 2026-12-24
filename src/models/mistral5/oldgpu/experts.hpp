@@ -1,16 +1,14 @@
 // src/models/mistral5/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
 // prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, and
 // a long chunk runs on the card alone, so where an expert runs never shows in the output. The experts off the card are
-// held in page-locked RAM, as many as fit; one that leaves the card takes the RAM of the one that replaced it.
+// held in page-locked RAM, as many as fit, and half the room left keeps copies of residents; a resident without one goes
+// back to RAM when it is replaced, into the place of the expert that replaced it. A helper card, if there is one, holds the
+// next most used and computes those and its share of a prompt's others.
 #pragma once
 
-#include "backend/common/mx_gemm.hpp"
-#include "basalt/core/copy_crew.hpp"
-#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_heat.hpp"
-#include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "models/mistral5/oldgpu/prompt_experts.hpp"
+#include "models/mistral5/oldgpu/expert_side.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -32,18 +30,22 @@ public:
         const ExpertLayer* layers = nullptr;                 ///< this card's MoE layers
         int n_layers = 0;
         int max_rows = 0;
+        bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         int device = 0;
+        int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
         cudaStream_t stream = nullptr;                       ///< the stage's
     };
     ~RoutedExperts();
 
+    /// Device bytes open() takes on card `i`: the main card, then the helper.
+    static uint64_t bytes(const Setup& s, size_t i);
     /// The staging buffers; the resident experts come after everything else has its memory (fill).
     bool open(const Setup& s, std::string& err);
     /// Loads the first experts of the ranking into what the card has free beyond `keep_free` bytes.
     bool fill(uint64_t keep_free, std::string& err);
 
-    /// Reads the experts off the card into page-locked RAM, as many as leave the RAM reserve free.
+    /// Reads the experts off the cards, then the coldest residents, into page-locked RAM, as many as leave the RAM reserve free.
     bool hold(std::string& err);
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
@@ -56,7 +58,7 @@ public:
     /// the layer's other work runs. The next run() is this layer's.
     bool read_ahead(int layer, int rows, std::string& err);
 
-    /// One layer's rows. `ids`, `host_x` and `off` are host memory the card's queued work no longer touches.
+    /// One layer's rows. `ids`, `host_x` and `off` are page-locked memory the cards' queued work no longer touches.
     struct Call {
         int layer = 0, rows = 0;
         bool prompt = false;
@@ -67,26 +69,30 @@ public:
         float* host_out = nullptr;         ///< the same shape, for the pairs `off` the card
         uint8_t* off = nullptr;            ///< [rows * n_used]
     };
-    /// On return the card's pairs are queued on the stream and the CPU's are in host_out.
+    /// On return the CPU's pairs are in host_out, and the stream computes or waits for the cards'.
     bool run(const Call& c, std::string& err);
 
-    int64_t slots() const { return cache_.slots(); }
+    int64_t slots() const { return slots_; }
     int64_t total() const { return s_.n_layers == 0 ? 0 : static_cast<int64_t>(s_.n_layers) * s_.geo->n_expert; }
-    int64_t bytes() const { return cache_.bytes(); }
+    int64_t bytes() const { return slots_ * static_cast<int64_t>(blob_bytes_); }
+    const std::vector<std::unique_ptr<ExpertSide>>& sides() const { return sides_; }
     uint64_t held_bytes() const { return static_cast<uint64_t>(places_) * blob_bytes_; }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 
 private:
-    struct Group {   ///< an expert's pairs
-        int expert = 0;
-        std::vector<int32_t> pairs;
-    };
-    /// Appends the items of groups [from, to) in runs, `blob_of` naming each group's blob on the card.
-    template <class BlobOf>
-    backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, BlobOf blob_of);
-    bool launch(const Call& c, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
-    bool stream_missing(const Call& c, std::vector<Group>& g, std::string& err);
+    /// A side for each card.
+    static std::vector<ExpertSide::Setup> sides_of(const Setup& s);
+    using Group = ExpertSide::Group;
+    ExpertSide& side_of(int32_t slot) const { return *sides_[sides_.size() > 1 && slot >= sides_[1]->first ? 1 : 0]; }
+    bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }
+    uint8_t* on_card(int32_t slot) const { ExpertSide& s = side_of(slot); return s.card.place(slot - s.first); }
+    /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
+    std::vector<std::vector<Group>> deal(std::vector<Group> coming) const;
+    /// What a side sent ahead, then its other groups, each part's products behind its copy.
+    bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
+    std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
+    bool settle_arrivals(std::string& err);
     /// The pairs of `ids` (-1: not among them), whose blobs lie `blob_bytes_` apart from `base` on.
     bool on_cpu(const Call& c, const uint8_t* base, int n, const std::vector<int32_t>& ids, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(s_.geo->n_expert) + static_cast<size_t>(expert); }
@@ -100,44 +106,23 @@ private:
     /// Queues the copy of the expert in `slot` to RAM place `p` before its successor overwrites it.
     bool bring_back(int32_t slot, size_t expert, int32_t p, std::string& err);
 
-    static constexpr int kStageBlobs = 16;       ///< experts a staging buffer holds
-    static constexpr int kStages = 8;            ///< what read_ahead sends at most
-    static constexpr int kHostStages = 3;
+    static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
+    static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;   ///< 9 GiB stay free once the rest is loaded
     static constexpr int kAheadRows = 512;
-    static constexpr int kMaxItems = 4096;       ///< pairs a launch takes: the hidden rows' buffer
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
-    static constexpr int kUploads = 4;           ///< admissions under way at once
-    static constexpr int kCopyHelpers = 3;
     static constexpr int kCpuRows = 256;
     static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, on its int8 cores if it has them
 
-    struct Stage {
-        uint8_t* dev = nullptr;
-        cudaEvent_t copied = nullptr, used = nullptr;
-        std::vector<int32_t> experts;            ///< by place
-    };
-    struct HostStage {                           ///< for the experts the bus cannot read where they are
-        uint8_t* mem = nullptr;
-        cudaEvent_t copied = nullptr;
-    };
-    /// Queues the copies of a layer's experts into `b`, after the last launch that reads it.
-    bool send(Stage& b, int layer, std::vector<int32_t> experts, std::string& err);
+    core::ExpertCard::Source source(int layer, int expert) const { return {expert, blob(layer, expert), place_[key(layer, expert)] >= 0}; }
+
     Setup s_;
     int n_in_ = 0, n_ff_ = 0, k_ = 0;
     size_t blob_bytes_ = 0;
-    core::ExpertCache cache_;
     core::ExpertHeat heat_;
-    core::ExpertUploads uploads_;
-    core::CopyCrew crew_;
-    cudaStream_t copy_ = nullptr;
-    Stage stage_[kStages];
-    HostStage host_stage_[kHostStages];
-    unsigned next_stage_ = 0, next_host_ = 0;
-    int ahead_ = 0;                              ///< stages from next_stage_ on that read_ahead filled
-    backend::mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
-    int n_items_ = 0;
-    float* hidden_ = nullptr;
-    std::unique_ptr<PromptExperts> int8_;
+    std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
+    bool int8_ = false;                          ///< long chunks run on the int8 cores
+    int64_t slots_ = 0;                          ///< every card's places, the main card's first
+    std::vector<int8_t> sent_;                   ///< by expert of the layer read ahead: the side it is on its way to, or -1
     std::vector<int32_t> ram_ids_, file_ids_;
     std::vector<float> ones_, unused_;
     std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()
@@ -148,7 +133,8 @@ private:
     int64_t places_ = 0, in_file_ = 0;
     std::vector<int32_t> place_;                 ///< by expert: its RAM place, or -1
     std::vector<int32_t> spare_;                 ///< RAM places no expert has
-    std::vector<uint8_t> arriving_;              ///< by RAM place: a copy into it is queued on the stream
+    std::vector<uint8_t> arriving_;              ///< by RAM place: a copy into it is queued
+    bool moved_ = false;                         ///< experts are on their way into places or RAM
     std::vector<size_t> owner_;                  ///< by slot
     std::vector<std::pair<int32_t, size_t>> landing_;   ///< (slot, expert) uploads whose RAM place is still read
 };

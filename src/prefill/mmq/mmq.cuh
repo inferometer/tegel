@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// The MMQ kernel: quantized weights times q8_1 activations on int8 tensor cores, grouped by expert (stream-k work
+// The MMQ kernel: quantized weights times q8_1 activations on int8 tensor cores or dp4a, grouped by expert (stream-k work
 // partitioning), for the formats Basalt uses.
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),
 // ggml/src/ggml-cuda/mmq.cuh.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
@@ -195,12 +195,23 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
     return ggml_cuda_mmq_get_config(type, J, fallback).rows_per_warp();
 }
 
-static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config) {
+static constexpr __host__ __device__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config) {
     return config.I * ggml_cuda_mmq_get_sram_stride(config.sram_layout) * 4;
 }
 
 #include "mmq_load_tiles.cuh"
 #include "mmq_vec_dot.cuh"
+#include "mmq_dp4a.cuh"
+
+// A card without int8 tensor cores takes the dots of mmq_dp4a.cuh, two tiles an SM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+static constexpr bool mmq_on_dp4a = true;
+#else
+static constexpr bool mmq_on_dp4a = false;
+#endif
+static constexpr __host__ __device__ int mmq_blocks_per_sm(ggml_type type, int J, bool fallback) {
+    return mmq_on_dp4a ? 2 : ggml_cuda_mmq_get_occupancy(type, J, fallback);
+}
 
 template<ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
@@ -364,12 +375,14 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
 
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() {
-    return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().vec_dot;
+    if constexpr (mmq_on_dp4a) return mmq_dp4a::vec_dot<type, J, fallback>;
+    else return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().vec_dot;
 }
 
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_back() {
-    return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().write_back;
+    if constexpr (mmq_on_dp4a) return mmq_dp4a::write_back<type, J, fallback>;
+    else return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().write_back;
 }
 
 // `fixup`: the tile's sums go whole to this block's slot of the fixup buffer, not to dst.
@@ -409,7 +422,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
 
-#pragma unroll
+#pragma unroll (mmq_on_dp4a ? 1 : 2)
         for (int half = 0; half < 2; ++half) {
 #pragma unroll
             for (int set = 0; set < (wide ? 2 : 1); ++set) {
@@ -434,6 +447,23 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                fixup ? I : tile_x_max_i, fixup ? J : tile_y_max_j);
 }
 
+static constexpr __host__ __device__ size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const bool wide) {
+    const size_t nbs_ids = config.J*sizeof(int);
+    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config);
+    const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
+    return nbs_ids + nbs_x + (wide ? 2 : 1) * GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+}
+
+// Whether the kernel exists for the arch being compiled: a tile has a configuration, and before sm_70 a block has 48 KiB
+// of shared memory.
+static constexpr __device__ bool mmq_tile_built(ggml_type type, int J, bool fallback, bool wide) {
+    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    if (mmq_get_nbytes_shared(config, wide) > 48 * 1024) return false;
+#endif
+    return config.type != GGML_TYPE_COUNT;
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 // The flat path uses `x` and channel/sample strides. The per-expert path loads a matrix base from `x_ptrs`; that generic
@@ -448,7 +478,7 @@ static __device__ __forceinline__ const char * mmq_load_x_ptr(const char * __res
 }
 
 template <ggml_type type, int J, bool fallback, bool has_x_ptrs, bool wide = false>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), mmq_blocks_per_sm(type, J, fallback))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -458,7 +488,7 @@ static __global__ void mul_mat_q(
         const uint3 ntx) {
 
     // Skip unused template specializations for faster compilation:
-    if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
+    if (!mmq_tile_built(type, J, fallback, wide)) {
         __trap();
         return;
     }
@@ -831,13 +861,6 @@ struct mmq_args {
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
     const int * y_low = nullptr;           // optional low halves of 16-bit activation codes (flat weights only)
 };
-
-static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const bool wide) {
-    const size_t nbs_ids = config.J*sizeof(int);
-    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config);
-    const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + (wide ? 2 : 1) * GGML_PAD(nbs_y, config.nthreads*sizeof(int));
-}
 
 // Raises the tile's dynamic shared memory limit once per device (the launches and `mul_mat_q_load` share the flags).
 template <ggml_type type, int J, bool fallback, bool has_x_ptrs, bool wide = false>
