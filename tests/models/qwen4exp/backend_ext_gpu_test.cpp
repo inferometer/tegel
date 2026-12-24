@@ -7,6 +7,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/backend_ext_host.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
@@ -867,7 +868,7 @@ void test_prompt_hc() {
 
 void test_prompt_products() {
     const int rows = 130, cols = 2048, outs = 256, most = 2048;
-    const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= 75;
+    const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= basalt::prefill::mmq::kLeastCc;
     const backend::Result ready = ops->prompt_products(*device, {most, most, 2560});
     check(ready.ok() == covered, "prompt products exist where the card has the instructions");
     if (!ready.ok()) {
