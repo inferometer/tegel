@@ -128,6 +128,7 @@ __device__ __forceinline__ uint32_t pack(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ float2 unpack(uint32_t h) { return __half22float2(*reinterpret_cast<const __half2*>(&h)); }
 /// What rounding x to a half leaves over.
 __device__ __forceinline__ float left(float x) { return x - __half2float(__float2half_rn(x)); }
 
@@ -379,25 +380,28 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
 constexpr int kFpKeys = 16, kFpGroups = kFpKeys / kCells;   // keys of a stage of the FP32 kernel, and its union blocks
 
 struct FpSmem {
-    float k[kFpKeys][kDim], v[kFpKeys][kDim];
+    alignas(16) float k[kFpKeys][kDim];
+    alignas(16) float v[kFpKeys][kDim];
     float weight[kRows][kFpKeys][kHeads];
     float keep[kRows][kHeads];   ///< what a stage's new maximum leaves of the sums so far
-    int32_t pool_row[kFpKeys];
-    uint32_t taken[kFpGroups];
+    int32_t pool_row[3][kFpKeys];   ///< of this stage and the two after it, stage n in n % 3
+    uint32_t taken[3][kFpGroups];
 };
 
 /// Sums v[i] over the lanes; lane i gets the sum of v[i].
-__device__ __forceinline__ float scatter_sum(float (&v)[32], int lane) {
+template <int N>
+__device__ __forceinline__ float scatter_sum(const float (&v)[N], int lane) {
+    if constexpr (N == 1) {
+        return v[0];
+    } else {
+        constexpr int H = N / 2;
+        const bool high = (lane & H) != 0;
+        float half[H];
 #pragma unroll
-    for (int n = 16; n > 0; n >>= 1) {
-        const bool high = (lane & n) != 0;
-#pragma unroll
-        for (int i = 0; i < n; ++i) {
-            const float mine = high ? v[i + n] : v[i], theirs = high ? v[i] : v[i + n];
-            v[i] = mine + __shfl_xor_sync(0xffffffffu, theirs, n);
-        }
+        for (int i = 0; i < H; ++i)
+            half[i] = (high ? v[i + H] : v[i]) + __shfl_xor_sync(0xffffffffu, high ? v[i] : v[i + H], H);
+        return scatter_sum<H>(half, lane);
     }
-    return v[0];
 }
 
 /// qsa_union_attn_kernel without tensor cores.  A warp is a row; a lane has 8 of the 256 dimensions in registers for the
@@ -425,46 +429,64 @@ __global__ void __launch_bounds__(256) qsa_union_fp32_kernel(Args a) {
                 q[h][n] = reinterpret_cast<const float2*>(a.q + (static_cast<int64_t>(row) * a.heads + head0 + h) * kDim)[n * 32 + lane];
         }
     float top = -INFINITY, sum = 0.0f;   // of head `head`, this lane's cells
-    for (int first = 0; first < count; first += kFpGroups) {
-        if (tid < kFpGroups) {
-            const UnionBlock b = first + tid < count ? blocks[first + tid] : UnionBlock{0, 0u};
-            uint32_t taken = b.rows;
+    // a stage's pool rows are looked up two stages ahead and its keys and values read one ahead
+    const int stages = (count + kFpGroups - 1) / kFpGroups;
+    const auto look_up = [&](int stage) {
+        if (tid >= kFpGroups) return;
+        const int at_block = stage * kFpGroups + tid;
+        const UnionBlock b = at_block < count ? blocks[at_block] : UnionBlock{0, 0u};
+        uint32_t taken = b.rows;
 #pragma unroll
-            for (int c = 0; c < kCells; ++c) {
-                const int id = b.id * kCells + c;
-                const int page = ((b.rows >> (8 * c)) & 0xffu) != 0u ? a.page_table[id / a.page_size] : -1;
-                s.pool_row[tid * kCells + c] = page < 0 ? -1 : (page * a.kv_heads + kv) * a.page_size + id % a.page_size;
-                if (page < 0) taken &= ~(0xffu << (8 * c));
-            }
-            s.taken[tid] = taken;
+        for (int c = 0; c < kCells; ++c) {
+            const int id = b.id * kCells + c;
+            const int page = ((b.rows >> (8 * c)) & 0xffu) != 0u ? a.page_table[id / a.page_size] : -1;
+            s.pool_row[stage % 3][tid * kCells + c] = page < 0 ? -1 : (page * a.kv_heads + kv) * a.page_size + id % a.page_size;
+            if (page < 0) taken &= ~(0xffu << (8 * c));
         }
-        __syncthreads();
-#pragma unroll 4
-        for (int i = tid; i < kFpKeys * kDim; i += 256) {
-            const int key = i / kDim, d = i % kDim;
-            const int64_t r = s.pool_row[key];
-            if constexpr (Int8) {
-                const int64_t part = r * kParts + d / 64;
-                const float ks = r < 0 ? 0.0f : __half2float(__ushort_as_half(a.k_scale[part]));
-                const float vs = r < 0 ? 0.0f : __half2float(__ushort_as_half(a.v_scale[part]));
-                s.k[key][d] = r >= 0 && math::finite_f32(ks) ? static_cast<float>(a.k_q[r * kDim + d]) * ks : 0.0f;
-                s.v[key][d] = r >= 0 && math::finite_f32(vs) ? static_cast<float>(a.v_q[r * kDim + d]) * vs : 0.0f;
-            } else {
-                s.k[key][d] = r < 0 ? 0.0f : __half2float(__ushort_as_half(a.k_pool[r * kDim + d]));
-                s.v[key][d] = r < 0 ? 0.0f : __half2float(__ushort_as_half(a.v_pool[r * kDim + d]));
-            }
+        s.taken[stage % 3][tid] = taken;
+    };
+    constexpr int kPieces = kFpKeys * kDim / 8 / 256;   // eight neighbouring dimensions of a key and its value each
+    uint4 kv_values[2 * kPieces];
+    float kv_scale[2 * kPieces];
+    const auto read = [&](int stage) {
+#pragma unroll
+        for (int p = 0; p < kPieces; ++p) {
+            const int i = tid + p * 256, d = i % (kDim / 8) * 8;
+            const int64_t r = s.pool_row[stage % 3][i / (kDim / 8)];
+            kv_values[2 * p] = pool_values<Int8>(a.k_pool, a.k_q, r, d);
+            kv_values[2 * p + 1] = pool_values<Int8>(a.v_pool, a.v_q, r, d);
+            kv_scale[2 * p] = Int8 ? pool_scale(a.k_scale, r, d / 64) : 1.0f;
+            kv_scale[2 * p + 1] = Int8 ? pool_scale(a.v_scale, r, d / 64) : 1.0f;
         }
+    };
+    look_up(0);
+    look_up(1);
+    __syncthreads();
+    read(0);
+    for (int stage = 0; stage < stages; ++stage) {
+#pragma unroll
+        for (int p = 0; p < 2 * kPieces; ++p) {
+            const int i = tid + p / 2 * 256;
+            float4* to = reinterpret_cast<float4*>(p % 2 == 0 ? s.k[0] : s.v[0]) + 2 * i;
+            const float f = kv_scale[p];
+            const float2 x = unpack(kv_values[p].x), y = unpack(kv_values[p].y), z = unpack(kv_values[p].z), w = unpack(kv_values[p].w);
+            to[0] = Int8 ? make_float4(x.x * f, x.y * f, y.x * f, y.y * f) : make_float4(x.x, x.y, y.x, y.y);
+            to[1] = Int8 ? make_float4(z.x * f, z.y * f, w.x * f, w.y * f) : make_float4(z.x, z.y, w.x, w.y);
+        }
+        read(stage + 1);
+        look_up(stage + 2);
+        const uint32_t (&takes)[kFpGroups] = s.taken[stage % 3];
         __syncthreads();
         const uint32_t mine = 0x01010101u << warp;
         uint32_t any = 0u;
 #pragma unroll
-        for (int g = 0; g < kFpGroups; ++g) any |= s.taken[g] & mine;
+        for (int g = 0; g < kFpGroups; ++g) any |= takes[g] & mine;
         if (any != 0u) {
             float score[kFpGroups];
 #pragma unroll 1
             for (int g = 0; g < kFpGroups; ++g) {
                 score[g] = -INFINITY;
-                if ((s.taken[g] & mine) == 0u) continue;
+                if ((takes[g] & mine) == 0u) continue;
                 float dot[32] = {};
 #pragma unroll
                 for (int n = 0; n < kPairs; ++n)
@@ -476,7 +498,7 @@ __global__ void __launch_bounds__(256) qsa_union_fp32_kernel(Args a) {
                             dot[c * kHeads + h] = fmaf(k.y, q[h][n].y, fmaf(k.x, q[h][n].x, dot[c * kHeads + h]));
                     }
                 const float v = scatter_sum(dot, lane);
-                if ((s.taken[g] & (1u << (8 * cell + warp))) != 0u) score[g] = v * (1.0f / 16.0f);   // 1 / sqrt(kDim)
+                if ((takes[g] & (1u << (8 * cell + warp))) != 0u) score[g] = v * (1.0f / 16.0f);   // 1 / sqrt(kDim)
             }
             float m = max(max(score[0], score[1]), max(score[2], score[3]));
             m = max(m, __shfl_xor_sync(0xffffffffu, m, 8));
@@ -506,7 +528,7 @@ __global__ void __launch_bounds__(256) qsa_union_fp32_kernel(Args a) {
                     for (int n = 0; n < kPairs; ++n) acc[h][n].x *= keep[h], acc[h][n].y *= keep[h];
 #pragma unroll 1
             for (int g = 0; g < kFpGroups; ++g) {
-                if ((s.taken[g] & mine) == 0u) continue;
+                if ((takes[g] & mine) == 0u) continue;
 #pragma unroll
                 for (int c = 0; c < kCells; ++c) {
                     float2 w[kHeads / 2], v[kPairs];
