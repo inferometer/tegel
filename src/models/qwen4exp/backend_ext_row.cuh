@@ -30,6 +30,16 @@ ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<i
 template <bool Round>
 ROW_FN float stored(float v) { return Round ? math::round_bf16(v) : v; }
 
+/// Before sm_70 a read takes the memory unit once per row of the warp, whatever its size, so there the formats that need
+/// many small reads take whole aligned words, a different one on each thread, and pass them on by shuffles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+constexpr bool kWholeWords = true;
+#else
+constexpr bool kWholeWords = false;
+#endif
+/// v of thread `from` of the caller's row.
+ROW_FN uint32_t of_thread(uint32_t v, int from) { return __shfl_sync(0xFFFFFFFFu, v, (threadIdx.x & 24) + from); }
+
 /// Thread t's view of G groups of 32 elements: `read` issues the reads, `at(g, v)` gives elements 32 g + 4 t + {0..3}.
 template <QuantFormat F, int G, bool Round = false>
 struct Span;
@@ -70,6 +80,19 @@ struct Span<QuantFormat::Q8_0, G, Round> {
     static constexpr int kBytes = 34 * G;
     uint32_t d[G], q[G];
     ROW_FN void read(const uint8_t* p, int t) {
+        if constexpr (kWholeWords && G == 8) {
+            // two blocks are 17 words: a scale, 32 codes and a scale over words 0 to 8, 32 codes in words 9 to 16
+#pragma unroll
+            for (int g = 0; g < G; g += 2) {
+                const uint8_t* b = p + 34 * g;
+                const uint32_t first = u32(b + 4 * t), middle = u32(b + 32);
+                const uint32_t after = of_thread(first, (t + 1) & 7);
+                q[g] = __funnelshift_rc(first, t == 7 ? middle : after, 16);
+                q[g + 1] = u32(b + 36 + 4 * t);
+                d[g] = of_thread(first, 0) & 0xffffu, d[g + 1] = middle >> 16;
+            }
+            return;
+        }
 #pragma unroll
         for (int g = 0; g < G; ++g) d[g] = u16(p + 34 * g), q[g] = u32_2(p + 34 * g + 2 + 4 * t);
     }
@@ -119,6 +142,25 @@ struct Span<QuantFormat::Q6_K, 8, Round> {
     int side;
     ROW_FN void read(const uint8_t* p, int t) {
         side = (t >> 2) * 8;
+        if constexpr (kWholeWords) {
+            const uint8_t* b = p - (reinterpret_cast<uintptr_t>(p) & 2);
+            const uint32_t shift = 8 * static_cast<uint32_t>(p - b);
+            uint32_t w[7], tail[5];   // the 32-byte planes, then the scales' five words
+#pragma unroll
+            for (int i = 0; i < 6; ++i) w[i] = u32(b + 32 * i + 4 * t);
+            w[6] = u32(b + 192 + 4 * min(t, 4));
+#pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                const uint32_t after = of_thread(t == 0 ? w[i + 1] : w[i], (t + 1) & 7);
+                (i < 4 ? low[i] : top[i - 4]) = __funnelshift_rc(w[i], after, shift);
+            }
+#pragma unroll
+            for (int i = 0; i < 5; ++i) tail[i] = of_thread(w[6], i);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sc[i] = __funnelshift_rc(tail[i], tail[i + 1], shift);
+            d = tail[4] >> shift;
+            return;
+        }
         d = u16(p + 208);
 #pragma unroll
         for (int i = 0; i < 4; ++i) low[i] = u32_2(p + 32 * i + 4 * t), sc[i] = u32_2(p + 192 + 4 * i);
@@ -151,6 +193,14 @@ struct Span<QuantFormat::IQ4_XS, 8> {
     ROW_FN void read(const uint8_t* p, int t) {
         head = *reinterpret_cast<const uint2*>(p);
         shift = t < 4 ? 0 : 4;
+        if constexpr (kWholeWords) {
+#pragma unroll
+            for (int g = 0; g < 8; g += 2) {
+                const uint32_t mine = u32(p + 8 + 16 * g + 4 * t), other = of_thread(mine, t ^ 4);
+                c[g] = t < 4 ? mine : other, c[g + 1] = t < 4 ? other : mine;
+            }
+            return;
+        }
 #pragma unroll
         for (int g = 0; g < 8; ++g) c[g] = u32(p + 8 + 16 * g + 4 * (t & 3));
     }
