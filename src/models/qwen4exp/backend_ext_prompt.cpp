@@ -20,14 +20,14 @@ using backend::Result;
 struct Products {
     std::unique_ptr<mmq::Context> context;
     void* activations = nullptr;   ///< quantized rows
-    void* remainder = nullptr;     ///< as large: what the rounding left of them, quantized
+    void* low = nullptr;           ///< as large: the low halves of a dense product's 16-bit codes
     size_t activation_bytes = 0;
     int32_t* spans = nullptr;      ///< {0, r} for r <= rows, the row bounds of a single matrix
     int32_t* identity = nullptr;   ///< i for i < the most rows of a launch
     PromptProductsArgs size;
 
     ~Products() {
-        for (void* p : {activations, remainder, static_cast<void*>(spans), static_cast<void*>(identity)})
+        for (void* p : {activations, low, static_cast<void*>(spans), static_cast<void*>(identity)})
             if (p != nullptr) (void) cudaFree(p);
     }
 };
@@ -75,7 +75,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     for (int32_t i = 0; i < most; ++i) identity[static_cast<size_t>(i)] = i;
     p->activation_bytes = mmq::q8_bytes(most, args.cols);
     e = cudaMalloc(&p->activations, p->activation_bytes);
-    if (e == cudaSuccess) e = cudaMalloc(&p->remainder, p->activation_bytes);
+    if (e == cudaSuccess) e = cudaMalloc(&p->low, p->activation_bytes);
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&p->spans), spans.size() * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&p->identity), identity.size() * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -99,10 +99,7 @@ Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float
     const int type = static_cast<int>(w.fmt);
     // the activations' layout goes by the weights' format
     const bool kept = before != nullptr && prompt_covers(*before, rows) && before->fmt == w.fmt && before->cols == w.cols;
-    if (!kept) {
-        mmq::quantize(x, nullptr, p.activations, type, w.cols, w.cols, rows, stream);
-        mmq::quantize(x, nullptr, p.remainder, type, w.cols, w.cols, rows, stream, p.activations);
-    }
+    if (!kept) mmq::quantize(x, nullptr, p.activations, type, w.cols, w.cols, rows, stream, p.low);
     mmq::Product m;
     m.w = w.data;
     m.type = type;
@@ -111,7 +108,7 @@ Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float
     m.expert_bytes = static_cast<size_t>(w.rows * w.row_bytes);
     m.n = 1;
     m.xq = p.activations;
-    m.xq2 = p.remainder;
+    m.xq_low = p.low;
     m.bounds = p.spans + 2 * rows;
     m.ids = p.identity;
     m.total_rows = m.max_rows = rows;
