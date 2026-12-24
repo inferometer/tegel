@@ -2627,6 +2627,7 @@ bool OldGpuQwen4Runtime::row_hc_read(float* R, const HcPlan& plan, float* mixed,
 
 /// run_layer for up to kRowTokens tokens.
 bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
+    if (!uploads_.collect(false, err_)) return false;   // experts that landed since the last layer serve this one
     LayerRuntime& L = layers_[static_cast<size_t>(li)];
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     if (has_ple_ && li == gm_.ple_layer) {
