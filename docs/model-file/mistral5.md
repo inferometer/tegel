@@ -122,7 +122,9 @@ llama.cpp's NemoChonk converter bakes release transforms into the GGUF; this con
 - Without `--compat-bf16` a dense matrix whose sources are all Q8_0 keeps their bytes (type 8), with its rows reordered
   and joined as above, and the indexer's keys and weights are two tensors (`idx_k`, `idx_w`): the pack then has the
   GGUF's own values. The old-GPU backend reads these; the main backend needs
-  the MXFP8 and BF16 forms, so its packs need the flag.
+  the MXFP8 and BF16 forms, so its packs need the flag. The reason to keep them: the release's dense matrices are BF16,
+  and over all rows of its output head and one layer's shared expert the GGUF's Q8_0 values are 0.55 % (rms) from them,
+  the pack made with the flag 2.7 %, because it rounds a second time to three mantissa bits.
 - Any GGUF type change that rounds or dequantizes (K/IQ/Q8_0 dense -> MXFP8/BF16/F32, float -> MXFP8, non-MXFP4
   experts) requires `--compat-bf16`. Exact forms (F32 copy/transform, F16/BF16 -> F32 widening, BF16 copy, or
   F32 -> BF16 when all low 16 bits are zero) do not. Unsupported tensors, `nextn_predict_layers`/MTP blocks, vision
