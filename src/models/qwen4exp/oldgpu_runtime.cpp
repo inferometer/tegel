@@ -339,6 +339,9 @@ public:
         position_ = position;
         forget_cells(position - 1);
     }
+    bool sets_aside() const override { return keeps_before_; }
+    void aside() override { aside_next_ = true; }
+    void aside_state(core::RunningState& s) const override { state_of(s, d_ple_before_, d_gdn_state_before_, d_index_before_); }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     int64_t pooled_cells() const override { return gm_.idx_block; }
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
@@ -396,7 +399,7 @@ private:
     bool start();
     int64_t split_layer(uint64_t free_here, uint64_t free_there) const;
     bool run_stage(int rows, int64_t pos0, bool prompt);
-    bool hand_over(int rows, int64_t pos0, bool prompt);
+    bool hand_over(int rows, int64_t pos0, bool prompt, bool aside);
     bool take_over(int rows, int64_t pos0, bool prompt);
     bool join();
 
@@ -563,7 +566,13 @@ private:
 
     // A window of drafts writes the GDN states beside those before it and logs what the recurrence took, so that keep()
     // can run it again over fewer tokens.  The indexer's open blocks and the PLE history are copied before the window.
+    // A prompt read leaves its state at a checkpoint in the same copies.
     bool windows_ = false;
+    bool keeps_before_ = false;          // the copies are there
+    bool aside_next_ = false;            // the next chunk ends at such a checkpoint
+    /// The recurrent state's memory with the PLE history, the GDN states and the indexers' open blocks at these places; no
+    /// `index`: the layers' own.
+    void state_of(core::RunningState& s, float* ple, float* gdn, float* index) const;
     bool window_open_ = false;           // the chunk under way is such a window
     int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
     float* d_gdn_state_before_ = nullptr;
@@ -1755,18 +1764,16 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             return false;
         }
     }
+    const size_t index = static_cast<size_t>(n_qsa_ * gm_.idx_key_dim);
+    if (keeps_before_) {
+        if (n_gdn_ > 0) d_gdn_state_before_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states copy");
+        if (n_qsa_ > 0) d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state copy");
+        if ((n_gdn_ > 0 && d_gdn_state_before_ == nullptr) || (n_qsa_ > 0 && d_index_before_ == nullptr)) return false;
+    }
     if (windows_) {
-        const size_t index = static_cast<size_t>(n_qsa_ * gm_.idx_key_dim);
-        if (n_gdn_ > 0) {
-            d_gdn_state_before_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states before a window");
-            d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
-            if (d_gdn_state_before_ == nullptr || d_gdn_log_ == nullptr) return false;
-        }
-        if (n_qsa_ > 0) {
-            d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state before a window");
-            d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
-            if (d_index_before_ == nullptr || d_index_raw_ == nullptr) return false;
-        }
+        if (n_gdn_ > 0) d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
+        if (n_qsa_ > 0) d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
+        if ((n_gdn_ > 0 && d_gdn_log_ == nullptr) || (n_qsa_ > 0 && d_index_raw_ == nullptr)) return false;
     }
 
     const int64_t idx_block = gm_.idx_block;
@@ -1909,8 +1916,8 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         if (!d_ple_emb_) return false;
         ple_hist_dev_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history");
         if (!ple_hist_dev_) return false;
-        if (windows_) {
-            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history before a window");
+        if (keeps_before_) {
+            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history copy");
             if (!d_ple_before_) return false;
         }
         if (cudaMemsetAsync(ple_hist_dev_, 0, D * static_cast<size_t>(ple_history_rows_) * sizeof(float), stream_) !=
@@ -2308,16 +2315,25 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         admit_misses();
     }
     if (mtp_ != nullptr && !mtp_follow(pos0, rows, prompt)) return false;
-    return next_ == nullptr || hand_over(rows, pos0, prompt);
+    const bool aside = std::exchange(aside_next_, false);
+    if (aside) {
+        core::RunningState now, before;
+        running_state(now);
+        aside_state(before);
+        for (size_t i = 0; i < now.regions.size(); ++i)
+            if (!copy_dev_to_dev_async(before.regions[i].dev, now.regions[i].dev, now.regions[i].bytes, "state set aside")) return false;
+    }
+    return next_ == nullptr || hand_over(rows, pos0, prompt, aside);
 }
 
-bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt) {
+bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool aside) {
     OldGpuQwen4Runtime& n = *next_;
     if (!settle()) return false;
     if (!copy_d2h_sync(n.h_R_, d_R_, static_cast<size_t>(rows * gm_.hc * gm_.n_embd) * sizeof(float), "R to the next card"))
         return false;
     if (!mark(kStageHost)) return false;
     n.last_rows_ = rows;
+    n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
     if (rows <= kCpuRows) {   // the CPU experts serve one card at a time
         if (n.take_over(rows, pos0, prompt)) return true;
@@ -3715,18 +3731,22 @@ bool OldGpuQwen4Runtime::keep_rows(int kept) {
 /// The recurrent state in device memory, layer by layer: its bytes are the same wherever the cards divide the layers, so
 /// a stored conversation outlives another division. The K/V cells and the indexer's complete blocks go by position, so they stay valid
 /// below any position the state is taken back to.
-void OldGpuQwen4Runtime::running_state(core::RunningState& s) const {
+void OldGpuQwen4Runtime::running_state(core::RunningState& s) const { state_of(s, ple_hist_dev_, d_gdn_state_all_, nullptr); }
+
+void OldGpuQwen4Runtime::state_of(core::RunningState& s, float* ple, float* gdn, float* index) const {
     s = core::RunningState{};
     s.stream = stream_;
-    if (ple_hist_dev_ != nullptr)
-        s.regions.push_back({ple_hist_dev_, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
+    if (has_ple_) s.regions.push_back({ple, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
     for (const LayerRuntime& L : layers_) {
-        if (L.gdn_slot >= 0) s.regions.push_back({gdn_state(L, d_gdn_state_all_), static_cast<size_t>(gdn_state_bytes_)});
-        if (L.is_qsa) s.regions.push_back({L.qsa_ib.tail, static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float)});   // the open block's keys, then the dead key
+        if (L.gdn_slot >= 0) s.regions.push_back({gdn_state(L, gdn), static_cast<size_t>(gdn_state_bytes_)});
+        if (!L.is_qsa) continue;   // the open block's keys, then the dead key
+        const int64_t floats = gm_.idx_block * gm_.idx_key_dim;
+        s.regions.push_back({index != nullptr ? index + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
     }
     if (next_ == nullptr) return;
     core::RunningState there;
-    next_->running_state(there);
+    if (index != nullptr) next_->aside_state(there);
+    else next_->running_state(there);
     s.peer_regions = std::move(there.regions);
     s.peer_stream = there.stream;
     s.peer_device = next_->dev_index_;
@@ -3910,7 +3930,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     if (!validate_request()) return fail(2, err_);
     if (o_.spec_oracle.empty() && !o_.mtp.empty() && o_.spec == 0) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
-    if (next != nullptr) next->windows_ = windows_;
+    keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
+    if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
     if (!start()) return fail(1, err_);
     if (next != nullptr) {
         if (!next->start()) return fail(1, next->err_);

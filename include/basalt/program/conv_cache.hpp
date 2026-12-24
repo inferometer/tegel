@@ -43,6 +43,40 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
+/// The host RAM conversations take where no flag says it.
+struct RamShare {
+    int checkpoints = 0;     ///< the live conversation's checkpoints
+    int64_t every = 0;       ///< the most tokens a prompt read leaves between them
+    uint64_t parked = 0;     ///< bytes for the conversations that left the cards, their checkpoints included
+};
+
+/// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, since a
+/// model may read its experts through the page cache, which counts as usable. The checkpoints of `state` bytes take half at
+/// most: a context of them kEvery tokens apart and as many as half of that again for its last turns; with less room they are
+/// spaced wider.
+inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context) {
+    constexpr int64_t kEvery = 8192, kLeast = 4;
+    const uint64_t all = std::min(usable / 4, machine / 8);
+    const int64_t fit = state == 0 ? 0 : (int64_t) (all / 2 / state), wanted = context * 3 / 2 / kEvery;
+    RamShare s;
+    s.checkpoints = (int) std::max(kLeast, std::min(std::max<int64_t>(wanted, 6), fit));
+    s.every = std::max(kEvery, context * 3 / 2 / s.checkpoints);
+    const uint64_t held = (uint64_t) s.checkpoints * state;
+    s.parked = all > held ? all - held : 0;
+    return s;
+}
+
+/// The item to drop from a chain that keeps checkpoints all along its conversation: `lengths` are the items', ascending.  The
+/// root, the latest ones (the last turns, which are edited and asked again most) and `anchor` (an index, or n) stay; of the
+/// others the one whose neighbours are closest together leaves, so that what an edit reads again stays evenly small.
+inline size_t spaced_victim(const std::vector<int64_t>& lengths, size_t anchor) {
+    constexpr size_t kLatest = 4;
+    size_t v = 0;
+    for (size_t i = 1; i + kLatest < lengths.size(); ++i)
+        if (i != anchor && (v == 0 || lengths[i + 1] - lengths[i - 1] < lengths[v + 1] - lengths[v - 1])) v = i;
+    return v != 0 ? v : lengths.size() > 1 ? 1 : 0;
+}
+
 /// The checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats share)
 /// and its two latest turn ends.  A client's side request between two turns of a chat (a guess at the user's next
 /// message, sent with the chat so far) continues the conversation on a branch the next turn does not take: its turn end

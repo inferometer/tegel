@@ -13,10 +13,13 @@
 //   4. a one-slot budget has no room for root and leaf, so the pin is off and the oldest leaves (the
 //      newest point stays, as before);
 //   5. the policy is pure: the same stamps, the same victim;
+//   7. a chain spread along its conversation: the checkpoint whose neighbours are closest leaves, never the root, the
+//      anchor or the latest four; however many are added, no gap grows past twice the average.
 //   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
 //      recently used checkpoint across the chains, a chain's root only when nothing else is left.
 #include "basalt/program/conv_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -25,6 +28,8 @@ using basalt::program::conv_cache::eviction_victim;
 using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_most;
 using basalt::program::conv_cache::pool_victim;
+using basalt::program::conv_cache::share_ram;
+using basalt::program::conv_cache::spaced_victim;
 
 namespace {
 int g_fail = 0;
@@ -66,6 +71,25 @@ int run_conv_cache_test() {
         const size_t a = eviction_victim(stamps.data(), stamps.size(), 4);
         const size_t b = eviction_victim(stamps.data(), stamps.size(), 4);
         check(a == 1 && b == 1, "ties among equally stale leaves: the earlier index, deterministically");
+    }
+    {
+        const std::vector<int64_t> at = {100, 8000, 9000, 16000, 24000, 24100, 24200, 24300};
+        check(spaced_victim(at, at.size()) == 2, "spread along the conversation: the one whose neighbours are closest leaves");
+        check(spaced_victim(at, 2) == 1, "the anchor stays");
+        check(spaced_victim({5, 6, 7, 8, 9}, 5) == 1 && spaced_victim({5}, 1) == 0, "only the latest and the root: the oldest after the root");
+        std::vector<int64_t> chain = {0};
+        for (int64_t to = 500; to <= 120000; to += 500) {
+            chain.push_back(to);
+            if (chain.size() > 24) chain.erase(chain.begin() + (std::ptrdiff_t) spaced_victim(chain, chain.size()));
+        }
+        const uint64_t gib = 1ull << 30, state = 64ull << 20;
+        const auto big = share_ram(48 * gib, 64 * gib, state, 65536), tight = share_ram(4 * gib, 32 * gib, state, 262144);
+        check(big.checkpoints == 12 && big.every == 8192 && big.parked == 8 * gib - 12 * state, "RAM to spare: a checkpoint every 8K tokens, an eighth of the machine in all");
+        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == gib / 2, "little left: a quarter of it, the checkpoints wider apart");
+        check(share_ram(0, 32 * gib, state, 65536).parked == 0, "none left: nothing is parked");
+        int64_t gap = 0;
+        for (size_t i = 1; i < chain.size(); ++i) gap = std::max(gap, chain[i] - chain[i - 1]);
+        check(chain.size() == 24 && chain.front() == 0 && chain[20] == 118500 && gap <= 2 * 120000 / 19, "a long chat's checkpoints stay spread");
     }
     {
         const uint64_t mib = 1ull << 20;

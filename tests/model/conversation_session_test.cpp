@@ -193,6 +193,61 @@ static void parking() {
     check(!n->streams_cells() && n->cells_bytes(9) == 0 && n->save_cells(kv, 9).status == Status::NotImplemented, "a conversation without cells is not parked");
 }
 
+/// Its state is its position; a copy set aside is good from the feed after the copy's own.
+class Aside final : public Counting {
+public:
+    bool sets_aside() const override { return true; }
+    void aside() override { next_ = true; }
+    void aside_state(basalt::core::RunningState& s) const override { s.head.assign(1, (uint8_t) copy_); }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        settled = false;
+        ready_ = copy_;
+        if (!Counting::feed(t, n, prompt)) return false;
+        if (next_) copy_ = position(), next_ = false;
+        return true;
+    }
+    bool settle() override { return settled = true, ready_ = copy_, Counting::settle(); }
+    bool ready() const { return ready_ == copy_; }
+    bool settled = false;
+
+private:
+    bool next_ = false;
+    int64_t copy_ = -1, ready_ = -1;
+};
+
+/// Checkpoints inside a prompt read: at the ends of the chunks that reach their positions, in order, with the state there.
+static void checkpoints() {
+    Aside c;
+    const auto s = make_conversation_session(c, "none");
+    const std::vector<int32_t> tokens(30, 1);
+    PrefillRequest r;
+    r.tokens = tokens.data();
+    r.n_tokens = 30;
+    r.keep = {4, 5, 16, 30};
+    const std::vector<int64_t> want = {6, 18};
+    std::vector<int64_t> got;
+    r.kept = [&](int64_t at) {
+        basalt::core::RunningState st;
+        got.push_back(at);
+        return c.ready() && s->running_state(at, true, st).ok() && st.head.size() == 1 && st.head[0] == at;
+    };
+    check(s->checkpoints_in_read() && s->prefill_chunk(r).ok() && got == want, "each checkpoint inside a read gets its own state");
+    check(c.position() == 30, "and the read goes on to its end");
+    basalt::core::RunningState st;
+    check(!s->running_state(16, true, st).ok(), "the copy is not offered after the read");
+    r.pos = 30;
+    r.keep = {40};
+    r.kept = [](int64_t) { return false; };
+    check(!s->prefill_chunk(r).ok(), "one that is not taken ends the read with an error");
+    Counting plain;
+    const auto t = make_conversation_session(plain, "none");
+    r.pos = 0;
+    r.keep = {4, 5, 16, 30};
+    got.clear();
+    r.kept = [&](int64_t at) { return got.push_back(at), plain.position() == at; };
+    check(t->prefill_chunk(r).ok() && got == want, "a conversation that sets nothing aside stops at them");
+}
+
 int main() {
     Counting c;
     const auto s = make_conversation_session(c, "none");
@@ -222,6 +277,7 @@ int main() {
     check(!s->prefill_chunk(r).ok(), "a refused row ends the read with an error");
     windows();
     parking();
+    checkpoints();
     std::printf("conversation_session_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

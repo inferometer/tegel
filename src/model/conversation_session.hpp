@@ -68,6 +68,12 @@ public:
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
+    /// Whether feed() can leave a copy of the recurrent state behind, so that a checkpoint inside a prompt need not settle():
+    /// aside() asks for it at the end of the next one, and aside_state() gives it from the feed() after that on, until the
+    /// next copy.
+    virtual bool sets_aside() const { return false; }
+    virtual void aside() {}
+    virtual void aside_state(core::RunningState& s) const { (void) s; }
     /// The layers' cells below `positions`; none for a runtime whose conversations cannot be parked.
     virtual std::vector<ConversationCells> cells(int64_t positions) const { (void) positions; return {}; }
     /// The positions behind one pooled row of cells().

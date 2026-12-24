@@ -19,6 +19,7 @@ int SessionRuntime::init_before_input() {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
     }
+    if (session().checkpoints_in_read() && session().running_bytes() > 0) share_host_ram();
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
@@ -99,6 +100,24 @@ std::string SessionRuntime::identity_words() const {
     }
     const std::string quant = basalt::program::identify_pack(model_file).quant;
     return "quant=" + quant + " gpus=" + ids + " ";
+}
+
+/// Sizes the checkpoints and the parked conversations that no flag sizes, from the RAM the load left.
+void SessionRuntime::share_host_ram() {
+    basalt::platform::HostMemory ram;
+    if (!basalt::platform::host_available_memory(ram)) {
+        check_every = o.prompt_cache_every;
+        return;
+    }
+    const auto share = basalt::program::conv_cache::share_ram(
+        basalt::platform::ram_usable(ram, basalt::platform::ram_reserve(), false),
+        ram.capacity(basalt::platform::total_physical_memory()).available, session().running_bytes(), o.max_context);
+    check_every = o.prompt_cache_every_given ? o.prompt_cache_every : share.every;
+    if (!o.prompt_cache_given) o.prompt_cache = share.checkpoints;
+    if (!o.conversation_cache_mib_given && session().streams_cells()) o.conversation_cache_mib = (int64_t) (share.parked >> 20);
+    basalt::log::info("basalt serve", "conversations in RAM: %d checkpoints of %.1f MiB, one every %lld tokens of a long prompt; "
+                      "%lld MiB for parked conversations", o.prompt_cache, (double) session().running_bytes() / 1048576.0,
+                      (long long) check_every, (long long) o.conversation_cache_mib);
 }
 
 int SessionRuntime::init_after_input() {

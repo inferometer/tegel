@@ -362,8 +362,16 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
+    bool captured = false;
+    try {
+        captured = capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true);
+    } catch (const std::bad_alloc&) {
+        err = "out of memory";
+        state_refused = true;
+    }
+    if (!captured) {
         if (!state_refused) return false;
+        image = {};
         // not a failure of the request: the conversation is read again if it comes back
         note_state_refused("parking a conversation", err);
         err.clear();
@@ -480,7 +488,14 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
     if (touch_check(to, source)) return true;
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
     ConvCheckpoint c;
-    if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) {
+    bool captured = false;
+    try {
+        captured = capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c);
+    } catch (const std::bad_alloc&) {
+        err = "out of memory";
+        state_refused = true;
+    }
+    if (!captured) {
         if (!state_refused) return false;
         note_state_refused("a prompt-cache checkpoint", err);
         err.clear();

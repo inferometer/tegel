@@ -154,6 +154,7 @@ public:
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
+    void share_host_ram();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
     /// neither RAM nor the disk tier keeps it (pool_park's yield, park_idle_slot): the pool's yields do not offer it again

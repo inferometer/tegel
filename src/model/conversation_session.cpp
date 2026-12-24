@@ -26,10 +26,31 @@ public:
     Result prefill_chunk(const PrefillRequest& r) override {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        aside_at_ = -1;
+        const auto hand_aside = [&] {   // the state set aside goes to its checkpoint
+            if (aside_at_ < 0) return true;
+            const bool taken = r.kept(aside_at_);
+            aside_at_ = -1;
+            return taken;
+        };
+        static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
+        auto keep = r.keep.begin();
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
             const int n = std::min(c_.feed_rows(), r.n_tokens - at);
+            const int64_t end = r.pos + at + n;
+            // one copy at a time: a position reached while the last one leaves waits for the next chunk
+            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0;
+            while (here && keep != r.keep.end() && *keep <= end) ++keep;
+            if (here && c_.sets_aside()) c_.aside();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
+            if (!hand_aside()) return {Status::Error, kNotTaken};
+            if (here && c_.sets_aside()) {
+                aside_at_ = end;
+            } else if (here) {
+                if (!c_.settle()) return {Status::Error, c_.error()};
+                if (!r.kept(end)) return {Status::Error, kNotTaken};
+            }
             if (r.row_logits && at + n > r.logits_from && !c_.settle()) return {Status::Error, c_.error()};
             for (int row = std::max(0, r.logits_from - at); r.row_logits && row < n; ++row) {
                 std::vector<float> l;
@@ -39,9 +60,11 @@ public:
             at += n;
             if (r.progress) r.progress(at);
         }
-        return c_.settle() ? Result{} : Result{Status::Error, c_.error()};
+        if (!c_.settle()) return {Status::Error, c_.error()};
+        return hand_aside() ? Result{} : Result{Status::Error, kNotTaken};
     }
 
+    bool checkpoints_in_read() const override { return true; }
     bool prefill_row_logits() const override { return true; }
 
     Result decode_window(const DecodeRequest& r) override {
@@ -119,6 +142,10 @@ public:
         return s.bytes();
     }
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
+        if (save && pos == aside_at_) {
+            c_.aside_state(s);
+            return {};
+        }
         if (save && pos != c_.position())
             return {Status::Refused, "the state is at position " + std::to_string(c_.position()) + ", not " + std::to_string(pos)};
         c_.running_state(s);
@@ -300,6 +327,7 @@ private:
 
     Conversation& c_;
     std::string kv_;
+    int64_t aside_at_ = -1;                  // the position of the state the conversation set aside, not yet taken
     std::vector<float> bias_;
     std::vector<std::vector<float>> rows_;   // the last window's logits, each empty until asked for
     int64_t window_from_ = 0;                // where the last window starts

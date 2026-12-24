@@ -4,6 +4,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -423,6 +424,21 @@ int run_prompt_parts_test() {
               "one whose picture the conversation does not have is not");
     }
     {
+        using basalt::program::serve::read_checkpoints;
+        const auto gaps = [&](const std::vector<int64_t>& at, int64_t from, int64_t to, int64_t most) {
+            int64_t last = from;
+            for (const int64_t p : at) {
+                if (p - last < 1 || p - last > most) return false;
+                last = p;
+            }
+            return to - last <= most;
+        };
+        const auto plain = read_checkpoints(0, 90000, 8192);
+        check(gaps(plain, 0, 90000, 8192 + 1024) && plain.back() == 90000 - 1024 && plain[plain.size() - 2] == 90000 - 2048 && plain.size() < 16,
+              "a long read keeps checkpoints all along, closer together at its end");
+        check(read_checkpoints(89000, 90000, 8192).empty() && read_checkpoints(0, 90000, 0).empty(), "none in a short read or without a distance");
+    }
+    {
         // the turn checkpoint: Qwen's last turn token opens the reply's header, which the next turn may write differently
         // (#1152); Inkling's opens the user's turn only, and the next turn writes the whole prompt back (#1551)
         using basalt::program::serve::turn_boundary;
@@ -441,6 +457,7 @@ int run_prompt_parts_test() {
               "a turn token that opens the user's turn only: before a session model's last token");
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+        check(turn_boundary(q, qn, header, kTurn, kReply, true) == -1, "the same turn again starts at its checkpoint and takes no other");
     }
     {
         using basalt::program::serve::idle_tail;

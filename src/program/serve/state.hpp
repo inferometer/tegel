@@ -355,6 +355,9 @@ public:
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
     /// conv_cache::pool_most checkpoints.
     size_t check_pool{};
+    /// The most tokens a prompt read leaves between checkpoints on its way, for a session that keeps them there: its solo
+    /// chain is thinned by conv_cache::spaced_victim. 0: the session keeps none on its way.
+    int64_t check_every{};
     uint64_t check_bytes{};
     uint64_t check_clock{};
     bool cvec_cached{};
