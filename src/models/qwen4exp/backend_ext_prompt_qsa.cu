@@ -1,4 +1,5 @@
-// src/models/qwen4exp/backend_ext_prompt_qsa.cu - the attention of a long prompt chunk on tensor cores (sm_75 and up).
+// src/models/qwen4exp/backend_ext_prompt_qsa.cu - the attention of a long prompt chunk, on tensor cores from sm_75 on and
+// in FP32 before.
 //
 // Eight adjacent rows walk the union of their selected blocks once per KV head, so a key and a value are read once for
 // eight rows and eight query heads.  Adapted from kernels/qsa_prompt_union*.cu, itself from NInfer (Apache-2.0, see
@@ -127,6 +128,7 @@ __device__ __forceinline__ uint32_t pack(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ float2 unpack(uint32_t h) { return __half22float2(*reinterpret_cast<const __half2*>(&h)); }
 /// What rounding x to a half leaves over.
 __device__ __forceinline__ float left(float x) { return x - __half2float(__float2half_rn(x)); }
 
@@ -150,7 +152,7 @@ __device__ __forceinline__ void product(float (&c)[4], const uint32_t (&a)[4], c
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2 * k]), "r"(a[2 * k + 1]), "r"(b[k]));
 }
 #else
-// never launched: prompt_qsa_ready is false on these cards
+// never launched: these cards take qsa_union_fp32_kernel
 __device__ void load2(uint32_t (&)[2], uint32_t) { __trap(); }
 __device__ void load4(uint32_t (&)[4], uint32_t) { __trap(); }
 __device__ void load4_turned(uint32_t (&)[4], uint32_t) { __trap(); }
@@ -375,16 +377,205 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
     }
 }
 
+constexpr int kFpKeys = 16, kFpGroups = kFpKeys / kCells;   // keys of a stage of the FP32 kernel, and its union blocks
+
+struct FpSmem {
+    alignas(16) float k[kFpKeys][kDim];
+    alignas(16) float v[kFpKeys][kDim];
+    float weight[kRows][kFpKeys][kHeads];
+    float keep[kRows][kHeads];   ///< what a stage's new maximum leaves of the sums so far
+    int32_t pool_row[3][kFpKeys];   ///< of this stage and the two after it, stage n in n % 3
+    uint32_t taken[3][kFpGroups];
+};
+
+/// Sums v[i] over the lanes; lane i gets the sum of v[i].
+template <int N>
+__device__ __forceinline__ float scatter_sum(const float (&v)[N], int lane) {
+    if constexpr (N == 1) {
+        return v[0];
+    } else {
+        constexpr int H = N / 2;
+        const bool high = (lane & H) != 0;
+        float half[H];
+#pragma unroll
+        for (int i = 0; i < H; ++i)
+            half[i] = (high ? v[i + H] : v[i]) + __shfl_xor_sync(0xffffffffu, high ? v[i] : v[i + H], H);
+        return scatter_sum<H>(half, lane);
+    }
+}
+
+/// qsa_union_attn_kernel without tensor cores.  A warp is a row; a lane has 8 of the 256 dimensions in registers for the
+/// row's 8 query heads, their sums too, so a key or a value is read once for 8 products.  A row skips the union blocks it
+/// has no cell in.
+template <bool Int8>
+__global__ void __launch_bounds__(256) qsa_union_fp32_kernel(Args a) {
+    __shared__ FpSmem s;
+    constexpr int kPairs = kDim / 64;   // a lane's dimensions are 2 lane and 2 lane + 1 of every 64
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, head = lane & 7, cell = lane >> 3;
+    const int tile = blockIdx.x, kv = blockIdx.y, per_kv = a.heads / a.kv_heads, head0 = kv * per_kv + blockIdx.z * kHeads;
+    const int heads = min(kHeads, (kv + 1) * per_kv - head0);
+    const uint8_t* at = a.unions + tile * a.union_stride;
+    const int count = reinterpret_cast<const UnionHead*>(at)->count;
+    const UnionBlock* blocks = reinterpret_cast<const UnionBlock*>(at + sizeof(UnionHead));
+    const int row = tile * kRows + warp;
+
+    float2 q[kHeads][kPairs], acc[kHeads][kPairs];
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h)
+#pragma unroll
+        for (int n = 0; n < kPairs; ++n) {
+            q[h][n] = acc[h][n] = make_float2(0.0f, 0.0f);
+            if (row < a.rows && h < heads)
+                q[h][n] = reinterpret_cast<const float2*>(a.q + (static_cast<int64_t>(row) * a.heads + head0 + h) * kDim)[n * 32 + lane];
+        }
+    float top = -INFINITY, sum = 0.0f;   // of head `head`, this lane's cells
+    // a stage's pool rows are looked up two stages ahead and its keys and values read one ahead
+    const int stages = (count + kFpGroups - 1) / kFpGroups;
+    const auto look_up = [&](int stage) {
+        if (tid >= kFpGroups) return;
+        const int at_block = stage * kFpGroups + tid;
+        const UnionBlock b = at_block < count ? blocks[at_block] : UnionBlock{0, 0u};
+        uint32_t taken = b.rows;
+#pragma unroll
+        for (int c = 0; c < kCells; ++c) {
+            const int id = b.id * kCells + c;
+            const int page = ((b.rows >> (8 * c)) & 0xffu) != 0u ? a.page_table[id / a.page_size] : -1;
+            s.pool_row[stage % 3][tid * kCells + c] = page < 0 ? -1 : (page * a.kv_heads + kv) * a.page_size + id % a.page_size;
+            if (page < 0) taken &= ~(0xffu << (8 * c));
+        }
+        s.taken[stage % 3][tid] = taken;
+    };
+    constexpr int kPieces = kFpKeys * kDim / 8 / 256;   // eight neighbouring dimensions of a key and its value each
+    uint4 kv_values[2 * kPieces];
+    float kv_scale[2 * kPieces];
+    const auto read = [&](int stage) {
+#pragma unroll
+        for (int p = 0; p < kPieces; ++p) {
+            const int i = tid + p * 256, d = i % (kDim / 8) * 8;
+            const int64_t r = s.pool_row[stage % 3][i / (kDim / 8)];
+            kv_values[2 * p] = pool_values<Int8>(a.k_pool, a.k_q, r, d);
+            kv_values[2 * p + 1] = pool_values<Int8>(a.v_pool, a.v_q, r, d);
+            kv_scale[2 * p] = Int8 ? pool_scale(a.k_scale, r, d / 64) : 1.0f;
+            kv_scale[2 * p + 1] = Int8 ? pool_scale(a.v_scale, r, d / 64) : 1.0f;
+        }
+    };
+    look_up(0);
+    look_up(1);
+    __syncthreads();
+    read(0);
+    for (int stage = 0; stage < stages; ++stage) {
+#pragma unroll
+        for (int p = 0; p < 2 * kPieces; ++p) {
+            const int i = tid + p / 2 * 256;
+            float4* to = reinterpret_cast<float4*>(p % 2 == 0 ? s.k[0] : s.v[0]) + 2 * i;
+            const float f = kv_scale[p];
+            const float2 x = unpack(kv_values[p].x), y = unpack(kv_values[p].y), z = unpack(kv_values[p].z), w = unpack(kv_values[p].w);
+            to[0] = Int8 ? make_float4(x.x * f, x.y * f, y.x * f, y.y * f) : make_float4(x.x, x.y, y.x, y.y);
+            to[1] = Int8 ? make_float4(z.x * f, z.y * f, w.x * f, w.y * f) : make_float4(z.x, z.y, w.x, w.y);
+        }
+        read(stage + 1);
+        look_up(stage + 2);
+        const uint32_t (&takes)[kFpGroups] = s.taken[stage % 3];
+        __syncthreads();
+        const uint32_t mine = 0x01010101u << warp;
+        uint32_t any = 0u;
+#pragma unroll
+        for (int g = 0; g < kFpGroups; ++g) any |= takes[g] & mine;
+        if (any != 0u) {
+            float score[kFpGroups];
+#pragma unroll 1
+            for (int g = 0; g < kFpGroups; ++g) {
+                score[g] = -INFINITY;
+                if ((takes[g] & mine) == 0u) continue;
+                float dot[32] = {};
+#pragma unroll
+                for (int n = 0; n < kPairs; ++n)
+#pragma unroll
+                    for (int c = 0; c < kCells; ++c) {
+                        const float2 k = reinterpret_cast<const float2*>(s.k[g * kCells + c])[n * 32 + lane];
+#pragma unroll
+                        for (int h = 0; h < kHeads; ++h)
+                            dot[c * kHeads + h] = fmaf(k.y, q[h][n].y, fmaf(k.x, q[h][n].x, dot[c * kHeads + h]));
+                    }
+                const float v = scatter_sum(dot, lane);
+                if ((takes[g] & (1u << (8 * cell + warp))) != 0u) score[g] = v * (1.0f / 16.0f);   // 1 / sqrt(kDim)
+            }
+            float m = max(max(score[0], score[1]), max(score[2], score[3]));
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, 8));
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, 16));
+            const float old = top;
+            top = max(old, m);
+            const float keep = top == old ? 1.0f : math::exp_f32(old - top);
+            if (cell == 0) s.keep[warp][head] = keep;
+            sum *= keep;
+#pragma unroll
+            for (int g = 0; g < kFpGroups; ++g) {
+                const float p = score[g] == -INFINITY ? 0.0f : math::exp_f32(score[g] - top);
+                sum += p;
+                s.weight[warp][g * kCells + cell][head] = p;
+            }
+        }
+        __syncthreads();
+        if (any != 0u) {
+            bool raised = false;
+            float keep[kHeads];
+#pragma unroll
+            for (int h = 0; h < kHeads; ++h) raised |= (keep[h] = s.keep[warp][h]) != 1.0f;
+            if (raised)
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h)
+#pragma unroll
+                    for (int n = 0; n < kPairs; ++n) acc[h][n].x *= keep[h], acc[h][n].y *= keep[h];
+#pragma unroll 1
+            for (int g = 0; g < kFpGroups; ++g) {
+                if ((takes[g] & mine) == 0u) continue;
+#pragma unroll
+                for (int c = 0; c < kCells; ++c) {
+                    float2 w[kHeads / 2], v[kPairs];
+#pragma unroll
+                    for (int h = 0; h < kHeads / 2; ++h) w[h] = reinterpret_cast<const float2*>(s.weight[warp][g * kCells + c])[h];
+#pragma unroll
+                    for (int n = 0; n < kPairs; ++n) v[n] = reinterpret_cast<const float2*>(s.v[g * kCells + c])[n * 32 + lane];
+#pragma unroll
+                    for (int h = 0; h < kHeads; ++h) {
+                        const float p = h % 2 == 0 ? w[h / 2].x : w[h / 2].y;
+#pragma unroll
+                        for (int n = 0; n < kPairs; ++n) {
+                            acc[h][n].x = fmaf(p, v[n].x, acc[h][n].x);
+                            acc[h][n].y = fmaf(p, v[n].y, acc[h][n].y);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+    if (row >= a.rows) return;
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+        const float l = __shfl_sync(0xffffffffu, sum, h), inv = l > 0.0f ? 1.0f / l : 0.0f;
+        if (h >= heads) continue;
+        const int64_t at_head = static_cast<int64_t>(row) * a.heads + head0 + h;
+#pragma unroll
+        for (int n = 0; n < kPairs; ++n) {
+            const int d = n * 64 + 2 * lane;
+            const float2 x = make_float2(acc[h][n].x * inv, acc[h][n].y * inv);
+            *reinterpret_cast<float2*>(a.attn + at_head * kDim + d) = x;
+            if (a.attn_gated != nullptr) {
+                const float2 gate = *reinterpret_cast<const float2*>(a.q_full + at_head * 2 * kDim + kDim + d);
+                *reinterpret_cast<float2*>(a.attn_gated + at_head * kDim + d) =
+                    make_float2(x.x * math::sigmoid(gate.x), x.y * math::sigmoid(gate.y));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool prompt_qsa_ready(const QsaShape& s, int64_t rows) {
-    if (rows <= kFewRows || s.head_dim != kDim || s.n_head % s.n_head_kv != 0) return false;
-    int device = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
-        return false;
-    return major * 10 + minor >= 75;
+    return rows > kFewRows && s.head_dim == kDim && s.n_head % s.n_head_kv == 0;
 }
 
 uint64_t prompt_qsa_scratch_bytes(int64_t rows, int64_t cap) {
@@ -395,6 +586,12 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     const QsaShape& s = plan.shape;
     if (args.scratch.data == nullptr || args.scratch.bytes < prompt_qsa_scratch_bytes(args.rows, args.cap))
         return backend::error("qwen4exp extension: qsa_prompt_attn: scratch too small for the unions");
+    int device = 0, major = 0, minor = 0;
+    cudaError_t e = cudaGetDevice(&device);
+    if (e == cudaSuccess) e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (e == cudaSuccess) e = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (e != cudaSuccess) return backend::error(std::string("qwen4exp extension: qsa_prompt_attn: ") + cudaGetErrorString(e));
+    const bool tensor_cores = major * 10 + minor >= 75;
     const Args a{args.q, args.q_full, args.ids, args.steps, args.pools.k_pool, args.pools.v_pool, args.pools.k_q, args.pools.v_q,
                  args.pools.k_scale, args.pools.v_scale, args.pools.page_table, static_cast<uint8_t*>(args.scratch.data), args.attn,
                  args.attn_gated, union_bytes(args.cap), static_cast<int>(args.rows), static_cast<int>(s.n_head),
@@ -403,11 +600,12 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     const unsigned tiles = static_cast<unsigned>((args.rows + kRows - 1) / kRows);
     const dim3 grid(tiles, static_cast<unsigned>(s.n_head_kv), static_cast<unsigned>((s.n_head / s.n_head_kv + kHeads - 1) / kHeads));
     qsa_union_kernel<<<tiles, 256, 0, stream>>>(a);
-    if (plan.kv_mode == QsaKvMode::INT8)
-        qsa_union_attn_kernel<true><<<grid, 256, 0, stream>>>(a);
+    const bool int8 = plan.kv_mode == QsaKvMode::INT8;
+    if (tensor_cores)
+        int8 ? qsa_union_attn_kernel<true><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false><<<grid, 256, 0, stream>>>(a);
     else
-        qsa_union_attn_kernel<false><<<grid, 256, 0, stream>>>(a);
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        int8 ? qsa_union_fp32_kernel<true><<<grid, 256, 0, stream>>>(a) : qsa_union_fp32_kernel<false><<<grid, 256, 0, stream>>>(a);
+    if (e = cudaGetLastError(); e != cudaSuccess)
         return backend::error(std::string("qwen4exp extension: qsa_prompt_attn: ") + cudaGetErrorString(e));
     return {};
 }

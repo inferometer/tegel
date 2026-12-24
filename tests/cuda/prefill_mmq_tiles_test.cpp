@@ -135,7 +135,12 @@ struct Weights {
         : t(t), W(W), n(n), mb(mmq::matrix_bytes((int) t, W, cols)), slot((mb + 255) / 256 * 256 + 4096),
           f(floats ? (size_t) n * W * cols : 0), flat((size_t) n * mb), apart((size_t) n * slot), ptrs((size_t) n * sizeof(void*)) {
         std::vector<uint8_t> h((size_t) n * mb);
-        fill_matrix(h.data(), t, (int64_t) n * W, cols, rng);
+        // an expert's own seed: its blocks do not depend on how many a card's launches need
+        const uint32_t seed = (uint32_t) rng();
+        for (int e = 0; e < n; ++e) {
+            std::mt19937 own(seed + (uint32_t) e);
+            fill_matrix(h.data() + (size_t) e * mb, t, W, cols, own);
+        }
         const auto* tr = ggml_get_type_traits(t);
         const size_t row = ggml_row_size(t, cols);
         if (floats) parallel(n * W, [&](int r) { tr->to_float(h.data() + (size_t) r * row, f.data() + (size_t) r * cols, cols); });
@@ -162,6 +167,7 @@ struct Stats {
 
 struct Rig {
     int sms, rows_max, skip = 0;
+    int block_memory = 0;     // the most shared memory a block can have
     bool wide = false;        // launches take 16-bit activation codes
     std::vector<float> x;   // [rows_max][C]
     Dev x_dev, xq, xq_low, dst, bounds, ident;
@@ -176,6 +182,9 @@ struct Rig {
         for (float& v : x) v = nd(rng);
         ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
         mmq::iota(ident.as<int32_t>(), rows_max, s);
+        int dev = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ck(cudaDeviceGetAttribute(&block_memory, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev), "shared memory");
     }
 
     void quantize(ggml_type t, int start = 0) {
@@ -287,8 +296,10 @@ bool format(Rig& rig, ggml_type t, bool list) {
     std::mt19937 rng(1000 + (unsigned) t);
     for (int W : {256, 200}) {
         if (!mmq::fits((int) t, W)) {
-            std::printf("%s: MMQ has no tile for %d rows on this device\n", ggml_type_name(t), W);
-            return false;
+            // Q2_K's tile is over the 48 KiB of shared memory a block has before sm_70: callers take their other product
+            const bool expected = t == GGML_TYPE_Q2_K && rig.block_memory <= 48 * 1024;
+            std::printf("%s: MMQ has no tile for %d rows on this device%s\n", ggml_type_name(t), W, expected ? "" : "  FAIL");
+            return expected;
         }
         const int many = std::max(rig.sms, FEW);
         const Weights w(t, W, std::max(many, GROUP), rng);

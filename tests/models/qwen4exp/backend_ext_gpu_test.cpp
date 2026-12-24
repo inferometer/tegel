@@ -7,6 +7,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/backend_ext_host.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
@@ -867,7 +868,7 @@ void test_prompt_hc() {
 
 void test_prompt_products() {
     const int rows = 130, cols = 2048, outs = 256, most = 2048;
-    const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= 75;
+    const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= basalt::prefill::mmq::kLeastCc;
     const backend::Result ready = ops->prompt_products(*device, {most, most, 2560});
     check(ready.ok() == covered, "prompt products exist where the card has the instructions");
     if (!ready.ok()) {
@@ -1062,7 +1063,8 @@ void test_row_products() {
         {QuantFormat::Q4_K, 2048, 512},   {QuantFormat::Q5_K, 4096, 2048},  {QuantFormat::Q6_K, 8192, 256},
         {QuantFormat::IQ2_XXS, 1280, 2560}, {QuantFormat::IQ2_XS, 1280, 2560}, {QuantFormat::IQ2_S, 1280, 2560},
         {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
-        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640}};
+        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::Q8_0, 600, 2080}};   // rows of an odd number of blocks, every other one off a word
     std::vector<std::unique_ptr<Mat>> ms;
     for (const auto& s : shapes) ms.push_back(mat(s.f, s.rows, s.cols));
     const auto linear = [&](const Mat& m, const float* x, int T) {

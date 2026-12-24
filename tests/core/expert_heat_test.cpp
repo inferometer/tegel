@@ -95,7 +95,7 @@ int main() {
     }
     // two cards' places: an expert asks for one card's, and that card's coldest gives way
     ExpertHeat t;
-    t.open(L, E, S, ranked, {}, S / 3);
+    t.open(L, E, S, ranked, {}, basalt::core::ExpertHeat::kHalfLife, S / 3);
     for (int i = 0; i < 4 * L * E; ++i) {
         const int l = i % L, e = (i * 7 + i / L) % E, card = i % 2;
         t.use(l, e, t.use_weight(0) * (1 + i % 5));

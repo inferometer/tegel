@@ -71,7 +71,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         side->first = static_cast<int32_t>(slots_);
         slots_ += places.back();
     }
-    heat_.open(s_.n_layers, s_.geo->n_expert, slots_, s_.ranked, {}, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone);
+    heat_.open(s_.n_layers, s_.geo->n_expert, slots_, s_.ranked, {}, core::ExpertHeat::kHalfLife, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone);
     place_.assign(static_cast<size_t>(every), -1);
     in_file_ = every - slots_;
     for (int64_t i = 0; i < slots_; ++i) owner_.push_back(key(s_.ranked[static_cast<size_t>(i)].first, s_.ranked[static_cast<size_t>(i)].second));
