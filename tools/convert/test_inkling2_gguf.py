@@ -332,6 +332,16 @@ class Inkling2GgufTest(unittest.TestCase):
             self.assertFalse(out.exists())
 
     @needs_regex
+    def test_iq4_nl_experts(self):
+        """IQ4_NL gate/up experts are kept as stored too."""
+        saved = list(MIXED_EXPERTS)
+        MIXED_EXPERTS[0] = ("IQ4_NL", "IQ4_NL")
+        try:
+            self.test_mixed_quant_gguf()
+        finally:
+            MIXED_EXPERTS[:] = saved
+
+    @needs_regex
     def test_q8_0_head_needs_compat_bf16(self):
         """unsloth's UD GGUFs store the head and embedding as Q8_0: refused by default, dequantized with the flag."""
         with tempfile.TemporaryDirectory() as d:
