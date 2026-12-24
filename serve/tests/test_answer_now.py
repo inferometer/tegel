@@ -267,6 +267,18 @@ class AnswerNowServer(unittest.TestCase):
         self.assertIn("thinking off", b["error"]["message"])
         th.join(30)
 
+    def test_benchinfo(self):
+        """The document names drafting only when a drafter is loaded, and no paths."""
+        self.assertEqual(self.request("/.well-known/benchinfo")[2]["url"], "/benchinfo")
+        code, _, doc = self.request("/benchinfo")
+        self.assertEqual((code, doc["schema"], doc["runtime"]["context_size"]),
+                         (200, "inferometer.benchinfo", self.engine.max_context))
+        self.assertNotIn("spec_decoding", doc["engine"])
+        self.engine.spawn = ("basalt", ["--model", "/a/m.basalt", "--mtp", "/a/d.basalt"], None, None, None)
+        _, _, doc = self.request("/benchinfo")
+        self.assertEqual((doc["engine"]["spec_decoding"], doc["engine"]["spec_method"]), (True, "mtp"))
+        self.assertNotIn("/a/", str(doc))
+
     def test_capabilities_in_props(self):
         """/props names Basalt and what it offers in one added key; llama.cpp's own fields stay as they were."""
         code, _, props = self.request("/props")
