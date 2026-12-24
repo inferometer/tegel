@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "park_due.hpp"
 #include "park_route.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -648,6 +649,7 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    QuietSave quiet_save;   // when the idle loop writes the conversations to the disk tier
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
