@@ -111,7 +111,6 @@ __global__ void to_half_kernel(const float* __restrict__ x, uint16_t* __restrict
 }
 
 constexpr int kTileRows = 128, kTileOut = 64, kStep = 32;
-constexpr int kAtOnce = 4;         ///< products in flight, each on its own sums
 constexpr int kLd = kStep + 8;   ///< a tile row's halves: eight neighbouring rows reach different banks
 
 struct Tile {
@@ -221,14 +220,11 @@ __global__ void __launch_bounds__(kThreads) weights_mma_kernel(const uint8_t* __
         ldsm4(a0, ar);
         ldsm4(a1, ar + 16);
 #pragma unroll
-        for (int j = 0; j < kTileOut / 8; j += kAtOnce) {
-            uint32_t b[kAtOnce][4];
-#pragma unroll
-            for (int i = 0; i < kAtOnce; ++i) ldsm4(b[i], cur.w[8 * (j + i) + g] + 8 * m);
-#pragma unroll
-            for (int i = 0; i < kAtOnce; ++i) mma16(acc[j + i], a0, b[i][0], b[i][1]);
-#pragma unroll
-            for (int i = 0; i < kAtOnce; ++i) mma16(acc[j + i], a1, b[i][2], b[i][3]);
+        for (int j = 0; j < kTileOut / 8; ++j) {
+            uint32_t b[4];
+            ldsm4(b, cur.w[8 * j + g] + 8 * m);
+            mma16(acc[j], a0, b[0], b[1]);
+            mma16(acc[j], a1, b[2], b[3]);
         }
     }
     const float unit = __uint_as_float(static_cast<uint32_t>(top - 127 - 15 + W::kShift + 127) << 23);
