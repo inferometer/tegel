@@ -295,7 +295,8 @@ std::unique_ptr<Mat> rounded(const Mat& m) {
 void test_hc_as_bf16() {
     const int rows = 27, hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
-               inj = mat(QuantFormat::Q8_0, hc, D), down16 = rounded(*down), up16 = rounded(*up), inj16 = rounded(*inj);
+               inj = mat(QuantFormat::Q8_0, hc, D), up8 = mat(QuantFormat::Q8_0, D, LR), down16 = rounded(*down), up16 = rounded(*up),
+               inj16 = rounded(*inj), up8_16 = rounded(*up8);
     float* R = dev(randn(static_cast<size_t>(rows * D)));
     const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
     uint8_t* scr = dev_zero<uint8_t>(sb);
@@ -329,6 +330,12 @@ void test_hc_as_bf16() {
         run(ops->row_products(*device, {ps, 3, bstream()}), "row_products");
         std::vector<float> all = fetch(ps[0].out, LR);
         for (const auto& more : {fetch(ps[1].out, hc), fetch(ps[2].out, N)}) all.insert(all.end(), more.begin(), more.end());
+        for (const Mat* m : {as ? up.get() : up16.get(), as ? up8.get() : up8_16.get()}) {   // a launch of its own
+            const ext::RowProduct mix = one(*m, lo, N, ext::RowPost::HcMix);
+            run(ops->row_products(*device, {&mix, 1, bstream()}), "row_products");
+            const std::vector<float> more = fetch(mix.out, N);
+            all.insert(all.end(), more.begin(), more.end());
+        }
         return all;
     };
     same("row products as bf16", products(true), products(false));
