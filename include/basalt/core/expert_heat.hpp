@@ -12,7 +12,7 @@
 
 namespace basalt::core {
 
-/// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `kHalfLife` tokens; an
+/// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `half_life` tokens; an
 /// expert takes the coldest place that is large enough for it once it is hotter than the one there by `kMargin`.
 class ExpertHeat {
 public:
@@ -24,8 +24,9 @@ public:
     /// breaks ties until experts have been used.  `layer_size`: the size class of each layer's experts, 0 the smallest
     /// (empty: all alike); a place has the class of the expert it starts with.
     void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked,
-              std::vector<int32_t> layer_size = {}) {
+              std::vector<int32_t> layer_size = {}, double half_life = kHalfLife) {
         n_expert_ = n_expert;
+        half_life_ = half_life;
         weight_ = 1.0;
         const size_t n = static_cast<size_t>(n_layers * n_expert);
         heat_.assign(n, 0.0);
@@ -51,7 +52,7 @@ public:
     double heat(int64_t layer, int64_t expert) const { return heat_[key(layer, expert)] / weight_; }
 
     /// What one use by the token `ahead` places after the last `advance` adds.
-    double use_weight(int64_t ahead) const { return weight_ * std::exp2(static_cast<double>(ahead) / kHalfLife); }
+    double use_weight(int64_t ahead) const { return weight_ * std::exp2(static_cast<double>(ahead) / half_life_); }
     void use(int64_t layer, int64_t expert, double weight) { heat_[key(layer, expert)] += weight; }
 
     void advance(int64_t tokens) {
@@ -102,6 +103,7 @@ private:
 
     using Entry = std::pair<double, int32_t>;   // (heat when queued, place), one per place
     int64_t n_expert_ = 0;
+    double half_life_ = kHalfLife;
     double weight_ = 1.0;
     std::vector<double> heat_;
     std::vector<int32_t> slot_;
