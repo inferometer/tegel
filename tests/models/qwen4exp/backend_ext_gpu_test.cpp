@@ -794,6 +794,35 @@ void test_routed_experts() {
                 want[static_cast<size_t>(r * sh.N + d)] = s;
             }
         for (const auto& v : sums) check(std::memcmp(v.data(), want.data(), want.size() * 4) == 0, name + " sum is placement free");
+        // the same slots in ascending experts, on top of x: every way to part the launches gives one sum
+        for (const int parts : {1, 3, n_expert}) {
+            float* acc = dev(x);
+            for (int part = 0; part < parts; ++part) {
+                std::vector<int32_t> at_rows, bounds{0}, from;
+                std::vector<float> w;
+                for (int r = 0; r < rows; ++r) {
+                    for (int ex = part * n_expert / parts; ex < (part + 1) * n_expert / parts; ++ex)
+                        for (int k = 0; k < top_k; ++k)
+                            if (ids[static_cast<size_t>(r * top_k + k)] == ex) from.push_back(r * top_k + k), w.push_back(weights[static_cast<size_t>(r * top_k + k)]);
+                    if (static_cast<int32_t>(from.size()) == bounds.back()) continue;
+                    at_rows.push_back(r);
+                    bounds.push_back(static_cast<int32_t>(from.size()));
+                }
+                if (at_rows.empty()) continue;
+                run(ops->routed_add(*device, {host_slots, dev(at_rows), dev(bounds), dev(from), dev(w), acc, static_cast<int>(at_rows.size()), sh.N, bstream()}),
+                    "routed_add");
+            }
+            std::vector<float> added(x);
+            for (int r = 0; r < rows; ++r)
+                for (int ex = 0; ex < n_expert; ++ex)
+                    for (int k = 0; k < top_k; ++k)
+                        if (ids[static_cast<size_t>(r * top_k + k)] == ex)
+                            for (int d = 0; d < sh.N; ++d) {
+                                float& s = added[static_cast<size_t>(r * sh.N + d)];
+                                s = std::fma(weights[static_cast<size_t>(r * top_k + k)], slots[static_cast<size_t>((r * top_k + k) * sh.N + d)], s);
+                            }
+            same(name + " sum over " + std::to_string(parts) + " launches", fetch(acc, added.size()), added);
+        }
         cu(cudaStreamSynchronize(stream), "warm");
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) ops->routed_experts(*device, p, a);

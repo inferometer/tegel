@@ -94,6 +94,7 @@ enum class OpBit : uint32_t {
     RowGdnKeep = 1u << 19,
     RowHistoryKeep = 1u << 20,
     RowBest = 1u << 21,
+    RoutedAdd = 1u << 22,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -105,7 +106,7 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
-    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest);
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -734,6 +735,21 @@ struct RoutedSumArgs {
     backend::Stream stream;
 };
 
+/// One launch's share of the routed sums, for rows whose experts come from several launches:
+///   acc[rows[j]] += weights[i] * v[items[i]]   for i in [bounds[j], bounds[j + 1]) ascending   (one FMA each)
+/// A row occurs once, so launches that take the experts in one order give a sum that does not depend on where they part.
+struct RoutedAddArgs {
+    const float* v = nullptr;         ///< device [..][n_embd], the launch's outputs
+    const int32_t* rows = nullptr;    ///< device [n_rows]
+    const int32_t* bounds = nullptr;  ///< device [n_rows + 1]
+    const int32_t* items = nullptr;   ///< device, indexed by `bounds`
+    const float* weights = nullptr;   ///< device, as `items`
+    float* acc = nullptr;             ///< device [..][n_embd]
+    int n_rows = 0;
+    int n_embd = 0;
+    backend::Stream stream;
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // One to kRowTokens tokens: the steps of a layer in few launches.  Every result has the bits of the ops above.
 // ---------------------------------------------------------------------------------------------------------------
@@ -908,6 +924,7 @@ struct Ops {
     backend::Result (*row_gdn_keep)(backend::Device& device, const RowGdnKeepArgs& args) = nullptr;
     backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
     backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
+    backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
@@ -921,7 +938,7 @@ uint32_t required_ops(const Geometry& geometry);
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
 /// an upstream profile returns NotImplemented without side effects.  The table holds every portable CUDA
 /// op (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
-/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum and the row ops) in old-GPU builds.
+/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum/routed_add and the row ops) in old-GPU builds.
 backend::Result register_extensions();
 
 /// The model-owned extension table pointer (every portable CUDA op in old-GPU builds, all-null in upstream
