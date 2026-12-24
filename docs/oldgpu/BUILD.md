@@ -3,7 +3,7 @@
 Fork-owned build documentation for the two release profiles (DECISIONS.md D8/D9). Toolchain
 installation (local g++-13, CUDA 12.9 glibc math header patch) is in
 [TOOLCHAIN.md](TOOLCHAIN.md). Use `/usr/bin/cmake`; the PATH wrapper in `~/.local/bin/cmake` is
-broken on the kengamine box.
+broken on the kengamine box. Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
 
 ## Profiles and arch lists
 
