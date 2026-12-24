@@ -67,8 +67,10 @@ public:
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
     /// `last_layer`: only the layers up to it give up places.  Within a long chunk the later ones have yet to add their
-    /// uses, so their experts look cold just before they are needed.
-    int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max()) {
+    /// uses, so their experts look cold just before they are needed.  `last_expert`: nor does that layer give up a place
+    /// while an expert after it is its coldest.
+    int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(),
+                 int64_t last_expert = std::numeric_limits<int64_t>::max()) {
         const size_t k = key(layer, expert);
         if (owner_.empty() || slot_[k] != kNone) return kNone;
         Places* from = nullptr;
@@ -82,6 +84,8 @@ public:
                 p.pop();
                 p.push({heat_[owner_[static_cast<size_t>(s)]], s});
             }
+            const size_t coldest = owner_[static_cast<size_t>(p.top().second)];
+            if (static_cast<int64_t>(c / sizes_) == last_layer && static_cast<int64_t>(coldest) - last_layer * n_expert_ > last_expert) continue;
             if (from == nullptr || p.top() < from->top()) from = &p;
         }
         if (from == nullptr || heat_[k] <= from->top().first * kMargin) return kNone;

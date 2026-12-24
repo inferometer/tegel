@@ -93,6 +93,14 @@ int main() {
         for (int i = (l + 1) * E; i < L * E; ++i)
             check(c.slot_of(i / E, i % E) == later[static_cast<size_t>(i - (l + 1) * E)], "a later layer keeps its places");
     }
+    // nor an expert the layer has yet to run
+    ExpertHeat f;
+    f.open(1, 4, 2, {{0, 2}, {0, 1}, {0, 0}, {0, 3}});
+    f.use(0, 2, f.use_weight(0));
+    f.use(0, 0, 9 * f.use_weight(0));
+    f.use(0, 1, 2 * f.use_weight(0));
+    check(f.take(0, 0, 0, 1) == ExpertHeat::kNone, "an expert still to run keeps its place");
+    check(f.take(0, 0, 0, 2) == 0, "one that has run gives it up");
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

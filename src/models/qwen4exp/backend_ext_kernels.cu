@@ -775,6 +775,31 @@ Result routed_sum_op(backend::Device&, const RoutedSumArgs& args) {
     return launch_check("routed_sum");
 }
 
+__global__ void routed_add_kernel(RoutedAddArgs a, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t j = i / a.n_embd, d = i - j * a.n_embd;
+    float* acc = a.acc + static_cast<int64_t>(a.rows[j]) * a.n_embd + d;
+    float sum = *acc;
+    for (int32_t k = a.bounds[j]; k < a.bounds[j + 1]; ++k)
+        sum = fmaf(a.weights[k], a.v[static_cast<int64_t>(a.items[k]) * a.n_embd + d], sum);
+    *acc = sum;
+}
+
+Result routed_add_op(backend::Device&, const RoutedAddArgs& args) {
+    if (args.n_rows == 0) return {};
+    if (args.n_rows < 0 || args.n_embd <= 0) return err("routed_add: invalid geometry");
+    if (args.v == nullptr || args.rows == nullptr || args.bounds == nullptr || args.items == nullptr || args.weights == nullptr ||
+        args.acc == nullptr)
+        return err("routed_add: null argument");
+    unsigned blocks = 0;
+    Result e;
+    const int64_t total = static_cast<int64_t>(args.n_rows) * args.n_embd;
+    if (!grid_blocks(total, kThreads, blocks, e, "routed_add")) return e;
+    routed_add_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args, total);
+    return launch_check("routed_add");
+}
+
 // ---- Phase 1 op table -----------------------------------------------------------------------------------------
 
 }  // namespace
@@ -788,7 +813,7 @@ const Ops& portable_ops() {
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
-        &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op,
+        &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op, &routed_add_op,
     };
     return ops;
 }

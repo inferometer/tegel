@@ -86,6 +86,7 @@ backend::Result stub_row_gdn(backend::Device&, const GdnPlan&, const RowGdnArgs&
 backend::Result stub_row_gdn_keep(backend::Device&, const RowGdnKeepArgs&) { return {}; }
 backend::Result stub_row_history_keep(backend::Device&, const RowHistoryKeepArgs&) { return {}; }
 backend::Result stub_row_best(backend::Device&, const RowBestArgs&) { return {}; }
+backend::Result stub_routed_add(backend::Device&, const RoutedAddArgs&) { return {}; }
 
 Ops full_ops() {
     Ops o;
@@ -111,6 +112,7 @@ Ops full_ops() {
     o.row_gdn_keep = &stub_row_gdn_keep;
     o.row_history_keep = &stub_row_history_keep;
     o.row_best = &stub_row_best;
+    o.routed_add = &stub_routed_add;
     return o;
 }
 
@@ -315,7 +317,8 @@ void test_abi_metadata() {
     check(required_ops(no_ple) == (kAllOps & ~op_bit(OpBit::PleBlock)), "no-PLE geometry drops ple_block");
     const Geometry dense = dense_pack().geo;
     check(required_ops(dense) == (kAllOps & ~(op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
-                                           op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum))),
+                                           op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+                                           op_bit(OpBit::RoutedAdd))),
           "dense geometry requires linear+QSA+GDN+hc glue but no ple/shared expert");
 
     check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
