@@ -418,6 +418,8 @@ private:
     core::ExpertCache tier_;    // the slots' memory
     core::ExpertHeat heat_;     // who is in which slot, or on the way there
     static constexpr int kUploads = 24;       // experts on their way into the tier at once
+    static constexpr double kHeatHalfLife = 50.0;   // tokens: generated text returns to an expert soon or not for long
+    static constexpr double kPromptHeat = 0.3;      // a use by a long prompt chunk against one by a generated token
     core::ExpertUploads uploads_;
     bool on_card(int64_t layer, int64_t expert) const {
         const int32_t slot = heat_.slot_of(layer, expert);
@@ -2095,7 +2097,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         std::vector<int32_t> layer_size;
         for (const ExpertLayoutRow& ex : expert_layers_)
             layer_size.push_back(static_cast<int32_t>(std::lower_bound(sizes.begin(), sizes.end(), ex.blob_bytes) - sizes.begin()));
-        heat_.open(gm_.n_layers, gm_.n_expert, static_cast<int64_t>(slots), ranked, std::move(layer_size));
+        heat_.open(gm_.n_layers, gm_.n_expert, static_cast<int64_t>(slots), ranked, std::move(layer_size), kHeatHalfLife);
         for (size_t i = 0; i < slots; ++i) {
             const auto [l, e] = ranked[i];
             if (!tier_.fill_slot(static_cast<int32_t>(i), expert_blob(l, e), stream_, err_,
@@ -3092,7 +3094,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     if (stream_misses && tier_.valid()) cpu_misses_.resize(cpu_misses_.size() - misses);
     if (tier_.valid())
         for (int r = 0; r < rows; ++r) {
-            const double w = heat_.use_weight(r);
+            const double w = heat_.use_weight(r) * (cpu_rows ? 1.0 : kPromptHeat);
             for (int k = 0; k < top_k; ++k) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], w);
         }
     // streamed experts enter the tier on this stream, so the places on their way are settled first
