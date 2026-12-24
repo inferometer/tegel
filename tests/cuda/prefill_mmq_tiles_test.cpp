@@ -12,8 +12,8 @@
 //     activations to int8 per 32 values, so relative RMS 2e-2, worst row 0.1, and no value further from the
 //     reference than 0.2 of its row's RMS (a value of another row, column or expert is about 1.4 away);
 //   - both weight layouts give the same bits, and the skewed groups keep them in a shorter batch at a new position;
-//   - in an old-GPU build, with a second set of activations (the first set's remainder, Product::xq2) the reference is met
-//     a hundred times closer, or 25 times where a tile rounds the weights' scales;
+//   - in an old-GPU build, with 16-bit activation codes (Product::xq_low) the reference is met a hundred times closer,
+//     or 25 times where a tile rounds the weights' scales;
 //   - every value of a row is written, and nothing beside the rows' w_rows values.
 // A line a format: its launches, the largest and the mean relative RMS, the worst row and value, a hash of every
 // output.  --list: a line a launch with its hash (two builds that print the same lines compute the same bits).
@@ -162,14 +162,14 @@ struct Stats {
 
 struct Rig {
     int sms, rows_max, skip = 0;
-    bool remainder = false;   // launches take the activations' remainder too
+    bool wide = false;        // launches take 16-bit activation codes
     std::vector<float> x;   // [rows_max][C]
-    Dev x_dev, xq, xq2, dst, bounds, ident;
+    Dev x_dev, xq, xq_low, dst, bounds, ident;
     mmq::Context ctx;
     cudaStream_t s;
     Rig(int sms, cudaStream_t s)
         : sms(sms), rows_max(std::max(2 * 128 + 2, 128 + 3 * sms)), x((size_t) rows_max * C), x_dev(x.size() * 4),
-          xq(mmq::q8_bytes(rows_max, C)), xq2(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, GROUP) + 1) * 4),
+          xq(mmq::q8_bytes(rows_max, C)), xq_low(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, GROUP) + 1) * 4),
           ident((size_t) rows_max * 4), s(s) {
         std::mt19937 rng(4242);
         std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -180,9 +180,7 @@ struct Rig {
 
     void quantize(ggml_type t, int start = 0) {
         skip = start;
-        mmq::quantize(x_dev.as<float>() + (size_t) skip * C, nullptr, xq.p, (int) t, C, C, rows_max - skip, s);
-        if (remainder)
-            mmq::quantize(x_dev.as<float>() + (size_t) skip * C, nullptr, xq2.p, (int) t, C, C, rows_max - skip, s, xq.p);
+        mmq::quantize(x_dev.as<float>() + (size_t) skip * C, nullptr, xq.p, (int) t, C, C, rows_max - skip, s, wide ? xq_low.p : nullptr);
     }
 
     // The batch starts at x[skip]. The group starts at row first of this batch.
@@ -199,7 +197,7 @@ struct Rig {
         if (rows + skip > rows_max) throw std::runtime_error("a launch of more rows than the rig holds");
         ck(cudaMemcpyAsync(bounds.p, b.data(), b.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
         std::vector<float> out[2];
-        for (int ptr = 0; ptr < (remainder ? 1 : 2); ++ptr) {
+        for (int ptr = 0; ptr < (wide ? 1 : 2); ++ptr) {
             ck(cudaMemsetAsync(dst.p, 0xFF, (size_t) rows_max * LD * 4, s), "dst");   // every float a NaN nothing computes
             mmq::Product p;
             p.w = ptr ? nullptr : w.flat.p; p.type = (int) w.t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
@@ -207,7 +205,7 @@ struct Rig {
             p.total_rows = rows_max - skip; p.max_rows = most; p.dst = dst.as<float>(); p.ld_dst = LD;
             p.opt_rows = opt;
             if (ptr) p.w_ptrs = w.ptrs.as<const void*>();
-            if (remainder) p.xq2 = xq2.p;
+            if (wide) p.xq_low = xq_low.p;
             ctx.run(p, s);
             out[ptr].resize((size_t) rows_max * LD);
             ck(cudaMemcpyAsync(out[ptr].data(), dst.p, out[ptr].size() * 4, cudaMemcpyDeviceToHost, s), "dst");
@@ -261,12 +259,12 @@ struct Rig {
             val = std::max(val, far[(size_t) r]);
         }
         const double rms = r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
-        const bool same = remainder || std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0;
+        const bool same = wide || std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0;
         uint64_t h = 1469598103934665603ull;
         for (int r = first; r < rows; ++r) h = fnv(h, d.data() + (size_t) r * LD, (size_t) W * 4);
-        // Q4_K, Q5_K and IQ1_S tiles hold the weights' scales and minimums in FP16, which more activations do not mend
+        // Q4_K, Q5_K and IQ1_S tiles hold the weights' scales and minimums in FP16, which finer activations do not mend
         const bool half_scales = w.t == GGML_TYPE_Q4_K || w.t == GGML_TYPE_Q5_K || w.t == GGML_TYPE_IQ1_S;
-        const double near = !remainder ? 1.0 : half_scales ? 0.04 : 0.01;
+        const double near = !wide ? 1.0 : half_scales ? 0.04 : 0.01;
         const bool ok = wrote && same && rows > first && rms <= 2e-2 * near && row <= 0.1 * near && val <= 0.2 * near;
         if (list || !ok)
             std::printf("%s %d rows, tile for %d, %s (%d experts, %d rows): relative RMS %.2e, worst row %.2e, worst value %.3f%s%s "
@@ -318,19 +316,19 @@ bool format(Rig& rig, ggml_type t, bool list) {
             if (full != part) throw std::runtime_error(std::string(ggml_type_name(t)) + " group changed without prefix");
         }
 #if defined(BASALT_TEGEL_OLDGPU)
-        if (t == GGML_TYPE_Q2_K) continue;   // its activations have no remainder
+        if (t == GGML_TYPE_Q2_K) continue;   // its activations have no 16-bit codes
         mmq::load((int) t, W, false, true);
-        rig.remainder = true;
+        rig.wide = true;
         rig.quantize(t);
-        for (int opt = 8; opt <= 128; opt += 8) rig.launch(w, {opt, 0, 1, opt - 1, 2}, opt, "with the remainder", list, second);
-        rig.remainder = false;
+        for (int opt = 8; opt <= 128; opt += 8) rig.launch(w, {opt, 0, 1, opt - 1, 2}, opt, "with 16-bit codes", list, second);
+        rig.wide = false;
 #endif
     }
     std::printf("%s: %d launches, relative RMS at most %.2e (mean %.2e), worst row %.2e, worst value %.3f of its row's RMS, "
                 "hash %016llx  %s\n", ggml_type_name(t), st.launches, st.rms_max, st.rms_sum / st.launches, st.row_max,
                 st.val_max, (unsigned long long) st.hash, st.ok ? "ok" : "FAIL");
     if (second.launches > 0)
-        std::printf("%s with the remainder: %d launches, relative RMS at most %.2e, worst row %.2e, worst value %.5f  %s\n",
+        std::printf("%s with 16-bit codes: %d launches, relative RMS at most %.2e, worst row %.2e, worst value %.5f  %s\n",
                     ggml_type_name(t), second.launches, second.rms_max, second.row_max, second.val_max, second.ok ? "ok" : "FAIL");
     return st.ok && second.ok;
 }

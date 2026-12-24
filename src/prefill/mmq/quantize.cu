@@ -12,14 +12,23 @@ static __device__ __forceinline__ signed char mmq_q8_clamp(const float v) {
     return (signed char) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : isnan(r) ? 0.0f : r);
 }
 
+// v rounded to 16 bits as 256 high + low, high rounded to nearest.
+static __device__ __forceinline__ void mmq_q16(const float v, signed char & high, signed char & low) {
+    const float r = roundf(v);
+    const int code = r > 32639.0f ? 32639 : r < -32639.0f ? -32639 : isnan(r) ? 0 : (int) r;
+    high = (signed char) ((code + 128) >> 8);
+    low  = (signed char) (code - 256 * high);
+}
+
 // One thread quantizes 4 consecutive floats; the 8 threads of a 32-value block share one scale (and, for DS4, the
 // sum of its rounded values times the scale); for D2S6 the 16 threads of 64 values share one scale, and each 16 values
 // keep the sum of their rounded values times it.  Row i of the output is row ids[i] of the input (row i without `ids`).
-// With `kRemainder` it quantizes what the blocks at `first` left of x: x less the codes times the scale as stored.  Where
-// a block also stores its rounded sum, the new sum takes over what that rounding lost.
-template <mmq_q8_1_ds_layout ds_layout, bool kRemainder>
+// With `kWide` a value's code has 16 bits, 256 times finer against the scale as stored: `vy` takes the high halves, rounded
+// to nearest, `vlow` the low ones, both signed.  The low block stores the code's own scale, or where the scale is FP16 and
+// comes with a rounded sum, what that rounding lost.
+template <mmq_q8_1_ds_layout ds_layout, bool kWide>
 static __global__ void quantize_mmq_q8_1(
-        const float * __restrict__ x, const void * __restrict__ first, const int32_t * __restrict__ ids, void * __restrict__ vy,
+        const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, void * __restrict__ vlow,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const int ne2) {
 
@@ -52,24 +61,6 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
     const int64_t ib  = ib0 + k_block*ne1 + blockIdx.x;
 
-    char4 q1 = make_char4(0, 0, 0, 0);
-    float d1 = 0.0f, sum1 = 0.0f;
-    if constexpr (kRemainder) {
-        static_assert(ds_layout != MMQ_Q8_1_DS_LAYOUT_D2S6);
-        const block_q8_1_mmq & b = ((const block_q8_1_mmq *) first)[ib];
-        q1 = ((const char4 *) b.qs)[iqs/4];
-        if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-            d1 = b.d4[iqs/32];
-        } else {
-            const half2 ds = b.ds4[iqs/32];
-            d1   = __low2float(ds);
-            sum1 = __high2float(ds);
-        }
-        xi.x = fmaf(-d1, (float) q1.x, xi.x);
-        xi.y = fmaf(-d1, (float) q1.y, xi.y);
-        xi.z = fmaf(-d1, (float) q1.z, xi.z);
-        xi.w = fmaf(-d1, (float) q1.w, xi.w);
-    }
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -82,7 +73,7 @@ static __global__ void quantize_mmq_q8_1(
     }
 
     float d = 0.0f;
-    char4 q = make_char4(0, 0, 0, 0);
+    char4 q = make_char4(0, 0, 0, 0), low = make_char4(0, 0, 0, 0);
     if (amax > 0.0f) {
         float d_inv = 127.0f / amax;
         d = 1.0f / d_inv;
@@ -92,34 +83,49 @@ static __global__ void quantize_mmq_q8_1(
                 d_inv = 1.0f / d;
             }
         }
-        q.x = mmq_q8_clamp(xi.x * d_inv);
-        q.y = mmq_q8_clamp(xi.y * d_inv);
-        q.z = mmq_q8_clamp(xi.z * d_inv);
-        q.w = mmq_q8_clamp(xi.w * d_inv);
+        if constexpr (kWide) {
+            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) d = __half2float(__float2half(d));
+            const float to_code = d > 0.0f ? 256.0f / d : 0.0f;
+            mmq_q16(xi.x * to_code, q.x, low.x);
+            mmq_q16(xi.y * to_code, q.y, low.y);
+            mmq_q16(xi.z * to_code, q.z, low.z);
+            mmq_q16(xi.w * to_code, q.w, low.w);
+        } else {
+            q.x = mmq_q8_clamp(xi.x * d_inv);
+            q.y = mmq_q8_clamp(xi.y * d_inv);
+            q.z = mmq_q8_clamp(xi.z * d_inv);
+            q.w = mmq_q8_clamp(xi.w * d_inv);
+        }
     }
 
     // DS4: the block's sum of the rounded values times d, so the minimum's term meets the same activations as the codes
     float sum = 0.0f;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
+        if constexpr (kWide) isum = 256 * isum + (int) low.x + (int) low.y + (int) low.z + (int) low.w;
 #pragma unroll
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
             isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
         }
-        sum = d * (float) isum;
-        if constexpr (kRemainder) {
-            int isum1 = (int) q1.x + (int) q1.y + (int) q1.z + (int) q1.w;
-#pragma unroll
-            for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-                isum1 += __shfl_xor_sync(0xFFFFFFFF, isum1, offset, WARP_SIZE);
-            }
-            sum += fmaf(d1, (float) isum1, -sum1);
-        }
+        sum = (kWide ? d / 256.0f : d) * (float) isum;
     }
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
     yqs4[iqs/4] = q;
+    if constexpr (kWide) {
+        static_assert(ds_layout != MMQ_Q8_1_DS_LAYOUT_D2S6);
+        block_q8_1_mmq & b = ((block_q8_1_mmq *) vlow)[ib];
+        ((char4 *) b.qs)[iqs/4] = low;
+        if (iqs % 32 == 0) {
+            if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                const float stored = __high2float(basalt::kernels::q8_1_ds(d, sum));
+                b.ds4[iqs/32] = basalt::kernels::q8_1_ds(0.0f, sum - stored);
+            } else {
+                b.d4[iqs/32] = d / 256.0f;
+            }
+        }
+    }
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
@@ -138,7 +144,7 @@ static __global__ void quantize_mmq_q8_1(
 }
 
 void quantize_mmq_q8_1_cuda(
-        const float * x, const void * first, const int32_t * ids, void * vy, const ggml_type type_x,
+        const float * x, const int32_t * ids, void * vy, void * vlow, const ggml_type type_x,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
@@ -150,14 +156,14 @@ void quantize_mmq_q8_1_cuda(
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     auto launch = [&](auto layout_tag) {
         constexpr mmq_q8_1_ds_layout L = decltype(layout_tag)::value;
-        if (first == nullptr) {
+        if (vlow == nullptr) {
             quantize_mmq_q8_1<L, false><<<num_blocks, block_size, 0, stream>>>(
-                x, nullptr, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                x, ids, vy, nullptr, ne00, s01, s02, s03, ne0, ne1, ne2);
         } else if constexpr (L != MMQ_Q8_1_DS_LAYOUT_D2S6) {
             quantize_mmq_q8_1<L, true><<<num_blocks, block_size, 0, stream>>>(
-                x, first, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                x, ids, vy, vlow, ne00, s01, s02, s03, ne0, ne1, ne2);
         } else {
-            GGML_ABORT("quantize_mmq_q8_1: no remainder for this format");
+            GGML_ABORT("quantize_mmq_q8_1: no 16-bit codes for this format");
         }
     };
     switch (mmq_get_q8_1_ds_layout(type_x)) {

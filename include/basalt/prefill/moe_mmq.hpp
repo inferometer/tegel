@@ -39,10 +39,10 @@ size_t q8_bytes(int64_t rows, int64_t cols);
 int64_t q8_blocks(int64_t cols);
 
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
-/// ids is null); `x` has `ld` floats per row.  `first`: what an earlier call with the same arguments wrote; the output is
-/// then the remainder its rounding left, for Product::xq2 (not for Q2_K and MXFP8).
+/// ids is null); `x` has `ld` floats per row.  With `xq_low` the codes have 16 bits, 256 times
+/// finer: xq takes their high halves and xq_low, as large, the low ones, for Product::xq_low (not for Q2_K and MXFP8).
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
-              void* stream, const void* first = nullptr);
+              void* stream, void* xq_low = nullptr);
 
 /// Rows ids[0..rows) of `xq` (`src_rows` rows quantized for MMQ, `cols` values each) into `dst` as `rows` rows: the same
 /// bytes `quantize` writes when given those ids.
@@ -59,9 +59,8 @@ struct Product {
     size_t expert_bytes = 0;
     int n = 0;
     const void* xq = nullptr;
-    /// Optional second activations, xq's remainder: the product is the sum of both, the weights read once (old-GPU builds,
-    /// without `w_ptrs`).
-    const void* xq2 = nullptr;
+    /// Optional low halves of xq's codes: the product then takes 16-bit activations (old-GPU builds, without `w_ptrs`).
+    const void* xq_low = nullptr;
     const int32_t* bounds = nullptr;
     const int32_t* ids = nullptr;
     int64_t total_rows = 0, max_rows = 0;
@@ -90,9 +89,9 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
-/// the card. Set `pointer_weights` when the prompt path can launch products using per-expert pointers as well, and `remainder`
-/// for products with Product::xq2.
-void load(int ggml_type, int64_t w_rows, bool pointer_weights = false, bool remainder = false);
+/// the card. Set `pointer_weights` when the prompt path can launch products using per-expert pointers as well, and `wide`
+/// for products with Product::xq_low.
+void load(int ggml_type, int64_t w_rows, bool pointer_weights = false, bool wide = false);
 
 /// The most matrices one MXFP8 product takes.
 constexpr int kMxfp8Experts = 1024;

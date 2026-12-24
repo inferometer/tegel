@@ -1,8 +1,8 @@
 // src/models/qwen4exp/backend_ext_prompt.hpp - long prompt chunks' matrix products on packed weights.
 //
-// The weights stay quantized and the activations are rounded to 8 bits per 32-value block, so a product is integer dots
-// (basalt/prefill/moe_mmq.hpp).  A dense product also takes what that rounding left, rounded to 8 bits in turn; the routed
-// experts do not.  The rounding differs from gemm()'s; a row's result still does not depend on the others.
+// The weights stay quantized and the activations are rounded per 32-value block, to 16 bits for a dense product and to 8
+// for the routed experts, so a product is integer dots (basalt/prefill/moe_mmq.hpp).  The rounding differs from gemm()'s;
+// a row's result still does not depend on the others.
 #pragma once
 
 #include "basalt/backend/result.hpp"
