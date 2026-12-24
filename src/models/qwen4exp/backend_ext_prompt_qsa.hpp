@@ -1,4 +1,4 @@
-// src/models/qwen4exp/backend_ext_prompt_qsa.hpp - the attention of a long prompt chunk on tensor cores.
+// src/models/qwen4exp/backend_ext_prompt_qsa.hpp - the attention of a long prompt chunk.
 #pragma once
 
 #include "basalt/models/qwen4exp/backend_ext.hpp"
