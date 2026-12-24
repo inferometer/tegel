@@ -223,7 +223,7 @@ bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
     if (t == kMxfp8) return w_rows % mxfp8::kBlockTokens == 0;
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
-    // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
+    // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory, 16-bit codes included
     const bool fallback = w_rows % 128 != 0;
     const ggml_cuda_device_info& info = ggml_cuda_info();
     for (int id = 0; id < info.device_count; ++id) {
@@ -231,7 +231,7 @@ bool fits(int t, int64_t w_rows) {
         bool any = false;
         for (int J = 8; J <= 128 && !any; J += 8) {
             const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback);
-            any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c) <= smpbo;
+            any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, /*wide=*/true) <= smpbo;
         }
         if (!any) {
             static bool said[GGML_TYPE_COUNT] = {};
@@ -279,16 +279,16 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
 int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
-              const void* first) {
+              void* xq_low) {
     if (rows <= 0) return;
     if (t == kMxfp8) {
-        if (first != nullptr) {
-            basalt::log::error("basalt", "prefill mmq: MXFP8 activations have no remainder");
+        if (xq_low != nullptr) {
+            basalt::log::error("basalt", "prefill mmq: MXFP8 activations have no 16-bit codes");
             std::exit(1);
         }
         return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
     }
-    quantize_mmq_q8_1_cuda(x, first, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
+    quantize_mmq_q8_1_cuda(x, ids, xq, xq_low, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                            (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
 }
@@ -338,7 +338,7 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, opt, (const char* const*) p.w_ptrs, (const int*) p.xq2};
+                        p.max_rows, opt, (const char* const*) p.w_ptrs, (const int*) p.xq_low};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
@@ -366,9 +366,9 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
-void load(int t, int64_t w_rows, bool pointer_weights, bool remainder) {
+void load(int t, int64_t w_rows, bool pointer_weights, bool wide) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
-    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights, remainder); });
+    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights, wide); });
 }
 
 void gather_native(const void* gate, const void* up, size_t gate_bytes, const void* down, size_t d_bytes,

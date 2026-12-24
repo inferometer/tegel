@@ -553,6 +553,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/.well-known/benchinfo":
+                self._json(200, {"schema": "inferometer.benchinfo.discovery", "version": "1.0", "url": "/benchinfo"})
+            elif path == "/benchinfo":
+                if self._authorized():
+                    self._benchinfo()
             elif path == "/slots":
                 if self._authorized():
                     self._json(200, router.slot_rows(router.shown()))

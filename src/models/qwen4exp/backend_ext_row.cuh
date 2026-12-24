@@ -329,8 +329,8 @@ ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, fl
 }
 
 /// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
-/// The weights are read and decoded once,
-/// `Ahead`: each span's while the one before is summed, which long rows gain from.  Every thread of the warp calls it; the groups may differ in w and x.
+/// The weights are read and decoded once.  `Ahead`: a span's weights load while the span before it is summed, which long
+/// rows gain from.  Every thread of the warp calls it; the groups may differ in w and x.
 template <QuantFormat F, bool Ahead, bool Round = false, int V>
 ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
     const int t = threadIdx.x & (kRowThreads - 1);

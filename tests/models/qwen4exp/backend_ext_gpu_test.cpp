@@ -606,9 +606,9 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
 
 /// Block selection against the host reference: short, partial-block, tied and long rows.
 void test_qsa_select() {
-    const int64_t ID = 128, IH = 4, BL = 4, mb = 2600, topk = 2048, cap = topk + BL - 1;
-    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999};
-    const int rows = 8;
+    const int64_t ID = 128, IH = 4, BL = 4, mb = 8256, topk = 2048, cap = topk + BL - 1;
+    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999, 32003};
+    const int rows = 9;
     for (const bool ties : {false, true}) {
         std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID));
         const std::vector<float> dead = randn(static_cast<size_t>(ID));
@@ -657,11 +657,11 @@ void test_qsa_select() {
             check(std::equal(got.begin() + r * cap, got.begin() + (r + 1) * cap, want.begin() + r * cap),
                   "qsa_select row of " + std::to_string(n_kvs[r]) + (ties ? " cells, tied" : " cells"));
         d.rows = 1;
-        d.steps += 7 * 4;
+        d.steps += 8 * 4;
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) ops->qsa_select(*device, plan, d);
         cu(cudaStreamSynchronize(stream), "bench");
-        std::printf("  bench qsa_select 1 row of 9999 cells: %.1f us\n",
+        std::printf("  bench qsa_select 1 row of 32003 cells: %.1f us\n",
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
         free_all();
     }
@@ -805,7 +805,7 @@ void test_routed_experts() {
     }
 }
 
-/// The error of the products on 8-bit activations: at most `most` of the output, and at least `least`, or another path ran.
+/// The error of the products on rounded activations: at most `most` of the output, and at least `least`, or another path ran.
 void compare_rounded(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double least,
                      double most) {
     double ss = 0.0, ee = 0.0;
@@ -817,7 +817,7 @@ void compare_rounded(const std::string& what, const std::vector<float>& got, con
     const double rel = std::sqrt(ee / std::max(ss, 1e-300));
     std::printf("  %-34s rms error/rms %.3e\n", what.c_str(), rel);
     check(rel <= most, what + " is within the activations' rounding");
-    check(rel >= least, what + " ran on 8-bit activations");
+    check(rel >= least, what + " ran on rounded activations");
 }
 
 double micros(const std::function<void()>& f, int reps) {
@@ -859,7 +859,7 @@ void test_prompt_hc() {
     for (size_t i = 0; i < 3; ++i) {
         const std::string what = std::string("prompt hc_read ") + names[i];
         compare_rounded(what, got[i], want[i], 5e-6, 5e-4);
-        // the worst value too: 1.1e-3 measured, on `mixed`, where the errors of two products meet
+        // the worst value too: 1.4e-3 measured, on `mixed`, where the errors of two products meet
         compare(what, got[i], want[i], 2e-3);
     }
     free_all();
@@ -893,7 +893,7 @@ void test_prompt_products() {
         run(ops->linear(*device, p, a), "prompt linear");
         const std::string name = std::string("prompt linear ") + backend::quant_format_name(f);
         std::vector<float> all = fetch(a.out, want.size());
-        // Q4_K and Q5_K tiles hold the weights' scales in FP16, which bounds them; the others are at the remainder's rounding
+        // Q4_K and Q5_K tiles hold the weights' scales in FP16, which bounds them; the others are at the activations' rounding
         compare_rounded(name, all, want, 5e-6, f == QuantFormat::Q4_K || f == QuantFormat::Q5_K ? 1e-3 : 1e-4);
         a.rows = ext::kFewRows + 7;
         run(ops->linear(*device, p, a), "fewer prompt rows");

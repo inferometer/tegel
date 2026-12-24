@@ -228,12 +228,40 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
     }
 }
 
+constexpr int kTopkThreads = 256;
+
+/// Adds the lanes' weights (0: none) into their bins, equal ones once for the warp: most scores share their high bits, and
+/// atomics that several lanes aim at one bin take turns.  Every lane calls it.
+__device__ __forceinline__ void add_to_bins(uint32_t* hist, uint32_t bin, uint32_t w) {
+#if __CUDA_ARCH__ >= 700
+    const uint32_t same = __match_any_sync(0xFFFFFFFFu, (static_cast<unsigned long long>(w) << 32) | bin);
+    if (__ffs(same) - 1 != static_cast<int>(threadIdx.x & 31)) return;
+    w *= __popc(same);
+#endif
+    if (w != 0u) atomicAdd(&hist[bin], w);
+}
+
+/// The sum of v over the threads before this one; every thread of the block calls it. `warps`: shared, one a warp.
+template <typename T>
+__device__ __forceinline__ T sum_before(T v, T* warps) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    T sum = v;
+    for (int off = 1; off < 32; off <<= 1) {
+        const T below = __shfl_up_sync(0xFFFFFFFFu, sum, off);
+        if (lane >= off) sum += below;
+    }
+    if (lane == 31) warps[warp] = sum;
+    __syncthreads();
+    sum -= v;
+    for (int w = 0; w < warp; ++w) sum += warps[w];
+    __syncthreads();
+    return sum;
+}
+
 __global__ void qsa_select_topk_kernel(QsaSelectKernelArgs a, const float* scores) {
-    __shared__ unsigned long long hist[256];
-    unsigned long long* counts = hist;   // reused once the threshold is known
-    __shared__ uint32_t s_prefix;
-    __shared__ unsigned long long s_above;
-    __shared__ int s_digit;
+    __shared__ uint32_t hist[256];
+    __shared__ unsigned long long warps[kTopkThreads / 32];
+    __shared__ uint32_t s_prefix, s_above;
     const int64_t row = blockIdx.x;
     if (row >= a.rows) return;
     const int tid = threadIdx.x;
@@ -250,75 +278,48 @@ __global__ void qsa_select_topk_kernel(QsaSelectKernelArgs a, const float* score
     const float* sc = scores + row * a.max_blocks;
     const int64_t nb_total = n_bid + 1;
     const int64_t nb_eff = nb_total < a.max_blocks ? nb_total : a.max_blocks;
-    if (tid == 0) {
-        s_prefix = 0u;
-        s_above = 0ull;
-    }
-    __syncthreads();
+    const auto cells = [&](int64_t b) {
+        return static_cast<uint32_t>(b < n_bid ? a.idx_block : n_kv - n_bid * a.idx_block);
+    };
+    if (tid == 0) s_prefix = s_above = 0u;
 
+    // The width-th largest key, a digit at a time from the top: a histogram of the keys that match the digits so far.
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0ull;
+        hist[tid] = 0u;
         __syncthreads();
-        const uint32_t prefix = s_prefix;
-        for (int64_t b = tid; b < nb_eff; b += blockDim.x) {
-            const unsigned long long w =
-                b < n_bid ? static_cast<unsigned long long>(a.idx_block)
-                          : static_cast<unsigned long long>(n_kv - n_bid * a.idx_block);
-            if (w == 0ull) continue;
-            const uint32_t key = order_key(sc[b]);
-            if (shift < 24) {
-                const uint32_t mask = 0xFFFFFFFFu << (shift + 8);
-                if ((key & mask) != (prefix & mask)) continue;
-            }
-            atomicAdd(&hist[(key >> shift) & 0xFFu], w);
+        const uint32_t prefix = s_prefix, before = s_above;
+        for (int64_t at = 0; at < nb_eff; at += kTopkThreads) {
+            const int64_t b = at + tid;
+            const uint32_t key = b < nb_eff ? order_key(sc[b]) : 0u;
+            const bool live = b < nb_eff && (shift == 24 || (key >> (shift + 8)) == (prefix >> (shift + 8)));
+            add_to_bins(hist, live ? (key >> shift) & 0xFFu : 0u, live ? cells(b) : 0u);
         }
         __syncthreads();
-        if (tid == 0) {
-            const unsigned long long cum = s_above;
-            unsigned long long suffix = 0ull;
-            int chosen = 0;
-            for (int d = 255; d >= 0; --d) {
-                if (cum + suffix + hist[d] >= static_cast<unsigned long long>(width)) {
-                    chosen = d;
-                    break;
-                }
-                suffix += hist[d];
-            }
-            s_digit = chosen;
-            s_above = cum + suffix;
+        const int digit = 255 - tid;   // the larger digits belong to the threads before
+        const uint32_t n = hist[digit];
+        const uint32_t above = before + sum_before(n, reinterpret_cast<uint32_t*>(warps));
+        const uint32_t want = static_cast<uint32_t>(width);
+        if (above < want && above + n >= want) {
+            s_prefix = prefix | (static_cast<uint32_t>(digit) << shift);
+            s_above = above;
         }
-        __syncthreads();
-        if (tid == 0) s_prefix = s_prefix | (static_cast<uint32_t>(s_digit) << shift);
         __syncthreads();
     }
 
     // Emit in block order: a thread owns a run of blocks and starts where the runs before it end.  Every cell above the
     // threshold is taken, and the first ones at it until the width is full.
     const uint32_t thr = s_prefix;
-    const uint32_t eq_quota = static_cast<uint32_t>(static_cast<unsigned long long>(width) - s_above);
+    const uint32_t eq_quota = static_cast<uint32_t>(width) - s_above;
     const int64_t run = (nb_eff + blockDim.x - 1) / blockDim.x;
     const int64_t b0 = min(static_cast<int64_t>(tid) * run, nb_eff), b1 = min(b0 + run, nb_eff);
-    const auto cells = [&](int64_t b) {
-        return static_cast<uint32_t>(b < n_bid ? a.idx_block : n_kv - n_bid * a.idx_block);
-    };
     uint32_t above = 0, equal = 0;
     for (int64_t b = b0; b < b1; ++b) {
         const uint32_t key = order_key(sc[b]);
         if (key > thr) above += cells(b);
         if (key == thr) equal += cells(b);
     }
-    counts[tid] = (static_cast<unsigned long long>(above) << 32) | equal;
-    __syncthreads();
-    if (tid == 0) {
-        unsigned long long sum = 0;
-        for (int i = 0; i < 256; ++i) {
-            const unsigned long long c = counts[i];
-            counts[i] = sum;
-            sum += c;
-        }
-    }
-    __syncthreads();
-    uint32_t n_above = static_cast<uint32_t>(counts[tid] >> 32), n_equal = static_cast<uint32_t>(counts[tid]);
+    const unsigned long long first = sum_before((static_cast<unsigned long long>(above) << 32) | equal, warps);
+    uint32_t n_above = static_cast<uint32_t>(first >> 32), n_equal = static_cast<uint32_t>(first);
     for (int64_t b = b0; b < b1; ++b) {
         const uint32_t key = order_key(sc[b]);
         if (key < thr) continue;
@@ -679,7 +680,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
     const dim3 grid(static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile), static_cast<unsigned>(args.rows));
     qsa_select_scores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
-    qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), 256, 0, stream>>>(ka, scores);
+    qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), kTopkThreads, 0, stream>>>(ka, scores);
     return launch_check("qsa_select topk");
 }
 
