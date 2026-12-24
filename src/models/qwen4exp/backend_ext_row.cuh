@@ -91,10 +91,10 @@ struct Span<QuantFormat::Q8_0, G, Round> {
                 q[g + 1] = u32(b + 36 + 4 * t);
                 d[g] = of_thread(first, 0) & 0xffffu, d[g + 1] = middle >> 16;
             }
-            return;
-        }
+        } else {
 #pragma unroll
-        for (int g = 0; g < G; ++g) d[g] = u16(p + 34 * g), q[g] = u32_2(p + 34 * g + 2 + 4 * t);
+            for (int g = 0; g < G; ++g) d[g] = u16(p + 34 * g), q[g] = u32_2(p + 34 * g + 2 + 4 * t);
+        }
     }
     ROW_FN void at(int g, float (&v)[4]) const {
         const float s = half(d[g]);
@@ -159,13 +159,13 @@ struct Span<QuantFormat::Q6_K, 8, Round> {
 #pragma unroll
             for (int i = 0; i < 4; ++i) sc[i] = __funnelshift_rc(tail[i], tail[i + 1], shift);
             d = tail[4] >> shift;
-            return;
+        } else {
+            d = u16(p + 208);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) low[i] = u32_2(p + 32 * i + 4 * t), sc[i] = u32_2(p + 192 + 4 * i);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) top[i] = u32_2(p + 128 + 32 * i + 4 * t);
         }
-        d = u16(p + 208);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) low[i] = u32_2(p + 32 * i + 4 * t), sc[i] = u32_2(p + 192 + 4 * i);
-#pragma unroll
-        for (int i = 0; i < 2; ++i) top[i] = u32_2(p + 128 + 32 * i + 4 * t);
     }
     ROW_FN void at(int g, float (&v)[4]) const {
         const int h = g >> 2, i = g & 3;
@@ -199,10 +199,10 @@ struct Span<QuantFormat::IQ4_XS, 8> {
                 const uint32_t mine = u32(p + 8 + 16 * g + 4 * t), other = of_thread(mine, t ^ 4);
                 c[g] = t < 4 ? mine : other, c[g + 1] = t < 4 ? other : mine;
             }
-            return;
-        }
+        } else {
 #pragma unroll
-        for (int g = 0; g < 8; ++g) c[g] = u32(p + 8 + 16 * g + 4 * (t & 3));
+            for (int g = 0; g < 8; ++g) c[g] = u32(p + 8 + 16 * g + 4 * (t & 3));
+        }
     }
     ROW_FN void at(int g, float (&v)[4]) const {
         const int ls = static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32;
