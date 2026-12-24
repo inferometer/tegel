@@ -18,6 +18,7 @@ using backend::QuantFormat;
 
 constexpr int kRowThreads = 8;   ///< threads of a row
 constexpr int kSpan = 256;       ///< elements read ahead
+constexpr int kLongSpan = 1024;  ///< the same with one lane to a thread, which has the registers for it
 
 #define ROW_FN __device__ __forceinline__
 
@@ -460,23 +461,26 @@ ROW_FN float element(const uint8_t* w, int i) {
 /// and few, long rows, where the lanes' chains and not the memory set the time.
 template <QuantFormat F, bool Round = false, int V>
 ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, float (&a)[V]) {
-    constexpr int G = kSpan / 32;
 #pragma unroll
     for (int k = 0; k < V; ++k) a[k] = 0.0f;
     int i = threadIdx.x & 31;
-    for (; i + kSpan <= cols + 31; i += kSpan) {
-        float v[G], y[V][G];
+    const auto spans = [&]<int G>() {   // of G groups, read before the first is summed
+        for (; i + 32 * G <= cols + 31; i += 32 * G) {
+            float v[G], y[V][G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            v[g] = stored<Round>(element<F>(w, i + 32 * g));
+            for (int g = 0; g < G; ++g) {
+                v[g] = stored<Round>(element<F>(w, i + 32 * g));
 #pragma unroll
-            for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+                for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+            }
+#pragma unroll
+            for (int g = 0; g < G; ++g)
+#pragma unroll
+                for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
         }
-#pragma unroll
-        for (int g = 0; g < G; ++g)
-#pragma unroll
-            for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
-    }
+    };
+    spans.template operator()<kLongSpan / 32>();
+    spans.template operator()<kSpan / 32>();
     for (; i < cols; i += 32) {
         const float v = stored<Round>(element<F>(w, i));
 #pragma unroll
