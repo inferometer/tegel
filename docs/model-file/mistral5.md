@@ -86,6 +86,15 @@ python3 tools/convert/convert.py \
   --out NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-mistral5.basalt --compat-bf16
 ```
 
+That is the pack for the main backend. For an old-GPU build leave `--compat-bf16` out, which keeps the GGUF's own Q8_0
+values for the dense matrices (why: below); both backends' packs hold the same experts:
+
+```sh
+python3 tools/convert/convert.py \
+  --gguf NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --out NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-q8dense-mistral5.basalt
+```
+
 `--gguf` shard 1 finds its `-00002-of-00002` neighbour by name; `--dry-run` prints the section plan without writing;
 `--name` overrides `general.name` plus the quant tag from the file name. The arch rule is registered for
 `nemochonk` and the `mistral5` alias.
@@ -156,3 +165,10 @@ sections. `tools/convert/test_convert_mistral5.py` covers a synthetic four-block
 The pack layout matches the `mistral5` adapter and loader (`src/models/mistral5/pack.cpp` and `model.cpp`). An upstream build
 runs it as the Mistral 5 pack above. An old-GPU build runs it with the backend in `src/models/mistral5/oldgpu`, on one card
 or two; [GPUs](../configuration/gpus.md) says which two-card mode to choose.
+
+What an old-GPU build needs, measured with the Q8_0 pack (49.66 GiB on disk) on two 8 GB cards and 60 GB of RAM:
+
+- **RAM:** the experts are 44.6 GiB, and those not in VRAM are held in page-locked RAM: 37 to 38 GiB there. 64 GB of RAM
+  is the size to have. With less free, the rest of the experts are read from the pack while it runs, which is slower, and
+  the start warns how many.
+- **VRAM:** `peer` ran contexts of 32,768 and 65,536 on 8 GB cards; 135,168 and 262,144 need `split` there.
