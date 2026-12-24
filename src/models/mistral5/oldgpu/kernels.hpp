@@ -23,9 +23,9 @@ void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  int64_t pos0, int rows, int heads, float head_scale, const Cache& c, float* qf, float* qw, void* stream);
 /// Four-head scores of the rows (at positions pos[r]) over keys 0..keys, into scores [rows][ld]; keys past a row's own
-/// position score -inf.
+/// position score -inf. `prompt`: on the FP16 tensor cores of a card that has them, within 1e-6 of the largest score.
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int64_t keys, const Cache& c,
-                float* scores, int64_t ld, void* stream);
+                float* scores, int64_t ld, bool prompt, void* stream);
 /// Scratch of attend for `rows` rows over at most `keys` keys each.
 size_t attend_scratch_bytes(int rows, int64_t keys);
 /// Each row's attention over its keys: sel [rows][top_k] when pos[r] >= top_k, else 0..pos[r]. q [rows][16][256] at

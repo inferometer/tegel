@@ -395,11 +395,13 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 }
 
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int64_t keys, const Cache& c, float* scores,
-                int64_t ld, void* stream) {
+                int64_t ld, bool prompt, void* stream) {
     if (rows <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned x = static_cast<unsigned>(chunks_of(keys));
-    if (rows == 1) idx_scores_kernel<1><<<dim3(x, 1), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
+    static const bool cores = has_prompt_attend();
+    if (prompt && cores) prompt_scores(qf, qw, pos, rows, keys, c.idx, scores, ld, stream);
+    else if (rows == 1) idx_scores_kernel<1><<<dim3(x, 1), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     else idx_scores_kernel<8><<<dim3(x, (rows + 7) / 8), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     check("idx_scores");
 }

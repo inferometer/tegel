@@ -249,7 +249,7 @@ void sparse_attention() {
     Dev<uint8_t> spare(static_cast<size_t>(rows) * kIdxRowBytes);
     oldgpu::idx_prepare(diq.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, rows, H, 0.05f, {nullptr, spare.p}, qf.p, qw.p, nullptr);
     Dev<float> scores(static_cast<size_t>(rows) * n);
-    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, scores.p, n, nullptr);
+    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, scores.p, n, false, nullptr);
 
     // host: the release's rounding of keys and queries
     const auto round8 = [](const double* v, double* out) {
@@ -298,7 +298,7 @@ void sparse_attention() {
     expect(masked, "indexer scores: keys past the row are out");
     expect(worst < 2e-3 * top, "indexer scores error " + num(worst / top));
     Dev<float> alone(n);
-    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, nullptr);
+    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, false, nullptr);
     double diff = 0;
     const std::vector<float> one = alone.host();
     for (int i = 0; i <= pos[5]; ++i) diff = std::max<double>(diff, std::fabs(one[i] - got[5 * static_cast<size_t>(n) + i]));
@@ -318,6 +318,29 @@ void sparse_attention() {
         chosen &= std::equal(o.begin(), o.end(), picked.begin() + static_cast<size_t>(r) * top_k);
     }
     expect(chosen, "the indexer's top keys");
+
+    Dev<float> cores(static_cast<size_t>(rows) * n);
+    Dev<int32_t> sel2(static_cast<size_t>(rows) * top_k);
+    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, cores.p, n, true, nullptr);
+    const std::vector<float> fast = cores.host();
+    double off = 0;
+    bool out_too = true;
+    for (size_t i = 0; i < fast.size(); ++i) {
+        if (got[i] == -INFINITY || fast[i] == -INFINITY) out_too &= got[i] == fast[i];
+        else off = std::max<double>(off, std::fabs(fast[i] - got[i]));
+    }
+    expect(out_too && off < 1e-6 * top, "a prompt's indexer scores against the FP32 ones: " + num(off / top));
+    idx_topk(cores.p, n, dpos.p, rows, top_k, n, sel2.p, top_scr.p, nullptr);
+    const std::vector<int32_t> picked2 = sel2.host();
+    size_t others = 0;
+    for (int r = 0; r < rows; ++r) {
+        if (pos[r] < top_k) continue;
+        const auto a = picked.begin() + static_cast<size_t>(r) * top_k, b = picked2.begin() + static_cast<size_t>(r) * top_k;
+        for (int i = 0; i < top_k; ++i) others += !std::binary_search(a, a + top_k, b[i]);
+    }
+    expect(others == 0, "a prompt's top keys: " + std::to_string(others) + " others");
+    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, true, nullptr);
+    expect(same(alone.host(), 0, fast, 5 * static_cast<size_t>(n), n), "a prompt's indexer scores: a row alone has the same bits");
 
     Dev<uint8_t> scr(oldgpu::attend_scratch_bytes(rows, top_k));
     Dev<float> out(static_cast<size_t>(rows) * heads * dim), out1(static_cast<size_t>(heads) * dim);

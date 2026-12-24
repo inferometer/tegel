@@ -307,7 +307,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
         const int n = static_cast<int>(std::min<int64_t>({kAttendRows, rows - r, room}));
         const int64_t keys = pos0 + r + n;
         if (keys > g_.top_k) {
-            idx_scores(qf_ + static_cast<size_t>(r) * g_.idx_heads * g_.idx_dim, qw_ + static_cast<size_t>(r) * g_.idx_heads, pos + r, n, keys, c, scores_, keys, stream_);
+            idx_scores(qf_ + static_cast<size_t>(r) * g_.idx_heads * g_.idx_dim, qw_ + static_cast<size_t>(r) * g_.idx_heads, pos + r, n, keys, c, scores_, keys, prompt, stream_);
             idx_topk(scores_, keys, pos + r, n, g_.top_k, keys, sel_, top_scratch_, stream_);
         }
         attend(proj_ + static_cast<size_t>(r) * static_cast<size_t>(width), width, pos + r, sel_, n, g_.top_k, scale, c, keys, attend_scratch_,
