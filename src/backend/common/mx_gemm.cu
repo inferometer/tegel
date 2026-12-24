@@ -36,30 +36,62 @@ __device__ __forceinline__ __half2 e4m3x2(uint32_t c) {
 
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr int kRowsPerWarp = 4;
+constexpr int kReadAhead = 4;   ///< blocks of a row product read while the ones before are summed
 
-/// Lane l reads the four neighbours 4l..4l+3 of every block.
+/// Lane l reads the four neighbours 4l..4l+3 of every block, with kReadAhead.
+struct Mxfp8Lane {
+    float4 x;
+    uint32_t c[kRowsPerWarp], s[kRowsPerWarp];
+};
 __global__ void mxfp8_rows_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, const float* __restrict__ x,
                                   float* __restrict__ out) {
     constexpr int M = kRowsPerWarp;
-    const int o = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * M, lane = threadIdx.x & 31;
+    const int o = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * M, lane = threadIdx.x & 31, blocks = n_in / kMxfp8Values;
     if (o >= n_out) return;
-    const size_t rb = static_cast<size_t>(n_in / kMxfp8Values) * kMxfp8Bytes;
+    const size_t rb = static_cast<size_t>(blocks) * kMxfp8Bytes;
     const uint8_t* row[M];
     float acc[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) row[m] = w + min(o + m, n_out - 1) * rb, acc[m] = 0.0f;
     const float4* xr = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.y) * n_in) + lane;
-    for (int b = 0; b < n_in / kMxfp8Values; ++b) {
-        const float4 v = xr[32 * b];
+    const auto read = [&](Mxfp8Lane& l, int b) {
+        l.x = xr[32 * b];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const uint32_t* p = reinterpret_cast<const uint32_t*>(row[m] + b * kMxfp8Bytes);
-            const uint32_t s = (p[0] >> (8 * (lane >> 3))) & 255u, c = p[1 + lane];
+            l.s[m] = p[0], l.c[m] = p[1 + lane];
+        }
+    };
+    const auto sum = [&](const Mxfp8Lane& l) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const uint32_t s = (l.s[m] >> (8 * (lane >> 3))) & 255u, c = l.c[m];
             const float2 a = __half22float2(e4m3x2((c & 0xffu) | ((c & 0xff00u) << 8)));
             const float2 d = __half22float2(e4m3x2(((c >> 16) & 0xffu) | ((c >> 8) & 0xff0000u)));
-            const float dot = fmaf(d.y, v.w, fmaf(d.x, v.z, fmaf(a.y, v.y, a.x * v.x)));
+            const float dot = fmaf(d.y, l.x.w, fmaf(d.x, l.x.z, fmaf(a.y, l.x.y, a.x * l.x.x)));
             acc[m] = fmaf(dot, ue8m0(s) * 256.0f, acc[m]);
         }
+    };
+    int b = 0;
+    if (blocks >= kReadAhead) {
+        Mxfp8Lane cur[kReadAhead], next[kReadAhead];
+#pragma unroll
+        for (int i = 0; i < kReadAhead; ++i) read(cur[i], i);
+        for (b = kReadAhead; b + kReadAhead <= blocks; b += kReadAhead) {
+#pragma unroll
+            for (int i = 0; i < kReadAhead; ++i) read(next[i], b + i);
+#pragma unroll
+            for (int i = 0; i < kReadAhead; ++i) sum(cur[i]);
+#pragma unroll
+            for (int i = 0; i < kReadAhead; ++i) cur[i] = next[i];
+        }
+#pragma unroll
+        for (int i = 0; i < kReadAhead; ++i) sum(cur[i]);
+    }
+    for (; b < blocks; ++b) {
+        Mxfp8Lane l;
+        read(l, b);
+        sum(l);
     }
 #pragma unroll
     for (int m = 0; m < M; ++m) {
@@ -79,6 +111,7 @@ __global__ void to_half_kernel(const float* __restrict__ x, uint16_t* __restrict
 }
 
 constexpr int kTileRows = 128, kTileOut = 64, kStep = 32;
+constexpr int kAtOnce = 4;         ///< products in flight, each on its own sums
 constexpr int kLd = kStep + 8;   ///< a tile row's halves: eight neighbouring rows reach different banks
 
 struct Tile {
@@ -188,11 +221,14 @@ __global__ void __launch_bounds__(kThreads) weights_mma_kernel(const uint8_t* __
         ldsm4(a0, ar);
         ldsm4(a1, ar + 16);
 #pragma unroll
-        for (int j = 0; j < kTileOut / 8; ++j) {
-            uint32_t b[4];
-            ldsm4(b, cur.w[8 * j + g] + 8 * m);
-            mma16(acc[j], a0, b[0], b[1]);
-            mma16(acc[j], a1, b[2], b[3]);
+        for (int j = 0; j < kTileOut / 8; j += kAtOnce) {
+            uint32_t b[kAtOnce][4];
+#pragma unroll
+            for (int i = 0; i < kAtOnce; ++i) ldsm4(b[i], cur.w[8 * (j + i) + g] + 8 * m);
+#pragma unroll
+            for (int i = 0; i < kAtOnce; ++i) mma16(acc[j + i], a0, b[i][0], b[i][1]);
+#pragma unroll
+            for (int i = 0; i < kAtOnce; ++i) mma16(acc[j + i], a1, b[i][2], b[i][3]);
         }
     }
     const float unit = __uint_as_float(static_cast<uint32_t>(top - 127 - 15 + W::kShift + 127) << 23);
@@ -245,16 +281,43 @@ __device__ __forceinline__ void lanes_dot(const uint8_t* w, int n_in, int o, int
 #pragma unroll
         for (int j = 0; j < J; ++j) acc[m][j] = 0.0f;
     }
-    for (int b = 0; b < n_in / 32; ++b) {
-        float xk[J];
+    // each kReadAhead blocks are read while the ones before are summed
+    struct Read {
+        float x[J], w[M];
+    };
+    const auto read = [&](Read& r, int b) {
 #pragma unroll
-        for (int j = 0; j < J; ++j) xk[j] = xt[j][32 * b + lane];
+        for (int j = 0; j < J; ++j) r.x[j] = xt[j][32 * b + lane];
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const float v = L::at(row[m] + b * L::kBytes, lane);
+        for (int m = 0; m < M; ++m) r.w[m] = L::at(row[m] + b * L::kBytes, lane);
+    };
+    const auto sum = [&](const Read& r) {
 #pragma unroll
-            for (int j = 0; j < J; ++j) acc[m][j] = fmaf(v, xk[j], acc[m][j]);
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int j = 0; j < J; ++j) acc[m][j] = fmaf(r.w[m], r.x[j], acc[m][j]);
+    };
+    const int blocks = n_in / 32;
+    int b = 0;
+    if (blocks >= kReadAhead) {
+        Read cur[kReadAhead], next[kReadAhead];
+#pragma unroll
+        for (int i = 0; i < kReadAhead; ++i) read(cur[i], i);
+        for (b = kReadAhead; b + kReadAhead <= blocks; b += kReadAhead) {
+#pragma unroll
+            for (int i = 0; i < kReadAhead; ++i) read(next[i], b + i);
+#pragma unroll
+            for (int i = 0; i < kReadAhead; ++i) sum(cur[i]);
+#pragma unroll
+            for (int i = 0; i < kReadAhead; ++i) cur[i] = next[i];
         }
+#pragma unroll
+        for (int i = 0; i < kReadAhead; ++i) sum(cur[i]);
+    }
+    for (; b < blocks; ++b) {
+        Read r;
+        read(r, b);
+        sum(r);
     }
 #pragma unroll
     for (int m = 0; m < M; ++m)
