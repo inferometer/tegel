@@ -11,9 +11,20 @@ using namespace ggml_cuda_mma;
 
 #include "mmq.cuh"
 
+// `y_low` (or null): the low halves of 16-bit activation codes whose high halves are at y, code = 256 high + low.  Its blocks
+// store the codes' scale, a 256th of y's (D4).  The two dots do not wait for each other and meet in one integer sum, below
+// 2^28 within a 32-value block.
+template <typename C, typename A, typename B>
+static __device__ __forceinline__ void mma_low(C & c, const A & a, const B & b) {
+    C low;
+    mma(low, a, b);
+#pragma unroll
+    for (int l = 0; l < C::ne; ++l) c.x[l] = (c.x[l] << 8) + low.x[l];
+}
+
 template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
-    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, float * __restrict__ sum, const int k00) {
     typedef tile<16, 8, int> tile_A;
     typedef tile< 8, 8, int> tile_B;
     typedef tile<16, 8, int> tile_C;
@@ -22,12 +33,13 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
 
-    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    const int y_part = (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    y += y_part;
 
     const int   * x_qs = (const int   *) x;
     const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K;
     const int   * y_qs = (const int   *) y + 4;
-    const float * y_df = (const float *) y;
+    const float * y_df = (const float *) (y_low ? y_low + y_part : y);
     const half2 * y_ds = (const half2 *) y;
 
     tile_A A[ntx][MMQ_TILE_NE_K/QI8_0];
@@ -61,17 +73,18 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
-            tile_B B;
+            tile_B B, L;
             float dB[tile_C::ne/2];
 
             load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
+            if (y_low) load_generic(L, y_low + y_part + 4 + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
 #pragma unroll
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
 
                 if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-                    dB[l] =             y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                    dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
                 } else {
                     dB[l] = __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
                 }
@@ -81,6 +94,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             for (int n = 0; n < ntx; ++n) {
                 tile_C C;
                 mma(C, A[n][k01/QI8_0], B);
+                if (y_low) mma_low(C, A[n][k01/QI8_0], L);
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
@@ -93,7 +107,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 // Formats with a per-block scale and minimum (Q5_1, Q4_K, Q5_K) against DS4 activations: d_x*d_y*dot + m_x*s_y.
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, float * __restrict__ sum, const int k00) {
     typedef tile<16,  8, int> tile_A;
     typedef tile< 8,  8, int> tile_B;
     typedef tile<16,  8, int> tile_C;
@@ -102,7 +116,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
 
-    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    const int y_part = (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    y += y_part;
 
     const int   * x_qs = (const int   *) x;
     const half2 * x_dm = (const half2 *) x_qs + 2*MMQ_TILE_NE_K;
@@ -140,22 +155,28 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
-            tile_B   B;
+            tile_B   B, L;
             float2 dsB[tile_C::ne/2];
 
             load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
+            if (y_low) load_generic(L, y_low + y_part + 4 + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
 #pragma unroll
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
 
                 dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                if (y_low) {   // its header holds what storing the sum lost
+                    dsB[l].x *= 1.0f / 256.0f;
+                    dsB[l].y += __high2float(((const half2 *) (y_low + y_part))[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                }
             }
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
                 tile_C C;
                 mma(C, A[n][k01/QI8_1], B);
+                if (y_low) mma_low(C, A[n][k01/QI8_1], L);
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
@@ -169,7 +190,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 // Q2_K: a scale and a minimum per 16 values, against D2S6 activations
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, float * __restrict__ sum, const int k00) {
 
     typedef tile<16, 4, int> tile_A;
     typedef tile<16, 8, int> tile_A_8;
@@ -180,7 +201,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
 
-    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    const int y_part = (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    y += y_part;
 
     const int   * x_qs = (const int   *) x;
     const half2 * x_dm = (const half2 *) x_qs + MMQ_TILE_NE_K*2;
@@ -292,7 +314,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 // Used for Q3_K, IQ2_S, and IQ2_XS:
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, float * __restrict__ sum, const int k00) {
 
     typedef tile<16, 4, int> tile_A;
     typedef tile<16, 8, int> tile_A_8;
@@ -303,12 +325,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
 
-    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    const int y_part = (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
+    y += y_part;
 
     const int   * x_qs = (const int   *) x;
     const float * x_df = (const float *) x_qs + MMQ_TILE_NE_K*2;
     const int   * y_qs = (const int   *) y + 4;
-    const float * y_df = (const float *) y;
+    const float * y_df = (const float *) (y_low ? y_low + y_part : y);
 
     const int i0 = (threadIdx.y / ntx) * (ntx*tile_A::I);
 
@@ -341,12 +364,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR3_K*VDR_Q3_K_Q8_1_MMQ) {
-            tile_B B[2];
+            tile_B B[2], L[2];
             float dB[tile_C::ne/2];
 
             // Here load_generic is faster than load_ldmatrix.
             load_generic(B[0], y_qs + j0*MMQ_TILE_Y_K + (k01 + 0),         MMQ_TILE_Y_K);
             load_generic(B[1], y_qs + j0*MMQ_TILE_Y_K + (k01 + tile_B::J), MMQ_TILE_Y_K);
+            if (y_low) {
+                load_generic(L[0], y_low + y_part + 4 + j0*MMQ_TILE_Y_K + (k01 + 0),         MMQ_TILE_Y_K);
+                load_generic(L[1], y_low + y_part + 4 + j0*MMQ_TILE_Y_K + (k01 + tile_B::J), MMQ_TILE_Y_K);
+            }
 
 #pragma unroll
             for (int l = 0; l < tile_C::ne/2; ++l) {
@@ -360,6 +387,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 tile_C C[2];
                 mma(C[0], A[n][k01/4 + 0], B[0]);
                 mma(C[1], A[n][k01/4 + 1], B[1]);
+                if (y_low) {
+                    mma_low(C[0], A[n][k01/4 + 0], L[0]);
+                    mma_low(C[1], A[n][k01/4 + 1], L[1]);
+                }
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {

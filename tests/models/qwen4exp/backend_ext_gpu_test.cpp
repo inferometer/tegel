@@ -805,7 +805,7 @@ void test_routed_experts() {
     }
 }
 
-/// The error of the products on 8-bit activations: at most `most` of the output, and at least `least`, or another path ran.
+/// The error of the products on rounded activations: at most `most` of the output, and at least `least`, or another path ran.
 void compare_rounded(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double least,
                      double most) {
     double ss = 0.0, ee = 0.0;
@@ -817,7 +817,7 @@ void compare_rounded(const std::string& what, const std::vector<float>& got, con
     const double rel = std::sqrt(ee / std::max(ss, 1e-300));
     std::printf("  %-34s rms error/rms %.3e\n", what.c_str(), rel);
     check(rel <= most, what + " is within the activations' rounding");
-    check(rel >= least, what + " ran on 8-bit activations");
+    check(rel >= least, what + " ran on rounded activations");
 }
 
 double micros(const std::function<void()>& f, int reps) {
@@ -859,7 +859,7 @@ void test_prompt_hc() {
     for (size_t i = 0; i < 3; ++i) {
         const std::string what = std::string("prompt hc_read ") + names[i];
         compare_rounded(what, got[i], want[i], 5e-6, 5e-4);
-        // the worst value too: 1.1e-3 measured, on `mixed`, where the errors of two products meet
+        // the worst value too: 1.4e-3 measured, on `mixed`, where the errors of two products meet
         compare(what, got[i], want[i], 2e-3);
     }
     free_all();
@@ -893,7 +893,7 @@ void test_prompt_products() {
         run(ops->linear(*device, p, a), "prompt linear");
         const std::string name = std::string("prompt linear ") + backend::quant_format_name(f);
         std::vector<float> all = fetch(a.out, want.size());
-        // Q4_K and Q5_K tiles hold the weights' scales in FP16, which bounds them; the others are at the remainder's rounding
+        // Q4_K and Q5_K tiles hold the weights' scales in FP16, which bounds them; the others are at the activations' rounding
         compare_rounded(name, all, want, 5e-6, f == QuantFormat::Q4_K || f == QuantFormat::Q5_K ? 1e-3 : 1e-4);
         a.rows = ext::kFewRows + 7;
         run(ops->linear(*device, p, a), "fewer prompt rows");
