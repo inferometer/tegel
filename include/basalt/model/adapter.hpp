@@ -414,6 +414,9 @@ public:
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Bytes of weights the session reads from their file as it runs. The page cache that holds them counts as free RAM, and
+    /// taking it would send the reads back to the drive.
+    virtual uint64_t weights_in_file() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.

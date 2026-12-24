@@ -65,6 +65,7 @@ public:
     }
 
     bool checkpoints_in_read() const override { return true; }
+    uint64_t weights_in_file() const override { return c_.weights_in_file(); }
     bool prefill_row_logits() const override { return true; }
 
     Result decode_window(const DecodeRequest& r) override {

@@ -344,6 +344,7 @@ public:
     void aside_state(core::RunningState& s) const override { state_of(s, d_ple_before_, d_gdn_state_before_, d_index_before_); }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     int64_t pooled_cells() const override { return gm_.idx_block; }
+    uint64_t weights_in_file() const override { return experts_in_file_ + (next_ != nullptr ? next_->weights_in_file() : 0); }
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
@@ -465,6 +466,7 @@ private:
     // they stay in the mapped file.
     core::RamAllocation experts_ram_;
     core::RamPin experts_pin_;
+    uint64_t experts_in_file_ = 0;    // the experts' bytes when they stay in the mapped file
     uint64_t experts_ram_from_ = 0;   // the section offset experts_ram_ starts at
     bool hold_experts();
     void drop_experts();
@@ -2052,6 +2054,7 @@ bool OldGpuQwen4Runtime::hold_experts() {
     }
     const auto in_file = [&](const std::string& why) {
         drop_experts();
+        experts_in_file_ = to - from;
         basalt::log::info("basalt generate", "layers %lld-%lld: the experts stay in the mapped file: %s",
                           static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), why.c_str());
         return true;

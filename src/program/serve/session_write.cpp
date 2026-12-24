@@ -362,14 +362,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    bool captured = false;
-    try {
-        captured = capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true);
-    } catch (const std::bad_alloc&) {
-        err = "out of memory";
-        state_refused = true;
-    }
-    if (!captured) {
+    if (!basalt::core::copy_where_memory(
+            [&] { return capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true); }, state_refused, err)) {
         if (!state_refused) return false;
         image = {};
         // not a failure of the request: the conversation is read again if it comes back
@@ -425,12 +419,8 @@ bool SessionRuntime::park_untiered() {
     }
     const size_t warm_bytes = pool.bytes();
     basalt::core::SavedConversation image;
-    bool captured = false;
-    try {
-        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
-    } catch (const std::bad_alloc&) {
-        err = "out of memory";
-    }
+    const bool captured = basalt::core::copy_where_memory(
+        [&] { return capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr); }, state_refused, err);
     const size_t reused = warm_bytes - pool.bytes();
     pool.clear(/*reclaim_heap=*/false);
     if (!captured) {
@@ -488,14 +478,8 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
     if (touch_check(to, source)) return true;
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
     ConvCheckpoint c;
-    bool captured = false;
-    try {
-        captured = capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c);
-    } catch (const std::bad_alloc&) {
-        err = "out of memory";
-        state_refused = true;
-    }
-    if (!captured) {
+    if (!basalt::core::copy_where_memory(
+            [&] { return capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c); }, state_refused, err)) {
         if (!state_refused) return false;
         note_state_refused("a prompt-cache checkpoint", err);
         err.clear();

@@ -78,9 +78,8 @@ struct RamShare {
     uint64_t parked = 0;     ///< bytes for the conversations that left the cards, their checkpoints included
 };
 
-/// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, since a
-/// model may read its experts through the page cache, which counts as usable. The checkpoints of `state` bytes take half at
-/// most: a context of them kEvery tokens apart and as many as half of that again for its last turns; with less room they are
+/// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, which
+/// other programs and the page cache need too. The checkpoints of `state` bytes take half at most: a context of them kEvery tokens apart and as many as half of that again for its last turns; with less room they are
 /// spaced wider. The parked ones get the rest, and at least the room for one conversation of a full context, `cells` bytes
 /// and its checkpoints, so that a long one is not refused outright; each park still leaves the free-RAM floor alone.
 inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context, uint64_t cells) {

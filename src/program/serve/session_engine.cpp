@@ -104,13 +104,17 @@ std::string SessionRuntime::identity_words() const {
 
 /// Sizes the checkpoints and the parked conversations that no flag sizes, from the RAM the load left.
 void SessionRuntime::share_host_ram() {
+    // the page cache that holds weights read from their file is not free for a conversation, here or at any park
+    const uint64_t in_file = session().weights_in_file();
+    o.conversation_cache_min_free_mib += (int64_t) (in_file >> 20);
     basalt::platform::HostMemory ram;
     if (!basalt::platform::host_available_memory(ram)) {
         check_every = o.prompt_cache_every;
         return;
     }
+    const uint64_t usable = basalt::platform::ram_usable(ram, basalt::platform::ram_reserve(), false);
     const auto share = basalt::program::conv_cache::share_ram(
-        basalt::platform::ram_usable(ram, basalt::platform::ram_reserve(), false),
+        usable > in_file ? usable - in_file : 0,
         ram.capacity(basalt::platform::total_physical_memory()).available, session().running_bytes(), o.max_context,
         session().cells_bytes(o.max_context));
     check_every = o.prompt_cache_every_given ? o.prompt_cache_every : share.every;

@@ -1,10 +1,18 @@
 // tests/model/conversation_session_test.cpp - the logits a prompt read hands out, over a conversation that only counts.
 #include "model/conversation_session.hpp"
 
+#include "basalt/core/conversation_memory.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 using namespace basalt::model;
 
@@ -248,6 +256,44 @@ static void checkpoints() {
     check(t->prefill_chunk(r).ok() && got == want, "a conversation that sets nothing aside stops at them");
 }
 
+#if defined(__linux__)
+/// Cells for which the memory is refused half way: the copy is given up, not the request.
+class Large final : public Counting {
+public:
+    std::vector<ConversationCells> cells(int64_t) const override {
+        ConversationCells l;
+        l.parts[0] = {reinterpret_cast<uint8_t*>(16), size_t{1} << 30};
+        return {l};
+    }
+    bool copy_cells(int, void*, const void*, size_t, bool) override { return ++copied > 0; }
+    int copied = 0;
+};
+
+static void refused_memory() {
+    Large c;
+    const auto s = make_conversation_session(c, "none");
+    uint64_t pages = 0;
+    std::ifstream("/proc/self/statm") >> pages;
+    rlimit old{};
+    getrlimit(RLIMIT_AS, &old);
+    rlimit few = old;
+    few.rlim_cur = pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) + (64u << 20);
+    setrlimit(RLIMIT_AS, &few);
+    std::vector<basalt::core::ConversationKv> kv;
+    bool refused = false;
+    std::string err;
+    const bool taken = basalt::core::copy_where_memory([&] { return s->save_cells(kv, 1).ok(); }, refused, err);
+    setrlimit(RLIMIT_AS, &old);
+    check(!taken && refused && err == "out of memory" && c.copied == 0, "a copy whose memory is refused is given up");
+    kv.clear();
+    const int32_t t = 1;
+    PrefillRequest r;
+    r.tokens = &t;
+    r.n_tokens = 1;
+    check(s->prefill_chunk(r).ok() && c.position() == 1, "and the session reads on");
+}
+#endif
+
 int main() {
     Counting c;
     const auto s = make_conversation_session(c, "none");
@@ -278,6 +324,9 @@ int main() {
     windows();
     parking();
     checkpoints();
+#if defined(__linux__)
+    refused_memory();
+#endif
     std::printf("conversation_session_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

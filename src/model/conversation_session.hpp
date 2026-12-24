@@ -84,6 +84,8 @@ public:
         (void) device; (void) to; (void) from; (void) bytes; (void) to_host;
         return false;
     }
+    /// ModelSession::weights_in_file().
+    virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
