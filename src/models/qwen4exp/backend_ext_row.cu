@@ -200,13 +200,6 @@ void launch_products(const RowProductsArgs& args, const int* end, const bool* la
                                        static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
 
-/// A lone token's RowPost::HcMix of BF16 values alone: its many short rows gain from a kernel without the other cases.
-template <QuantFormat F>
-__global__ void row_hc_mix_kernel(RowProduct p) {
-    p.fmt = F, p.post = RowPost::HcMix, p.as_bf16 = true;
-    run_product<1, false>(p, static_cast<int>(blockIdx.x), false);
-}
-
 // ---- hyper-connections ------------------------------------------------------------------------------------------
 
 template <int V>
@@ -479,11 +472,6 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
             blocks += (p.rows + n - 1) / n;
         }
         end[i] = blocks;
-    }
-    if (const RowProduct& p = args.products[0]; args.count == 1 && p.tokens == 1 && p.post == RowPost::HcMix && p.as_bf16 && p.cols <= kShortRow) {
-        const auto kernel = p.fmt == QuantFormat::Q8_0 ? row_hc_mix_kernel<QuantFormat::Q8_0> : row_hc_mix_kernel<QuantFormat::Q6_K>;
-        kernel<<<static_cast<unsigned>(blocks), kProductThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(p);
-        return launch_check("row_products");
     }
     constexpr int kFew = 20;   // what one token's layer needs at most
     const auto launch = [&]<bool Ahead>() {
