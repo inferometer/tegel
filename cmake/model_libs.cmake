@@ -17,6 +17,9 @@ add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/mod
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model PUBLIC artifact warnings)
+if(NOT MSVC)   # its sum over the vocabulary compiles to vector code only where a comparison may not trap
+  set_source_files_properties(src/model/host_sampler.cpp PROPERTIES COMPILE_OPTIONS -fno-trapping-math)
+endif()
 
 if(BASALT_MODEL_QWEN4EXP)
 # INFERRUM-BEGIN: Qwen4 old-GPU portable extension kernels compiled for every profile arch (not the sm80/86
