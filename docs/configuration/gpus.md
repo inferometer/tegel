@@ -151,7 +151,8 @@ Without `gpu-share` the cut is where both cards hold the same share of their lay
 
 An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
 and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`
-each card runs a block of layers. Two cards need the mode named, as for every model.
+each card runs a block of layers. Two cards need the mode named, as for every model. Choose `peer`: on an RTX 3070 with an
+RTX 2070 SUPER a cold 65,535-token prompt read at 1,429 tok/s and decoded at 38.0, against 1,145 and 36.7 split.
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
