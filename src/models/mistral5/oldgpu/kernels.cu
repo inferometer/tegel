@@ -94,15 +94,15 @@ __device__ __forceinline__ uint32_t fp8_round(const float (&v)[4], float& scale)
 }
 
 /// Block per row: warp 0 the key's layernorm and codes, warps 1.. a query head each. Lane l holds values 4l..4l+3.
-__global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
-                                   const float* __restrict__ kn, const float* __restrict__ kb, float eps, int heads,
+__global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ k, int64_t ld_k,
+                                   const float* __restrict__ w, int64_t ld_w, const float* __restrict__ kn, const float* __restrict__ kb, float eps, int heads,
                                    float head_scale, uint8_t* __restrict__ idx, float* __restrict__ qf,
                                    float* __restrict__ qw) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t r = blockIdx.x;
     float v[4], scale;
     if (warp == 0) {
-        const float* x = kw + r * ld_kw;
+        const float* x = k + r * ld_k;
         float s = 0.f, var = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = x[4 * lane + i], s += v[i];
@@ -121,7 +121,7 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] = q[h * kIdxDim + 4 * lane + i];
     reinterpret_cast<float4*>(qf + h * kIdxDim)[lane] = e4m3x4(fp8_round(v, scale));
-    if (lane == 0) qw[h] = kw[r * ld_kw + kIdxDim + (warp - 1)] * scale * head_scale;
+    if (lane == 0) qw[h] = w[r * ld_w + (warp - 1)] * scale * head_scale;
 }
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
@@ -386,11 +386,11 @@ void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows
     check("kv_store");
 }
 
-void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
-                 int64_t pos0, int rows, int heads, float head_scale, const Cache& c, float* qf, float* qw, void* stream) {
+void idx_prepare(const float* q, const float* k, int64_t ld_k, const float* w, int64_t ld_w, const float* k_norm,
+                 const float* k_bias, float eps, int64_t pos0, int rows, int heads, float head_scale, const Cache& c, float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
     idx_prepare_kernel<<<rows, (1 + heads) * 32, 0, (cudaStream_t) stream>>>(
-        q, kw, ld_kw, k_norm, k_bias, eps, heads, head_scale, c.idx + static_cast<size_t>(pos0) * kIdxRowBytes, qf, qw);
+        q, k, ld_k, w, ld_w, k_norm, k_bias, eps, heads, head_scale, c.idx + static_cast<size_t>(pos0) * kIdxRowBytes, qf, qw);
     check("idx_prepare");
 }
 

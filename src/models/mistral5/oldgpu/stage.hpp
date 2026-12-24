@@ -3,6 +3,7 @@
 // residual streams.
 #pragma once
 
+#include "models/mistral5/oldgpu/dense.hpp"
 #include "models/mistral5/oldgpu/experts.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 
@@ -52,7 +53,7 @@ public:
     const RoutedExperts& experts() const { return experts_; }
 
 private:
-    static constexpr int kPiece = 512;         ///< rows the dense products take at once
+    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once
     static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
     static constexpr int kFewRows = 64;        ///< a prompt chunk of at most this many has the bits of single rows
 
@@ -65,35 +66,33 @@ private:
         int moe = -1;                          ///< its index among this stage's MoE layers
         const float *attn_norm = nullptr, *ffn_norm = nullptr;
         Port attn, ffn;
-        backend::mx::Mxfp8 up, down;           ///< the dense MLP, or the shared expert
+        Matrix up, down;           ///< the dense MLP, or the shared expert
         // DeltaProduct
-        backend::mx::Mxfp8 gdp_in, gdp_out;
-        backend::mx::Bf16 gdp_ab;
+        Matrix gdp_in, gdp_out;
+        Matrix gdp_ab;
         const float *gdp_conv = nullptr, *gdp_a_log = nullptr, *gdp_dt_bias = nullptr, *gdp_norm = nullptr;
         // sparse attention
-        backend::mx::Mxfp8 qkv, attn_out, idx_q;
-        backend::mx::Bf16 idx_kw;
+        Matrix qkv, attn_out, idx_q;
+        Matrix idx_kw;                          ///< the keys, then the weights
+        Matrix idx_k, idx_w;                   ///< or the two apart
         const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
         // router
         const float *moe_read = nullptr, *moe_norm = nullptr, *router_bias = nullptr, *lat_norm = nullptr;
-        backend::mx::Bf16 router, lat_down, lat_up;
+        Matrix router, lat_down, lat_up;
     };
 
     template <class T>
     bool take(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
     bool take_host(T*& p, size_t count, std::string& err);
-    const void* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
+    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool bf16(const std::string& name, int64_t n_out, int64_t n_in, backend::mx::Bf16& out, std::string& err);
-    bool mxfp8(const std::string& name, int64_t n_out, int64_t n_in, backend::mx::Mxfp8& out, std::string& err);
+    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
 
-    /// `cores`: on tensor cores where the card has them. Without, a row has the same bits in any call.
-    bool dense(const backend::mx::Mxfp8& m, const float* x, float* out, int rows, bool cores, std::string& err);
-    bool dense(const backend::mx::Bf16& m, const float* x, float* out, int rows, bool cores, std::string& err);
+    /// `cores`: see Dense::run.
     bool mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
@@ -107,9 +106,11 @@ private:
     std::vector<void*> owned_, owned_host_;
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
-    int idx_kw_cols_ = 0;
+    int idx_kw_cols_ = 0;                ///< floats a row of idx_kw, or of idx_k and idx_w, has
     int64_t chunk_pos_ = 0;
-    backend::mx::Mxfp8 head_;
+    Matrix head_;
+    Dense dense_;
+    bool q8_ = false;                    ///< a matrix is Q8_0
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     RoutedExperts experts_;
 
@@ -122,17 +123,16 @@ private:
     // a chunk's rows
     float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
     float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;
-    int32_t *pos_ = nullptr, *ids_ = nullptr, *iota_ = nullptr;
+    int32_t *pos_ = nullptr, *ids_ = nullptr;
     // a piece's rows
     float *proj_ = nullptr, *conv_ = nullptr, *ab_ = nullptr, *mix_ = nullptr, *kw_ = nullptr, *xln_ = nullptr, *iq_ = nullptr;
     float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr, *rlog_ = nullptr;
     int64_t score_cap_ = 0;
     int32_t* sel_ = nullptr;
-    uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
     float* logits_ = nullptr;
     // host memory the card reads or writes
-    uint16_t* emb_h_ = nullptr;
+    float* emb_h_ = nullptr;
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
     float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
     uint8_t* off_h_ = nullptr;

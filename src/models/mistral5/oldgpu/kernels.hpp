@@ -20,7 +20,7 @@ struct Cache {
 /// Keys and values (k, v: 256 values each at row r * ld) into positions pos0 + r.
 void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows, const Cache& c, void* stream);
 /// The indexer's inputs of rows at positions pos0 + r; see mistral5::idx_prepare.
-void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+void idx_prepare(const float* q, const float* k, int64_t ld_k, const float* w, int64_t ld_w, const float* k_norm, const float* k_bias, float eps,
                  int64_t pos0, int rows, int heads, float head_scale, const Cache& c, float* qf, float* qw, void* stream);
 /// Four-head scores of the rows (at positions pos[r]) over keys 0..keys, into scores [rows][ld]; keys past a row's own
 /// position score -inf. `prompt`: on the FP16 tensor cores of a card that has them, within 1e-6 of the largest score.

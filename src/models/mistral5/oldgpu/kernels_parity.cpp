@@ -2,6 +2,7 @@
 // every visible card, and each row alone against the same row in a batch.
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
+#include "models/mistral5/oldgpu/dense.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 #include "models/mistral5/oldgpu/prompt_experts.hpp"
 
@@ -20,6 +21,7 @@ namespace {
 using namespace basalt::models::mistral5;
 namespace mx = basalt::backend::mx;
 namespace bb = basalt::backend;
+using oldgpu::Dense, oldgpu::Matrix, oldgpu::matrix_bytes, oldgpu::kQ8;
 
 int failures = 0;
 void expect(bool ok, const std::string& what) {
@@ -76,6 +78,59 @@ std::string num(double v) {
 }
 bool same(const std::vector<float>& a, size_t at, const std::vector<float>& b, size_t bt, size_t n) {
     return std::memcmp(a.data() + at, b.data() + bt, n * sizeof(float)) == 0;
+}
+
+/// The Q8_0 products against FP64: a few rows in FP32, many on int8 cores with 16-bit activations.
+void q8_products() {
+    std::string err;
+    for (const auto& [n_out, n_in] : {std::pair{200, 3072}, std::pair{3072, 1536}, std::pair{768, 3072}}) {
+        const int rows = 131;
+        std::vector<uint8_t> w(matrix_bytes(kQ8, n_out, n_in));
+        std::vector<double> wd(static_cast<size_t>(n_out) * n_in);
+        for (size_t b = 0; b * mx::kQ8Bytes < w.size(); ++b) {
+            const float s = std::ldexp(1.0f + static_cast<float>(rng() % 1024) / 1024.0f, -12 + static_cast<int>(rng() % 5));
+            const uint16_t h = static_cast<uint16_t>((static_cast<int>(std::ilogb(s)) + 15) << 10 | static_cast<int>(std::lround((s / std::exp2(std::ilogb(s)) - 1.0f) * 1024.0f)));
+            std::memcpy(w.data() + b * mx::kQ8Bytes, &h, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t c = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+                w[b * mx::kQ8Bytes + 2 + i] = static_cast<uint8_t>(c);
+                wd[b * 32 + i] = static_cast<double>(s) * c;
+            }
+        }
+        const std::vector<float> x = normal(static_cast<size_t>(rows) * n_in);
+        std::vector<double> want(static_cast<size_t>(rows) * n_out);
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < n_out; ++o) {
+                double a = 0;
+                for (int i = 0; i < n_in; ++i) a += wd[static_cast<size_t>(o) * n_in + i] * x[static_cast<size_t>(r) * n_in + i];
+                want[static_cast<size_t>(r) * n_out + o] = a;
+            }
+        Dev<uint8_t> dw(w);
+        Dev<float> dx(x), out(want.size()), one(static_cast<size_t>(n_out));
+        Matrix m;
+        m.type = kQ8, m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
+        Dense d;
+        expect(d.open(rows, n_in, true, err), "the dense products' buffers " + err);
+        d.load(m);
+        const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
+        for (const bool cores : {false, true}) {
+            const std::string what = std::string(cores ? "q8 batch" : "q8 rows");
+            expect(d.run(nullptr, m, dx.p, out.p, rows, cores, err), what + err);
+            const std::vector<float> got = out.host();
+            const double e = row_error(got, want, n_out);
+            expect(e < (cores && m.int8 ? 1e-4 : 2e-6), what + shape + " error " + num(e));
+            bool alone = true;
+            for (const int r : {0, 17, 130}) {
+                alone &= d.run(nullptr, m, dx.p + static_cast<size_t>(r) * n_in, one.p, 1, cores, err);
+                alone &= same(one.host(), 0, got, static_cast<size_t>(r) * n_out, n_out);
+            }
+            expect(alone, what + ": a row alone has the same bits");
+        }
+        const std::vector<float> first = out.host();
+        d.run(nullptr, m, dx.p, out.p, rows, true, err);
+        d.run(nullptr, m, dx.p, out.p, rows, true, err, true);
+        expect(same(out.host(), 0, first, 0, first.size()), "q8 batch: the last run's codes serve the same rows");
+    }
 }
 
 void dense_products() {
@@ -238,7 +293,7 @@ void sparse_attention() {
     Dev<uint8_t> cidx(static_cast<size_t>(n) * kIdxRowBytes);
     const oldgpu::Cache c{ckv.p, cidx.p};
     oldgpu::kv_store(dkv.p, dkv.p + dim, 2 * dim, 0, n, c, nullptr);
-    oldgpu::idx_prepare(any.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, n, 0, 0.0f, c, any.p, anyw.p, nullptr);
+    oldgpu::idx_prepare(any.p, dkw.p, 144, dkw.p + kIdxDim, 144, dkn.p, dkb.p, 1e-6f, 0, n, 0, 0.0f, c, any.p, anyw.p, nullptr);
 
     // the queries: rows at the last positions, one early
     std::vector<int32_t> pos(rows);
@@ -247,7 +302,7 @@ void sparse_attention() {
     Dev<int32_t> dpos(pos), sel(static_cast<size_t>(rows) * top_k);
     Dev<float> qf(static_cast<size_t>(rows) * H * kIdxDim), qw(static_cast<size_t>(rows) * H);
     Dev<uint8_t> spare(static_cast<size_t>(rows) * kIdxRowBytes);
-    oldgpu::idx_prepare(diq.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, rows, H, 0.05f, {nullptr, spare.p}, qf.p, qw.p, nullptr);
+    oldgpu::idx_prepare(diq.p, dkw.p, 144, dkw.p + kIdxDim, 144, dkn.p, dkb.p, 1e-6f, 0, rows, H, 0.05f, {nullptr, spare.p}, qf.p, qw.p, nullptr);
     Dev<float> scores(static_cast<size_t>(rows) * n);
     oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, scores.p, n, false, nullptr);
 
@@ -489,6 +544,7 @@ int main() {
         cudaSetDevice(d);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         dense_products();
+        q8_products();
         routed_experts();
         sparse_attention();
         recurrence();

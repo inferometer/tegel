@@ -1,4 +1,4 @@
-// src/backend/common/mx_gemm.hpp - matrix products over MXFP8, BF16 and MXFP4 rows for cards without FP8 tensor cores.
+// src/backend/common/mx_gemm.hpp - matrix products over MXFP8, Q8_0, BF16 and MXFP4 rows for cards without FP8 tensor cores.
 //
 // Every product is out[r] = x[r] * W^T, W [n_out][n_in] in packed rows, all device memory, and a pure enqueue on the
 // stream. A row's result does not depend on how many rows share the call or on its place among them. The functions
@@ -17,6 +17,9 @@ namespace basalt::backend::mx {
 constexpr int kMxfp8Values = 128, kMxfp8Bytes = 132;
 /// An MXFP4 block: a power-of-two scale (UE8M0), then 32 E2M1 codes, the first 16 in the low nibbles.
 constexpr int kMxfp4Values = 32, kMxfp4Bytes = 17;
+/// A Q8_0 block, as ggml stores it: an FP16 scale, then 32 int8 codes.
+constexpr int kQ8Values = 32, kQ8Bytes = 34;
+constexpr int64_t q8_row_bytes(int64_t n_in) { return n_in / kQ8Values * kQ8Bytes; }
 constexpr int64_t mxfp8_row_bytes(int64_t n_in) { return n_in / kMxfp8Values * kMxfp8Bytes; }
 constexpr int64_t mxfp4_row_bytes(int64_t n_in) { return n_in / kMxfp4Values * kMxfp4Bytes; }
 
@@ -33,6 +36,13 @@ bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int 
 /// Many rows on the FP16 tensor cores (FP32 products on a card without them): the weights exact, x rounded to FP16 in
 /// `scratch` (rows * n_in uint16).
 bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err);
+
+struct Q8 {
+    const uint8_t* w = nullptr;
+    int n_out = 0, n_in = 0;   ///< n_in a multiple of 128
+};
+/// FP32 products, a few rows, the weights exact.
+bool q8_rows(cudaStream_t s, const Q8& m, const float* x, float* out, int rows, std::string& err);
 
 struct Bf16 {
     const uint16_t* w = nullptr;
