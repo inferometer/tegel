@@ -54,6 +54,7 @@ public:
 private:
     static constexpr int kPiece = 512;         ///< rows the dense products take at once
     static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
+    static constexpr int kFewRows = 64;        ///< a prompt chunk of at most this many has the bits of single rows
 
     struct Port {
         const float *read = nullptr, *write = nullptr, *retain = nullptr;
@@ -90,13 +91,14 @@ private:
     bool load(std::string& err);
     bool buffers(std::string& err);
 
-    bool dense(const backend::mx::Mxfp8& m, const float* x, float* out, int rows, bool prompt, std::string& err);
-    bool dense(const backend::mx::Bf16& m, const float* x, float* out, int rows, bool prompt, std::string& err);
-    bool mlp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err);
-    bool gdp(const Block& b, const float* x, float* out, int rows, bool prompt, std::string& err);
-    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool prompt, std::string& err);
-    bool route_rows(const Block& b, int rows, bool prompt, std::string& err);
-    bool experts_done(const Block& b, int rows, bool prompt, std::string& err);
+    /// `cores`: on tensor cores where the card has them. Without, a row has the same bits in any call.
+    bool dense(const backend::mx::Mxfp8& m, const float* x, float* out, int rows, bool cores, std::string& err);
+    bool dense(const backend::mx::Bf16& m, const float* x, float* out, int rows, bool cores, std::string& err);
+    bool mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
+    bool gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
+    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
+    bool route_rows(const Block& b, int rows, bool cores, std::string& err);
+    bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
 
     Setup s_;
     Geometry g_;
