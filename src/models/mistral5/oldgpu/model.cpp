@@ -133,7 +133,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device;
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
-    s.chunk = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
+    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kMistral5Reserve.mib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
@@ -184,7 +185,7 @@ bool Model::reset() {
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
-    if (n < 1 || n > kChunk || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
     if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, err_)) return false;
     if (second_) {
