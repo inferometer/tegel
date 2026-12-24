@@ -37,6 +37,7 @@ constexpr int kProductThreads = 128;
 constexpr int kProductRows = kProductThreads / row::kRowThreads;   ///< rows of a block
 constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
 constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
+constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
 constexpr int kConvTaps = 4;
 
 template <int P>
@@ -46,15 +47,15 @@ struct ProductsKernelArgs {
     bool lanes[P];   ///< by_lanes
 };
 
-template <int V>
+template <bool Ahead, int V>
 __device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
     const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
     if (p.as_bf16)
-        return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, true>(w, x, p.cols, s)
-                                          : row::dot<QuantFormat::Q6_K, true>(w, x, p.cols, s);
+        return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
+                                          : row::dot<QuantFormat::Q6_K, Ahead, true>(w, x, p.cols, s);
     switch (p.fmt) {
 #define Q4_FORMAT_CASE(F) \
-    case QuantFormat::F: return row::dot<QuantFormat::F>(w, x, p.cols, s);
+    case QuantFormat::F: return row::dot<QuantFormat::F, Ahead>(w, x, p.cols, s);
         Q4_FORMAT_CASE(F32)
         Q4_FORMAT_CASE(F16)
         Q4_FORMAT_CASE(BF16)
@@ -95,7 +96,7 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 
 /// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
 /// rows they join.
-template <int V>
+template <int V, bool Ahead>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
     if (p.post == RowPost::SwiGlu) {
@@ -122,7 +123,7 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     if (p.post == RowPost::ExpertPair) r = i / 2 + (i & 1) * (p.rows / 2);
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
-    product_dot(p, x, live ? r : 0, s);
+    product_dot<Ahead>(p, x, live ? r : 0, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
     if (p.post == RowPost::GdnConv) {
@@ -174,28 +175,28 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
 }
 
 /// Products of up to V tokens each.
-template <int V, int P>
+template <int V, int P, bool Ahead>
 __global__ void row_products_kernel(ProductsKernelArgs<P> a) {
     int k = 0;
     while (static_cast<int>(blockIdx.x) >= a.end[k]) ++k;
     const RowProduct& p = a.p[k];
     const int block = static_cast<int>(blockIdx.x) - (k > 0 ? a.end[k - 1] : 0);
     if constexpr (V >= 4)
-        if (p.tokens == 4) return run_product<4>(p, block, a.lanes[k]);
+        if (p.tokens == 4) return run_product<4, Ahead>(p, block, a.lanes[k]);
     if constexpr (V >= 3)
-        if (p.tokens == 3) return run_product<3>(p, block, a.lanes[k]);
+        if (p.tokens == 3) return run_product<3, Ahead>(p, block, a.lanes[k]);
     if constexpr (V >= 2)
-        if (p.tokens == 2) return run_product<2>(p, block, a.lanes[k]);
-    run_product<1>(p, block, a.lanes[k]);
+        if (p.tokens == 2) return run_product<2, Ahead>(p, block, a.lanes[k]);
+    run_product<1, Ahead>(p, block, a.lanes[k]);
 }
 
-template <int V, int P>
+template <int V, int P, bool Ahead>
 void launch_products(const RowProductsArgs& args, const int* end, const bool* lanes) {
     ProductsKernelArgs<P> ka;
     for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
     static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
-    row_products_kernel<V, P><<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0,
-                                static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    row_products_kernel<V, P, Ahead><<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0,
+                                       static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
 
 // ---- hyper-connections ------------------------------------------------------------------------------------------
@@ -439,7 +440,7 @@ Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
 Result row_products_op(backend::Device&, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
-    int end[kRowProducts], blocks = 0, most = 1;
+    int end[kRowProducts], blocks = 0, most = 1, widest = 0;
     bool lanes[kRowProducts];
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
@@ -463,15 +464,20 @@ Result row_products_op(backend::Device&, const RowProductsArgs& args) {
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");
             const int n = by_lanes(p) ? kLaneRows : kProductRows;
+            widest = std::max(widest, p.cols);
             blocks += (p.rows + n - 1) / n;
         }
         lanes[i] = by_lanes(p);
         end[i] = blocks;
     }
     constexpr int kFew = 20;   // what one token's layer needs at most
-    if (most == 1 && args.count <= kFew) launch_products<1, kFew>(args, end, lanes);
-    else if (most <= 2) launch_products<2, kRowProducts>(args, end, lanes);
-    else launch_products<kRowTokens, kRowProducts>(args, end, lanes);
+    const auto launch = [&]<bool Ahead>() {
+        if (most == 1 && args.count <= kFew) launch_products<1, kFew, Ahead>(args, end, lanes);
+        else if (most <= 2) launch_products<2, kRowProducts, Ahead>(args, end, lanes);
+        else launch_products<kRowTokens, kRowProducts, Ahead>(args, end, lanes);
+    };
+    if (widest > kShortRow) launch.template operator()<true>();
+    else launch.template operator()<false>();
     return launch_check("row_products");
 }
 
