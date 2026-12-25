@@ -116,7 +116,6 @@ class Qwen4Parser(frontend.OutputParser):
     by_id = True
     think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
     holding = False         # self.buf starts with a call of the thinking whose close has not arrived
-    capped = False          # the token cap ended the output: what would have followed a held call is unknown
 
     # An orphan closing sequence after prose, only when the final tag is an actual control token.
     _orphan = "\n</parameter>\n</function>\n" + call_close
@@ -140,7 +139,6 @@ class Qwen4Parser(frontend.OutputParser):
         return [_event_text(e) for e in out]
 
     def finish(self, capped: bool = False) -> list[frontend.Event]:
-        self.capped = capped
         if self.schemas and not self._in_code() and not self.think_open:
             if self.state == "content" and self.buf.rstrip("\r\n") == self._orphan:
                 self.buf = ""
