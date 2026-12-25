@@ -59,7 +59,6 @@ inline __m256 pick(const Iq1Codes& t, uint64_t indices, int l, __m256 weights) {
 
 struct IQ1_SDec {
     static constexpr int kElems = 256, kBytes = 50;
-    static constexpr bool kRolled = true;
     struct Block : BlockScale, Indices {
         Block(const Iq1Codes& t, const uint8_t* blk) : BlockScale(t, blk), Indices(load32(blk + 2), high(load16(blk + 34))) {}
         /// Four times three bits of each 16-bit word, one to a byte.
