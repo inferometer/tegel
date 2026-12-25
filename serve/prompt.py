@@ -10,8 +10,20 @@ from serve.engine.errors import KvRoomRefused, split_err
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
+LIMIT_KEY = "_limit"        # (n, end, start): the pass ends after n tokens unless one of them was `end`, the thinking's end,
+#                             or its first one was not `start` (-1: the thinking is open already)
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
 CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
+
+
+def after_tokens(sampling: dict, out: list) -> dict:
+    """`sampling` for a run that goes on after the pass's tokens `out`: with what they leave of its limit."""
+    if LIMIT_KEY not in sampling or not out:
+        return sampling
+    n, end, start = sampling[LIMIT_KEY]
+    rest = {k: v for k, v in sampling.items() if k != LIMIT_KEY}
+    lifted = end in out or start not in (-1, out[0])
+    return rest if lifted else {**rest, LIMIT_KEY: (n - len(out), end, -1)}
 
 
 class ContextOverflow(ValueError):
@@ -70,6 +82,7 @@ class PromptText:
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line or the server's own tokenizer
         self.max_new: int | None = None   # the answer cap the engine settled on
+        self.limit: int | None = None     # what the pass's LIMIT_KEY goes down to once the prompt is counted
         self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
 
@@ -124,6 +137,13 @@ class PromptText:
         spans, cuts = self.byte_spans(), self.byte_cuts()
         return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
                 (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
+
+    def limited(self, sampling: dict | None) -> dict | None:
+        """`sampling` with its limit lowered to `limit`."""
+        if not self.limit or LIMIT_KEY not in (sampling or {}):
+            return sampling
+        n, *ids = sampling[LIMIT_KEY]
+        return {**sampling, LIMIT_KEY: (min(n, self.limit), *ids)}
 
     def set_counted(self, n: int, max_new: int, ctx: int | None = None) -> None:
         self.n, self.max_new = n, max_new

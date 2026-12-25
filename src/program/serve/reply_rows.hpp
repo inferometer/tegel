@@ -39,4 +39,20 @@ inline ReplyRows reply_rows(const int32_t* picks, int e0, int a, int64_t produce
     return r;
 }
 
+/// `limit=N limit_end=ID [limit_start=ID]`: the reply ends after N tokens unless one of them was `end` (the thinking's
+/// end), or its first one was not `start` (nothing opened).
+struct OpenLimit {
+    int64_t tokens = 0;   ///< 0: none, or lifted
+    int32_t end = -1, start = -1;
+
+    int64_t of(int64_t max_new) const { return tokens > 0 ? std::min(max_new, tokens) : max_new; }
+    /// Rows e0..a of a window hold picks, `produced` were sent before it. Only a pick inside the limit lifts it, so
+    /// the reply's end does not depend on the drafts.
+    void read(const int32_t* picks, int e0, int a, int64_t produced) {
+        if (produced == 0 && start >= 0 && e0 <= a && picks[e0] != start) tokens = 0;
+        for (int i = e0; i <= a && produced + (i - e0) < tokens; ++i)
+            if (picks[i] == end) tokens = 0;
+    }
+};
+
 }  // namespace basalt::program::serve

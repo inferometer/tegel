@@ -239,6 +239,16 @@ class ServiceCore:
             raise ValueError(f"thinking_temperature: {tag} does not encode to any token")
         return int(ids[-1])
 
+    def think_bounds(self, state: str) -> tuple[int, int] | None:
+        """The tokens that close and open the thinking of a reply in parser state `state` (-1: it is open already); None
+        when one of them is no single token."""
+        ids = [self.tok.encode(self._think_close_tag(), parse_special=True)]
+        if state != "reasoning":
+            ids.append(self.tok.encode(self.dialect.reasoning_ban, parse_special=True))
+        if any(len(i) != 1 for i in ids):
+            return None
+        return (ids[0][0], ids[1][0] if len(ids) > 1 else -1)
+
     def think_close_seq(self) -> list[int]:
         """The closing tag spelled as ordinary tokens (`parse_special` off), for a
         model that writes the tag with its own pieces rather than one added special token."""
@@ -517,7 +527,7 @@ class ServiceCore:
         the bare close."""
         return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+    def answer_budget(self, req, max_new: int, budget: int | None, log: bool = True) -> int | None:
         """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
         at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
         reserve = self.answer_reserve(max_new)
@@ -535,7 +545,8 @@ class ServiceCore:
         if self.wrap_up_fits(max_new):
             room -= self.wrap_up_cost()
         if budget is None or budget > room:
-            print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
-                  flush=True)
+            if log:
+                print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
+                      flush=True)
             return room
         return budget

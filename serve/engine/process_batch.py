@@ -7,7 +7,7 @@ import time
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
-from serve.prompt import PromptText, room_error
+from serve.prompt import PromptText, after_tokens, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
@@ -32,6 +32,7 @@ class EngineBatch:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
+                sampling = ids.limited(sampling)
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
         finally:
@@ -43,9 +44,6 @@ class EngineBatch:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False, stamps=None):
-        keys = self.sampling_keys(sampling or {})
-        if isinstance(ids, PromptText) and ids.clip:
-            keys += " clip=1"
         out: list[int] = []
         pending: list[int] = []
         cap_limit = left = int(max_new)
@@ -69,6 +67,9 @@ class EngineBatch:
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
+            keys = self.sampling_keys(after_tokens(sampling or {}, out))
+            if isinstance(ids, PromptText) and ids.clip:
+                keys += " clip=1"
             return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:

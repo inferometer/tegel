@@ -49,7 +49,12 @@ Flow Request::decode_loop(B& b) {
     bool armed = false;
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
-    while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+    const long long whole = max_new;
+    const auto limited = [&] {   // a LIMIT line lowers the request's limit while it runs
+        if (const long long n = runtime_.limit_line.exchange(0); n > 0 && n < req_limit.tokens) req_limit.tokens = n;
+        return max_new = req_limit.of(whole);
+    };
+    while (!cancelled && produced_n < limited() && !batch_first) {   // (a batch slot's first token comes from the batch window)
         Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
@@ -144,6 +149,8 @@ Flow Request::decode_loop(B& b) {
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
+        req_limit.read(outv.data(), e0, a, produced_n);
+        max_new = req_limit.of(whole);
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
             const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
@@ -360,6 +367,7 @@ Flow Request::decode_loop(B& b) {
         p += keep;
         b.stamp_loop_end();
     }
+    max_new = whole;
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

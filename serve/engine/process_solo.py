@@ -8,7 +8,7 @@ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
-from serve.prompt import PromptText
+from serve.prompt import PromptText, after_tokens
 from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 
@@ -76,6 +76,7 @@ class EngineSolo:
             if out:
                 if sampling and sampling.get(GRAMMAR_KEY) and not sampling.get(GPROMPT_KEY):
                     sampling = {**sampling, GPROMPT_KEY: len(ids)}     # where the prompt ends and the reply starts
+                sampling = after_tokens(sampling or {}, out)
                 ids, max_new = [*ids, *out], int(max_new) - len(out)
                 if max_new < 1:
                     return
@@ -87,6 +88,8 @@ class EngineSolo:
         text = ids if isinstance(ids, PromptText) else None
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
+            yield None
+            sampling = text.limited(sampling)
             text = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
@@ -178,6 +181,13 @@ class EngineSolo:
                         text.set_counted(int(f[1]), int(f[2]), self.max_context)
                         clock.pt(int(f[1]), int(f[2]))
                     yield None
+                    if text.limit:
+                        try:
+                            with wlock:
+                                proc.stdin.write(f"LIMIT {text.limit}\n")
+                                proc.stdin.flush()
+                        except (OSError, ValueError, AttributeError):
+                            pass                          # the engine died: its end is read below
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
