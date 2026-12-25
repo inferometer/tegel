@@ -33,6 +33,7 @@ ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); } 
 ROW_FN uint32_t u32(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
+ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
 
 // A conversion from integer to float takes four times as long as a sum or a byte_perm.  So codes become floats by their
 // place under the exponent of 1, and the step to the weight is an FMA of exact terms with the one rounding of

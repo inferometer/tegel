@@ -22,6 +22,11 @@ bool known(QuantFormat f) {
         case QuantFormat::Q5_1:
         case QuantFormat::Q8_0:
         case QuantFormat::Q2_0:
+        case QuantFormat::NVFP4:
+        case QuantFormat::MXFP4:
+        case QuantFormat::MXFP8:
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
         case QuantFormat::IQ2_XXS:
         case QuantFormat::IQ2_XS:
         case QuantFormat::IQ2_S:
@@ -47,7 +52,7 @@ bool row_product(cudaStream_t s, QuantFormat fmt, const uint8_t* w, int n_out, i
     }
     if (rows <= 0 || n_out <= 0) return true;
     const RowCall c{s, w, static_cast<int64_t>(n_in / lowbit::block_elems(fmt)) * lowbit::block_bytes(fmt), n_out, n_in, x, out, ld_out, rows};
-    const bool launched = row_product_k(fmt, c) || row_product_iq(fmt, c);
+    const bool launched = row_product_k(fmt, c) || row_product_iq(fmt, c) || row_product_block(fmt, c) || row_product_fp(fmt, c);
     const cudaError_t e = cudaGetLastError();
     if (launched && e == cudaSuccess) return true;
     err = std::string("row_product: ") + (launched ? cudaGetErrorString(e) : "a type without a family");
