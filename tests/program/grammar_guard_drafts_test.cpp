@@ -62,6 +62,17 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
             const int32_t free_tok[] = {15};
             CHECK(g.scan(free_tok, 1, 0) == -1);
         }
+        // A call that has begun does not end the reply before it is complete: a client that streams never keeps half a call
+        {
+            const int32_t call[] = {0, 2, 3, 4, 5, 7, 8, 9, 7, 11, 13, 14, 1};
+            const int n_call = (int) std::size(call), end = 18;
+            for (int n = 1; n <= n_call; ++n) {
+                Guard g(dpv);
+                CHECK(g.begin(two_tools, nullptr, 0, err));
+                CHECK(g.scan(call, n, 0) == -1);
+                CHECK((g.scan(&end, 1, 0) == -1) == (n == n_call));
+            }
+        }
         // 2) Pre-verify pruning + forced completion; allow_append=false prunes only; allow_extend=false preserves valid drafts
         {
             Guard g(dpv);
