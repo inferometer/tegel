@@ -71,6 +71,10 @@ class RamShort(ValueError):
                          f"{'the ' if floor else ''}{keep_mib} MiB {'floor ' if floor else ''}to keep")
 
 
+# what an engine run says about its prompt read: figures of one run, never mixed with another's
+READ_FIGURES = ("prompt_ms", "prompt_read", "read_ms", "read_n")
+
+
 def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
     """Prompt tokens a request got through: all, unless the DONE line shows a cancel mid-read (reused + read)."""
     read = last.get("prompt_read")

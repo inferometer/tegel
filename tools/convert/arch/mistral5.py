@@ -281,7 +281,7 @@ def _prepare(a, paths):
 def build(a, paths, out, dry):
     import convert
     import tokenizer as T
-    from convert_job import DryWriter, Job, die, source_record
+    from convert_job import SMALL_SECTIONS_BYTES, DryWriter, Job, check_room, die, source_record
     from model_file import Stream, TENSOR_ALIGN
 
     out = Path(out)
@@ -301,6 +301,8 @@ def build(a, paths, out, dry):
     except S.ConvertError as e:
         die(str(e))
     err = None
+    if not dry:
+        check_room(out, plan.expert_total + sum(item.size for item in plan.items) + SMALL_SECTIONS_BYTES)
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     ok = False

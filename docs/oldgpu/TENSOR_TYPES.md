@@ -13,7 +13,7 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
-| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, not tuned, no drafter; the second card's experts have not been run: [its page](INKLING2.md) |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
@@ -34,6 +34,10 @@ dot products on GTX 10. The shared expert tier (`row_experts`) runs routed exper
 and in MXFP4; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights as the pack
 stores them. A model has to call them: the tables above and below say which do.
 
+GTX 16 cards run the code of RTX 20 but have no tensor cores. On a GTX 1660 SUPER the results are right (the kernel tests pass, with
+the RTX cards' bits where a test fixes them), but prompts are read slowly: 512 rows times an IQ4_XS matrix of 4096 x 4096 take
+8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations), and the other types take as long.
+
 | Type | A few rows | Prompt chunks |
 |---|---|---|
 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
@@ -50,30 +54,30 @@ row at 100. The first line is a plain read of the same memory in the same run.
 
 | Type | RTX 3070 | RTX 2070 | GTX 1080 |
 |---|---|---|---|
-| plain read | 421 | 423 | 268 |
-| Q2_K | 243 / 213 / 126 | 183 / 130 / 96 | 85 / 86 / 52 |
-| Q3_K | 307 / 269 / 172 | 234 / 158 / 128 | 111 / 106 / 69 |
-| Q4_K | 357 / 339 / 189 | 297 / 209 / 154 | 140 / 133 / 89 |
-| Q5_K | 368 / 358 / 226 | 342 / 250 / 190 | 153 / 145 / 92 |
-| Q6_K | 378 / 369 / 244 | 358 / 256 / 211 | 197 / 137 / 111 |
-| Q4_0 | 339 / 322 / 201 | 208 / 181 / 137 | 131 / 96 / 74 |
-| Q4_1 | 366 / 353 / 209 | 299 / 217 / 167 | 172 / 144 / 100 |
-| Q5_0 | 350 / 340 / 207 | 260 / 190 / 153 | 149 / 115 / 86 |
-| Q5_1 | 366 / 367 / 231 | 323 / 227 / 185 | 162 / 150 / 113 |
-| Q8_0 | 380 / 377 / 259 | 347 / 272 / 220 | 159 / 120 / 103 |
-| Q2_0 | 226 / 207 / 115 | 151 / 115 / 67 | 82 / 76 / 48 |
-| IQ1_S | 120 / 104 / 81 | 86 / 66 / 50 | 57 / 55 / 34 |
-| IQ1_M | 135 / 106 / 81 | 93 / 76 / 55 | 62 / 58 / 34 |
-| IQ2_XXS | 143 / 125 / 86 | 113 / 98 / 65 | 68 / 64 / 38 |
-| IQ2_XS | 166 / 133 / 103 | 101 / 100 / 70 | 70 / 72 / 44 |
-| IQ2_S | 179 / 140 / 108 | 112 / 100 / 73 | 76 / 77 / 49 |
-| IQ3_XXS | 197 / 150 / 109 | 135 / 119 / 86 | 85 / 80 / 47 |
-| IQ3_S | 221 / 175 / 138 | 148 / 123 / 93 | 98 / 92 / 60 |
-| IQ4_NL | 307 / 269 / 180 | 198 / 161 / 135 | 142 / 93 / 67 |
-| IQ4_XS | 303 / 277 / 185 | 228 / 193 / 129 | 124 / 106 / 73 |
-| NVFP4 | 292 / 255 / 203 | 235 / 192 / 132 | 143 / 100 / 76 |
-| MXFP4 | 288 / 225 / 182 | 172 / 165 / 131 | 84 / 71 / 60 |
-| MXFP8 | 391 / 384 / 327 | 352 / 345 / 228 | 128 / 134 / 148 |
+| plain read | 421 | 423 | 250 |
+| Q2_K | 243 / 213 / 126 | 183 / 130 / 96 | 106 / 90 / 51 |
+| Q3_K | 307 / 269 / 172 | 234 / 158 / 128 | 138 / 112 / 68 |
+| Q4_K | 357 / 339 / 189 | 297 / 209 / 154 | 159 / 130 / 86 |
+| Q5_K | 368 / 358 / 226 | 342 / 250 / 190 | 166 / 143 / 94 |
+| Q6_K | 378 / 369 / 244 | 358 / 256 / 211 | 189 / 144 / 111 |
+| Q4_0 | 339 / 322 / 201 | 208 / 181 / 137 | 142 / 104 / 75 |
+| Q4_1 | 366 / 353 / 209 | 299 / 217 / 167 | 179 / 157 / 97 |
+| Q5_0 | 350 / 340 / 207 | 260 / 190 / 153 | 155 / 117 / 86 |
+| Q5_1 | 366 / 367 / 231 | 323 / 227 / 185 | 190 / 156 / 110 |
+| Q8_0 | 380 / 377 / 259 | 347 / 272 / 220 | 176 / 133 / 110 |
+| Q2_0 | 226 / 207 / 115 | 151 / 115 / 67 | 95 / 79 / 48 |
+| IQ1_S | 120 / 104 / 81 | 86 / 66 / 50 | 57 / 56 / 34 |
+| IQ1_M | 135 / 106 / 81 | 93 / 76 / 55 | 63 / 60 / 35 |
+| IQ2_XXS | 143 / 125 / 86 | 113 / 98 / 65 | 70 / 66 / 38 |
+| IQ2_XS | 166 / 133 / 103 | 101 / 100 / 70 | 73 / 71 / 45 |
+| IQ2_S | 179 / 140 / 108 | 112 / 100 / 73 | 78 / 80 / 48 |
+| IQ3_XXS | 197 / 150 / 109 | 135 / 119 / 86 | 87 / 82 / 49 |
+| IQ3_S | 221 / 175 / 138 | 148 / 123 / 93 | 99 / 96 / 60 |
+| IQ4_NL | 307 / 269 / 180 | 198 / 161 / 135 | 152 / 96 / 68 |
+| IQ4_XS | 303 / 277 / 185 | 228 / 193 / 129 | 146 / 118 / 73 |
+| NVFP4 | 292 / 255 / 203 | 235 / 192 / 132 | 140 / 101 / 74 |
+| MXFP4 | 288 / 225 / 182 | 172 / 165 / 131 | 90 / 74 / 63 |
+| MXFP8 | 391 / 384 / 327 | 352 / 345 / 228 | 159 / 151 / 145 |
 
 The types that go through shared memory gain with the number of matrix rows. One row of activations times 17408 x 5120, and
 in brackets the same with the common decoder of the other types (`row_dot.cuh`):
@@ -138,6 +142,7 @@ its own size only.
 | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS, Q4_K, a few Q5_K | Q8_0, Q6_K, Q5_K, BF16 |
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
+| NemoChonk GSQ-RCO-IQ3_S | IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS | Q8_0, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, BF16 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
 
@@ -157,8 +162,18 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. With less than 64 GB of RAM, an
-  IQ3 build.
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. An IQ3 build only when the RAM is too
+  small for that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is
+  expected (inferred from the kernels' times; no timed run yet).
+
+  | Pack | Size | Mean KLD | Same most likely token | Perplexity above the original | Commit |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_XL, dense matrices in Q8_0 | 49.7 GiB | 0.0070 ± 0.0005 | 96.9 % | +0.65 % | 37503f2d8 with uncommitted changes |
+  | GSQ-RCO-IQ3_S | 37.2 GiB | 0.0499 ± 0.0035 | 92.1 % | +5.80 % | 85dcb1c3d |
+
+  Measured against the released weights in vLLM, on 61,830 answer tokens of the same 60 conversations, RTX 3070 with the RTX
+  2070 SUPER as helper. The two scores come from different builds. On two prompts (64 and 706 tokens) the first
+  build's logits are the same, bit for bit, as those of bf9d4acaf, which is newer than the second build.
 - Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_formats.cuh`,

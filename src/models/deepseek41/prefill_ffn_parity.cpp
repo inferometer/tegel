@@ -216,6 +216,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         std::printf("stq peer prefill: skipped, no second card\n");
         return;
     }
+    if (basalt::test::card_below(1, 8, 0, "the second card's part of this test")) return;
     constexpr int T2 = 96;
     constexpr float kLimit2 = 10.0f;
     // six experts mixing PAIR1 rates 24/28/36: small fused rows (8, 24, 16) and large GEMM rows (64, 128, 32),
