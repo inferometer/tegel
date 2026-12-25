@@ -14,12 +14,48 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, not tuned, no drafter; the second card's experts have not been run |
-| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | runs on every card, alone or split over two: [its page](QWEN38_27B.md) |
+| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
 NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) convert only with `--compat-bf16`, which rounds the
 experts again to MXFP4. The pack is then as large as a 4-bit one and no more accurate than its source, so there is no
 reason to use them yet.
+
+## Kernels any model can call
+
+`oldgpu::row_product` (`src/oldgpu/row_product.hpp`) multiplies one to a few rows of activations with a packed matrix in
+FP32, for generation. The bits are the same for any number of rows, on every card, and on the CPU. `prefill::mmq`
+(`include/basalt/prefill/moe_mmq.hpp`) does prompt chunks on the integer tensor cores of RTX 20 and RTX 30 and with byte
+dot products on GTX 10. Both read the weights as the pack stores them. A model is only as fast as this once its backend
+calls them; the tables above say which do.
+
+| Type | A few rows | Prompt chunks |
+|---|---|---|
+| IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | a kernel of their own (`row_block.cuh`, `row_grid.cuh`) | yes |
+| NVFP4, MXFP4 | the same kernel (`row_fp4.cuh`) | yes |
+| MXFP8 | yes | no: FP32 rows, or the FP16 tensor cores in NemoChonk's dense layers |
+| IQ4_XS, IQ4_NL, Q2_0, Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0 | yes | yes |
+| NVFP4_PLANES, FP8 | no | no |
+
+Speeds of the types that read through shared memory, in GB/s of packed weights. Random weights, each matrix with enough
+copies to miss the caches, in short bursts on a warm card; the RTX 2070 drives a desktop, so its numbers move by a tenth or
+more. In brackets the common decoder (`row_dot.cuh`) on the same card. The card's memory gives about 420 GB/s (RTX 2070) and
+250 (GTX 1080) to a plain read.
+
+| Type | RTX 2070: 1 row, 17408 x 5120 | 1 row, 5120 x 5120 | 2 rows | 4 rows | GTX 1080: 1 row, 17408 x 5120 | 1 row, 5120 x 5120 | 2 rows | 4 rows |
+|---|---|---|---|---|---|---|---|---|
+| NVFP4 | 220 (212) | 201 (207) | 176 | 129 | 165 (96) | 145 (96) | 157 | 98 |
+| MXFP4 | 242 (157) | 173 (143) | 166 | 130 | 149 (88) | 126 (86) | 119 | 82 |
+| IQ1_S | 100 (50) | 73 (48) | 77 | 51 | 74 (42) | 65 (32) | 67 | 40 |
+| IQ1_M | 110 (52) | 79 (51) | 79 | 54 | 77 (46) | 70 (40) | 71 | 40 |
+| IQ2_XXS | 142 (58) | 105 (55) | 106 | 65 | 92 (40) | 83 (42) | 81 | 46 |
+| IQ2_XS | 122 (70) | 98 (67) | 111 | 70 | 96 (53) | 90 (42) | 93 | 54 |
+| IQ2_S | 142 (59) | 106 (59) | 108 | 76 | 106 (48) | 99 (37) | 104 | 61 |
+| IQ3_XXS | 141 (85) | 122 (79) | 128 | 90 | 117 (48) | 105 (49) | 101 | 60 |
+| IQ3_S | 157 (81) | 129 (82) | 136 | 94 | 126 (58) | 115 (49) | 116 | 74 |
+
+The two and four rows are of the larger matrix: at 100 GB/s four rows take as long as one row at 25. A matrix of fewer rows
+is slower because less of the card is busy.
 
 ## Qwen4 and Qwen3.8-Flash-Next
 
@@ -41,8 +77,8 @@ reason to use them yet.
 
 NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. It reads:
 
-- the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q2_0), each side of an expert in
-  a type of its own, and MXFP4 where the activation is capped;
+- the quantized types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1, IQ2, IQ3, IQ4, Q2_0), each side
+  of an expert in a type of its own, and MXFP4 where the activation is capped;
 - prompt chunks over 64 rows on the integer products, generation in FP32 with the CPU's bits.
 
 A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
@@ -65,8 +101,9 @@ here is not yet a type that each model above runs.
 | IQ1_S, IQ1_M, NVFP4, MXFP4, MXFP8 | yes | yes |
 
 The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. The shared expert
-tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types. `oldgpu_types_bench`
-prints the speed of each type on a card.
+tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types; IQ2 and IQ3 rows go through shared memory there too. Qwen4 and
+Flash-Next generate with the same `row_experts`, which for them also takes F32, F16 and BF16. `oldgpu_types_bench` prints the
+speed of each type on a card.
 
 ## What was run
 
@@ -87,9 +124,9 @@ output does not depend on which card has which layer.
 
 ## NVFP4 and FP8
 
-These need the FP4 and FP8 tensor cores of newer cards. Old cards have none, so the types bring no speed here: the
+These are made for the FP4 and FP8 tensor cores of newer cards, which old cards lack. NVFP4 and MXFP4 run on the integer
+cores instead, like the other types; so far only NemoChonk's MXFP4 experts use that. For a model without such a backend the
 shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10, and the Qwen4 backend refuses it.
-MXFP4 is the exception in NemoChonk, where it has kernels of its own on the integer cores and on the CPU.
 
 ## Choosing a pack
 
