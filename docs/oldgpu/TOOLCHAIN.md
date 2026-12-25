@@ -247,7 +247,7 @@ Run via `tools/oldgpu/container.sh verify` (container `tegel-devcontainer`, imag
 - The NVIDIA container toolkit is not installed on the host: no `nvidia-ctk`,
   `nvidia-container-runtime`, or `nvidia-container-cli`; `/etc/cdi` and `/var/run/cdi` do not exist
   (`docker info` lists CDI spec dirs `/etc/cdi` and `/var/run/cdi`); `/etc/docker/daemon.json` does
-  not exist. The `shogo` user has no non-interactive sudo, so the NVIDIA CDI spec/runtime
+  not exist. Without root, the NVIDIA CDI spec/runtime
   registration cannot be installed and the daemon cannot be reconfigured without a host admin
   action. Do not add `--gpus all` to `devcontainer.json` `runArgs` on this host; container CPU
   builds/tests do not need a GPU.

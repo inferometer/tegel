@@ -139,7 +139,7 @@ llama.cpp's NemoChonk converter bakes release transforms into the GGUF; this con
   F32 -> BF16 when all low 16 bits are zero) do not. Unsupported tensors, `nextn_predict_layers`/MTP blocks, vision
   tensors and a separate `--mmproj` are refused explicitly.
 
-Local target dry-runs with `--compat-bf16`: the three `/mnt/models/nemochonk/` files (UD-Q4_K_XL shard 1 expands to
+Dry runs with `--compat-bf16`: three of Unsloth's NemoChonk Nano GGUFs (UD-Q4_K_XL shard 1 expands to
 shard 2, UD-IQ3_XXS, IQ2_M) all plan 9 sections / 50.370 GiB: `experts` 47,915,728,896 B (28 layers x 512 experts x
 3,342,336 B), `gguf` 6,127,206,400 B (840 tensors), `meta` 13.9 MB, and five tokenizer sections. The local GGUFs are
 text-only and trunk-only: no `nextn_predict_layers`, no MTP block and no vision (`v.*`) tensors, so the converted pack
