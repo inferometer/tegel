@@ -1,0 +1,124 @@
+// tests/oldgpu/types_bench.cu - the speed of each quantized type's products on one card: a few rows (oldgpu::row_product)
+// and a prompt's tiles (prefill::mmq), over enough copies of a matrix to miss every cache.
+//
+//     types_bench [type ...]        a line a type; GB/s are of packed weights
+#include "oldgpu/row_product.hpp"
+
+#include "basalt/prefill/moe_mmq.hpp"
+#include "random_blocks.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace oldgpu_test;
+namespace mmq = basalt::prefill::mmq;
+
+void ck(cudaError_t e) {
+    if (e != cudaSuccess) std::printf("%s\n", cudaGetErrorString(e)), std::exit(1);
+}
+
+/// The card's own reading speed: the sum of 16-byte words.
+__global__ void read_kernel(const uint4* __restrict__ p, size_t n, unsigned* __restrict__ out) {
+    unsigned a = 0;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const uint4 v = p[i];
+        a ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (a == 0x12345678u) *out = a;
+}
+
+/// Milliseconds of one call of `f`, over `reps` of them after one that warms up.
+double ms_of(int reps, const std::function<void()>& f) {
+    cudaEvent_t a, b;
+    ck(cudaEventCreate(&a)), ck(cudaEventCreate(&b));
+    f();
+    ck(cudaEventRecord(a));
+    for (int i = 0; i < reps; ++i) f();
+    ck(cudaEventRecord(b));
+    ck(cudaEventSynchronize(b));
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a), cudaEventDestroy(b);
+    return ms / reps;
+}
+
+constexpr int kOut = 4096, kIn = 4096, kPrompt = 512;
+constexpr size_t kRoom = size_t{256} << 20;
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    cudaDeviceProp card;
+    if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return std::printf("no CUDA device: skipped\n"), 77;
+    uint8_t* w = nullptr;
+    float *x = nullptr, *y = nullptr;
+    void *codes = nullptr, *low = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr;
+    ck(cudaMalloc(&w, kRoom)), ck(cudaMalloc(&x, size_t{kPrompt} * kIn * 4)), ck(cudaMalloc(&y, size_t{kPrompt} * kOut * 4));
+    ck(cudaMalloc(&codes, mmq::q8_bytes(kPrompt, kIn))), ck(cudaMalloc(&low, mmq::q8_bytes(kPrompt, kIn)));
+    ck(cudaMalloc(&ids, kPrompt * 4)), ck(cudaMalloc(&bounds, 8));
+    const int32_t span[2] = {0, kPrompt};
+    ck(cudaMemcpy(bounds, span, 8, cudaMemcpyHostToDevice));
+    mmq::iota(ids, kPrompt, nullptr);
+    std::vector<float> hx(size_t{kPrompt} * kIn);
+    std::mt19937 rng(3);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (float& v : hx) v = normal(rng);
+    ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    ck(cudaMemset(w, 1, kRoom));
+    // long enough for the card to leave its idle clocks
+    const double read = ms_of(400, [&] { read_kernel<<<card.multiProcessorCount * 8, 256>>>(reinterpret_cast<const uint4*>(w), kRoom / 16, reinterpret_cast<unsigned*>(y)); });
+    std::printf("%s: reads %.0f GB/s. Matrices of %d x %d.\n", card.name, kRoom / read / 1e6, kOut, kIn);
+
+    mmq::Context context;
+    for (const QuantFormat f : {QuantFormat::Q2_K, QuantFormat::Q3_K, QuantFormat::Q4_0, QuantFormat::Q4_1, QuantFormat::Q4_K, QuantFormat::Q5_0,
+                                QuantFormat::Q5_1, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0, QuantFormat::IQ2_XXS,
+                                QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::IQ4_NL, QuantFormat::IQ4_XS}) {
+        bool wanted = argc < 2;
+        for (int i = 1; i < argc; ++i) wanted = wanted || std::strcmp(argv[i], quant_format_name(f)) == 0;
+        if (!wanted) continue;
+        const std::vector<uint8_t> one = random_rows(f, kOut, kIn, 5);
+        const size_t bytes = one.size(), step = (bytes + 255) / 256 * 256;
+        const int copies = static_cast<int>(kRoom / step);
+        ck(cudaMemcpy(w, one.data(), bytes, cudaMemcpyHostToDevice));
+        for (int c = 1; c < copies; ++c) ck(cudaMemcpy(w + c * step, w, bytes, cudaMemcpyDeviceToDevice));
+        std::string err;
+        const auto rows = [&](int n, int reps) {
+            return ms_of(reps, [&] {
+                for (int c = 0; c < copies; ++c)
+                    if (!basalt::oldgpu::row_product(nullptr, f, w + c * step, kOut, kIn, x, y, kOut, n, err)) std::printf("%s\n", err.c_str()), std::exit(1);
+            }) / copies;
+        };
+        std::printf("%-7s", quant_format_name(f));
+        for (const int n : {1, 2, 4}) {
+            const double ms = rows(n, n == 1 ? 8 : 4);
+            std::printf(" | %d row%s %.3f ms %.0f GB/s", n, n == 1 ? "" : "s", ms, bytes / ms / 1e6);
+        }
+        const int type = static_cast<int>(f);
+        if (mmq::fits(type, kOut)) {
+            const bool sixteen = f != QuantFormat::Q2_K;
+            for (const bool wide : {false, true}) {
+                if (wide && !sixteen) continue;
+                mmq::load(type, kOut, false, wide);
+                mmq::quantize(x, nullptr, codes, type, kIn, kIn, kPrompt, nullptr, wide ? low : nullptr);
+                mmq::Product p;
+                p.type = type, p.w_rows = kOut, p.w_cols = kIn, p.expert_bytes = bytes, p.n = 1, p.xq = codes, p.xq_low = wide ? low : nullptr;
+                p.bounds = bounds, p.ids = ids, p.total_rows = p.max_rows = kPrompt, p.dst = y, p.ld_dst = kOut;
+                const int some = std::min(copies, 8);
+                const double ms = ms_of(4, [&] {
+                    for (int c = 0; c < some; ++c) p.w = w + c * step, context.run(p, nullptr);
+                }) / some;
+                std::printf(" | %d rows, %d-bit codes %.3f ms", kPrompt, wide ? 16 : 8, ms);
+            }
+        }
+        std::printf("\n");
+    }
+    return 0;
+}

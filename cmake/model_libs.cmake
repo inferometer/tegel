@@ -392,6 +392,7 @@ endif()
 endif()
 
 if(BASALT_TEGEL_OLDGPU)
+  include(src/oldgpu/row_product.cmake)
   include(src/oldgpu/oldgpu.cmake)
 endif()
 
