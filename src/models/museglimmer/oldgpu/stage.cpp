@@ -239,7 +239,9 @@ bool Stage::need(const Setup& s, uint64_t& bytes, std::string& err) {
     t.mem_.counting = true;
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
-    bytes = t.mem_.counted() + 2 * t.host_place_ + t.mem_.room.bytes() + 2 * backend::WeightMemory::kBlock;
+    std::vector<core::DeviceRegion> state;   // the server takes as much again after the load: a checkpoint leaves the card through it
+    t.rings(state);
+    bytes = t.mem_.counted() + 2 * t.host_place_ + t.mem_.room.bytes() + 2 * backend::WeightMemory::kBlock + core::RunningState::sum(state);
     return true;
 }
 
