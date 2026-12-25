@@ -2672,6 +2672,11 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     logits_rows_ = logits_under_way_ = 0;
     pending_inject_ = nullptr;
+    // experts the helper read ahead in vain may still arrive in the memory it lends
+    if (helped_ && !helper_->drain()) {
+        err_ = helper_->err_;
+        return false;
+    }
     std::string no_help;
     helped_ = helped_ && help_->lend(helper_->d_R_, helper_->chunk_bytes_, no_help);
     bool ok = true;

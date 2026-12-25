@@ -50,7 +50,8 @@ public:
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
     /// With Dims::lent, before the first `prepare` or `run`: `bytes` of the second card's memory for its buffers, 256-byte
-    /// aligned, with as many staging buffers as fit, Dims::stage_bufs at most.  The memory is the caller's again after `settle`.
+    /// aligned, with as many staging buffers as fit, Dims::stage_bufs at most.  No work of the caller may still write to it.  The
+    /// memory is the caller's again after `settle`.
     bool lend(void* memory, uint64_t bytes, std::string& err);
     /// Waits until nothing of the share is under way on either card and forgets what was prepared; false when a call of it failed.
     bool settle(std::string& err);
