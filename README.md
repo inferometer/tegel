@@ -25,8 +25,13 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 |---|---|---|---|---|---|
 | GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 782 | 43.3 | b6c7248a1 |
 | the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
+| GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
+| the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
+| RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
+| RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
 
-Context 17,000, K/V in FP16, the pack made by the steps below. The runs on RTX cards follow.
+K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of
+free RAM, started without the expert profile that an installed Tegel loads by itself.
 
 ### From a clone to a chat
 

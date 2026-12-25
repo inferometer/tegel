@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import struct
 import sys
 import time
@@ -25,6 +26,18 @@ def die(msg: str):
 
 
 # ------------------------------------------------------------------ helpers
+SMALL_SECTIONS_BYTES = 64 << 20   # the tokenizer, the metadata, the layouts and the gaps between sections, at most
+
+
+def check_room(out: Path, nbytes: int) -> None:
+    """Before the first byte is written: how large the pack gets and what its folder has room for. Ends when it does not fit."""
+    folder = out.parent.resolve()
+    free = shutil.disk_usage(folder).free
+    print(f"the pack needs up to {nbytes / 1e9:.1f} GB; {folder} has {free / 1e9:.1f} GB free", flush=True)
+    if nbytes > free:
+        die(f"not enough disk space for {out}: free {(nbytes - free) / 1e9:.1f} GB more, or name another disk with --out. Nothing was written.")
+
+
 def fingerprint(path: Path) -> str:
     """sha256 over the first and last 64 MiB and the size: fast, and enough to tell two files apart."""
     size = path.stat().st_size
