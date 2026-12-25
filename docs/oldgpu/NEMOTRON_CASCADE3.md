@@ -19,7 +19,7 @@ llama.cpp's CPU path rounds the inputs of every quantized matrix to 8 bits. For 
 table, were unpacked to FP32 in the GGUF, so that their inputs are not rounded. The experts were left in Q4_0: their inputs are
 still rounded.
 
-Compared were the full logits of one text on an RTX 2070 SUPER, engine commit 816fcc27b with an added dump of the layers' outputs:
+Compared were the full logits of one text on an RTX 2070 SUPER, engine commit 69e201b09:
 
 | Engine against | Tokens | Mean KL | Median | Largest | Same top token |
 |---|---|---|---|---|---|
@@ -27,7 +27,8 @@ Compared were the full logits of one text on an RTX 2070 SUPER, engine commit 81
 | FP32 matrices | 62, read one at a time | 0.0038 | 0.0017 | 0.032 | 60 of 62 |
 | the GGUF as it is | 298, read as one prompt | 0.041 | 0.020 | 0.52 | 266 of 298 |
 
-The output of each of the 52 layers was compared for the first 8 tokens, by its relative error (root mean square):
+The output of each of the 52 layers was compared for the first 8 tokens, by its relative error (root mean square). That build was
+816fcc27b with an added dump of the layers' outputs; its logits in the table's runs are bit for bit those of 69e201b09.
 
 - With FP32 matrices the first layer, a Mamba-2 layer, agrees to four decimals for all 8 tokens. The first difference comes with
   the first expert layer, 0.001 to 0.006, where llama.cpp rounds.
@@ -36,8 +37,9 @@ The output of each of the 52 layers was compared for the first 8 tokens, by its 
 - The error jumps in single rows where one expert of the six differs: 9 of 184 choices. In 8 of them the sixth and the seventh score lie closer
   together than the scores of the two programs.
 
-Not covered: other texts, anything past token 300, prompts of more than one chunk, llama.cpp's CUDA path, and logits from a GTX 10
-or RTX 30 card or from two cards.
+Not covered by a reference: other texts, anything past token 300, llama.cpp's CUDA path, and logits from a GTX 10 or RTX 30 card or
+from two cards. A prompt of 4,637 tokens, which takes two chunks, gave the same logits in two runs, and the text went on sensibly; its
+logits were not compared with llama.cpp's.
 
 The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
 RTX 3070.
