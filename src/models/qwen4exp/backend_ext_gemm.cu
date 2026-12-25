@@ -359,7 +359,7 @@ __global__ void gemm_wide_kernel(const uint8_t* w, int64_t row_bytes, int cols, 
     }
 }
 
-/// BF16 weights again, for many tokens (tiles_from): a block reads kTileRows weight rows and kTileTokens tokens once into
+/// BF16 weights again, for cards where it pays (tiles_are_faster): a block reads kTileRows weight rows and kTileTokens tokens once into
 /// shared memory, kTileCols elements at a time and one step ahead, and a warp takes 8 of the rows by 16 of the tokens.
 /// Elements k and k + 32, a lane's next two, lie side by side.
 constexpr int kTileRows = 32, kTileTokens = 32, kTileCols = 64;
@@ -432,13 +432,11 @@ __global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64
     warp_dot<F, false, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
 }
 
-/// The tokens from which gemm_tile_kernel is the faster one.  On sm_75 it is slower for some widths (320 and 2560 columns).
-int64_t tiles_from() {
+/// Whether gemm_tile_kernel is the faster one here.  On sm_75 it is slower for most shapes.
+bool tiles_are_faster() {
     int device = 0, major = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || major == 7)
-        return std::numeric_limits<int64_t>::max();
-    return major < 7 ? kTileTokens : 512;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major != 7;
 }
 
 template <int J>
@@ -454,7 +452,7 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
     int64_t t = 0;
     if constexpr (F == QuantFormat::BF16) {
         const int64_t groups = std::min(rows / kTileTokens, kMaxY);
-        if (rows >= tiles_from() && w.rows % kTileRows == 0 && cols % kTileCols == 0 &&
+        if (groups > 0 && tiles_are_faster() && w.rows % kTileRows == 0 && cols % kTileCols == 0 &&
             (reinterpret_cast<uintptr_t>(x) | (reinterpret_cast<uintptr_t>(w.data) | static_cast<uintptr_t>(w.row_bytes)) << 1) % 16 == 0) {
             gemm_tile_kernel<<<dim3(static_cast<unsigned>(w.rows / kTileRows), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
                 w.data, w.row_bytes, cols, w.rows, x, out);
