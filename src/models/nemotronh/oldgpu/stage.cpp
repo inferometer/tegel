@@ -6,12 +6,12 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/routing.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
-#include <type_traits>
 
 namespace basalt::models::nemotronh::oldgpu {
 using basalt::oldgpu::ExpertShape, basalt::oldgpu::RowExperts, basalt::oldgpu::kQ8, basalt::oldgpu::matrix_bytes;
@@ -174,12 +174,10 @@ Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
     ChunkRows c;
     c.rows = rows;
-    const auto part = [&](auto*& p, size_t count) {
-        p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(reinterpret_cast<uintptr_t>(at) + c.bytes);
-        c.bytes += (count * sizeof(*p) + 255) / 256 * 256;
-    };
+    basalt::oldgpu::ChunkBuffers part(at);
     part(c.x, R * E), part(c.h, R * E), part(c.upd, R * E), part(c.routed, R * E);
     part(c.weights, R * k), part(c.pairs, R * k * E), part(c.rlog, R * static_cast<size_t>(g_.n_expert)), part(c.ids, R * k);
+    c.bytes = part.bytes();
     return c;
 }
 
