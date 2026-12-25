@@ -89,11 +89,12 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
     std::vector<int32_t> layer_size;
     for (int l = 0; l < n_layers_; ++l) layer_size.push_back(static_cast<int32_t>(std::lower_bound(sizes.begin(), sizes.end(), place(l)) - sizes.begin()));
-    for (const auto& side : sides_) {
+    for (size_t i = 0; i < sides_.size(); ++i) {
+        ExpertSide* const side = sides_[i].get();
         const core::OnDevice on(side->device());
         size_t room = 0, all = 0;
         if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
-        const uint64_t kept = keep_free + core::ExpertCache::kReadPast;
+        const uint64_t kept = keep_free + core::ExpertCache::kReadPast + (i == 0 ? s_.later_bytes : 0);
         int64_t left = room > kept ? static_cast<int64_t>(room - kept) : 0;
         side->first = static_cast<int32_t>(slots_);
         while (slots_ < every && (left -= place(s_.ranked[static_cast<size_t>(slots_)].first)) >= 0) ++slots_;
