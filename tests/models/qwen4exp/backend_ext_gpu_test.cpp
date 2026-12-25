@@ -1348,16 +1348,17 @@ void test_row_best() {
 }
 
 /// Experts, shared expert, routed sum and write.  Every expert serves a different set of the tokens.
-void test_row_moe() {
+void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
+    const std::string types = std::string(" ") + backend::quant_format_name(gate_up) + "/" + backend::quant_format_name(ex_down);
     const int N = 2048, F = 512, hc = 4, K = 8;
     const auto g = mat(QuantFormat::Q8_0, F, N), u = mat(QuantFormat::Q5_K, F, N), d = mat(QuantFormat::Q8_0, N, F),
                gv = mat(QuantFormat::BF16, 1, N);
-    const int64_t gb = math::row_bytes(QuantFormat::IQ4_XS, N) * 2 * F, db = math::row_bytes(QuantFormat::Q4_K, F) * N;
+    const int64_t gb = math::row_bytes(gate_up, N) * 2 * F, db = math::row_bytes(ex_down, F) * N;
     std::vector<std::unique_ptr<Mat>> gu, dn;
     std::vector<uint8_t> blobs(static_cast<size_t>((gb + db) * K));
     for (int k = 0; k < K; ++k) {
-        gu.push_back(mat(QuantFormat::IQ4_XS, 2 * F, N));
-        dn.push_back(mat(QuantFormat::Q4_K, N, F));
+        gu.push_back(mat(gate_up, 2 * F, N));
+        dn.push_back(mat(ex_down, N, F));
         std::memcpy(blobs.data() + k * (gb + db), gu.back()->raw.data(), static_cast<size_t>(gb));
         std::memcpy(blobs.data() + k * (gb + db) + gb, dn.back()->raw.data(), static_cast<size_t>(db));
     }
@@ -1398,7 +1399,7 @@ void test_row_moe() {
         const int n = static_cast<int>(items.size());
         ext::RoutedExpertsArgs ra;
         ra.x = x, ra.items = dev(items), ra.out = slots, ra.n_items = n, ra.scratch = {scr, sb}, ra.stream = bstream();
-        run(ops->routed_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, ra), "routed_experts");
+        run(ops->routed_experts(*device, {gate_up, ex_down, N, F}, ra), "routed_experts");
         ext::RoutedSumArgs rs;
         rs.card = rs.host = slots, rs.weights = dev(used), rs.src = dev(src), rs.out = bo, rs.rows = T, rs.top_k = K, rs.n_embd = N;
         rs.stream = bstream();
@@ -1462,7 +1463,7 @@ void test_row_moe() {
         oldgpu::ExpertShape shape;
         shape.n_in = N, shape.n_ff = F, shape.gated = true;
         oldgpu::ExpertLayer layer;
-        layer.up_type = static_cast<int>(QuantFormat::IQ4_XS), layer.down_type = static_cast<int>(QuantFormat::Q4_K);
+        layer.up_type = static_cast<int>(gate_up), layer.down_type = static_cast<int>(ex_down);
         layer.up_at = static_cast<size_t>(gb) / 2, layer.down_at = static_cast<size_t>(gb);
         std::vector<backend::mx::Item> sorted;
         for (const auto& r : by_run) sorted.insert(sorted.end(), r.begin(), r.end());
@@ -1470,7 +1471,7 @@ void test_row_moe() {
         runs.n4 = static_cast<int>(by_run[0].size()) / 4, runs.n2 = static_cast<int>(by_run[1].size()) / 2, runs.n1 = static_cast<int>(by_run[2].size());
         std::string err;
         check(oldgpu::row_experts(stream, shape, layer, {}, sorted.data(), nullptr, runs, x, h, mine, err), "row experts " + err);
-        bits("row experts" + tokens_name(T), fetch(mine, static_cast<size_t>(n * N)), fetch(slots, static_cast<size_t>(n * N)));
+        bits("row experts" + types + tokens_name(T), fetch(mine, static_cast<size_t>(n * N)), fetch(slots, static_cast<size_t>(n * N)));
         std::vector<ext::RowHcOpenArgs> o(static_cast<size_t>(T));
         for (int t = 0; t < T; ++t) {
             ext::RowHcOpenArgs& q = o[static_cast<size_t>(t)];
@@ -1480,7 +1481,7 @@ void test_row_moe() {
                 q.slots[k] = mine + src[static_cast<size_t>(t * K + k)] * N, q.weights[k] = used[static_cast<size_t>(t * K + k)];
         }
         run(ops->row_hc_open(*device, o.data(), T), "row_hc_open");
-        bits("row moe residual" + tokens_name(T), fetch(R1, R.size()), fetch(R0, R.size()));
+        bits("row moe residual" + types + tokens_name(T), fetch(R1, R.size()), fetch(R0, R.size()));
     }
     free_all();
 }
@@ -1584,7 +1585,8 @@ int main(int argc, char** argv) {
     test_row_gdn();
     test_row_keep();
     test_row_best();
-    test_row_moe();
+    test_row_moe(QuantFormat::IQ4_XS, QuantFormat::Q4_K), test_row_moe(QuantFormat::BF16, QuantFormat::F16);
+    test_row_moe(QuantFormat::F32, QuantFormat::IQ3_S);
     bench_row_tokens();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
