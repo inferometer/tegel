@@ -174,6 +174,7 @@ bool Stage::buffers(std::string& err) {
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk;
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
+    dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
     if (last()) {
         const size_t vocab = static_cast<size_t>(g.n_vocab);
@@ -299,7 +300,7 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
     if (out == nullptr) return true;
     if (!dense_.run(stream_, l.q, normed_, qg, rows, cores, err, true)) return false;
     attention_ops::queries(attn_, qg, l.q_norm, pos0, rows, q, stream_);
-    attention_ops::attend(attn_, cache, q, qg, pos0, rows, cores && s_.attention_cores, attend_scratch_, o, stream_);
+    attention_ops::attend(attn_, cache, q, qg, pos0, rows, cores && s_.half_cores, attend_scratch_, o, stream_);
     return dense_.run(stream_, l.o, o, out, rows, cores, err);
 }
 
