@@ -118,10 +118,38 @@ struct Q3_KDec {
     }
 };
 
+struct Q2_KDec {
+    static constexpr int kElems = 256, kBytes = 84;
+    struct Block {
+        alignas(32) float scale[16], minv[16];
+        Block(const NoTables&, const uint8_t* blk) {
+            const __m128i b = load16(blk), low = _mm_set1_epi8(0x0F);
+            scale_bytes(half_to_f32(u16(blk + 80)), _mm_and_si128(b, low), scale);
+            scale_bytes(half_to_f32(u16(blk + 82)), _mm_and_si128(_mm_srli_epi16(b, 4), low), minv);
+        }
+        /// The four weights of the group's half h, in both lanes.
+        __m256 weights(int h) const {
+            const __m256 codes = _mm256_setr_ps(0, 1, 2, 3, 0, 1, 2, 3);
+            return _mm256_fmsub_ps(_mm256_broadcast_ss(&scale[h]), codes, _mm256_broadcast_ss(&minv[h]));
+        }
+    };
+    static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
+        // Each element picks its weight by the two low bits of a 32-bit lane; the bits above them do not matter.
+        const __m256i codes = two_bits(blk + 16, i);
+        const __m256i lo = _mm256_unpacklo_epi8(codes, codes), hi = _mm256_unpackhi_epi8(codes, codes);
+        const __m256 first = k.weights(2 * i), second = k.weights(2 * i + 1);
+        g.v[0] = _mm256_permutevar_ps(first, _mm256_unpacklo_epi16(lo, lo));
+        g.v[1] = _mm256_permutevar_ps(first, _mm256_unpackhi_epi16(lo, lo));
+        g.v[2] = _mm256_permutevar_ps(second, _mm256_unpacklo_epi16(hi, hi));
+        g.v[3] = _mm256_permutevar_ps(second, _mm256_unpackhi_epi16(hi, hi));
+    }
+};
+
 }  // namespace
 
 bool cpu_expert_rows_kq(QuantFormat fmt, const RowJob& job) {
     switch (fmt) {
+        case QuantFormat::Q2_K: return rows_impl<Q2_KDec>(NoTables{}, job);
         case QuantFormat::Q3_K: return rows_impl<Q3_KDec>(NoTables{}, job);
         case QuantFormat::Q4_K: return rows_impl<Q4_KDec>(NoTables{}, job);
         case QuantFormat::Q5_K: return rows_impl<Q5_KDec>(NoTables{}, job);
