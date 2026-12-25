@@ -3,6 +3,16 @@
 For Qwen4-35B-A3B and Qwen3.8-Flash-Next. The attention cache (K/V) of these models takes 20.5 and 24.6 KB of VRAM a token with
 `--kv fp16`: 2.5 and 3.0 GiB at 128K (calculated for Flash-Next). On an 8 GB card that is most of the room the experts have.
 
+**In VRAM the K/V grows with the chat.** At the start it has memory for 2,048 tokens, and the experts have the rest. As the chat grows,
+the experts' last places give way, 2,048 tokens at a time. So a large `--max-context` takes no experts from a short chat. When a
+short chat follows a long one, the experts get the room back after 64 generated tokens. The memory stays with the engine all the time, so
+another program cannot take it from a running chat. The start line `the K/V grows with the chat` gives the sizes and the experts that stay
+at the full context.
+
+Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-context 131072`, fp16: a chat starts with 5,043 of 10,240
+experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of
+49.6.
+
 The engine can keep the whole K/V in page-locked RAM instead. The card then holds the block index (1.3 and 1.5 KB a token) and, for
 every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and 0.5 GiB together. A token's attention reads at most
 2,051 cells of a layer, which the index picks. The card fetches those it lacks before the attention runs. The arithmetic is the same,
