@@ -14,10 +14,11 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, part_size  # noqa: E402
 
 
 FINGERPRINT_BYTES = 64 << 20
+PROGRESS_SECONDS = 10.0   # a section that takes longer says this often how far it is
 MTP_LAYER_SECTIONS = ("mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout")
 
 
@@ -80,7 +81,7 @@ class DryWriter:
     def add_file(self, name, src, offset=0, size=None):
         self.add_size(name, os.path.getsize(src) - offset if size is None else size)
 
-    def add_chunks(self, name, chunks):
+    def add_chunks(self, name, chunks, size=None):
         return self.add_size(name, sum(len(b) for b in chunks))
 
     def add_parts(self, name, parts, align=TENSOR_ALIGN):
@@ -88,7 +89,7 @@ class DryWriter:
         for part in parts:
             pos += (-pos) % align
             offsets.append(pos)
-            pos += len(part) if isinstance(part, (bytes, bytearray)) else part.size if isinstance(part, Stream) else part[2]
+            pos += part_size(part)
         self.add_size(name, pos)
         return offsets
 
@@ -103,11 +104,21 @@ class Job:
         self.t0 = time.time()
         self.dry = isinstance(writer, DryWriter)
         self.index: dict[str, bytes] = {}        # a dry run's dense indexes: the hc8 section's size comes from them
+        self.said = time.monotonic()             # when the last line was printed
+        writer.progress = self._progress
+
+    def _progress(self, name, done, size):
+        now = time.monotonic()
+        if done >= size or now - self.said < PROGRESS_SECONDS:
+            return
+        self.said = now
+        print(f"  {name}: {100 * done // size} %, {done / 1e9:.1f} of {size / 1e9:.1f} GB", flush=True)
 
     def _report(self, name, nbytes, secs):
         mbs = nbytes / (1 << 20) / secs if secs > 0 else float("inf")
         print(f"  {name:<44} {nbytes / (1 << 30):9.3f} GiB {mbs:9.0f} MB/s", flush=True)
         self.rows.append((name, nbytes))
+        self.said = time.monotonic()
 
     def bytes(self, name, data: bytes):
         t = time.time()
@@ -127,7 +138,7 @@ class Job:
 
     def chunks(self, name, chunks, size=None):
         t = time.time()
-        n = self.w.add_size(name, size) if size is not None and self.dry else self.w.add_chunks(name, chunks)
+        n = self.w.add_size(name, size) if size is not None and self.dry else self.w.add_chunks(name, chunks, size)
         self._report(name, n, time.time() - t)
 
     def hc8(self):
