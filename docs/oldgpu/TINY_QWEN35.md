@@ -52,20 +52,20 @@ Default location (`/mnt/models/tegel-models/tiny-qwen35/`):
 
 ## Commands
 
-Generate (CPU only; `/home/shogo/venv-haru/bin/python3` has numpy/regex):
+Generate (CPU only; `$HOME/venv-haru/bin/python3` has numpy/regex):
 
 ```sh
-cd /home/shogo/tegel-wt/conv-qwen35
-/home/shogo/venv-haru/bin/python3 tools/convert/make_tiny_qwen35_pack.py --force
+cd $HOME/tegel-wt/conv-qwen35
+$HOME/venv-haru/bin/python3 tools/convert/make_tiny_qwen35_pack.py --force
 ```
 
 Dry-run and verify the generated pack (CPU only):
 
 ```sh
-/home/shogo/venv-haru/bin/python3 tools/convert/convert.py \
+$HOME/venv-haru/bin/python3 tools/convert/convert.py \
   --gguf /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.gguf \
   --dry-run --out /tmp/opencode/tiny-qwen35-dry.basalt
-/home/shogo/venv-haru/bin/python3 tools/convert/convert.py \
+$HOME/venv-haru/bin/python3 tools/convert/convert.py \
   --verify /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt \
   --gguf /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.gguf
 ```
@@ -73,7 +73,7 @@ Dry-run and verify the generated pack (CPU only):
 Run on an 8 GB card (GPU run is manual; it was not run during fixture creation because the GPU was busy):
 
 ```sh
-LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 \
+LD_LIBRARY_PATH=$HOME/opt/cuda-12.9/lib64 \
   basalt --model /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt \
          --tokens "104,101,108,108,111" \
          --gpu 0 --max-context 1024 --max-new 8
@@ -82,7 +82,7 @@ LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 \
 or, with the token ids file / generated wrapper:
 
 ```sh
-LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 \
+LD_LIBRARY_PATH=$HOME/opt/cuda-12.9/lib64 \
   basalt --model /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt \
          --tokens-file /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35-tokens.txt \
          --gpu 0 --max-context 1024 --max-new 8
@@ -97,7 +97,7 @@ prints one `T <token-id>` line per generated token.
 Two-card layer split (3070 + 2070 SUPER; expected tokens are identical to single-card):
 
 ```sh
-LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 TEGEL_DENSE_BACKEND=force \
+LD_LIBRARY_PATH=$HOME/opt/cuda-12.9/lib64 TEGEL_DENSE_BACKEND=force \
   basalt --model /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt \
          --tokens "104,101,108,108,111" \
          --gpu 0,1 --gpu-mode split --diag-gpu-cut 1 --max-context 1024 --max-new 8

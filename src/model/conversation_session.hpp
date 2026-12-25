@@ -14,6 +14,14 @@
 
 namespace basalt::model {
 
+/// Where a loaded model's weights are, in bytes of its file.
+struct WeightPlaces {
+    uint64_t experts_vram = 0;
+    uint64_t experts_ram = 0;    ///< held in RAM, copies of experts that are on a card included
+    uint64_t experts_file = 0;   ///< read from the mapped file
+    uint64_t trunk_host = 0;     ///< of the other weights, what no card holds; a lookup table is not among them
+};
+
 /// Every call makes the devices it uses current itself. A call that returns false leaves its reason in error().
 class Conversation {
 public:
@@ -56,6 +64,7 @@ public:
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
+    virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;
 };
 

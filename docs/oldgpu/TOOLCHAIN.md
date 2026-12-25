@@ -9,7 +9,7 @@ Tegel builds two release artifacts from one tree (DECISIONS.md D8/D9):
 
 **The canonical build/test toolchain is the Tegel dev container**: Ubuntu 24.04 (glibc 2.39),
 distro GCC/g++-13, CMake, Ninja, Python 3 + numpy, and CUDA 12.9/13. Do **not** use the
-host-extracted `/home/shogo/opt/gcc-13-local` compiler or host-patched CUDA headers for canonical
+host-extracted `$HOME/opt/gcc-13-local` compiler or host-patched CUDA headers for canonical
 builds; the container scripts never reference either. (Older host-path examples still visible in
 `docs/oldgpu/BUILD.md` are superseded by this document.)
 
@@ -43,7 +43,7 @@ Image built and verified on 2026-12-22 (branch `oldgpu/devcontainer`, base `afc2
 | CMake / Ninja | 3.28.3 / 1.11.1 |
 | Python | 3.12.3, numpy 1.26.4, pytest 7.4.4, venv, regex |
 | installed extras | `build-essential ca-certificates curl git pkg-config zstd` |
-| CUDA mounts | host `/home/shogo/opt/cuda-12.9` (9.4 GB) and `/home/shogo/opt/cuda-13.0` (7.1 GB) bind-mounted read-only at `/opt/cuda-12.9` and `/opt/cuda-13.0` |
+| CUDA mounts | host `$HOME/opt/cuda-12.9` (9.4 GB) and `$HOME/opt/cuda-13.0` (7.1 GB) bind-mounted read-only at `/opt/cuda-12.9` and `/opt/cuda-13.0` |
 | overlay roots | `/opt/tegel/toolkits/cuda-12.9-clean` (27 MB) and `cuda-13.0-clean` (30 MB) inside the container writable layer |
 
 No `docker builder prune` was run. The host Docker build cache was already ~24.3 GB before this work
@@ -55,12 +55,12 @@ Copying both toolkits into image layers would add 16.5 GB to a root filesystem w
 the toolkits stay as read-only host bind mounts. Both host toolkits have `crt/math_functions.h`
 patched for the host's Ubuntu 26.04 glibc 2.43 C23 declarations:
 
-- CUDA 12.9 `/home/shogo/opt/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h`
-  (`/home/shogo/opt/cuda-12.9/include` is a symlink to `targets/x86_64-linux/include`) has
+- CUDA 12.9 `$HOME/opt/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h`
+  (`$HOME/opt/cuda-12.9/include` is a symlink to `targets/x86_64-linux/include`) has
   `__THROW` added to `rsqrt`, `rsqrtf`, `sinpi`, `sinpif`, `cospi`, `cospif`; pristine backup is
   `math_functions.h.orig-inferrum` (sha256 `2f2189d1752d862e96122f985484c89e16bd03a485a01e1f114514f738a2ed4f`;
   patched file sha256 `f8f3363bbe32343ca3c2d974719e67884826db2ddc838783dd0c41c2b5f3cd8c`).
-- CUDA 13.0 `/home/shogo/opt/cuda-13.0/targets/x86_64-linux/include/crt/math_functions.h` has
+- CUDA 13.0 `$HOME/opt/cuda-13.0/targets/x86_64-linux/include/crt/math_functions.h` has
   `noexcept (true)` added to `rsqrt`, `rsqrtf`; pristine backup is `math_functions.h.orig-haru`
   (sha256 `decdc28efcfaf0aaf806abc96d7bba9cb84b37c6e83cb82cda59b6aa59916ff8`; patched file sha256
   `13256b220d400a5665cde8bc87c21b0188944390c6a945a7fffa2827254b305a`).
@@ -95,7 +95,7 @@ Run from the repo checkout (any checkout/worktree containing `.devcontainer/` an
 the script mounts its own repo root at `/workspaces/tegel`):
 
 ```sh
-cd /home/shogo/tegel          # or any Tegel worktree
+cd $HOME/tegel          # or any Tegel worktree
 tools/oldgpu/container.sh build-image
 tools/oldgpu/container.sh up
 tools/oldgpu/container.sh build legacy /tmp/tegel-build-legacy
@@ -114,15 +114,15 @@ touches `trusting_pascal` or other containers.
 ### 3.2 Equivalent raw Docker commands
 
 ```sh
-cd /home/shogo/tegel
+cd $HOME/tegel
 
 docker build -t tegel-devcontainer:ubuntu-24.04 -f .devcontainer/Dockerfile .devcontainer
 
 docker run -d --name tegel-devcontainer --hostname tegel-devcontainer \
   --user vscode \
   -v "$PWD:/workspaces/tegel" \
-  -v /home/shogo/opt/cuda-12.9:/opt/cuda-12.9:ro \
-  -v /home/shogo/opt/cuda-13.0:/opt/cuda-13.0:ro \
+  -v $HOME/opt/cuda-12.9:/opt/cuda-12.9:ro \
+  -v $HOME/opt/cuda-13.0:/opt/cuda-13.0:ro \
   -w /workspaces/tegel \
   tegel-devcontainer:ubuntu-24.04 sleep infinity
 
@@ -282,7 +282,7 @@ after `:8085` frees, or use the explicit `--device`/driver-lib mounts above.
 
 ## 6. Host-only notes (superseded)
 
-The previous no-sudo host bootstrap (`/home/shogo/opt/gcc-13-local` extracted from Ubuntu `.deb`s,
+The previous no-sudo host bootstrap (`$HOME/opt/gcc-13-local` extracted from Ubuntu `.deb`s,
 and `cmake/oldgpu.cmake`'s configure-time check for the host-patched CUDA `math_functions.h`) is no
 longer the canonical build path and is not used by `.devcontainer/` or `tools/oldgpu/`. The
 configure-time check in `cmake/oldgpu.cmake` remains as a guard for host builds on glibc >= 2.41;

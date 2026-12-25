@@ -1,4 +1,4 @@
-// src/models/mistral5/oldgpu/dense.hpp - the dense matrices of a pack, in the form it stores them, and their products.
+// src/oldgpu/dense.hpp - the dense matrices of a pack, in the form it stores them, and their products.
 #pragma once
 
 #include "basalt/prefill/moe_mmq.hpp"
@@ -9,7 +9,7 @@
 #include <memory>
 #include <string>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
 
 constexpr int kQ8 = 8, kBf16 = 30, kMxfp8 = 46;   ///< a tensor's type in the pack
 
@@ -51,4 +51,4 @@ private:
     std::unique_ptr<prefill::mmq::Context> int8_;
 };
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu

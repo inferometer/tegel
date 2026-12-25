@@ -371,11 +371,6 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
     for (int i = 0, c = t; c < width; ++i, c += kThreads) out[r * width + c] = s[i] * inv * norm[c];
 }
 
-__global__ void move_rows_kernel(const float* __restrict__ from, float* __restrict__ to, const int32_t* __restrict__ dst, int width) {
-    const size_t r = blockIdx.x, d = dst ? dst[r] : r;
-    for (int c = threadIdx.x; c < width; c += kThreads) to[d * width + c] = from[r * width + c];
-}
-
 int chunks_of(int64_t keys) { return static_cast<int>((keys + kChunk - 1) / kChunk); }
 
 }  // namespace
@@ -440,12 +435,6 @@ void latent_combine_split(const float* e, const float* host, const uint8_t* off,
     if (width > 4 * kThreads) throw std::runtime_error("mistral5 latent_combine: too wide");
     combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, width, norm, eps, out);
     check("latent_combine");
-}
-
-void move_rows(const float* from, float* to, const int32_t* dst, int rows, int width, void* stream) {
-    if (rows <= 0) return;
-    move_rows_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(from, to, dst, width);
-    check("move_rows");
 }
 
 }  // namespace basalt::models::mistral5::oldgpu
