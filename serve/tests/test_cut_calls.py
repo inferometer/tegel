@@ -258,6 +258,20 @@ class CutCalls(unittest.TestCase):
                     parser = of(stream)
                     self.assertEqual(outcome(read(parser, text, 5) + parser.finish())[0], [c], (stream, text))
 
+    def test_text_before_an_inkling_call_does_not_say_who_ended_the_reply(self):
+        """Prose or another call before it, in the reply's last text: the file that quotes an opening is written when the model
+        ended the reply, and is no call when the cap did."""
+        ls = '<invoke name="bash">\n<parameter name="command">ls</parameter>\n</invoke>'
+        file = {"path": "own.md", "content": "See\n" + ls[:ls.index("ls<")] + "\nend"}
+        write = '<invoke name="write">\n' + "".join(f'<parameter name="{k}">{v}</parameter>\n' for k, v in file.items()) + "</invoke>"
+        for before, first in (("", []), ("I will write it.\n\n", []), (ls + "\nThen the file.\n", [("bash", {"command": "ls"})])):
+            for capped, stream in itertools.product((False, True), repeat=2):
+                with self.subTest(before=before, capped=capped, stream=stream):
+                    calls = Inkling2Parser(tools=TOOLS, stream_tools=stream).xml
+                    done, parsed = outcome(calls.push(before + write, final=True, cut=capped))
+                    self.assertEqual(done, first + ([] if capped else [("write", file)]))
+                    self.assertEqual(parsed, done if stream else [])
+
 
 class CutReplies(unittest.TestCase):
     """max_tokens at every token of a reply, through the server: the client is told the reply was cut, and has no finished call but

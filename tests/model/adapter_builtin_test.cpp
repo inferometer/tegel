@@ -425,7 +425,7 @@ int main(int argc, char** argv) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
             if (arch == "mistral5" || arch == "qwen35" || arch == "museglimmer" || arch == "inkling2") {
-                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone" : "An old-GPU build keeps Qwen3.8-27B, Muse Glimmer 1.5, Inkling 2 Mini and Mistral 5 Nano in `fp16` alone";
+                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone" : "An old-GPU build keeps Qwen3.8-27B, Inkling 2 Mini, Muse Glimmer 1.5 and Mistral 5 Nano in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }

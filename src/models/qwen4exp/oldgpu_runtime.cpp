@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
@@ -254,8 +255,7 @@ public:
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
     /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
-    /// Not under --reproducible, whose policy cannot measure what a row costs here and would take every such window.
-    bool lookup_drafts() const { return o_.serve && o_.suffix_draft > 0 && !o_.reproducible; }
+    bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_); }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
@@ -1378,7 +1378,9 @@ bool OldGpuQwen4Runtime::validate_request() {
         return false;
     }
     if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty() && !lookup_drafts()) {
-        err_ = "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
+        err_ = o_.serve && o_.reproducible && o_.suffix_draft > 0
+                   ? "--spec needs a drafter: --mtp FILE (a server's lookup in the conversation is off under --reproducible)"
+                   : "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -4200,7 +4202,7 @@ bool OldGpuQwen4Runtime::load_mtp_head() {
     m.listed = m.head_ids.size();
     m.head_row.assign(static_cast<size_t>(n_vocab_), -1);
     const size_t row = static_cast<size_t>(source->second.row_bytes);
-    std::vector<uint8_t> rows(m.listed * row);
+    std::vector<uint8_t> rows(m.listed * row), made;
     for (size_t i = 0; i < m.listed; ++i) {
         const int32_t t = m.head_ids[i];
         if (t < 0 || t >= n_vocab_) {
@@ -4208,7 +4210,7 @@ bool OldGpuQwen4Runtime::load_mtp_head() {
             return false;
         }
         m.head_row[static_cast<size_t>(t)] = static_cast<int32_t>(i);
-        std::memcpy(rows.data() + i * row, source->second.data + static_cast<size_t>(t) * row, row);
+        std::memcpy(rows.data() + i * row, stored(source->second, t, 1, made), row);
     }
     m.d_head = alloc_dev_raw<uint8_t>(rows.size() + kContextRows * row + core::ExpertCache::kReadPast, "draft head");
     m.h_context = alloc_host<uint8_t>(kContextRows * row, "pinned draft head rows");
@@ -4226,7 +4228,8 @@ bool OldGpuQwen4Runtime::note_tokens(const int32_t* tokens, int n) {
     Mtp& m = *mtp_;
     if (m.head_ids.empty()) return true;
     const size_t row = static_cast<size_t>(m.head.row_bytes);
-    const uint8_t* source = meta_tensors_.at("output.weight").data;
+    const MetaTensor& source = meta_tensors_.at("output.weight");
+    std::vector<uint8_t> made;
     for (int i = 0; i < n; ++i) {
         const int32_t t = tokens[i];
         if (t < 0 || t >= n_vocab_ || m.head_row[static_cast<size_t>(t)] >= 0) continue;
@@ -4235,7 +4238,7 @@ bool OldGpuQwen4Runtime::note_tokens(const int32_t* tokens, int n) {
         else m.head_ids.push_back(t);
         m.head_ids[at] = t;
         m.head_row[static_cast<size_t>(t)] = static_cast<int32_t>(at);
-        std::memcpy(m.h_context + k * row, source + static_cast<size_t>(t) * row, row);
+        std::memcpy(m.h_context + k * row, stored(source, t, 1, made), row);
         if (!copy_h2d_async(m.d_head + at * row, m.h_context + k * row, row, "draft head row")) return false;
     }
     m.head.rows = static_cast<int64_t>(m.head_ids.size());

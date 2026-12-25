@@ -505,9 +505,9 @@ class _XmlCalls(frontend.CodeTracker):
                     content(self.buf[:i + len(op)])
                     self.buf = self.buf[i + len(op):]
                     continue
-                cut = len(self.buf[:i].rstrip())
-                content(self.buf[:cut])
-                self.buf, self.pend, self.wait_gt = self.buf[cut:], True, False
+                before = len(self.buf[:i].rstrip())
+                content(self.buf[:before])
+                self.buf, self.pend, self.wait_gt = self.buf[before:], True, False
             body = self.buf.lstrip()
             ws = len(self.buf) - len(body)
             r = parse_xml(body, self.tools, final, cut)

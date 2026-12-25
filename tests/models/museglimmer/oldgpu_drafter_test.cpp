@@ -1,6 +1,6 @@
 // tests/models/museglimmer/oldgpu_drafter_test.cpp - a small made-up drafter as its public files hold it: the matrices in Q4_K with
 // the convolutions and the selector in Q4_K, BF16 or Q8_0. Each is planned as it would be loaded, and its codebooks' rows
-// have the values of the plain decoders. No device.
+// have the values of the plain decoders. And the forms of a token embedding. No device.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "models/museglimmer/oldgpu/drafter.hpp"
@@ -90,6 +90,37 @@ void codebook(int type) {
     check(!c.open(m.pack, m.file.data(), "dflash.selector.pred", kVocab + 1, kRank, err), name + ": a codebook of another size is refused");
 }
 
+/// Rows of int8 with the scale 0.5 beside them are read, and refused before a request when the scale is not there.
+void embedding() {
+    constexpr int kInt8 = static_cast<int>(basalt::backend::QuantFormat::I8);
+    Pack p;
+    p.geo.n_embd = E, p.geo.n_vocab = kVocab;
+    std::vector<uint8_t> file(static_cast<size_t>(E * kVocab + 4));
+    for (size_t i = 0; i < file.size(); ++i) file[i] = static_cast<uint8_t>(i * 7);
+    const float scale = 0.5f;
+    std::memcpy(file.data() + E * kVocab, &scale, 4);
+    const auto add = [&](const std::string& name, int type, uint64_t offset, uint64_t bytes) {
+        TensorRef t;
+        t.name = name, t.type = type, t.offset = offset, t.bytes = bytes;
+        p.tensors[name] = t;
+    };
+    std::string err;
+    check(!oldgpu::embedding_known(p, file.data(), err), "a pack without an embedding is refused");
+    add("token_embd.weight", kInt8, 0, E * kVocab);
+    check(!oldgpu::embedding_known(p, file.data(), err) && err.find("token_embd.scale") != std::string::npos, "an embedding without its scale is refused: " + err);
+    add("token_embd.scale", kF32, E * kVocab, 4);
+    check(oldgpu::embedding_known(p, file.data(), err), "int8 rows with a scale: " + err);
+    const int32_t token = 5;
+    float got[E];
+    bool same = oldgpu::embedding_rows(p, file.data(), &token, 1, got, err);
+    for (int i = 0; i < E; ++i) same = same && got[i] == 0.5f * static_cast<float>(static_cast<int8_t>(file[static_cast<size_t>(token * E + i)]));
+    check(same, "a token's row has the codes times the scale: " + err);
+    add("token_embd.weight", kQ4_K, 0, row_bytes(kQ4_K, E) * kVocab);
+    check(!oldgpu::embedding_known(p, file.data(), err), "an embedding in Q4_K is refused");
+    add("token_embd.weight", kBf16, 0, 2 * E * kVocab - 2);
+    check(!oldgpu::embedding_known(p, file.data(), err), "a BF16 embedding of another size is refused");
+}
+
 }  // namespace
 
 int main() {
@@ -107,6 +138,7 @@ int main() {
     check(none - q4 - scratch == 2 * (1024 * 128 * 2 * 2), "the plan counts the rings twice, once for the server's copy");
     check(!planned(made(kQ4_K, 99), none, err) && err.find("selector") != std::string::npos, "an unknown type is refused by the tensor's name: " + err);
     for (const int type : {kQ4_K, kBf16, kQ8_0}) codebook(type);
+    embedding();
     std::printf("museglimmer oldgpu drafter: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
