@@ -158,6 +158,22 @@ void mamba() {
         const Result r = run(calls);
         expect(same(r.scan, whole.scan) && same(r.state, whole.state) && same(r.history, whole.history), std::string("mamba: the same bits in ") + name);
     }
+    // a decoded window of which a session keeps the first rows: the state before it comes back and those rows run again
+    for (const int kept : {1, 2, 4, 7}) {
+        const int before = 9, window = 8;
+        Dev<float> hist(history0), st(state0), hist0(history0.size()), st0(state0.size());
+        const auto pass = [&](int from, int n) {
+            mamba_inputs(dp.p + static_cast<size_t>(from) * width, w, s, hist.p, n, din.p, dsteps.p, nullptr);
+            mamba_scan(din.p, dsteps.p, w.d, s, st.p, n, dout.p, nullptr);
+        };
+        for (int r = 0; r < before; ++r) pass(r, 1);
+        cudaMemcpy(hist0.p, hist.p, hist.n * 4, cudaMemcpyDeviceToDevice), cudaMemcpy(st0.p, st.p, st.n * 4, cudaMemcpyDeviceToDevice);
+        pass(before, window);
+        cudaMemcpy(hist.p, hist0.p, hist.n * 4, cudaMemcpyDeviceToDevice), cudaMemcpy(st.p, st0.p, st.n * 4, cudaMemcpyDeviceToDevice);
+        pass(before, kept);
+        const Result one = run(std::vector<int>(static_cast<size_t>(before + kept), 1));
+        expect(same(st.host(), one.state) && same(hist.host(), one.history), "mamba: a window of 8 rows with " + std::to_string(kept) + " kept leaves the state of single rows");
+    }
     as_first_card("mamba: the gated norm", whole.gated);
     as_first_card("mamba: the state", whole.state);
 }

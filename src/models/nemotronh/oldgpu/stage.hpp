@@ -34,6 +34,7 @@ public:
         int first = 0, last = 0;           ///< layers [first, last)
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
+        int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         uint64_t keep_free = 0;
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
@@ -53,7 +54,10 @@ public:
     bool drain(std::string& err);
     /// The layers over `rows` rows from position pos0, moving the state past them.
     bool forward(int rows, int64_t pos0, Rows how, std::string& err);
-    /// The logits of row `row` of the last forward (the last stage).
+    /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
+    /// again by the rows that come.
+    bool keep(int kept, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage); a decoded window's rows share one read of the matrix.
     bool logits(int row, float* host, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
@@ -107,6 +111,8 @@ private:
     bool mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
+    /// Copies the recurrent state to `before_`, or back.
+    bool copy_state(bool back, std::string& err);
     /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
     bool moe(const Layer& l, int rows, Rows how, std::string& err);
 
@@ -129,6 +135,11 @@ private:
     float *scan_ = nullptr, *history_ = nullptr;
     uint16_t* kv_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    // a decoded window: the state before it and, by mixer, the window's rows of the projection its recurrence read (keep)
+    uint8_t* before_ = nullptr;
+    float* window_proj_ = nullptr;
+    int decoded_ = 0;                              ///< rows of the last forward, if it decoded them
+    int logit_rows_ = 0;                           ///< rows of the last forward whose logits logits_ holds
 
     // a chunk's rows (use_rows)
     uint8_t* own_rows_ = nullptr;                  ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
