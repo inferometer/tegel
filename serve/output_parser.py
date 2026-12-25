@@ -322,6 +322,7 @@ class OutputParser(CodeTracker):
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
+        self.call_gap = ""           # the newlines before the last call, taken out of the text
         self.lead = False
         # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write
         # before its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking
@@ -629,6 +630,8 @@ class OutputParser(CodeTracker):
 
     def _open_call(self, i: int) -> None:
         """Enter the call whose opening tag is at self.buf[i]."""
+        before = self.buf[:i]
+        self.call_gap = before[len(before.rstrip("\n")):] if self.trim_newlines else ""
         self.buf = self.buf[i + len(self.call_open):]
         self.state = "call"
         self._call_has_end = self.call_close in self._buf

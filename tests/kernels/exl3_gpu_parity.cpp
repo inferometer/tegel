@@ -19,6 +19,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "exl3_reference.hpp"
+#include "../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -980,6 +981,7 @@ int main(int argc, char** argv) {
     }
     int failures = reference_checks();
     failures += pair_reference_checks();
+    basalt::test::failed_checks(failures);
     failures += pair_clamped_gpu_check(s);
     failures += pair_v8_grouped_check(s);
     for (const int k2 : kRates) failures += gpu_parity(k2, k2, s);

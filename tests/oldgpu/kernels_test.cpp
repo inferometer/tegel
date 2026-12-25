@@ -154,9 +154,13 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
 
 /// Experts of two types, a card's against the CPU's.
 void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11) {
-    const auto cols = [](QuantFormat f, int narrow, int wide) { return backend::lowbit::block_elems(f) <= 64 ? narrow : wide; };
+    // blocks of 32: an odd number of them, so that every other row may begin half a word late
+    const auto cols = [](QuantFormat f, int odd, int narrow, int wide) {
+        const int block = backend::lowbit::block_elems(f);
+        return block <= 32 ? odd : block <= 64 ? narrow : wide;
+    };
     ExpertShape s;
-    s.n_in = cols(up, 576, 768), s.n_ff = cols(down, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
+    s.n_in = cols(up, 1120, 576, 768), s.n_ff = cols(down, 1056, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
     const auto matrix = [](QuantFormat f, int rows, int n) { return static_cast<size_t>(rows) * (n / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f); };
     ExpertLayer l;
     l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);

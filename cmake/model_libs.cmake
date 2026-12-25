@@ -48,7 +48,8 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu
+    src/models/qwen4exp/oldgpu_history.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -273,6 +274,14 @@ if(BUILD_TESTING)
     target_link_libraries(qwen4exp_oldgpu_expert_flights_test PRIVATE warnings ${_gpu_runtime_target})
     basalt_gpu_test(NAME qwen4exp_oldgpu_expert_flights_test COMMAND qwen4exp_oldgpu_expert_flights_test)
     set_tests_properties(qwen4exp_oldgpu_expert_flights_test PROPERTIES SKIP_RETURN_CODE 77)
+    # attention over a history in RAM against the same over pools on the card
+    add_executable(qwen4exp_oldgpu_history_test tests/models/qwen4exp/oldgpu_history_test.cpp)
+    target_include_directories(qwen4exp_oldgpu_history_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(qwen4exp_oldgpu_history_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
+    list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_history_test)
+    basalt_gpu_test(NAME qwen4exp_oldgpu_history_test COMMAND qwen4exp_oldgpu_history_test)
+    set_tests_properties(qwen4exp_oldgpu_history_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
@@ -382,7 +391,7 @@ if(BUILD_TESTING)
                  src/models/hy4flash/kernels/kernels_parity_experts.cpp)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels window_gemm mmq prefill_fp4 prefill_q8 kernels ggml_quants ${_gpu_runtime_target})
-  basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
+  basalt_gpu_test(MUST_RUN NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
   add_executable(hy4flash_context_policy_test src/models/hy4flash/context_policy_test.cpp)
   target_include_directories(hy4flash_context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME hy4flash_context_policy_test COMMAND hy4flash_context_policy_test)
@@ -471,7 +480,7 @@ if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   if(BUILD_TESTING)
     add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)
     target_link_libraries(inkling2_oldgpu_parity PRIVATE inkling2_oldgpu tegel_oldgpu)
-    basalt_gpu_test(NAME inkling2_oldgpu_parity COMMAND inkling2_oldgpu_parity)
+    basalt_gpu_test(MUST_RUN NAME inkling2_oldgpu_parity COMMAND inkling2_oldgpu_parity)
     set_tests_properties(inkling2_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
