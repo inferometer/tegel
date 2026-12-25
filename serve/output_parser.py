@@ -6,7 +6,7 @@ import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
                               ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, openings, parse_tool_call)
+                              _required, _tail, _text_kinds, _tool_properties, call_end, hold_back, openings, parse_tool_call)
 
 
 class JsonPrefix:
@@ -353,6 +353,7 @@ class OutputParser(CodeTracker):
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.smissing = set()        # the parameters its tool requires that have not come yet
         self.spname = ""
         self.svstart = 0
         self._call_parts = []
@@ -411,6 +412,7 @@ class OutputParser(CodeTracker):
                     return out
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
+                self.smissing = _required(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -434,6 +436,7 @@ class OutputParser(CodeTracker):
                     self.sfirst = False
                     self.sp += b + 1
                     self.spname = pname
+                    self.smissing.discard(pname)
                     after_hdr = stripped[b + 1:]
                     text, null = _text_kinds(self.sdeclared.get(pname))
                     if text and not null:
@@ -449,8 +452,8 @@ class OutputParser(CodeTracker):
                         self._param_wait_tags = False
                         self._param_tail = after_hdr[-(len(PARAM_END) - 1):]
                 elif stripped.startswith("</function>"):
-                    if not (closed or final and not self.capped):
-                        return out          # the cap may still cut the call: its JSON stays open until the call is closed
+                    if not (closed or final and not self.capped and not self.smissing):
+                        return out          # not closed: cut by the cap, or the end of a call that its value quotes
                     args("}")
                     self.sp += len("</function>")
                     self.ss = "done"

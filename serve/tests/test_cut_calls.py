@@ -88,12 +88,11 @@ def plain(text):
 
 
 def ends_at_last_close(call, text):
-    """Whether the call's last value runs from its tag up to the last close tag in `text`, and no call opens behind that. The
-    model's end of the reply stands for a missing </tool_call>."""
+    """Whether the call's last value runs from its tag up to the last close tag in `text`, and no call opens behind that."""
     end = text.rfind("\n</parameter>")
     key, value = list(call[1].items())[-1]
     return (end >= 0 and text[:end].endswith((f"<parameter={key}>\n{value}", f"<parameter={key}>{value}"))
-            and (CLOSE in text[end:] or re.search(r"</function>[\s</a-z_]*$", text)) and not re.search(OPEN + r"\s*<function=", text[end:]))
+            and CLOSE in text[end:] and not re.search(OPEN + r"\s*<function=", text[end:]))
 
 
 def replies(mark):
@@ -155,14 +154,29 @@ class CutCalls(unittest.TestCase):
                        (end >= len(mark(NOTE))) + (end == len(text)))
 
     def test_a_reply_that_lacks_only_the_last_close_tag(self):
-        """The end of a reply the model ended stands for the tag, also when the file quotes an opening."""
+        """The end of a reply the model ended stands for the tag; not when the file quotes an opening: the text is then also that
+        of a file cut off behind a quoted call."""
         for mark, of in self.parsers():
-            for c in (A, NOTE, DOCS, NOW):
+            for c, whole in ((A, 1), (NOTE, 1), (NOW, 1), (DOCS, 0)):
                 for before in ([], [B]):
                     text = mark("\n".join([call(*b) for b in before] + [call(*c, "")]))
                     self.check(of, text, before + [c], len(before))
                     parser = of(True)
-                    self.assertEqual(outcome(read(parser, text, 7) + parser.finish())[0], before + [c], text)
+                    self.assertEqual(outcome(read(parser, text, 7) + parser.finish())[0], before + [c] * whole, text)
+
+    def test_without_its_close_tag_a_call_needs_what_its_tool_requires(self):
+        tools = [{**t, "parameters": {**t["parameters"], "required": list(t["parameters"]["properties"])[:2 if t["name"] == "write" else 1]}}
+                 for t in TOOLS]
+        quoted = "See\n" + call(*B, "")            # the model ends the reply behind the call its file quotes
+        file = lambda *head: f"{OPEN}\n<function=write>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in head) + "<parameter=content>\n" + quoted
+        for of, mark in ((OutputParser, str), (Qwen4Parser, lambda text: MARK[OPEN] + text[len(OPEN):])):
+            for text, want in ((call("write", {"path": "p", "content": "x"}, ""), [("write", {"path": "p", "content": "x"})]),
+                               (call("write", {"content": "x"}, ""), []), (file(), []), (file(("path", "p")), [])):
+                for stream, size in itertools.product((False, True), (1, 7, 1000)):
+                    with self.subTest(of=of.__name__, stream=stream, size=size, text=text):
+                        parser = of(thinking=False, tools=tools, stream_tools=stream)
+                        done, parsed = outcome(read(parser, mark(text), size) + parser.finish())
+                        self.assertEqual((done, parsed), (want, want if stream else []))
 
     def test_a_call_cut_off_in_a_name_leaves_the_next_one(self):
         """The first call has no open value there, so the next one is read on its own; streamed, the first stays unfinished."""
@@ -257,6 +271,53 @@ class CutCalls(unittest.TestCase):
                 for stream in (False, True):
                     parser = of(stream)
                     self.assertEqual(outcome(read(parser, text, 5) + parser.finish())[0], [c], (stream, text))
+
+    def test_every_cut_of_a_call_with_a_parameter_behind_the_quoting_one(self):
+        """The reply may end in the next parameter's tag: what the first value quotes is never a call, whoever ended the reply. A whole
+        call before it goes out."""
+        def tagged(p, n, a):
+            return f'<{p}invoke name="{n}">' + "".join(f'<{p}parameter name="{k}">{v}</{p}parameter>\n' for k, v in a.items()) + f"</{p}invoke>"
+
+        xml = {"invoke": lambda n, a: tagged("", n, a),
+               "function_calls": lambda n, a: "<function_calls>\n" + tagged("", n, a) + "\n</function_calls>",
+               "tool_call": lambda n, a: "<tool_call><function_calls>" + tagged("", n, a) + "</function_calls></tool_call>",
+               "functions.": lambda n, a: f"<functions.{n}>" + tagged("", n, a)[len(f'<invoke name="{n}">'):-len("</invoke>")] + f"</functions.{n}>",
+               "json": lambda n, a: "<tool_call>" + json.dumps({"name": n, "arguments": a}) + "</tool_call>"}
+        inkling = lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream).xml
+        muse = lambda n, a: "<atem:function_calls>\n" + tagged("atem:", n, a) + "\n</atem:function_calls>"
+        forms = [(write, quote, inkling) for write, quote in itertools.product(xml.values(), repeat=2)]
+        forms += [(lambda n, a: written(f" to={n}{MESSAGE}{muse(n, a)}{EOT}"), muse, lambda stream: GlimmerParser(False, TOOLS, stream_tools=stream)),
+                  (call, call, lambda stream: OutputParser(thinking=False, tools=TOOLS, stream_tools=stream)),
+                  (lambda n, a: MARK[OPEN] + call(n, a)[len(OPEN):-len(OPEN) - 1] + MARK["</tool_call>"], call,
+                   lambda stream: Qwen4Parser(thinking=False, tools=TOOLS, stream_tools=stream)),
+                  (lambda n, a: _CALL + n + _ARGS + json.dumps(a), json_call,
+                   lambda stream: Mistral5Parser(thinking=False, tools=TOOLS, stream_tools=stream, marked=True))]
+        for write, quote, of in forms:
+            c = ("write", {"content": "How to call:\n" + quote(*B) + "\nThat is all.", "path": "own.md"})
+            for before in ([], [NOW]):
+                head = "".join(write(*b) for b in before)
+                text = head + write(*c)
+                for end, capped, stream in itertools.product(range(len(head) + 1, len(text) + 1), (True, False), (False, True)):
+                    parser = of(stream)
+                    if of is inkling:
+                        events = parser.push(text[:end]) + parser.push("", final=True, cut=capped)
+                    else:
+                        events = read(parser, text[:end], (1, 3, 7, 17)[end % 4]) + parser.finish(capped=capped)
+                    done, parsed = outcome(events)
+                    for calls in (done, parsed) if stream else (done,):
+                        self.assertEqual(calls[:len(before)], before, text[:end])
+                        rest = calls[len(before):]
+                        self.assertTrue(rest in ([], [c]) or not capped and [n for n, _ in rest] == ["write"], (capped, rest, text[:end]))
+
+    def test_a_file_that_quotes_two_calls_ending_inside_the_second(self):
+        """The model ends the reply there. The first quoted call's close may pass for the file's only where a whole call follows it."""
+        one = '<invoke name="bash"><parameter name="command">ls</parameter></invoke>'
+        head = '<invoke name="write"><parameter name="path">two.md</parameter><parameter name="content">See\n' + one + "\n"
+        real = '<invoke name="now"></invoke>\n'
+        for before, end, stream in itertools.product(("", real), range(len('<invoke name="bash">'), len(one)), (False, True)):
+            parser = Inkling2Parser(tools=TOOLS, stream_tools=stream).xml
+            events = parser.push(before + head + one[:end]) + parser.push("", final=True)
+            self.assertEqual(outcome(events), ([NOW] if before else [], [NOW] if before and stream else []), one[:end])
 
     def test_text_before_an_inkling_call_does_not_say_who_ended_the_reply(self):
         """Prose or another call before it, in the reply's last text: the file that quotes an opening is written when the model
