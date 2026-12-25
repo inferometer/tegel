@@ -26,6 +26,10 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- `tool_choice: "none"` keeps the tool declarations in the prompt, so the conversation's prefix stays reusable, and asks
+  the model at the end of the history to answer without them.
+- A call the model writes when the request declares no tools, or with `tool_choice: "none"`, comes back as text in the
+  answer or the thinking, not as `tool_calls`.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
