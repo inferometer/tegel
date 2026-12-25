@@ -24,10 +24,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#error "the MMQ kernels need int8 dot products: compute capability 6.1 or newer"
-#endif
+#include "basalt/kernels/dp4a.hpp"
 
 #define WARP_SIZE 32
 #define MATRIX_ROW_PADDING 512  // last row of quant. matrices is a multiple of this to avoid out-of-bounds memory accesses
@@ -73,7 +70,7 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 }
 
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
-    return __dp4a(a, b, c);
+    return DP4A(a, b, c);
 }
 
 // Programmatic dependent launch: a kernel waits for its predecessor, or signals that the next may start.
