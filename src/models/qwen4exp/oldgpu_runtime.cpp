@@ -78,6 +78,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -134,6 +135,16 @@ struct ExpertLayoutRow {
     uint64_t down_bytes = 0;
 };
 
+/// `f` on a thread of its own, or here where the system starts no more of them.
+template <class F>
+void on_thread(std::thread& t, const F& f) {
+    try {
+        t = std::thread(f);
+    } catch (const std::system_error&) {
+        f();
+    }
+}
+
 /// part(from, to, err) over [0, rows), a long chunk's rows spread over a few threads.
 template <class Part>
 bool in_parts(int rows, std::string& err, const Part& part) {
@@ -146,10 +157,11 @@ bool in_parts(int rows, std::string& err, const Part& part) {
         ok[static_cast<size_t>(p)] = part(static_cast<int>(int64_t{rows} * p / parts), static_cast<int>(int64_t{rows} * (p + 1) / parts),
                                           errs[static_cast<size_t>(p)]);
     };
-    std::vector<std::thread> others;
-    for (int p = 1; p < parts; ++p) others.emplace_back(run, p);
+    std::vector<std::thread> others(static_cast<size_t>(parts));
+    for (int p = 1; p < parts; ++p) on_thread(others[static_cast<size_t>(p)], [&run, p] { run(p); });
     run(0);
-    for (std::thread& t : others) t.join();
+    for (std::thread& t : others)
+        if (t.joinable()) t.join();
     for (int p = 0; p < parts; ++p)
         if (!ok[static_cast<size_t>(p)]) {
             err = errs[static_cast<size_t>(p)];
@@ -2475,7 +2487,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
         err_ = n.err_;
         return false;
     }
-    n.behind_ = std::thread([&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
+    on_thread(n.behind_, [&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
     return true;
 }
 
