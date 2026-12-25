@@ -765,10 +765,12 @@ enum class RowPost : uint8_t {
     ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
+    Copy,        ///< no weights: out[r] = x[r]
 };
 
 /// One matrix over the activations of `tokens` tokens; its weights are read once.  Token k reads x + token[k] * x_stride
-/// (SwiGlu: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// (SwiGlu and Copy: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// out may be page-locked host memory; the values are there once the stream has passed the launch.
 struct RowProduct {
     const void* data = nullptr;   ///< device weight rows
     backend::QuantFormat fmt = backend::QuantFormat::Unknown;

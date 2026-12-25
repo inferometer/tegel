@@ -2759,9 +2759,15 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     float* up = gate + rows * L.shared.n_ff;
     float* act = up + rows * L.shared.n_ff;
     float* shared_gate = d_hc_rs_;   // outlives the scratch: the residual write reads it
-    if (!row_products({product(L.router.weight, d_mixed_, d_router_logits_, rows)}, "router") ||
-        !copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(rows * N) * sizeof(float), "mixed D2H") ||
-        !copy_d2h_async(h_router_logits_, d_router_logits_, static_cast<size_t>(rows * gm_.n_expert) * sizeof(float), "router logits D2H") ||
+    const bool own = li == gm_.n_layers;   // the draft layer, whose experts are all on the card
+    // straight to the host: the scores, and the activations for the experts the CPU may run
+    backend_ext::RowProduct to_host[2] = {product(L.router.weight, d_mixed_, h_router_logits_, rows)};
+    to_host[1].post = backend_ext::RowPost::Copy;
+    to_host[1].rows = to_host[1].x_stride = to_host[1].out_stride = static_cast<int>(N);
+    to_host[1].tokens = rows;
+    to_host[1].x = d_mixed_;
+    to_host[1].out = h_mixed_;
+    if (!row_products(to_host, own ? 1 : 2, "router") ||
         !queued(cudaEventRecord(routed_ready_, stream_), "router event") ||
         !row_products({product(L.shared.gate, d_mixed_, gate, rows), product(L.shared.up, d_mixed_, up, rows),
                        product(L.shared.gate_vec, d_mixed_, shared_gate, rows)},
@@ -2774,7 +2780,6 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
         !mark(kStageRouter))
         return false;
 
-    const bool own = li == gm_.n_layers;   // the draft layer, whose experts are all on the card
     const ExpertLayoutRow& ex = own ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
     backend_ext::RowProduct in[kRowTokens * backend_ext::kRowSlots + 1], down[kRowTokens * backend_ext::kRowSlots + 1];
     int n = 0, n_card = 0;   // experts on the card, and their slots so far
