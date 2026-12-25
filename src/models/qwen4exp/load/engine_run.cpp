@@ -306,7 +306,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.kv_resident = o.kv_resident;
             popts.history_moves = shape_of(gm) != kFlashShape;
             oldgpu::HistoryPlace history;
-            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::ram_for_experts(o, gm, 0).experts, &history);
+            const oldgpu::RamRoom free_ram = oldgpu::ram_for_experts(o, gm, 0);   // not readable: enough, as the runtime takes it
+            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, free_ram.known ? free_ram.experts : UINT64_MAX, &history);
             popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);

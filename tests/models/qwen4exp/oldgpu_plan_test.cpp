@@ -735,6 +735,7 @@ void test_small_machines() {
     check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes - 1, &kept) == 0 && !kept.warn && contains(kept.note, "do not fit there beside it"), "and stays when they do not");
     check(history_in_ram(pack, {card(4 * kGiB)}, o, kv) == kv, "one that the card cannot hold goes there without them");
     check(history_in_ram(pack, {card(4 * kGiB)}, o, kv - 1, &kept) == 0 && kept.warn, "a K/V that fits nowhere is warned of");
+    check(history_in_ram(pack, {fast}, o, UINT64_MAX) == kv && history_in_ram(pack, {card(4 * kGiB)}, o, UINT64_MAX) == kv, "RAM that cannot be read counts as enough");
     PlanOptions given = o;
     given.kv_resident = 40960;
     check(history_in_ram(pack, {card(7 * kGiB)}, given, 0) == kv, "--kv-resident says so");
