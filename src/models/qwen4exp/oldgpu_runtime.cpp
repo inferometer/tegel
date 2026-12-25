@@ -28,6 +28,8 @@
 #include "models/qwen4exp/host_routing.hpp"
 #include "models/qwen4exp/host_rows.hpp"
 #include "model/host_sampler.hpp"
+#include "models/qwen4exp/oldgpu_history.hpp"
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/top_logits.hpp"
@@ -40,6 +42,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/copy_crew.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -240,11 +243,7 @@ public:
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     void set_history(const int32_t* tokens, int64_t n) override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override {
-        position_ = position;
-        forget_cells(position - 1);
-        forget_rows();
-    }
+    void restored(int64_t position) override;
     bool sets_aside() const override { return keeps_before_; }
     void aside() override { aside_next_ = true; }
     void aside_state(core::RunningState& s) const override { state_of(s, true); }
@@ -285,7 +284,7 @@ private:
         const float* qsa_iq_norm = nullptr;
         const float* qsa_ik_norm = nullptr;
         QsaIndexerBuffers qsa_ib;
-        QsaKvPools qsa_pools;
+        QsaKvPools qsa_on_card;     // the K/V, unless history_ has it
 
         // MoE / shared / router
         SharedExpertGatedPlan shared;
@@ -308,6 +307,7 @@ private:
     std::thread behind_;        // the chunk under way on this card, started by the card before it
     bool behind_ok_ = true;
     bool start();
+    void count_dense(std::vector<double>& layers, double& head) const;
     int64_t split_layer(uint64_t free_here, uint64_t free_there) const;
     bool run_stage(int rows, int64_t pos0, bool prompt);
     bool hand_over(int rows, int64_t pos0, bool prompt, bool aside);
@@ -447,6 +447,7 @@ private:
     int64_t piece_rows_ = 1;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
+    int64_t select_rows_ = 1;    // rows whose blocks are picked at a time
     int64_t kv_pages_ = 0;
     int n_qsa_ = 0;
     int n_gdn_ = 0;
@@ -621,7 +622,15 @@ private:
     std::vector<int32_t> history_tokens_;   // the conversation so far; the n-gram rows look back in it
     int64_t position_ = 0;
     int last_rows_ = 0;                     // rows of the last chunk, whose residuals d_R_ still holds
-    uint64_t kv_bytes_ = 0;
+    uint64_t kv_bytes_ = 0;                 // of it on the card
+    // A long context's K/V lies in RAM, and the card keeps the blocks attended to lately
+    static constexpr int64_t kHistoryCells = 20480;   // of a layer on the card, unless --kv-resident says more
+    History history_;
+    int64_t history_cells_ = 0;             // of a layer on the card; 0: all of the K/V
+    bool place_history(OldGpuQwen4Runtime* next);
+    bool history_card(int64_t kept, HistoryCard& c) const;
+    /// This card's K/V over `cells` cells of every layer.
+    uint64_t kv_bytes(int64_t cells) const;
     int generate();
 
     // ---- helpers -----------------------------------------------------------------------------------------------
@@ -679,7 +688,7 @@ private:
 
     bool run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt);
     bool run_layer(int li, int rows, bool prompt);
-    bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt);
+    bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt);
     bool append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows);
     bool run_moe_layer(LayerRuntime& L, int rows, bool prompt);
 
@@ -747,6 +756,8 @@ private:
 void OldGpuQwen4Runtime::cleanup() {
     uploads_.close();
     crew_.close();
+    if (stream_ != nullptr) (void) cudaStreamSynchronize(stream_);
+    history_.close();
     h_stream_buf_ = nullptr;
     if (prompt_products_) (void) ext_.prompt_products(device_, {});
     prompt_products_ = false;
@@ -869,6 +880,8 @@ void OldGpuQwen4Runtime::report_stages(const char* phase, int64_t tokens) {
     }
     basalt::log::info("basalt generate", "stage ms per token, %s (%lld tokens, synced):%s total %.3f", phase,
                       static_cast<long long>(tokens), line.c_str(), total / static_cast<double>(tokens));
+    if (history_.on())
+        basalt::log::info("basalt generate", "attention history, %s: %.1f blocks a token from RAM", phase, static_cast<double>(history_.fetched()) / static_cast<double>(tokens));
 }
 
 bool OldGpuQwen4Runtime::copy_h2d_async(void* dst, const void* src, size_t bytes, const char* what) {
@@ -1732,6 +1745,81 @@ bool OldGpuQwen4Runtime::setup_layers() {
     return true;
 }
 
+uint64_t OldGpuQwen4Runtime::kv_bytes(int64_t cells) const {
+    const int64_t layers = hi_ / gm_.qsa_interval - lo_ / gm_.qsa_interval;   // the last of every interval attends
+    return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, cells);
+}
+
+/// What weigh_history() needs of this card, before anything is loaded; false when its memory cannot be read.
+bool OldGpuQwen4Runtime::history_card(int64_t kept, HistoryCard& c) const {
+    constexpr double kBuffers = 1073741824.0;   // about what the chunks' buffers take
+    const core::OnDevice on(dev_index_);
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+    std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0);
+    double head = 0.0;
+    count_dense(dense, head);
+    c.room = static_cast<double>(free_b) - static_cast<double>(static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) - kBuffers;
+    if (hi_ == gm_.n_layers) c.room -= head;
+    for (int64_t l = lo_; l < hi_; ++l) {
+        c.room -= dense[static_cast<size_t>(l)];
+        c.experts += static_cast<double>(expert_place(l)) * static_cast<double>(gm_.n_expert);
+        c.used += static_cast<double>(expert_place(l)) * static_cast<double>(gm_.n_expert_used);
+    }
+    c.kv = static_cast<double>(kv_bytes(o_.max_context));
+    c.kept = static_cast<double>(kv_bytes(kept));
+    c.picked = static_cast<double>(kv_bytes(std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1)));
+    c.link = core::device_rates(dev_index_).link_bytes;
+    return true;
+}
+
+/// Decides for both cards where the K/V lies and takes the RAM for it, before the experts of either card take theirs.
+/// --kv-resident says it; without it a long context's goes to RAM where that is faster, and to VRAM when RAM is refused.
+bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
+    int64_t cells = std::max(o_.kv_resident, kHistoryCells);
+    cells = (cells + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize;
+    if (cells >= o_.max_context) return true;
+    std::vector<OldGpuQwen4Runtime*> cards;   // in the order they load; one may have no layer that attends
+    for (OldGpuQwen4Runtime* r : {next, this})
+        if (r != nullptr) cards.push_back(r);
+    if (o_.kv_resident <= 0) {
+        if (o_.max_context <= 2 * cells) return true;
+        std::vector<HistoryCard> weighed(cards.size());
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (!cards[i]->history_card(cells, weighed[i])) return true;
+        const HistoryChoice h = weigh_history(weighed);
+        const bool untested = shape_of(gm_) == kFlashShape;   // its output with the K/V in RAM is yet to be compared
+        const bool to_ram = h.ram() && !untested;
+        const auto tokens = static_cast<long long>(o_.max_context);
+        if (h.fits)
+            basalt::log::info("basalt generate", "K/V of %lld tokens to %s: in RAM it saves about %.1f ms a token and costs up to %.1f (--kv-resident sets it)", tokens,
+                              to_ram ? "RAM" : "VRAM", 1e3 * h.saved, 1e3 * h.spent);
+        else if (to_ram)
+            basalt::log::info("basalt generate", "K/V of %lld tokens to RAM: VRAM does not hold it", tokens);
+        else
+            basalt::log::warn("basalt generate", "VRAM may not hold the K/V of %lld tokens: --kv-resident %lld keeps it in RAM, untested for this model", tokens,
+                              static_cast<long long>(cells));
+        if (!to_ram) return true;
+    }
+    uint64_t ram = 0;
+    for (const OldGpuQwen4Runtime* r : cards) ram += r->kv_bytes(o_.max_context);
+    platform::HostMemory hm;
+    const uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) : UINT64_MAX;
+    std::string why;
+    if (ram > room) why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
+    for (size_t i = 0; i < cards.size() && why.empty(); ++i) {
+        const core::OnDevice on(cards[i]->dev_index_);
+        const uint64_t bytes = cards[i]->kv_bytes(o_.max_context);
+        if (bytes > 0 && !cards[i]->history_.take_ram(bytes, why)) break;
+        cards[i]->history_cells_ = bytes > 0 ? cells : 0;
+    }
+    if (why.empty()) return true;
+    for (OldGpuQwen4Runtime* r : cards) r->history_.close(), r->history_cells_ = 0;
+    if (o_.kv_resident > 0) return err_ = why + ": a lower --max-context or --kv int8 takes less", false;
+    basalt::log::warn("basalt generate", "%s: the K/V stays in VRAM", why.c_str());
+    return true;
+}
+
 bool OldGpuQwen4Runtime::allocate_layer_states() {
     const int64_t S = gm_.ssm_state_size;
     const int64_t HV = gm_.ssm_v_heads;
@@ -1773,6 +1861,20 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
     const size_t state_floats =
         static_cast<size_t>(tail_floats + idx_dim + pooled_floats) + 1;  // pooled... + block_pos (int32)
     const size_t state_bytes = state_floats * sizeof(float);
+    if (history_cells_ > 0) {
+        History::Shape h;
+        h.qsa = qsa_shape();
+        h.mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
+        h.cells = o_.max_context;
+        h.cap = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
+        h.places = history_cells_ / kQsaPageSize;
+        h.layers = n_qsa_;
+        if (!history_.open(h, d_page_table_, stream_, err_)) return false;
+        kv_bytes_ = history_.card_bytes();
+        basalt::log::info("basalt generate", "CUDA%d: attention history in RAM (%.2f GiB), %lld of %lld cells of %d layers on the card (%.2f GiB)",
+                          dev_index_, static_cast<double>(history_.ram_bytes()) / 1073741824.0, static_cast<long long>(history_cells_),
+                          static_cast<long long>(o_.max_context), n_qsa_, static_cast<double>(kv_bytes_) / 1073741824.0);
+    }
     for (LayerRuntime& L : layers_) {
         if (!L.is_qsa) continue;
         float* st = alloc_dev<float>(state_floats, "QSA indexer state");
@@ -1791,6 +1893,7 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
         L.qsa_ib.pooled_stride = idx_dim;
         L.qsa_ib.block_pos = reinterpret_cast<int32_t*>(p);
         L.qsa_ib.max_cells = o_.max_context;
+        if (history_.on()) continue;
 
         // paged KV pool for this layer
         const int64_t kv_heads = gm_.n_head_kv;
@@ -1809,12 +1912,12 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
                 err_ = std::string("cudaMemset QSA F16 KV pools failed: ") + cuda_text(cudaGetLastError());
                 return false;
             }
-            L.qsa_pools = QsaKvPools{};
-            L.qsa_pools.mode = QsaKvMode::F16;
-            L.qsa_pools.k_pool = pool;
+            L.qsa_on_card = QsaKvPools{};
+            L.qsa_on_card.mode = QsaKvMode::F16;
+            L.qsa_on_card.k_pool = pool;
             kv_bytes_ += pool_elems * 2 * sizeof(uint16_t);
-            L.qsa_pools.v_pool = pool + pool_elems;
-            L.qsa_pools.page_table = d_page_table_;
+            L.qsa_on_card.v_pool = pool + pool_elems;
+            L.qsa_on_card.page_table = d_page_table_;
         } else {
             const size_t code_bytes = pool_elems * 2;
             const size_t scale_bytes = scale_elems * 2 * sizeof(uint16_t);
@@ -1824,14 +1927,14 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
                 err_ = std::string("cudaMemset QSA INT8 KV pools failed: ") + cuda_text(cudaGetLastError());
                 return false;
             }
-            L.qsa_pools = QsaKvPools{};
-            L.qsa_pools.mode = QsaKvMode::INT8;
-            L.qsa_pools.k_q = reinterpret_cast<int8_t*>(raw);
+            L.qsa_on_card = QsaKvPools{};
+            L.qsa_on_card.mode = QsaKvMode::INT8;
+            L.qsa_on_card.k_q = reinterpret_cast<int8_t*>(raw);
             kv_bytes_ += code_bytes + scale_bytes;
-            L.qsa_pools.v_q = reinterpret_cast<int8_t*>(raw + pool_elems);
-            L.qsa_pools.k_scale = reinterpret_cast<uint16_t*>(raw + code_bytes);
-            L.qsa_pools.v_scale = L.qsa_pools.k_scale + scale_elems;
-            L.qsa_pools.page_table = d_page_table_;
+            L.qsa_on_card.v_q = reinterpret_cast<int8_t*>(raw + pool_elems);
+            L.qsa_on_card.k_scale = reinterpret_cast<uint16_t*>(raw + code_bytes);
+            L.qsa_on_card.v_scale = L.qsa_on_card.k_scale + scale_elems;
+            L.qsa_on_card.page_table = d_page_table_;
         }
     }
     if (!sync_stream("layer states memset")) return false;
@@ -2017,9 +2120,11 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     scratch = std::max(scratch, backend_ext::routed_experts_scratch_bytes(kItemsPerCall, gm_.n_ff));
     scratch = std::max<uint64_t>(scratch, kRowTokens * basalt::oldgpu::kTopScratch * sizeof(float));
     if (n_qsa_ > 0) {
-        scratch = std::max(scratch, backend_ext::qsa_select_scratch_bytes(piece_rows_, max_blocks_));
         for (const LayerRuntime& L : layers_)
             if (L.is_qsa) scratch = std::max(scratch, backend_ext::qsa_attn_scratch_bytes(piece_rows_, L.qsa_attn_plan.shape, cap_));
+        // in a long context the block scores of a whole piece would be the largest part
+        select_rows_ = std::clamp<int64_t>(static_cast<int64_t>(scratch / backend_ext::qsa_select_scratch_bytes(1, max_blocks_)), std::min<int64_t>(kCpuRows, piece_rows_), piece_rows_);
+        scratch = std::max(scratch, backend_ext::qsa_select_scratch_bytes(select_rows_, max_blocks_));
     }
     for (int64_t l = lo_; l < hi_; ++l)
         stream_blob_ = std::max(stream_blob_, expert_place(l));
@@ -2667,7 +2772,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
                      pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc))
             return false;
         if (L.is_qsa) {
-            if (!run_qsa_layer(L, r0, n, prompt)) return false;
+            if (!run_qsa_layer(L, r0, n, rows, prompt)) return false;
             if (!mark(kStageQsa)) return false;
         } else {
             backend_ext::GdnArgs ga;
@@ -2716,7 +2821,8 @@ bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const float* raw, int64_t
     return check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append");
 }
 
-bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt) {
+/// The attention of the `rows` rows from r0 on of a chunk that has `chunk` rows.
+bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt) {
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
     const int64_t n_head = gm_.n_head;
@@ -2764,36 +2870,42 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
     // indexer key append/pooling
     if (!append_index(L, idx_raw, r0, rows)) return false;
     // block selection
-    {
+    for (int64_t from = 0; from < rows; from += select_rows_) {
         backend_ext::QsaSelectArgs sa;
-        sa.q_idx = d_q_idx_;
+        sa.q_idx = d_q_idx_ + from * idx_heads * idim;
         sa.pooled = L.qsa_ib.pooled;
         sa.pooled_stride = L.qsa_ib.pooled_stride;
         sa.dead = L.qsa_ib.dead;
-        sa.steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
+        sa.steps = d_steps_ + (r0 + from) * backend_ext::kQsaStepCount;
         sa.scores = nullptr;
-        sa.ids = d_ids_;
+        sa.ids = d_ids_ + from * cap_;
         sa.cap = cap_;
         sa.max_blocks = max_blocks_;
-        sa.rows = rows;
+        sa.rows = static_cast<int>(std::min(select_rows_, rows - from));
         sa.scratch = scratch;
         sa.stream = stream;
         if (!check_result(ext_.qsa_select(device_, L.qsa_sel_plan, sa), "qsa select")) return false;
     }
-    // attention (append new K/V + selected-cell GQA + output gate)
-    {
+    // attention (append new K/V + selected-cell GQA + output gate), for the rows whose cells the card can hold together
+    for (int from = 0, to = rows; from < rows; from = to, to = rows) {
+        const int32_t* steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
         backend_ext::QsaAttnArgs aa;
-        aa.q = d_qcur_;
-        aa.q_full = d_q_full_;
-        aa.new_k = d_kcur_;
-        aa.new_v = d_vcur_;
-        aa.pools = L.qsa_pools;
-        aa.ids = d_ids_;
-        aa.steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
+        if (history_.on()) {
+            const int64_t cells = h_steps_[(r0 + rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepNKv];
+            if (!history_.fetch(L.qsa_slot, d_ids_, steps, cells, from, rows, chunk > piece_rows_, to, err_)) return false;
+            aa.history = history_.history(L.qsa_slot);
+        }
+        aa.q = d_qcur_ + from * n_head * hd;
+        aa.q_full = d_q_full_ + from * n_head * 2 * hd;
+        aa.new_k = d_kcur_ + from * n_kv * hd;
+        aa.new_v = d_vcur_ + from * n_kv * hd;
+        aa.pools = history_.on() ? history_.card(L.qsa_slot) : L.qsa_on_card;
+        aa.ids = d_ids_ + from * cap_;
+        aa.steps = steps + from * backend_ext::kQsaStepCount;
         aa.cap = cap_;
-        aa.attn = d_attn_;
-        aa.attn_gated = d_attn_gated_;
-        aa.rows = rows;
+        aa.attn = d_attn_ + from * n_head * hd;
+        aa.attn_gated = d_attn_gated_ + from * n_head * hd;
+        aa.rows = to - from;
         aa.scratch = scratch;
         aa.stream = stream;
         const backend::Result r = prompt ? ext_.qsa_prompt_attn(device_, L.qsa_attn_plan, aa)
@@ -2887,7 +2999,7 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     }
     if (!row_hc_read(d_R_, L.hc_attn, d_mixed_, d_hc_inject_, rows)) return false;
     if (L.is_qsa) {
-        if (!run_qsa_layer(L, 0, rows, prompt) || !mark(kStageQsa)) return false;
+        if (!run_qsa_layer(L, 0, rows, rows, prompt) || !mark(kStageQsa)) return false;
     } else {
         const GdnPlan& g = L.gdn;
         const int64_t V = gm_.ssm_value_dim, HV = gm_.ssm_v_heads, S = gm_.ssm_state_size;
@@ -4090,7 +4202,7 @@ std::vector<model::ConversationCells> OldGpuQwen4Runtime::cells(int64_t position
     const size_t rows = static_cast<size_t>(positions / gm_.idx_block + 1), heads = static_cast<size_t>(gm_.n_head_kv);
     for (const LayerRuntime& L : layers_) {
         if (!L.is_qsa) continue;
-        const QsaKvPools& pools = L.qsa_pools;
+        const QsaKvPools& pools = history_.on() ? history_.history(L.qsa_slot) : L.qsa_on_card;
         model::ConversationCells& c = all.emplace_back();
         c.device = dev_index_;
         c.shape.format = static_cast<int>(pools.mode);
@@ -4121,9 +4233,24 @@ std::vector<model::ConversationCells> OldGpuQwen4Runtime::cells(int64_t position
     return all;
 }
 
+void OldGpuQwen4Runtime::restored(int64_t position) {
+    position_ = position;
+    forget_cells(position - 1);
+    forget_rows();
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        const core::OnDevice on(r->dev_index_);
+        (void) r->history_.forget(err_);
+    }
+}
+
 bool OldGpuQwen4Runtime::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
     if (device != dev_index_) return next_ != nullptr && next_->copy_cells(device, to, from, bytes, to_host);
     const core::OnDevice on(dev_index_);
+    if (history_.in_ram(to_host ? from : to)) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+        std::memcpy(to, from, bytes);
+        return true;
+    }
     return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
            cudaStreamSynchronize(stream_) == cudaSuccess;
 }
@@ -4232,6 +4359,18 @@ bool OldGpuQwen4Runtime::start() {
     return parse_pack();
 }
 
+/// The bytes of every layer's weights beside its experts, and of the output's with the draft layer's.
+void OldGpuQwen4Runtime::count_dense(std::vector<double>& layers, double& head) const {
+    for (const auto& [name, row] : dense_rows_) {
+        const auto native = meta_tensors_.find(name);
+        const double bytes = static_cast<double>(row.dst_bytes > 0 ? row.dst_bytes : native != meta_tensors_.end() ? native->second.bytes : 0);
+        int layer = -1;
+        if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers) layers[static_cast<size_t>(layer)] += bytes;
+        else if (name.rfind("output", 0) == 0) head += bytes;
+    }
+    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes);
+}
+
 /// The first layer of the second card: gpu-share's part of the layers, or where the cards hold the same share of their
 /// experts, so neither is the one that waits for the host.
 int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there) const {
@@ -4243,21 +4382,11 @@ int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there)
     }
     std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0), experts(dense);
     double head = 0.0, head_here = 0.0;
-    const auto count = [&](const std::string& name, uint64_t bytes) {
-        int layer = -1;
-        if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers)
-            dense[static_cast<size_t>(layer)] += static_cast<double>(bytes);
-        else if (name.rfind("output", 0) == 0) head += static_cast<double>(bytes);
-    };
-    for (const auto& [name, row] : dense_rows_) {
-        const auto native = meta_tensors_.find(name);
-        count(name, row.dst_bytes > 0 ? row.dst_bytes : native != meta_tensors_.end() ? native->second.bytes : 0);
-    }
+    count_dense(dense, head);
     for (size_t l = 0; l < experts.size(); ++l)
         experts[l] = static_cast<double>(expert_layers_[l].blob_bytes) * static_cast<double>(gm_.n_expert);
     if (const auto w = meta_tensors_.find("output.weight"); w != meta_tensors_.end())
         head_here = static_cast<double>(head_rows_ * w->second.row_bytes);
-    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes);
     const auto share = [&](int64_t from, int64_t to, double room) {
         double want = 0.0;
         for (int64_t l = from; l < to; ++l) {
@@ -4304,7 +4433,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const int64_t head_rows = split_head(*next);
         hi_ = next->lo_ = split_layer(here, there);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
+        if (!place_history(next.get())) return fail(2, err_);
         if (!next->load_plans()) return fail(1, next->err_);
+    } else if (!place_history(nullptr)) {
+        return fail(2, err_);
     }
     if (!load_plans()) return fail(1, err_);
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
