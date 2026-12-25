@@ -42,7 +42,7 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | RTX 3070 with the RTX 2070 SUPER, layers split | the same | 2,048 | 2,519 | 87.8 | 214b5977c |
 | the same | the same | 16,000 | 4,482 | 83.6 | 214b5977c |
 
-K/V in FP16. Qwen4 and Nemotron on the RTX 3070 and RTX 2070 SUPER: context 17,000 where the row names no other, the pack made by the steps of the README; the GTX 1080 wrote 256 tokens; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
+K/V in FP16. Nemotron: context 17,000. Qwen4: context 17,000 where the row names no other, the pack made by the steps of the README; the GTX 1080 wrote 256 tokens; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
 Tesla P100 in one with 7.7, the RTX 2080 Ti in one with 34.5; the latter wrote a whole answer of 460 tokens and 600 tokens of a longer one. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM. Its prompts are the first after a start,
 which also loads code onto the cards, and single reads came out 17 to 24 % slower than the others: the RTX 3070 read at 441 and at
 553 tok/s.
