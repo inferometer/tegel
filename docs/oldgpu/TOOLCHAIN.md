@@ -53,7 +53,8 @@ and measured 24.66 GB after the image build; root filesystem free space stayed ~
 
 Copying both toolkits into image layers would add 16.5 GB to a root filesystem with ~14 GB free, so
 the toolkits stay as read-only host bind mounts. Both host toolkits have `crt/math_functions.h`
-patched for the host's Ubuntu 26.04 glibc 2.43 C23 declarations:
+patched for the host's Ubuntu 26.04 glibc 2.43 C23 declarations
+([the commands](#7-the-cuda-header-patch-for-glibc-241-or-newer)):
 
 - CUDA 12.9 `$HOME/opt/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h`
   (`$HOME/opt/cuda-12.9/include` is a symlink to `targets/x86_64-linux/include`) has
@@ -232,8 +233,8 @@ Run via `tools/oldgpu/container.sh verify` (container `tegel-devcontainer`, imag
 - Arch coverage: `check_arch_coverage.py` reports legacy ELF `sm_60,sm_61,sm_70,sm_72,sm_75,sm_80,sm_86`
   (`OK (legacy)`) and modern ELF `sm_75,sm_80,sm_86` (`OK (modern)`), no forbidden Ada/Blackwell
   archs and no PTX (real-only cubins).
-- Full `basalt` binary is not expected to link yet; that is tracked separately as C2 (kernel/TMA
-  porting), not a toolchain issue.
+- On that date the full `basalt` binary did not link yet. It does now, in both profiles:
+  [BUILD.md](BUILD.md#old-gpu-full-build-wave-3-agent-buildfix).
 
 ## 5. GPU passthrough in Docker: status and safe alternative
 
@@ -289,3 +290,37 @@ inside Ubuntu 24.04 it is satisfied without patching because the container's cle
 used and glibc 2.39 lacks the conflicting declarations. `tools/backend/check_arch_coverage.py`
 accepts `--cuobjdump` explicitly (or `CUOBJDUMP`); use the matching toolkit's `cuobjdump` as shown
 above.
+
+## 7. The CUDA header patch for glibc 2.41 or newer
+
+glibc 2.41 (Ubuntu 25.04) declares `sinpi` and `cospi`, and glibc 2.42 `rsqrt` too, all with `noexcept`. CUDA's
+own declarations of them conflict when they lack it: CUDA 12.9 lacks it on all three, CUDA 13.0 on `rsqrt` only.
+Ubuntu 24.04 needs no patch.
+
+The file is `targets/x86_64-linux/include/crt/math_functions.h` in the toolkit's folder. Put your toolkit's path in,
+and leave `sudo` out if the toolkit is yours. For CUDA 12.9:
+
+```sh
+sudo sed -i.orig -E 's/^(extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ +(double|float) +(rsqrt|sinpi|cospi)f?\((double|float) x\));/\1 __THROW;/' \
+    /usr/local/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h
+```
+
+For CUDA 13.0:
+
+```sh
+sudo sed -i.orig -E 's/^(extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ +(double|float) +rsqrtf?\((double|float) x\));/\1 noexcept (true);/' \
+    /usr/local/cuda-13.0/targets/x86_64-linux/include/crt/math_functions.h
+```
+
+A declaration before and after, in CUDA 12.9:
+
+```
+extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ float                  rsqrtf(float x);
+extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ float                  rsqrtf(float x) __THROW;
+```
+
+Run the command once. It keeps the header as it was in `math_functions.h.orig`, and a second run would overwrite that
+copy. `diff math_functions.h.orig math_functions.h` then shows six changed lines for 12.9 and two for 13.0. Checked
+with CUDA 12.9.86 and 13.0.88: the result is the patched header of section 2, byte for byte.
+
+With CUDA 12.9 the configure stops with a message when the patch is missing. With CUDA 13.0 it does not check.

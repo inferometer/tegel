@@ -31,14 +31,19 @@ def engine_names():
 
 def upstream_part(text):
     """`text` without what only a build for older cards compiles: the metadata describes the Blackwell build."""
-    return re.sub(r"^#if defined\(BASALT_TEGEL_OLDGPU\)\n(?:(?!#if|#else|#endif).*\n)*(?=#else|#endif)", "", text, flags=re.M)
+    text = re.sub(r"^#if defined\(BASALT_TEGEL_OLDGPU\)\n(?:(?!#if|#else|#endif).*\n)*(?=#else|#endif)", "", text, flags=re.M)
+    # own(): the model runs on the older cards' runtime
+    return re.sub(r"\bown\(\) \? .*? : ", "", re.sub(r"^ *if \(own\(\)\) return .*;\n", "", text, flags=re.M))
 
 
 def adapters():
     """architecture id -> (path, text) of its adapter.cpp (an adapter names its ids in `arch()`)."""
     found = {}
     for path in sorted((ROOT / "src/models").glob("*/adapter.cpp")):
-        text = upstream_part(path.read_text(encoding="utf-8"))
+        whole = path.read_text(encoding="utf-8")
+        text = upstream_part(whole)
+        if "NoRuntime" in text:  # only the older cards' runtime loads this model
+            text = whole
         line = re.search(r"const char\* arch\(\) const override \{([^}]*)\}", text)
         assert line, path
         names = re.findall(r'"([^"]+)"', line.group(1))
@@ -75,7 +80,7 @@ def source_max_gpus(arch):
     """The most cards any gpu-mode takes: the adapter's gpu_modes() (peer, split, tensor), one for a model with no mode, and
     one for a model whose loader refuses a second card."""
     path, text = adapters()[arch]
-    modes = re.search(r"gpu_modes\(\) const override \{ return \{([^}]*)\};", text)
+    modes = re.search(r"gpu_modes\(\) const override \{ return (?:program::GpuModes)?\{([^}]*)\};", text)
     assert modes, path
     counts = [evaluate(part, path.parent) for part in modes.group(1).split(",")[:3]]
     for source in path.parent.glob("*.cpp"):
@@ -87,7 +92,7 @@ def source_max_gpus(arch):
 def source_kv(arch):
     """The --kv values the adapter takes, in the order it lists them (the default first); none for a model with no --kv."""
     path, text = adapters()[arch]
-    formats = re.search(r"kv_formats\(\) const override \{ return ([^;]*);", text)
+    formats = re.search(r"kv_formats\(\) const override \{\s*return ([^;]*);", text)
     if formats is None:
         return []
     body = formats.group(1)
