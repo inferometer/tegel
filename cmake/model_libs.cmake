@@ -30,7 +30,8 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu
+    src/oldgpu/top_logits.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -46,6 +47,8 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/backend_ext.cpp src/models/qwen4exp/oldgpu_plan.cpp
   src/models/qwen4exp/oldgpu_runtime.cpp
   src/models/qwen4exp/oldgpu_session.cpp
+  src/models/qwen4exp/host_routing.cpp
+  src/models/qwen4exp/host_rows.cpp
   # TEGEL-END
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
@@ -215,6 +218,16 @@ if(BUILD_TESTING)
   endif()
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_plan_test)
   basalt_cpu_test(NAME qwen4exp_oldgpu_plan_test COMMAND qwen4exp_oldgpu_plan_test)
+  # the host's routing against its definition (host only)
+  add_executable(qwen4exp_host_routing_test tests/models/qwen4exp/host_routing_test.cpp src/models/qwen4exp/host_routing.cpp)
+  target_include_directories(qwen4exp_host_routing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_host_routing_test PRIVATE model warnings)
+  basalt_cpu_test(NAME qwen4exp_host_routing_test COMMAND qwen4exp_host_routing_test)
+  # rows of the embedding and n-gram tables decoded whole against element by element (host only)
+  add_executable(qwen4exp_host_rows_test tests/models/qwen4exp/host_rows_test.cpp src/models/qwen4exp/host_rows.cpp)
+  target_include_directories(qwen4exp_host_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_host_rows_test PRIVATE basalt_backend_common warnings)
+  basalt_cpu_test(NAME qwen4exp_host_rows_test COMMAND qwen4exp_host_rows_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp
@@ -238,6 +251,12 @@ if(BUILD_TESTING)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_gpu_test)
     basalt_gpu_test(NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
     set_tests_properties(qwen4exp_backend_ext_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # the lists of the highest logits, and the host sampler's picks from them, against the whole rows (exit 77 without a card)
+    add_executable(oldgpu_top_logits_test tests/oldgpu/top_logits_test.cpp)
+    target_include_directories(oldgpu_top_logits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
+    basalt_gpu_test(NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
+    set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
@@ -389,6 +408,10 @@ if(BUILD_TESTING)
   target_include_directories(gemma4_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_parity PRIVATE vision_cuda)
 endif()
+endif()
+
+if(BASALT_TEGEL_OLDGPU)
+  include(src/oldgpu/oldgpu.cmake)
 endif()
 
 if(BASALT_MODEL_ERNIE55)

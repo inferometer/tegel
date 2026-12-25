@@ -498,13 +498,13 @@ void test_shared() {
 
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
 /// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
-void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt) {
+void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt, bool fp32 = false) {
     const int64_t PS = 256, pages = 9, cap = 2051;
     const int widths[] = {3, 256, 257, 1500, 2051};
     ext::cuda::prompt_arithmetic(prompt);
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
-        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows);
+        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows) + (fp32 ? " FP32" : "");
         const size_t n = static_cast<size_t>(pages * KV * PS * D);
         std::vector<int32_t> table(static_cast<size_t>(pages));
         for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 4 + 1) % pages);
@@ -542,6 +542,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt)
         plan.shape.head_dim = D;
         plan.shape.page_size = PS;
         plan.kv_mode = mode;
+        plan.fp32 = fp32;
         std::vector<float> want(nq), want_g(nq);
         ext::QsaAttnArgs h;
         h.q = q.data();
@@ -1386,7 +1387,7 @@ void test_row_moe() {
 
         products({product(*g, x, sg, T), product(*u, x, su, T), product(*gv, x, go, T)});
         float* host = nullptr;   // the gates and the activations, written by the card
-        if (cudaMallocHost(&host, static_cast<size_t>(T * (N + 1)) * sizeof(float)) != cudaSuccess) std::abort();
+        if (cudaMallocHost(&host, static_cast<size_t>(T * (N + hc)) * sizeof(float)) != cudaSuccess) std::abort();
         ext::RowProduct copy;
         copy.post = ext::RowPost::Copy, copy.rows = copy.x_stride = copy.out_stride = N, copy.x = x, copy.out = host + T, copy.tokens = T;
         products({product(*gv, x, host, T), copy});
@@ -1394,6 +1395,25 @@ void test_row_moe() {
         std::vector<float> want = fetch(go, static_cast<size_t>(T)), all = fetch(x, static_cast<size_t>(T * N));
         want.insert(want.end(), all.begin(), all.end());
         bits("row products to the host" + tokens_name(T), std::vector<float>(host, host + T * (N + 1)), want);
+        // and back: rows spread over the streams, and indices
+        std::vector<int32_t> index(static_cast<size_t>(T * hc));
+        for (int32_t& i : index) i = static_cast<int32_t>(rng());
+        std::memcpy(host, index.data(), index.size() * sizeof(float));
+        std::copy(all.begin(), all.end(), host + T * hc);
+        float *spread = rows(hc * N), *indices = rows(hc);
+        std::vector<ext::RowProduct> copies;
+        for (int c = 0; c < hc; ++c) {
+            copy.x = host + T * hc, copy.out = spread + c * N, copy.out_stride = hc * N;
+            copies.push_back(copy);
+        }
+        copy.x = host, copy.out = indices, copy.rows = T * hc, copy.tokens = 1;
+        copies.push_back(copy);
+        products(copies);
+        const std::vector<float> got = fetch(spread, static_cast<size_t>(T * hc * N)), got_index = fetch(indices, index.size());
+        bool same = std::memcmp(got_index.data(), index.data(), index.size() * sizeof(float)) == 0;
+        for (int t = 0; t < T; ++t)
+            for (int c = 0; c < hc; ++c) same = same && std::equal(all.begin() + t * N, all.begin() + (t + 1) * N, got.begin() + (t * hc + c) * N);
+        check(same, "row products from the host" + tokens_name(T));
         cudaFreeHost(host);
         // a router's 256 rows, read once the event after them has passed, with another launch behind it
         const auto router = mat(QuantFormat::BF16, 256, N);
@@ -1524,6 +1544,7 @@ int main(int argc, char** argv) {
     test_qsa_attention(16, 2, 256, 75, true);
     test_qsa_attention(24, 2, 256, 129, true);
     test_qsa_attention(24, 2, 256, 3, true);
+    test_qsa_attention(16, 2, 256, 75, true, true);
     test_qsa_select();
     test_prompt_products();
     test_row_products();

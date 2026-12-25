@@ -4,8 +4,11 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/conversation_stream.hpp"
 #include "basalt/model/adapter.hpp"
+#include "model/host_sampler.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +16,19 @@
 #include <vector>
 
 namespace basalt::model {
+
+/// One layer's cells below a position: `shape` as a parked copy records them, with empty buffers, and where each buffer's
+/// bytes lie on `device` (keys, values, their scales, the indexer's pooled rows).  A smaller position's bytes are the front
+/// of a larger one's.
+struct ConversationCells {
+    struct Part {
+        uint8_t* at = nullptr;
+        size_t bytes = 0;
+    };
+    core::ConversationKv shape;
+    std::array<Part, 5> parts;
+    int device = -1;
+};
 
 /// Where a loaded model's weights are, in bytes of its file.
 struct WeightPlaces {
@@ -31,7 +47,7 @@ public:
     virtual int64_t position() const = 0;
     /// Back to position 0 with empty state.
     virtual bool reset() = 0;
-    /// The most tokens one feed() takes.
+    /// The tokens one feed() takes of a long prompt.
     virtual int feed_rows() const = 0;
     /// How many of the `left` prompt tokens still to read the next feed() takes.
     virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }
@@ -47,6 +63,8 @@ public:
     /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without
     /// the logits on the host; -1 where it does not.
     virtual bool likeliest(int row, int32_t& token) { (void) row; token = -1; return true; }
+    /// The same for its `n` likeliest tokens, or more of them; an empty list where it does not find them.
+    virtual bool shortlist(int row, int n, ShortList& out) { (void) row; (void) n; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
@@ -66,12 +84,33 @@ public:
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
+    /// Whether feed() can leave a copy of the recurrent state behind, so that a checkpoint inside a prompt need not settle():
+    /// aside() asks for it at the end of the next one, and aside_state() gives it from the feed() after that on, until the
+    /// next copy.
+    virtual bool sets_aside() const { return false; }
+    virtual void aside() {}
+    virtual void aside_state(core::RunningState& s) const { (void) s; }
+    /// The layers' cells below `positions`; none for a runtime whose conversations cannot be parked.
+    virtual std::vector<ConversationCells> cells(int64_t positions) const { (void) positions; return {}; }
+    /// The positions behind one pooled row of cells().
+    virtual int64_t pooled_cells() const { return 1; }
+    /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have
+    /// landed when it returns. Several threads may call it at once.
+    virtual bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+        (void) device; (void) to; (void) from; (void) bytes; (void) to_host;
+        return false;
+    }
+    /// ModelSession::weights_in_file().
+    virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
     virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;
 };
+
+/// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.
+bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
 
 /// A session over `c`, which outlives it. `kv`: the KV format's name for the start line.
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv);

@@ -43,6 +43,13 @@
 #define BASALT_FORCEINLINE __attribute__((always_inline)) inline
 #endif
 
+// Builds a function, with what it calls, a second time for AVX2, which the program takes where the processor has it.
+#if defined(BASALT_ARCH_X86) && defined(__GNUC__) && !defined(__clang__)
+#define BASALT_ALSO_AVX2 __attribute__((target_clones("avx2", "default"), flatten))
+#else
+#define BASALT_ALSO_AVX2
+#endif
+
 namespace basalt::platform {
 
 /// Which architecture this build targets. Shared code calls an x86 kernel only inside `if constexpr (kX86)` (or from a

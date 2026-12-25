@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -163,12 +164,18 @@ public:
             gen_.fetch_add(1);
         }
         cv_.notify_all();
-        if (beside != nullptr) (*beside)();
+        std::exception_ptr thrown;   // the workers still use this frame
+        try {
+            if (beside != nullptr) (*beside)();
+        } catch (...) {
+            thrown = std::current_exception();
+        }
         const auto done = [this] { return pending_.load() == 0; };
         if (!spin_until(done)) {
             std::unique_lock<std::mutex> lk(mu_);
             done_cv_.wait(lk, done);
         }
+        if (thrown) std::rethrow_exception(thrown);
     }
 
 private:

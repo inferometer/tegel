@@ -66,7 +66,7 @@ struct CpuExpertArgs {
     int n_threads = 0;                ///< 0: backend default worker count
     int expert_start = 0;             ///< optional expert range subset computed by this call
     int expert_count = 0;
-    const std::function<void()>* beside = nullptr;   ///< what the caller does while the workers compute; runs once
+    const std::function<void()>* beside = nullptr;   ///< what the caller does while the workers compute; runs once unless the arguments are refused
     Stream stream;
 };
 
