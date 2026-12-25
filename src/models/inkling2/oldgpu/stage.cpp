@@ -398,7 +398,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
 
 bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
-    const bool off_card = s_.helper >= 0 || rows <= kFewRows;   // a longer chunk's experts all run on the card
+    const bool off_card = s_.helper >= 0 || !cores;   // a long read's experts all run on the card
     for (int r = 0; r < rows; r += kPiece) {
         const int m = std::min(kPiece, rows - r);
         const size_t at = static_cast<size_t>(r) * E;
