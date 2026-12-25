@@ -257,6 +257,11 @@ if(BUILD_TESTING)
     target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
     basalt_gpu_test(NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
     set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_executable(qwen4exp_oldgpu_expert_flights_test tests/models/qwen4exp/oldgpu_expert_flights_test.cpp)
+    target_include_directories(qwen4exp_oldgpu_expert_flights_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(qwen4exp_oldgpu_expert_flights_test PRIVATE warnings ${_gpu_runtime_target})
+    basalt_gpu_test(NAME qwen4exp_oldgpu_expert_flights_test COMMAND qwen4exp_oldgpu_expert_flights_test)
+    set_tests_properties(qwen4exp_oldgpu_expert_flights_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
