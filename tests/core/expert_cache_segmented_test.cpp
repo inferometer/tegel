@@ -4,6 +4,7 @@
 // Needs a CUDA device with virtual memory management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/pooled_kv.hpp"
 
 #include <cuda_runtime.h>
 
@@ -122,6 +123,22 @@ int main() {
         if (c.device_slot((int32_t) c.slots()) != nullptr) return fail("live bound after the tail shrink");
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
+        // the tail's pages back a session's cells and come back, the driver sees none of it
+        basalt::core::SharedKvPool kv;
+        kv.pool.set_budget(UINT64_MAX);
+        basalt::core::ElasticArray cells;
+        if (!kv.open_reservoir(err) || !cells.open(8ull << 20, err)) return fail("cells", err);
+        const size_t before = free_vram();
+        const int64_t half = c.full_bytes() - (8ll << 20);
+        if (!c.shrink(half, err, &kv.reservoir) || kv.reservoir.free_bytes() != 8ull << 20 || free_vram() != before) return fail("lend the tail", err);
+        if (!cells.ensure(8ull << 20, 0, err, nullptr, &kv.reservoir) || kv.reservoir.free_pages() != 0 || free_vram() != before) return fail("cells in the tail", err);
+        if (cudaMemset(cells.data(), 0x5a, 8u << 20) != cudaSuccess || !check(c, half / kBlob, kBlob)) return fail("cells beside slots");
+        std::string none;
+        if (c.grow(c.full_bytes(), none, &kv.reservoir) || c.mapped_bytes() != half) return fail("pages in use are not taken");
+        cells.trim(0, &kv.reservoir);
+        if (!c.grow(c.full_bytes(), err, &kv.reservoir) || c.slots() != kSlots || c.device_slot(0) != first || free_vram() != before) return fail("the tail back", err);
+        if (!check(c, half / kBlob, kBlob) || !fill(c, 0, kSlots, kBlob) || !check(c, kSlots, kBlob)) return fail("slots after the loan");
+        if (c.shrink(0, none, &kv.reservoir)) return fail("the head is not lent");
     }
     // admission stops at the live count, not the full count: after a shrink the tail is a miss until a grow
     {

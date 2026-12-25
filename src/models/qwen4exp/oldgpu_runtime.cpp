@@ -110,7 +110,6 @@ const char* cuda_text(cudaError_t e) {
 constexpr int64_t kQsaPageSize = 4;
 constexpr int64_t kCellsStep = 2048;            ///< the K/V grows by whole steps: a layer's keys of one take one allocation granule
 constexpr int64_t kCellsPast = 64;              ///< backed past the last position: the open index block and what a launch reads beyond
-constexpr uint64_t kSpareTail = 256ull << 20;   ///< of the experts' places, for the K/V when another program took VRAM it had given back
 
 // --decode-timing: wall time per stage.  Each mark waits for the stream, so the total is slower than an untimed run.
 enum Stage : int { kStagePle, kStageHc, kStageGdn, kStageQsa, kStageRouter, kStageShared, kStageExperts, kStageHead, kStageHost, kStageDraft, kStageCount };
@@ -506,9 +505,10 @@ private:
     bool ready_buffers(int rows, int64_t pos0);
     bool end_loan();
 
-    // The K/V, int8 scales and pooled index keys, backed as the conversation grows: the tier's last places give the room.
-    core::PooledKv kv_;
+    // The K/V, int8 scales and pooled index keys, backed as the conversation grows: the tier's last places give their pages,
+    // which never go back to the driver, so no other program can take them.
     core::SharedKvPool kv_pool_;
+    core::PooledKv kv_;
     int64_t kv_cells_ = 0;   // positions kv_ backs at the full context
     int64_t read_to_ = 0;    // where the prompt being read ends, 0 for generated tokens
     int64_t places_ = 0;     // the tier's places that the K/V has not taken
@@ -1960,7 +1960,9 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
     if (!kv_.empty()) {
         kv_pool_.pool.set_budget(UINT64_MAX);
         kv_cells_ = o_.max_context + kCellsPast;
+        std::string none;
         bool refused = false;
+        (void) kv_pool_.open_reservoir(none);   // without virtual memory the arrays are whole from the start
         if (!kv_.back(history_.on() ? kv_cells_ : std::min(kCellsStep, kv_cells_), kv_pool_, stream_, refused, err_)) return false;
     }
     if (!sync_stream("layer states memset")) return false;
@@ -2032,38 +2034,22 @@ bool OldGpuQwen4Runtime::end_loan() {
 /// where the conversation before was far longer.
 bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
     const int64_t want = std::min((positions + kCellsPast + kCellsStep - 1) / kCellsStep * kCellsStep, kv_cells_);
-    const bool less = give_back && kv_.backed() - want >= 2 * kCellsStep;
+    const bool less = give_back && tier_.segmented() && kv_.backed() - want >= 2 * kCellsStep;
     if (want <= kv_.backed() && !less) return true;
     if (!end_loan() || !drain() || (tier_.valid() && !uploads_.collect(true, err_))) return false;
+    core::KvReservoir& pages = kv_pool_.reservoir;
     if (less) {
-        const uint64_t before = kv_.backing();
         kv_.trim(want, kv_pool_);
-        if (!tier_.segmented()) return true;
-        const int64_t from = tier_.mapped_bytes();
-        std::string taken;   // another program may have the room by now: the tier then stays smaller
-        (void) tier_.grow(from + static_cast<int64_t>(before - kv_.backing()), taken);
-        // cleared, because a kernel's last loads read past an expert
-        const int64_t bytes = tier_.mapped_bytes() - from;
-        if (bytes > 0 && cudaMemsetAsync(tier_.device_slot(0) + from, 0, static_cast<size_t>(bytes), stream_) != cudaSuccess) {
-            err_ = std::string("clearing the experts' places failed: ") + cuda_text(cudaGetLastError());
-            return false;
-        }
-        places_ = places_in(tier_.mapped_bytes());
-        heat_.reclaim(0, places_);
-        return true;
-    }
-    for (;;) {   // again where another program took what the experts gave
-        const int64_t mapped = tier_.segmented() ? tier_.mapped_bytes() : 0;
-        if (mapped > 0) {
-            heat_.lend(places_in(mapped - static_cast<int64_t>(kv_.growth(want))));
-            if (!tier_.shrink(std::max<int64_t>(mapped - static_cast<int64_t>(kv_.growth(want)), 1), err_)) return false;
-            places_ = places_in(tier_.mapped_bytes());
-            heat_.reclaim(0, places_);
-        }
+        if (!tier_.grow(tier_.mapped_bytes() + static_cast<int64_t>(pages.free_bytes()), err_, &pages)) return false;   // an expert brings its zero tail
+    } else {
+        const int64_t keep = tier_.mapped_bytes() - static_cast<int64_t>(kv_.growth(want));
+        heat_.lend(places_in(keep));
         bool refused = false;
-        if (kv_.back(want, kv_pool_, stream_, refused, err_)) return true;
-        if (!tier_.segmented() || tier_.mapped_bytes() == mapped) return false;
+        if (!tier_.shrink(keep, err_, &pages) || !kv_.back(want, kv_pool_, stream_, refused, err_)) return false;
     }
+    places_ = places_in(tier_.mapped_bytes());
+    heat_.reclaim(0, places_);
+    return true;
 }
 
 /// Buffers for a chunk of `rows` rows from `pos0` on, and the K/V it writes.
@@ -2349,30 +2335,39 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
             for (int64_t l = 0; l < gm_.n_layers; ++l) ranked.emplace_back(static_cast<int32_t>(l), static_cast<int32_t>(e));
     }
     std::erase_if(ranked, [&](const auto& r) { return r.first < lo_ || r.first >= hi_; });
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        err_ = "cannot read the card's free memory";
-        return false;
-    }
     const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast;
-    const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
     std::vector<int64_t> slot_bytes;
-    uint64_t used = 0;
-    for (const auto& [l, e] : ranked) {
-        const uint64_t bytes = expert_place(l);
-        if (used + bytes > budget) break;
-        used += bytes;
-        experts_on_card_ += expert_layers_[static_cast<size_t>(l)].blob_bytes;
-        slot_bytes.push_back(static_cast<int64_t>(bytes));
+    uint64_t used = 0, later = kv_.growth(kv_cells_);   // of the K/V, at the full context
+    for (;;) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            err_ = "cannot read the card's free memory";
+            return false;
+        }
+        const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+        slot_bytes.clear(), used = 0;
+        for (const auto& [l, e] : ranked) {
+            const uint64_t bytes = expert_place(l);
+            if (used + bytes > budget) break;
+            used += bytes;
+            slot_bytes.push_back(static_cast<int64_t>(bytes));
+        }
+        if (later == 0 || (later < used && used + later > budget)) break;
+        // the K/V has room beside every expert, or needs more than the experts have: all of it now
+        bool refused = false;
+        if (!kv_.back(kv_cells_, kv_pool_, stream_, refused, err_)) {
+            err_ = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(later + kv_.backing()) +
+                   " of VRAM, more than the weights leave: a lower --max-context or --kv int8 takes less";
+            return false;
+        }
+        later = 0;
     }
     const size_t slots = slot_bytes.size();
-    const uint64_t later = kv_.growth(kv_cells_);   // of the K/V, at the full context
-    if (later > 0 && later >= used) {
-        err_ = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(later + kv_.backing()) +
-               " of VRAM, more than the weights leave: a lower --max-context or --kv int8 takes less";
-        return false;
+    for (size_t i = 0; i < slots; ++i) experts_on_card_ += expert_layers_[static_cast<size_t>(ranked[i].first)].blob_bytes;
+    if (later > 0) {
+        tier_.set_elastic_tail(static_cast<int64_t>(later));
+        if (!kv_pool_.hold_floor(kv_pool_.reservoir.owned_bytes(), err_)) return false;   // what the K/V has stays the program's
     }
-    if (later > 0) tier_.set_elastic_tail(static_cast<int64_t>(later + kSpareTail));
     if (slots > 0) {
         if (!tier_.open_sized(slot_bytes, gm_.n_layers, gm_.n_expert, err_, stream_)) return false;
         std::vector<uint64_t> sizes;
