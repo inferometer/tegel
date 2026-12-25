@@ -10,6 +10,11 @@ if(BUILD_TESTING)
   target_link_libraries(oldgpu_row_product_test PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
   basalt_gpu_test(MUST_RUN NAME oldgpu_row_product_test COMMAND oldgpu_row_product_test)
   set_tests_properties(oldgpu_row_product_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # a long feed's products on the CPU against the card's
+  add_executable(oldgpu_prompt_host_parity tests/oldgpu/prompt_host_parity.cpp src/oldgpu/prompt_host.cpp)
+  target_link_libraries(oldgpu_prompt_host_parity PRIVATE tegel_rows mmq basalt_backend_common ${_gpu_runtime_target})
+  basalt_gpu_test(MUST_RUN NAME oldgpu_prompt_host_parity COMMAND oldgpu_prompt_host_parity)
+  set_tests_properties(oldgpu_prompt_host_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # a line of speeds a type; not a test
   add_executable(oldgpu_types_bench EXCLUDE_FROM_ALL tests/oldgpu/types_bench.cu)
   target_link_libraries(oldgpu_types_bench PRIVATE tegel_rows mmq basalt_backend_common ${_gpu_runtime_target})

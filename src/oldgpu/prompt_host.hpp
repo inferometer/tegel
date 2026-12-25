@@ -1,0 +1,17 @@
+// src/oldgpu/prompt_host.hpp - a long feed's products of packed weights (prefill::mmq: integer dots of 32 values with rows the
+// card rounded to 8 bits) repeated on the CPU with the card's bits, for experts that too few rows use to be worth an upload.
+// The rounding itself stays on the card: its scales come from the card's fast division.
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::oldgpu::prompt_host {
+
+/// out[w_rows] = W x for IQ4_XS rows of `cols` values (a multiple of 256). `codes`: the row as mmq::quantize rounded it for
+/// this type, `scales`: its scale per 32 values.
+void product_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const float* scales, float* out);
+
+/// The same for Q4_K rows. `scale_sums`: per 32 values the row's scale and its sum, the two halves mmq::quantize keeps.
+void product_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const uint16_t* scale_sums, float* out);
+
+}  // namespace basalt::oldgpu::prompt_host

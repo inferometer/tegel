@@ -1,0 +1,64 @@
+// src/oldgpu/prompt_host.cpp - see prompt_host.hpp. The sums take the 32-value steps in ascending order, and the card's
+// kernels fuse the last product of a step with the sum (mmq_vec_dot.cuh).
+#include "oldgpu/prompt_host.hpp"
+
+#include "basalt/kernels/f16_bits.hpp"
+
+#include <cmath>
+#include <cstring>
+
+namespace basalt::oldgpu::prompt_host {
+
+void product_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const float* scales, float* out) {
+    static constexpr int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    constexpr int64_t kBlock = 136;   // 256 values: scale, 8 six-bit scales (2 + 4 bytes), 128 bytes of codes
+    for (int64_t r = 0; r < w_rows; ++r) {
+        float sum = 0.0f;
+        for (int64_t b = 0; b < cols / 256; ++b) {
+            const uint8_t* p = w + (r * (cols / 256) + b) * kBlock;
+            uint16_t half, high;
+            std::memcpy(&half, p, 2);
+            std::memcpy(&high, p + 2, 2);
+            const float d = kernels::f32_from_f16(half);
+            for (int s = 0; s < 8; ++s) {   // 32 values: the low halves of 16 bytes, then their high halves
+                const uint8_t* q = p + 8 + 16 * s;
+                const int8_t* c = codes + b * 256 + s * 32;
+                int dot = 0;
+                for (int i = 0; i < 16; ++i) dot += kValues[q[i] & 15] * c[i] + kValues[q[i] >> 4] * c[16 + i];
+                const int ls = ((p[4 + s / 2] >> (4 * (s % 2))) & 15) | (((high >> (2 * s)) & 3) << 4);
+                sum = std::fmaf(static_cast<float>(dot) * (d * static_cast<float>(ls - 32)), scales[b * 8 + s], sum);
+            }
+        }
+        out[r] = sum;
+    }
+}
+
+void product_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const uint16_t* scale_sums, float* out) {
+    constexpr int64_t kBlock = 144;   // 256 values: scale, minimum, 8 six-bit scales and minima (12 bytes), 128 bytes of codes
+    // a step's scale and minimum are products of halves, rounded to a half as the card's tile keeps them
+    const auto half_product = [](float a, int b) { return kernels::f32_from_f16(kernels::f16_from_f32(a * static_cast<float>(b))); };
+    for (int64_t r = 0; r < w_rows; ++r) {
+        float sum = 0.0f;
+        for (int64_t b = 0; b < cols / 256; ++b) {
+            const uint8_t* p = w + (r * (cols / 256) + b) * kBlock;
+            uint16_t half[2];
+            std::memcpy(half, p, 4);
+            const float d = kernels::f32_from_f16(half[0]), least = -kernels::f32_from_f16(half[1]);
+            const uint8_t* k = p + 4;
+            for (int s = 0; s < 8; ++s) {   // 32 values: a half of each of 32 bytes
+                const int scale = s < 4 ? k[s] & 63 : (k[s + 4] & 15) | ((k[s - 4] >> 6) << 4);
+                const int minimum = s < 4 ? k[s + 4] & 63 : (k[s + 4] >> 4) | ((k[s] >> 6) << 4);
+                const uint8_t* q = p + 16 + 32 * (s / 2);
+                const int8_t* c = codes + b * 256 + s * 32;
+                int dot = 0;
+                for (int i = 0; i < 32; ++i) dot += ((q[i] >> (4 * (s % 2))) & 15) * c[i];
+                const uint16_t* x = scale_sums + 2 * (b * 8 + s);
+                sum = std::fmaf(half_product(d, scale) * kernels::f32_from_f16(x[0]), static_cast<float>(dot), sum);
+                sum = std::fmaf(half_product(least, minimum), kernels::f32_from_f16(x[1]), sum);
+            }
+        }
+        out[r] = sum;
+    }
+}
+
+}  // namespace basalt::oldgpu::prompt_host
