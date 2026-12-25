@@ -5,8 +5,8 @@
 The synthetic GGUF has the real architecture's tensor names/kinds at small dims: two dense layers (sliding and global),
 gated attention with projected q/k norms computed by llama.cpp into attn_q_norm (constant q_scale) and attn_k_norm
 (ones), a SwiGLU FFN, a BF16 token embedding, F32 norms and mixed per-layer K/IQ/Q quant types (including Q2_0). Tested:
-registration for muse-glimmer and aliases; exact preservation of every tensor's type, shape and bytes (including the
-dense pool copy of floats); metadata normalization (muse-glimmer.* -> museglimmer.*, derived q_scale, output_multiplier,
+registration for muse-glimmer and aliases; exact preservation of every tensor's type, shape and bytes, each stored once;
+the DFlash 2 drafter's GGUF beside it (--drafter); metadata normalization (muse-glimmer.* -> museglimmer.*, derived q_scale, output_multiplier,
 post_norm_epsilon, vocab_size, image/video ids), sampling defaults, tokenizer pre normalization (llama4 -> museglimmer)
 and template, Apache license; dry run; --verify; refusals (expert/vision/drafter tensors, bad geometry, q/k norm weights,
 missing/extra/wrong-shape tensors, unsupported CLI options, a standalone DFlash GGUF)."""
@@ -226,7 +226,7 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
         gguf, expected, m, meta = self.build()
         self.assertEqual(set(m.names()), {
             "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json",
-            "tokenizer/chat_template.jinja", "dense", "dense.index", "gguf", "meta"})
+            "tokenizer/chat_template.jinja", "gguf", "meta"})
         self.assertNotIn("experts", m.names())
         self.assertNotIn("experts.layout", m.names())
         self.assertEqual(meta["arch"], "museglimmer")
@@ -295,35 +295,90 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
         self.assertEqual(tens["blk.0.attn_q.weight"]["type"], "Q3_K")
         self.assertEqual(tens["blk.1.ffn_down.weight"]["type"], "Q4_K")
 
-    def test_dense_pool_holds_floats_and_gguf_tensors(self):
-        gguf, expected, m, meta = self.build()
-        dense_off, dense_size = m.section("dense")
-        dense = m.read("dense")
-        rows = {}
-        for line in m.read("dense.index").decode().splitlines():
-            if line.startswith("#") or not line.strip():
+    # ------------------------------------------------------------------ the drafter
+    def drafter(self, path, *, patch=None, drop=(), shapes=None):
+        """A DFlash 2 GGUF of one layer for the tiny model: 2 heads, 1 KV head, two target layers."""
+        rng = np.random.default_rng(11)
+        kv = {"general.architecture": ("dflash", "string"), "tokenizer.ggml.tokens": (list(TOKENS), "array:string"),
+              "tokenizer.ggml.mask_token_id": (261, "u32"), "dflash.target_layers": ([1, 2], "array:i32"),
+              "dflash.attention.causal": (False, "bool"), "dflash.rope.freq_base": (500000.0, "f32"),
+              "dflash.attention.layer_norm_rms_epsilon": (1e-5, "f32"),
+              "dflash.attention.sliding_window_pattern": ([True], "array:bool")}
+        for k, v in {"block_count": 1, "embedding_length": H, "feed_forward_length": FF, "attention.head_count": 2,
+                     "attention.head_count_kv": 1, "attention.key_length": HD, "block_size": 16, "conv_kernel_size": 2,
+                     "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16,
+                     "attention.sliding_window": WINDOW}.items():
+            kv["dflash." + k] = (v, "u32")
+        kv.update(patch or {})
+        tensors = {"fc.weight": [2 * H, H], "enc.output_norm.weight": [H], "output_norm.weight": [H],
+                   "selector_hidden.weight": [H, 256], "selector_predecessor.weight": [256, VOCAB],
+                   "selector_successor.weight": [256, VOCAB], "blk.0.attn_q.weight": [H, 256],
+                   "blk.0.attn_k.weight": [H, 128], "blk.0.attn_v.weight": [H, 128], "blk.0.attn_output.weight": [256, H],
+                   "blk.0.ffn_gate.weight": [H, FF], "blk.0.ffn_up.weight": [H, FF], "blk.0.ffn_down.weight": [FF, H],
+                   "blk.0.attn_norm.weight": [H], "blk.0.ffn_norm.weight": [H], "blk.0.attn_q_norm.weight": [HD],
+                   "blk.0.attn_k_norm.weight": [HD], "blk.0.attn_conv_base": [H, 2, 2], "blk.0.ffn_conv_base": [H, 2, 2],
+                   "blk.0.attn_conv_proj.weight": [H, 64], "blk.0.ffn_conv_proj.weight": [H, 64]}
+        tensors.update(shapes or {})
+        g, held = GGUFWriter(), {}
+        for k, (v, ty) in kv.items():
+            if v is not None:
+                g.add(k, v, ty)
+        for name, shape in tensors.items():
+            if name in drop:
                 continue
-            r = line.split()
-            rows[r[0]] = r
-        self.assertEqual(set(rows), set(expected))
-        # every float tensor is in the pool as its source type, byte-identical
-        for name, (shape, ty, data) in expected.items():
-            r = rows[name]
-            if ty in ("F32", "BF16", "F16"):
-                kind = {"F32": "2", "F16": "5", "BF16": "4"}[ty]
-                self.assertEqual(r[2], kind, name)
-                off, size = int(r[3]), int(r[4])
-                self.assertEqual(size, len(data), name)
-                self.assertEqual(dense[off:off + size], data, name)
-                self.assertEqual(r[7], str(shape[0]))
-            else:
-                self.assertEqual((r[2], r[4]), ("0", "0"), name)     # served from gguf
-        self.assertEqual(len(dense), dense_size)
-        # token embedding is BF16 (kind 4), norms F32 (kind 2)
-        self.assertEqual(rows["token_embd.weight"][2], "4")
-        self.assertEqual(rows["blk.0.attn_norm.weight"][2], "2")
-        self.assertEqual(rows["output.weight"][2], "0")
-        self.assertEqual(len({n for n in rows if rows[n][2] != "0"}), L * 6 + 2)
+            ty = "Q4_K" if len(shape) == 2 else "F32"
+            data = rng.bytes(block_bytes(shape, ty) if ty == "Q4_K" else 4 * math.prod(shape))
+            g.add_raw(name, shape, ty, data)
+            held[name] = (shape, ty, data)
+        g.write(path)
+        return path, held
+
+    def test_drafter_beside_the_model(self):
+        gguf, expected = self.gguf(self.t / "tiny.gguf")
+        drafter, held = self.drafter(self.t / "dflash.gguf")
+        out = self.t / "out.basalt"
+        convert.convert(self.args(gguf, out, drafter=str(drafter)))
+        m = ModelFile(str(out))
+        meta = json.loads(m.read("meta"))
+        gg, tens = m.read("gguf"), meta["tensors"]
+        names = {k: "dflash." + v[0] for k, v in MG.DRAFTER_TENSORS.items()}
+        names.update({"blk.0." + k: "dflash.blk.0." + v[0] for k, v in MG.DRAFTER_LAYER.items()})
+        self.assertEqual(set(tens), set(expected) | set(names.values()))
+        for name, (shape, ty, data) in held.items():
+            t = tens[names[name]]
+            self.assertEqual((t["type"], t["shape"]), (ty, shape), name)
+            self.assertEqual(gg[t["offset"]:t["offset"] + t["bytes"]], data, name)
+        kv = meta["gguf_kv"]
+        self.assertFalse([k for k in kv if k.startswith("dflash.")])
+        self.assertEqual(kv["general.architecture"], "museglimmer")
+        self.assertEqual(kv["museglimmer.dflash.target_layers"], [0, 1])
+        self.assertEqual(kv["museglimmer.dflash.mask_token_id"], 261)
+        self.assertEqual(kv["museglimmer.dflash.conv_group"], 16)
+        self.assertEqual(kv["museglimmer.dflash.attention.head_count_kv"], 1)
+        self.assertEqual(kv["museglimmer.dflash.sliding_window"], WINDOW)
+        self.assertEqual([s["path"] for s in meta["sources"]], ["tiny.gguf", "dflash.gguf"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=2, drafter=str(drafter)))
+            self.assertFalse(verify_pack.verify(str(out), str(gguf), workers=2))
+
+    def test_refuses_a_drafter_that_does_not_fit(self):
+        gguf, _ = self.gguf(self.t / "tiny.gguf")
+        for needle, kw in (
+            ("not dflash", dict(patch={"general.architecture": ("qwen3", "string")})),
+            ("width or vocabulary", dict(patch={"dflash.embedding_length": (512, "u32")})),
+            ("width or vocabulary", dict(patch={"tokenizer.ggml.tokens": (TOKENS[:-1], "array:string")})),
+            ("target_layers", dict(patch={"dflash.target_layers": ([0, 1], "array:i32")})),
+            ("two-tap", dict(patch={"dflash.conv_kernel_size": (3, "u32")})),
+            ("non-causal", dict(patch={"dflash.attention.causal": (True, "bool")})),
+            ("mask_token_id", dict(patch={"tokenizer.ggml.mask_token_id": (None, "u32")})),
+            ("blk.0.attn_k.weight", dict(drop=("blk.0.attn_k.weight",))),
+            ("fc.weight", dict(shapes={"fc.weight": [H, H]})),
+        ):
+            drafter, _ = self.drafter(self.t / "bad-dflash.gguf", **kw)
+            with self.assertRaises(SystemExit) as cm:
+                convert.convert(self.args(gguf, self.t / "bad.basalt", drafter=str(drafter)))
+            self.assertIn(needle, str(cm.exception))
+            self.assertFalse((self.t / "bad.basalt").exists())
 
     def test_metadata_aliases_normalized(self):
         # source spelled muse_glimmer and museglimmer both normalize to museglimmer
@@ -390,7 +445,7 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
         self.assertFalse(out.exists())
         self.assertFalse(any(p.name.startswith(".dry.basalt") for p in self.t.iterdir()))
         planned = {m.group(1): int(m.group(3)) for m in re.finditer(r"^ {9}(\S+) +(\d+) +(\d+)$", buf.getvalue(), re.M)}
-        self.assertIn("dense", planned)
+        self.assertNotIn("dense", planned)
         self.assertIn("gguf", planned)
         self.assertNotIn("experts", planned)
         convert.convert(self.args(gguf, out))
@@ -483,7 +538,7 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
         gguf, _ = self.gguf(self.t / "opts.gguf")
         out = self.t / "opts.basalt"
         for kw, needle in (
-            (dict(drafter=str(self.t / "dflash.gguf")), "--drafter"),
+            (dict(drafter=str(self.t / "none.gguf")), "--drafter"),
             (dict(dflash2=str(self.t / "dflash.gguf")), "--dflash2"),
             (dict(dfly=str(self.t / "dfly.bin")), "--dfly"),
             (dict(dspark=str(self.t / "dspark.gguf")), "--dspark"),
