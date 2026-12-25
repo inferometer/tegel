@@ -14,7 +14,9 @@
 // and takes the lookup window only when its best E/cost beats the MTP's by `margin`. Costs are the measured round
 // times: a scale that follows every round times a base per window size that follows that size's rounds (sizes not
 // measured lately are inferred from the ones that were, or scaled by a prior shape), so the policy adapts to the
-// machine and the context length, and the costs of sizes not taken lately move with the ones taken. It only chooses which drafts to verify: the output is unchanged.
+// machine and the context length, and the costs of sizes not taken lately move with the ones taken. A price can be
+// wrong for good (a server's first windows run slow, and a dear price stops the windows that would correct it), so
+// after a long time without a window one of two rows is tried again, ever more rarely while it finds the old price. It only chooses which drafts to verify: the output is unchanged.
 //
 // A drafter that makes all its drafts in one pass and states each one's chance of acceptance (a block drafter with a
 // confidence head) lets the window be chosen after the drafts are known, from the same costs:
@@ -92,6 +94,9 @@ private:
     bool recent(int t) const;              // measured within the last rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double line(int t, bool lately) const;   // t's base on the line through two other (recent) sizes; < 0 without them
+    bool retry_due() const;                // no window above one row for so long that one is tried again
+    double fresh_pair_ms() const;          // two rows at the price the sizes measured lately imply
+    bool retry_pays(float chance) const;   // a retry is due and one draft stated at `chance` would pay at that price
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
@@ -104,6 +109,8 @@ private:
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
     long round_ = 0;
+    long windows_at_ = 0;                                  // the round a window above one row was last measured
+    long retry_wait_;                                      // rounds without one before a retry; doubles while retries agree
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed

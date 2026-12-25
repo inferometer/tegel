@@ -19,6 +19,9 @@
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
 // Lookup windows alone, where a row costs as much as a plain token:
 //  17. a size not run for a while keeps its measured cost (not the guessed shape), and a middling copy is not taken.
+//  18. a server's first windows at three times their cost do not rule short matches out for good: after a while one
+//      window is tried again and the steady matches are taken; where a row costs a token the retries stay few; a
+//      drafter's window grows again the same way, and may_verify agrees with it.
 // Drafting against plain rounds (draft_next, observe_round):
 //  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
@@ -315,6 +318,60 @@ int run_draft_policy_test() {
         check(p.cost_ms(3) > 2.5 * p.cost_ms(1), "a size not run lately keeps its measured cost");
         check(p.cost_ms(2) > 1.7 * p.cost_ms(1) && p.cost_ms(4) > 3.2 * p.cost_ms(1), "the sizes beside it follow the measured rows");
         check(!p.choose_window(nullptr, 0, 3, 4).lookup, "a middling copy is not taken where a row costs a token");
+    }
+    {
+        // every round offers 3 drafts behind a 4-token match; four of five drafts are right (or every second one);
+        // a window of t rows costs 10 (1 + row (t - 1)) ms, the first `cold` windows three times that
+        struct Run { int windows = 0, late = 0; double speed = 0.0; };
+        const auto serve = [](double row, int wrong_every, int cold, int tokens) {
+            DraftPolicy p(4);
+            Run r;
+            double ms = 0.0;
+            int tok = 0, draft = 0;
+            for (int i = 0; i < 20; ++i) p.observe(false, 1, 0, 0, 10.0);
+            while (tok < tokens) {
+                const DraftPolicy::Pick k = p.choose_window(nullptr, 0, 3, 4);
+                if (!k.lookup) {
+                    p.observe(false, 1, 0, 0, 10.0);
+                    ms += 10.0;
+                    ++tok;
+                    continue;
+                }
+                int a = 0;
+                while (a < k.t - 1 && ++draft % wrong_every != 0) ++a;
+                const double c = 10.0 * (1.0 + row * (k.t - 1)) * (r.windows < cold ? 3.0 : 1.0);
+                p.observe(true, k.t, a, 4, c);
+                ms += c;
+                if (2 * tok >= tokens) ++r.late;
+                tok += a + 1;
+                ++r.windows;
+            }
+            r.speed = tok * 10.0 / ms;
+            return r;
+        };
+        const Run warm = serve(0.35, 5, 0, 3000), cold = serve(0.35, 5, 3, 3000), dear = serve(1.0, 2, 0, 4000);
+        check(cold.late > 300 && cold.speed > 0.9 * warm.speed, "slow first windows: steady short matches are taken again");
+        check(dear.windows <= 16 && dear.speed > 0.99, "a row that costs a token: the retries stay few");
+
+        DraftPolicy d(4);
+        const float ch[3] = {0.7f, 0.7f, 0.7f};
+        for (int i = 0; i < 20; ++i) d.observe_window(ch, 1, 0, 10.0);
+        for (int i = 0; i < 6; ++i) {                                             // a cold start between plain rounds
+            d.observe_window(ch, 3, 1, 4.0 * 17.0);
+            for (int j = 0; j < 4; ++j) d.observe_window(ch, 1, 0, 10.0);
+        }
+        const bool out = d.window(ch, 3) == 1;
+        int grew = -1;
+        bool agree = true;
+        for (int i = 0; i < 600 && grew < 0; ++i) {
+            const int t = d.window(ch, 3);
+            agree = agree && (t < 2 || d.may_verify(ch, 0, 3));
+            if (t > 1) grew = i;
+            else d.observe_window(ch, 1, 0, 10.0);
+        }
+        check(out && grew > 64 && agree, "a drafter's window priced out by a cold start is tried again, and may_verify allows it");
+        for (int i = 0; i < 40; ++i) d.observe_window(ch, d.window(ch, 3), 2, 10.0 + 3.5 * (d.window(ch, 3) - 1));
+        check(d.window(ch, 3) > 1, "and stays open at its steady cost");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
