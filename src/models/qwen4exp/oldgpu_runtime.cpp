@@ -100,6 +100,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -4149,7 +4150,8 @@ bool OldGpuQwen4Runtime::launch_help(int64_t li, const std::vector<std::vector<i
 }
 
 /// Of a long chunk's experts that are neither on the card nor on their way the CPU computes those with the fewest rows, with
-/// the card's integers, while the link brings the others.  One that is to enter the tier goes by the link.
+/// the card's integers, while the link brings the others.  One that enters the tier behind its upload goes by the link: a
+/// copy of the tier takes the uploads in their order, and without the experts it refuses the others go as they would.
 void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, const std::vector<int32_t>& order, const std::vector<int32_t>& sent,
                                      CardItems& c) {
     namespace host = basalt::oldgpu::prompt_host;
@@ -4158,10 +4160,16 @@ void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<i
     const bool measured = o_.diag_host_experts < 0.0;
     int before = 0;   // experts the link has first
     for (size_t p = 0; p + 1 < c.first_upload; ++p) before += cudaEventQuery(up_done_[p]) == cudaSuccess ? 0 : kStreamBlobs;
+    std::optional<core::ExpertHeat> tier;
+    if (measured && tier_.valid()) tier = heat_;
     for (const int32_t e : order) {
-        if (on_card(li, e) || (!sent.empty() && sent[static_cast<size_t>(e)] >= 0) || !in_ram(li, e)) continue;
-        if (measured && tier_.valid() && heat_.place_for(li, e, {li, gm_.n_expert}) != core::ExpertHeat::kNone) ++before, ++host_tier_;
-        else c.host.push_back(e);
+        if (on_card(li, e)) continue;
+        const bool on_way = !sent.empty() && sent[static_cast<size_t>(e)] >= 0;
+        if (tier && tier->take(li, e, {li, gm_.n_expert}) != core::ExpertHeat::kNone) {
+            if (!on_way) ++before, ++host_tier_;
+        } else if (!on_way && in_ram(li, e)) {
+            c.host.push_back(e);
+        }
     }
     const auto n_rows = [&](int32_t e) { return static_cast<int32_t>(by_expert[static_cast<size_t>(e)].size()); };
     std::stable_sort(c.host.begin(), c.host.end(), [&](int32_t a, int32_t b) { return n_rows(a) > n_rows(b); });
