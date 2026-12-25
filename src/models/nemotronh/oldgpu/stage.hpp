@@ -99,6 +99,7 @@ private:
     std::vector<void*> owned_, owned_host_;
     std::vector<Layer> layers_;
     int n_mamba_ = 0, n_attn_ = 0, first_moe_ = 0, n_moe_ = 0;
+    const uint8_t* table_ = nullptr;               ///< the token table's Q8_0 rows, in host memory
     Matrix head_;
     const float* output_norm_ = nullptr;
     Dense dense_;
