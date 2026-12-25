@@ -37,11 +37,11 @@ Absent on sm_75 (never used or advertised by this backend):
 ```sh
 # modern: CUDA 13.0 + system g++ (sm_75/80/86 profile; turing lib compiles 75-real only)
 tests/backend/arch/turing/run_host_tests.sh modern
-# legacy: CUDA 12.9 + /home/shogo/opt/gcc-13-local (sm_60..86 profile; turing lib compiles 75-real only)
+# legacy: CUDA 12.9 ($CUDA_12_9_ROOT) + g++-13 (sm_60..86 profile; turing lib compiles 75-real only)
 tests/backend/arch/turing/run_host_tests.sh legacy
 ```
 
-Both configure with `/usr/bin/cmake` + Ninja into `/tmp/opencode/infero-t6-<profile>-build`, build
+Both configure with `/usr/bin/cmake` + Ninja into `$BUILD_ROOT` (a folder under `/tmp` by default), build
 `basalt_backend_turing` (and `basalt_backend_ampere` for the mixed sm86+sm75 planning tests), run
 `tools/backend/check_arch_coverage.py --arches 75 --forbid 60,61,70,72,80,86,89,...`, compile the host test and run
 it with `device_index = -1` (no CUDA runtime calls). `cuobjdump --list-elf` shows only `sm_75` cubins in both
