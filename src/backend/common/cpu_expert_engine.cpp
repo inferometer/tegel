@@ -295,6 +295,20 @@ struct RowTask {
     int r1 = 0;
 };
 
+/// A buffer that starts on a cache line, so that no vector load of the rows crosses one.
+class Floats {
+public:
+    float* at_least(size_t n) {
+        constexpr size_t kLine = 64;
+        if (v_.size() < n + kLine / sizeof(float)) v_.resize(n + kLine / sizeof(float));
+        const uintptr_t at = reinterpret_cast<uintptr_t>(v_.data());
+        return v_.data() + (kLine - at % kLine) % kLine / sizeof(float);
+    }
+
+private:
+    std::vector<float> v_;
+};
+
 inline bool slot_selected(const CpuExpertArgs& args, int global_row, int k, int n_expert, int top_k, int start,
                           int count, int32_t& id, float& weight) {
     const size_t at = static_cast<size_t>(global_row) * static_cast<size_t>(top_k) + static_cast<size_t>(k);
@@ -531,8 +545,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     thread_local std::vector<RowTask> tasks;
     thread_local std::unique_ptr<std::atomic<int>[]> up_left;
     thread_local int up_left_n = 0;
-    thread_local std::vector<float> ff_scratch;
-    thread_local std::vector<float> delta_scratch;
+    thread_local Floats ff_scratch;
+    thread_local Floats delta_scratch;
 
     RunCtx ctx;
     ctx.args = &args;
@@ -596,10 +610,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
 
         const size_t ff_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_ff);
         const size_t delta_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_embd);
-        if (ff_scratch.size() < ff_n) ff_scratch.resize(ff_n);
-        if (args.slot_out == nullptr && delta_scratch.size() < delta_n) delta_scratch.resize(delta_n);
-        ctx.ff = ff_scratch.data();
-        ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.data();
+        ctx.ff = ff_scratch.at_least(ff_n);
+        ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.at_least(delta_n);
         ctx.used = used.data();
         ctx.offsets = offsets.data();
         ctx.slots = slot_flat.data();
