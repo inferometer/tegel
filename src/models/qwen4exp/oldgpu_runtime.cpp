@@ -380,7 +380,7 @@ private:
     bool one_sum(int64_t rows) const { return rows * gm_.n_expert_used <= kItemsPerSum; }
     /// A chunk whose outputs fill several sums runs its experts in ascending order, none before the routes are known: its buffer
     /// holds all a layer may lack, so that the link works through the layer's other stages.
-    int stream_parts(int64_t rows) const { return one_sum(rows) || experts_ram_.data() == nullptr ? kStreamParts : kMostParts; }
+    int stream_parts(int64_t rows) const { return one_sum(rows) || !ram_whole_ ? kStreamParts : kMostParts; }
     static constexpr int kReadAheadRows = 128;   // a chunk this long uses at least half of a layer's hottest experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
