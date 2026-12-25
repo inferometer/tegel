@@ -1313,6 +1313,14 @@ void test_row_products(const std::vector<DenseShape>& shapes) {
         for (size_t i = 0; i < of.size(); ++i)
             bits(std::string("short row product ") + backend::quant_format_name(narrow[i].fmt) + tokens_name(narrow[i].tokens),
                  fetch(narrow[i].out, want[of[i]].size()), want[of[i]]);
+        std::vector<ext::RowProduct> long_q8;   // so does a launch of long Q8_0 rows alone before sm_70
+        of.clear();
+        for (size_t i = 0; i < ps.size(); ++i)
+            if (ps[i].fmt == QuantFormat::Q8_0 && ps[i].cols >= 2048 && ps[i].cols % 256 == 0)
+                long_q8.push_back(ps[i]), long_q8.back().out = dev_zero<float>(want[i].size()), of.push_back(i);
+        products(long_q8);
+        for (size_t i = 0; i < of.size(); ++i)
+            bits(std::string("long Q8_0 row product alone") + tokens_name(long_q8[i].tokens), fetch(long_q8[i].out, want[of[i]].size()), want[of[i]]);
         ext::RowProduct odd = ps[2];
         odd.cols = 45;
         check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses a width that is not whole lanes");
@@ -1391,7 +1399,7 @@ void test_row_hc_read() {
 }
 
 /// One token's products alone in a launch and those of one format together, which have kernels of their own before sm_70, against
-/// a launch of two tokens, which has none.
+/// a launch of two tokens, which has none but for long Q8_0 rows (test_row_products holds those to linear's bits).
 void test_row_products_of_one_format() {
     const auto first_of_two = [](ext::RowProduct p, size_t n) {
         p.tokens = 2, p.token[0] = p.token[1] = 0, p.x_stride = 0;
