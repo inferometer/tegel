@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
@@ -4931,7 +4932,6 @@ int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::Mode
 #else  // !BASALT_TEGEL_OLDGPU
 
 #include "basalt/log.hpp"
-#include "models/qwen4exp/cli/options.hpp"
 
 namespace basalt::models::qwen4exp::oldgpu {
 
