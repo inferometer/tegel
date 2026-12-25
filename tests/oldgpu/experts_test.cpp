@@ -177,7 +177,7 @@ public:
             cudaSetDevice(main_card);
         }
         ok = ok && least > want && tier.fill(least - want, err) && tier.hold(err);
-        check(ok && tier.slots() > 0 && (lent > 0 || tier.slots() < tier.total()), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards" + (lent > 0 ? ", " + std::to_string(tier.lendable()) + " places to lend " : " ") + err);
+        check(ok && (tier.slots() > 0 || resident < 3.0) && (lent > 0 || tier.slots() < tier.total()), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards" + (lent > 0 ? ", " + std::to_string(tier.lendable()) + " places to lend " : " ") + err);
     }
     ~Bench() {
         tier.close();
@@ -320,6 +320,14 @@ void apart(const Named& model, const std::vector<uint8_t>& section, const std::s
     check(ok && b.tier.slots() == b.tier.total() && b.tier.lendable() == 0 && b.tier.hits() == b.tier.lookups(), "nothing is lent where everything fits " + b.err);
 }
 
+/// A card without room for a long chunk's buffers beside its reserve still opens: they are taken, and no expert has a place.
+void no_room(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    Bench b(0, -1, model, section, path, 2.5, UINT64_MAX, kLent);
+    const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+    const bool ok = b.forward(kRows, true, true, any) && b.forward(1, false, false, any) && b.forward(48, true, true, any) && b.forward(kRows, true, true, any);
+    check(ok && b.tier.slots() == 0 && b.tier.lendable() == 0, "a nearly full card has no places " + b.err);
+}
+
 /// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.
 void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     const Named model(1);
@@ -358,7 +366,7 @@ int main() {
     moving(-1, large, section, path.string(), 150u << 20, kLent, 130.0);
     if (cards > 1) moving(1, large, section, path.string(), UINT64_MAX, kLent, 115.0);
     late_lending(large, section, path.string());
-    apart(large, section, path.string());
+    apart(large, section, path.string()), no_room(large, section, path.string());
     std::printf("a form in RAM\n");
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);

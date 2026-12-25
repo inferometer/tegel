@@ -40,6 +40,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
@@ -48,7 +49,7 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
-        uint64_t main = 0, helper = 0;
+        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow as well
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
@@ -194,7 +195,7 @@ private:
     uint64_t kv_bytes_ = 0;
 
     // a chunk's rows (use_rows)
-    uint8_t* own_rows_ = nullptr;        ///< memory for kPiece of them
+    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
     int rows_ = 0;                       ///< as many have room in the buffers below
     float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
     float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;

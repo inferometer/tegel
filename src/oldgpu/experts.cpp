@@ -116,8 +116,6 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
         const uint64_t kept = keep_free + core::ExpertCache::kReadPast;
         const int64_t left = room > kept ? static_cast<int64_t>(room - kept) : 0, need = static_cast<int64_t>(borrowed(s_, i));
-        if (left < need)
-            return err = "card " + std::to_string(sides_[i]->device()) + " has " + std::to_string(left >> 20) + " MiB left for a long prompt's buffers, which take " + std::to_string(need >> 20), false;
         sides_[i]->first = static_cast<int32_t>(slots_);
         const auto taken = [&](int64_t bytes) {   // by the places that `bytes` hold
             int64_t n = 0;
@@ -182,12 +180,11 @@ bool RoutedExperts::ready(int rows, std::string& err) {
         if (lends) {
             heat_.lend(from, end);
             std::fill(owner_.begin() + from, owner_.begin() + end, kNobody);
-            continue;
         }
-        // an empty place is read, too: the last loads of its neighbour's products multiply what they find there by zero
+        // what lies behind an expert is read, too: the last loads of its products multiply it by zero
         const core::OnDevice on(side.device());
         uint8_t* at = on_card(static_cast<int32_t>(from));
-        if (!good(cudaMemsetAsync(at, 0, static_cast<size_t>(side.card.place(0) + side.card.bytes() - at), side.stream()), "clearing the lent places", err) ||
+        if (!good(cudaMemsetAsync(at, 0, lends ? kLentGap : static_cast<size_t>(side.card.place(0) + side.card.bytes() - at), side.stream()), "clearing the lent places", err) ||
             !good(cudaStreamSynchronize(side.stream()), "clearing the lent places", err))
             return false;
     }

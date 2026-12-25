@@ -241,11 +241,11 @@ void Stage::use_rows(const ChunkRows& c) {
 }
 
 bool Stage::ready(int rows, std::string& err) {
-    if ((rows > kPiece) == (rows_ > kPiece)) return true;
+    if (!s_.lends || (rows > kPiece) == (rows_ > kPiece)) return true;
     for (cudaStream_t s : {stream_, beside_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
     if (!experts_.ready(rows, err)) return false;
-    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, std::min(s_.chunk, kPiece)));
+    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
     return true;
 }
 
@@ -276,11 +276,12 @@ bool Stage::buffers(std::string& err) {
     kv_bytes_ = static_cast<uint64_t>(n_sdsa_) * ctx * (kKvRowBytes + kIdxRowBytes);
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
-    if (!(take(own_rows_, chunk_rows(nullptr, static_cast<int>(P)).bytes, what, err) && take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
+    const int own = s_.lends ? kPiece : s_.chunk;
+    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
           take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
           (counting_ || dense_.open(dense_room_, err))))
         return false;
-    use_rows(chunk_rows(own_rows_, static_cast<int>(P)));
+    use_rows(chunk_rows(own_rows_, own));
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
     piece_[0].proj = proj_, piece_[0].conv = conv_, piece_[0].ab = ab_, piece_[0].mix = mix_, piece_[0].codes = codes_;
     if (n_sdsa_ > 0) {
@@ -315,7 +316,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
-    if (s_.chunk > kPiece) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
+    if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.helper = s_.helper;
@@ -339,6 +340,12 @@ bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     const core::OnDevice on(s.device);
+    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
+    size_t room = 0, all = 0;
+    Need n;
+    s_.lends = s.chunk > kPiece;
+    if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
+    s_.lends = s_.lends && n.main + s.keep_free <= room;
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err))
         return false;

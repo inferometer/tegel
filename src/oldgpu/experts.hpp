@@ -177,8 +177,8 @@ private:
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
     bool lending_ = false;                       ///< since the last ready()
     uint8_t* lent_at_ = nullptr;                 ///< the owner's
-    static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, still the bytes of an expert: the last loads of the place before read them
-    std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card that has room for it beside the experts
+    static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them
+    std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card with room for it beside every expert, or for too few experts to lend
     size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer
     std::vector<int8_t> sent_;                   ///< by expert of the layer read ahead: the side it is on its way to, or -1
     std::vector<int32_t> ram_ids_, file_ids_;    ///< the CPU's pairs
