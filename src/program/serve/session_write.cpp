@@ -97,19 +97,6 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
     return conversations->can_fit_slot(bytes, warm_credit);
 }
 
-/// Ends a write of `src` at its next piece once `stop` is true.
-static void stop_reads(basalt::core::ConversationSource& src, const std::function<bool()>& stop) {
-    const auto wrap = [&stop](basalt::core::ConversationBytes& b) {
-        if (b.read)
-            b.read = [r = std::move(b.read), stop](uint64_t o, uint8_t* d, uint64_t n) { return !stop() && r(o, d, n); };
-        if (b.view)
-            b.view = [v = std::move(b.view), stop](uint64_t o, uint64_t n) -> const uint8_t* { return stop() ? nullptr : v(o, n); };
-    };
-    for (auto& b : src.live) wrap(b);
-    for (auto& k : src.kv)
-        for (auto& b : k.parts) wrap(b);
-}
-
 /// The session's conversation written to the disk tier from where it is, a write buffer at a time: its running state
 /// copied out, its cells read from the session's buffers (ModelSession::cells_source), no image of it in RAM.  The
 /// request waits for the write, whose progress is its heartbeat.  With `failed` the batch slots decode beside it
@@ -136,10 +123,7 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
         // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
-        if (stop) stop_reads(src, stop);
-        const bool ok = disk.write(src, e, [] { basalt::core::progress_beat(); });
-        if (!ok && stop && stop()) e = "a request came first";
-        return ok;
+        return disk.write(src, e, [] { basalt::core::progress_beat(); }, stop);
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
         return false;
@@ -184,10 +168,9 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
         window_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         seg = Clock::now();
     };
-    stop_reads(src, [&failed] { return failed; });   // a window that failed ends the write
     checks_read = true;   // `src` points at the checkpoints: a turn end a window saves waits with its trim
     const uint64_t bytes = src.bytes();
-    const bool ok = disk.write(src, e, tick);
+    const bool ok = disk.write(src, e, tick, [&failed] { return failed; });   // a window that failed ends the write
     checks_read = false;
     trim_check_pool();   // `src` is not read past this
     if (windows > 0)
@@ -230,7 +213,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     }
     parking_admitted();
     if (!write_from_session(ids, imgs, cks, cvec, e, failed, stop)) {
-        if (say && !(failed && *failed)) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
+        if (say && !(failed && *failed) && !(stop && stop())) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
         return false;
     }
     return true;
