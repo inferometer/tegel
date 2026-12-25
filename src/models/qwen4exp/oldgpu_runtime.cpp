@@ -249,8 +249,7 @@ public:
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
     /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
-    /// Not under --reproducible, whose policy cannot measure what a row costs here and would take every such window.
-    bool lookup_drafts() const { return o_.serve && o_.suffix_draft > 0 && !o_.reproducible; }
+    bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_); }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
@@ -1357,7 +1356,9 @@ bool OldGpuQwen4Runtime::validate_request() {
         return false;
     }
     if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty() && !lookup_drafts()) {
-        err_ = "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
+        err_ = o_.serve && o_.reproducible && o_.suffix_draft > 0
+                   ? "--spec needs a drafter: --mtp FILE (a server's lookup in the conversation is off under --reproducible)"
+                   : "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -4930,6 +4931,7 @@ int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::Mode
 #else  // !BASALT_TEGEL_OLDGPU
 
 #include "basalt/log.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 
 namespace basalt::models::qwen4exp::oldgpu {
 

@@ -170,6 +170,10 @@ std::optional<int> lookup_window(const CommonOptions& o) {
     return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
 }
 
+bool oldgpu_lookup_windows(const CommonOptions& o) {
+    return o.serve && !o.reproducible && o.suffix_draft > 0 && (o.suffix_draft_given || (o.spec_given && o.spec > 1));
+}
+
 bool normalize_speculation_options(Options& o) {
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
