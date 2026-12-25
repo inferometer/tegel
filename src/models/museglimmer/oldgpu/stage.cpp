@@ -267,6 +267,15 @@ void Stage::rings(std::vector<core::DeviceRegion>& r) const {
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
+bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err) {
+    const TensorRef* t = pack.find("token_embd.weight");
+    const Geometry& g = pack.geo;
+    float scale = 1.0f;
+    if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) != nullptr;
+    if (t != nullptr && t->type == basalt::oldgpu::kBf16 && t->bytes == basalt::oldgpu::form_bytes(t->type, g.n_vocab, g.n_embd)) return true;
+    return err = "this card's runtime reads token_embd.weight in BF16, or in NVFP4 planes, FP8 or int8 rows with one FP32 scale", false;
+}
+
 bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens, int rows, float* out, std::string& err) {
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
