@@ -46,32 +46,6 @@ __device__ __forceinline__ void warp_scatter_sum(float* v, int lane) {
 
 // ---- rows -------------------------------------------------------------------------------------------------------------
 
-__global__ void rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, float eps, int width, float* out) {
-    __shared__ float part[kWarps];
-    const float* from = x + static_cast<size_t>(blockIdx.x) * width;
-    float* to = out + static_cast<size_t>(blockIdx.x) * width;
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < width; i += kThreads) s = fmaf(from[i], from[i], s);
-    s = warp_sum(s);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
-    __syncthreads();
-    s = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kWarps; ++i) s += part[i];
-    const float inv = 1.0f / sqrtf(s / static_cast<float>(width) + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) to[i] = w ? from[i] * inv * w[i] : from[i] * inv;
-}
-
-__global__ void swiglu_kernel(float* __restrict__ gate, const float* __restrict__ up, int64_t n) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; i < n; i += static_cast<int64_t>(gridDim.x) * kThreads)
-        gate[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
-}
-__global__ void add_kernel(float* __restrict__ x, const float* __restrict__ y, int64_t n) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; i < n; i += static_cast<int64_t>(gridDim.x) * kThreads)
-        x[i] += y[i];
-}
-unsigned blocks_of(int64_t n) { return static_cast<unsigned>(std::min<int64_t>((n + kThreads - 1) / kThreads, 1 << 20)); }
-
 __global__ void block_conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int64_t ld_dyn, const float* __restrict__ base,
                                   int width, int group, float* __restrict__ out) {
     const size_t r = blockIdx.x;
@@ -324,24 +298,6 @@ __global__ void top_kernel(const float* __restrict__ logits, int64_t ld, int64_t
 }
 
 }  // namespace
-
-void rms_rows(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream) {
-    if (rows <= 0) return;
-    rms_rows_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, w, eps, width, out);
-    check("rms_rows");
-}
-
-void swiglu(float* gate, const float* up, int64_t n, void* stream) {
-    if (n <= 0) return;
-    swiglu_kernel<<<blocks_of(n), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(gate, up, n);
-    check("swiglu");
-}
-
-void add(float* x, const float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    add_kernel<<<blocks_of(n), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, y, n);
-    check("add");
-}
 
 void block_conv(const float* x, const float* dyn, int64_t ld_dyn, const float* base, int rows, int width, int group, float* out, void* stream) {
     if (rows <= 0) return;

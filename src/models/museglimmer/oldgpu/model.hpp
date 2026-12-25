@@ -44,20 +44,20 @@ private:
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     const std::string& error() const override { return err_; }
 
-    /// Where the first card ends and what crosses the bus for every forward.
+    /// Where the first card ends, and how many of its layers keep their MLP in host memory.
     struct Cut {
-        int first = 0, streamed = 0;
+        int first = 0, hosted = 0;
         bool draft = false;
     };
     /// The stages of a cut.
     std::vector<Stage::Setup> stages_of(const Cut& cut, const model::LoadRequest& req) const;
-    /// The cut with the fewest layers streamed, then the most on the first card; without the drafter only where nothing else
+    /// The cut with the fewest MLPs in host memory, then the most on the first card; without the drafter only where nothing else
     /// makes room.
     bool choose(const model::LoadRequest& req, Cut& cut);
     /// The head's rows cover row `row` of the last feed().
     bool have_head(int row);
 
-    static constexpr int kChunk = 512, kStreamedChunk = 2048;   ///< a prompt's rows at a time; more where layers cross the bus for each
+    static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
 
     /// A chunk's rows between the cards.
     struct Crossing {

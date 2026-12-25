@@ -46,14 +46,15 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     Stage::Setup s;
     s.pack = &pack_, s.file = map_.data();
     s.context = context_;
-    s.chunk = static_cast<int>(std::min<int64_t>(cut.streamed > 0 ? kStreamedChunk : kChunk, context_));
+    s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
+    s.threads = req.pool_workers;
     s.window = cut.draft ? std::clamp(req.spec, 1, kRows) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
         const size_t card = v.size();
         s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards[card].device;
         s.first = first, s.last = card == 0 ? cut.first : pack_.geo.n_layers;
-        s.streamed = card == 0 ? cut.streamed : 0;
+        s.hosted = card == 0 ? cut.hosted : 0;
         v.push_back(s);
     }
     return v;
@@ -89,17 +90,17 @@ bool Model::choose(const model::LoadRequest& req, Cut& cut) {
     if (split && req.gpus.given.size() == 2) most = least = std::clamp(static_cast<int>(req.gpus.given[0] * layers + 0.5), 1, layers - 1);
     for (const bool draft : {true, false}) {
         if (draft && !wanted) continue;
-        for (int streamed = 0; streamed <= most; ++streamed)
-            for (int first = most; first >= std::max(least, streamed); --first) {
+        for (int hosted = 0; hosted <= most; ++hosted)
+            for (int first = most; first >= std::max(least, hosted); --first) {
                 bool yes = false;
-                if (!fits({first, streamed, draft}, yes)) return false;
+                if (!fits({first, hosted, draft}, yes)) return false;
                 if (!yes) continue;
-                cut = {first, streamed, draft};
+                cut = {first, hosted, draft};
                 if (wanted && !draft) basalt::log::warn("basalt museglimmer", "no room for the drafter beside the model: decoding without it");
                 return true;
             }
     }
-    err_ = "a context of " + std::to_string(context_) + " needs " + gib(need[0] + need[1]) + " even with every layer's matrices in host memory, and " + gib(room[0] + room[1]) +
+    err_ = "a context of " + std::to_string(context_) + " needs " + gib(need[0] + need[1]) + " even with every MLP in host memory, and " + gib(room[0] + room[1]) +
            " are free; use a smaller --max-context";
     return false;
 }
@@ -127,8 +128,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         chunk_ = s.chunk, window_ = s.window;
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
-        const std::string streamed = s.streamed > 0 ? ", " + std::to_string(s.streamed) + " of them streamed from host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, streamed.c_str(),
+        const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, hosted.c_str(),
                           s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str());
     }
     if (stages_.size() > 1)

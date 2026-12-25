@@ -4,6 +4,7 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
+#include "oldgpu/blocks.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,8 @@
 namespace basalt::models::museglimmer::oldgpu {
 
 namespace {
+
+using basalt::oldgpu::add, basalt::oldgpu::add_norm, basalt::oldgpu::swiglu;
 
 constexpr int kQ4K = 12, kRank = 256;   ///< the selector's codebooks: a Q4_K block a token
 
@@ -150,7 +153,7 @@ bool Drafter::begin(int rows, bool prompt, cudaEvent_t after, std::string& err) 
 bool Drafter::commit(int rows, int64_t pos0, bool prompt, std::string& err) try {
     const core::OnDevice on(mem_.device);
     const bool cores = prompt && rows > Stage::kFewRows;
-    rms_rows(sum_, hidden_norm_, d_.eps, rows, width_, sum_, stream_);
+    add_norm(sum_, nullptr, hidden_norm_, rows, width_, d_.eps, sum_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
         if (!dense_.run(stream_, l.k, sum_, k_, rows, cores, err, i > 0) || !dense_.run(stream_, l.v, sum_, v_, rows, cores, err, true)) return false;
@@ -173,8 +176,8 @@ void Drafter::rings(std::vector<core::DeviceRegion>& r) const {
 
 bool Drafter::layer(const Layer& l, int64_t pos, std::string& err) {
     const int B = d_.block, E = width_, groups = E / d_.conv_group;
-    const int64_t ld = 4 * static_cast<int64_t>(groups), all = static_cast<int64_t>(B) * E;
-    rms_rows(x_, l.attn_norm, d_.eps, B, E, xn_, stream_);
+    const int64_t ld = 4 * static_cast<int64_t>(groups);
+    add_norm(x_, nullptr, l.attn_norm, B, E, d_.eps, xn_, stream_);
     if (!dense_.run(stream_, l.conv_a, xn_, dyn_, B, false, err)) return false;
     block_conv(xn_, dyn_, ld, l.base_a, B, E, d_.conv_group, b_, stream_);
     if (!dense_.run(stream_, l.q, b_, q_, B, false, err) || !dense_.run(stream_, l.k, b_, k_, B, false, err, true) || !dense_.run(stream_, l.v, b_, v_, B, false, err, true))
@@ -188,16 +191,14 @@ bool Drafter::layer(const Layer& l, int64_t pos, std::string& err) {
     attend_rows(a, B, scratch_, stream_);
     if (!dense_.run(stream_, l.o, gate_, y_, B, false, err)) return false;
     block_conv(y_, dyn_ + 2 * groups, ld, l.base_a + 2 * E, B, E, d_.conv_group, b_, stream_);
-    add(x_, b_, all, stream_);
-
-    rms_rows(x_, l.ffn_norm, d_.eps, B, E, xn_, stream_);
+    add_norm(x_, b_, l.ffn_norm, B, E, d_.eps, xn_, stream_);
     if (!dense_.run(stream_, l.conv_f, xn_, dyn_, B, false, err)) return false;
     block_conv(xn_, dyn_, ld, l.base_f, B, E, d_.conv_group, b_, stream_);
     if (!dense_.run(stream_, l.gate, b_, gate_, B, false, err) || !dense_.run(stream_, l.up, b_, up_, B, false, err, true)) return false;
     swiglu(gate_, up_, static_cast<int64_t>(B) * d_.n_ff, stream_);
-    if (!dense_.run(stream_, l.down, gate_, y_, B, false, err)) return false;
+    if (!dense_.run(stream_, l.down, up_, y_, B, false, err)) return false;
     block_conv(y_, dyn_ + 2 * groups, ld, l.base_f + 2 * E, B, E, d_.conv_group, b_, stream_);
-    add(x_, b_, all, stream_);
+    add(x_, b_, static_cast<int64_t>(B) * E, stream_);
     return true;
 }
 
@@ -216,7 +217,7 @@ bool Drafter::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
     for (const Layer& l : layers_)
         if (!layer(l, pos, err)) return false;
     // row t scores the token after row t - 1's
-    rms_rows(x_ + E, norm_, d_.eps, n, width_, xn_, stream_);
+    add_norm(x_ + E, nullptr, norm_, n, width_, d_.eps, xn_, stream_);
     if (!dense_.run(stream_, s_.last->head_matrix(), xn_, logits_, n, false, err) || !dense_.run(stream_, select_, xn_, sel_, n, false, err)) return false;
     top_rows(logits_, static_cast<int64_t>(V), n, vocab_, top_, stream_);
     if (!good(cudaMemcpyAsync(top_h_, top_, static_cast<size_t>(n) * parts * sizeof(TopPart), cudaMemcpyDeviceToHost, stream_), "a block", err) ||

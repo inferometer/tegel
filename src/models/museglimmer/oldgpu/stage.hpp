@@ -6,12 +6,12 @@
 #include "models/museglimmer/oldgpu/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "oldgpu/dense.hpp"
+#include "oldgpu/host_mlp.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 
 #include <cuda_runtime.h>
 
-#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -84,7 +84,8 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a forward has at most
         int window = 1;                    ///< rows whose logits stay: a decode window's
-        int streamed = 0;                  ///< layers whose matrices stay in host memory and cross the bus for every forward
+        int hosted = 0;                    ///< of its layers, spread over them, keep their MLP in host memory
+        int threads = 0;                   ///< for those (0: as many as the CPU has cores)
     };
     ~Stage();
     /// Device bytes open() takes.
@@ -121,18 +122,13 @@ private:
     struct Layer {
         LayerShape sh;
         SegKv kv;
-        Matrix q, gate, k, v, o, ffn_gate, up, down;
-        std::array<Matrix*, 8> matrices() { return {&q, &gate, &k, &v, &o, &ffn_gate, &up, &down}; }
-        uint8_t* host = nullptr;           ///< a streamed layer's matrices, page-locked, `bytes` in all
-        size_t bytes = 0;
+        Matrix q, gate, k, v, o;
+        basalt::oldgpu::Mlp mlp;
+        int hosted = -1;                   ///< the MLP's place in host_
         const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     };
     bool load(std::string& err);
-    /// Moves a layer's matrices from the file to page-locked memory.
-    bool lock(Layer& l, std::string& err);
     bool buffers(std::string& err);
-    /// Queues the matrices of the `use`-th streamed layer to run, counted from open() on, behind the last use of its slot.
-    bool fetch(int64_t use, std::string& err);
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool mlp(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
 
@@ -141,13 +137,9 @@ private:
     Memory mem_;
     cudaStream_t stream_ = nullptr;
     std::vector<Layer> layers_;
-    // the streamed layers, in turn through two slots on the card: one runs while the next arrives
-    static constexpr int kSlots = 2;
-    std::vector<int> streamed_;
-    cudaStream_t copy_ = nullptr;
-    uint8_t* slot_[kSlots] = {};
-    cudaEvent_t arrived_[kSlots] = {}, left_[kSlots] = {};
-    int64_t uses_ = 0;
+    basalt::oldgpu::HostMlps host_;
+    size_t host_place_ = 0;
+    float* host_rows_ = nullptr;           ///< a window's rows on their way to the CPU and back
     Matrix head_;
     const float* output_norm_ = nullptr;
     Dense dense_;

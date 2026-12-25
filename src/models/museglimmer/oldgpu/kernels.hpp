@@ -10,13 +10,6 @@
 
 namespace basalt::models::museglimmer::oldgpu {
 
-/// out[r] = rms(x[r]) * w over rows of `width` values, at most 8192; w null: no weight. `out` may be `x`.
-void rms_rows(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream);
-/// gate[i] = silu(gate[i]) * up[i].
-void swiglu(float* gate, const float* up, int64_t n, void* stream);
-/// x[i] += y[i].
-void add(float* x, const float* y, int64_t n, void* stream);
-
 /// Rows at positions pos0 + r before their attention: per head, queries and keys through an RMS norm (weighted where there
 /// is a weight [128]), the queries times q_scale, both rotated by the layer's tables; keys and values into their cells.
 /// Row r's heads lie at q + r * n_head * 128, k and v + r * n_kv * 128. q null: keys and values alone.
