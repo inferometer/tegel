@@ -225,10 +225,9 @@ bool Stage::reset(std::string& err) {
     return true;
 }
 
-void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
-    if (n_mamba_ == 0) return;
-    r.push_back({scan_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats()) * 4});
-    r.push_back({history_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.conv_floats()) * 4});
+void Stage::state_regions(float* scan, float* history, int n, const MambaShape& shape, std::vector<core::DeviceRegion>& r) {
+    const size_t s = static_cast<size_t>(shape.scan_floats()), h = static_cast<size_t>(shape.conv_floats());
+    for (size_t i = 0; i < static_cast<size_t>(n); ++i) r.push_back({scan + i * s, s * 4}), r.push_back({history + i * h, h * 4});
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
