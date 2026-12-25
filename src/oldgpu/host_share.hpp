@@ -1,0 +1,53 @@
+// src/oldgpu/host_share.hpp - which of a long feed's experts that are off the card the CPU computes with the card's
+// integers (prompt_host) while the link brings the others.  Both work at once, so the CPU takes those with the fewest
+// rows until both would end together, by the times its last layers took: a busy CPU gets less, a slow one nothing.
+// An expert's output has the same bits on either side.  Free of CUDA, so a CPU test drives it.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+namespace basalt::oldgpu {
+
+class HostShare {
+public:
+    static constexpr double kExpertUs = 100.0;   ///< the CPU's threads reading and unpacking an expert, until timed
+    static constexpr double kRowUs = 17.0;       ///< a row of it
+    static constexpr double kStepsUs = 300.0;    ///< the card's two steps between the CPU's, until timed
+    static constexpr double kMostSlow = 64.0;    ///< against the first guess
+
+    /// What the CPU needs for `experts` with `rows` rows in all.
+    double cpu_us(int experts, int64_t rows) const { return slow_ * (kExpertUs * experts + kRowUs * static_cast<double>(rows)); }
+    double steps_us() const { return steps_us_; }
+
+    /// Of `n` experts, those with the most rows first, how many the link takes.  It needs `link_us` for each after
+    /// `busy_us`; the CPU computes the others, of at most `most_rows` rows in all.
+    int to_link(const int32_t* rows, int n, double link_us, double busy_us, int64_t most_rows) const {
+        int best = n;
+        double least = busy_us + n * link_us;
+        int64_t sum = 0;
+        for (int k = n - 1; k >= 0; --k) {   // the experts from k on are the CPU's
+            sum += rows[k];
+            if (sum > most_rows) break;
+            const double us = std::max(busy_us + k * link_us, steps_us_ + cpu_us(n - k, sum));
+            if (us < least) least = us, best = k;
+        }
+        return best;
+    }
+
+    /// The CPU needed `us` for `experts` with `rows` rows in all, and waited `steps_us` for the card between.
+    void took(int experts, int64_t rows, double us, double steps_us) {
+        const double guess = kExpertUs * experts + kRowUs * static_cast<double>(rows);
+        // one layer held up by something else counts for little: a time above twice the usual one is taken as that
+        if (experts > 0) slow_ = std::min(kMostSlow, slow_ + (std::min(us / guess, 2.0 * slow_) - slow_) / 4.0);
+        steps_us_ += (std::min(steps_us, 2.0 * steps_us_) - steps_us_) / 4.0;
+    }
+    /// A layer left the CPU nothing: its time drifts to the first guess, so that it is tried again.
+    void idle() { slow_ += (1.0 - slow_) / 256.0; }
+
+private:
+    double slow_ = 1.0;   // the CPU's time against the first guess
+    double steps_us_ = kStepsUs;
+};
+
+}  // namespace basalt::oldgpu
