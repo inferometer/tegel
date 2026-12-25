@@ -143,6 +143,7 @@ public:
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::string sampling_refusal(const kernels::SamplerParams& p) const override;
+    bool slot_logit_bias() const override { return m_.backend_active(); }   // h_bias_
     Result set_logit_bias(const float* bias) override;
     // session_decode.cpp
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -181,7 +182,7 @@ private:
     // TEGEL-BEGIN: the backend path draws on the host (session_decode.cpp)
     Result host_draw(const uint32_t* allow_mask, const float* bias, int32_t& token) const;
     float* h_logits_ = nullptr;        // page-locked: the last window's row
-    std::vector<float> h_bias_;        // the request's logit bias; empty: none
+    std::vector<float> h_bias_;        // the request's logit bias, this session's own; empty: none
     std::vector<int32_t> h_history_;   // the tokens before the row's pick
     // TEGEL-END
 

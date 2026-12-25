@@ -6,7 +6,7 @@ import time
 import uuid
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
-from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias, ignores_eos
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
@@ -126,7 +126,7 @@ class RawRoutes:
             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
         if stop is not None:
             sampling["stop"] = stop
-        sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
+        sampling[BIAS_KEY] = checked_bias(req, self.svc.engine, self.svc.stop_ids if ignores_eos(req, spec) else ())
         self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
         self._take_turn(bool(req.get("stream")), prompt=prompt)
         self.svc.load()

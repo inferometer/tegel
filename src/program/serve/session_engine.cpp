@@ -113,15 +113,16 @@ void SessionRuntime::share_host_ram() {
     // not free for a conversation, here or at any park
     const uint64_t in_file = basalt::program::conv_cache::file_cache(usable, session().weights_in_file());
     o.conversation_cache_min_free_mib += (int64_t) (in_file >> 20);
+    const size_t state = session().running_bytes(), locked = state == 0 ? 0 : basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / state;
     const auto share = basalt::program::conv_cache::share_ram(
         usable > in_file ? usable - in_file : 0,
-        ram.capacity(basalt::platform::total_physical_memory()).available, session().running_bytes(), o.max_context,
-        session().cells_bytes(o.max_context), o.prompt_cache_given ? o.prompt_cache : -1);
+        ram.capacity(basalt::platform::total_physical_memory()).available, state, o.max_context,
+        session().cells_bytes(o.max_context), o.prompt_cache_given ? o.prompt_cache : -1, locked > 0 ? (int64_t) locked - 1 : 0);
     check_every = o.prompt_cache_every_given ? o.prompt_cache_every : share.every;
     o.prompt_cache = share.checkpoints;
     if (!o.conversation_cache_mib_given && session().streams_cells()) o.conversation_cache_mib = (int64_t) ((share.parked + (1u << 20) - 1) >> 20);
     basalt::log::info("basalt serve", "conversations in RAM: %d checkpoints of %.1f MiB, one every %lld tokens of a long prompt; "
-                      "%lld MiB for parked conversations", o.prompt_cache, (double) session().running_bytes() / 1048576.0,
+                      "%lld MiB for parked conversations", o.prompt_cache, (double) state / 1048576.0,
                       (long long) check_every, (long long) o.conversation_cache_mib);
 }
 
@@ -155,7 +156,7 @@ void SessionRuntime::print_info() {
                                           : std::string();
     const std::string resident = o.resident_budget_given
         ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
-    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
+    std::printf("INFO limit=1 logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
                 slots.c_str(), resident.c_str());
 }

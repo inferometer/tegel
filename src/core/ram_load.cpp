@@ -142,7 +142,8 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 
 namespace {
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0),
+                        const std::function<void(uint64_t)>& slice_done = {}) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
@@ -175,7 +176,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         return false;
     };
     const uint8_t* alias = nullptr;
-    if (bytes && !p.capped && register_range(0, bytes, alias)) {
+    if (bytes && !p.capped && !slice_done && register_range(0, bytes, alias)) {
         p.registered_bytes = bytes;
         if (device) *device = alias;
     } else if (bytes && bounds.size() >= 2) {
@@ -186,7 +187,10 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
             if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
                 (p.capped && end > p.cap)) break;
             alias = nullptr;
-            if (!register_range(off, end - off, alias)) break;
+            const bool locked = register_range(off, end - off, alias) || (slice_done && register_range(off, end - off, alias));
+            if (!locked && !slice_done) break;
+            if (slice_done) slice_done(p.registered_bytes = end);
+            if (!locked) continue;
             p.slice_starts.push_back(off);
             if (device) p.slice_devices.push_back(alias);
             p.registered_bytes = end;
@@ -213,9 +217,9 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
 }  // namespace
 
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device) {
+               const uint8_t** device, const std::function<void(uint64_t)>& slice_done) {
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
-        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
+        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device, ~uint64_t(0), slice_done);
     RamPin p;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto lock_rest = [&](uint64_t from) {

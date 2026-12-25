@@ -169,8 +169,8 @@ drafter's selector codebooks are not Q4_K" unless `--spec 0` is given. For that 
 hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --revision 50d3ef7c9a
 ```
 
-- **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter. The second
-  reads one prompt chunk while the first reads the next.
+- **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter; two cards of the
+  same kind share the layers evenly. The second reads one prompt chunk while the first reads the next. `--gpu-share` sets the cut.
 - **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
   computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
@@ -193,11 +193,12 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   190-token prompt at 36.8 tok/s with `--spec 16` and 21.4 with `--spec 0`; 128 tokens after a 2,129-token prompt at 21.5 and 21.3.
 - **`basalt generate` on those two cards,** one run each, a question about 2,000 tokens of source code: the prompt is read at about
   1,000 tok/s, then 128 tokens decode at 21.5 tok/s with `--spec 0` and at 14.7 tok/s with `--spec 16`, to the same tokens.
-  `generate` checks all 15 drafts of every window, of which 100 of 495 were kept. The server does not: it chooses each window's
-  length, or none, from the times and drafts it has seen.
-- **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, a 1,980-token prompt and 256 tokens of
-  answer, two runs each: 23.6 and 25.2 tok/s with `--spec 16`, 14.0 and 14.0 tok/s with `--spec 0`, the same text. The answer
-  repeated parts of the document it was asked about, so most drafts were kept (412 of 483); other chats will gain less.
+  That `generate` still checked all 15 drafts of every window, of which 100 of 495 were kept. It now does what the server does:
+  it chooses each window's length, or none, from the times and drafts it has seen.
+- **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, two 1,980-token prompts with 256 tokens of
+  answer each, `--spec 0`: the even cut (26 and 26 layers) reads the prompt in 2.4 to 2.5 s and decodes at 16.4 tok/s; with all but
+  one layer on the first card it is 3.8 s and 14.0 tok/s, with the same text. With `--spec 16` and that full first card one prompt
+  gave 23.6 and 25.2 tok/s. The answer repeated parts of the document, so most drafts were kept (412 of 483); other chats gain less.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat

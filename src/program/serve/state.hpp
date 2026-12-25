@@ -35,6 +35,7 @@
 #include "basalt/program/options.hpp"
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "reply_rows.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
@@ -497,6 +498,7 @@ public:
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
     void prompt_command(const std::string& line);
     std::atomic<bool> stop_req{};
+    std::atomic<long long> limit_line{};   // LIMIT n for the running request (0: none)
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
@@ -521,6 +523,7 @@ public:
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
+        OpenLimit limit;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;

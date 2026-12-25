@@ -11,6 +11,7 @@
 
 namespace fs = std::filesystem;
 using basalt::kernels::cpu::cgroup_cpu_quota;
+using basalt::kernels::cpu::threads_in_quota;
 
 static int g_fail = 0;
 static void require(bool ok, const char* what) {
@@ -69,6 +70,10 @@ int main() {
     put("fs/cpu/cpu.cfs_quota_us", "3200000\n");
     put("fs/cpu/cpu.cfs_period_us", "100000\n");
     require(is(probe("12:cpu,cpuacct:/docker/4f3c2a\n0::/docker/4f3c2a\n"), 32), "v1 hidden path, 32 CPUs");
+
+    require(threads_in_quota(20, 0) == 20 && threads_in_quota(0, 0) == 1, "no quota: every thread, at least one");
+    require(threads_in_quota(20, 7.68) == 6 && threads_in_quota(4, 7.68) == 4, "a quota carries the threads and the caller");
+    require(threads_in_quota(20, 1.5) == 1 && threads_in_quota(20, 0.5) == 1, "a small quota: one thread");
 
     fs::remove_all(dir);
     if (g_fail == 0) std::printf("cpu_quota_test: ok\n");

@@ -35,9 +35,13 @@ public:
     int rows = 3, apart = 1;
     void reading(int64_t tokens) override { left_ = tokens; }
     int64_t unread() const { return left_; }
+    void coming(std::span<const int32_t> tokens) override { coming_ = tokens; }
+    std::span<const int32_t> coming_;
+    bool fed_as_told = true;
     bool feed(const int32_t* t, int n, bool prompt) override {
         fed_.assign(t, t + n);
         if (prompt) left_ -= n;
+        if (prompt) fed_as_told &= t >= coming_.data() && t + n <= coming_.data() + coming_.size();
         pos_ += n;
         settled_ = !prompt;
         return true;
@@ -61,7 +65,9 @@ public:
         pos_ = position;
         return true;
     }
-    bool drafts() const override { return true; }
+    bool drafter = true;
+    double off_card_expert_share() const override { return 0.75; }
+    bool drafts() const override { return drafter; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override {
         for (made = 0; made < n && (made == 0 || need(made, n)); ++made) {
             ids[made] = anchor + 1 + made;
@@ -110,6 +116,16 @@ static void windows() {
           "as many drafts as a window has room for");
     const auto need = [](const float* conf, int j, int) { return conf[j] > 0.8f; };
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
+
+    // windows without a draft layer: the engine fills them with its own proposals (lookup in the conversation)
+    c.drafter = false;
+    d.pos = 2;
+    d.n_tokens = 4;
+    check(s->copy_drafts() && s->decode_window(d).ok() && c.position() == 6, "a window of the engine's drafts decodes");
+    check(s->off_card_expert_share() == 0.75, "the draft policy's first guess of a row's cost sees the experts in RAM");
+    check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
+          "no drafter: the window's rows stay until the engine says which it keeps");
+    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
 }
 
 /// A setting the session cannot draw with is named before the window, and the next request draws.
@@ -153,6 +169,7 @@ public:
     static constexpr int kVocab = 400;
     int whole_rows = 0, lists = 0;
     bool finds = true;
+    int most = kVocab;   // tokens a list may hold
     static float value(int row, int32_t token, int v) { return (float) ((v * 37 + token * 11 + row * 5) % 101) * 0.1f; }
     int64_t vocab() const override { return kVocab; }
     bool feed(const int32_t* t, int n, bool prompt) override {
@@ -167,7 +184,7 @@ public:
     }
     bool shortlist(int row, int n, float temperature, ShortList& out) override {
         out = {};
-        if (!finds) return true;
+        if (!finds || n > most) return true;
         ++lists;
         std::vector<int32_t> ids(kVocab);
         for (int v = 0; v < kVocab; ++v) ids[(size_t) v] = v;
@@ -201,14 +218,16 @@ static void short_lists() {
     d.tokens = tokens.data();
     d.n_tokens = 4;
     d.sampling = &p;
-    const auto same = [&](const char* what) {
+    int unsure = 0;   // rows a list did not decide
+    const auto same = [&](const char* what, bool sure = true) {
         for (const bool finds : {true, false}) {
             c.finds = finds;
             c.whole_rows = c.lists = 0;
             d.pos = c.position();
             d.row_tokens = picks[finds ? 0 : 1];
             if (d.pos + 4 > c.max_context()) s->running_restored(0, nullptr), d.pos = 0;
-            check(s->decode_window(d).ok() && c.whole_rows == (finds ? 0 : 4) && c.lists == (finds ? 4 : 0), what);
+            check(s->decode_window(d).ok() && (c.whole_rows == (finds ? 0 : 4) || !sure) && c.lists == (finds ? 4 : 0), what);
+            if (finds) unsure += c.whole_rows;
             check(s->row_logprobs(0, 4, d.row_tokens, 5, chances[finds ? 0 : 1].data()).ok(), "logprobs of the drawn rows");
         }
         check(std::equal(picks[0], picks[0] + 4, picks[1]), what);
@@ -227,9 +246,51 @@ static void short_lists() {
         same("with penalties too");
         p.greedy = true;
         same("and greedy with penalties");
+        std::vector<float> bans(Listing::kVocab, 0.0f);
+        for (int v = 0; v < Listing::kVocab; ++v)   // the likeliest tokens of every row, and some others
+            if (Listing::value(0, tokens[0], v) > 9.8f || v % 50 == (int) (seed % 50)) bans[(size_t) v] = v % 2 == 0 ? -INFINITY : -100.0f;
+        check(s->set_logit_bias(bans.data()).ok(), "a bias that lowers");
+        same("greedy, with penalties and bans");
+        p.greedy = false;
+        same("sampled, with penalties and bans");
+        p.penalty_last_n = 0;
+        same("sampled, with bans alone");
+        p.top_k = 0, p.top_p = 0.9f, p.temperature *= 0.5f;
+        same("with bans and without a top_k", false);
+        check(s->set_logit_bias(nullptr).ok(), "no bias");
     }
-    const std::vector<float> bias(Listing::kVocab, 0.0f);
+    check(unsure < 200 * 4 / 20, "nearly every row with bans is decided by its list");
+    // a bias lifts a token from outside the list, beside penalties, for the requests that bring one
+    constexpr int32_t kLifted = 7;
+    std::vector<float> lift(Listing::kVocab, 0.0f);
+    lift[kLifted] = 100.0f;
+    for (const bool greedy : {false, true}) {
+        p = {};
+        p.greedy = greedy, p.top_k = 3, p.seed = 5, p.penalty_last_n = 5, p.penalty_present = 1.5f;
+        s->running_restored(0, nullptr);
+        d.pos = 0, d.row_tokens = picks[0];
+        d.history = history.data(), d.history_len = 6;
+        check(s->slot_logit_bias() && s->set_logit_bias(lift.data()).ok() && s->decode_window(d).ok() &&
+                  std::count(picks[0], picks[0] + 4, kLifted) == 4, "a bias lifts a token that no list holds");
+        s->running_restored(0, nullptr);
+        check(s->set_logit_bias(nullptr).ok() && s->decode_window(d).ok() && std::count(picks[0], picks[0] + 4, kLifted) == 0,
+              "the next request draws without it");
+    }
+    std::vector<float> bias(Listing::kVocab, 0.0f);
     c.finds = true;
+    for (int v = 0; v < 150; ++v) bias[(size_t) v] = -INFINITY;
+    p = {};
+    p.top_k = 3, p.seed = 5;
+    for (const int most : {100, (int) Listing::kVocab}) {
+        c.most = most;
+        s->running_restored(0, nullptr);
+        d.pos = 0, d.row_tokens = picks[most == 100];
+        c.whole_rows = c.lists = 0;
+        check(s->set_logit_bias(bias.data()).ok() && s->decode_window(d).ok() && (most == 100 ? c.whole_rows : c.lists) == 4,
+              "more bans than a list holds take the whole row");
+    }
+    check(std::equal(picks[0], picks[0] + 4, picks[1]) && *std::min_element(picks[0], picks[0] + 4) >= 150, "and give the same tokens");
+    check(s->set_logit_bias(nullptr).ok(), "no bias");
     s->running_restored(0, nullptr);
     d.pos = 0;
     check(s->decode_window(d).ok(), "a window with short lists");
@@ -267,8 +328,11 @@ public:
         }
         return all;
     }
-    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool) override {
-        if (refuse || device < 0 || device > 1) return false;
+    int64_t held = 0;   // positions there is room for
+    bool full = false;
+    bool hold(int64_t positions) override { return !full && (held = positions, true); }
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {
+        if (refuse || device < 0 || device > 1 || (!to_host && (int64_t) bytes > (held + 1) / 2 * 2)) return false;
         std::memcpy(to, from, bytes);
         return true;
     }
@@ -330,6 +394,9 @@ static void parking() {
     check(!t->restore_cells_read(kv, pieces, 5).ok(), "of the position asked for only");
     d.refuse = true;
     check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && !t->save_cells(kv, 9).ok(), "a failed copy is an error");
+    d = Parking();
+    d.full = true;
+    check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && same(0, 0), "and so is no room, before anything is copied");
     Counting none;
     const auto n = make_conversation_session(none, "none");
     check(!n->streams_cells() && n->cells_bytes(9) == 0 && n->save_cells(kv, 9).status == Status::NotImplemented, "a conversation without cells is not parked");
@@ -383,6 +450,18 @@ static void checkpoints() {
     r.keep = {40};
     r.kept = [](int64_t) { return false; };
     check(!s->prefill_chunk(r).ok(), "one that is not taken ends the read with an error");
+    for (const int n : {27, 28, 30}) {   // every end wanted, a copy at every second: the last end inside the read has one
+        Aside dense;
+        const auto d = make_conversation_session(dense, "none");
+        r.pos = 0;
+        r.n_tokens = n;
+        r.keep = {3, 6, 9, 12, 15, 18, 21, 24, 27};
+        got.clear();
+        r.kept = [&](int64_t at) { return got.push_back(at), dense.ready(); };
+        check(d->prefill_chunk(r).ok() && got == (n == 27 ? std::vector<int64_t>({6, 12, 18, 24}) : std::vector<int64_t>({3, 9, 15, 21, 27})),
+              "of ends in a row the last inside the read gets its copy");
+    }
+    r.n_tokens = 30;
     Aside broken;
     broken.fail_at = 6;
     const auto b = make_conversation_session(broken, "none");
@@ -473,12 +552,18 @@ int main() {
         for (size_t i = 0; i < rows.size(); ++i) order &= rows[i] == from + (int) i;
         check(order, "the rows from logits_from on, once each and in order");
         check(c.unread() == 0, "the conversation hears how much is read together");
+        check(c.fed_as_told && c.coming_.empty(), "and which tokens, until the read ends");
     }
     PrefillRequest r;
     r.tokens = tokens.data();
     r.n_tokens = (int) tokens.size();
     r.row_logits = [](int row, std::vector<float>&&) { return row < 4; };
-    check(!s->prefill_chunk(r).ok(), "a refused row ends the read with an error");
+    check(!s->prefill_chunk(r).ok() && c.coming_.empty(), "a refused row ends the read with an error");
+    int fed = 0;
+    r.row_logits = nullptr;
+    r.progress = [&](int n) { fed = n; };
+    r.stop = [&] { return fed > 0; };
+    check(s->prefill_chunk(r).ok() && fed == 3 && c.coming_.empty(), "a read that is stopped has no tokens to come");
     windows();
     parking();
     checkpoints();

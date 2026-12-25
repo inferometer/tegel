@@ -1,6 +1,7 @@
 // tests/oldgpu/kernels_test.cpp - the kernels the models share against host references, on every visible card.
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/lowbit_geometry.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
@@ -107,7 +108,7 @@ constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  Quan
                                   QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0,
                                   QuantFormat::Q2_K,    QuantFormat::Q3_K,   QuantFormat::Q4_0,   QuantFormat::Q4_1,
                                   QuantFormat::Q5_0,    QuantFormat::Q5_1,   QuantFormat::IQ1_S,  QuantFormat::IQ1_M,
-                                  QuantFormat::MXFP4};
+                                  QuantFormat::NVFP4,   QuantFormat::MXFP4,  QuantFormat::MXFP8};
 
 void rows_from_the_host() {
     const int width = 768;
@@ -141,6 +142,11 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
             to[0] = static_cast<uint8_t>(116 + rng() % 6);
             continue;
         }
+        if (f == QuantFormat::NVFP4 || f == QuantFormat::MXFP8) {   // four scales, and no code that is not a number
+            for (int i = 0; i < 4; ++i) to[i] = static_cast<uint8_t>(f == QuantFormat::NVFP4 ? 40 + rng() % 20 : 108 + rng() % 5);
+            for (int i = 4; f == QuantFormat::MXFP8 && i < bytes; ++i) to[i] = (to[i] & 127) == 127 ? 0 : to[i];
+            continue;
+        }
         for (int i = 0; i <= (two ? 1 : 0); ++i) {
             const auto scale = static_cast<uint16_t>(0x2000 + rng() % 0x400);
             if (f == QuantFormat::IQ1_M) {   // its nibbles lie at the top of the last four words
@@ -168,12 +174,17 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     ExpertLayer l;
     l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
     const size_t one = matrix(up, s.n_ff, s.n_in);
-    l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + matrix(down, s.n_in, s.n_ff);
+    const size_t scales = scale_tail(l.up_type, l.down_type), matrices = one * (gated ? 2 : 1) + matrix(down, s.n_in, s.n_ff);
+    l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = matrices + scales;
     l.tail = prefill::mmq::read_past_bytes(l.down_type, s.n_ff);
     s.layers = {l};
     const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
     std::vector<uint8_t> w(stride * 3);
     for (int e = 0; e < 3; ++e) random_rows(up, &w[e * stride], s.n_ff * (gated ? 2 : 1), s.n_in), random_rows(down, &w[e * stride + l.down_at], s.n_in, s.n_ff);
+    for (int e = 0; e < 3 && scales != 0; ++e) {
+        const float k[4] = {0.011f + 0.001f * static_cast<float>(e), 0.013f, 0.017f - 0.003f * static_cast<float>(e), 0.0f};
+        std::memcpy(&w[e * stride + matrices], k, sizeof k);
+    }
     const int pairs = rows * s.n_used;   // 11 rows: runs of every length
     std::vector<int32_t> ids(pairs);
     std::vector<std::vector<int32_t>> of(3);
@@ -182,7 +193,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
     const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
 
-    const RowExperts model(s, act, "test");
+    const RowExperts model(s, act, "test", core::device_tensor_cores());
     std::string err;
     ExpertModel::Host h;
     const uint8_t* const blobs[] = {w.data(), w.data() + stride, w.data() + 2 * stride};
@@ -201,11 +212,11 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     const bool same = product->exact(nullptr, run, err) && std::memcmp(out.host().data(), host.data(), host.size() * 4) == 0;
     double size = 0, off = 0;
     for (const float v : host) size += static_cast<double>(v) * v;
-    std::string rounded = "no integer products";
+    std::string rounded = "no rounded products";
     if (rounds && product->rounded(nullptr, run, err)) {
         const std::vector<float> got = out.host();
         for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i]) - host[i], 2);
-        rounded = "integer products' error " + std::to_string(std::sqrt(off / size));
+        rounded = "the rounded products' error " + std::to_string(std::sqrt(off / size));
         if (product->beside_pairs(0) >= pairs) {   // the same experts in host memory, their products on the CPU
             std::vector<ExpertProduct::Work> in_host;
             for (int e = 0; e < 3; ++e) in_host.push_back({w.data() + e * stride, &of[e]});
@@ -245,7 +256,7 @@ void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n
     l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
     s.layers = {l};
     std::string err;
-    const bool made = RowExperts(s, act, "test").make(1, 1, false, err) != nullptr;
+    const bool made = RowExperts(s, act, "test", false).make(1, 1, false, err) != nullptr;
     check(!made && !err.empty(), std::string(what) + " refused: " + err);
 }
 
@@ -262,11 +273,17 @@ int main() {
         router(512, 10), router(128, 6);
         pairs_sum();
         rows_from_the_host();
-        for (const QuantFormat f : kTypes) experts(f, f, true, {}), experts(f, QuantFormat::Q8_0, false, {});
+        for (const QuantFormat f : kTypes) {
+            experts(f, f, true, {});
+            if (f != QuantFormat::NVFP4) experts(f, QuantFormat::Q8_0, false, {});
+        }
+        experts(QuantFormat::NVFP4, QuantFormat::NVFP4, true, {4.0f, 25.0f}), experts(QuantFormat::MXFP8, QuantFormat::Q8_0, true, {4.0f, 25.0f});
+        experts(QuantFormat::MXFP8, QuantFormat::MXFP8, true, {4.0f, 25.0f}, 200);
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
         experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f}), experts(QuantFormat::Q4_K, QuantFormat::Q4_K, false, {0.0f, 16.0f});
         refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});
-        refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
+        refused("NVFP4 without a gate", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, false, {});
+        refused("NVFP4 beside another type", QuantFormat::NVFP4, QuantFormat::Q8_0, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
         experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
         // the CPU's integer products beside the link: ungated, capped, and many rows an expert

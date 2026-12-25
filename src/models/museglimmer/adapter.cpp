@@ -33,6 +33,7 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 #if defined(BASALT_TEGEL_OLDGPU)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+    bool before_sm80() const override { return true; }
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "museglimmer: no dry run for this card's runtime"; }
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseGlimmerModel>(); }

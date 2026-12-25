@@ -3,6 +3,7 @@
 Fork-owned build documentation for the two release profiles. Toolchain
 installation (g++-13, CUDA 12.9 glibc math header patch) is in
 [TOOLCHAIN.md](TOOLCHAIN.md). Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
+How much VRAM, RAM and disk each model needs, and what a PC with 16 GB of RAM can expect: [MEMORY.md](MEMORY.md).
 
 This page is the developers' record of how the build was brought up. To build and run a model, follow the
 [README](../../README.md): it has the cards, drivers, toolkits, build steps and measured speeds. Models run on
@@ -23,6 +24,11 @@ for a quick sm_86 dev configure); only sm_60/61/70/72/75/80/86 are accepted, wit
 subset applied to the per-arch backend libraries. sm_89/90/100/103/110/120/121 are rejected in
 old-GPU profiles (use `-DTEGEL_PROFILE=upstream` for upstream Blackwell donor builds).
 
+A list with `75` holds the integer prompt kernels of sm_75 twice: with the tensor core instructions for RTX 20, and with byte dot
+products for GTX 16, which reports sm_75 too but has no tensor cores. The second form is the library `mmq_dots`, whose modules only
+such a card loads. It takes 42 MB of a program of 283 MB with code for sm_75 and sm_86 and six models (b1aa53c65 on ebe81a749). Lists
+without `75` have no `mmq_dots`; the GTX 10 kernels cannot serve a GTX 16, since sm_61 machine code does not run on sm_75.
+
 `cmake/oldgpu.cmake` validates every arch against `nvcc --list-gpu-arch` and `--list-gpu-code`,
 sets `BASALT_CUDA_ARCHS` (numeric list), `BASALT_CUDA_ARCH_IMAGES` (`sm_XX` list),
 `BASALT_CUDA_ARCH_A` (profile arch list for upstream targets that request it), and defines
@@ -32,7 +38,8 @@ CUDA 12.x + glibc C23 math header conflict.
 
 ## Configure commands
 
-From the checkout. Legacy (CUDA 12.9, g++-13):
+From the checkout, with the path of your own toolkit: NVIDIA's packages put them into `/usr/local/cuda-12.9` and `/usr/local/cuda-13.0`.
+These commands need CMake 3.24, so Ubuntu 24.04's own will do; the README's presets need 3.30. Legacy (CUDA 12.9, g++-13):
 
 ```sh
 cmake -S . -B build-legacy -G Ninja \
@@ -324,10 +331,9 @@ uv sync --group test && .venv/bin/python -m pytest -q
 ### Compromises / known gaps (old-GPU profile)
 
 - Upstream CUDA targets are compiled for the sm_80/86 subset of the profile (`core` carries sm_60..
-  86 for the runtime core; per-family backend libs carry their own archs). On sm_60/61/70/72/75 an
-  old-GPU model path that calls an upstream kernel direct will get a CUDA "no kernel image"
-  error unless routed through a backend/T5/T6/T7 path; no such kernel is silently stubbed without
-  an explicit refusal in the callers listed above.
+  86 for the runtime core; per-family backend libs carry their own archs). A model without an old-GPU
+  runtime of its own (`ModelAdapter::before_sm80`) is refused at the start when one of the cards is older
+  than sm_80, with the models that run on it.
 - The upstream prompt and decode kernels for Blackwell stay stubbed: prompt GEMMs, `window_gemm`,
   GDN/QSA/hyper-connection kernels and TMA attention paths refuse at runtime with a clear message. The
   models of the README's table do not use them on old cards: they run on the old-GPU runtimes.

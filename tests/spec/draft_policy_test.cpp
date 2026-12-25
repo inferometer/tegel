@@ -17,6 +17,13 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+// Lookup windows alone, where a row costs as much as a plain token:
+//  17. a size not run for a while keeps its measured cost (not the guessed shape), and a middling copy is not taken.
+//  18. a server's first windows at three times their cost do not rule short matches out for good: after a while one
+//      window is tried again and the steady matches are taken; where a row costs a token the retries stay few; a
+//      drafter's window grows again the same way, and may_verify agrees with it.
+//  19. a copy with a match in every round still times a plain round now and then, so a row that costs more than a token
+//      is noticed and the windows stop; where rows are cheap the plain rounds cost under 1 %.
 // Drafting against plain rounds (draft_next, observe_round):
 //  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
@@ -301,6 +308,96 @@ int run_draft_policy_test() {
         for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
             finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
         check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
+    }
+    {
+        DraftPolicy p(4);
+        for (int i = 0; i < 20; ++i) p.observe(false, 1, 0, 0, 10.0);
+        for (int i = 0; i < 12; ++i) {                                     // windows of 3 rows: three plain rounds, half kept
+            p.observe(true, 3, 1, 4, 30.0);
+            for (int j = 0; j < 5; ++j) p.observe(false, 1, 0, 0, 10.0);
+        }
+        for (int i = 0; i < 100; ++i) p.observe(false, 1, 0, 0, 10.0);     // ordinary text: plain rounds only
+        check(p.cost_ms(3) > 2.5 * p.cost_ms(1), "a size not run lately keeps its measured cost");
+        check(p.cost_ms(2) > 1.7 * p.cost_ms(1) && p.cost_ms(4) > 3.2 * p.cost_ms(1), "the sizes beside it follow the measured rows");
+        check(!p.choose_window(nullptr, 0, 3, 4).lookup, "a middling copy is not taken where a row costs a token");
+    }
+    {
+        // every round offers 3 drafts behind a 4-token match; four of five drafts are right (or every second one);
+        // a window of t rows costs 10 (1 + row (t - 1)) ms, the first `cold` windows three times that
+        struct Run { int windows = 0, late = 0; double speed = 0.0; };
+        const auto serve = [](double row, int wrong_every, int cold, int tokens) {
+            DraftPolicy p(4);
+            Run r;
+            double ms = 0.0;
+            int tok = 0, draft = 0;
+            for (int i = 0; i < 20; ++i) p.observe(false, 1, 0, 0, 10.0);
+            while (tok < tokens) {
+                const DraftPolicy::Pick k = p.choose_window(nullptr, 0, 3, 4);
+                if (!k.lookup) {
+                    p.observe(false, 1, 0, 0, 10.0);
+                    ms += 10.0;
+                    ++tok;
+                    continue;
+                }
+                int a = 0;
+                while (a < k.t - 1 && ++draft % wrong_every != 0) ++a;
+                const double c = 10.0 * (1.0 + row * (k.t - 1)) * (r.windows < cold ? 3.0 : 1.0);
+                p.observe(true, k.t, a, 4, c);
+                ms += c;
+                if (2 * tok >= tokens) ++r.late;
+                tok += a + 1;
+                ++r.windows;
+            }
+            r.speed = tok * 10.0 / ms;
+            return r;
+        };
+        const Run warm = serve(0.35, 5, 0, 3000), cold = serve(0.35, 5, 3, 3000), dear = serve(1.0, 2, 0, 4000);
+        check(cold.late > 300 && cold.speed > 0.9 * warm.speed, "slow first windows: steady short matches are taken again");
+        check(dear.windows <= 16 && dear.speed > 0.99, "a row that costs a token: the retries stay few");
+
+        DraftPolicy d(4);
+        const float ch[3] = {0.7f, 0.7f, 0.7f};
+        for (int i = 0; i < 20; ++i) d.observe_window(ch, 1, 0, 10.0);
+        for (int i = 0; i < 6; ++i) {                                             // a cold start between plain rounds
+            d.observe_window(ch, 3, 1, 4.0 * 17.0);
+            for (int j = 0; j < 4; ++j) d.observe_window(ch, 1, 0, 10.0);
+        }
+        const bool out = d.window(ch, 3) == 1;
+        int grew = -1;
+        bool agree = true;
+        for (int i = 0; i < 600 && grew < 0; ++i) {
+            const int t = d.window(ch, 3);
+            agree = agree && (t < 2 || d.may_verify(ch, 0, 3));
+            if (t > 1) grew = i;
+            else d.observe_window(ch, 1, 0, 10.0);
+        }
+        check(out && grew > 64 && agree, "a drafter's window priced out by a cold start is tried again, and may_verify allows it");
+        for (int i = 0; i < 40; ++i) d.observe_window(ch, d.window(ch, 3), 2, 10.0 + 3.5 * (d.window(ch, 3) - 1));
+        check(d.window(ch, 3) > 1, "and stays open at its steady cost");
+    }
+    {
+        // every round offers 3 drafts behind a 30-token match and all are right; a window of t rows costs 10 (1 + row (t - 1)) ms
+        const auto copy = [](double row, int tokens, int& late_windows) {
+            DraftPolicy p(4);
+            double ms = 0.0;
+            int tok = 0;
+            late_windows = 0;
+            while (tok < tokens) {
+                const DraftPolicy::Pick k = p.choose_window(nullptr, 0, 3, 30);
+                const int t = k.lookup ? k.t : 1;
+                const double c = 10.0 * (1.0 + row * (t - 1));
+                if (k.lookup) p.observe(true, t, t - 1, 30, c);
+                else p.observe(false, 1, 0, 0, c);
+                if (t > 1 && 2 * tok >= tokens) ++late_windows;
+                ms += c;
+                tok += t;
+            }
+            return tok * 10.0 / ms;
+        };
+        int dear_late = 0, cheap_late = 0;
+        const double dear = copy(1.5, 6000, dear_late), cheap = copy(0.35, 6000, cheap_late);
+        check(dear_late < 200 && dear > 0.85, "a copy whose rows cost 1.5 tokens: the windows stop");
+        check(cheap > 1.93 && cheap_late > 700, "a copy whose rows are cheap: the plain rounds cost under 1 %");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

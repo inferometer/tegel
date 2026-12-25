@@ -1,12 +1,17 @@
 // src/models/mistral5/oldgpu/model.cpp - see model.hpp.
 #include "models/mistral5/oldgpu/model.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "oldgpu/cells.hpp"
+#include "oldgpu/fit.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -17,6 +22,7 @@ namespace basalt::models::mistral5::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
+constexpr int kLeastChunk = 512;      // a card too small for this many rows of a prompt at a time is refused
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (MoE layer, expert), the profile's order first. The profile counts the drafter's layer, which this runtime lacks.
@@ -37,31 +43,59 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     return true;
 }
 
-/// `why` stays empty when the main card holds every layer for this context and the helper enough experts to be worth it.
-bool helper_fits(const Stage::Setup& s, std::string& why, std::string& err) {
+std::string gib(uint64_t b) {
+    char t[32];
+    std::snprintf(t, sizeof t, "%.2f GiB", static_cast<double>(b) / kGiB);
+    return t;
+}
+
+/// `why` stays empty when the card holds the stage for this context, and the helper, if there is one, enough experts to be worth it.
+bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     Stage::Need need;
     if (!Stage::need(s, need, err)) return false;
     const auto room = [&](int device, uint64_t& free) {
         const core::OnDevice on(device);
         size_t f = 0, all = 0;
-        const cudaError_t e = cudaMemGetInfo(&f, &all);
+        const cudaError_t e = core::gpu_mem_info(&f, &all);
         free = f;
         if (e != cudaSuccess) err = std::string("free memory: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     };
     uint64_t main = 0, helper = 0;
-    if (!room(s.device, main) || !room(s.helper, helper)) return false;
-    const auto gib = [](uint64_t b) {
-        char t[32];
-        std::snprintf(t, sizeof t, "%.2f GiB", static_cast<double>(b) / kGiB);
-        return std::string(t);
-    };
+    if (!room(s.device, main) || (s.helper >= 0 && !room(s.helper, helper))) return false;
     const uint64_t experts = static_cast<uint64_t>(s.pack->geo.n_expert) * s.pack->experts.front().blob_bytes;
     if (need.main + s.keep_free > main)
-        why = "every layer on the main card takes " + gib(need.main + s.keep_free) + " with a context of " + std::to_string(s.context) + ", and " + gib(main) + " are free";
-    else if (need.helper + HeadPart::bytes(*s.pack) + s.keep_free + experts > helper)
+        why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + " on card " + std::to_string(s.device) +
+              " with a context of " + std::to_string(s.context) + " and " + std::to_string(s.chunk) + " rows of a prompt at a time, and " + gib(main) + " are free";
+    else if (s.helper >= 0 && need.helper + HeadPart::bytes(*s.pack) + s.keep_free + experts > helper)
         why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
     return true;
+}
+
+/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to kLeastChunk. `why` is
+/// empty when there is one.
+bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, std::string& why, std::string& err) {
+    bool read = true;
+    (void) basalt::oldgpu::halve_to_fit(chunk, kLeastChunk, [&](int rows) {
+        why.clear();
+        for (Stage::Setup* s : stages) {
+            s->chunk = rows;
+            read = read && fits(*s, why, err);
+            if (!read || !why.empty()) break;
+        }
+        return !read || why.empty();
+    });
+    return read;
+}
+
+/// The longest context up to `most` that fits with prompt chunks of `rows`, 0 for none.
+int64_t longest_context(std::vector<Stage::Setup> stages, int64_t most, int rows) {
+    return basalt::oldgpu::largest_to_fit(1024, most, [&](int64_t context) {
+        std::string why, err;
+        std::vector<Stage::Setup*> v;
+        for (Stage::Setup& s : stages) s.context = context, v.push_back(&s);
+        return fit_chunk(v, rows, why, err) && why.empty() && v.front()->chunk == rows;
+    });
 }
 
 /// The first block of the second card: the MoE layers divide as the shares do.
@@ -164,45 +198,71 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
-    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
-    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kMistral5Reserve.mib)) << 20;
+    const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
+    const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
+    s.keep_free = static_cast<uint64_t>(std::max(0, reserve)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
     const bool two = req.gpus.cards.size() > 1;
-    s.half_cores = std::all_of(req.gpus.cards.begin(), req.gpus.cards.end(), [](const model::GpuCards::Card& c) {
-        const core::OnDevice on(c.device);
-        return has_prompt_attend();
-    });
+    std::vector<int> devices{s.device};
+    for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
+    s.half_cores = core::devices_tensor_cores(devices);
     if (two) s.head_rows = HeadPart::first(g);
     bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
     if (helper) {
         if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
         s.helper = req.gpus.cards.at(1).device;
         std::string why;
-        if (!helper_fits(s, why, err_)) return fail(err_);
+        // on its own a card that would need shorter chunks is better off sharing the layers
+        if (req.gpus.mode == program::GpuMode::Peer ? !fit_chunk({&s}, chunk, why, err_) : (s.chunk = chunk, !fits(s, why, err_))) return fail(err_);
         if (!why.empty() && req.gpus.mode == program::GpuMode::Peer) return fail("--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context");
         helper = why.empty();
         if (req.gpus.mode == program::GpuMode::Auto) basalt::log::info("basalt mistral5", "gpu-mode auto: %s", helper ? "peer" : ("split, " + why).c_str());
         if (!helper) s.helper = -1;
     }
     const bool split = two && !helper;
+    Stage::Setup later = s;
     if (split) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
-        s.last = cut_blocks(g, share);
+        later.first = s.last = cut_blocks(g, share);
+        later.device = c[1].device;
     }
-    if (two) {   // before the experts take the rest of the cards
+    if (two) {   // before the free memory is read
         head_rest_ = std::make_unique<HeadPart>();
         if (!head_rest_->open(pack_, map_.data(), helper ? s.helper : s.device, err_)) return fail(err_);
+    }
+    if (!helper) {
+        std::string why;
+        std::vector<Stage::Setup> setups = {s};
+        std::vector<Stage::Setup*> stages = {&s};
+        if (split) setups.push_back(later), stages.push_back(&later);
+        if (!fit_chunk(stages, chunk, why, err_)) return fail(err_);
+        if (!why.empty()) {
+            const int64_t longest = longest_context(setups, context_, kLeastChunk);
+            const int64_t quick = longest_context(setups, context_, chunk);
+            const std::string slow = quick > 0 && quick < longest ? " (above " + std::to_string(quick) + " long prompts are read in shorter chunks and take longer)" : "";
+            return fail(why + (longest > 0 ? ": --max-context " + std::to_string(longest) + " is the most that fits" + slow : ": no context fits") +
+                        ", or free some of the card's memory" + (two ? "" : ", or add a card with --gpu 0,1"));
+        }
+        if (s.chunk < chunk) {
+            const int64_t longest = longest_context(setups, context_, chunk);
+            const std::string better = longest > 0 ? "; --max-context " + std::to_string(longest) + " gives up the longer context and keeps the speed" : "";
+            basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt can take several times as long%s",
+                              static_cast<long long>(context_), s.chunk, chunk, better.c_str());
+        }
+    }
+    chunk_ = s.chunk;
+    if (req.hold_checkpoints) {
+        const core::OnDevice on(s.device);
+        req.hold_checkpoints(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float), context_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
     if (split) {
-        s.device = req.gpus.cards[1].device;
-        s.first = std::exchange(s.last, static_cast<int>(g.blocks.size()));
         second_ = std::make_unique<SecondStage>();
-        if (!second_->open(s, err_)) return fail(err_);
+        if (!second_->open(later, err_)) return fail(err_);
         stages_.push_back(&second_->stage);
     }
     for (const Stage* t : stages_)
@@ -225,13 +285,26 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = 0;
+    pos_ = last_rows_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
+    last_rows_ = 0;
+    if (!advance(tokens, n, prompt)) {
+        // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
+        std::string dropped;
+        if (second_) (void) second_->settle(dropped);
+        return false;
+    }
+    pos_ += n;
+    last_rows_ = n;
+    return true;
+}
+
+bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
     const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
@@ -242,8 +315,6 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (prompt) second_->queue(n, pos_, cores);
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
-    pos_ += n;
-    last_rows_ = n;
     return true;
 }
 
@@ -265,6 +336,28 @@ void Model::running_state(core::RunningState& s) const {
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
     s.peer_device = second_->stage.device();
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    for (const Stage* s : stages_)
+        for (int l = 0; l < s->n_caches(); ++l) {
+            const Cache c = s->cache(l);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 2, kSdsaHeadDim, {{c.kv, kKvRowBytes}, {c.idx, kIdxRowBytes}}));
+        }
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    for (const Stage* s : stages_)
+        if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
+    return false;
+}
+
+uint64_t Model::weights_in_file() const {
+    uint64_t n = 0;
+    for (const Stage* s : stages_) n += s->experts().in_file_bytes();
+    return n;
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {

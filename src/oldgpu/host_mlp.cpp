@@ -5,12 +5,15 @@
 #include "backend/common/weight_memory.hpp"
 #include "oldgpu/row_product.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::oldgpu {
 namespace {
 
 constexpr size_t kAlign = 256;
+constexpr double kSlow = 2.5;   ///< the CPU's time for an MLP's few rows over the link's from which the link takes them all
 
 bool good(cudaError_t e, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -30,12 +33,18 @@ size_t lay_out(M& m, F f) {
     return at;
 }
 
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+/// `to` follows `seen` by a quarter; the first one sets it.
+void follow(double& to, double seen) { to = to == 0 ? seen : to + (seen - to) / 4; }
+
 }  // namespace
 
 HostMlps::~HostMlps() {
     if (link_ != nullptr) cudaStreamSynchronize(link_);
     for (Place& p : places_) {
         if (p.p != nullptr) backend::WeightMemory::instance().free(p.p);
+        if (p.begun != nullptr) cudaEventDestroy(p.begun);
         if (p.ready != nullptr) cudaEventDestroy(p.ready);
         if (p.used != nullptr) cudaEventDestroy(p.used);
     }
@@ -44,7 +53,7 @@ HostMlps::~HostMlps() {
 }
 
 void share_with_cpu(Mlp& m) {
-    for (Matrix* x : {&m.gate, &m.up, &m.down}) x->on_cpu = row_product_takes(static_cast<backend::QuantFormat>(x->type), x->n_in);
+    for (Matrix* x : {&m.gate, &m.up, &m.down}) x->on_cpu = x->scales == nullptr && row_product_takes(static_cast<backend::QuantFormat>(x->type), x->n_in);
 }
 
 size_t HostMlps::bytes(const Mlp& m) {
@@ -80,25 +89,95 @@ bool HostMlps::open(const Dense& dense, size_t place_bytes, std::string& err) {
     if (!good(cudaStreamCreateWithFlags(&link_, cudaStreamNonBlocking), err)) return false;
     for (Place& p : places_)
         if (!good(backend::WeightMemory::instance().alloc(reinterpret_cast<void**>(&p.p), place_bytes), err) ||
-            !good(cudaEventCreateWithFlags(&p.ready, cudaEventDisableTiming), err) || !good(cudaEventCreateWithFlags(&p.used, cudaEventDisableTiming), err))
+            !good(cudaEventCreate(&p.begun), err) || !good(cudaEventCreate(&p.ready), err) || !good(cudaEventCreateWithFlags(&p.used, cudaEventDisableTiming), err))
             return false;
     for (Held& h : mlps_)
         for (Matrix* x : {&h.m.gate, &h.m.up, &h.m.down}) dense.load(*x);
+    // the first MLP crosses now: it is the link's first time, and with one or two MLPs they stay on the card
+    if (!bring(0, 0, err) || !good(cudaEventSynchronize(places_[0].ready), err)) return false;
+    copied(places_[0]);
     return true;
 }
 
 bool HostMlps::bring(int i, int place, std::string& err) {
     Place& p = places_[place];
     const Held& h = mlps_[static_cast<size_t>(i)];
-    p.holds = i;
-    return good(cudaStreamWaitEvent(link_, p.used, 0), err) && good(cudaMemcpyAsync(p.p, h.host, h.bytes, cudaMemcpyHostToDevice, link_), err) &&
-           good(cudaEventRecord(p.ready, link_), err);
+    p.holds = i, p.timed = false, p.wanted = false;
+    p.due = link_free_ = std::max(now_s(), link_free_) + link_byte_ * static_cast<double>(h.bytes);
+    return good(cudaStreamWaitEvent(link_, p.used, 0), err) && good(cudaEventRecord(p.begun, link_), err) &&
+           good(cudaMemcpyAsync(p.p, h.host, h.bytes, cudaMemcpyHostToDevice, link_), err) && good(cudaEventRecord(p.ready, link_), err);
+}
+
+void HostMlps::copied(Place& p) {
+    float ms = 0;
+    if (p.timed || cudaEventElapsedTime(&ms, p.begun, p.ready) != cudaSuccess) return;
+    p.timed = true;
+    follow(link_byte_, 1e-3 * static_cast<double>(ms) / static_cast<double>(mlps_[static_cast<size_t>(p.holds)].bytes));
+}
+
+bool HostMlps::send_ahead(int i, int rows, bool card, double now, std::string& err) {
+    const Pace& pace = pace_[rows];
+    const int n = static_cast<int>(mlps_.size());
+    if (pace.cpu == 0) return true;   // the CPU has not shown its time for so many rows
+    for (int place = 0; place < 2; ++place) {
+        Place& p = places_[place];
+        const Place& other = places_[place ^ 1];
+        if (p.wanted || (card && p.holds == i)) continue;
+        // the layers' way from here, every MLP that is not due on the card taken by the CPU
+        double at = now + (card ? 0 : pace.cpu * static_cast<double>(mlps_[static_cast<size_t>(i)].bytes));
+        for (int k = 1; k < n; ++k) {
+            const int j = (i + k) % n;
+            const double bytes = static_cast<double>(mlps_[static_cast<size_t>(j)].bytes);
+            at += pace.between;
+            if (other.holds == j) continue;   // the card's
+            if (p.holds == j) break;          // what this place has comes first
+            // a copy that comes a little late is waited for (few()): that costs less than leaving the place empty
+            if (at + pace.cpu * bytes / 4 >= std::max(now, link_free_) + link_byte_ * bytes) {
+                if (!bring(j, place, err)) return false;
+                p.wanted = true;
+                break;
+            }
+            at += pace.cpu * bytes;
+        }
+    }
+    return true;
+}
+
+bool HostMlps::few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::string& err) {
+    if (rows < 1 || rows > kFew) return err = "the MLPs in host memory: " + std::to_string(rows) + " rows are not a few", false;
+    const double now = now_s();
+    const Held& h = mlps_[static_cast<size_t>(i)];
+    // While the CPU computes one MLP the link fills both places at most, so a CPU that needs three copies' time gains nothing
+    // and loses to the memory both read (kSlow, measured): then every MLP crosses, as for a chunk. Its time sinks slowly
+    // there, and below the limit the CPU shows it anew.
+    if (Pace& pace = pace_[rows]; pace.cpu > kSlow * link_byte_) {
+        pace.cpu -= pace.cpu / 1024;
+        if (pace.cpu > kSlow * link_byte_) return card = true, on_card(i, s, m, err);
+        pace.cpu = 0;
+    }
+    card = false;
+    for (Place& p : places_) {
+        if (p.holds != i) continue;
+        // there already, or nearer than the CPU's own time for it
+        if (cudaEventQuery(p.ready) == cudaSuccess) copied(p), card = true;
+        else card = p.due - now < pace_[rows].cpu * static_cast<double>(h.bytes);
+        p.wanted = false;
+        if (!card) continue;
+        m = h.m;
+        for (Matrix* x : {&m.gate, &m.up, &m.down}) x->w = p.p + (x->w - h.host);
+        if (!good(cudaStreamWaitEvent(s, p.ready, 0), err)) return false;
+    }
+    if (!send_ahead(i, rows, card, now, err)) return false;
+    if (card) last_ = i, last_rows_ = rows, left_ = now_s();
+    return true;
 }
 
 bool HostMlps::on_card(int i, cudaStream_t s, Mlp& m, std::string& err) {
     int place = places_[0].holds == i ? 0 : 1;
     if (places_[place].holds != i && !bring(i, place, err)) return false;
     if (const int next = (i + 1) % static_cast<int>(mlps_.size()); places_[0].holds != next && places_[1].holds != next && !bring(next, place ^ 1, err)) return false;
+    places_[0].wanted = places_[1].wanted = false;
+    last_ = -1;
     const Held& h = mlps_[static_cast<size_t>(i)];
     m = h.m;
     for (Matrix* x : {&m.gate, &m.up, &m.down}) x->w = places_[place].p + (x->w - h.host);
@@ -113,10 +192,17 @@ bool HostMlps::used(int i, cudaStream_t s, std::string& err) {
 
 bool HostMlps::run(int i, const float* x, float* y, int rows, int threads, std::string& err) {
     const Mlp& m = mlps_[static_cast<size_t>(i)].m;
-    const auto host = [](const Matrix& w) { return backend::common::CpuMatrix{static_cast<backend::QuantFormat>(w.type), w.w, w.n_out, w.n_in}; };
+    const auto host = [](const Matrix& w) { return backend::common::CpuMatrix{static_cast<backend::QuantFormat>(w.type), w.w, w.n_out, w.n_in, w.scale}; };
+    const double from = now_s();
     const backend::Result r = backend::common::run_cpu_swiglu(host(m.gate), host(m.up), host(m.down), x, y, rows, threads);
-    if (!r.ok()) err = r.message;
-    return r.ok();
+    if (!r.ok()) return err = r.message, false;
+    if (rows > kFew) return true;
+    // the pace of a few rows: this MLP's time, and the layers' since the MLP before it in the same round
+    Pace& pace = pace_[rows];
+    if (last_ >= 0 && last_ < i && last_rows_ == rows) follow(pace.between, from - left_);
+    left_ = now_s(), last_ = i, last_rows_ = rows;
+    follow(pace.cpu, (left_ - from) / static_cast<double>(mlps_[static_cast<size_t>(i)].bytes));
+    return true;
 }
 
 }  // namespace basalt::oldgpu

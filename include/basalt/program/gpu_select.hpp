@@ -95,6 +95,11 @@ struct GpuModes {
 std::string check_gpu_modes(const GpuChoice& choice, const std::string& model, const GpuModes& modes,
                             const std::vector<GpuCard>& visible = {});
 
+/// For a model without kernels for cards before sm_80: empty when none of the chosen cards is one, else the refusal, with
+/// the models that run on it.
+std::string check_before_sm80(const GpuChoice& choice, const std::string& model, const std::vector<std::string>& others,
+                              const std::vector<GpuCard>& visible);
+
 /// The visible cards: CUDA_VISIBLE_DEVICES when set (integers read as nvidia-smi numbers), else every card the NVIDIA
 /// management library lists, with what that library says about each. `known` false: neither was available.
 std::vector<GpuCard> visible_gpus(bool& known);

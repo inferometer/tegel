@@ -11,7 +11,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
-from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias, ignores_eos
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages
@@ -21,10 +21,7 @@ from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens, _clean_log_token
-
-
-HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+from serve.handler_body import _checked_max_tokens, _once
 
 
 class ChatRoutes:
@@ -46,13 +43,15 @@ class ChatRoutes:
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
             tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
             req.get("parallel_tool_calls") is not False), tools)
+        no_eos = ignores_eos(req, req[GRAMMAR_KEY])
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req, session)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
-        req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+        # a bad logit_bias is a 400 before streaming
+        req[BIAS_KEY] = checked_bias(req, self.svc.engine, self.svc.stop_ids if no_eos else ())
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
@@ -217,19 +216,10 @@ class ChatRoutes:
                 req.get("parallel_tool_calls") is not False), tools)
         except ValueError as e:
             raise ResponsesError(str(e), "grammar") from None
-        noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
-        fresh = sorted(set(skipped) - noted)
+        noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())
+        fresh = _once(noted, skipped, responses_api.HOSTED_TOOLS)
         if fresh:
-            to_log = []
-            for name in fresh:
-                if name in responses_api.HOSTED_TOOLS:
-                    noted.add(name)
-                    to_log.append(name)
-                elif len(noted) < HOSTED_TOOLS_NOTED_MAX:
-                    noted.add(name)
-                    to_log.append(_clean_log_token(name))
-            if to_log:
-                print(f"[server] warning: /v1/responses ignores hosted tools {', '.join(to_log)}", flush=True)
+            print(f"[server] warning: /v1/responses ignores hosted tools {', '.join(fresh)}", flush=True)
         try:
             self.svc.reasoning_budget(req)                    # a bad value is a 400 before streaming
         except ValueError as e:

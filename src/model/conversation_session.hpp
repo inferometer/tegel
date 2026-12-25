@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,9 @@ public:
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
     /// that the output does not depend on feed_rows().
     virtual void reading(int64_t tokens) { (void) tokens; }
+    /// Those tokens, for a runtime that fetches what a feed() needs before it comes. They stay where they are until the next
+    /// call, which names none when the read has ended, also early.
+    virtual void coming(std::span<const int32_t> tokens) { (void) tokens; }
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
@@ -96,6 +100,8 @@ public:
     virtual void aside_state(core::RunningState& s) const { (void) s; }
     /// The layers' cells below `positions`; none for a runtime whose conversations cannot be parked.
     virtual std::vector<ConversationCells> cells(int64_t positions) const { (void) positions; return {}; }
+    /// Room for the cells below `positions`, before a restore writes them.
+    virtual bool hold(int64_t positions) { (void) positions; return true; }
     /// The positions behind one pooled row of cells().
     virtual int64_t pooled_cells() const { return 1; }
     /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have
@@ -108,6 +114,8 @@ public:
     virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
+    /// ModelSession::off_card_expert_share(): the share of the routed experts no card has a place for.
+    virtual double off_card_expert_share() const { return 0.0; }
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
     virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;

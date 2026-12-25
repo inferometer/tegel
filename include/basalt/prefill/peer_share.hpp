@@ -34,6 +34,9 @@ public:
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
         int stage_bufs = 2;            ///< groups staged at once (1 to kMaxStageBufs)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+        bool lent = false;             ///< the second card's buffers are the caller's memory, named by `lend`
+        /// The second card reads a layer's activations and tables with a kernel, not behind the experts its copy engine has queued.
+        bool inputs_by_kernel = false;
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.
     static uint64_t main_bytes(const Dims& d);
@@ -46,6 +49,12 @@ public:
     PeerShare& operator=(const PeerShare&) = delete;
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    /// With Dims::lent, before the first `prepare` or `run`: `bytes` of the second card's memory for its buffers, 256-byte
+    /// aligned, with as many staging buffers as fit, Dims::stage_bufs at most.  No work of the caller may still write to it.  The
+    /// memory is the caller's again after `settle`.
+    bool lend(void* memory, uint64_t bytes, std::string& err);
+    /// Waits until nothing of the share is under way on either card and forgets what was prepared; false when a call of it failed.
+    bool settle(std::string& err);
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {
@@ -107,6 +116,12 @@ public:
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
     /// their copies go on while the main card reads the layer's attention. `run` then takes the same experts, in order.
     void prepare(const Layer& L, const std::vector<Expert>& experts);
+    /// Adds one group, at most launch_experts, to the ones prepared.  False when the staging buffers are all taken.
+    bool prepare_group(const Layer& L, const std::vector<Expert>& experts);
+    /// How many of the prepared groups are still on their way.
+    int preparing() const;
+    /// Microseconds an expert took on its way into the prepared groups, the shortest by group; 0 before two of them have arrived.
+    double staged_us() const;
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream` (or on `input_ready_event` when
     /// provided, allowing overlap with subsequent work on `main_stream` that does not modify x, w_main, or dst); the
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row), or in

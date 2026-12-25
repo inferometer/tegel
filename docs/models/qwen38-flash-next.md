@@ -21,8 +21,17 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
 - **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
 - **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
 - **One request at a time** (`max-running` 1), and text only: `vision` is refused.
-- **No drafter.** Leave `spec` unset: above 1 it stops the start with `--spec needs a drafter: --mtp FILE`. No draft layer has been run
-  with this model on these cards. A pack that carries a drafter, as Basalt's own do, is refused.
+- **No draft layer.** None has been run with this model on these cards, and a pack that carries a drafter, as Basalt's own
+  do, is refused. A server drafts by lookup in the conversation instead ([Qwen4's page](qwen4-35b-a3b.md#drafting) describes
+  it): on by default on two cards, where it was measured, and on one card only with `--suffix-draft 3` or `--spec 4`, since
+  no run has measured this model there. `--suffix-draft 0` or `--spec 1` gives plain decode. Outside a server, `spec` above 1 stops
+  the start with `--spec needs a drafter`.
+- **Lookup, measured** on RTX 3070 + RTX 2070 SUPER (220 W and 215 W, `"gpu-mode": "split"`) with GSQ-RCO-IQ3_XXS at v0.10.0
+  (commit 5988a11ac), `--max-context 32768`, against `--suffix-draft 0`, two server starts of each in turn: a module written
+  out again with one name changed (prompt 1,886, 256 new tokens) 41.0 and 40.7 tok/s plain, 64.4 and 65.2 with lookup, 190
+  of 190 drafts kept; a new story (prompt 1,913, 300 new tokens) 47.3 and 47.8 plain, 47.4 and 47.4 with lookup, 1 of 5
+  drafts kept. The text was the same in every start, greedy and for the code sampled with a seed. With two starts a side a
+  loss of about 1 % on new text is not excluded, and other programs ran on the PC during the run. One card has no run.
 - **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
 
 The rest of this page describes Blackwell cards.
@@ -90,7 +99,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Drafting
 
-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
+On when the pack has the MTP drafter (GTX 10, RTX 20 and RTX 30 cards: [above](#on-gtx-10-rtx-20-and-rtx-30-cards)). `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
