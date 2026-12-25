@@ -989,7 +989,7 @@ void test_prompt_products() {
             std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
             std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
         }
-        const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N));
+        const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N), 0.05f);   // Q4_K and Q5_K hold the sum of 32 hidden values in FP16
         std::vector<int32_t> ids(rows * top_k);
         for (int r = 0; r < rows; ++r) {   // one expert with a single row, one with none
             ids[static_cast<size_t>(2 * r)] = r % 3;
