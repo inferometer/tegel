@@ -33,9 +33,12 @@ struct Card {
     const backend_ext::Ops* ops = nullptr;
 };
 
-/// Free RAM the experts may take, page-locked or as page cache: without the reserve and, for a server, without the
-/// checkpoints it page-locks after the load.  0 and `known` false where the system does not say.
-uint64_t ram_for_experts(const Options& o, const core::ModelGeometry& gm, bool& known);
+struct RamRoom {
+    bool known = false;               ///< the free RAM could be read
+    uint64_t experts = 0;             ///< what they may page-lock
+    uint64_t conversations = 0;       ///< set aside before that: a server's checkpoints, and one parked conversation of a full context
+};
+RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm);
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).

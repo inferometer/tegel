@@ -33,7 +33,10 @@
 #include "basalt/models/qwen4exp/oldgpu_runtime.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -188,7 +191,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // dense index rows: a row with dst_bytes > 0 lives in the `dense` section (kind: 1/4 BF16, 2 F32,
             // 3/5 F16); a row with dst_bytes == 0 is a native GGUF tensor served from the `gguf` section (its type
             // comes from meta.tensors).  PLE table / token_embd / output are classified separately below.
-            std::set<std::string> dense_stored;
+            std::map<std::string, uint64_t> dense_stored;   // with their bytes there
             std::set<std::string> dense_native;
             std::set<QF> dense_forms;
             {
@@ -210,7 +213,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     (void) src_bytes;
                     (void) dst_off;
                     if (dst_bytes > 0) {
-                        dense_stored.insert(name);
+                        dense_stored.emplace(name, dst_bytes);
                         if (kind == 1 || kind == 4) dense_forms.insert(QF::BF16);
                         else if (kind == 2) dense_forms.insert(QF::F32);
                         else if (kind == 3 || kind == 5) dense_forms.insert(QF::F16);
@@ -245,8 +248,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                         continue;
                     }
                     if (name.find("_exps.") != std::string::npos) continue;
-                    if (dense_stored.count(name) != 0) {
-                        survey.host_tensor_bytes += bytes;
+                    if (const auto stored = dense_stored.find(name); stored != dense_stored.end()) {
+                        // one of the two is loaded: of a hyper-connection's matrices the quantized one
+                        const bool quantized = name.find("hc_") != std::string::npos && backend_ext::rounds_to_bf16(fmt);
+                        survey.host_tensor_bytes += quantized ? stored->second : bytes;
                         continue;
                     }
                     if (dense_native.count(name) == 0) continue;
@@ -278,6 +283,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                    ? basalt::backend::extension_for<backend_ext::Ops>(*dev, "qwen4exp", backend_ext::kVersion)
                                    : nullptr;
                 ds.free_bytes = card.free;
+                {   // less what the driver takes itself when a program starts to use the card
+                    const basalt::core::OnDevice on(card.device);
+                    size_t now = 0, all = 0;
+                    if (basalt::core::gpu_mem_info(&now, &all) == cudaSuccess) ds.free_bytes = now;
+                }
                 card_surveys.push_back(ds);
             }
             oldgpu::PlanOptions popts;
@@ -290,11 +300,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const uint64_t reserve_mib = static_cast<uint64_t>(
                 std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_given ? 0 : default_reserve));
             popts.vram_reserve_bytes = reserve_mib << 20;
+            popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes);
             popts.context = o.max_context;
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
-            popts.serves = o.serve;
-            popts.host_ram_bytes = oldgpu::ram_for_experts(o, gm, popts.ram_known);
+            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm);
+            popts.ram_known = ram.known;
+            popts.host_ram_bytes = ram.experts;
+            popts.conversation_ram_bytes = ram.conversations;
             const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
             if (!plan.supported) {
                 basalt::log::error("basalt generate", "%s", plan.reason.c_str());
@@ -304,9 +317,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             if (o.ple_io_given && o.ple_io == "ram")
                 basalt::log::warn("basalt generate", "--ple-io ram does nothing on this card: the n-gram table's rows are read from the file, and free RAM keeps those used last");
             for (const auto& card : o.gpus.cards) {
-                int display = 0;
-                if (!o.vram_reserve_given && cudaDeviceGetAttribute(&display, cudaDevAttrKernelExecTimeout, card.device) == cudaSuccess && display != 0)
-                    basalt::log::info("basalt generate", "the desktop uses CUDA%d too and has %llu MiB to grow: --vram-reserve-mib leaves it more", card.device,
+                int display = 0;   // where the driver pages device memory every card has this limit, and the reserve is larger
+                if (!o.vram_reserve_given && !basalt::platform::gpu_memory_pages() && cudaDeviceGetAttribute(&display, cudaDevAttrKernelExecTimeout, card.device) == cudaSuccess && display != 0)
+                    basalt::log::info("basalt generate", "CUDA%d may also drive a display, which has %llu MiB to grow: --vram-reserve-mib leaves it more", card.device,
                                       static_cast<unsigned long long>(reserve_mib));
             }
             std::vector<oldgpu::Card> run_cards;

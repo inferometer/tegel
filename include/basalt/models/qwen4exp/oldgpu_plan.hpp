@@ -109,13 +109,25 @@ struct PlanOptions {
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
     bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
+    uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
     int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
     bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
     bool ram_known = false;
-    uint64_t host_ram_bytes = 0;      ///< RAM the experts may take, page-locked or as page cache, if known
-    bool serves = false;              ///< conversations are parked in the RAM that is free after the load
+    uint64_t host_ram_bytes = 0;      ///< RAM the experts may take
+    uint64_t conversation_ram_bytes = 0;  ///< what was set aside before that for a server's conversations
 };
+
+/// What the runtime allocates by, for the plan to count the same.
+namespace shape {
+inline constexpr int64_t kChunkRows = 8192, kSplitChunkRows = 2048;   ///< the most rows of a prompt chunk, on one card and on two
+inline constexpr int64_t kPieceRows = 512;    ///< rows the dense stages take at a time
+inline constexpr int kStreamBlobs = 16;       ///< experts in a part of an upload or read buffer
+inline constexpr int kOwnParts = 3;           ///< parts of the upload buffer beside the experts' places
+inline constexpr int kFileParts = 6;          ///< parts of the page-locked buffer for experts read from the file
+}  // namespace shape
+/// Page-locked bytes the run takes beside the experts: a chunk's tables, and with `from_file` the read buffer.
+uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split, uint64_t expert_bytes, bool from_file);
 
 /// Device bytes of a run beside the weights and the experts.
 struct RunBytes {
@@ -127,6 +139,10 @@ struct RunBytes {
 RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes);
 /// The longest context whose run fits `room` bytes, a multiple of 1024 tokens, at most the model's; 0: none does.
 int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room);
+
+/// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
+/// on a card nor in RAM.
+uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share);
 
 struct CardPlan {
     std::string label;                ///< "NVIDIA GeForce RTX 3070 (sm_86)"
@@ -147,8 +163,7 @@ struct OldGpuPlan {
     uint64_t expert_blob_bytes = 0;
     uint64_t expert_slots_vram = 0;
     uint64_t expert_slots_host = 0;   ///< off the cards
-    uint64_t expert_slots_ram = 0;    ///< of those, held in RAM: all or none, which are then read from the file
-    uint64_t file_cache_bytes = 0;    ///< free RAM the page cache keeps for those others, whatever is parked
+    uint64_t expert_slots_ram = 0;    ///< of those, held in RAM; the others are read from the file
     uint64_t file_bytes_per_token = 0;///< estimated reads from the SSD for a decoded token
     uint64_t expert_bytes_vram = 0;
     uint64_t expert_bytes_host = 0;

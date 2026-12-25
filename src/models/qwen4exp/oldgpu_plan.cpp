@@ -6,7 +6,6 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/quant.hpp"
-#include "basalt/program/conv_cache.hpp"
 #include "oldgpu/fit.hpp"
 
 #include <algorithm>
@@ -239,7 +238,7 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
 }
 
 RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes) {
-    constexpr int64_t kPiece = 512, kChunk = 8192, kExpertsAtOnce = 48, kPair = 36, kLogitRows = 8;
+    constexpr int64_t kPiece = shape::kPieceRows, kChunk = shape::kChunkRows, kExpertsAtOnce = shape::kOwnParts * shape::kStreamBlobs, kPair = 36, kLogitRows = 8;
     const auto u = [](int64_t n) { return static_cast<uint64_t>(std::max<int64_t>(n, 0)); };
     const int64_t rows = std::min(kPiece, context), chunk = std::min(kChunk, context), N = g.n_embd;
     const int64_t qsa = g.qsa_interval > 0 ? layers / g.qsa_interval : 0, gdn = layers - qsa;
@@ -259,10 +258,25 @@ RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t conte
     return b;
 }
 
+uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split, uint64_t expert_bytes, bool from_file) {
+    const int64_t rows = std::min((split ? shape::kSplitChunkRows : shape::kChunkRows) + shape::kPieceRows, context);
+    const int64_t embeddings = g.has_ple ? 2 : 1, pair = 36;   // a row's tokens and n-grams; a (row, expert) pair's tables
+    const uint64_t page = 4096, staging = 32 * ((1ull << 20) + page);
+    return static_cast<uint64_t>(rows * (4 * (embeddings * g.n_embd + g.n_expert) + g.n_expert_used * pair)) +
+           (from_file ? static_cast<uint64_t>(shape::kFileParts * shape::kStreamBlobs) * ((expert_bytes + page - 1) / page * page) + staging : 0);
+}
+
 int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room) {
     return basalt::oldgpu::largest_to_fit(1024, g.context_length > 0 ? g.context_length : int64_t{1} << 20, [&](int64_t context) {
         return run_bytes(g, layers, context, int8_kv, copies_state, expert_bytes).total() <= room;
     });
+}
+
+// From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
+// that go to the file is this power of the file's share of the experts, times what code, which uses the most, gives.
+uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share) {
+    const double uses = static_cast<double>(layers * n_expert_used) * std::pow(share, 1.6) * (n_expert > 256 ? 0.53 : 0.28);
+    return static_cast<uint64_t>(uses * static_cast<double>(expert_bytes));
 }
 
 uint64_t PackSurvey::gguf_dense_bytes() const {
@@ -422,13 +436,17 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                                      : *std::max_element(pack.experts_layout.blob_bytes.begin(), pack.experts_layout.blob_bytes.end());
         if (options.context > 0) card.run = run_bytes(pack.geo, layers, options.context, options.kv == "int8", options.copies_state, largest);
         if (survey.device != nullptr && room > 0 && card.run.total() > room) {
-            const auto longest = [&](bool int8) { return std::to_string(longest_context(pack.geo, layers, int8, options.copies_state, largest, room)); };
+            const int64_t fp16 = longest_context(pack.geo, layers, false, options.copies_state, largest, room);
+            const int64_t int8 = longest_context(pack.geo, layers, true, options.copies_state, largest, room);
             add_refusal(card, "a context of " + std::to_string(options.context) + " tokens takes " + gib(card.run.total()) + " beside " +
                                   gib(card.dense_required_bytes) + " of weights, and the card has " + gib(card.vram_budget_bytes) +
-                                  " after the " + gib(options.vram_reserve_bytes) + " reserve: --max-context " + longest(false) +
-                                  " is the most with --kv fp16, " + longest(true) + " with --kv int8");
+                                  " after the " + gib(options.vram_reserve_bytes) + " reserve: " +
+                                  (int8 == 0 ? std::string("too little for any context")
+                                             : "--max-context " + std::to_string(fp16) + " is the most with --kv fp16, " + std::to_string(int8) +
+                                                   " with --kv int8, and no expert is on the card then"));
         }
-        room = room > card.run.total() ? room - card.run.total() : 0;
+        const uint64_t beside = card.run.total() + options.pin_table_bytes;
+        room = room > beside ? room - beside : 0;
         uint64_t slots = plan.expert_blob_bytes != 0 ? room / plan.expert_blob_bytes : 0;
         if (slots > remaining_experts) slots = remaining_experts;
         card.expert_slots = slots;
@@ -444,19 +462,16 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     plan.expert_bytes_vram = plan.expert_slots_vram * plan.expert_blob_bytes;
     plan.expert_bytes_host = plan.expert_slots_host * plan.expert_blob_bytes;
     plan.ple_table_bytes_host = pack.ple_table_bytes;
-    // no refusal for want of RAM: what it does not hold is read from the mapped file.  The estimate follows the experts that
-    // recorded answers used, with places changing hands as the runtime does it: the share of a token's uses that go to the
-    // file is this power of the file's share of the experts, times what code, which uses the most, gives for each shape
-    // RAM holds a copy of every expert, those on the cards too, or of none
-    plan.expert_slots_ram = !options.ram_known || options.host_ram_bytes >= total_expert_bytes ? remaining_experts : 0;
-    if (plan.expert_slots_ram == 0)   // a server parks conversations beside the page cache's part
-        plan.file_cache_bytes = options.serves ? program::conv_cache::file_cache(options.host_ram_bytes, plan.expert_bytes_host)
-                                               : std::min(options.host_ram_bytes, plan.expert_bytes_host);
+    // no refusal for want of RAM: what it does not hold is read from the file
+    plan.expert_slots_ram = remaining_experts;
+    if (plan.expert_bytes_host > options.host_ram_bytes && plan.expert_blob_bytes > 0) {
+        const uint64_t beside = host_bytes(pack.geo, options.context, options.split, plan.expert_blob_bytes, true);
+        plan.expert_slots_ram = options.host_ram_bytes > beside ? (options.host_ram_bytes - beside) / plan.expert_blob_bytes : 0;
+    }
     if (plan.expert_count > 0) {
-        const uint64_t in_ram = plan.expert_slots_ram * plan.expert_blob_bytes + plan.file_cache_bytes;
+        const uint64_t in_ram = plan.expert_slots_ram * plan.expert_blob_bytes;
         const double share = static_cast<double>(plan.expert_bytes_host - in_ram) / static_cast<double>(plan.expert_count * plan.expert_blob_bytes);
-        const double uses = static_cast<double>(pack.geo.n_layers * pack.geo.n_expert_used) * std::pow(share, 1.6) * (pack.geo.n_expert > 256 ? 0.53 : 0.28);
-        plan.file_bytes_per_token = static_cast<uint64_t>(uses * static_cast<double>(plan.expert_blob_bytes));
+        plan.file_bytes_per_token = file_bytes_per_token(pack.geo.n_layers, pack.geo.n_expert, pack.geo.n_expert_used, plan.expert_blob_bytes, share);
     }
 
     bool any_card_refusal = false;
@@ -497,10 +512,12 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     if (plan.expert_slots_host > 0) {
         const uint64_t from_file = (plan.expert_slots_host - plan.expert_slots_ram) * plan.expert_blob_bytes;
         out << "  experts off the cards: " << gib(plan.expert_bytes_host) << ", " << gib(plan.expert_bytes_host - from_file) << " of them held in RAM";
-        if (options.ram_known) out << " (which has room for " << gib(options.host_ram_bytes) << " and holds all " << gib(total_expert_bytes) << " or none)";
+        if (!options.ram_known) out << " (the free RAM cannot be read)";
+        else out << " (room for " << gib(options.host_ram_bytes) << ")";
         if (from_file > 0)
-            out << "; " << gib(from_file) << " stay in the file, of which free RAM caches " << gib(plan.file_cache_bytes) << ": about " << (plan.file_bytes_per_token + 500000) / 1000000
-                << " MB a token are read from the SSD in code, less in other text; more free RAM or a second card makes it faster";
+            out << "; the other " << gib(from_file) << " come from the SSD, once for every " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows) << " tokens of a prompt, and about "
+                << (plan.file_bytes_per_token + 500000) / 1000000 << " MB for a generated token";
+        if (options.conversation_ram_bytes > 0) out << "; " << gib(options.conversation_ram_bytes) << " of RAM are set aside for conversations";
         out << "\n";
     }
     for (const std::string& r : global_refusals) out << "  - " << r << "\n";
