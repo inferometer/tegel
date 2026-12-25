@@ -34,7 +34,7 @@ struct RowCall {
 };
 bool row_product_k(backend::QuantFormat fmt, const RowCall& c);    ///< Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0
 bool row_product_iq(backend::QuantFormat fmt, const RowCall& c);   ///< IQ4, Q2_0
-bool row_product_block(backend::QuantFormat fmt, const RowCall& c);   ///< IQ1 to IQ3, NVFP4
-bool row_product_fp(backend::QuantFormat fmt, const RowCall& c);   ///< MXFP4, MXFP8
+bool row_product_block(backend::QuantFormat fmt, const RowCall& c);   ///< IQ1 to IQ3, NVFP4, MXFP4
+bool row_product_fp(backend::QuantFormat fmt, const RowCall& c);   ///< MXFP8
 
 }  // namespace basalt::oldgpu

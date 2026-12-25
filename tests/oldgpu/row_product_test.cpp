@@ -104,6 +104,7 @@ int main() {
                                 QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::NVFP4, QuantFormat::MXFP4, QuantFormat::MXFP8}) {
         for (const int n_in : {256, 768, 5120}) ok = check(f, 77, n_in) && ok;
+        ok = check(f, 4101, 256) && ok;   // some kernels take another shape for many rows
         if (lowbit::block_elems(f) > 64) continue;
         ok = check(f, 1856, 2688) && ok;
         ok = check(f, 131, 1856) && ok;
