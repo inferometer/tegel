@@ -44,6 +44,7 @@
 #include "basalt/core/copy_crew.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_heat.hpp"
+#include "basalt/core/layer_cut.hpp"
 #include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -308,7 +309,7 @@ private:
     bool behind_ok_ = true;
     bool start();
     void count_dense(std::vector<double>& layers, double& head) const;
-    int64_t split_layer(uint64_t free_here, uint64_t free_there) const;
+    int64_t split_layer(core::CutCard here, core::CutCard there) const;
     bool run_stage(int rows, int64_t pos0, bool prompt);
     bool hand_over(int rows, int64_t pos0, bool prompt, bool aside);
     bool take_over(int rows, int64_t pos0, bool prompt);
@@ -733,7 +734,10 @@ private:
     bool take_head(const float* mixed, cudaEvent_t sent, int rows);
     bool fetch_logits(float* host, int rows);
     double head_speed();
-    int64_t split_head(OldGpuQwen4Runtime& next);
+    double product_speed();
+    double link_speed();
+    double layer_speed(double products, double head_rows) const;
+    int64_t split_head(OldGpuQwen4Runtime& next, double speed_here, double speed_there);
     bool find_best(const float* logits, int rows, int64_t cols);
     bool best_found(int rows);
     bool find_top(int rows, int n, float temperature);
@@ -3738,9 +3742,80 @@ double OldGpuQwen4Runtime::head_speed() {
     return ok ? best : 0.0;
 }
 
+/// Weights times prompt rows this card multiplies in a microsecond; 0 where it cannot tell.
+double OldGpuQwen4Runtime::product_speed() {
+    const core::OnDevice on(dev_index_);
+    const auto source = std::find_if(meta_tensors_.begin(), meta_tensors_.end(), [](const auto& t) { return t.first.ends_with(".attn_qkv.weight"); });
+    if (source == meta_tensors_.end() || ext_.prompt_products == nullptr) return 0.0;
+    const MetaTensor& w = source->second;
+    backend_ext::PromptProductsArgs pa;
+    pa.rows = pa.items = kPieceRows;
+    pa.cols = w.cols;
+    backend_ext::LinearPlan plan;
+    plan.weight.source_fmt = plan.weight.device_fmt = w.fmt;
+    plan.weight.rows = plan.out_rows = static_cast<int>(w.rows);
+    plan.weight.cols = plan.in_cols = static_cast<int>(w.cols);
+    plan.weight.row_bytes = w.row_bytes;
+    const size_t weights = (static_cast<size_t>(w.bytes) + 511) / 256 * 256, x = static_cast<size_t>(kPieceRows * w.cols) * sizeof(float);
+    uint8_t* d = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&d), weights + x + static_cast<size_t>(kPieceRows * w.rows) * sizeof(float)) != cudaSuccess) return 0.0;
+    plan.weight.data = d;
+    backend_ext::LinearArgs la;
+    la.x = reinterpret_cast<const float*>(d + weights);
+    la.out = reinterpret_cast<float*>(d + weights + x);
+    la.rows = static_cast<int>(kPieceRows);
+    la.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    double best = 0.0;
+    bool ok = ext_.prompt_products(device_, pa).ok() && cudaMemset(d, 0, weights + x) == cudaSuccess &&
+              cudaMemcpy(d, w.data, static_cast<size_t>(w.bytes), cudaMemcpyHostToDevice) == cudaSuccess;
+    backend_ext::cuda::prompt_arithmetic(true);
+    for (int round = 0; ok && round < 12; ++round) {   // the first ones wake the card's clocks
+        constexpr int kTimes = 8;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; ok && i < kTimes; ++i) ok = ext_.linear(device_, plan, la).ok();
+        ok = ok && cudaStreamSynchronize(stream_) == cudaSuccess;
+        best = std::max(best, static_cast<double>(kTimes * kPieceRows * w.rows * w.cols) / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    }
+    backend_ext::cuda::prompt_arithmetic(false);
+    (void) ext_.prompt_products(device_, {});
+    (void) cudaFree(d);
+    return ok ? best : 0.0;
+}
+
+/// Bytes this card takes from page-locked memory in a microsecond; 0 where it cannot tell.
+double OldGpuQwen4Runtime::link_speed() {
+    const core::OnDevice on(dev_index_);
+    constexpr size_t kBytes = size_t{32} << 20;
+    void *h = nullptr, *d = nullptr;
+    double best = 0.0;
+    if (cudaHostAlloc(&h, kBytes, cudaHostAllocWriteCombined) == cudaSuccess && cudaMalloc(&d, kBytes) == cudaSuccess)
+        for (int round = 0; round < 6; ++round) {   // the first ones wake the link
+            const auto t0 = std::chrono::steady_clock::now();
+            if (cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) break;
+            best = std::max(best, static_cast<double>(kBytes) / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+    if (d != nullptr) (void) cudaFree(d);
+    if (h != nullptr) (void) cudaFreeHost(h);
+    return best;
+}
+
+/// Layers this card computes for a prompt's rows in a microsecond, at the speeds of its products and of its memory, which
+/// the head's rows go by; 0 where it cannot tell.
+double OldGpuQwen4Runtime::layer_speed(double products, double head_rows) const {
+    const auto w = meta_tensors_.find("output.weight");
+    if (!(products > 0.0) || !(head_rows > 0.0) || w == meta_tensors_.end()) return 0.0;
+    double weights = 0.0;   // that a row meets
+    for (const auto& [name, t] : meta_tensors_)
+        if (name.rfind("blk.", 0) == 0) weights += static_cast<double>(t.rows * t.cols) / static_cast<double>(gm_.n_layers);
+    weights += static_cast<double>(gm_.n_expert_used * 3 * gm_.n_ff * gm_.n_embd);
+    constexpr double kPasses = 64.0;   // about as often do the other stages read or write a row's stack
+    const double bytes = kPasses * static_cast<double>(gm_.hc * gm_.n_embd) * sizeof(float);
+    return 1.0 / (weights / products + bytes / (head_rows * static_cast<double>(w->second.row_bytes)));
+}
+
 /// Gives the head's first rows to this card and the others to the last one, `next`, by the cards' gpu-share or their
-/// speed at them, so that both end together.  Returns this card's rows; 0 leaves the head whole.
-int64_t OldGpuQwen4Runtime::split_head(OldGpuQwen4Runtime& next) {
+/// speed at them (head_speed()), so that both end together.  Returns this card's rows; 0 leaves the head whole.
+int64_t OldGpuQwen4Runtime::split_head(OldGpuQwen4Runtime& next, double speed_here, double speed_there) {
     if (!o_.mtp.empty()) {   // without a list of its own the draft layer reads the whole head
         core::ModelFile draft;
         std::string err;
@@ -3748,7 +3823,7 @@ int64_t OldGpuQwen4Runtime::split_head(OldGpuQwen4Runtime& next) {
     }
     double share = 0.0;
     if (!o_.gpus.given.empty()) share = o_.gpus.given.front();
-    else if (const double here = head_speed(), there = next.head_speed(); here > 0.0 && there > 0.0) share = here / (here + there);
+    else if (speed_here > 0.0 && speed_there > 0.0) share = speed_here / (speed_here + speed_there);
     constexpr int64_t kParts = 16;   // coarse, so that timing noise does not move it
     const int64_t mine = n_vocab_ * std::clamp<int64_t>(std::llround(share * kParts), 0, kParts - 1) / kParts;
     if (mine == 0) return 0;
@@ -4371,41 +4446,25 @@ void OldGpuQwen4Runtime::count_dense(std::vector<double>& layers, double& head) 
     if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes);
 }
 
-/// The first layer of the second card: gpu-share's part of the layers, or where the cards hold the same share of their
-/// experts, so neither is the one that waits for the host.
-int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there) const {
-    const int64_t least_cut = gm_.ple_layer + 1;   // the n-gram rows are gathered on the first card
+/// Where a split cuts the layers: gpu-share's part of them, or where core::layer_cut() puts it.
+int64_t OldGpuQwen4Runtime::split_layer(core::CutCard here, core::CutCard there) const {
+    int64_t from = gm_.ple_layer + 1, to = gm_.n_layers;   // the n-gram rows are gathered on the first card
     const model::GpuCards& g = o_.gpus;
     if (g.diag_cut > 0 || !g.given.empty()) {
         const int64_t cut = g.diag_cut > 0 ? g.diag_cut : std::llround(g.given.front() * static_cast<double>(gm_.n_layers));
-        return std::clamp<int64_t>(cut, least_cut, gm_.n_layers - 1);
+        from = std::clamp<int64_t>(cut, from, to - 1), to = from + 1;
     }
-    std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0), experts(dense);
+    std::vector<core::CutLayer> layers(static_cast<size_t>(gm_.n_layers));
+    std::vector<double> dense(layers.size(), 0.0);
     double head = 0.0, head_here = 0.0;
     count_dense(dense, head);
-    for (size_t l = 0; l < experts.size(); ++l)
-        experts[l] = static_cast<double>(expert_layers_[l].blob_bytes) * static_cast<double>(gm_.n_expert);
+    for (size_t l = 0; l < layers.size(); ++l)
+        layers[l] = {dense[l], static_cast<double>(expert_layers_[l].blob_bytes) * static_cast<double>(gm_.n_expert)};
     if (const auto w = meta_tensors_.find("output.weight"); w != meta_tensors_.end())
         head_here = static_cast<double>(head_rows_ * w->second.row_bytes);
-    const auto share = [&](int64_t from, int64_t to, double room) {
-        double want = 0.0;
-        for (int64_t l = from; l < to; ++l) {
-            room -= dense[static_cast<size_t>(l)];
-            want += experts[static_cast<size_t>(l)];
-        }
-        return room / want;
-    };
-    int64_t best = least_cut;
-    double best_share = -INFINITY;
-    for (int64_t cut = least_cut; cut < gm_.n_layers; ++cut) {
-        const double least = std::min(share(0, cut, static_cast<double>(free_here) - head_here),
-                                      share(cut, gm_.n_layers, static_cast<double>(free_there) - (head - head_here)));
-        if (least > best_share) {
-            best_share = least;
-            best = cut;
-        }
-    }
-    return best;
+    here.room -= head_here;
+    there.room -= head - head_here;
+    return core::layer_cut(layers, here, there, static_cast<int>(from), static_cast<int>(to));
 }
 
 int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
@@ -4430,8 +4489,14 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
             return 10 * r.device_.caps().cc_major + r.device_.caps().cc_minor >= backend_ext::cuda::kTensorCoreCc;
         };
         fp32_attention_ = next->fp32_attention_ = cores(*this) != cores(*next);   // the layers' bits do not go by the cut
-        const int64_t head_rows = split_head(*next);
-        hi_ = next->lo_ = split_layer(here, there);
+        const double head_here = head_speed(), head_there = next->head_speed();
+        const int64_t head_rows = split_head(*next, head_here, head_there);
+        const core::CutCard first{static_cast<double>(here), layer_speed(product_speed(), head_here), link_speed()};
+        const core::CutCard second{static_cast<double>(there), next->layer_speed(next->product_speed(), head_there), next->link_speed()};
+        constexpr double kRows = static_cast<double>(kSplitChunkRows);
+        hi_ = next->lo_ = split_layer({first.room, first.speed / kRows, first.link}, {second.room, second.speed / kRows, second.link});
+        basalt::log::info("basalt generate", "layers below %lld on CUDA%d, the others on CUDA%d (a layer and prompt token takes %.1f and %.1f us, links %.1f and %.1f GB/s)", static_cast<long long>(hi_), dev_index_, next->dev_index_,
+                          1.0 / first.speed, 1.0 / second.speed, 1e-3 * first.link, 1e-3 * second.link);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
         if (!place_history(next.get())) return fail(2, err_);
         if (!next->load_plans()) return fail(1, next->err_);
