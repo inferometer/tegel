@@ -51,6 +51,7 @@ int main() {
     std::vector<int> want;
     uint8_t* room = nullptr;
     check(cudaMalloc((void**) &room, (size_t) kRounds * kParts * ExpertCard::kPartExperts * kBlob / 4) == cudaSuccess, "room");
+    if (failures > 0) return 1;
     ok = true;
     for (int r = 0; r < kRounds; ++r) {
         for (int p = 0; p < kParts; ++p) {
@@ -156,10 +157,30 @@ int main() {
     ok &= own.settled(err);
     for (int r = 0; r < kParts; ++r) ok &= same(own.place(2 * r), 33 + 16 * r) && same(own.place(2 * r + 1), 39 + 16 * r) && in_ram(home + (size_t) r * kBlob, 2 * r);
     check(ok, "a part's experts leave RAM's form, and an expert goes back in it");
-    own.uploads().start(7, own.place(7), pinned + 60 * kBlob, swapped, {home, swapped});
-    own.uploads().start(8, own.place(8), loose.data() + 61 * kBlob, {kBlob, 0});
+    own.uploads().start(7, own.place(7), pinned + 60 * kBlob, swapped, true, {home, swapped});
+    own.uploads().start(8, own.place(8), loose.data() + 61 * kBlob, swapped);
     ok = own.uploads().collect(true, err) && own.holds(7) && own.holds(8) && same(own.place(7), 60) && same(own.place(8), 61) && in_ram(home, 7);
     check(ok, "and so do the uploads beside decoded tokens");
+    // the card's experts in RAM's form too
+    const auto turned = [&](const uint8_t* dev, int e) {
+        std::vector<uint8_t> v(kBlob);
+        return cudaMemcpy(v.data(), dev, kBlob, cudaMemcpyDeviceToHost) == cudaSuccess && in_ram(v.data(), e);
+    };
+    ok = own.turn(std::vector<ExpertCard::Size>(20, swapped), true, err) && own.settled(err) && own.ram_form();
+    for (int p = 9; p < 20; ++p) ok &= turned(own.place(p), p);
+    ok &= own.send({{62, pinned + 62 * kBlob, true}, {63, loose.data() + 63 * kBlob, false}}, swapped, err);
+    {
+        ExpertCard::Part& p = own.take();
+        ok &= own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && turned(p.blob(0), 62) && turned(p.blob(1), 63);
+        ok &= own.done(p, {{1, 10, home, swapped}}, err) && own.settled(err) && turned(own.place(10), 63) && in_ram(home, 10);
+    }
+    own.uploads().start(11, own.place(11), pinned + 64 * kBlob, swapped, true, {home, swapped});
+    own.uploads().start(12, own.place(12), loose.data() + 65 * kBlob, swapped);
+    ok &= own.uploads().collect(true, err) && turned(own.place(11), 64) && turned(own.place(12), 65) && in_ram(home, 11);
+    check(ok, "a card may keep its experts in RAM's form");
+    ok = own.turn(std::vector<ExpertCard::Size>(20, swapped), false, err) && own.settled(err);
+    for (int p = 13; p < 20; ++p) ok &= same(own.place(p), p);
+    check(ok && same(own.place(10), 63), "and turn them again");
     own.close();
     cudaFreeHost(home);
     cudaFree(room);

@@ -6,7 +6,7 @@
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
-#include "oldgpu/down_by_column.hpp"
+#include "oldgpu/mxfp4_by_column.hpp"
 
 #include <algorithm>
 #include <set>
@@ -34,10 +34,10 @@ bool layer_rounds(const ExpertShape& s, const ExpertLayer& l, const ExpertActiva
 
 class Products final : public ExpertProduct {
 public:
-    Products(const ExpertShape& s, ExpertActivation act) : s_(s), act_(act) {}
+    Products(const ExpertShape& s, ExpertActivation act, bool by_column) : s_(s), act_(act), by_column_(by_column) {}
     ~Products() override {
         auto& mem = backend::WeightMemory::instance();
-        for (void* p : {static_cast<void*>(items_d_), static_cast<void*>(hidden_), rounded_, static_cast<void*>(same_)})
+        for (void* p : {static_cast<void*>(items_d_), static_cast<void*>(hidden_), static_cast<void*>(sums_), rounded_, static_cast<void*>(same_)})
             if (p != nullptr) mem.free(p);
         cudaFreeHost(items_h_);
         cudaFreeHost(tables_);
@@ -50,6 +50,7 @@ public:
         cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n, cudaHostAllocDefault);
         if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&items_d_), n);
         if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&hidden_), most_ * hidden_width(s_, rounded) * 4);
+        if (e == cudaSuccess && by_column_) e = mem.alloc(reinterpret_cast<void**>(&sums_), by_column_sums(s_.n_in) * 4);
         if (e == cudaSuccess && rounded) {
             // a launch's tables: two pointers and a bound an expert and one more bound, two rows a pair
             const size_t bytes = static_cast<size_t>(total) * 8 + static_cast<size_t>(s_.n_expert) * (20 + 4 + 8);
@@ -94,6 +95,9 @@ public:
         }
         const cudaError_t e = cudaMemcpyAsync(items_d_ + first, items_h_ + first, static_cast<size_t>(n_items_ - first) * sizeof(mx::Item), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
+        if (fp4 && l.ram_form)
+            return mx::mxfp4_hidden(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, err) &&
+                   mxfp4_by_column(s, {s_.n_in, s_.n_ff}, items_d_ + first, runs.items(), at.down_at, hidden_, sums_, l.out, err);
         if (fp4) return mx::mxfp4_experts(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, l.out, err);
         return row_experts(s, s_, at, act_, items_d_ + first, runs, l.x, hidden_, l.out, err);
     }
@@ -159,11 +163,13 @@ private:
 
     const ExpertShape& s_;
     ExpertActivation act_;
+    bool by_column_ = false;
     size_t most_ = 0;
     mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
     int n_items_ = 0;
     float* hidden_ = nullptr;     ///< the down product's input; behind it a gated rounded launch's gate and up products
     std::vector<bool> rounds_;    ///< by layer
+    float* sums_ = nullptr;       ///< mxfp4_by_column's
     std::unique_ptr<mmq::Context> products_;
     void* rounded_ = nullptr;
     int32_t* same_ = nullptr;     ///< i at i
@@ -176,8 +182,11 @@ private:
 RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who) : act_(act), who_(who) {
     shape_ = std::move(shape);
     const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
-    for (const ExpertLayer& l : shape_.layers)
-        forms_.push_back(!shape_.gated && l.down_type == kMxfp4 && down.has_columns() ? std::make_unique<DownByColumn>(down, l.down_at) : nullptr);
+    for (const ExpertLayer& l : shape_.layers) {
+        const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
+        forms_.push_back(shape_.gated || l.down_type != kMxfp4 || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
+    }
+    by_column_ = down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
 }
 
 bool RowExperts::rounds() const {
@@ -191,7 +200,7 @@ bool RowExperts::rounds() const {
 
 uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
     const uint64_t n = static_cast<uint64_t>(most);
-    return static_cast<uint64_t>(total) * sizeof(mx::Item) + n * hidden_width(shape_, rounded) * 4 +
+    return (by_column_ ? by_column_sums(shape_.n_in) * 4 : 0) + static_cast<uint64_t>(total) * sizeof(mx::Item) + n * hidden_width(shape_, rounded) * 4 +
            (rounded ? mmq::q8_bytes(most, std::max(shape_.n_in, shape_.n_ff)) + n * 4 : 0);
 }
 
@@ -209,7 +218,7 @@ std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounde
         if (l.up_at != (shape_.gated ? one : 0) || l.down_at != l.up_at + one) return err = std::string(who_) + ": an expert's matrices do not follow one another", nullptr;
         if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;
     }
-    auto p = std::make_unique<Products>(shape_, act_);
+    auto p = std::make_unique<Products>(shape_, act_, by_column_);
     return p->open(most, total, rounded, err) ? std::move(p) : nullptr;
 }
 

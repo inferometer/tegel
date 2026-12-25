@@ -1,6 +1,8 @@
 // src/oldgpu/q8_columns.cu - see q8_columns.hpp.
 #include "oldgpu/q8_columns.hpp"
 
+#include "oldgpu/by_column.cuh"
+
 #include <cuda_fp16.h>
 
 namespace basalt::oldgpu {
@@ -70,10 +72,10 @@ __global__ void turn_kernel(const uint8_t* __restrict__ in, uint8_t* __restrict_
 dim3 tiles(const Q8Shape& m) { return dim3(static_cast<unsigned>((m.n_out + kRows - 1) / kRows), static_cast<unsigned>(m.n_in / 32 / kBlocks)); }
 
 // ---- the product ------------------------------------------------------------------------------------------------------
-// q8_rows' lane l of 32 adds up the values 4 l .. 4 l + 3 of every 128. Here a warp is such a lane, for 128 rows, so that it
-// passes over a zero as a whole. The 8 lanes that share their scales are a block; lanes_kernel then adds the 32 sums of a row.
+// q8_rows' lane l of 32 adds up the values 4 l .. 4 l + 3 of every 128. The 8 lanes that share their scales are a block here;
+// lanes_kernel then adds the 32 sums of a row.
 
-constexpr int kLanes = 8;
+using by_column::kLanes;
 constexpr int kAhead = 4;   ///< fours of columns read while the ones before are added
 
 __device__ __forceinline__ float4 four(uint32_t c) {
@@ -85,27 +87,10 @@ __device__ __forceinline__ void add(float4& a, const float4& w, float x) {
 
 constexpr int kMostFours = Q8Shape::kMostInputs / 128;   ///< of a lane
 
-/// A lane's inputs, four at a time, without the fours of zeros.
-struct Found {
-    float4 x[kMostFours];
-    int at[kMostFours];   ///< which of the lane's fours each was
-};
-
 __global__ void by_column_kernel(const uint8_t* __restrict__ w, int n_out, int n_in, const float* __restrict__ x, float* __restrict__ sums) {
-    __shared__ Found found[kLanes];
-    const int t = threadIdx.x & 31, warp = threadIdx.x >> 5, row = blockIdx.x * kRows + 4 * t, lane = blockIdx.y * kLanes + warp, blocks = n_in / 128;
-    const float4* xs = reinterpret_cast<const float4*>(x) + lane;
-    int n = 0;
-    for (int b = t; b < kMostFours; b += 32) {
-        if (b - t >= blocks) break;
-        const float4 v = b < blocks ? xs[32 * b] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        const bool some = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f || v.w != 0.0f;
-        const uint32_t all = __ballot_sync(0xffffffffu, some);
-        const int to = n + __popc(all & ((1u << t) - 1u));
-        if (some) found[warp].x[to] = v, found[warp].at[to] = b;
-        n += __popc(all);
-    }
-    __syncwarp();
+    __shared__ by_column::Found<float4, kMostFours> found[kLanes];
+    const int warp = threadIdx.x >> 5, row = blockIdx.x * kRows + 4 * (threadIdx.x & 31), lane = blockIdx.y * kLanes + warp, blocks = n_in / 128;
+    const int n = by_column::find(reinterpret_cast<const float4*>(x) + lane, blocks, found[warp]);
     const uint2* scales = reinterpret_cast<const uint2*>(w + static_cast<size_t>(blockIdx.y) * n_out * 2 + static_cast<size_t>(row) * 2);
     const uint32_t* codes = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(blocks) * 8 * n_out + static_cast<size_t>(lane) * 4 * n_out + row);
     if (row >= n_out) return;
@@ -144,14 +129,7 @@ __global__ void by_column_kernel(const uint8_t* __restrict__ w, int n_out, int n
 __global__ void lanes_kernel(const float* __restrict__ sums, int n_out, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (4 * i >= n_out) return;
-    const auto lane = [&](int l) { return reinterpret_cast<const float4*>(sums + static_cast<size_t>(l) * n_out)[i]; };
-    const auto sum = [](const float4& a, const float4& b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); };
-    float4 a[8];   // the order of q8_rows' sum over a warp
-#pragma unroll
-    for (int l = 0; l < 8; ++l) a[l] = sum(sum(lane(l), lane(l + 16)), sum(lane(l + 8), lane(l + 24)));
-#pragma unroll
-    for (int l = 0; l < 4; ++l) a[l] = sum(a[l], a[l + 4]);
-    reinterpret_cast<float4*>(out)[i] = sum(sum(a[0], a[2]), sum(a[1], a[3]));
+    reinterpret_cast<float4*>(out)[i] = by_column::add_lanes(reinterpret_cast<const float4*>(sums) + i, n_out);
 }
 
 }  // namespace

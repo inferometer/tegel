@@ -203,7 +203,22 @@ bool RoutedExperts::land(bool wait, std::string& err) {
     return true;
 }
 
-bool RoutedExperts::begin(bool prompt, std::string& err) {
+bool RoutedExperts::turn(bool ram_form, std::string& err) {
+    if (!s_.model->ram_form_on_card() || std::all_of(sides_.begin(), sides_.end(), [&](const auto& s) { return s->card.ram_form() == ram_form; })) return true;
+    if (!settle_arrivals(err) || !land(true, err)) return false;
+    for (const auto& side : sides_) {
+        const core::OnDevice on(side->device());
+        std::vector<core::ExpertSize> sizes;
+        for (int64_t p = 0; p < side->card.places(); ++p) sizes.push_back(size_of(owner_[static_cast<size_t>(side->first + p)]));
+        side->card.forget_ahead();
+        if (!side->card.turn(sizes, ram_form, err)) return false;
+    }
+    return std::all_of(sides_.begin(), sides_.end(), [&](const auto& s) { return s->card.settled(err); });
+}
+
+bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
+    if (n_layers_ == 0) return true;
+    if (!turn(!(rounded && rounds_), err)) return false;
     if (slots_ == 0) return missed_.clear(), true;
     if (moved_ && !settle_arrivals(err)) return false;
     if (!land(prompt, err)) return false;
@@ -231,9 +246,7 @@ bool RoutedExperts::begin(bool prompt, std::string& err) {
         }
         ExpertSide& side = side_of(slot);
         const core::OnDevice on(side.device());
-        core::ExpertSize from = size(layer);
-        if (!in_ram(in)) from.form = nullptr;   // from the file
-        side.card.uploads().start(slot - side.first, on_card(slot), blob(layer, e), from, {keep, size_of(out)});
+        side.card.uploads().start(slot - side.first, on_card(slot), blob(layer, e), size(layer), in_ram(in), {keep, size_of(out)});
     }
     missed_.clear();
     return true;

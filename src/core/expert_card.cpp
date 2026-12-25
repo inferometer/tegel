@@ -127,12 +127,12 @@ bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string
     if (!pieces.empty() && !good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     ++ahead_;
     if (!good(cudaEventRecord(p.copied, copy_), "an expert copy", err)) return false;
-    if (size.form == nullptr) return true;
+    if (size.form == nullptr || std::all_of(experts.begin(), experts.end(), [&](const Source& e) { return e.pinned == ram_form_; })) return true;
     // beside the link and the owner's stream
     if (!good(cudaStreamWaitEvent(stay_, p.copied, 0), "an expert copy", err)) return false;
     for (size_t i = 0, n; i < experts.size(); i += std::max<size_t>(n, 1)) {
-        for (n = 0; i + n < experts.size() && n < ExpertForm::kBatch && experts[i + n].pinned;) ++n;
-        if (n > 0 && !good(size.form->to_card(stay_, p.dev + i * s_.blob_bytes, s_.blob_bytes, static_cast<int>(n), scratch_), "an expert's form", err)) return false;
+        for (n = 0; i + n < experts.size() && n < ExpertForm::kBatch && experts[i + n].pinned != ram_form_;) ++n;
+        if (n > 0 && !good(size.form->turn(stay_, p.dev + i * s_.blob_bytes, s_.blob_bytes, static_cast<int>(n), ram_form_, scratch_), "an expert's form", err)) return false;
     }
     return good(cudaEventRecord(p.copied, stay_), "an expert copy", err);
 }
@@ -147,15 +147,26 @@ bool ExpertCard::done(const Part& p, const std::vector<Stay>& stay, std::string&
     if (!done(p, err)) return false;
     if (stay.empty()) return true;
     if (!good(cudaStreamWaitEvent(stay_, p.read, 0), "an expert's place", err)) return false;
-    const auto back = [&](const Stay& e) {
-        return e.keep_size.form != nullptr ? e.keep_size.form->to_ram(stay_, place(e.place), e.keep, scratch_)
-                                           : cudaMemcpyAsync(e.keep, place(e.place), e.keep_size.bytes, cudaMemcpyDeviceToHost, stay_);
-    };
     for (const Stay& e : stay)
-        if ((e.keep != nullptr && !good(back(e), "an expert's way back", err)) ||
+        if ((e.keep != nullptr && !good(e.keep_size.to_ram(stay_, place(e.place), ram_form_, e.keep, scratch_), "an expert's way back", err)) ||
             !good(cudaMemcpyAsync(place(e.place), p.blob(e.at), p.size.bytes + p.size.zeros, cudaMemcpyDeviceToDevice, stay_), "an expert's place", err))
             return false;
     return good(cudaEventRecord(p.read, stay_), "an expert's place", err);
+}
+bool ExpertCard::turn(const std::vector<Size>& sizes, bool ram_form, std::string& err) {
+    if (ram_form == ram_form_) return true;
+    ram_form_ = ram_form;
+    uploads_.places_in_ram_form(ram_form);
+    for (size_t i = 0, n; i < sizes.size(); i += n) {
+        uint8_t* first = place(static_cast<int32_t>(i));
+        const ExpertForm* form = sizes[i].form;
+        const std::ptrdiff_t stride = i + 1 < sizes.size() ? place(static_cast<int32_t>(i + 1)) - first : 0;
+        for (n = 1; n < ExpertForm::kBatch && i + n < sizes.size() && sizes[i + n].form == form && place(static_cast<int32_t>(i + n)) - first == static_cast<std::ptrdiff_t>(n) * stride;) ++n;
+        if (stride <= 0) n = 1;
+        const size_t step = n > 1 ? static_cast<size_t>(stride) : sizes[i].bytes;
+        if (form != nullptr && !good(form->turn(stay_, first, step, static_cast<int>(n), ram_form, scratch_), "the experts' form", err)) return false;
+    }
+    return true;
 }
 bool ExpertCard::settled(std::string& err) { return good(cudaStreamSynchronize(stay_), "the experts' places", err); }
 

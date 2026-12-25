@@ -74,5 +74,7 @@ struct Runs {
 /// A blob is up [n_ff][n_in] then down [n_in][n_ff], MXFP4 rows. h holds items * n_ff floats.
 bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,
                    float* h, float* out, std::string& err);
+/// Its first half, h.
+bool mxfp4_hidden(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x, float* h, std::string& err);
 
 }  // namespace basalt::backend::mx
