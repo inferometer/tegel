@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <random>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -709,12 +710,20 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
     }
 }
 
-/// Block selection against the host reference: short, partial-block, tied and long rows.
+/// Block selection against the host reference: short, partial-block, tied and long rows, and an indexer head narrower
+/// than a warp's four reads.  A row alone (a generated token) has the scores and cells it has in a chunk, bit for bit.
 void test_qsa_select() {
-    const int64_t ID = 128, IH = 4, BL = 4, mb = 65538, topk = 2048, cap = topk + BL - 1;
-    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999, 32003, 65002, 131072, 262141};
-    const int rows = 12;
+    const int64_t BL = 4, mb = 65538, topk = 2048, cap = topk + BL - 1;
+    std::vector<int> chunk(21);   // rows of a prompt read at depth: their unfinished blocks cross a tile of the scores
+    std::iota(chunk.begin(), chunk.end(), 31990);
+    struct Head {
+        int64_t dim, heads;
+    };
+    for (const Head head : {Head{128, 4}, Head{100, 3}})
+    for (const std::vector<int>& n_kvs : {std::vector<int>{1, 7, 2051, 2052, 2053, 4096, 6001, 9999, 32003, 65002, 131072, 262141}, chunk})
     for (const bool ties : {false, true}) {
+        const int64_t ID = head.dim, IH = head.heads;
+        const int rows = static_cast<int>(n_kvs.size());
         std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID));
         const std::vector<float> dead = randn(static_cast<size_t>(ID));
         if (ties)   // a few distinct keys, so most scores tie
@@ -745,34 +754,52 @@ void test_qsa_select() {
         h.scratch = {scr.data(), scr.size() * 4};
         ext::QsaSelectArgs d = h;
         check(ext::host::qsa_select(plan, h).ok(), "host qsa_select runs");
+        // places a kernel must leave alone keep these values in the chunk's buffers and in a row's own
         const std::vector<int32_t> blank(want.size(), -7);
-        int32_t* ids = dev(blank);
-        const uint64_t sb = ext::qsa_select_scratch_bytes(rows, mb);
+        const std::vector<float> unscored(static_cast<size_t>(rows * mb), -7.0f);
+        int32_t *ids = dev(blank), *ids1 = dev(blank);
+        float *scores = dev(unscored), *scores1 = dev(unscored);
         d.q_idx = dev(q);
         d.pooled = dev(pooled);
         d.dead = dev(dead);
         d.steps = dev(steps);
         d.ids = ids;
+        d.scores = scores;
+        const uint64_t sb = ext::qsa_select_scratch_bytes(rows, mb);   // the scores have their own place: the groups' largest keys go here
         d.scratch = {dev_zero<uint8_t>(sb), sb};
         d.stream = bstream();
+        std::vector<int32_t> got(want.size()), got1(want.size());
         for (const int64_t cells : {int64_t{0}, int64_t{262141}}) {   // the launch for few cells, then the deep one
+            const std::string kind = std::string(ties ? " cells, tied" : " cells") + (ID < 128 ? ", narrow head" : "") + (cells == 0 ? "" : ", deep launch");
             d.cells = cells;
-            cu(cudaMemcpy(ids, blank.data(), blank.size() * 4, cudaMemcpyHostToDevice), "blank ids");
+            for (int32_t* to : {ids, ids1}) cu(cudaMemcpy(to, blank.data(), blank.size() * 4, cudaMemcpyHostToDevice), "blank ids");
+            for (float* to : {scores, scores1}) cu(cudaMemcpy(to, unscored.data(), unscored.size() * 4, cudaMemcpyHostToDevice), "blank scores");
             run(ops->qsa_select(*device, plan, d), "qsa_select");
-            std::vector<int32_t> got(want.size());
             cu(cudaMemcpy(got.data(), ids, got.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
             for (int r = 0; r < rows; ++r)
                 check(std::equal(got.begin() + r * cap, got.begin() + (r + 1) * cap, want.begin() + r * cap),
-                      "qsa_select row of " + std::to_string(n_kvs[r]) + (ties ? " cells, tied" : " cells") +
-                          (cells == 0 ? "" : ", deep launch"));
+                      "qsa_select row of " + std::to_string(n_kvs[r]) + kind);
+            for (int r = 0; r < rows; ++r) {
+                ext::QsaSelectArgs o = d;
+                o.rows = 1;
+                o.q_idx += r * IH * ID;
+                o.steps += r * 4;
+                o.ids = ids1 + r * cap;
+                o.scores = scores1 + r * mb;
+                run(ops->qsa_select(*device, plan, o), "qsa_select of a row alone");
+            }
+            cu(cudaMemcpy(got1.data(), ids1, got1.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
+            same("qsa_select scores of 1 to " + std::to_string(n_kvs.back()) + kind, fetch(scores1, unscored.size()), fetch(scores, unscored.size()));
+            check(got1 == got, "qsa_select cells of 1 to " + std::to_string(n_kvs.back()) + kind + " are independent of the batch");
         }
         d.rows = 1;
-        d.steps += 8 * 4;
-        d.cells = n_kvs[8];
+        d.q_idx += (rows - 1) * IH * ID;
+        d.steps += (rows - 1) * 4;
+        d.cells = n_kvs.back();
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) ops->qsa_select(*device, plan, d);
         cu(cudaStreamSynchronize(stream), "bench");
-        std::printf("  bench qsa_select 1 row of 32003 cells: %.1f us\n",
+        std::printf("  bench qsa_select 1 row of %d cells: %.1f us\n", n_kvs.back(),
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
         free_all();
     }
