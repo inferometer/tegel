@@ -285,7 +285,7 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME qwen4exp_oldgpu_expert_flights_test COMMAND qwen4exp_oldgpu_expert_flights_test)
     set_tests_properties(qwen4exp_oldgpu_expert_flights_test PROPERTIES SKIP_RETURN_CODE 77)
     # attention over a history in RAM against the same over pools on the card
-    add_executable(qwen4exp_oldgpu_history_test tests/models/qwen4exp/oldgpu_history_test.cpp)
+    add_executable(qwen4exp_oldgpu_history_test tests/models/qwen4exp/oldgpu_history_test.cpp src/models/qwen4exp/backend_ext.cpp)
     target_include_directories(qwen4exp_oldgpu_history_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_oldgpu_history_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
