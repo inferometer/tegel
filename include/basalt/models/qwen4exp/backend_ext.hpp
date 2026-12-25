@@ -94,6 +94,7 @@ enum class OpBit : uint32_t {
     RowGdnKeep = 1u << 19,
     RowHistoryKeep = 1u << 20,
     RowBest = 1u << 21,
+    RoutedAdd = 1u << 22,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -105,7 +106,7 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
-    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest);
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -224,8 +225,8 @@ struct RopeArgs {
 // Hyper-connections (hc_fused.hpp, fused_gr.hpp, prefill/kernels_body_hc.inc)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product over at
-/// most kFewRows rows rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
+/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product but a
+/// prompt product rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
 inline constexpr bool rounds_to_bf16(backend::QuantFormat f) {
     return f == backend::QuantFormat::Q8_0 || f == backend::QuantFormat::Q6_K;
 }
@@ -692,12 +693,12 @@ inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t 
     return (static_cast<uint64_t>(n_items) * 3 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
 }
 
-/// Chunks of at most this many rows keep the arithmetic every op shares with the CPU expert engine; the prompt products
-/// below take over beyond it.
+/// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
+/// in the prompt arithmetic, whatever the rows of its chunks and of a call: how a card cuts it does not change a bit.
 inline constexpr int kFewRows = 64;
 
-/// Readies the prompt products on the current device: from then on every op's products over more than kFewRows rows run
-/// on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
+/// Readies the prompt products on the current device: in the prompt arithmetic (cuda::prompt_arithmetic) every op's products
+/// then run on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
 struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs
@@ -734,6 +735,21 @@ struct RoutedSumArgs {
     backend::Stream stream;
 };
 
+/// One launch's share of the routed sums, for rows whose experts come from several launches:
+///   acc[rows[j]] += weights[i] * v[items[i]]   for i in [bounds[j], bounds[j + 1]) ascending   (one FMA each)
+/// A row occurs once, so launches that take the experts in one order give a sum that does not depend on where they part.
+struct RoutedAddArgs {
+    const float* v = nullptr;         ///< device [..][n_embd], the launch's outputs
+    const int32_t* rows = nullptr;    ///< device [n_rows]
+    const int32_t* bounds = nullptr;  ///< device [n_rows + 1]
+    const int32_t* items = nullptr;   ///< device, indexed by `bounds`
+    const float* weights = nullptr;   ///< device, as `items`
+    float* acc = nullptr;             ///< device [..][n_embd]
+    int n_rows = 0;
+    int n_embd = 0;
+    backend::Stream stream;
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // One to kRowTokens tokens: the steps of a layer in few launches.  Every result has the bits of the ops above.
 // ---------------------------------------------------------------------------------------------------------------
@@ -749,10 +765,12 @@ enum class RowPost : uint8_t {
     ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
+    Copy,        ///< no weights: out[r] = x[r]
 };
 
 /// One matrix over the activations of `tokens` tokens; its weights are read once.  Token k reads x + token[k] * x_stride
-/// (SwiGlu: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// (SwiGlu and Copy: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// out may be page-locked host memory; the values are there once the stream has passed the launch.
 struct RowProduct {
     const void* data = nullptr;   ///< device weight rows
     backend::QuantFormat fmt = backend::QuantFormat::Unknown;
@@ -908,6 +926,7 @@ struct Ops {
     backend::Result (*row_gdn_keep)(backend::Device& device, const RowGdnKeepArgs& args) = nullptr;
     backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
     backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
+    backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
@@ -921,7 +940,7 @@ uint32_t required_ops(const Geometry& geometry);
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
 /// an upstream profile returns NotImplemented without side effects.  The table holds every portable CUDA
 /// op (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
-/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum and the row ops) in old-GPU builds.
+/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum/routed_add and the row ops) in old-GPU builds.
 backend::Result register_extensions();
 
 /// The model-owned extension table pointer (every portable CUDA op in old-GPU builds, all-null in upstream
