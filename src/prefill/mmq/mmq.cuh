@@ -479,6 +479,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                         }
 
                         tile_y[set*ny + l] = by0[l];
+                        if constexpr (wide && mmq_dp4a::kWholeCodes) {
+                            // a row's first words are its scales
+                            if (set == 1 && l % MMQ_TILE_Y_K >= MMQ_TILE_Y_K - MMQ_TILE_NE_K) {
+                                const int high = tile_y[l], low = by0[l];
+                                tile_y[l]      = mmq_dp4a::whole_codes(high, low, 0);
+                                tile_y[ny + l] = mmq_dp4a::whole_codes(high, low, 2);
+                            }
+                        }
                     }
                 }
 
