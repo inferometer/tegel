@@ -1,21 +1,25 @@
 # What each model needs
 
 For a PC with one card of 6 or 8 GB and 16 to 64 GB of RAM. The start checks the machine before it loads anything and logs
-what goes where. On one card, Qwen4-35B-A3B and Qwen3.8-Flash-Next refuse a context that does not fit and name the longest that does.
+what goes where. A context that does not fit on one card is refused with the longest that does.
 
 | Model and pack | Disk | Free VRAM, context 8,192 / 32,768 | Longest context on 6 / 8 GB | Free RAM for every expert |
 |---|---|---|---|---|
 | Qwen4-35B-A3B, IQ4_XS | 40.8 GiB | 2.7 / 3.2 GiB | 142,336 / 233,472 | 21 GiB |
 | Qwen3.8-Flash-Next, IQ3_XXS | 72.7 GiB | 4.5 / 5.1 GiB | 48,128 / 124,928 | 45 GiB |
-| Mistral 5 Nano (NemoChonk Nano 95B), UD-Q4_K_XL, dense layers in Q8_0 | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 185,344 | 50 GiB |
+| Mistral 5 Nano (NemoChonk Nano 95B), UD-Q4_K_XL, dense layers in Q8_0 | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 165,888 | 50 GiB |
 
-Calculated from the packs, the first two by the start check itself: fp16 K/V in VRAM, the default VRAM reserve included, and for the
-longest context 5.5 GiB of free VRAM (6 GB) and 7.4 (8 GB; NemoChonk 7.2). `--kv int8` (Qwen4 and Flash-Next) reaches about 1.8
+Calculated from the packs by the start check, except NemoChonk's VRAM needs, calculated by hand: fp16 K/V in VRAM, the default VRAM reserve included, and for the
+longest context 5.5 GiB of free VRAM (6 GB) and 7.4 (8 GB; NemoChonk 7.1). `--kv int8` (Qwen4 and Flash-Next) reaches about 1.8
 times the context, and a K/V in RAM more than that ([LONG_CONTEXT.md](LONG_CONTEXT.md)). VRAM beyond the need holds experts, and each
 GiB of them makes a token faster.
 
 The most used experts lie on the card, the next in RAM, and the others are read from the SSD when they are needed. Experts change
 places as the conversation does. The output is the same wherever an expert lies.
+
+Mistral 5 Nano reads a long prompt 8,192 tokens at a time while VRAM has room for that, and in shorter chunks at a longer context. With
+an 8 GB card and 32 GB of RAM each chunk reads up to 26 GiB from the SSD again, so shorter chunks cost much time. The start warns and
+names the context that still has long ones, 51,200 with 7.1 GiB free.
 
 ## Start
 
@@ -57,8 +61,9 @@ when the n-gram rows had to come from the SSD while it was slow.
 
 So at 16 GB the drive decides the speed. A drive that stays fast, or 32 GB of RAM, helps more than any setting.
 
-A long context takes room from the experts: at `--max-context 131072` the K/V has 2.5 GiB, in VRAM on such a PC unless the card cannot
-hold it or `--kv-resident` puts it in RAM ([LONG_CONTEXT.md](LONG_CONTEXT.md)). In RAM, the SSD had 6.8 GiB of the experts: a prompt
+A long context takes room from the experts: at 131,072 tokens the K/V has about 2.7 GiB. On one card it takes that from them only as
+the conversation grows. RAM holds the K/V when the card cannot, or with `--kv-resident`
+([LONG_CONTEXT.md](LONG_CONTEXT.md)). In RAM, the SSD had 6.8 GiB of the experts: a prompt
 of 100,000 tokens was read at 175 tokens a second that way, and an answer came at 0.9. Leave `--max-context` at what you use.
 
 ## Getting the most of little RAM
