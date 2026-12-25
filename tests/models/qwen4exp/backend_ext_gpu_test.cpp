@@ -590,7 +590,7 @@ void test_norm_rope() {
 /// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
 void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt, bool fp32 = false) {
     const int64_t PS = 256, pages = 9, cap = 2051;
-    const int widths[] = {3, prompt ? 256 : 64, 257, 1500, 2051};
+    const int widths[] = {3, prompt ? 256 : 64, 257, prompt ? 1500 : 20, 2051};
     ext::cuda::prompt_arithmetic(prompt);
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
