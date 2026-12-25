@@ -264,7 +264,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
         if (!in_ram(k)) platform::advise_willneed(blobs_[k], size(layer).bytes);
         else if (arriving_[k] == 0) e.push_back(i);
     }
-    const size_t n = std::min<size_t>(e.size(), sides_.size() * kLongRing * ExpertCard::kPartExperts);
+    const size_t fit = static_cast<size_t>(sides_[0]->card.fit(size(layer))), n = std::min(e.size(), sides_.size() * kLongRing * fit);
     std::partial_sort(e.begin(), e.begin() + static_cast<std::ptrdiff_t>(n), e.end(), [&](int32_t a, int32_t b) {
         const double x = heat_.heat(layer, a), y = heat_.heat(layer, b);
         return x != y ? x > y : a < b;
@@ -272,7 +272,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
     // each side gets the parts its link brings in the same time, the helper the hottest: it has the places for them, and
     // spare time to compute them
     std::vector<int> parts(sides_.size(), 0);
-    for (size_t at = 0; at < n; at += ExpertCard::kPartExperts) {
+    for (size_t at = 0; at < n; at += fit) {
         size_t to = 0;
         for (size_t i = 1; i < sides_.size(); ++i)
             if ((parts[i] + 1) / sides_[i]->link < (parts[to] + 1) / sides_[to]->link) to = i;
@@ -284,7 +284,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
         const core::OnDevice on(sides_[to]->device());
         for (int k = 0; k < parts[to]; ++k) {
             std::vector<ExpertCard::Source> part;
-            for (const size_t end = std::min(n, at + ExpertCard::kPartExperts); at < end; ++at) {
+            for (const size_t end = std::min(n, at + fit); at < end; ++at) {
                 part.push_back(source(layer, e[at]));
                 sent_[static_cast<size_t>(e[at])] = static_cast<int8_t>(to);
             }
@@ -354,9 +354,10 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
     std::vector<ExpertCard::Source> rest;   // what read_ahead did not bring
     for (const Group& e : g)
         if (group_of[static_cast<size_t>(e.expert)] >= 0) rest.push_back(source(c.layer, e.expert));
-    for (size_t at = 0; at < rest.size(); at += ExpertCard::kPartExperts) {
+    const size_t fit = static_cast<size_t>(card.fit(size(c.layer)));
+    for (size_t at = 0; at < rest.size(); at += fit) {
         const auto first = rest.begin() + static_cast<std::ptrdiff_t>(at);
-        if (!card.send({first, first + static_cast<std::ptrdiff_t>(std::min<size_t>(ExpertCard::kPartExperts, rest.size() - at))}, size(c.layer), err) || !run(card.take())) return false;
+        if (!card.send({first, first + static_cast<std::ptrdiff_t>(std::min(fit, rest.size() - at))}, size(c.layer), err) || !run(card.take())) return false;
     }
     return true;
 }

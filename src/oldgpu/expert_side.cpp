@@ -32,10 +32,17 @@ ExpertSide::~ExpertSide() {
     if (s_.helper && s_.stream != nullptr) cudaStreamDestroy(s_.stream);
 }
 
+size_t ExpertSide::part(const Setup& s) {
+    std::vector<size_t> n;
+    for (const ExpertLayer& l : s.model->shape().layers) n.push_back(core::ExpertCard::stride({l.bytes, l.tail}));
+    std::nth_element(n.begin(), n.begin() + std::ssize(n) / 2, n.end());
+    return std::max(core::ExpertCard::kPartExperts * n[n.size() / 2], room(s));
+}
+
 uint64_t ExpertSide::bytes(const Setup& s) {
     const ExpertShape& e = s.model->shape();
     const uint64_t rows = static_cast<uint64_t>(s.max_rows), most = static_cast<uint64_t>(most_pairs(s));
-    return core::ExpertCard::ring_bytes(s.parts, room(s)) + 2 * scratch(s) + s.model->bytes(most_pairs(s), s.max_rows * e.n_used, s.rounds) +
+    return core::ExpertCard::ring_bytes(s.parts, part(s)) + 2 * scratch(s) + s.model->bytes(most_pairs(s), s.max_rows * e.n_used, s.rounds) +
            (s.helper ? (rows + most) * static_cast<uint64_t>(e.n_in) * 4 : 0);
 }
 
@@ -50,7 +57,7 @@ bool ExpertSide::open(const Setup& s, std::string& err) {
     auto& mem = backend::WeightMemory::instance();
     const size_t pairs = static_cast<size_t>(s.max_rows) * static_cast<size_t>(s.model->shape().n_used), most = static_cast<size_t>(most_pairs(s));
     const auto take = [&](auto*& p, size_t n, const char* what) { return good(mem.alloc(reinterpret_cast<void**>(&p), n * sizeof(*p)), what, err); };
-    if (!card.open({s.device, s_.stream, room(s), s.parts, scratch(s)}, err)) return false;
+    if (!card.open({s.device, s_.stream, room(s), s.parts, part(s), scratch(s)}, err)) return false;
     if (s.helper && (!take(x_, static_cast<size_t>(s.max_rows) * n_in_, "the helper's rows") || !take(out_, most * n_in_, "the helper's results") ||
                      !good(cudaHostAlloc(reinterpret_cast<void**>(&pair_of_), pairs * sizeof(int32_t), cudaHostAllocMapped), "the helper's pairs", err) ||
                      !good(cudaEventCreateWithFlags(&back_ev_, cudaEventDisableTiming), "an event", err)))
