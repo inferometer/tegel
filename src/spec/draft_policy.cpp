@@ -25,6 +25,13 @@ constexpr double kBasePrior = 3.0;
 // Rounds after which a size's base is from another time (a cold start's, a past fixture's): the sizes measured since
 // stand in for it until it is measured again, so a size measured dear once is not ruled out for good
 constexpr long kStale = 64;
+// A price can be wrong for good: a server's first windows run slow, and a dear price keeps the windows that would
+// correct it from being taken. So after kRetryFirst rounds without a window above one row, one of two rows is tried
+// again. The wait doubles to kRetryMost while the retry finds the old price, so where a row really costs a token the
+// retries end at one lost round in about 1000; a retry that comes out cheaper by kCheaper replaces the old measurement
+// (it was from another time), and with any other price than the old one the wait starts over.
+constexpr long kRetryFirst = 4 * kStale, kRetryMost = 1024;
+constexpr double kCheaper = 0.8;
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
@@ -51,7 +58,7 @@ constexpr double kPlainSure = 1.5;
 }  // namespace
 
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), retry_wait_(kRetryFirst) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -99,18 +106,21 @@ bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[
 
 double DraftPolicy::base(int t) const {
     if (recent(t)) return base_[t];
-    // sizes measured lately (else any measured) stand in for t: interpolated, extrapolated by the cost of a row, or
-    // scaled by the prior shape
-    for (const bool lately : {true, false}) {
-        const double b = base_from(t, lately);
-        if (b > 0) return b;
-    }
+    // what stands in for t, best first: the line through sizes measured lately (the cost of a row now), t's own old
+    // measurement, the line through any measured sizes, and only then one measured size scaled by the prior shape
+    if (const double b = line(t, true); b > 0) return b;
+    if (base_n_[t] > 0) return base_[t];
+    if (const double b = line(t, false); b > 0) return b;
+    for (const bool lately : {true, false})
+        for (int d = 1; d < kMaxT; ++d)
+            for (const int u : {t - d, t + d})
+                if (u >= 1 && u <= kMaxT && base_n_[u] > 0 && (!lately || recent(u))) return base_[u] * shape_[t] / shape_[u];
     return shape_[t];
 }
 
-double DraftPolicy::base_from(int t, bool lately) const {
+double DraftPolicy::line(int t, bool lately) const {
     // the measured sizes next to t: between two, the line through them; above the largest, its line on from the two
-    // largest (the cost of a row on this machine); below the smallest, or with one, the prior shape scales it
+    // largest (the cost of a row on this machine)
     int lo = 0, hi = 0, below = 0;
     for (int u = 1; u <= kMaxT; ++u) {
         if (u == t || base_n_[u] <= 0 || (lately && !recent(u))) continue;
@@ -120,10 +130,17 @@ double DraftPolicy::base_from(int t, bool lately) const {
     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
     if (lo > 0 && below > 0)
         return base_[lo] + std::max(0.0, (base_[lo] - base_[below]) / (double) (lo - below)) * (double) (t - lo);
-    if (lo > 0) return base_[lo] * shape_[t] / shape_[lo];
-    if (hi > 0) return base_[hi] * shape_[t] / shape_[hi];
     return -1.0;
 }
+
+// Where every round has a match (a long copy) no round of one row is timed, the scale follows the windows alone, and a
+// row that costs more than a token is never noticed: after kStale rounds without one, a round stays plain
+bool DraftPolicy::plain_due() const { return timed_ && round_ > 0 && !recent(1); }
+
+bool DraftPolicy::retry_due() const { return timed_ && windows_at_ > 0 && round_ - windows_at_ > retry_wait_; }
+
+// two rows as the sizes measured lately price them, when the windows' own prices are old
+double DraftPolicy::fresh_pair_ms() const { return (scale_ > 0 ? scale_ : 1.0) * base(1) * shape_[2]; }
 
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
@@ -165,6 +182,7 @@ double DraftPolicy::drafter_tokens(const float* chance, int t) const {
 DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int match) const {
     Pick p;
     p.t = t;
+    if (t == 1 && plain_due()) return p;   // no drafter window to keep: a round of one row
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
@@ -186,8 +204,18 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
+        return p;
+    }
+    // prices that are old are tested again with one window of two rows, whatever q is, if it would pay at today's price
+    if (p.t < 2 && max_t_ >= 2 && retry_due() && (1.0 + q) / fresh_pair_ms() > base * (1.0 + margin_)) {
+        p.lookup = true;
+        p.t = 2;
     }
     return p;
+}
+
+bool DraftPolicy::retry_pays(float chance) const {
+    return retry_due() && (1.0 + chance_rate(chance)) / fresh_pair_ms() > 1.0 / cost_ms(1);
 }
 
 int DraftPolicy::window(const float* chance, int n) const {
@@ -207,6 +235,7 @@ int DraftPolicy::window(const float* chance, int n) const {
         for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
         if (joint >= kProbeChance) ++best_t;
     }
+    if (best_t == 1 && most >= 2 && retry_pays(chance[0])) best_t = 2;   // old prices: see kRetryMost
     return best_t;
 }
 
@@ -230,7 +259,8 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
         e += all;
         if (e / cost_ms(t) > best) return true;
     }
-    return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
+    if (best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance) return true;
+    return j == 0 && best_t == 1 && retry_pays(chance[0]);
 }
 
 void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
@@ -255,10 +285,18 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     if (!timed_) round_ms = shape_[t];
     if (round_ms > 0) {
         if (scale_ <= 0) scale_ = round_ms / shape_[t];          // the first round sets the scale
+        const bool retry = t > 1 && retry_due();                 // the first window after a long time without one
         if (!recent(t)) {                                        // new, or measured too long ago: start over from
             base_[t] = base(t);                                  // what the other sizes imply
             base_n_[t] = kBasePrior;
         }
+        if (retry) {
+            const double now = round_ms / scale_, old = base_[t];
+            if (now < kCheaper * old) base_[t] = now;
+            const bool same = now >= kCheaper * old && now * kCheaper <= old;
+            retry_wait_ = same ? std::min(2 * retry_wait_, kRetryMost) : kRetryFirst;
+        }
+        if (t > 1) windows_at_ = round_;
         scale_ += kScaleAlpha * (round_ms / base_[t] - scale_);
         const double w = std::max(kCostAlpha, 1.0 / (base_n_[t] + 1.0));
         base_[t] = (1.0 - w) * base_[t] + w * round_ms / scale_;

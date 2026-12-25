@@ -1,16 +1,21 @@
 // tests/oldgpu/dense_parity.cpp - the dense products of every weight type against the scalar decoder and an FP64 sum, on every
 // visible card, and each row alone against the same row among others. `--bench`: their speed on a large matrix instead.
-// `--halves`: a layer's shapes against half their output rows.
+// `--halves`: a layer's shapes against half their output rows. `--hosted`: MLPs in host memory, a few rows on the CPU, over the
+// link, and on both at once.
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/pack_form.hpp"
 #include "random_blocks.hpp"
+
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -161,6 +166,14 @@ void parity(const Type& t, int n_in, int n_out) {
         same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    const std::vector<float> factors = normal(n_out);
+    Dev<float> each(factors);
+    Matrix scaled = m;
+    scaled.scale = 0.37f, scaled.scales = each.p;
+    ran = d.run(nullptr, scaled, dx.p, out.p, rows, false, err);
+    std::vector<float> want_scaled = few;
+    for (size_t i = 0; i < few.size(); ++i) want_scaled[i] = few[i] * 0.37f * factors[i % n_out];
+    expect(ran && out.host() == want_scaled, std::string(t.name) + "     with a scale, and one for each output");
     for (const int cut : {n_out / 2, n_out * 3 / 8})
         if (blocks) expect(divided(cut, true, chunk), shape + ": a chunk's shares of " + std::to_string(cut) + " and " + std::to_string(n_out - cut) + " rows side by side");
     if (m.type != basalt::oldgpu::kMxfp8) return;
@@ -191,6 +204,7 @@ void host_mlps() {
             x->type = static_cast<int>(t.f), x->n_out = at == 2 ? E : F, x->n_in = at == 2 ? F : E;
             kept.push_back(weights(t, x->n_out, x->n_in));
             x->w = kept.back().data();
+            x->scale = 1.0f - 0.3f * static_cast<float>(at);
             room.need(x->type, x->n_in);
             ++at;
         }
@@ -215,6 +229,127 @@ void host_mlps() {
                                                                                           kTypes[(i + 2) % n].name + ": the CPU's bits are the card's " + err);
             else if (out.host() != y) expect(false, std::string("an MLP of ") + kTypes[i].name + " streamed again");
         }
+    // a few rows, round after round as a model's tokens take them: whoever computes an MLP, the bits are the CPU's
+    std::vector<std::vector<float>> want(static_cast<size_t>(n), std::vector<float>(x.size()));
+    for (int i = 0; i < n && ok; ++i) ok = host.run(i, x.data(), want[static_cast<size_t>(i)].data(), rows, 0, err);
+    int on_card = 0, same = 0;
+    for (int round = 0; round < 6 && ok; ++round)
+        for (int i = 0; i < n && ok; ++i) {
+            Mlp m;
+            bool card = false;
+            std::vector<float> y(x.size());
+            ok = host.few(i, rows, nullptr, m, card, err);
+            if (ok && card) {
+                ok = d.run(nullptr, m.up, dx.p, up.p, rows, false, err) && d.run(nullptr, m.gate, dx.p, gate.p, rows, false, err);
+                basalt::oldgpu::swiglu(gate.p, up.p, static_cast<int64_t>(rows) * F, nullptr);
+                ok = ok && d.run(nullptr, m.down, up.p, out.p, rows, false, err) && host.used(i, nullptr, err);
+                y = out.host();
+            } else if (ok) {
+                ok = host.run(i, x.data(), y.data(), rows, 0, err);
+            }
+            on_card += card, same += y == want[static_cast<size_t>(i)];
+        }
+    expect(ok && same == 6 * n, "a few rows of " + std::to_string(n) + " MLPs in six rounds, " + std::to_string(on_card) + " of them on the card: the CPU's bits " + err);
+    Mlp none;
+    bool card = false;
+    expect(!host.few(0, HostMlps::kFew + 1, nullptr, none, card, err), "more than a few rows are refused");
+}
+
+/// MLPs of a model's shape in host memory, `n` of them one after another as a token's layers take them: milliseconds an MLP
+/// on the CPU alone, over the link alone and with few(), for 1 to 16 rows.
+void hosted(const Type& t, int n_ff, int n_embd, int n) {
+    using basalt::oldgpu::HostMlps, basalt::oldgpu::Mlp;
+    constexpr int kRows = 16, kRounds = 4;
+    std::string err;
+    Dense d;
+    Dense::Room room;
+    room.rows = kRows;
+    room.need(static_cast<int>(t.f), n_embd), room.need(static_cast<int>(t.f), n_ff);
+    HostMlps host;
+    size_t place = 0;
+    bool ok = true;
+    const std::vector<uint8_t> wide = weights(t, n_ff, n_embd), narrow = weights(t, n_embd, n_ff);
+    for (int i = 0; i < n && ok; ++i) {
+        Mlp m;
+        for (Matrix* x : {&m.gate, &m.up, &m.down}) {
+            x->type = static_cast<int>(t.f), x->n_out = x == &m.down ? n_embd : n_ff, x->n_in = x == &m.down ? n_ff : n_embd;
+            x->w = x == &m.down ? narrow.data() : wide.data();   // add() makes each MLP its own copy
+        }
+        basalt::oldgpu::share_with_cpu(m);
+        place = HostMlps::bytes(m);
+        ok = host.add(m, err);
+    }
+    ok = ok && d.open(room, err) && host.open(d, place, err);
+    if (!ok) return expect(false, err);
+    const std::vector<float> x = normal(static_cast<size_t>(kRows) * n_embd);
+    std::vector<float> y(x.size());
+    Dev<float> dx(x), up(static_cast<size_t>(kRows) * n_ff), gate(static_cast<size_t>(kRows) * n_ff), out(x.size());
+    const auto on_card = [&](const Mlp& m, int i, int rows) {
+        ok = ok && d.run(nullptr, m.up, dx.p, up.p, rows, false, err) && d.run(nullptr, m.gate, dx.p, gate.p, rows, false, err);
+        basalt::oldgpu::swiglu(gate.p, up.p, static_cast<int64_t>(rows) * n_ff, nullptr);
+        ok = ok && d.run(nullptr, m.down, up.p, out.p, rows, false, err) && host.used(i, nullptr, err);
+    };
+    std::printf("  %-7s %d MLPs of %.0f MB, ms an MLP", t.name, n, static_cast<double>(place) / 1e6);
+    for (const int rows : {1, 4, 8, 16}) {
+        double ms[3];
+        int cards = 0;
+        for (int mode = 0; mode < 3 && ok; ++mode) {   // the CPU, the link, both
+            for (int round = -1; round < kRounds && ok; ++round) {   // one round first, untimed
+                const auto from = std::chrono::steady_clock::now();
+                for (int i = 0; i < n && ok; ++i) {
+                    Mlp m;
+                    bool card = mode == 1;
+                    if (mode == 1) ok = host.on_card(i, nullptr, m, err);
+                    if (mode == 2) ok = host.few(i, rows, nullptr, m, card, err);
+                    if (!ok) break;
+                    if (card) on_card(m, i, rows);
+                    else ok = cudaStreamSynchronize(nullptr) == cudaSuccess && host.run(i, x.data(), y.data(), rows, 0, err);
+                    cards += mode == 2 && round == kRounds - 1 && card;
+                }
+                cudaStreamSynchronize(nullptr);
+                if (round == kRounds - 1) ms[mode] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count() / n;
+            }
+        }
+        std::printf("   %d row%s: CPU %.2f link %.2f both %.2f (%d on the card)", rows, rows > 1 ? "s" : "", ms[0], ms[1], ms[2], cards);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    if (!ok) expect(false, err);
+}
+
+/// Matrices in the forms of newer cards' packs: the blocks they become hold the same values.
+void forms() {
+    constexpr int64_t rows = 256, cols = 768;
+    const auto e4m3 = [](uint8_t c) {   // no code is NaN
+        const int e = (c >> 3) & 15, m = c & 7;
+        const double v = e == 0 ? std::ldexp(m, -9) : std::ldexp(8 + m, e - 10);
+        return c & 128 ? -v : v;
+    };
+    for (const QuantFormat f : {NVFP4_PLANES, F8_E4M3, I8}) {
+        std::vector<uint8_t> from(f == NVFP4_PLANES ? rows * cols / 64 * 36 : rows * cols);
+        for (uint8_t& b : from) b = static_cast<uint8_t>(rng()), b = f != I8 && (b & 127) == 127 ? 1 : b;
+        const int type = static_cast<int>(f), blocks = basalt::oldgpu::block_type(type), elems = lowbit::block_elems(static_cast<QuantFormat>(blocks)),
+                  bytes = lowbit::block_bytes(static_cast<QuantFormat>(blocks));
+        bool same = basalt::oldgpu::has_blocks(type, rows, cols);
+        std::vector<uint8_t> to(matrix_bytes(blocks, rows, cols));
+        same = same && basalt::oldgpu::form_bytes(type, rows, cols) == from.size();
+        basalt::oldgpu::to_blocks(type, from.data(), rows, cols, 0, 100, to.data());
+        basalt::oldgpu::to_blocks(type, from.data(), rows, cols, 100, rows - 100, to.data() + matrix_bytes(blocks, 100, cols));
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c) {
+                const size_t i = static_cast<size_t>(r * cols + c);
+                double want = f == I8 ? static_cast<int8_t>(from[i]) : f == F8_E4M3 ? e4m3(from[i]) : 0.0;
+                if (f == NVFP4_PLANES) {
+                    constexpr double kE2m1[] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+                    const int code = from[i / 2] >> (4 * (i % 2)) & 15;
+                    const uint8_t scale = from[basalt::kernels::nvfp4p::scale_offset(rows, cols) + static_cast<size_t>(basalt::kernels::nvfp4p::scale_index(r, c / 16, cols))];
+                    want = kE2m1[code & 7] * (code & 8 ? -1 : 1) * e4m3(scale & 127);
+                }
+                const uint8_t* block = to.data() + (static_cast<size_t>(r) * cols + c) / elems * bytes;
+                same = same && lowbit::decode_elem(static_cast<QuantFormat>(blocks), block, static_cast<int>(c % elems)) == want;
+            }
+        expect(same, std::string("type ") + std::to_string(type) + " as blocks of type " + std::to_string(blocks) + ": the same values");
+    }
 }
 
 /// One line a type: the weights' GB/s for 1, 2 and 4 rows, and a chunk's products in 1e12 multiplications a second.
@@ -301,11 +436,18 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
     const bool timed = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     const bool divided = argc > 1 && std::strcmp(argv[1], "--halves") == 0;
+    const bool in_host = argc > 1 && std::strcmp(argv[1], "--hosted") == 0;
+    if (!timed && !divided && !in_host) forms();
     for (int c = 0; c < cards; ++c) {
         cudaSetDevice(c);
         cudaDeviceProp p;
         cudaGetDeviceProperties(&p, c);
         std::printf("%s\n", p.name);
+        if (in_host) {   // Muse Glimmer's MLP and Qwen3.8-27B's, in their packs' main types
+            hosted(kTypes[17], 19968, 6656, 12);
+            hosted(kTypes[1], 17408, 5120, 12);
+            continue;
+        }
         if (!timed && !divided) host_mlps();
         for (const Type& t : kTypes) {
             if ((timed || divided) && argc > 2 && std::strstr(argv[2], t.name) == nullptr) continue;

@@ -23,27 +23,36 @@ The GGUF has 13.1 GB and the pack 15.2 GB, so 28.3 GB of disk while both are the
 earlier converter made from a GGUF with IQ1_S or IQ1_M matrices, such as UD-IQ3_XXS and UD-Q2_K_XL, holds them as Q8_0: convert it again,
 and it gets about 1 GB smaller. `--compat-bf16` rounds the token
 embedding and the 48-row a and b projections to BF16. The MTP layer comes along when the GGUF has it, and it drafts. Which types run
-fast: [tensor types](TENSOR_TYPES.md). The NVFP4 packs of the [model's page](../models/qwen38-27b.md) do not load here.
+fast: [tensor types](TENSOR_TYPES.md).
+
+The NVFP4 pack of the [model's page](../models/qwen38-27b.md) (21 GB) loads as it is, without a conversion. It has been tried on
+one RTX 2070 SUPER only, with 57 of its 64 MLPs in host memory, where it read and continued a text of 640 tokens. Its speed has not been
+measured.
 
 ## Cards
 
 - **Two cards:** `--gpu 0,1 --gpu-mode split`. The first card holds the first layers and the second the rest with the output head and
-  the drafter. The cut leaves both cards about the same free memory; `--gpu-share` sets it by hand. While the second card reads one
-  chunk of a prompt, the first already works on the next.
-- **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU computes them; for a
-  prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
+  the drafter. The cut leaves both cards about the same free memory. `--gpu-share` sets it by hand; leave it out unless you have measured
+  a better one. While the second card reads one chunk of a prompt, the first already works on the next.
+- **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU
+  computes some of them and the card the others, which are copied to it ahead of the layers, so that the CPU and the link work at once; for a
+  prompt all are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
 - The log line `card N: layers A to B, M of their MLPs in host memory` says what was chosen. No flag is needed.
 
 `--max-context` is 16,384 unless given. The KV cache is fp16 and takes 64 KiB a position over the 16 attention layers.
 
 **For long sessions take a smaller quant.** The context that two 8 GB cards (RTX 3070 and RTX 2070 SUPER) hold before MLPs go to host memory and
-writing gets slow, calculated from the free memory of one server start and the sizes of the packs, not yet run:
+writing gets slow, calculated from the free memory of one server start and the sizes of the packs:
 
 | GGUF of unsloth/Qwen3.8-27B-GGUF | GGUF | Pack | Context |
 | --- | --- | --- | --- |
 | UD-Q3_K_XL | 13.1 GB | 15.2 GB | about 22K tokens |
 | UD-IQ3_XXS | 10.9 GB | 13.1 GB | about 54K |
 | UD-Q2_K_XL | 9.9 GB | 12.1 GB | about 69K |
+
+UD-IQ3_XXS has been run at `--max-context 49152`, on two RTX 3070 (120 W each, PCIe 3.0 x16, commit 500f5f485, one run): no MLP in host memory, 452
+and 684 MiB of the cards still free. The server read a prompt of 43,127 tokens at 824 tok/s and wrote 128 tokens at 28 tok/s, with drafting.
+The next question of the same chat took 43,122 of its 43,215 tokens from the cache and wrote at 30 tok/s.
 
 The smaller ones are for more context. They should hardly write faster (calculated), because RTX 20 cards read the IQ2 and IQ3 types at 60 to 80 %
 of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
@@ -79,12 +88,28 @@ commit 15ebd9db8, one run each. Generation with `--max-context 4096`, the prompt
 The two cards take turns on a generated token, and nearly all of it is reading the weights once.
 
 A larger context leaves less of the cards for the layers, 64 KiB a position, so a cut set by hand for one context can be wrong for another:
-with the same `41,23` and a context of 16,384, 6 MLPs of the RTX 3070 went to host memory while the RTX 2070 SUPER had 1.2 GiB free.
+with the same `41,23` and a context of 16,384, 6 MLPs of the RTX 3070 went to host memory while the RTX 2070 SUPER had 1.2 GiB free. The
+default cut left none there on two RTX 3070 (120 W each, PCIe 3.0 x16, commit 4fa51568e) with that context: 128 tokens after a prompt of 640
+at 20.9 tok/s without drafting and 34.4 with it, two runs each.
 
-**One 8 GB card is slow with this pack.** On an RTX 2070 SUPER alone with a context of 16,384, 59 of the 64 MLPs were in host memory, and the
-CPU computes those for every token. The server wrote about 1 tok/s, with drafting, 64 tokens after a prompt of 1,381. Other work kept the
-CPU (Ryzen 5 3600XT) busy meanwhile; a timing on an idle PC is still to come. Two cards, or a smaller quant that leaves fewer MLPs in host
-memory, are the better choice.
+**One 11 GB card leaves 20 to 25 MLPs to the CPU.** On a GTX 1080 Ti (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container) with a
+context of 8,192, commit d7e754749, through the server, prompts of 1,983 tokens read cold and 128 tokens written, two runs each:
+
+| | MLPs in host memory | reading, tok/s | writing, tok/s |
+| --- | --- | --- | --- |
+| with drafting, 64 of 79 and 62 of 73 drafts accepted | 25 of 64 | 289 and 309 | 5.1 and 5.4 |
+| `--spec 0` | 20 of 64 | 314 and 313 | 4.6 and 4.5 |
+
+**One 8 GB card is slow with this pack.** One RTX 3070 (120 W, PCIe 3.0 x16, Xeon E5-2673 v3), context 4,096, 128 tokens after a prompt of 640,
+two runs each. The older commit leaves every MLP in host memory to the CPU, the newer one shares them between the CPU and the card:
+
+| | MLPs in host memory | 4fa51568e, tok/s | fc8622e5b, tok/s |
+| --- | --- | --- | --- |
+| without drafting | 46 of 64 | 4.5 and 4.5 | 4.9 and 4.7 |
+| with drafting, 83 of 141 drafts accepted | 51 of 64 | 4.3 and 4.3 | 7.2 and 7.6 |
+
+Through the server with a context of 9,216 (54 MLPs in host memory, 4fa51568e) the same card read prompts of 2,048 tokens at 581 and 583 tok/s and
+of 8,192 at 638 and 647. Two cards are the better choice.
 
 The small Qwen3.5 models fit a card of 6 GB. On a GTX 1660 SUPER (130 W, PCIe 3.0 x16), context 17,000, without drafting, no MLP in host memory,
 commit ebe81a749, tok/s, mean of two cold runs, 128 tokens written:

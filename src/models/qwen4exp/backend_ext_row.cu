@@ -9,6 +9,7 @@
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
 #include "models/qwen4exp/backend_ext_row_products.hpp"
+#include "oldgpu/row_lanes_q8.cuh"
 
 #include <cuda_runtime.h>
 
@@ -34,13 +35,13 @@ Result launch_check(const char* what) {
 
 // ---- products: the kernels are in backend_ext_row_products.cuh ---------------------------------------------------
 
-/// Enqueues `kernel` for the products of `args`.
+/// Enqueues `kernel` for the products of `args`.  `room`: shared memory of a block, which none uses: it limits how many run at once.
 template <int P>
-void launch_products(ProductsKernel<P> kernel, const RowProductsArgs& args, const int* end, const bool* lanes) {
+void launch_products(ProductsKernel<P> kernel, const RowProductsArgs& args, const int* end, const bool* lanes, size_t room = 0) {
     ProductsKernelArgs<P> ka;
     for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
     static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
-    kernel<<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    kernel<<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, room, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
 
 constexpr int kFewRows = 512, kLongRow = 2048;   ///< where one lane to a thread is faster
@@ -51,6 +52,32 @@ bool by_lanes(const RowProduct& p, int few_rows) {
     using enum QuantFormat;
     return (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.rows <= few_rows && p.cols >= kLongRow &&
            (p.fmt == F32 || p.fmt == F16 || p.fmt == BF16 || p.fmt == Q8_0);
+}
+
+constexpr int kLaneRowsQ8 = 4096;     ///< Q8_0 rows of a product up to which one lane to a thread is faster before sm_70
+constexpr int kManyRows = 12288;      ///< rows from which long Q6_K rows gain from a kernel of their own there
+
+/// Launches products before sm_70 by a kernel with one decoder where that is faster: long Q8_0 rows alone, of any number of
+/// tokens, and one token's output matrix of Q6_K.  False for others.  A thread of row_products_kernel has the registers of the format that needs the
+/// most, so four of its blocks run on a processor at once.  Of a kernel with one decoder up to sixteen do, whose Q6_K rows are
+/// then too many for its cache: `shared`, a processor's shared memory, holds them to four.
+bool launch_one_format(const RowProductsArgs& args, size_t shared) {
+    using enum QuantFormat;
+    if (args.count > kFewProducts) return false;
+    const bool q8 = args.products[0].fmt == Q8_0;
+    int end[kFewProducts], blocks = 0, most = 1;
+    bool by_lane[kFewProducts];
+    for (int i = 0; i < args.count; ++i) {
+        const RowProduct& p = args.products[i];
+        if ((p.tokens != 1 && !q8) || (p.post != RowPost::Plain && p.post != RowPost::ScaledSilu)) return false;
+        most = std::max(most, p.tokens);
+        const bool lanes = p.fmt == Q8_0 && p.rows <= kLaneRowsQ8 && p.cols >= kLongRow && p.cols % oldgpu::row::LaneSpanQ8::kElems == 0;
+        if (q8 ? !lanes : p.fmt != Q6_K || p.as_bf16 || p.rows < kManyRows || p.cols <= kShortRow) return false;
+        const int n = q8 ? kLaneRows : kProductRows;
+        end[i] = blocks += (p.rows + n - 1) / n, by_lane[i] = q8;
+    }
+    launch_products(q8 ? row_products_fn_lanes_q8(most) : row_products_fn_long_q6(), args, end, by_lane, q8 ? 0 : shared / 4);
+    return true;
 }
 
 // ---- hyper-connections ------------------------------------------------------------------------------------------
@@ -256,6 +283,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
+    int rare_end[kRowProducts], rare_blocks = 0;   // the same for the products of the rare kernels, which have no block in the others
     bool lanes[kRowProducts];
     const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
@@ -273,23 +301,27 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
-            if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
+            if (!linear_format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
                 return refused("row_products: unsupported weight format");
             if (p.data == nullptr || p.cols <= 0 || p.cols % 32 != 0 || p.cols % math::block_elems(p.fmt) != 0)
                 return refused("row_products: unsupported matrix shape");
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");
+            const bool rare = rare_dense_format(p.fmt);
             lanes[i] = by_lanes(p, few_rows);
             const int n = lanes[i] ? kLaneRows : kProductRows;
-            widest = std::max(widest, p.cols);
-            blocks += (p.rows + n - 1) / n;
+            if (!rare) widest = std::max(widest, p.cols);
+            (rare ? rare_blocks : blocks) += (p.rows + n - 1) / n;
         }
-        end[i] = blocks;
+        end[i] = blocks, rare_end[i] = rare_blocks;
     }
+    if (device.caps().cc_major < 7 && launch_one_format(args, (device.caps().cc_minor == 0 ? 64 : 96) << 10)) return launch_check("row_products");
     static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
-    const bool ahead = widest > kShortRow;
-    if (most == 1 && args.count <= kFewProducts) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
+    const bool ahead = widest > kShortRow, one = most == 1 && args.count <= kFewProducts;
+    if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(row_products_fn_v4_rare(), args, rare_end, lanes);
+    if (blocks == 0) return launch_check("row_products");
+    if (one) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
     else if (most <= 2) launch_products(ahead ? row_products_fn_v2_ahead() : row_products_fn_v2(), args, end, lanes);
     else launch_products(ahead ? row_products_fn_v4_ahead() : row_products_fn_v4(), args, end, lanes);
     return launch_check("row_products");

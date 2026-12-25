@@ -12,6 +12,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -44,12 +46,16 @@ public:
         p = static_cast<T*>(v);
         return true;
     }
-    /// A tensor of `pack` as stored: `n` values of F32; a matrix, or the `part`-th of `parts` blocks of n_in columns of one.
-    /// find() leaves the matrix in `file`.
-    bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err);
+    /// A tensor of `pack`: `n` values of F32 or BF16, `plus` added to each; a matrix (one in a newer card's form by rows()), or the `part`-th of
+    /// `parts` blocks of n_in columns of one. find() leaves the matrix in `file`.
+    bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err, float plus = 0.0f);
     bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err,
                 int part = 0, int parts = 1);
     bool find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts = 1);
+    /// n_out rows from `first` on of a matrix of `rows` rows in a newer card's form (pack_form.hpp), `name`.weight with
+    /// `name`.scale; without `card` they stay in `made`.
+    bool rows(const Pack& pack, const uint8_t* file, const std::string& name, int64_t rows, int64_t first, int64_t n_out, int64_t n_in, bool card, Matrix& out, std::string& err);
+    std::vector<std::vector<uint8_t>> made;
     /// The keys' and values' cells of a layer, `cap` of `width` values each, all zero: attend_chunk multiplies the cells after
     /// the last row by zero too, which an Inf left in fresh memory would not survive.
     bool cells(SegKv& kv, int64_t cap, size_t width, std::string& err);
@@ -65,7 +71,9 @@ private:
     std::vector<void*> owned_, owned_host_;
 };
 bool good(cudaError_t e, const char* what, std::string& err);
-/// The tokens' rows of the pack's embedding, as stored.
+/// Whether embedding_rows() reads the pack's embedding; else `err` says why.
+bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err);
+/// The tokens' rows of the pack's embedding.
 bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens, int rows, float* out, std::string& err);
 /// The rotary tables of `positions` positions on the current card.
 bool take_rope(Memory& m, int head_dim, float base, int64_t positions, RopeTab& out, std::string& err);
@@ -93,7 +101,7 @@ public:
         bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
     };
     ~Stage();
-    /// Device bytes open() takes.
+    /// Device bytes open() takes, and the server for its copy of the rings.
     static bool need(const Setup& s, uint64_t& bytes, std::string& err);
     bool open(const Setup& s, std::string& err);
 
@@ -111,6 +119,8 @@ public:
     bool likeliest(int i, int32_t& token, std::string& err);
     bool logits(int i, float* host, std::string& err);
     bool drain(std::string& err);
+    /// The rows of a hosted MLP that the CPU and the link divide: a decode window's.
+    int few_rows() const { return std::clamp(s_.window, 1, basalt::oldgpu::HostMlps::kFew); }
 
     /// The cells of the sliding-window layers, which later rows overwrite.
     void rings(std::vector<core::DeviceRegion>& r) const;

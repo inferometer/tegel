@@ -4,6 +4,8 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/pack_form.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +55,7 @@ template <class T>
 bool Stage::host_room(T*& p, size_t count, std::string& err) {
     if (counting_) return true;
     void* v = nullptr;
-    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocDefault), "page-locked memory", err)) return false;
+    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped), "page-locked memory", err)) return false;
     owned_host_.push_back(v);
     p = static_cast<T*>(v);
     return true;
@@ -69,12 +71,24 @@ bool Stage::floats(const std::string& name, int64_t n, const float*& out, std::s
     return counting_ || good(cudaMemcpy(d, s_.pack->file->tensor_data(*t), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
 }
 
+/// The FP32 scale beside a matrix in a newer card's form: one, or one a row.
+bool Stage::scales(const std::string& matrix, Matrix& out, std::string& err) {
+    const std::string name = matrix.substr(0, matrix.rfind('.')) + ".scale";
+    const TensorInfo* t = s_.pack->find(name);
+    if (t == nullptr || t->type != kF32) return err = name + " is missing or not F32", false;
+    if (t->elements() != 1) return floats(name, out.n_out, out.scales, err);
+    std::memcpy(&out.scale, s_.pack->file->tensor_data(*t), sizeof out.scale);
+    return true;
+}
+
 bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card) {
     const TensorInfo* first = s_.pack->find(*names.begin());
-    out.type = first == nullptr ? -1 : static_cast<int>(first->type);
+    const int stored = first == nullptr ? -1 : static_cast<int>(first->type);   // which may be a form that becomes blocks first
+    const int64_t rows = n_out / static_cast<int64_t>(names.size());
+    out.type = basalt::oldgpu::block_type(stored);
     out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
     out.tail = matrix_tail(out.type, n_in);
-    const uint64_t part = matrix_bytes(out.type, n_out / static_cast<int64_t>(names.size()), n_in);
+    const uint64_t part = basalt::oldgpu::has_blocks(stored, rows, n_in) ? matrix_bytes(out.type, rows, n_in) : 0;
     for (const std::string& name : names) {
         const TensorInfo* t = s_.pack->find(name);
         if (t == nullptr) return err = name + " is missing", false;
@@ -82,22 +96,25 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
             static_cast<int64_t>(t->shape[1] * names.size()) != n_out || part == 0)
             return err = name + " of type " + t->type_name() + " is no matrix this card's products take", false;
     }
+    if (stored != out.type && !scales(*names.begin(), out, err)) return false;
     dense_room_.need(out.type, out.n_in);
     const uint8_t* host = s_.pack->file->tensor_data(*first);
     uint8_t* d = nullptr;
     if (card && !room(d, part * names.size() + out.tail, names.begin()->c_str(), err)) return false;
     out.w = card ? d : host;
     if (counting_) return true;
-    std::vector<uint8_t> joined;
-    if (names.size() > 1) {
-        for (const std::string& name : names) {
-            const uint8_t* from = s_.pack->file->tensor_data(*s_.pack->find(name));
-            joined.insert(joined.end(), from, from + part);
-        }
-        host = joined.data();
+    std::vector<uint8_t> made;
+    if (names.size() > 1 || stored != out.type) {
+        made.resize(part * names.size());
+        uint8_t* to = made.data();
+        for (const std::string& name : names) basalt::oldgpu::to_blocks(stored, s_.pack->file->tensor_data(*s_.pack->find(name)), rows, n_in, 0, rows, to), to += part;
+        host = made.data();
     }
     if (!basalt::oldgpu::find_top(host, out)) return err = *names.begin() + ": its scales span more than the FP16 products hold", false;
-    if (!card) return true;
+    if (!card) {
+        if (!made.empty()) made_.push_back(std::move(made)), out.w = made_.back().data();
+        return true;
+    }
     return good(cudaMemcpy(d, host, part * names.size(), cudaMemcpyHostToDevice), names.begin()->c_str(), err) &&
            (out.tail == 0 || good(cudaMemset(d + part * names.size(), 0, out.tail), names.begin()->c_str(), err));
 }
@@ -131,6 +148,7 @@ bool Stage::load(std::string& err) {
         if (l.hosted >= 0) {
             host_place_ = std::max(host_place_, basalt::oldgpu::HostMlps::bytes(l.mlp));
             if (!counting_ && !host_.add(l.mlp, err)) return false;
+            made_.clear();
         }
         if (!l.recurrent) {
             if (!attention_weights(p, l, err)) return false;
@@ -306,14 +324,19 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
 }
 
 bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& err) {
-    if (l.hosted >= 0 && !cores && rows <= s_.window) {
-        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4;
-        return good(cudaMemcpyAsync(mlp_h_, normed_, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
-               host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err) &&
-               good(cudaMemcpyAsync(out, mlp_h_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
-    }
     Mlp m = l.mlp;
-    if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) return false;
+    if (l.hosted >= 0 && !cores && rows <= s_.window) {
+        bool card = false;
+        if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
+        if (!card) {   // kernels move the rows: a copy would wait behind the MLP on the link
+            basalt::oldgpu::move_rows(normed_, mlp_h_, nullptr, rows, s_.pack->geo.n_embd, stream_);
+            if (!drain(err) || !host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err)) return false;
+            basalt::oldgpu::move_rows(mlp_h_, out, nullptr, rows, s_.pack->geo.n_embd, stream_);
+            return true;
+        }
+    } else if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) {
+        return false;
+    }
     const int64_t values = static_cast<int64_t>(rows) * m.up.n_out;
     float *up = work_, *gate = work_ + values;
     if (!dense_.run(stream_, m.up, normed_, up, rows, cores, err) || !dense_.run(stream_, m.gate, normed_, gate, rows, cores, err, true)) return false;

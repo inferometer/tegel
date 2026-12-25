@@ -39,7 +39,7 @@ class Registry(unittest.TestCase):
             self.assertIsInstance(dialect_for(arch), NemotronH)
 
     def test_the_turn_ends_at_the_packs_eos(self):
-        self.assertEqual(dialect_for("nemotron_h_moe").stop_texts, ("<|im_end|>",))
+        self.assertEqual(dialect_for("nemotron_h_moe").stop_texts, ("<|im_end|>", "</s>"))
 
 
 class Template(unittest.TestCase):

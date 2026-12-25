@@ -503,6 +503,26 @@ int main() {
             }
         }
 #if defined(BASALT_TEGEL_OLDGPU)
+        {   // a chat stored under one division of the layers between two cards comes back under another
+            const models::nemotronh::oldgpu::MambaShape shape{1, 1};
+            constexpr int kLayers = 7;
+            const size_t s = static_cast<size_t>(shape.scan_floats()), h = static_cast<size_t>(shape.conv_floats());
+            std::vector<float> scan(kLayers * s), history(kLayers * h);
+            for (size_t i = 0; i < scan.size(); ++i) scan[i] = static_cast<float>(i / s);
+            for (size_t i = 0; i < history.size(); ++i) history[i] = static_cast<float>(100 + i / h);
+            const auto packed = [&](int cut) {
+                std::vector<core::DeviceRegion> r;
+                models::nemotronh::oldgpu::Stage::state_regions(scan.data(), history.data(), cut, shape, r);
+                models::nemotronh::oldgpu::Stage::state_regions(scan.data() + static_cast<size_t>(cut) * s, history.data() + static_cast<size_t>(cut) * h, kLayers - cut, shape, r);
+                std::vector<uint8_t> bytes;
+                for (const core::DeviceRegion& x : r) bytes.insert(bytes.end(), static_cast<const uint8_t*>(x.dev), static_cast<const uint8_t*>(x.dev) + x.bytes);
+                return bytes;
+            };
+            const std::vector<uint8_t> one = packed(kLayers);
+            bool same = one.size() == (scan.size() + history.size()) * 4;
+            for (int cut = 0; cut < kLayers; ++cut) same = same && packed(cut) == one;
+            check(same, "the running state's bytes are the same wherever the layers are divided");
+        }
         // pre-device flag refusals (no CUDA contact in host tests)
         {
             model::LoadRequest req;

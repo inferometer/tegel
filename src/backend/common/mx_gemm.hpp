@@ -7,6 +7,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -37,6 +39,34 @@ bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int 
 /// Many rows on the FP16 tensor cores (FP32 products on a card without them): the weights exact, x rounded to FP16 in
 /// `scratch` (rows * n_in uint16).
 bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err, int ld_out = 0);
+
+/// y[i] = x[from[i]] in FP16, `rows` rows of `width` values; `from` null: x[i].
+bool to_half(cudaStream_t s, const float* x, const int32_t* from, uint16_t* y, int rows, int width, std::string& err);
+/// Rows `first` to `first + rows` of x times one matrix.
+struct Part {
+    static constexpr int kMostRows = 128;
+    const uint8_t* w;
+    int32_t first, rows;
+};
+/// y = silu(gate) * up in FP16, for `rows` rows of [gate | up], `width` values each.
+bool swiglu_to_half(cudaStream_t s, const float* gate_up, uint16_t* y, int rows, int width, std::string& err);
+/// Rows bounds[e] to bounds[e + 1] times w[e], for `n` matrices, as mxfp8_parts takes them: in 128s, the rest of a matrix's rows
+/// in one part of the least size that holds it. Returns how many there are of each size; at most rows / 128 + n in all.
+inline std::array<int, 3> order_parts(const void* const* w, const int32_t* bounds, int n, Part* parts) {
+    std::array<int, 3> of{};
+    int at = 0;
+    for (int size = 0; size < 3; ++size)
+        for (int e = 0; e < n; ++e)
+            for (int r = bounds[e]; r < bounds[e + 1]; r += Part::kMostRows) {
+                const int left = std::min(bounds[e + 1] - r, Part::kMostRows);
+                if ((left > 64 ? 0 : left > 32 ? 1 : 2) == size) parts[at++] = {static_cast<const uint8_t*>(w[e]), r, left}, ++of[static_cast<size_t>(size)];
+            }
+    return of;
+}
+/// Products of many MXFP8 matrices of one shape on the FP16 tensor cores: out[dst[i]] = the part's w . x[i] for its rows i.
+/// x [..][n_in] in FP16; the weights exact, whatever their scales. The parts are ordered: `n128` of up to 128 rows, then
+/// `n64` of up to 64, then `n32` of up to 32. They and `dst` may lie in page-locked host memory.
+bool mxfp8_parts(cudaStream_t s, const Part* parts, int n128, int n64, int n32, int n_out, int n_in, const uint16_t* x, const int32_t* dst, float* out, int ld_out, std::string& err);
 
 struct Q8 {
     const uint8_t* w = nullptr;

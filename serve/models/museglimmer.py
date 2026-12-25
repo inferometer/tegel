@@ -23,6 +23,7 @@ from datetime import date, datetime
 from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
+from serve.tool_calls import NamedTags, named_value_end
 
 BOS = "<|begin_of_text|>"
 START = "<|start|>"
@@ -50,6 +51,7 @@ _PARAM_HEAD = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>')
 _CALL_TAG = re.compile(_INVOKE_HEAD.pattern + "|" + _PARAM_HEAD.pattern + "|" + INVOKE_END)
 _INVOKE_START = "<atem:invoke"
 _PARAM_START = "<atem:parameter"
+_TAGS = NamedTags(_PARAM_START, PARAM_END, _INVOKE_START, INVOKE_END, (CALLS, CALLS_END), any_end=True)
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
 _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
@@ -125,8 +127,9 @@ def _unattr(s: str) -> str:
             .replace("&amp;", "&"))
 
 
-def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
-    """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
+def parse_calls(body: str, tools: dict, cut: bool = False) -> list[tuple[str, dict]] | None:
+    """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke. `cut`: not the model ended
+    the message."""
     calls = []
     name, args = None, {}
     at = 0
@@ -144,10 +147,10 @@ def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
             calls.append((name, args))
             name, args = None, {}
         else:
-            # Only the parameter close ends a value. Invoke tags in it are text.
-            end = body.find(PARAM_END, at)
+            end = named_value_end(body[at:], _TAGS, True, cut)[0]
             if end < 0:
                 break
+            end += at
             key = _unattr(param)
             args[key] = frontend._decode_param(body[at:end], props.get(key))
             at = end + len(PARAM_END)
@@ -168,6 +171,7 @@ class GlimmerParser:
         self.recipient = ""
         self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
+        self.over = self.cut = False        # finish(): the output is over; not the model ended it
         self.header_prefix = ""   # the initial prompt already ends in <|start|>assistant
         self._reset_call()
 
@@ -192,6 +196,7 @@ class GlimmerParser:
         self.block_called = False
         self.after_calls = False
         self.started = False
+        self.waits = 0                      # how much of `buf` was read without finding the value's end
 
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools and self.call is not None:
@@ -210,22 +215,9 @@ class GlimmerParser:
         self.raw = ""
         self.started = False
 
-    def _close_cut(self, out: list, tail: str) -> None:
-        if self.call is None:
-            return
-        if not self.started:
-            self.call = None
-            self.sub = "between"
-            self.raw = ""
-            return
-        if self.sub == "value":
-            self.raw += tail
-            if self.text_value:
-                self._args(out, json.dumps(tail, ensure_ascii=False)[1:-1] + '"')
-            else:
-                self.args[self.key] = frontend._decode_param(self.raw, self.schema)
-                self._args(out, _json(self.args[self.key]))
-        self._args(out, "}")
+    def _drop_cut(self) -> None:
+        """The open call ends unfinished: no "tool_call", and what was streamed of its arguments stays open JSON, which no client
+        can take for a shorter call."""
         self.call = None
         self.sub = "between"
         self.raw = ""
@@ -235,7 +227,7 @@ class GlimmerParser:
         if i < 0:
             return False
         if self.call is not None:
-            self._close_cut(out, "")
+            self._drop_cut()
         elif not self.block_called and self.buf[:i]:
             out.append(Event("content", self.buf[:i]))
         self.buf, self.state = self.buf[i + n:], "header"
@@ -307,7 +299,7 @@ class GlimmerParser:
         return False
 
     def _emit_calls(self, out: list, body: str) -> None:
-        calls = parse_calls(body, self.tools)
+        calls = parse_calls(body, self.tools, self.cut)
         if calls is None:                   # a message to a tool with no call in it: text
             if body:
                 out.append(Event("content", body))
@@ -331,14 +323,28 @@ class GlimmerParser:
             return True
 
         if self.sub == "value":
-            end = self.buf.find(PARAM_END)
+            stop = min((i for m in (M_EOM, M_EOT, M_START) if (i := self.buf.find(m)) >= 0), default=-1)
+            final = self.over or stop >= 0
+            if self.waits and not final and ">" not in self.buf[self.waits:]:
+                return False
+            read = len(self.raw)
+            if final or PARAM_END in self.buf:
+                end, sure = named_value_end(self.raw + (self.buf if stop < 0 else self.buf[:stop]), _TAGS, final, self.cut)
+            else:
+                end, sure = -1, read + len(self.buf) - frontend.hold_back(self.buf, (PARAM_END,))
             if end < 0:
-                keep = frontend.hold_back(self.buf, (PARAM_END,))
-                text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+                if final:                   # the message ended inside the value: the rest of it is no call
+                    self._drop_cut()
+                    self.buf = self.buf[stop:] if stop >= 0 else ""
+                    return stop >= 0
+                text, self.buf = self.buf[:sure - read], self.buf[sure - read:]
                 self.raw += text
+                self.waits = len(self.buf) if PARAM_END in self.buf else 0
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
+            end -= read
+            self.waits = 0
             chunk = self.buf[:end]
             self.raw += chunk
             self.args[self.key] = frontend._decode_param(self.raw, self.schema)
@@ -383,7 +389,7 @@ class GlimmerParser:
             self._emit_call_end(out)
             return True
         if s.startswith(CALLS_END):
-            self._close_cut(out, "")
+            self._drop_cut()
             self.buf = s[len(CALLS_END):]
             self.after_calls = True
             return True
@@ -424,7 +430,7 @@ class GlimmerParser:
             old = self.buf
             self.buf = self.buf[len(self.buf) - keep:] if keep else ""
             return self.buf != old
-        self._close_cut(out, "")
+        self._drop_cut()
         if _INVOKE_HEAD.match(s) or _partial_tag(s, _INVOKE_START):
             self.buf, self.sub = s, "between"
         else:
@@ -444,17 +450,20 @@ class GlimmerParser:
             if not more:
                 return out
 
-    def finish(self) -> list[Event]:
+    def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
-        cut before that is dropped, not sent as text."""
+        cut before that is dropped, not sent as text. `capped`: not the model ended it."""
         out: list[Event] = []
+        self.over, self.cut = True, capped
         if self.state == "call":
             if not self.stream_tools:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
-                if parse_calls(body, self.tools):
+                if parse_calls(body, self.tools, capped):
                     self._emit_calls(out, body)
-            elif self.call is not None:
-                self._close_cut(out, self.buf)
+            else:
+                while self.state == "call" and self._call(out):
+                    pass
+                self._drop_cut()
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
@@ -529,6 +538,7 @@ class MuseGlimmer(Dialect):
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer." + EOM + START + ROLE
     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
     marked_controls = FRAMING
+    capped_finish = True
     late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
     call_newlines = 0

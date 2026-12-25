@@ -8,7 +8,7 @@ import urllib.request
 
 from serve.handler import serve
 from serve.models.inkling2 import END, HEADER, TEXT, THINK, TOOL_JSON, Inkling2Parser
-from serve.tests.test_inkling2_dialect import merged, service
+from serve.tests.test_inkling2_dialect import merged, service, written
 
 ARGS = {"path": "src/app.py", "old_string": 'x = "a"\n    y = 1', "new_string": "x = 'b'\n    y = 2 < 3"}
 TOOLS = [{"name": "edit_file", "description": "Edit a file", "parameters": {
@@ -30,6 +30,7 @@ def wrapped(inner):
 
 
 def run(text, width=None, tools=TOOLS, stream_tools=True):
+    text = written(text)
     p = Inkling2Parser(tools=tools, stream_tools=stream_tools)
     events = []
     if width is None:
@@ -77,7 +78,7 @@ class Native(unittest.TestCase):
             p = Inkling2Parser(tools=TOOLS)
             events = []
             for piece in (HEADER + "edit_file" + TOOL_JSON + '{"name":"edit_file","args":{"path":"a"}}', "\n ", end):
-                events += p.feed(piece)
+                events += p.feed(written(piece))
             events += p.finish()
             self.assertEqual(merged(events), [("args", '{"path":"a"}'), ("call", "edit_file", {"path": "a"})], end)
 
@@ -193,7 +194,7 @@ class Xml(unittest.TestCase):
                                ('<invoke name="edit_file">', " is how you invoke it")):
             p = Inkling2Parser(tools=TOOLS)
             got = ""
-            got += "".join(e.text for e in p.feed(HEADER + TEXT + "Use " + opener) if e.kind == "content")
+            got += "".join(e.text for e in p.feed(written(HEADER + TEXT) + "Use " + opener) if e.kind == "content")
             for ch in follow:
                 got += "".join(e.text for e in p.feed(ch) if e.kind == "content")
             self.assertEqual(got, "Use " + opener + follow, opener)
@@ -205,7 +206,7 @@ class Xml(unittest.TestCase):
             self.assertEqual(got, [("call", "edit_file", {})], width)
         # trailing prose with no '>' after </invoke> flushes the call and text during feed()
         p = Inkling2Parser(tools=TOOLS)
-        evs = p.feed(HEADER + TEXT + body)
+        evs = p.feed(written(HEADER + TEXT) + body)
         evs += p.feed(" Done now.")
         self.assertEqual([(e.kind, e.call.name if e.call else e.text) for e in evs if e.kind in ("tool_call", "content")],
                          [("tool_call", "edit_file"), ("content", "Done now.")])
@@ -331,6 +332,17 @@ class Routes(unittest.TestCase):
                     elif e["delta"]["type"] == "input_json_delta":
                         calls[-1][1] += e["delta"]["partial_json"]
         return text, [(n, json.loads(a or "{}")) for n, a in calls]
+
+    def test_a_file_that_quotes_the_models_own_markers(self):
+        """The model's markers are tokens of their own: the same characters written as text stay in the file and in the answer."""
+        quoted = f"A reply is {HEADER}{TEXT}...{END}, a call {HEADER}name{TOOL_JSON}...{END}."
+        args = {"path": "format.md", "new_string": quoted}
+        reply = (HEADER + TEXT + "\0" + quoted + "\0" + END + HEADER + "edit_file" + TOOL_JSON
+                 + "\0" + json.dumps({"name": "edit_file", "args": args}) + "\0" + END)
+        for route, read in ((self.OPENAI, self.openai), (self.ANTHROPIC, self.anthropic)):
+            for stream in (False, True):
+                with self.subTest(route=route[0], stream=stream):
+                    self.assertEqual(read(self.ask(reply, route, stream), stream), (quoted, [("edit_file", args)]))
 
     def test_every_form_is_a_call_on_both_routes(self):
         replies = {"headerless native": HEADER + ENVELOPE + END, "bare marker": ENVELOPE + END,

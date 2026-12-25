@@ -23,6 +23,7 @@ using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExper
 
 class Stage {
 public:
+    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or the shared expert takes at once; a longer chunk's rows lie in memory the experts lend
     static constexpr int kFewRows = 64;    ///< a prompt of at most this many has the bits of single rows
     /// Decoded rows, or those of a prompt of up to kFewRows tokens or of more, whichever part of it they are.
     enum class Rows { decoded, prompt, long_prompt };
@@ -34,7 +35,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
-        bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention
+        bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
@@ -44,7 +45,7 @@ public:
     bool open(const Setup& s, std::string& err);
     bool reset(std::string& err);
 
-    /// The rows from their tokens, or as the stage before left them (host memory).
+    /// The rows from their tokens, or as the stage before left them (host memory). They begin a chunk.
     bool embed(const int32_t* tokens, int rows, std::string& err);
     bool take_rows(const float* host, int rows, std::string& err);
     bool give_rows(float* host, int rows, std::string& err);
@@ -55,7 +56,9 @@ public:
     /// The logits of row `row` of the last forward (the last stage).
     bool logits(int row, float* host, std::string& err);
 
-    void running_state(std::vector<core::DeviceRegion>& r) const;
+    void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
+    /// The states of `n` Mamba layers in a row, layer by layer: a saved chat's bytes do not depend on where the cards divide the layers.
+    static void state_regions(float* scan, float* history, int n, const MambaShape& shape, std::vector<core::DeviceRegion>& r);
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
@@ -66,8 +69,6 @@ public:
     const RoutedExperts& experts() const { return experts_; }
 
 private:
-    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or the shared expert takes at once
-
     struct Layer {
         char kind = 0;                             ///< M, * or E
         int state = -1;                            ///< its index among this stage's layers of its kind
@@ -88,6 +89,18 @@ private:
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
+    struct ChunkRows {
+        float *x = nullptr, *h = nullptr, *upd = nullptr, *routed = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
+        int32_t* ids = nullptr;
+        int rows = 0;
+        uint64_t bytes = 0;
+    };
+    /// The buffers of `rows` rows of a chunk from `at` on.
+    ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    void use_rows(const ChunkRows& c);
+    /// A chunk of `rows` rows comes: its buffers are the stage's own, or lent ones.
+    bool ready(int rows, std::string& err);
+    /// Gives the chunk's rows their memory, too: the last of the stage's own.
     bool open_experts(std::string& err);
 
     /// `cores`: the products of a long prompt, whose sums round otherwise than a row's; see Dense::run.
@@ -117,7 +130,10 @@ private:
     uint16_t* kv_ = nullptr;
     uint64_t kv_bytes_ = 0;
 
-    // a chunk's rows
+    // a chunk's rows (use_rows)
+    uint8_t* own_rows_ = nullptr;                  ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
+    bool lends_ = false;
+    int rows_ = 0;                                 ///< as many have room in the buffers below
     float *x_ = nullptr, *h_ = nullptr, *upd_ = nullptr, *routed_ = nullptr;
     float *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;
     int32_t* ids_ = nullptr;

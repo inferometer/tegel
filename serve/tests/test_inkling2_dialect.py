@@ -9,7 +9,8 @@ from pathlib import Path
 from serve.engine.mock import MockEngine
 from serve.frontend import openai_to_messages
 from serve.models import dialect_for
-from serve.models.inkling2 import END, END_TURN, HEADER, IMAGE, IMAGE_PAD, OWN_TOKENS, TEXT, THINK, TOOL_JSON, Inkling2, Inkling2Parser
+from serve.models.inkling2 import (END, END_TURN, FRAMING, HEADER, IMAGE, IMAGE_PAD, MARK, OWN_TOKENS, TEXT, THINK, TOOL_JSON, Inkling2,
+                                   Inkling2Parser)
 from serve.service import Service
 from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
@@ -26,10 +27,12 @@ class InkTokenizer(ByteTokenizer):
 
 
 def service(script="x"):
+    """The server of a model that writes `script`; what stands between two NULs is ordinary text, whatever it spells."""
     tok = InkTokenizer()
     dialect = Inkling2()
     engine = MockEngine(tok, script, max_context=4096)
-    engine.scripts = [tok.encode(script, parse_special=True) + tok.encode(END_TURN, parse_special=True)]
+    engine.scripts = [[t for k, part in enumerate(script.split("\0")) for t in tok.encode(part, parse_special=k % 2 == 0)]
+                      + tok.encode(END_TURN, parse_special=True)]
     engine.script = engine.scripts[0]
     return Service(engine, tok, dialect.template(OFFICIAL), model_name="ink", dialect=dialect)
 
@@ -37,7 +40,15 @@ def service(script="x"):
 OFFERED = [{"name": n} for n in ("search", "get_weather", "f")]    # the tools the calls below name
 
 
+def written(text):
+    """`text` with the framing tokens as the marks the Detokenizer writes for them."""
+    for tag in FRAMING:
+        text = text.replace(tag, MARK[tag])
+    return text
+
+
 def parse(text, chunk=None, tools=OFFERED):
+    text = written(text)
     p = Inkling2Parser(tools=tools)
     events = []
     if chunk is None:
@@ -148,18 +159,15 @@ class Parse(unittest.TestCase):
         reply = HEADER + "search" + TOOL_JSON + '{"name":"search","args":{"q":"o'
         self.assertFalse([e for e in parse(reply) if e.kind == "tool_call"])
 
-    def test_a_cut_off_call_streams_valid_json(self):
-        # what was streamed is closed: a value cut inside a string keeps its text, a dangling key, separator, literal or
-        # escape is dropped, nothing is invented
+    def test_a_cut_off_call_streams_open_json(self):
+        # what was streamed is what the model wrote, and no client can take it for a shorter call
         head = HEADER + "f" + TOOL_JSON + '{"name":"f","args":'
-        for cut, want in (('{"s": "hel', {"s": "hel"}), ('{"s": "hello", ', {"s": "hello"}), ('{"n": 42, ', {"n": 42}),
-                          ('{"s": "a", "n": tr', {"s": "a"}), ('{"s": "a", "k', {"s": "a"}), ('{"s": "a", "k":', {"s": "a"}),
-                          ('{"s": "a\\', {"s": "a"}), ('{"s": "\\u00e', {"s": ""}), ('{"l": [1, 2', {"l": [1]}),
-                          ('{"o": {"p": [{"q": null}', {"o": {"p": [{"q": None}]}}), ('{"n": 4', {}), (' ', {}), ('', {})):
+        for cut, want in (('{"s": "hel', '{"s": "hel'), ('{"s": "hello", ', '{"s": "hello"'), ('{"n": 42, ', '{"n": 42'),
+                          ('{"s": "a", "n": tr', '{"s": "a"'), ('{"s": "a", "k":', '{"s": "a"'), ('{"s": "a\\', '{"s": "a'),
+                          ('{"s": "\\u00e', '{"s": "'), ('{"l": [1, 2', '{"l": [1'), ('{"n": 4', '{'), (' ', '{'), ('', '{')):
             for chunk in (None, 1, 3):
                 events = parse(head + cut, chunk)
-                args = "".join(e.text for e in events if e.kind == "tool_args")
-                self.assertEqual(json.loads(args), want, (cut, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args").lstrip(), want, (cut, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_whole_call_streams_its_arguments_alone(self):
