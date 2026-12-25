@@ -5,8 +5,8 @@
 // The decoder formulas follow the canonical scalar oracle include/basalt/artifact/dequant.hpp (MIT, Basalt) and the
 // ggml reference dequantizers in src/kernels/cpu/ggml/ggml_quants.c (MIT, llama.cpp commit 3cf03257f2, Copyright
 // (c) 2023-2026 The ggml authors). They mirror the per-arch quant_math.hpp format support exactly so behavior does
-// not change with the backend family; the SIMD kernels in cpu_expert_avx2.cpp address the quant types named in
-// the task (Q4_0, Q8_0, Q4_K, IQ4_XS) and every other supported format stays on this scalar path.
+// not change with the backend family.  The AVX2 rows (cpu_expert_avx2.cpp, cpu_expert_rows_*.cpp) give the same bits; the
+// formats without one, and rows that are not whole blocks, stay on this scalar path.
 #pragma once
 
 #include "basalt/backend/types.hpp"
