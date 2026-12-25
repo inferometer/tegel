@@ -172,9 +172,9 @@ What has run with the whole model, the 15.1 GB pack of the command above, with 4
   question with three facts correctly and wrote 256 tokens of code. Over the 24 rows the logits have a mean KL divergence of
   9e-6 to llama.cpp's, over its ten most likely tokens.
 - **Speed on the two RTX cards,** one run each, a question about 2,000 tokens of source code: the prompt is read at about 1,000
-  tok/s, then 128 tokens decode at 21.5 tok/s without the drafter and at 14.7 tok/s with `--spec 16`, to the same tokens. Drafts pay
-  only where most of them are kept: here it was 100 of 495, and a window of 16 took as long as six plain tokens. `--spec 0`
-  turns them off. Shorter windows have not been measured.
+  tok/s, then 128 tokens decode at 21.5 tok/s without the drafter and at 14.7 tok/s with `--spec 16`, this pack's default, to the
+  same tokens. Drafts pay only where many of them are kept: here it was 100 of 495, and a window of 16 took as long as six
+  plain tokens. `--spec 0` turns them off. Shorter windows have not been measured.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat
