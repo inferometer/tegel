@@ -2,5 +2,5 @@
 #include "models/qwen4exp/backend_ext_row_products.cuh"
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
-template void launch_products<2, kRowProducts, false>(const RowProductsArgs&, const int*, const bool*);
+ProductsKernel<kRowProducts> row_products_fn_v2() { return row_products_kernel<2, kRowProducts, false>; }
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

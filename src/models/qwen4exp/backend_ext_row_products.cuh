@@ -1,4 +1,4 @@
-// src/models/qwen4exp/backend_ext_row_products.cuh - row_products' kernel and its launch: the products of a layer for one
+// src/models/qwen4exp/backend_ext_row_products.cuh - row_products' kernel: the products of a layer for one
 // to four tokens.  Every sum keeps its order and every product its rounding.
 #pragma once
 
@@ -16,13 +16,6 @@ namespace row = basalt::oldgpu::row;
 namespace {
 
 using backend::QuantFormat;
-
-template <int P>
-struct ProductsKernelArgs {
-    RowProduct p[P];
-    int end[P];      ///< one past each product's last block
-    bool lanes[P];   ///< by_lanes
-};
 
 template <bool Ahead, int V>
 __device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
@@ -165,14 +158,4 @@ __global__ void row_products_kernel(ProductsKernelArgs<P> a) {
 }
 
 }  // namespace
-
-template <int V, int P, bool Ahead>
-void launch_products(const RowProductsArgs& args, const int* end, const bool* lanes) {
-    ProductsKernelArgs<P> ka;
-    for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
-    static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
-    row_products_kernel<V, P, Ahead><<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0,
-                                       static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
-}
-
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

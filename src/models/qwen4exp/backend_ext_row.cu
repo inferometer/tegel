@@ -33,6 +33,15 @@ Result launch_check(const char* what) {
 
 // ---- products: the kernels are in backend_ext_row_products.cuh ---------------------------------------------------
 
+/// Enqueues `kernel` for the products of `args`.
+template <int P>
+void launch_products(ProductsKernel<P> kernel, const RowProductsArgs& args, const int* end, const bool* lanes) {
+    ProductsKernelArgs<P> ka;
+    for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
+    static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
+    kernel<<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+}
+
 constexpr int kFewRows = 512, kLongRow = 2048;   ///< where one lane to a thread is faster
 constexpr int kFewRowsNarrowLoads = 128;       ///< the same where a narrow load costs as much as a wide one
 constexpr int kShortRow = 512;                 ///< up to here the weights are not read ahead
@@ -316,13 +325,11 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         }
         end[i] = blocks;
     }
-    const auto launch = [&]<bool Ahead>() {
-        if (most == 1 && args.count <= kFewProducts) launch_products<1, kFewProducts, Ahead>(args, end, lanes);
-        else if (most <= 2) launch_products<2, kRowProducts, Ahead>(args, end, lanes);
-        else launch_products<kRowTokens, kRowProducts, Ahead>(args, end, lanes);
-    };
-    if (widest > kShortRow) launch.template operator()<true>();
-    else launch.template operator()<false>();
+    static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
+    const bool ahead = widest > kShortRow;
+    if (most == 1 && args.count <= kFewProducts) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
+    else if (most <= 2) launch_products(ahead ? row_products_fn_v2_ahead() : row_products_fn_v2(), args, end, lanes);
+    else launch_products(ahead ? row_products_fn_v4_ahead() : row_products_fn_v4(), args, end, lanes);
     return launch_check("row_products");
 }
 
