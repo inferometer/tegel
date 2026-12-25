@@ -7,7 +7,7 @@ set_target_properties(tegel_rows PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_RU
   TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 # a long feed's products on the CPU; prompt_host.cpp picks the instruction set at run time
 set(_prompt_host_srcs src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_avx512.cpp
-  src/oldgpu/prompt_host_scaled.cpp src/oldgpu/prompt_host_scaled_avx2.cpp)
+  src/oldgpu/prompt_host_scaled.cpp src/oldgpu/prompt_host_scaled_avx2.cpp src/oldgpu/prompt_host_low_bit.cpp)
 set_source_files_properties(src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_scaled_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/oldgpu/prompt_host_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
 if(BUILD_TESTING)

@@ -27,6 +27,9 @@ void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t
 /// of 32. `scales`: the row's scale per 32 values. False, with nothing written: another type.
 bool product_scaled(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const float* scales, float* out);
 
+/// The same for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, `cols` a multiple of 256, and Q2_0, a multiple of 64.
+bool product_low_bit(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const float* scales, float* out);
+
 /// products_* by the weights' type; false, with nothing written, for a type without vector code here.
 bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n,
               float* const* out);
