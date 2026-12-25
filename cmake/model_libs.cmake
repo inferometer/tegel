@@ -21,6 +21,24 @@ if(NOT MSVC)   # its sum over the vocabulary compiles to vector code only where 
   set_source_files_properties(src/model/host_sampler.cpp PROPERTIES COMPILE_OPTIONS -fno-trapping-math)
 endif()
 
+# TEGEL-BEGIN: routed experts in page-locked RAM, for any model on an old GPU
+if(BASALT_TEGEL_OLDGPU)
+  add_library(tegel_ram_experts STATIC src/oldgpu/ram_experts.cpp)
+  target_include_directories(tegel_ram_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(tegel_ram_experts PUBLIC core platform PRIVATE warnings)
+  if(BUILD_TESTING)
+    add_executable(oldgpu_ram_places_test tests/oldgpu/ram_places_test.cpp)
+    target_include_directories(oldgpu_ram_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_ram_places_test PRIVATE warnings)
+    basalt_cpu_test(NAME oldgpu_ram_places_test COMMAND oldgpu_ram_places_test)
+    # brings its own allocation, pin and file reads, so it links none of core's
+    add_executable(oldgpu_ram_experts_test tests/oldgpu/ram_experts_test.cpp src/oldgpu/ram_experts.cpp)
+    target_include_directories(oldgpu_ram_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_ram_experts_test PRIVATE warnings)
+    basalt_cpu_test(NAME oldgpu_ram_experts_test COMMAND oldgpu_ram_experts_test)
+  endif()
+endif()
+# TEGEL-END
 if(BASALT_MODEL_QWEN4EXP)
 # TEGEL-BEGIN: Qwen4 old-GPU portable extension kernels compiled for every profile arch (not the sm80/86
 # upstream subset); linked into model_qwen4exp so every executable that links the model gets the ops table.
