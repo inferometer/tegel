@@ -91,7 +91,9 @@ VRAM?
   | Inkling, GTX 1080 (PCIe x8), cold | 99 / 399 | 1,528 / 2,798 ms | 1,175 / 2,277 ms | 9a91f20fa, 8dc8f5ae7 |
 
 - **Limit:** a share that costs the CPU over twice the uploads it saves goes to the link (`kMostLinks`, 1876ee8a6). Without that, Nemotron read 8,000
-  tokens in 2.49 instead of 2.08 s on an RTX 3070. Inkling loses 2.5 % by it at 6,600 tokens on a GTX 1080.
+  tokens in 2.49 instead of 2.08 s on an RTX 3070. The limit also costs: Inkling
+  reads 6,600 tokens 2.5 % slower with it on a GTX 1080, and Nemotron reads 9 to 12 % slower than at 26b0ec12d on an RTX 2070 SUPER alone, likely by it
+  (214b5977c, both cards on PCIe 3.0 x8). A rule from measured times is open.
 - **Output:** same bits; the CPU does the card's integer arithmetic.
 - **Gap, Flash-Next:** needs CPU prompt kernels for IQ2, IQ3 and Q2_0. Chunks of several sums have no CPU part either.
 
