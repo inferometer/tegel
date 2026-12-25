@@ -689,15 +689,20 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 Path(emb).unlink(missing_ok=True)
         yield from rejected
         in_call = not parser_done and parser.state == "call"
-        left_open = ""                                  # a call left open after the calls that went out
-        if in_call and finish != "length" and hold.calls and isinstance(parser, OutputParser):
-            left_open = parser.call_open + parser.buf if parser.scall is None else ""
-        if parser_done:
-            last_evs = deferred_evs
-        elif (finish == "length" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
-            last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
-        else:
-            last_evs = cut(parser.finish())
+        last_evs = deferred_evs if parser_done else []
+        left_open = ""                                  # an open call that is not written again and not sent as text
+        if (in_call and finish != "length" and (hold.calls or markup_retried is not None)
+                and isinstance(parser, OutputParser) and parser.scall is None):
+            last_evs = cut(parser.feed("", final=True))             # a closer at the reply's very end counts from here
+            if parser.lacks_closer():
+                last_evs += cut(parser.feed(parser.call_close, final=True))
+            elif parser.state == "call":
+                left_open = parser.call_open + parser.buf
+        if not parser_done:
+            if (finish == "length" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
+                last_evs += cut(parser.finish(capped=True))         # a call the cap cut is dropped, not sent as text
+            else:
+                last_evs += cut(parser.finish())
         last_evs = last_evs + hold.end()
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
@@ -719,7 +724,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             done["stop_sequence"] = stops.hit
         if markup_retried is not None:
             done["tool_markup_retry"] = markup_retried
-        if hold.armed and declared:                        # the reply the client got ends in markup that is no call
+        if (hold.armed or left_open) and declared:         # the reply the client got ends in markup that is no call
             tail_markup = dead_markup_tail(hold.reply_text())
             if tail_markup is not None:
                 done["unread_tool_markup"] = {"reason": tail_markup[1],

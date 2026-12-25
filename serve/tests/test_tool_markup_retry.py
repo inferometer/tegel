@@ -232,6 +232,27 @@ class Retry(unittest.TestCase):
                         self.assertEqual(done["unread_tool_markup"],
                                          {"reason": "cut_off", "chars": len(opened), "names": ["bash"]})
 
+    def test_a_second_open_call_leaves_no_markup(self):
+        # the one retry, or a call that went out, is behind it: complete but for its closer it is a call, else it is dropped
+        opened = "<tool_call>\n<function=bash>\n<parameter=command>\nls"
+        almost = opened + "\n</parameter>\n</function>"
+        for (first, passes), stop in itertools.product(((["Look.\n\n" + opened], 2), (["Look.\n\n" + CALL + "\n"], 1)),
+                                                       ({}, {"stop": ["ZZZ"]})):
+            for last, whole in ((opened, False), (opened + " </function>", False), ("<tool_call>\n<function=bash</function>", False),
+                                (almost, True), (almost + "\n", True), ("<tool_call>\n<function=bash>\n</function>", True)):
+                with self.subTest(passes=passes, stop=stop, last=last[52:]):
+                    replies = first + [last] if passes == 2 else [first[0] + last]
+                    engine, text, calls, done, _ = self.run_reply(replies, stream_tools=False, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text), (passes, "Look."))
+                    self.assertEqual(calls, ["bash"] * (2 - passes + whole))
+                    self.assertEqual("unread_tool_markup" in done, not whole)
+
+    def test_two_good_calls_are_two_calls(self):
+        for stream, end in itertools.product((False, True), ("", "\n")):
+            engine, text, calls, done, _ = self.run_reply([CALL + "\n" + CALL + end], stream_tools=stream)
+            self.assertEqual((len(engine.prompts), text, calls), (1, "", ["bash", "bash"]))
+            self.assertNotIn("unread_tool_markup", done)
+
     def test_the_tag_as_a_word_after_a_call_stays(self):
         for stream in (False, True):
             engine, text, calls, done, _ = self.run_reply([CALL + "\nThat was a <tool_call>"], stream_tools=stream)
