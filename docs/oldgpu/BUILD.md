@@ -333,7 +333,8 @@ uv sync --group test && .venv/bin/python -m pytest -q
 - Upstream CUDA targets are compiled for the sm_80/86 subset of the profile (`core` carries sm_60..
   86 for the runtime core; per-family backend libs carry their own archs). A model without an old-GPU
   runtime of its own (`ModelAdapter::before_sm80`) is refused at the start when one of the cards is older
-  than sm_80, with the models that run on it.
+  than sm_80, with the models that run on it. A model with such a runtime is refused on a card that a narrowed
+  `CMAKE_CUDA_ARCHITECTURES` left out.
 - The upstream prompt and decode kernels for Blackwell stay stubbed: prompt GEMMs, `window_gemm`,
   GDN/QSA/hyper-connection kernels and TMA attention paths refuse at runtime with a clear message. The
   models of the README's table do not use them on old cards: they run on the old-GPU runtimes.
