@@ -12,7 +12,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.prompt import PromptText
 from serve.util.text import Detokenizer, StopMatcher, stop_strings
-from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUEUE_BEAT_S, RATE_SAMPLES, done_line, pass_effective,
+from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUEUE_BEAT_S, RATE_SAMPLES, READ_FIGURES, done_line, pass_effective,
                                 prompt_tokens_seen, request_timings)
 
 
@@ -36,7 +36,7 @@ class ServiceRaw:
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
-        timings, before, reused0, prompt_ms0 = None, None, None, None
+        timings, before, reused0, read0 = None, None, None, {}
         engine_last0 = getattr(self.engine, "last", None)
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
@@ -214,7 +214,7 @@ class ServiceRaw:
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
                                 and run_last.get("reused") is not None:
                             reused0 = min(int(run_last["reused"]), len(ids))
-                            prompt_ms0 = run_last.get("prompt_ms")
+                            read0 = {k: run_last[k] for k in READ_FIGURES if run_last.get(k) is not None}
                         if cancel.is_set():
                             finish = "cancel"
                         elif finish == "length" and not hit_cap and self.stopping.is_set():
@@ -233,7 +233,7 @@ class ServiceRaw:
                                 if getattr(self.engine, "last", None) is not engine_last0 else {}
                             timings = self._finish_request(
                                 st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
-                                reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                                reused0=reused0, read0=read0, arrived=arrived,
                                 admitted=stamps.get("admitted"), kv_refused=kv_refused,
                             )
                         st["busy"] = False

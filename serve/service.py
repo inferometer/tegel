@@ -16,7 +16,7 @@ from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
-from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUOTE_CONTINUE_MAX, RATE_SAMPLES, ServiceCore, WRAP_SOFT_MAX,
+from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUOTE_CONTINUE_MAX, RATE_SAMPLES, READ_FIGURES, ServiceCore, WRAP_SOFT_MAX,
                                 pass_effective)
 from serve.service_load import ServiceLoad
 from serve.service_status import ServiceStatus
@@ -138,7 +138,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 reopen_force = None
         tail = ""                                       # the last characters written (the newlines before a call)
         reused0 = None                                  # reused prefix of the request's first engine run
-        prompt_ms0 = None                               # the first engine run's prompt read time
+        read0 = {}                                      # the first engine run's read figures (READ_FIGURES)
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (--debug)
         emb = getattr(self.embeddings, "path", None)
@@ -514,10 +514,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
                                 and run_last.get("reused") is not None:
                             reused0 = min(int(run_last["reused"]), len(ids))    # later passes extend this reply
-                            prompt_ms0 = run_last.get("prompt_ms")    # the prompt is read in that run only
-                            if prompt_ms0 is not None:
+                            read0 = {k: run_last[k] for k in READ_FIGURES if run_last.get(k) is not None}   # the prompt is read in that run only
+                            if "prompt_ms" in read0:
                                 with self.status_lock:
-                                    st["prompt_ms"] = prompt_ms0
+                                    st["prompt_ms"] = read0["prompt_ms"]
                         if drained and capped and not wrap and n - n_pass0 >= pass_cap and room_left >= 1 and not cancel.is_set():
                             if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking
@@ -680,7 +680,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         live.state = "finished"
                     timings = self._settle_request(
                         st, par, path, ids=ids, n=n, finish=finish, cancel=cancel,
-                        before=before, reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                        before=before, reused0=reused0, read0=read0, arrived=arrived,
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
                         raw_ids=raw_ids if DEBUG else None)
