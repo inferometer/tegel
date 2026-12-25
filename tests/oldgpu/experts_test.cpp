@@ -155,14 +155,14 @@ private:
 class Bench {
 public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0)
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         bool ok = tier.open(s, err);
@@ -341,6 +341,15 @@ void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     check(late && ok, std::string("a layer runs again while its places are written") + (late ? " " : ": they were not late ") + b.err);
 }
 
+/// What the owner takes after fill() costs the main card places and the helper none.
+void later(int helper, const std::vector<uint8_t>& section, const std::string& path) {
+    const Named model(1);   // places of one size
+    constexpr int kFewer = 5;
+    const auto slots = [&](uint64_t bytes) { return Bench(0, helper, model, section, path, 12.0, UINT64_MAX, 0, bytes).tier.slots(); };
+    const int64_t all = slots(0), left = slots(kFewer * model.shape().layers[0].bytes);
+    check(std::abs(all - left - kFewer) <= 1, "room for " + std::to_string(kFewer) + " experts kept on the main card: " + std::to_string(all) + " places, then " + std::to_string(left));
+}
+
 }  // namespace
 
 int main() {
@@ -360,7 +369,8 @@ int main() {
     std::printf("most experts in the file\n");
     moving(-1, model, section, path.string(), 30u << 20);
     late_upload(section, path.string()), late_place(section, path.string());
-    if (cards > 1) std::printf("with a helper\n"), moving(1, model, section, path.string(), UINT64_MAX);
+    later(-1, section, path.string());
+    if (cards > 1) std::printf("with a helper\n"), moving(1, model, section, path.string(), UINT64_MAX), later(1, section, path.string());
     std::printf("long chunks borrow places\n");
     moving(-1, large, section, path.string(), UINT64_MAX, kLent, 130.0);
     moving(-1, large, section, path.string(), 150u << 20, kLent, 130.0);
