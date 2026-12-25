@@ -10,7 +10,7 @@ and its requirements are for Blackwell cards and do not apply here.
 
 | | Runs on old cards |
 |---|---|
-| Tuned | Qwen4-35B-A3B, [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards), [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`; run on an RTX 3070 with an RTX 2070 SUPER, not yet on a GTX 10) |
+| Tuned | Qwen4-35B-A3B, [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards), [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`; run on an RTX 2080 Ti and on an RTX 3070 with an RTX 2070 SUPER, not yet on a GTX 10) |
 | Runs, less tuned | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md), [Inkling 2 Mini](docs/oldgpu/INKLING2.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [Nemotron Cascade 3](docs/models/nemotron-cascade3.md); each page says what has been tested |
 | Not yet | the other models, images and video |
 
@@ -34,6 +34,8 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 625 | 49.7 | b1aa53c65 |
 | the same | Qwen4-35B-A3B UD-IQ1_S | 2,047 | 590 | 58.2 | b1aa53c65 |
 | the same | the same | 15,999 | 581 | 57.3 | b1aa53c65 |
+| RTX 2080 Ti 11 GB (300 W, PCIe 3.0 x16), Xeon E5-2686 v4 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 1,917 | 99.5 | af62b3183 |
+| the same | the same | 15,999 | 2,157 | 97.9 | af62b3183 |
 | RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 1,234 | 53.8 | 6ee00e193 |
 | the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
 | Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
@@ -45,7 +47,7 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 39.4 | b99933a3a |
 
 K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
-Tesla P100 in one with 7.7. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM. Its prompts are the first after a start,
+Tesla P100 in one with 7.7, the RTX 2080 Ti in one with 34.5; the latter wrote a whole answer of 460 tokens and 600 tokens of a longer one. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM. Its prompts are the first after a start,
 which also loads code onto the cards, and single reads came out 17 to 24 % slower than the others: the RTX 3070 read at 441 and at
 553 tok/s.
 
@@ -69,7 +71,8 @@ You need:
 - 70 GB of free disk: 32 GB of downloads and the pack made from them.
 - Ninja, Git, and CMake 3.30 or newer. Ubuntu 24.04 has CMake 3.28, which stops at the presets with `Unrecognized "version" field`.
   With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, `uv tool install cmake` gets a current one.
-- The toolkit and compiler of your card:
+- The toolkit and compiler of your card. NVIDIA's packages `cuda-toolkit-13-0` and `cuda-toolkit-12-9`
+  ([archive](https://developer.nvidia.com/cuda-toolkit-archive)) install into `/usr/local`:
 
 | Card | Driver | CUDA toolkit | Compiler |
 |---|---|---|---|
@@ -83,7 +86,7 @@ above has run a model so far.
 On Ubuntu 25.04 and newer (glibc 2.41 on), one header of CUDA 12.9 and 13.0 needs a small patch before the build:
 [the command](docs/oldgpu/TOOLCHAIN.md#7-the-cuda-header-patch-for-glibc-241-or-newer). Ubuntu 24.04 does not need it.
 
-**1. Build.** For RTX 20, RTX 30 and GTX 16, with `nvcc` on the `PATH`:
+**1. Build.** For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvcc` on the `PATH`:
 
 ```sh
 git clone -b oldgpu/main https://github.com/inferometer/tegel
