@@ -2,13 +2,18 @@
 
 The document is written to the routes the server answers; serve/tests/test_openapi.py holds the set of paths and
 operations it must cover, so a route added without a word here fails a test. A request's schema says what a client
-may send; the fields Basalt adds beyond OpenAI's own (the reasoning effort tiers, the thinking switches, the
-penalties) are described in each request's text and kept by `additionalProperties`, where the model takes them.
+may send, the fields Basalt adds beyond OpenAI's own (the reasoning effort tiers, the thinking switches, the
+penalties) with them: a field a generation route's schema does not name is ignored, and the server's log says so
+(`unknown_fields`).
 The pages load Swagger UI and ReDoc from a CDN and ask them for `openapi.json` by a relative URL, so a server
 behind a proxy prefix serves all three; the spec itself is answered by this process, and an offline server still
 serves /openapi.json.
 """
 from __future__ import annotations
+
+from functools import lru_cache
+
+from serve.config import SAMPLING_KEYS
 
 OPENAPI = "3.1.0"
 
@@ -25,6 +30,37 @@ def _ref(name: str) -> dict:
 def _err():
     return {"description": "the refusal, in the format of the route", "content": {"application/json": {
         "schema": _ref("Error")}}}
+
+
+def _sampling() -> dict:
+    """The sampling fields every generation route takes."""
+    return {**{key: {"type": "integer" if kind is int else "number", "description": expected}
+               for key, (kind, _, expected) in SAMPLING_KEYS.items()},
+            "mirostat": {"type": "number", "description": "refused above 0"},
+            "samplers_order": {"type": "array", "description": "only the default order is taken"},
+            "rep_pen_slope": {"type": "number", "description": "ignored, with a warning in the log"},
+            "grammar": {"type": "string", "description": "a GBNF grammar (--gbnf-grammar on)"},
+            "grammar_schema": {"description": "a JSON schema the reply is held to (--gbnf-grammar on)"},
+            "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"}}
+
+
+def _chat_sampling() -> dict:
+    """`_sampling` and what only the chat routes take besides."""
+    return {**_sampling(),
+            "relaxed_drafting": {"description": "Basalt's own: this request's --relaxed-drafting threshold, or false"},
+            "script_filter": {"type": "string", "enum": ["off", "auto", "ban-cjk", "ban-latin"]},
+            "stop": _STOP,
+            "stop_sequences": {"type": "array", "items": {"type": "string"}, "description": "Anthropic's `stop`"},
+            "think_close": {"type": "integer"}, "think_close_seq": {"type": "string"},
+            "experimental_speed_projection": {"type": "boolean"},
+            "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
+            "thinking_budget_tokens": {"type": "integer", "description": "another name for `reasoning_budget_tokens`"},
+            "reasoning_budget": {"type": "integer", "description": "llama.cpp's: 0 turns thinking off, -1 removes the limit"}}
+
+
+_STOP = {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+_IGNORE_EOS = {"type": "boolean", "description": "no end token is chosen: the reply runs to `max_tokens` or the context, or to a `stop` string; refused with a grammar"}
+_LOGIT_BIAS = {"type": "object", "description": "token id to a bias of -100 to 100; -100 bans the token"}
 
 
 def _schemas() -> dict:
@@ -97,24 +133,19 @@ def _schemas() -> dict:
             "stream": {"type": "boolean"},
             "stream_options": {"type": "object"},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
-            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
-            "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
-            "min_p": {"type": "number"}, "seed": {"type": "integer"},
-            "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
-            "repetition_penalty": {"type": "number"}, "penalty_last_n": {"type": "integer"},
-            "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
-            "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+            "stop": _STOP,
+            "n": {"type": "integer", "enum": [1]}, "sampler_order": {"type": "array"},
+            "ignore_eos": _IGNORE_EOS, "logit_bias": _LOGIT_BIAS, **_sampling()},
             "required": ["prompt"], "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
             "messages": {"type": "array", "items": _ref("ChatMessage")},
             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
             "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
-            "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
-            "min_p": {"type": "number"}, "seed": {"type": "integer"},
+            **_chat_sampling(),
+            "n": {"type": "integer", "enum": [1]}, "return_progress": {"type": "boolean"},
+            "ignore_eos": _IGNORE_EOS, "logit_bias": _LOGIT_BIAS,
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
-            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
-            "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
             "repetition_penalty": {"type": "number", "description": "Basalt's own: the multiplier on the last `penalty_last_n` tokens' picks"},
             "penalty_last_n": {"type": "integer", "description": "Basalt's own: the window `repetition_penalty` reads"},
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
@@ -126,10 +157,10 @@ def _schemas() -> dict:
                 "json_schema": {"type": "object"}},
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
             "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
-            "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
+            "reasoning": {"type": "object", "description": "`effort` as `reasoning_effort`; `enabled: false` leaves thinking off"},
+            "chat_template_kwargs": {"type": "object"},
             "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
             "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
-            "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"},
             "enable_thinking": {"type": "boolean", "description": "llama.cpp's name for `thinking`"}},
             "required": ["messages"], "additionalProperties": True},
         "ChatCompletion": {"type": "object", "properties": {
@@ -177,11 +208,14 @@ def _schemas() -> dict:
             "max_output_tokens": {"type": "integer"},
             "include": {"type": "array", "items": {"type": "string"},
                         "description": "`message.output_text.logprobs` and `reasoning.encrypted_content`"},
-            "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
-            "seed": {"type": "integer"},
+            "top_logprobs": {"type": "integer", "maximum": 20}, "metadata": {"type": "object"},
+            "thinking": {"type": "object", "description": "Anthropic's: `budget_tokens` limits the thinking"},
+            **_chat_sampling(),
             "store": {"type": "boolean", "description": "the server keeps nothing: a `store: true` is answered and not retrievable"},
             "parallel_tool_calls": {"type": "boolean"},
             "previous_response_id": {"type": "string", "description": "refused: the server is stateless, send the whole conversation"},
+            "conversation": {"description": "refused, as `previous_response_id`"},
+            "prompt": {"description": "refused: the server stores no prompts"},
             "background": {"type": "boolean", "description": "refused: use `stream` or wait for the answer"}},
             "required": ["input"], "additionalProperties": True},
         "ResponseObject": {"type": "object", "properties": {
@@ -211,8 +245,9 @@ def _schemas() -> dict:
             "tool_choice": {"type": "object", "description": "`disable_parallel_tool_use: true` limits a reply to one tool call, as `parallel_tool_calls: false` does on Chat Completions; both hold only where the reply has a grammar (the `grammar` setting on, or `strict: true`)"},
             "thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["enabled", "disabled"]},
                                                           "budget_tokens": {"type": "integer"}}},
-            "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
-            "stop_sequences": {"type": "array", "items": {"type": "string"}}},
+            "output_config": {"type": "object"}, "output_format": {"type": "object"},
+            "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
+            **_chat_sampling()},
             "required": ["model", "messages", "max_tokens"], "additionalProperties": True},
         "CountTokensRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
@@ -377,6 +412,20 @@ def spec(version: str | None = None) -> dict:
             "bearerAuth": {"type": "http", "scheme": "bearer", "description": "`--api-key KEY`"},
             "apiKey": {"type": "apiKey", "in": "header", "name": "x-api-key", "description": "`--api-key KEY`"}}},
     }
+
+
+@lru_cache(maxsize=1)
+def _generation_fields() -> dict[str, frozenset]:
+    schemas = _schemas()
+    return {path: frozenset(schemas[name]["properties"]) for path, name in (
+        ("/v1/chat/completions", "ChatRequest"), ("/v1/completions", "CompletionRequest"),
+        ("/v1/messages", "MessagesRequest"), ("/v1/responses", "ResponsesRequest"))}
+
+
+def unknown_fields(path: str, req: dict) -> list[str]:
+    """The fields set in a generation request that its route does not read; none for the other routes."""
+    known = _generation_fields().get(path)
+    return [] if known is None else [k for k, v in req.items() if v is not None and k not in known]
 
 
 _DOCS = """<!doctype html>

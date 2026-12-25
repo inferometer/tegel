@@ -268,8 +268,8 @@ bool Stage::buffers(std::string& err) {
     for (int i = 0; i < 2; ++i)
         if (largest[i] > 0 && !take(spare_[i], largest[i], "room for a matrix's other form", err)) return false;
     if (counting_) counted_.add(dense_room_.bytes());
-    const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * d.heads * kGdpV * kGdpK, "the recurrent state", err) &&
-                       take(conv_state_, static_cast<size_t>(n_gdp_) * (d.conv - 1) * cc, "the recurrent state", err) &&
+    state_at_ = state_layout(d);
+    const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) &&
                        take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
                        take(idx_, static_cast<size_t>(n_sdsa_) * ctx * kIdxRowBytes, "the indexer's keys", err);
     if (!state) return false;
@@ -308,7 +308,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     RoutedExperts::Setup e;
     if (n_moe_ > 0)
         expert_model_ = std::make_unique<basalt::oldgpu::RowExperts>(expert_shape(g_, &s_.pack->experts[static_cast<size_t>(first_moe_)], n_moe_),
-                                                                     basalt::oldgpu::ExpertActivation{0.0f, g_.clamp}, "mistral5");
+                                                                     basalt::oldgpu::ExpertActivation{0.0f, g_.clamp}, "mistral5", s_.half_cores);
     e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
@@ -316,6 +316,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
+    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float);   // the server's own copy of the state, which a checkpoint leaves by
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -332,7 +333,7 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1), n.later = e.later_bytes;
     return true;
 }
 
@@ -340,12 +341,14 @@ bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     const core::OnDevice on(s.device);
-    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
+    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
+    // The count leaves out what the driver rounds each of the tier's allocations up to.
+    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
     size_t room = 0, all = 0;
     Need n;
     s_.lends = s.chunk > kPiece;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
-    s_.lends = s_.lends && n.main + s.keep_free <= room;
+    s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err))
         return false;
@@ -375,8 +378,7 @@ bool Stage::reset(std::string& err) {
 
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
     if (n_gdp_ == 0) return;
-    r.push_back({gdp_state_, static_cast<size_t>(n_gdp_) * g_.gdp.heads * kGdpV * kGdpK * 4});
-    r.push_back({conv_state_, static_cast<size_t>(n_gdp_) * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
+    r.push_back({gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float)});
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
@@ -432,7 +434,7 @@ bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool cores
 bool Stage::gdp_in(const Block& b, const Piece& p, const float* x, int rows, bool cores, std::string& err) {
     const GdpShape& d = g_.gdp;
     const int64_t width = b.gdp_in.n_out;
-    float* conv = conv_state_ + static_cast<size_t>(b.state) * static_cast<size_t>(d.conv - 1) * static_cast<size_t>(d.conv_cols());
+    float* conv = gdp_state_ + state_at_.history_at(b.state);
     if (!product(b.gdp_in, x, p.proj, rows, cores, err) ||
         !dense_.run(stream_, b.gdp_ab, x, p.ab, rows, cores, err, true))
         return false;
@@ -448,7 +450,7 @@ bool Stage::gdp_out(const Block& b, const Piece& p, float* out, int rows, bool c
 bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err) {
     const GdpShape& d = g_.gdp;
     const Piece& p = piece_[0];
-    float* state = gdp_state_ + static_cast<size_t>(b.state) * d.heads * kGdpV * kGdpK;
+    float* state = gdp_state_ + state_at_.scan_at(b.state);
     if (!gdp_in(b, p, x, rows, cores, err)) return false;
     if (cores) prompt_scan(p.conv, p.ab, b.gdp_ab.n_out, state, rows, d, p.mix, stream_);
     else gdp_scan(p.conv, p.ab, b.gdp_ab.n_out, state, state, rows, d, p.mix, stream_);
@@ -458,7 +460,7 @@ bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores
 bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     const char* what = "the recurrence";
-    float* state = gdp_state_ + static_cast<size_t>(b.state) * g_.gdp.heads * kGdpV * kGdpK;
+    float* state = gdp_state_ + state_at_.scan_at(b.state);
     const auto end = [&](int r) {
         const Piece& p = piece_[r / kPiece % 2];
         return good(cudaStreamWaitEvent(stream_, p.scanned, 0), what, err) &&

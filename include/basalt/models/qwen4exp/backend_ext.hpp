@@ -60,6 +60,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace basalt::backend {
 class Device;
@@ -348,7 +350,7 @@ struct GdnPlan {
 
 /// Calling convention/scratch: `scratch` must hold at least gdn_scratch_bytes() bytes (256-byte aligned); the op
 /// uses it for the per-token projections/intermediates and does not allocate or synchronize.  Supported weight
-/// formats: see linear_format_supported() (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_0).
+/// formats: see linear_format_supported().
 struct GdnArgs {
     const float* x = nullptr;    ///< device [rows][n_embd] FP32 (already pre-normed by the caller)
     float* out = nullptr;        ///< device [rows][n_embd] FP32 (residual is added by the caller's add_rows)
@@ -478,16 +480,23 @@ struct QsaSelectArgs {
     int32_t* ids = nullptr;             ///< device [rows][cap] selection output
     int64_t cap = 0;
     int64_t max_blocks = 0;
+    int64_t cells = 0;                  ///< the most cells (n_kv) of a row, as the host knows it (0: few).  It picks the faster of two
+                                        ///< launches that choose the same ids from the device's steps: a wrong count costs time only
     int rows = 0;
     backend::Scratch scratch;           ///< when scores is null: >= qsa_select_scratch_bytes(rows, max_blocks)
     backend::Stream stream;
 };
 
-/// Scratch bytes QsaSelectArgs::scratch needs when QsaSelectArgs::scores is null: packed block scores
-/// [rows][max_blocks] FP32 (256-byte aligned).
+inline constexpr int kQsaSelectGroup = 8;   ///< blocks of a group; the choice among many cells keeps each group's largest key
+
+/// Scratch bytes of QsaSelectArgs::scratch: packed block scores [rows][max_blocks] FP32 (256-byte aligned; unused when
+/// QsaSelectArgs::scores is given), then the groups' largest keys [rows][max_blocks / kQsaSelectGroup] (256-byte aligned).
+/// A caller that passes scores may pass no scratch: its rows then take the choice for few cells.
 inline constexpr uint64_t qsa_select_scratch_bytes(int64_t rows, int64_t max_blocks) {
     if (rows <= 0 || max_blocks <= 0) return 0;
-    return (static_cast<uint64_t>(rows) * static_cast<uint64_t>(max_blocks) * 4ull + 255ull) & ~255ull;
+    const uint64_t groups = (static_cast<uint64_t>(max_blocks) + kQsaSelectGroup - 1) / kQsaSelectGroup;
+    return ((static_cast<uint64_t>(rows) * static_cast<uint64_t>(max_blocks) * 4ull + 255ull) & ~255ull) +
+           ((static_cast<uint64_t>(rows) * groups * 4ull + 255ull) & ~255ull);
 }
 
 /// QSA KV pool format and views.  v1 supports F16 and INT8 only (upstream NVFP4/K8V4/K8V5 pools are refused):
@@ -686,11 +695,16 @@ struct RoutedExpertsPlan {
 inline constexpr int kFewRows = 64;
 
 /// Readies the prompt products on the current device: in the prompt arithmetic (cuda::prompt_arithmetic) every op's products
-/// then run on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
+/// then run on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.  With
+/// `matrices` it also loads every kernel a prompt chunk launches: at a first launch that waits for the uploads queued.
 struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs
     int64_t cols = 0;    ///< the most columns of a matrix
+    std::vector<std::pair<backend::QuantFormat, int64_t>> matrices;   ///< the dense matrices' formats and rows
+    std::vector<RoutedExpertsPlan> experts;                           ///< the layers' experts
+    QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as is fp32
+    bool fp32 = false;
 };
 
 ///   out[i] = down_e @ (silu(gate_e @ x) * (up_e @ x))   for item i, the items grouped by expert.  A down matrix is read
@@ -705,6 +719,9 @@ struct PromptExpertsArgs {
     int n_experts = 0;
     int64_t n_items = 0;
     int64_t max_rows = 0;                    ///< the most items of one expert
+    const void* gate_up_parts = nullptr;     ///< for MXFP8 rows: the experts' items as backend::mx::order_parts() makes them, on
+    const void* down_parts = nullptr;        ///< the card or in page-locked memory, for gate_up and for down
+    int parts[3] = {0, 0, 0};                ///< how many of each size, the same for both
     backend::Scratch scratch;                ///< prompt_experts_scratch_bytes()
     backend::Stream stream;
 };
@@ -883,8 +900,13 @@ struct RowBestArgs {
     backend::Stream stream;
 };
 
-/// True for every QuantFormat the portable linear decoder supports (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
-/// Every op that decodes a WeightPlan matrix uses this same set and returns a clear refusal for any other format.
+/// X(name) for each QuantFormat of a dense matrix, and for those that few packs have: these run in kernels of their own, because
+/// every type more in a kernel of one to four tokens, or beside it in its module, slows the others.
+#define QWEN4_DENSE_FORMATS(X) \
+    X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(Q2_0)
+#define QWEN4_RARE_DENSE_FORMATS(X) X(Q3_K) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1)
+/// Whether a format is in one of these lists. Every op that decodes a WeightPlan matrix uses them and returns a clear refusal
+/// for any other format.
 bool linear_format_supported(backend::QuantFormat fmt);
 const char* linear_supported_formats();
 

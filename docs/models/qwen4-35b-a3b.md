@@ -167,7 +167,54 @@ equivalence holds.
 On the GPUs the old-GPU runtime serves, the draft layer is a pack of its own:
 `convert.py --gguf QWEN4.gguf --mtp-only --compat-bf16 --draft-vocab IDS --out MTP.basalt` writes it from a GGUF that holds the
 next-n block, and `--mtp MTP.basalt` loads it. Windows hold up to 4 tokens, the draft head adds the context's own tokens to its
-list, and the output is that of plain decode.
+list, and the output is that of plain decode. A server can also draft without the pack: where the reply repeats text of the
+conversation (an edited file, a quoted function), the tokens that followed the earlier occurrence fill the window, at no cost
+in VRAM. This lookup is on by default, on one card and on two, where the runs below measured it. `--suffix-draft 0` or `--spec 1`
+gives plain decode. The engine
+times its windows and stops taking those that cost more than their tokens are worth. Under `--reproducible`, which cannot
+time a window, a server without the draft layer keeps plain decode.
+
+Measured with UD-IQ4_XS, `--max-context 32768`, lookup (`--suffix-draft 3`) against `--suffix-draft 0`, server starts of
+each in turn: two a side at v0.10.0 (commit 5988a11ac) on the RTX 3070 and the GTX 1080, four a side at commit 83e3cdf71 on the
+RTX 2070 and on the two cards (there alone on the PC). The repeated code is a module of this repository written out again
+with one name changed, the new text a story asked for after a manual:
+
+| Card | Request | Prompt | New tokens | Plain tok/s | Lookup tok/s |
+|---|---|---|---|---|---|
+| RTX 3070 (220 W) | repeated code | 1,897 | 256 | 74.6, 73.6 | 129.7, 130.3 |
+| RTX 3070 (220 W) | new story | 1,924 | 300 | 87.4, 87.3 | 87.0, 87.1 |
+| GTX 1080 (180 W, PCIe x8) | repeated code | 1,897 | 256 | 40.1, 41.2 | 69.1, 70.0 |
+| GTX 1080 (180 W, PCIe x8) | new story | 1,924 | 300 | 43.8, 45.2 | 44.6, 44.9 |
+| RTX 2070 (175 W) | repeated code | 1,897 | 256 | 67.0, 67.1, 66.9, 66.4 | 107.4, 106.7, 107.3, 107.5 |
+| RTX 2070 (175 W) | new story | 1,924 | 300 | 71.4, 74.0, 74.3, 74.1 | 74.2, 74.0, 73.7, 73.5 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 215 W) | repeated code | 1,897 | 256 | 94.6, 96.9, 95.8, 95.4 | 179.3, 178.8, 180.2, 176.3 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 215 W) | new story | 1,924 | 300 | 97.8, 99.1, 99.2, 99.0 | 98.5, 98.0, 98.4, 98.3 |
+
+The text was the same with and without lookup in every start, also for the code and (on the RTX 3070) the story sampled with
+a seed. On repeated code every draft was kept (187 to 189 of the 256 tokens). On the story the engine tried 3 to 5 drafts, kept
+at most 2, and wrote 0.4 % slower on the RTX 3070 and 0.5 % slower on the two cards; on the GTX 1080 and the RTX 2070 the
+plain starts differ among themselves by 3 to 4 %, more than lookup changed. With two starts a side a loss of about 1 % on
+new text is not excluded. Other programs ran on the PCs of the single cards during their runs.
+
+Two chats sent at the same moment to one server on the two cards, which takes them in turn (same four starts a side): the
+repeated code went from 108 to 221 tok/s, and the story beside it wrote at 99.6 tok/s without lookup and 99.5 with it. All
+texts were the same.
+
+The default itself, with no flag given, ran on the RTX 3070 at commit b7cb2fefd against `--suffix-draft 0`, again with two
+chats at once, while other programs ran on the PC: all eight texts of each chat were the same, and the repeated code went
+from 74 to 81 tok/s to 139 to 148. Its story times differ by 11 % among the plain starts, so they show nothing.
+
+An earlier run on one RTX 2080 Ti (11 GB, 300 W, PCIe 3.0 x16, Xeon E5-2686 v4), commit 4072bccb4, four server starts each:
+
+| Request | Prompt | New tokens | Plain tok/s | Lookup tok/s |
+|---|---|---|---|---|
+| A module written out again with one name changed | 1,897 | 900 | 66.3 | 119.8 |
+| A module written out again with docstrings added | 1,672 | 900 | 60.7 | 118.0 |
+| The first one sampled (temperature 0.8, seed 7) | 1,897 | 400 | 61.8 | 121.4 |
+
+The text was the same with and without lookup in every start, sampled too. Four texts that repeat nothing (three stories and
+an essay, 600 new tokens each, seven starts a side) took 0.25 % longer with lookup; the starts differ among themselves by
+about 1 %, so a loss of up to 1 % is not excluded.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
 configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's

@@ -156,7 +156,9 @@ int main() {
     v.open(1, 8, 6, {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7}}, {}, ExpertHeat::kHalfLife, 3);
     v.lend(2, 3), v.lend(5, 6);
     for (int e = 0; e < 6; ++e) check((v.slot_of(0, e) == ExpertHeat::kNone) == (e == 2 || e == 5), "only the lent places lose their experts");
-    v.reclaim();
+    v.reclaim(3);
+    check(v.place_for(0, 7, {}, Card::First) != 2 && v.place_for(0, 6, {}, Card::Second) == 5, "a range of places comes back alone");
+    v.reclaim(0, 3);
     check(v.take(0, 6, {}, Card::Second) == 5 && v.take(0, 7, {}, Card::First) == 2, "each card gets its own places back");
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;

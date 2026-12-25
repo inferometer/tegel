@@ -83,7 +83,9 @@ bool Drafter::need(const Setup& s, uint64_t& bytes, std::string& err) {
     Stage none;
     if (t.s_.last == nullptr) t.s_.last = &none;
     if (!t.load(err) || !t.buffers(err)) return false;
-    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock;
+    std::vector<core::DeviceRegion> state;   // as in Stage::need
+    t.rings(state);
+    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock + core::RunningState::sum(state);
     return true;
 }
 

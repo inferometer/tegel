@@ -207,7 +207,7 @@ bool Stage::open_experts(std::string& err) {
         l.tail = prefill::mmq::supported(l.down_type) ? prefill::mmq::read_past_bytes(l.down_type, g_.n_ff_exp) : 0;
         shape.layers.push_back(l);
     }
-    if (n_moe_ > 0) model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{}, "nemotronh");
+    if (n_moe_ > 0) model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{}, "nemotronh", s_.half_cores);
     RoutedExperts::Setup e;
     e.model = model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
@@ -215,6 +215,7 @@ bool Stage::open_experts(std::string& err) {
     e.all_layers = s_.last == g_.n_layers;
     e.log = "basalt nemotronh";
     e.max_rows = s_.chunk;
+    e.later_bytes = static_cast<uint64_t>(n_mamba_) * static_cast<uint64_t>(shape_.scan_floats() + shape_.conv_floats()) * 4;   // the server's own copy of the state, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;

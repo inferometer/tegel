@@ -13,8 +13,8 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types under "Experts" in [their own table](#qwen4-and-qwen38-flash-next) | those under "Dense matrices" there: fewer | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
-| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
-| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ2 to IQ4; the converter stores IQ1 as Q8_0 and refuses Q2_0 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0, and NVFP4 with MXFP8 of the public pack; the others of the shared tier have not been run | Q8_0; output head also BF16 | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
+| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ2 to IQ4; the converter stores IQ1 as Q8_0 and refuses Q2_0 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
 
@@ -32,8 +32,8 @@ They need less memory instead.
 for generation. The bits are the same for any number of rows, on every card, and on the CPU. `prefill::mmq`
 (`include/basalt/prefill/moe_mmq.hpp`) does long prompt chunks on the integer tensor cores of RTX 20 and RTX 30 and with byte
 dot products on GTX 10 and GTX 16. The shared expert tier (`row_experts`) runs routed experts in the K, classic and IQ1 to IQ4 types
-and in MXFP4; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights as the pack
-stores them. A model has to call them: the tables above and below say which do.
+and in NVFP4, MXFP4 and MXFP8; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights
+as the pack stores them. A model has to call them: the tables above and below say which do.
 
 GTX 16 cards (TU116 and TU117) count as sm_75 like RTX 20 but have no tensor cores. They run the tensor core instructions with the
 right bits, only many times slower. So Tegel reads long prompts on them by the arithmetic of a GTX 10, with byte dot products and
@@ -55,8 +55,22 @@ FP32 attention, and says so in the log ("CUDA0 has no tensor cores"). Measured o
 | Q2_K | yes | RTX 20, RTX 30 and GTX 16, with 8-bit activations only |
 | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | yes, through shared memory (`row_block.cuh`, `row_grid.cuh`) | yes |
 | NVFP4, MXFP4 | yes, through shared memory (`row_fp4.cuh`) | yes |
-| MXFP8 | yes | no: FP32 rows, or the FP16 tensor cores in NemoChonk's dense layers |
-| NVFP4_PLANES, FP8 | no | no |
+| MXFP8 | yes | on the FP16 tensor cores of RTX 20 and RTX 30, in NemoChonk's dense layers and in routed experts; else FP32 rows |
+| NVFP4_PLANES, int8 rows, FP8 rows | as the type they become at load: see below | the same |
+
+Packs for newer cards hold some matrices in forms of their own. They become blocks while they load:
+
+| Form | Becomes | Exact |
+|---|---|---|
+| NVFP4_PLANES with one FP32 scale (Qwen3.8-27B) | NVFP4; the scale multiplies the outputs | yes |
+| FP8 rows with an FP32 scale each (the head of Qwen3.8-27B) | MXFP8; the scales multiply the outputs | yes |
+| int8 rows with an FP32 scale each (`dense_i8` and `head_i8` of Qwen4) | Q8_0 | the scale is rounded to FP16 |
+| FP8 rows with a BF16 scale each (`hc_fp8` of Qwen4) | BF16 | each weight is rounded to BF16 |
+
+The kernels and the conversions are tested. The public NVFP4 packs of Qwen3.8-27B and Qwen4 have
+been tried with short texts; no other pack with these forms has been run yet. What the roundings change was measured with Qwen4, over 250 positions
+of a 1,000-token text, against a run with each int8 and FP8 row's exact values: mean KL 0.009, median 0.002, at most 0.40, and the same
+likeliest token at 243. UD-IQ4_XS, another quantization of the model, is 0.13 away from that run.
 
 Generation speed in GB/s of packed weights for 1 / 2 / 4 rows, as `oldgpu_types_bench` prints it: the fastest of a few passes
 over 256 MB of matrices of 4096 x 4096 with random weights. The weights count once: two rows at 100 GB/s take as long as one
@@ -116,15 +130,23 @@ decoder.
 | IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast | yes |
 | Q5_K | fast | fast | fast | yes |
 | Q6_K, Q8_0 | fast | fast | fast | dense only |
-| Q3_K | fast | fast | refused | yes, one question of 36 tokens |
+| Q3_K | fast | fast | fast | experts, one question of 36 tokens |
 | Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, one question of 36 tokens |
-| Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 | fast | fast | refused | not run |
+| Q4_0, Q4_1, Q5_0, Q5_1 | fast | fast | fast | not run |
+| MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
-| NVFP4, MXFP8 | refused | | refused | |
+| NVFP4 | fast | fast | refused | yes, short texts |
+| MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | not run |
 
-- "Refused" means that the program stops at the start and names the type. Every type that loads runs with messages of any
-  length: the kernel tests compute each expert type on the card and compare it with the CPU.
+- "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
+  type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
+  compare it with the CPU.
+- Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started.
+  Flash-Next GSQ-RCO-Q2_0 is such a file, with Q3_K and a little Q4_0 and Q5_0.
+- The public NVFP4 pack for newer cards holds its dense matrices as int8 and FP8 rows, which become Q8_0 and BF16: see the forms
+  above. Its own draft layer does not
+  load here; a separate draft file (`--mtp`) does.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
   n-gram table of Qwen4's UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10 and GTX 16,
@@ -147,10 +169,11 @@ IQ1_M values of the file, every 97th row, are decoded to ggml's bits.
 
 NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. It reads:
 
-- the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1, IQ1 to IQ4, Q2_0, MXFP4, F32, F16,
-  BF16), each side of an expert in a type of its own;
-- prompts over 64 tokens on the integer products, generation in FP32 with the CPU's bits. The server may read a prompt in
-  parts, up to a checkpoint and then the rest; each part counts by its own length.
+- the types listed in `src/oldgpu/row_types.hpp` (Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1, IQ1 to IQ4, Q2_0, NVFP4, MXFP4, MXFP8, F32,
+  F16, BF16), each side of an expert in a type of its own; NVFP4 goes with itself only, since the scales of its three matrices
+  lie behind each expert;
+- prompts over 64 tokens on the integer products, MXFP8 on the FP16 tensor cores, generation in FP32 with the CPU's bits. The
+  server may read a prompt in parts, up to a checkpoint and then the rest; each part counts by its own length.
 
 A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
 values small. These types need the sum of every 32 inputs, and the integer kernels hold that sum in FP16, which ends at 65504.
@@ -202,8 +225,10 @@ memory for that tile (read from the code, not run).
 ## NVFP4 and FP8
 
 These are made for the FP4 and FP8 tensor cores of newer cards, which old cards lack. NVFP4 and MXFP4 run on the integer
-cores instead, like the other types; so far only NemoChonk's MXFP4 experts use that. For a model without such a backend the
-shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10, and the Qwen4 backend refuses it.
+cores instead, like the other types, and MXFP8 on the FP16 tensor cores of RTX 20 and RTX 30. A GTX 10 or GTX 16 computes MXFP8 in FP32
+rows. Eight matrices of 6144 x 2304, 64 rows each, in 10^12 multiplications a second: 5.9 on the RTX 2070 and 10.0 on the RTX
+3070; in FP32 rows 0.39 on both. For a model without a backend of its own the shared codec decodes NVFP4 on RTX 20 and RTX 30
+and repacks it to Q8_0 on GTX 10.
 
 ## Choosing a pack
 
@@ -245,6 +270,6 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
   build's logits are the same, bit for bit, as those of bf9d4acaf, which is newer than the second build.
 - Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
-The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_formats.cuh`,
+The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_types.hpp`,
 `mmq::supported` (`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and
 `cpu_expert_rows_*.cpp` beside it. A change to one of them changes this page.

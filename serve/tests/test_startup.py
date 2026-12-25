@@ -309,6 +309,20 @@ class BackgroundChecks(unittest.TestCase):
         with self.assertRaisesRegex(server.ModelError, "tokenizer missing: merges.txt, token_type.json"):
             server.build_model(self.a(), cfg, None, False, set())
 
+    def test_a_pack_without_a_token_its_replies_are_read_by_fails_at_the_start(self):
+        from serve.models.inkling2 import END, FRAMING, HEADER, Inkling2
+
+        def pack(tags, types):
+            return {"vocab.json": json.dumps({t: i for i, t in enumerate(tags)}).encode(), "merges.txt": b"",
+                    "token_type.json": json.dumps(types).encode()}
+        self.assertEqual(server.missing_controls(pack(FRAMING, [3] * len(FRAMING)), Inkling2()), [])
+        rest = [t for t in FRAMING if t != END]
+        for tag, files in ((END, pack(rest, [3] * len(rest))),                      # not in the vocabulary
+                           (HEADER, pack(FRAMING, [1 if t == HEADER else 3 for t in FRAMING]))):    # an ordinary token
+            with self.subTest(tag=tag), self.assertRaises(server.ModelError) as refused:
+                server.build_model(self.a(), {"tokenizer": files, "arch": "inkling2", "items": [], "start_lines": []}, None, False, set())
+            self.assertEqual(str(refused.exception), f"the tokenizer has no control token {tag}, which this model's replies are read by")
+
     def test_a_python_without_regex_fails_at_the_start(self):
         cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
         with mock.patch.dict(sys.modules, {"regex": None}), self.assertRaisesRegex(server.ModelError, "package regex"):

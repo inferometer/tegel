@@ -4,7 +4,9 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
+#include "backend/common/lowbit_decode.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/pack_form.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -62,12 +64,44 @@ bool Memory::cells(SegKv& kv, int64_t cap, size_t width, std::string& err) {
 
 bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err) {
     const TensorRef* t = pack.find(name);
-    if (t == nullptr || t->type != kF32 || t->bytes != static_cast<uint64_t>(n) * 4)
-        return err = t == nullptr ? "the pack lacks " + name : name + " is not F32 of " + std::to_string(n) + " values", false;
+    const bool halves = t != nullptr && t->type == basalt::oldgpu::kBf16;
+    if (t == nullptr || (t->type != kF32 && !halves) || t->bytes != static_cast<uint64_t>(n) * (halves ? 2 : 4))
+        return err = t == nullptr ? "the pack lacks " + name : name + " is not F32 or BF16 of " + std::to_string(n) + " values", false;
     float* d = nullptr;
     if (!take(d, static_cast<size_t>(n), name, err)) return false;
     out = d;
-    return counting || good(cudaMemcpy(d, file + t->offset, t->bytes, cudaMemcpyHostToDevice), name.c_str(), err);
+    if (counting) return true;
+    std::vector<float> wide(halves ? static_cast<size_t>(n) : 0);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = bf16_to_fp32(read_u16(file + t->offset + 2 * i));
+    return good(cudaMemcpy(d, halves ? static_cast<const void*>(wide.data()) : file + t->offset, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
+}
+
+/// A matrix in a newer card's form and the FP32 scale beside it.
+static const TensorRef* find_form(const Pack& pack, const uint8_t* file, const std::string& name, int64_t rows, int64_t n_in, float& scale, std::string& err) {
+    const TensorRef *t = pack.find(name + ".weight"), *s = pack.find(name + ".scale");
+    if (t == nullptr || !basalt::oldgpu::has_blocks(t->type, rows, n_in) || t->bytes != basalt::oldgpu::form_bytes(t->type, rows, n_in))
+        return err = t == nullptr ? "the pack lacks " + name + ".weight" : name + ".weight (type " + std::to_string(t->type) + ") is no matrix of " + std::to_string(rows) + " x " + std::to_string(n_in) + " with products here", nullptr;
+    if (s == nullptr || s->type != kF32 || s->bytes != 4) return err = name + ".scale is missing or not one F32", nullptr;
+    std::memcpy(&scale, file + s->offset, 4);
+    return t;
+}
+
+bool Memory::rows(const Pack& pack, const uint8_t* file, const std::string& name, int64_t rows, int64_t first, int64_t n_out, int64_t n_in, bool card, Matrix& out, std::string& err) {
+    const TensorRef* t = find_form(pack, file, name, rows, n_in, out.scale, err);
+    if (t == nullptr) return false;
+    out.type = basalt::oldgpu::block_type(t->type), out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
+    out.tail = matrix_tail(out.type, n_in);
+    room.need(out.type, out.n_in);
+    const size_t held = matrix_bytes(out.type, n_out, n_in);
+    uint8_t* d = nullptr;
+    if (card && !take(d, held + out.tail, name, err)) return false;
+    out.w = d;
+    if (counting) return true;
+    std::vector<uint8_t> blocks(held);
+    basalt::oldgpu::to_blocks(t->type, file + t->offset, rows, n_in, first, n_out, blocks.data());
+    if (!find_top(blocks.data(), out)) return err = name + ": its values span more than the FP16 products hold", false;
+    if (!card) return made.push_back(std::move(blocks)), out.w = made.back().data(), true;
+    return good(cudaMemcpy(d, blocks.data(), held, cudaMemcpyHostToDevice), name.c_str(), err) && (out.tail == 0 || good(cudaMemset(d + held, 0, out.tail), name.c_str(), err));
 }
 
 bool Memory::find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts) {
@@ -139,13 +173,19 @@ bool Stage::load(std::string& err) {
         Layer l;
         l.sh = g_.shape(i);
         if (at * s_.hosted / layers() != (at + 1) * s_.hosted / layers()) l.hosted = at * s_.hosted / layers();
-        const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err); };
-        const auto mlp = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) {
-            return l.hosted < 0 ? m(name, n_out, n_in, to) : mem_.find(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
+        const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to, bool card = true) {
+            const TensorRef* t = p.find(b + name + ".weight");
+            if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return mem_.rows(p, s_.file, b + name, n_out, 0, n_out, n_in, card, to, err);
+            return card ? mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err) : mem_.find(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
+        };
+        const auto mlp = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return m(name, n_out, n_in, to, l.hosted < 0); };
+        const auto attention = [&] {
+            if (p.find(b + "attn_qgkv.weight") == nullptr) return m("attn_q", q, E, l.q) && m("attn_gate", q, E, l.gate) && m("attn_k", kv, E, l.k) && m("attn_v", kv, E, l.v);
+            const auto part = [&](int64_t first, int64_t n_out, Matrix& to) { return mem_.rows(p, s_.file, b + "attn_qgkv", 2 * (q + kv), first, n_out, E, true, to, err); };
+            return part(0, q, l.q) && part(q, q, l.gate) && part(2 * q, kv, l.k) && part(2 * q + kv, kv, l.v);
         };
         const auto n = [&](const char* name, const float*& to) { return mem_.f32(p, s_.file, b + name + ".weight", E, to, err); };
-        if (!m("attn_q", q, E, l.q) || !m("attn_gate", q, E, l.gate) || !m("attn_k", kv, E, l.k) || !m("attn_v", kv, E, l.v) ||
-            !m("attn_output", E, q, l.o) || !mlp("ffn_gate", g_.n_ff, E, l.mlp.gate) || !mlp("ffn_up", g_.n_ff, E, l.mlp.up) ||
+        if (!attention() || !m("attn_output", E, q, l.o) || !mlp("ffn_gate", g_.n_ff, E, l.mlp.gate) || !mlp("ffn_up", g_.n_ff, E, l.mlp.up) ||
             !mlp("ffn_down", E, g_.n_ff, l.mlp.down) || !n("attn_norm", l.attn_norm) || !n("post_attention_norm", l.post_attn) ||
             !n("ffn_norm", l.ffn_norm) || !n("post_ffw_norm", l.post_ffw))
             return false;
@@ -153,12 +193,14 @@ bool Stage::load(std::string& err) {
         if (l.hosted >= 0) {
             host_place_ = std::max(host_place_, basalt::oldgpu::HostMlps::bytes(l.mlp));
             if (!mem_.counting && !host_.add(l.mlp, err)) return false;
+            mem_.made.clear();
         }
         layers_.push_back(l);
     }
     const bool ends = s_.last == g_.n_layers;
     return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err) &&
-           (!ends || mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err));
+           (!ends || (p.find("output.scale") != nullptr ? mem_.rows(p, s_.file, "output", g_.n_vocab, 0, g_.n_vocab, E, true, head_, err)
+                                                        : mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err)));
 }
 
 bool Stage::buffers(std::string& err) {
@@ -197,7 +239,9 @@ bool Stage::need(const Setup& s, uint64_t& bytes, std::string& err) {
     t.mem_.counting = true;
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
-    bytes = t.mem_.counted() + 2 * t.host_place_ + t.mem_.room.bytes() + 2 * backend::WeightMemory::kBlock;
+    std::vector<core::DeviceRegion> state;   // the server takes as much again after the load: a checkpoint leaves the card through it
+    t.rings(state);
+    bytes = t.mem_.counted() + 2 * t.host_place_ + t.mem_.room.bytes() + 2 * backend::WeightMemory::kBlock + core::RunningState::sum(state);
     return true;
 }
 
@@ -223,10 +267,32 @@ void Stage::rings(std::vector<core::DeviceRegion>& r) const {
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
+bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err) {
+    const TensorRef* t = pack.find("token_embd.weight");
+    const Geometry& g = pack.geo;
+    float scale = 1.0f;
+    if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) != nullptr;
+    if (t != nullptr && t->type == basalt::oldgpu::kBf16 && t->bytes == basalt::oldgpu::form_bytes(t->type, g.n_vocab, g.n_embd)) return true;
+    return err = "this card's runtime reads token_embd.weight in BF16, or in NVFP4 planes, FP8 or int8 rows with one FP32 scale", false;
+}
+
 bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens, int rows, float* out, std::string& err) {
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
     const size_t E = static_cast<size_t>(g.n_embd);
+    if (basalt::oldgpu::block_type(t->type) != t->type) {
+        float scale = 1.0f;
+        if (find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) == nullptr) return false;
+        const auto type = static_cast<backend::QuantFormat>(basalt::oldgpu::block_type(t->type));
+        const size_t values = static_cast<size_t>(backend::lowbit::block_elems(type)), bytes = static_cast<size_t>(backend::lowbit::block_bytes(type));
+        std::vector<uint8_t> blocks(E / values * bytes);
+        for (int r = 0; r < rows; ++r) {
+            if (tokens[r] < 0 || tokens[r] >= g.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
+            basalt::oldgpu::to_blocks(t->type, file + t->offset, g.n_vocab, g.n_embd, tokens[r], 1, blocks.data());
+            for (size_t i = 0; i < E; ++i) out[static_cast<size_t>(r) * E + i] = scale * backend::lowbit::decode_elem(type, blocks.data() + i / values * bytes, static_cast<int>(i % values));
+        }
+        return true;
+    }
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
         const uint8_t* from = file + t->offset + static_cast<size_t>(tokens[r]) * E * 2;

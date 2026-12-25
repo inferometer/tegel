@@ -8,6 +8,7 @@
 #include "oldgpu/rows.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/device.hpp"
 
 #include <cuda_runtime.h>
 
@@ -281,7 +282,7 @@ void routed_experts() {
     basalt::oldgpu::ExpertShape shape;
     shape.n_in = n_in, shape.n_ff = n_ff, shape.n_used = 1, shape.n_expert = experts;
     shape.layers.push_back({39, 39, 0, blob, 0, static_cast<size_t>(n_ff) * mx::mxfp4_row_bytes(n_in), 0});
-    const basalt::oldgpu::RowExperts model(shape, {0.0f, 16.0f}, "parity");
+    const basalt::oldgpu::RowExperts model(shape, {0.0f, 16.0f}, "parity", basalt::core::device_tensor_cores());
     std::vector<std::vector<int32_t>> pairs(experts);
     for (int r = rows - 1; r >= 0; --r) {
         ids[static_cast<size_t>(r)] = r < 9 ? 2 : r % 2;

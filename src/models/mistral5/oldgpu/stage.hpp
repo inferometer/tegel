@@ -5,6 +5,7 @@
 
 #include "models/mistral5/oldgpu/head_part.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
+#include "models/mistral5/oldgpu/state_layout.hpp"
 #include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
@@ -29,6 +30,11 @@ using basalt::oldgpu::find_top, basalt::oldgpu::has_columns, basalt::oldgpu::lay
 /// Every expert is as large as its two matrices' types say and lies inside the section.
 bool check_experts(const Pack& p, std::string& err);
 
+/// How a stage and a checkpoint lay out the state of the recurrent blocks.
+inline StateLayout state_layout(const GdpShape& d) {
+    return {static_cast<size_t>(d.heads) * kGdpV * kGdpK, static_cast<size_t>(d.conv - 1) * static_cast<size_t>(d.conv_cols())};
+}
+
 class Stage {
 public:
     struct Setup {
@@ -50,6 +56,7 @@ public:
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
         uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow as well
+        uint64_t later = 0;                ///< what the server takes on the stage's card afterwards
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
@@ -189,7 +196,8 @@ private:
     RoutedExperts experts_;
 
     // the conversation
-    float *gdp_state_ = nullptr, *conv_state_ = nullptr;
+    float* gdp_state_ = nullptr;
+    StateLayout state_at_;
     uint16_t* kv_ = nullptr;
     uint8_t* idx_ = nullptr;
     uint64_t kv_bytes_ = 0;

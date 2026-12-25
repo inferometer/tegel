@@ -10,6 +10,8 @@ namespace basalt::program::serve {
 
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
+    runtime_.limit_line.store(0);
+    req_limit = {};
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
         runtime_.ram_stop_reason.clear();
@@ -97,6 +99,9 @@ Flow Request::parse() {
                 else { std::printf("ERR script_filter: expected off, auto, ban-cjk or ban-latin\n"); return Flow::next; }
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "limit") req_limit.tokens = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "limit_end") req_limit.end = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "limit_start") req_limit.start = std::atoi(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;

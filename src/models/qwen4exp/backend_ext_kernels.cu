@@ -4,6 +4,7 @@
 // conversions): matrix products go through backend_ext_gemm.cu, the kernels here do the steps between them, and every
 // launch is a pure enqueue on the caller's stream (capture-safe; no allocation, no synchronization, no host
 // readback).  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
+#include "basalt/backend/device.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "backend/common/expert_math.hpp"
@@ -12,6 +13,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
+#include "oldgpu/load_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -596,7 +598,27 @@ __global__ void ple_history_kernel(PleKernelArgs a) {
     for (int64_t r = 0; r < H; ++r) hist[r] = r + a.rows < H ? hist[r + a.rows] : a.normalized[(r + a.rows - H) * a.D + ch];
 }
 
-Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) {
+/// The key and value rows: a few by the row products, which have the bits of gemm out of the prompt arithmetic.  Before sm_70
+/// only: on newer cards nobody timed it.
+Result ple_products(backend::Device& device, const PleArgs& args, const MatView& key, const MatView& value, float* key_rows, float* value_rows) {
+    if (device.caps().cc_major < 7 && args.rows <= kRowTokens && !cuda::prompt_arithmetic()) {
+        const auto product = [&](const MatView& w, float* out) {
+            RowProduct p;
+            p.data = w.data, p.fmt = w.fmt, p.row_bytes = w.row_bytes;
+            p.rows = p.out_stride = static_cast<int>(w.rows);
+            p.cols = p.x_stride = static_cast<int>(w.cols);
+            p.x = args.emb, p.out = out, p.tokens = args.rows;
+            return p;
+        };
+        const RowProduct both[] = {product(key, key_rows), product(value, value_rows)};
+        if (Result r = cuda::row_products_op(device, {both, 2, args.stream}); r.ok() || r.status != backend::Status::Refused) return r;
+    }
+    const auto stream = static_cast<cudaStream_t>(args.stream.handle);
+    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, args.rows, "ple key"); !r.ok()) return r;
+    return cuda::gemm(stream, value, args.emb, value_rows, args.rows, "ple value");
+}
+
+Result ple_block_op(backend::Device& device, const PlePlan& plan, const PleArgs& args) {
     if (plan.hc <= 0 || plan.n_embd <= 0 || plan.conv_kernel < 2 || plan.dilation <= 0)
         return err("ple_block: invalid hc/n_embd/conv_kernel/dilation");
     if (plan.hc > kPleMaxHc) return err("ple_block: hc exceeds the portable kernel limit (16)");
@@ -627,8 +649,7 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
     const int64_t rows = args.rows;
     float* key_rows = static_cast<float*>(args.scratch.data);
     float* value_rows = key_rows + rows * D;
-    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, rows, "ple key"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, value, args.emb, value_rows, rows, "ple value"); !r.ok()) return r;
+    if (Result r = ple_products(device, args, key, value, key_rows, value_rows); !r.ok()) return r;
     PleKernelArgs ka{conv,   key_rows,       value_rows,        plan.norm_key, plan.norm_query, plan.norm_conv,
                      args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
                      D,      K,              dilation,          hist_count};
@@ -784,6 +805,13 @@ Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t byte
 }
 
 const Ops& phase1_ops() { return portable_ops(); }
+
+void load_block_kernels() {
+    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
+                         gdn_qk_norm_kernel, gdn_recurrence_kernel<kGdnState>, gdn_close_kernel, fetch_table_kernel, ple_gate_kernel,
+                         ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel);
+}
+
 }  // namespace cuda
 
 }  // namespace basalt::models::qwen4exp::backend_ext

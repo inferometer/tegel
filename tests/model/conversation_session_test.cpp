@@ -35,9 +35,13 @@ public:
     int rows = 3, apart = 1;
     void reading(int64_t tokens) override { left_ = tokens; }
     int64_t unread() const { return left_; }
+    void coming(std::span<const int32_t> tokens) override { coming_ = tokens; }
+    std::span<const int32_t> coming_;
+    bool fed_as_told = true;
     bool feed(const int32_t* t, int n, bool prompt) override {
         fed_.assign(t, t + n);
         if (prompt) left_ -= n;
+        if (prompt) fed_as_told &= t >= coming_.data() && t + n <= coming_.data() + coming_.size();
         pos_ += n;
         settled_ = !prompt;
         return true;
@@ -61,7 +65,9 @@ public:
         pos_ = position;
         return true;
     }
-    bool drafts() const override { return true; }
+    bool drafter = true;
+    double off_card_expert_share() const override { return 0.75; }
+    bool drafts() const override { return drafter; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override {
         for (made = 0; made < n && (made == 0 || need(made, n)); ++made) {
             ids[made] = anchor + 1 + made;
@@ -110,6 +116,16 @@ static void windows() {
           "as many drafts as a window has room for");
     const auto need = [](const float* conf, int j, int) { return conf[j] > 0.8f; };
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
+
+    // windows without a draft layer: the engine fills them with its own proposals (lookup in the conversation)
+    c.drafter = false;
+    d.pos = 2;
+    d.n_tokens = 4;
+    check(s->copy_drafts() && s->decode_window(d).ok() && c.position() == 6, "a window of the engine's drafts decodes");
+    check(s->off_card_expert_share() == 0.75, "the draft policy's first guess of a row's cost sees the experts in RAM");
+    check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
+          "no drafter: the window's rows stay until the engine says which it keeps");
+    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
 }
 
 /// A setting the session cannot draw with is named before the window, and the next request draws.
@@ -312,8 +328,11 @@ public:
         }
         return all;
     }
-    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool) override {
-        if (refuse || device < 0 || device > 1) return false;
+    int64_t held = 0;   // positions there is room for
+    bool full = false;
+    bool hold(int64_t positions) override { return !full && (held = positions, true); }
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {
+        if (refuse || device < 0 || device > 1 || (!to_host && (int64_t) bytes > (held + 1) / 2 * 2)) return false;
         std::memcpy(to, from, bytes);
         return true;
     }
@@ -375,6 +394,9 @@ static void parking() {
     check(!t->restore_cells_read(kv, pieces, 5).ok(), "of the position asked for only");
     d.refuse = true;
     check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && !t->save_cells(kv, 9).ok(), "a failed copy is an error");
+    d = Parking();
+    d.full = true;
+    check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && same(0, 0), "and so is no room, before anything is copied");
     Counting none;
     const auto n = make_conversation_session(none, "none");
     check(!n->streams_cells() && n->cells_bytes(9) == 0 && n->save_cells(kv, 9).status == Status::NotImplemented, "a conversation without cells is not parked");
@@ -428,6 +450,18 @@ static void checkpoints() {
     r.keep = {40};
     r.kept = [](int64_t) { return false; };
     check(!s->prefill_chunk(r).ok(), "one that is not taken ends the read with an error");
+    for (const int n : {27, 28, 30}) {   // every end wanted, a copy at every second: the last end inside the read has one
+        Aside dense;
+        const auto d = make_conversation_session(dense, "none");
+        r.pos = 0;
+        r.n_tokens = n;
+        r.keep = {3, 6, 9, 12, 15, 18, 21, 24, 27};
+        got.clear();
+        r.kept = [&](int64_t at) { return got.push_back(at), dense.ready(); };
+        check(d->prefill_chunk(r).ok() && got == (n == 27 ? std::vector<int64_t>({6, 12, 18, 24}) : std::vector<int64_t>({3, 9, 15, 21, 27})),
+              "of ends in a row the last inside the read gets its copy");
+    }
+    r.n_tokens = 30;
     Aside broken;
     broken.fail_at = 6;
     const auto b = make_conversation_session(broken, "none");
@@ -518,12 +552,18 @@ int main() {
         for (size_t i = 0; i < rows.size(); ++i) order &= rows[i] == from + (int) i;
         check(order, "the rows from logits_from on, once each and in order");
         check(c.unread() == 0, "the conversation hears how much is read together");
+        check(c.fed_as_told && c.coming_.empty(), "and which tokens, until the read ends");
     }
     PrefillRequest r;
     r.tokens = tokens.data();
     r.n_tokens = (int) tokens.size();
     r.row_logits = [](int row, std::vector<float>&&) { return row < 4; };
-    check(!s->prefill_chunk(r).ok(), "a refused row ends the read with an error");
+    check(!s->prefill_chunk(r).ok() && c.coming_.empty(), "a refused row ends the read with an error");
+    int fed = 0;
+    r.row_logits = nullptr;
+    r.progress = [&](int n) { fed = n; };
+    r.stop = [&] { return fed > 0; };
+    check(s->prefill_chunk(r).ok() && fed == 3 && c.coming_.empty(), "a read that is stopped has no tokens to come");
     windows();
     parking();
     checkpoints();

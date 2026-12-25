@@ -129,6 +129,9 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    /// A server's: locks the RAM of a conversation's checkpoints, `state` bytes each, at this context. A model whose experts
+    /// take the RAM that is left calls it before it sizes them.
+    std::function<void(uint64_t state, int64_t context)> hold_checkpoints;
 };
 
 struct DecodeRequest {
@@ -699,6 +702,9 @@ public:
     virtual size_t kernel_stack_limit_bytes() const { return 0; }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
+    /// Whether this build has the model's kernels for cards before sm_80 too (GTX 10, GTX 16, RTX 20). A build for older cards
+    /// compiles upstream's for sm_80 and sm_86 only, so just a model with a runtime of its own there says yes.
+    virtual bool before_sm80() const { return false; }
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
     /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to

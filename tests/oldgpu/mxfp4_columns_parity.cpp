@@ -53,7 +53,7 @@ void products() {
     ExpertLayer l;
     l.up_type = l.down_type = kMxfp4, l.down_at = Mxfp4Shape{s.n_ff, s.n_in}.bytes(), l.bytes = 2 * l.down_at;
     s.layers = {l};
-    const RowExperts model(s, {0.0f, 16.0f}, "test");
+    const RowExperts model(s, {0.0f, 16.0f}, "test", false);
     std::mt19937 rng(7);
     std::normal_distribution<float> normal;
     std::vector<uint8_t> rows(kExperts * l.bytes);
