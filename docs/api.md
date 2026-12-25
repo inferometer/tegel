@@ -36,7 +36,8 @@ check that both pages still render.
 - With `grammar` on (the default) a reply cannot end inside a call that has begun; only `max_tokens` or a stop cuts one off.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
-  what was sent cannot be taken back.
+  what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` is taken as complete when streaming and
+  asked for again otherwise. A call left open after a finished one is dropped.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
