@@ -3,9 +3,13 @@
 // The rounding itself stays on the card: its scales come from the card's fast division.
 #pragma once
 
+#include "basalt/backend/types.hpp"
+
 #include <cstdint>
 
 namespace basalt::oldgpu::prompt_host {
+
+inline constexpr int64_t kBlockBytes = 144;   ///< 128 values of a row as the card keeps it: 16 bytes of scales, then the codes
 
 /// out[w_rows] = W x for IQ4_XS rows of `cols` values (a multiple of 256). `codes`: the row as mmq::quantize rounded it for
 /// this type, `scales`: its scale per 32 values.
@@ -18,5 +22,8 @@ void product_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* 
 /// mmq::quantize, its 128-value blocks `stride` bytes apart, each 16 bytes of scales and then the codes. out[i][w_rows].
 void products_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+
+/// Whether the CPU has both products of an expert in vector code: gate and up in `gate_up`, down in `down`.
+bool covers(backend::QuantFormat gate_up, backend::QuantFormat down);
 
 }  // namespace basalt::oldgpu::prompt_host

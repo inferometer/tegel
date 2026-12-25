@@ -4,6 +4,8 @@
 // scalar code's order with the scalar code's fused operations. Compiled for AVX2 and reached behind cpu_avx2_ok().
 #include "oldgpu/prompt_host_isa.hpp"
 
+#if defined(__x86_64__) || defined(_M_X64)
+
 #include <immintrin.h>
 
 #include <algorithm>
@@ -182,3 +184,14 @@ void products_q4_k_avx2(const uint8_t* w, int64_t w_rows, int64_t cols, const ui
 }
 
 }  // namespace basalt::oldgpu::prompt_host
+
+#else
+
+namespace basalt::oldgpu::prompt_host {
+
+void products_iq4_xs_avx2(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*) {}
+void products_q4_k_avx2(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*) {}
+
+}  // namespace basalt::oldgpu::prompt_host
+
+#endif
