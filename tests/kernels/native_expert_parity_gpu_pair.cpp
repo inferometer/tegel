@@ -1,4 +1,5 @@
 #include "native_expert_parity.hpp"
+#include "../common/failed_checks.hpp"
 
 namespace native_expert_parity_test {
 
@@ -292,6 +293,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                         (double) (f.bytes - f.down_off) / usg / 1e3);
         }
     }
+    basalt::test::failed_checks(failures);
     // (c) the GPU: one group holding the NT entries
     {
         const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, limit);

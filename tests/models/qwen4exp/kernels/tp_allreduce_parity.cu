@@ -21,6 +21,7 @@
 // peer's VRAM over P2P, out to and in from pinned host memory over host memory): the rate the link gives the sliced
 // all-reduce.
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -410,7 +411,7 @@ int main(int argc, char** argv) {
     run_link(TpLink::P2P, "VRAM mailboxes, one card", false);
     if (count < 2) {
         std::printf("tp_allreduce_parity: one CUDA device, the pair's links not run\n");
-    } else {
+    } else if (!basalt::test::card_below(1, 8, 0, "the pair's links")) {
         g_dev[1] = 1;
         std::string err;
         TpLink l;

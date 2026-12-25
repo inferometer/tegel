@@ -566,6 +566,7 @@ struct QsaAttnArgs {
     float* attn = nullptr;              ///< device [rows][n_head][head_dim] FP32 raw attention output
     float* attn_gated = nullptr;        ///< optional device same shape, gated output
     int rows = 0;
+    QsaKvPools history;                 ///< with a page table: pools that take the new rows too
     backend::Scratch scratch;
     backend::Stream stream;
 };

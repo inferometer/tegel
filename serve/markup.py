@@ -286,9 +286,9 @@ class ToolMarkupHold:
         out = []
         for ev in evs:
             if ev.kind != "content":
-                if ev.kind in ("tool_start", "tool_call"):
-                    self.calls = True
                 out += self.release()
+                if ev.kind in ("tool_start", "tool_call"):
+                    self.calls, self.prev = True, ""        # the text after a call starts a line
                 out.append(ev)
                 continue
             text = ev.text or ""
@@ -315,6 +315,12 @@ class ToolMarkupHold:
     def settle(self) -> list:
         """The reply is over: a held `<tool_call>` that markup never followed is a word of its text."""
         return self.release() if self._probing else []
+
+    def end(self) -> list:
+        """The last events of the reply: what is held goes out, but for a bare opener after the calls that went out."""
+        if self.calls and not self._probing and self.text.strip() == CALL_START:
+            self.drop()
+        return self.release()
 
     def split(self, at: int) -> list:
         """Release the held text up to `at` (the answer's own prose before the markup that is no call) and keep the rest

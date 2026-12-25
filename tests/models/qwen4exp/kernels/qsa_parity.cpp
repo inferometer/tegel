@@ -47,6 +47,7 @@
 //     1e-3 for FP16 paths.  That difference is the FP16 CACHE's cost, not the kernel's, and it is kept
 //     separate so a kernel bug cannot hide inside it.
 #include "qsa_parity.hpp"
+#include "../../../common/failed_checks.hpp"
 
 using namespace qsa_parity_test;
 
@@ -128,6 +129,8 @@ int main(int argc, char** argv) {
         require("f16->f32 is exact on all 65,536 bit patterns", bad_rev == 0,
                 std::to_string(bad_rev) + " wrong");
     }
+
+    basalt::test::failed_checks(g_bad);
 
     // ================= 1. kv_append: the paged pool, three page granules =================
     const int64_t TCELLS = 1100;                     // 275 indexer blocks, and 3 pages at page_size 512

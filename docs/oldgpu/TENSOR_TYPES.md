@@ -81,13 +81,17 @@ is slower because less of the card is busy.
 
 NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. It reads:
 
-- the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q2_0), each side of an expert in
-  a type of its own, and MXFP4 where the activation is capped;
+- the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1, IQ1 to IQ4, Q2_0, MXFP4, F32, F16,
+  BF16), each side of an expert in a type of its own;
 - prompts over 64 tokens on the integer products, generation in FP32 with the CPU's bits. The server may read a prompt in
   parts, up to a checkpoint and then the rest; each part counts by its own length.
 
 A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
 values small. These types need the sum of every 32 inputs, and the integer kernels hold that sum in FP16, which ends at 65504.
+Qwen4's prompts use the same kernels without that rule: its Q4_K experts have no caps, and its sums stay far below the limit.
+Recorded in the kernels over 7,255 tokens of C++, Python, Japanese, English prose, a tool's JSON, a diff in a chat and odd
+repeats (UD-IQ4_XS, RTX 3070): at most 174 in the down experts (layer 39) and 51 in the Q5_K matrices. A larger sum would be held
+at 65504, an approximate product without a warning.
 
 Experts off the cards lie in page-locked RAM, each in a place of its own size. RAM that is left keeps copies of experts on the
 cards: at most half of it, and none that leaves less than 11 GiB available. What RAM cannot hold is read from the file.
@@ -108,8 +112,9 @@ here is not yet a type that each model above runs.
 | IQ1_S, IQ1_M, NVFP4, MXFP4, MXFP8 | yes | yes |
 
 The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. The shared expert
-tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types. `oldgpu_types_bench`
-prints the speed of each type on a card.
+tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types; IQ2 and IQ3 rows go through shared memory there too. Qwen4 and
+Flash-Next generate with the same `row_experts`, which for them also takes F32, F16 and BF16. `oldgpu_types_bench` prints the
+speed of each type on a card.
 
 ## What was run
 

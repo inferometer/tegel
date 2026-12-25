@@ -29,6 +29,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    int checkpoint_rows() const override { return kLongChunk; }
     void reading(int64_t tokens) override { long_ = tokens > Stage::kFewRows; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;

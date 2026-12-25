@@ -32,6 +32,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 
 A model that runs on its old-GPU path (GTX 10, RTX 20 and RTX 30 cards) cannot draw with `thinking_temperature`, `tfs`, `typical`,
 `top_a`, `xtc_probability`, dynamic temperature or smoothing there. A sampled request that sets one is a 400 that names the field.
+A server default for one is left out when the model has loaded, with a line in the server's log.
 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.

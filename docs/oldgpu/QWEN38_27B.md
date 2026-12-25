@@ -43,6 +43,20 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
 `--spec N` checks windows of up to 4 tokens; `--spec 0` turns drafting off. A draft reads only the first 65,536 rows of the output head,
 since token ids run roughly by frequency; a wrong draft costs time and never changes the text.
 
+## Speed
+
+Qwen3.8-27B UD-Q3_K_XL (15.2 GB) on an RTX 3070 (220 W, layers 0 to 40) and an RTX 2070 SUPER (215 W, layers 41 to 63), no MLP in host memory,
+commit 15ebd9db8, one run each:
+
+| | tok/s |
+| --- | --- |
+| 128 tokens after a prompt of 640, without drafting | 21.9 |
+| the same with drafting, 83 of 141 drafts accepted | 35.2 |
+| reading a prompt of 8,192 tokens | 1,280 |
+
+The two cards take turns on a generated token, and nearly all of it is reading the weights once. On one card with MLPs in host memory the
+CPU's memory decides; that has been checked for equal output (RTX 2070, GTX 1080) but not timed.
+
 ## Not there yet
 
 One conversation at a time, no images, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
