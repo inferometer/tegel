@@ -36,6 +36,7 @@ check that both pages still render.
 - With `grammar` on (the default) a reply cannot end inside a call that has begun; only `max_tokens` or a stop cuts one off.
   A call cut off that way is never reported as finished: the reply ends with `finish_reason: "length"` (Messages:
   `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON.
+  (DeepSeek, Gemma 4, GLM-5.3-Flash, Hy4-flash and ERNIE-5.5-Flash close them into valid JSON of a shorter call: go by the reason.)
   In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
   stands, unless another call follows it in the same reply: that one is not told from a quoted whole call, and the file could be cut.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that

@@ -10,10 +10,13 @@ from pathlib import Path
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.models.inkling2 import END, HEADER, TOOL_JSON, Inkling2Parser
 from serve.models.mistral5 import _ARGS, _CALL, Mistral5Parser
+from serve.models.museglimmer import EOT, MESSAGE, GlimmerParser
 from serve.models.qwen4 import MARK, Qwen4Parser
 from serve.output_parser import OutputParser
 from serve.service import Service
+from serve.tests.test_museglimmer_dialect import written
 from serve.util.text import ByteTokenizer
 
 TEXT, NUMBER = {"type": "string"}, {"type": "integer"}
@@ -160,6 +163,22 @@ class CutCalls(unittest.TestCase):
                 self.check(of, text[:end], [first, second], (end >= len(one(first))) + (end == len(text)))
             for end in range(1, len(one(first))):               # the first cut off, then a good one
                 self.check(of, one(first)[:end] + one(second), [second], None)
+
+
+    def test_every_cut_of_muse_and_inkling_calls(self):
+        """No streamed call reads as whole JSON with less than its arguments."""
+        inkling = lambda n, a: HEADER + n + TOOL_JSON + json.dumps({"name": n, "args": a}) + END
+        muse = lambda n, a: written(f' to={n}{MESSAGE}<atem:function_calls>\n<atem:invoke name="{n}">\n' + "".join(
+            f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in a.items()) + "</atem:invoke>\n</atem:function_calls>" + EOT)
+        for write, parser in ((inkling, lambda: Inkling2Parser(tools=TOOLS)), (muse, lambda: GlimmerParser(False, TOOLS))):
+            for c in (A, NOTE, NOW):
+                text = write(*c)
+                for end in range(1, len(text) + 1):
+                    p = parser()
+                    done, parsed = outcome(read(p, text[:end], 7) + p.finish())
+                    self.assertIn(done, ([], [c]), text[:end])
+                    self.assertIn(parsed, ([], [c]), text[:end])
+                self.assertEqual((done, parsed), ([c], [c]), text)
 
 
 class CutReplies(unittest.TestCase):

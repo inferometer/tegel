@@ -210,22 +210,9 @@ class GlimmerParser:
         self.raw = ""
         self.started = False
 
-    def _close_cut(self, out: list, tail: str) -> None:
-        if self.call is None:
-            return
-        if not self.started:
-            self.call = None
-            self.sub = "between"
-            self.raw = ""
-            return
-        if self.sub == "value":
-            self.raw += tail
-            if self.text_value:
-                self._args(out, json.dumps(tail, ensure_ascii=False)[1:-1] + '"')
-            else:
-                self.args[self.key] = frontend._decode_param(self.raw, self.schema)
-                self._args(out, _json(self.args[self.key]))
-        self._args(out, "}")
+    def _drop_cut(self) -> None:
+        """The open call ends unfinished: no "tool_call", and what was streamed of its arguments stays open JSON, which no client
+        can take for a shorter call."""
         self.call = None
         self.sub = "between"
         self.raw = ""
@@ -235,7 +222,7 @@ class GlimmerParser:
         if i < 0:
             return False
         if self.call is not None:
-            self._close_cut(out, "")
+            self._drop_cut()
         elif not self.block_called and self.buf[:i]:
             out.append(Event("content", self.buf[:i]))
         self.buf, self.state = self.buf[i + n:], "header"
@@ -383,7 +370,7 @@ class GlimmerParser:
             self._emit_call_end(out)
             return True
         if s.startswith(CALLS_END):
-            self._close_cut(out, "")
+            self._drop_cut()
             self.buf = s[len(CALLS_END):]
             self.after_calls = True
             return True
@@ -424,7 +411,7 @@ class GlimmerParser:
             old = self.buf
             self.buf = self.buf[len(self.buf) - keep:] if keep else ""
             return self.buf != old
-        self._close_cut(out, "")
+        self._drop_cut()
         if _INVOKE_HEAD.match(s) or _partial_tag(s, _INVOKE_START):
             self.buf, self.sub = s, "between"
         else:
@@ -454,7 +441,7 @@ class GlimmerParser:
                 if parse_calls(body, self.tools):
                     self._emit_calls(out, body)
             elif self.call is not None:
-                self._close_cut(out, self.buf)
+                self._drop_cut()
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))

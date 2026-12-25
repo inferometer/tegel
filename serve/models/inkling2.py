@@ -46,7 +46,7 @@ class _Blocks:
         self.head = ""                  # the call's `{"name":...,"args":` prefix, once read
         self.raw = ""                   # the call's JSON so far
         self.streamed = 0               # characters of its arguments already streamed
-        self.json = frontend.JsonPrefix()   # the arguments read: up to where they can be closed
+        self.json = frontend.JsonPrefix()   # the arguments read: up to where they are sent
         self.fed = 0                    # characters of the arguments fed to it
         self.started = False            # its "tool_start" sent (a call with no name in its header waits for its JSON's)
 
@@ -246,9 +246,8 @@ class _Blocks:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call", and the arguments it
-        streamed are closed into valid JSON (a dangling key, separator or partial literal dropped); text that was only
-        the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call", and the arguments it streamed stay
+        open JSON, which no client can take for a shorter call; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
             pending, self.buf = self.buf, ""    # at most the start of an end marker: not the call's
@@ -258,9 +257,8 @@ class _Blocks:
                 self._end_call(out)
             elif self.stream_tools and self.call is not None and self.started:
                 self._stream_args(out)
-                close = self.json.closer if self.streamed else "{}"
-                if close:
-                    out.append(Event("tool_args", close, call=self.call))
+                if not self.streamed:
+                    out.append(Event("tool_args", "{", call=self.call))
             elif not self.call.name and not self.started:
                 out.append(Event("content", TOOL_JSON + self.raw + pending))
             self.call = None

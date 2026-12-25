@@ -148,18 +148,15 @@ class Parse(unittest.TestCase):
         reply = HEADER + "search" + TOOL_JSON + '{"name":"search","args":{"q":"o'
         self.assertFalse([e for e in parse(reply) if e.kind == "tool_call"])
 
-    def test_a_cut_off_call_streams_valid_json(self):
-        # what was streamed is closed: a value cut inside a string keeps its text, a dangling key, separator, literal or
-        # escape is dropped, nothing is invented
+    def test_a_cut_off_call_streams_open_json(self):
+        # what was streamed is what the model wrote, and no client can take it for a shorter call
         head = HEADER + "f" + TOOL_JSON + '{"name":"f","args":'
-        for cut, want in (('{"s": "hel', {"s": "hel"}), ('{"s": "hello", ', {"s": "hello"}), ('{"n": 42, ', {"n": 42}),
-                          ('{"s": "a", "n": tr', {"s": "a"}), ('{"s": "a", "k', {"s": "a"}), ('{"s": "a", "k":', {"s": "a"}),
-                          ('{"s": "a\\', {"s": "a"}), ('{"s": "\\u00e', {"s": ""}), ('{"l": [1, 2', {"l": [1]}),
-                          ('{"o": {"p": [{"q": null}', {"o": {"p": [{"q": None}]}}), ('{"n": 4', {}), (' ', {}), ('', {})):
+        for cut, want in (('{"s": "hel', '{"s": "hel'), ('{"s": "hello", ', '{"s": "hello"'), ('{"n": 42, ', '{"n": 42'),
+                          ('{"s": "a", "n": tr', '{"s": "a"'), ('{"s": "a", "k":', '{"s": "a"'), ('{"s": "a\\', '{"s": "a'),
+                          ('{"s": "\\u00e', '{"s": "'), ('{"l": [1, 2', '{"l": [1'), ('{"n": 4', '{'), (' ', '{'), ('', '{')):
             for chunk in (None, 1, 3):
                 events = parse(head + cut, chunk)
-                args = "".join(e.text for e in events if e.kind == "tool_args")
-                self.assertEqual(json.loads(args), want, (cut, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args").lstrip(), want, (cut, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_whole_call_streams_its_arguments_alone(self):
