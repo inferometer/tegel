@@ -1,6 +1,7 @@
 // tests/core/expert_card_test.cpp - an expert card's places and upload ring bring the bytes they were given (needs a GPU).
 #include "basalt/core/expert_card.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -27,8 +28,8 @@ int main() {
     std::string err;
     ExpertCard c;
     check(c.open({device, s, kBlob, kParts}, err), "open");
-    std::vector<const uint8_t*> from;
-    for (int e = 0; e < 40; ++e) from.push_back(loose.data() + (size_t) (39 - e) * kBlob);
+    std::vector<ExpertCard::Resident> from;
+    for (int e = 0; e < 40; ++e) from.push_back({loose.data() + (size_t) (39 - e) * kBlob, {kBlob, 0}});
     check(c.fill(from, 1, kExperts, err) && c.places() == 40, "fill");
     std::vector<uint8_t> back(kBlob);
     const auto same = [&](const uint8_t* dev, int e) {
@@ -53,9 +54,9 @@ int main() {
                 const int e = (r * 31 + p * 17 + i * 7) % kExperts;
                 part.push_back({e, ((r + i) % 3 ? pinned : loose.data()) + (size_t) e * kBlob, (r + i) % 3 != 0});
             }
-            ok &= c.send(part, err);
+            ok &= c.send(part, {kBlob, 0}, err);
         }
-        ok &= c.ahead() == kParts && !c.send({}, err);
+        ok &= c.ahead() == kParts && !c.send({}, {}, err);
         while (c.ahead() > 0) {
             ExpertCard::Part& p = c.take();
             ok &= c.wait(p, err);
@@ -74,18 +75,54 @@ int main() {
     std::vector<ExpertCard::Source> part;
     for (int i = 0; i < 8; ++i) part.push_back({50 + i, pinned + (size_t) (50 + i) * kBlob, true});
     uint8_t* home = nullptr;
-    ok = cudaHostAlloc((void**) &home, 8 * kBlob, cudaHostAllocDefault) == cudaSuccess && c.send(part, err);
+    ok = cudaHostAlloc((void**) &home, 8 * kBlob, cudaHostAllocDefault) == cudaSuccess && c.send(part, {kBlob, 0}, err);
     {
         ExpertCard::Part& p = c.take();
         std::vector<ExpertCard::Stay> stay;
-        for (int i = 0; i < 8; ++i) stay.push_back({(size_t) (7 - i), i * 3, i % 2 ? home + (size_t) i * kBlob : nullptr});
+        for (int i = 0; i < 8; ++i) stay.push_back({(size_t) (7 - i), i * 3, i % 2 ? home + (size_t) i * kBlob : nullptr, kBlob});
         ok &= c.wait(p, err) && c.done(p, stay, err);
-        for (int r = 0; r < kParts; ++r) ok &= c.send({{0, pinned, true}}, err) && c.done(c.take(), err);
+        for (int r = 0; r < kParts; ++r) ok &= c.send({{0, pinned, true}}, {kBlob, 0}, err) && c.done(c.take(), err);
         ok &= c.settled(err);
         for (int i = 0; i < 8; ++i) ok &= same(c.place(i * 3), 57 - i) && (i % 2 == 0 || std::equal(home + (size_t) i * kBlob, home + (size_t) (i + 1) * kBlob, loose.begin() + (std::ptrdiff_t) ((size_t) (39 - i * 3) * kBlob)));
     }
     check(ok, "an expert that stays takes the place, and the one before it is back in host memory");
     c.close();
+
+    // two sizes, the small one with zeros behind it: a part's experts have its size, a place gets the zeros too, and the
+    // expert that leaves goes back with its own bytes
+    constexpr size_t kSmall = kBlob / 2 + 36, kZeros = 220, kRoom = kBlob + 256;
+    const auto starts = [&](const uint8_t* dev, int e, size_t bytes, size_t zeros) {
+        std::vector<uint8_t> v(bytes + zeros, 1);
+        const auto want_at = loose.begin() + (std::ptrdiff_t) ((size_t) e * kBlob);
+        return cudaMemcpy(v.data(), dev, v.size(), cudaMemcpyDeviceToHost) == cudaSuccess && std::equal(v.begin(), v.begin() + (std::ptrdiff_t) bytes, want_at) &&
+               std::all_of(v.begin() + (std::ptrdiff_t) bytes, v.end(), [](uint8_t b) { return b == 0; });
+    };
+    ExpertCard two;
+    std::vector<ExpertCard::Resident> mixed;
+    for (int e = 0; e < 20; ++e) mixed.push_back({loose.data() + (size_t) e * kBlob, e % 2 ? ExpertCard::Size{kSmall, kZeros} : ExpertCard::Size{kBlob, 0}});
+    ok = two.open({device, s, kRoom, kParts}, err) && two.fill(mixed, 1, kExperts, err);
+    for (int p = 0; ok && p < 20; ++p) ok = starts(two.place(p), p, mixed[(size_t) p].size.bytes, mixed[(size_t) p].size.zeros);
+    check(ok, "places of two sizes hold their experts and zeros");
+    ok = !two.send({{0, pinned, true}}, {kRoom, 1}, err);
+    // large experts through both parts first, so that zeros and short copies land on old bytes
+    for (int r = 0; r < kParts; ++r) {
+        std::vector<ExpertCard::Source> big;
+        for (int i = 0; i < ExpertCard::kPartExperts; ++i) big.push_back({20 + i, pinned + (size_t) (20 + i) * kBlob, true});
+        ok &= two.send(big, {kBlob, 0}, err) && two.done(two.take(), err);
+    }
+    ok &= two.send({{40, pinned + 40 * kBlob, true}, {41, loose.data() + 41 * kBlob, false}}, {kSmall, kZeros}, err);
+    {
+        ExpertCard::Part& p = two.take();
+        std::fill(home, home + 2 * kBlob, uint8_t{7});
+        ok &= two.wait(p, err) && p.size.bytes == kSmall && cudaStreamSynchronize(s) == cudaSuccess && starts(p.blob(0), 40, kSmall, kZeros) && starts(p.blob(1), 41, kSmall, kZeros);
+        ok &= two.done(p, {{0, 4, home, kBlob}, {1, 5, home + kBlob, kSmall}}, err) && two.settled(err);   // a large place and a small one
+        ok &= starts(two.place(4), 40, kSmall, kZeros) && starts(two.place(5), 41, kSmall, kZeros) && starts(two.place(6), 6, kBlob, 0);
+        ok &= std::equal(home, home + kBlob, loose.begin() + (std::ptrdiff_t) (4 * kBlob)) &&
+              std::equal(home + kBlob, home + kBlob + kSmall, loose.begin() + (std::ptrdiff_t) (5 * kBlob)) &&
+              std::all_of(home + kBlob + kSmall, home + 2 * kBlob, [](uint8_t b) { return b == 7; });
+    }
+    check(ok, "a part of small experts leaves nothing of the large ones before it, on the card or in host memory");
+    two.close();
     cudaFreeHost(home);
     cudaFree(room);
     cudaFreeHost(pinned);
