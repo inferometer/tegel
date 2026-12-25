@@ -39,6 +39,7 @@ public:
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
         cudaStream_t stream = nullptr;                       ///< the stage's
+        uint64_t later_bytes = 0;                            ///< what the owner still takes on the main card after fill()
     };
     ~RoutedExperts() { close(); }
     /// Waits for the cards' work and frees everything. An owner calls it before its stream and the memory it gave run() go.

@@ -25,7 +25,7 @@ BF16 and takes more VRAM. More about the types: [tensor types](TENSOR_TYPES.md).
 - **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
-  Another 244 MiB of each card are left for a copy of the conversation's state. Only the server takes them, and only on the first card.
+  Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
 `--max-context` is 32,768 unless given. The KV cache is fp16.
 
@@ -34,13 +34,13 @@ The model has run on these cards:
 | Cards | Longest prompt, tokens |
 |---|---|
 | One RTX 2080 Ti | 8,200 |
+| One RTX 2070 SUPER | 8,200 |
+| RTX 3070, with an RTX 2070 SUPER for experts | 8,200 |
 | One RTX 3060 | 8,200 |
 | Two RTX 3060, the second for experts | 8,200 |
 | One GTX 1080 | 3,319 |
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
-
-Two different cards together have not been run.
 
 ## Output
 
@@ -48,7 +48,7 @@ Two different cards together have not been run.
   and on the CPU.
 - A longer prompt rounds the activations for the integer products and uses FP16 tensor cores for attention. All its tokens are computed that
   way. When a GTX 10 card takes part, attention is FP32 on every card.
-- Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first three rows of the
+- Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
 ## Speed
