@@ -7,6 +7,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "oldgpu/attend.hpp"
+#include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/routing.hpp"
 
 #include <algorithm>
@@ -199,8 +200,6 @@ bool Stage::buffers(std::string& err) {
     }
     const char* what = "the chunk's buffers";
     const size_t H = s_.helper >= 0 ? R : std::min(R, static_cast<size_t>(kFewRows));   // rows with experts off the card
-    for (float*& r : rows_)
-        if (!take(r, R * E, what, err)) return false;
     for (int i = 0; i < 4; ++i)
         if (!take(in_[i], P * E, what, err) || !take(msg_[i], P * E, what, err) || !take(ctl_[i], P * E, what, err)) return false;
     const size_t heads = static_cast<size_t>(g_.n_head), taps = kTaps * static_cast<size_t>(g_.n_head_kv);
@@ -210,13 +209,36 @@ bool Stage::buffers(std::string& err) {
         return false;
     o.gate = o.q + qd, o.rel = o.gate + qd, o.sink = o.rel + heads * g_.rel, o.k = o.sink + heads, o.k_taps = o.k + kv;
     dense_room_.rows = s_.chunk, dense_room_.half_cores = chunk_way_ == Way::Cores;
-    return take(ffn_in_, R * E, what, err) && take(ffn_out_, R * E, what, err) && take(logit_, R * g_.n_expert, what, err) && take(weights_, R * k, what, err) &&
-           take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
+    return take(control_work_, 4 * P * g_.gate_rank, what, err) &&
            take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
            take(attend_work_, attend_work_floats(kAttendRows, g_.n_head), what, err) && take(logits_, static_cast<size_t>(g_.n_vocab), what, err) &&
            dense_.open(dense_room_, err) && take_host(emb_h_, R * E, err) && take_host(x_h_, H * E, err) &&
            take_host(pairs_h_, H * k * E, err) && take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) && take_host(ids_h_, R * k, err) &&
            take_host(off_h_, R * k, err);
+}
+
+Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
+    const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
+    ChunkRows c;
+    c.n = rows;
+    basalt::oldgpu::ChunkBuffers part(at);
+    for (float*& r : c.rows) part(r, R * E);
+    part(c.ffn_in, R * E), part(c.ffn_out, R * E), part(c.logit, R * static_cast<size_t>(g_.n_expert)), part(c.weights, R * k), part(c.pairs, R * k * E);
+    c.bytes = part.bytes();
+    return c;
+}
+
+void Stage::use_rows(const ChunkRows& c) {
+    std::copy(std::begin(c.rows), std::end(c.rows), std::begin(rows_));
+    ffn_in_ = c.ffn_in, ffn_out_ = c.ffn_out, logit_ = c.logit, weights_ = c.weights, pairs_ = c.pairs;
+    chunk_rows_ = c.n;
+}
+
+bool Stage::ready(int rows, std::string& err) {
+    if (!lends_ || (rows > kPiece) == (chunk_rows_ > kPiece)) return true;
+    if (!experts_.ready(rows, err)) return false;
+    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
+    return true;
 }
 
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
@@ -259,7 +281,20 @@ bool Stage::open(const Setup& s, std::string& err) {
             if (m->w != nullptr) dense_.load(*m);
     RoutedExperts::Setup e;
     e.later_bytes = state_bytes_;   // the server's own copy of the state, which a checkpoint leaves by
-    return experts_setup(e, err) && experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+    if (!experts_setup(e, err)) return false;
+    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
+    // The count leaves out what the driver rounds each of the tier's allocations up to.
+    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
+    size_t room = 0, all = 0;
+    if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
+    RoutedExperts::Setup lending = e;
+    lending.own_rows = kPiece, lending.lent_bytes = chunk_rows(nullptr, s.chunk).bytes;
+    lends_ = s.chunk > kPiece && chunk_rows(nullptr, kPiece).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(lending, 0) + e.later_bytes + kRounding +
+                                         s.keep_free <= room;
+    const int own = lends_ ? kPiece : s.chunk;
+    if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
+    use_rows(chunk_rows(own_rows_, own));
+    return experts_.open(lends_ ? lending : e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
 bool Stage::reset(std::string& err) {
@@ -430,7 +465,7 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
 bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
+    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !ready(rows, err) || !experts_.begin(prompt, cores, err)) return false;
     blocks_.clear(), bank_.clear();
     std::fill(std::begin(used_), std::end(used_), false);
     cur_ = fresh();
