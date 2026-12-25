@@ -100,11 +100,14 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 template <int V, bool Ahead>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
-    if (p.post == RowPost::SwiGlu) {
+    if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
         const int i = block * kProductThreads + tid;
         if (i >= p.rows) return;
 #pragma unroll
-        for (int k = 0; k < V; ++k) p.out[k * p.out_stride + i] = math::silu(p.x[k * p.x_stride + i]) * p.aux[k * p.aux_stride + i];
+        for (int k = 0; k < V; ++k) {
+            const float v = p.x[k * p.x_stride + i];
+            p.out[k * p.out_stride + i] = p.post == RowPost::Copy ? v : math::silu(v) * p.aux[k * p.aux_stride + i];
+        }
         return;
     }
     const float* x[V];
@@ -456,7 +459,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         if ((p.post == RowPost::HcMix && p.rows % 4 != 0) || (p.post == RowPost::ExpertPair && p.rows % 2 != 0))
             return err("row_products: rows do not divide");
         lanes[i] = false;
-        if (p.post == RowPost::SwiGlu) {
+        if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
             if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
