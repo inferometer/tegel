@@ -1,4 +1,4 @@
-// src/models/mistral5/oldgpu/expert_side.hpp - a card that computes routed experts: its places and upload ring, and the
+// src/oldgpu/expert_side.hpp - a card that computes routed experts: its places and upload ring, and the
 // products. The main card's results stay where the sum reads them; a helper's rows come from host memory and its results
 // go back there.
 #pragma once
@@ -16,7 +16,8 @@
 #include <string>
 #include <vector>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
+using models::mistral5::Geometry, models::mistral5::ExpertLayer, models::mistral5::oldgpu::PromptExperts;
 
 class ExpertSide {
 public:
@@ -81,4 +82,4 @@ private:
     cudaEvent_t back_ev_ = nullptr;
 };
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu
