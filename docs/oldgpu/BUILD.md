@@ -1,16 +1,15 @@
 # Tegel old-GPU build (CUDA 12.9 legacy + CUDA 13 modern)
 
-Fork-owned build documentation for the two release profiles (DECISIONS.md D8/D9). Toolchain
-installation (local g++-13, CUDA 12.9 glibc math header patch) is in
-[TOOLCHAIN.md](TOOLCHAIN.md). Use `/usr/bin/cmake`; the PATH wrapper in `~/.local/bin/cmake` is
-broken on the development machine. Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
+Fork-owned build documentation for the two release profiles. Toolchain
+installation (g++-13, CUDA 12.9 glibc math header patch) is in
+[TOOLCHAIN.md](TOOLCHAIN.md). Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
 
 ## Profiles and arch lists
 
 | `TEGEL_PROFILE` | resolved from | `CMAKE_CUDA_ARCHITECTURES` | per-arch backend libs | notes |
 | --- | --- | --- | --- | --- |
 | `auto` (default) | CUDA < 13 -> `legacy`; CUDA >= 13 -> `modern` | profile default | profile default | see below |
-| `legacy` | explicit | `60-real;61-real;70-real;72-real;75-real;80-real;86-real` | `pascal` (`60/61`), `volta` (`70/72`), `turing` (`75`), `ampere` (`80/86`) | CUDA 12.9 only; cuBLAS 12 has sm_60/61/70/75/80/86 |
+| `legacy` | explicit | `60-real;61-real;70-real;72-real;75-real;80-real;86-real` | `pascal` (`60/61`), `volta` (`70/72`), `turing` (`75`), `ampere` (`80/86`) | CUDA 12.9 only; cuBLAS 12 has sm_60/61/70/75/80/86. Volta compiles and passes the host tests, but no kernel has run on a Volta card |
 | `modern` | explicit | `75-real;80-real;86-real` | `turing` (`75`), `ampere` (`80/86`) | CUDA 13 or newer; no Pascal/Volta |
 | `upstream` | explicit | upstream default `120`/`121` | none (host backend core only) | upstream Basalt single-CC donor/reference build; accepts CUDA >= 13.0.2 as upstream requires |
 
@@ -28,24 +27,24 @@ CUDA 12.x + glibc C23 math header conflict.
 
 ## Configure commands
 
-Legacy (CUDA 12.9, g++-13 local):
+From the checkout. Legacy (CUDA 12.9, g++-13):
 
 ```sh
-/usr/bin/cmake -S $HOME/tegel-wt/t1-build -B build-legacy -G Ninja \
+cmake -S . -B build-legacy -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=$HOME/opt/cuda-12.9/bin/nvcc \
-  -DCMAKE_C_COMPILER=$HOME/opt/gcc-13-local/bin/gcc-13 \
-  -DCMAKE_CXX_COMPILER=$HOME/opt/gcc-13-local/bin/g++-13 \
-  -DCMAKE_CUDA_HOST_COMPILER=$HOME/opt/gcc-13-local/bin/g++-13 \
+  -DCMAKE_C_COMPILER=gcc-13 \
+  -DCMAKE_CXX_COMPILER=g++-13 \
+  -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
   -DTEGEL_PROFILE=legacy \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 ```
 
-Modern (CUDA 13.0, system g++-15 or local g++-13):
+Modern (CUDA 13.0, g++ 13 to 15):
 
 ```sh
-/usr/bin/cmake -S $HOME/tegel-wt/t1-build -B build-modern -G Ninja \
+cmake -S . -B build-modern -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=$HOME/opt/cuda-13.0/bin/nvcc \
   -DTEGEL_PROFILE=modern \
@@ -121,6 +120,13 @@ Files added/changed by T1:
 - Tests: any top-level `tests/backend/*_test.cpp` becomes executable `backend_<stem>` and ctest
   `backend_<stem>` with label `cpu`, linked against `basalt_backend_common` + backend libs.
   (Arch GPU tests under `tests/backend/arch/**` are left to their owning task/CMake hook.)
+- GPU tests (label `gpu`) cover upstream's kernels too, and many of those need a newer card than the one they run on.
+  A test whose very first kernel launch finds no code for the card counts as skipped (77, `tests/common/missing_kernel.cpp`,
+  linked into every test program). A missing kernel after that, one an old-GPU build refuses, and any other nonzero exit
+  is a failure. A test that needs a newer card asks `card_below()` (`tests/common/card_below.hpp`) at its start, one that
+  needs it for a part asks before that part; a test on two cards asks for each.
+- A test of what the old cards run is registered with `basalt_gpu_test(MUST_RUN NAME ...)`: a missing kernel always fails
+  it. The engine's own programs never carry the check, so a test that drives them cannot be skipped for a kernel either.
 
 The T0 drafter capability/arm descriptors and KV ZHA opt-in contract (D0) are documented in
 [BACKEND-API.md](BACKEND-API.md).
@@ -142,18 +148,18 @@ Notes for T0/T2/T4/T6/T7:
 
 Full upstream Basalt kernels are not expected to compile for sm_60..86 yet; T1 validated the
 toolchain/CMake with host CPU targets, the host-only backend libs, the cublas bridge compile and
-a real CUDA fatbin probe. Both profiles succeed on this box:
+a real CUDA fatbin probe. Both profiles succeed:
 
 ```sh
 # legacy (CUDA 12.9 + g++-13)
-/usr/bin/cmake --build build-legacy -j 4 --target \
+cmake --build build-legacy -j 4 --target \
   basalt_backend_common basalt_backend_pascal basalt_backend_volta \
   basalt_backend_turing basalt_backend_ampere \
   platform_compiler_test kernels_header_tests spec_tests \
   cublas_library tegel_arch_probe
 
 # modern (CUDA 13 + system g++-15)
-/usr/bin/cmake --build build-modern -j 4 --target \
+cmake --build build-modern -j 4 --target \
   basalt_backend_common platform_compiler_test kernels_header_tests tegel_arch_probe
 ```
 
@@ -165,8 +171,8 @@ python3 tools/backend/check_arch_coverage.py --profile legacy \
   --cuobjdump $HOME/opt/cuda-12.9/bin/cuobjdump build-legacy/tegel_arch_probe
 python3 tools/backend/check_arch_coverage.py --profile modern \
   --cuobjdump $HOME/opt/cuda-13.0/bin/cuobjdump build-modern/tegel_arch_probe
-/usr/bin/cmake --build build-legacy --target tegel_probe_coverage
-/usr/bin/cmake --build build-legacy --target tegel_arch_coverage   # needs full basalt binary
+cmake --build build-legacy --target tegel_probe_coverage
+cmake --build build-legacy --target tegel_arch_coverage   # needs full basalt binary
 ```
 
 `check_arch_coverage.py` options: `--profile legacy|modern`, `--arches 60,61,...`, `--forbid
@@ -217,8 +223,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
 - **`src/kernels/cuda/dense_ops_rows.cuh`**: `gdn_gating_proj_kernel` has a cluster-free
   `GP_S = 1` path under `BASALT_TEGEL_OLDGPU` (no `__cluster_dims__` / `cg::this_cluster`);
   same K order and arithmetic, deterministic.
-- **Stubbed Blackwell/TMA/cluster prompt and model targets** (`src/oldgpu/stubs/`, selected in
-  CMake only for old-GPU profiles; original sources are kept unchanged for upstream builds):
+- **Stubbed Blackwell/TMA/cluster prompt and model targets** (`src/oldgpu/stubs/`, a model's own in `src/models/<model>/oldgpu/`,
+  selected in CMake only for old-GPU profiles; original sources are kept unchanged for upstream builds):
   - prompt GEMM targets: `prefill_fp8` (`prefill_fp8_stub.cu`), `prefill_q8`
     (`prefill_q8_stub.cu`), `prefill_fp4` (`prefill_fp4_stub.cu`), `prefill_mxfp8`
     (`prefill_mxfp8_stub.cu`), `prefill_i8` (`prefill_i8_stub.cu`), `fp8_tma`
@@ -229,11 +235,11 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
   - `kernels`: `gdn_window_stub.cu` (`dec_gdn_rec_supported` false; `dec_gdn_rec*` refuse),
     `gdn_prompt_stub.cu` (`gdn_prompt_supported` false; `gdn_work_bytes` exact; recurrence
     refuses). `gdn_commit.cu` remains the real implementation.
-  - `qwen4exp`: `qwen4exp_prompt_attn_stub.cu` (replaces `qsa_prompt_attn.cu`,
+  - `qwen4exp`: `prompt_attn_stub.cu` (replaces `qsa_prompt_attn.cu`,
     `qsa_dec_attn.cu`, `qsa_prompt_union.cu`; capability queries return false, launches refuse),
-    `qwen4exp_peer_tiles_stub.cu` (null tile kernels; `dec_moe_peer_tile_ok()` sees null and
-    returns false), `qwen4exp_hc_fp8_mix_stub.cu` (`hc_fp8_mix_has` false), and the fused
-    hyper-connection read (`qwen4exp_hc_fused_stub.cu` + `qwen4exp_hc_fused_a3b_stub.cu`;
+    `peer_tiles_stub.cu` (null tile kernels; `dec_moe_peer_tile_ok()` sees null and
+    returns false), `hc_fp8_mix_stub.cu` (`hc_fp8_mix_has` false), and the fused
+    hyper-connection read (`hc_fused_stub.cu` + `hc_fused_a3b_stub.cu`;
     `hc8_enabled`/`hc8_only`/`hc_fused_supported` false, `hc8_register` nullptr so model loading
     keeps BF16 matrices and callers take the `fused_gr` BF16 fallback). `hc8_gr.cu` and
     `mid_chain.cu` have small guarded old-GPU branches returning false/refusing;
@@ -241,7 +247,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
     `hc_read_f8` prompt forms so no FP8 MMA is emitted. `qwen4exp_kernel_stack.hpp` generation
     tolerates the host-only stub archives (`cmake/check_kernel_stack.cmake` skips archives with no
     kernels; still requires at least one kernel archive).
-  - `museglimmer`: `museglimmer_stq_mxfp8_stub.cu` (`prepare_device` no-op, MXFP8 calls throw),
+  - `kernels`: `moe_tile_stub.cu` (`tile_layout_ok` false; the tile launches refuse).
+  - `museglimmer`: `stq_mxfp8_stub.cu` (`prepare_device` no-op, MXFP8 calls throw),
     default prompt mode is `Fp16` under old-GPU (`stq_prompt.cu`) and `attn_prompt.cu` is a
     refusing stub (TMA/mbarrier).
   - `mistral5`: `sdsa.cu` old-GPU branch refuses (Blackwell FP8 block-scaled MMA); `ops.cu`

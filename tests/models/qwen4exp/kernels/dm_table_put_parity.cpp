@@ -14,6 +14,7 @@
 // burst; the kernels do not wait for it.
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -83,6 +84,7 @@ double us_since(std::chrono::steady_clock::time_point t) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 0, "the window's expert table")) return 77;
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {

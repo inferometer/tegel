@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -206,6 +207,7 @@ double graph_us(cudaStream_t s, F&& body) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(9, 0, "the int8 prompt product")) return 77;
     int n_out = 20096, seeds = 2;
     bool bench = false;
     std::vector<int> pos;

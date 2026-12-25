@@ -103,13 +103,15 @@ void pairs_sum() {
 using backend::QuantFormat;
 constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  QuantFormat::Q5_K,   QuantFormat::Q6_K,
                                   QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
-                                  QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0};
+                                  QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0,
+                                  QuantFormat::Q2_K,    QuantFormat::Q3_K,   QuantFormat::Q4_0,   QuantFormat::Q4_1,
+                                  QuantFormat::Q5_0,    QuantFormat::Q5_1};
 
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int bytes = backend::lowbit::block_bytes(f);
-    const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K;
-    const int at = f == QuantFormat::Q6_K ? 208 : 0;
+    const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K || f == QuantFormat::Q2_K || f == QuantFormat::Q4_1 || f == QuantFormat::Q5_1;
+    const int at = f == QuantFormat::Q6_K ? 208 : f == QuantFormat::Q3_K ? 108 : f == QuantFormat::Q2_K ? 80 : 0;
     for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
         for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
         for (int i = 0; i <= (two ? 1 : 0); ++i) {
@@ -181,7 +183,8 @@ void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n
     l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
     s.layers = {l};
     std::string err;
-    check(RowExperts(s, act, "test").make(1, 1, false, err) == nullptr && !err.empty(), std::string(what) + " refused: " + err);
+    const bool made = RowExperts(s, act, "test").make(1, 1, false, err) != nullptr;
+    check(!made && !err.empty(), std::string(what) + " refused: " + err);
 }
 
 }  // namespace

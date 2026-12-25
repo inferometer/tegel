@@ -16,6 +16,7 @@
 // hash of each case's H and output for comparing builds.  --bench: that routing timed, us a layer.  Exit 77 without a GPU.
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -576,6 +577,7 @@ void print_hash(const char* name, const Run& r) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (basalt::test::card_below(9, 0, "the prompt experts' TMA products")) return 77;
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     if (!fp4::tma_fits(N, FF)) {
         std::printf("FAIL: %d / %d do not take the TMA kernels\n", N, FF);

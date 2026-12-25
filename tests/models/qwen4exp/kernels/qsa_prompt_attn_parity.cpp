@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "nvfp4_oracle.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -425,6 +426,7 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (basalt::test::card_below(8, 9, "the tensor-core prompt attention")) return 77;
     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;

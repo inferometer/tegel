@@ -12,6 +12,7 @@
 //   - --bench: a chunk of 8192 tokens x 8 over 256 experts in two batches of 128, TOP/s.
 // Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -178,6 +179,7 @@ int bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP8 product")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

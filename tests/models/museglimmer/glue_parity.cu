@@ -4,6 +4,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -267,6 +268,7 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(9, 0, "the window products")) return 77;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU: skipped\n");

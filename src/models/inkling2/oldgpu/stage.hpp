@@ -117,6 +117,7 @@ private:
     std::vector<Slot> slots_;
     Matrix head_;
     const float *embed_norm_ = nullptr, *output_norm_ = nullptr, *output_mix_ = nullptr;
+    Dense::Room dense_room_;
     Dense dense_;
     std::unique_ptr<RowExperts> expert_model_;
     RoutedExperts experts_;

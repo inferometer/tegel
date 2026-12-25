@@ -28,6 +28,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
+    older_.clear();
     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
     dirty_.clear();
     used_[0] = used_[1] = 0;
@@ -135,9 +136,16 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
 
 void SuffixDrafter::push(Slot* s, size_t end) {
     if (s == nullptr) return;
-    for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-    s->pos[0] = (uint32_t) end;
-    if (s->n < WAYS) ++s->n;
+    if (s->latest) {
+        if (!s->older) {
+            older_.emplace_back();
+            s->older = (uint32_t) older_.size();
+        }
+        auto& prev = older_[s->older - 1].pos;
+        for (int w = WAYS - 2; w > 0; --w) prev[w] = prev[w - 1];
+        prev[0] = s->latest;
+    }
+    s->latest = (uint32_t) end;
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -170,8 +178,10 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     int best_len = 0;
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;                         // the current suffix itself
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
@@ -255,8 +265,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
@@ -288,6 +300,45 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
         return r.ec == std::errc{} && r.ptr == s.data() + s.size();
     };
+    // Some tokenizers split every decimal digit. Advance a fixed-width counter
+    // as one number so a carry can change a previously constant column.
+    auto digit = [&](int32_t token) {
+        const std::string_view s = bytes(token);
+        return s.size() == 1 && s[0] >= '0' && s[0] <= '9' ? s[0] - '0' : -1;
+    };
+    auto digit_run = [&](const int32_t* col, int stride, int k) {
+        if (digit(*col) < 0) return 0;
+        const int32_t* first = col;
+        const int32_t* last = col + 1;
+        while (first - 2 * stride > end - n && digit(first[-1]) >= 0) --first;
+        while (last < end && digit(*last) >= 0) ++last;
+        const int width = (int) (last - first);
+        if (width < 2 || width > 9 || last == end || first - 2 * stride == end - n) return 0;
+        int value[3] = {};
+        for (int row = 0; row < 3; ++row) {
+            const int32_t* r = first - row * stride;
+            if (digit(r[-1]) >= 0 || digit(r[width]) >= 0) return 0;
+            for (int i = 0; i < width; ++i) {
+                const int d = digit(r[i]);
+                if (d < 0 || (i == 0 && d == 0)) return 0;
+                value[row] = 10 * value[row] + d;
+            }
+        }
+        const int64_t step = value[0] - value[1];
+        if (step != value[1] - value[2]) return 0;
+        const int64_t next = value[0] + step * (1 + k / stride);
+        if (next < 0 || next > 999999999) return 0;
+        char digits[9];
+        const auto r = std::to_chars(digits, digits + sizeof digits, next);
+        if (r.ptr - digits != width) return 0;
+        const int count = std::min(cap - k, (int) (last - col));
+        for (int i = 0; i < count; ++i) {
+            const int32_t id = piece({digits + (col - first) + i, 1});
+            if (id < 0) return 0;
+            out[k + i] = id;
+        }
+        return count;
+    };
     for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
         int changes = 0;
         for (int i = 1; i <= stride; ++i) {
@@ -302,6 +353,11 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         for (; k < cap; ++k) {
             const int32_t* col = end - stride + k % stride;
             int32_t id = -1;
+            const int digits = digit_run(col, stride, k);
+            if (digits > 0) {
+                k += digits - 1;
+                continue;
+            }
             // Require two full repetitions of a cycle (three observations for a constant).
             for (int cycle = 1; cycle <= max_cycle; ++cycle) {
                 const int count = std::max(3, 2 * cycle);

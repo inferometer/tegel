@@ -5,6 +5,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
+#include "oldgpu/attend.hpp"
 #include "oldgpu/routing.hpp"
 
 #include <algorithm>
@@ -87,6 +88,7 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
     if (!take(d, bytes, name.c_str(), err)) return false;
     if (!good(cudaMemcpy(d, s_.file + t->offset, bytes, cudaMemcpyHostToDevice), name.c_str(), err)) return false;
     out.w = d;
+    dense_room_.need(out.type, out.n_in);
     if (basalt::oldgpu::find_top(s_.file + t->offset, out)) return true;
     return err = name + ": its scales span more than the FP16 products hold", false;
 }
@@ -114,6 +116,7 @@ bool Stage::projections(const std::string& b, Layer& w, std::string& err) {
     }
     uint8_t* d = nullptr;
     if (!take(d, bytes, (b + "attn").c_str(), err)) return false;
+    dense_room_.need(first->type, static_cast<int>(E));
     for (const Part& p : parts) {
         const TensorRef* t = s_.pack->find(b + p.name + ".weight");
         Matrix& m = *p.m;
@@ -205,12 +208,12 @@ bool Stage::buffers(std::string& err) {
         !take(p.v, P * kv, what, err) || !take(p.k_taps, P * taps, what, err) || !take(p.v_taps, P * taps, what, err) || !take(o.q, 2 * (qd + kv + taps) + heads * (g_.rel + 1), what, err))
         return false;
     o.gate = o.q + qd, o.rel = o.gate + qd, o.sink = o.rel + heads * g_.rel, o.k = o.sink + heads, o.k_taps = o.k + kv;
-    const int widest = static_cast<int>(std::max(E, qd));
+    dense_room_.rows = s_.chunk;
     return take(ffn_in_, R * E, what, err) && take(ffn_out_, R * E, what, err) && take(logit_, R * g_.n_expert, what, err) && take(weights_, R * k, what, err) &&
            take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
            take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
            take(attend_work_, attend_work_floats(kAttendRows, g_.n_head), what, err) && take(logits_, static_cast<size_t>(g_.n_vocab), what, err) &&
-           dense_.open(s_.chunk, widest, true, err) && take_host(emb_h_, R * E, err) && take_host(x_h_, H * E, err) &&
+           dense_.open(dense_room_, err) && take_host(emb_h_, R * E, err) && take_host(x_h_, H * E, err) &&
            take_host(pairs_h_, H * k * E, err) && take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) && take_host(ids_h_, R * k, err) &&
            take_host(off_h_, R * k, err);
 }
@@ -246,7 +249,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     g_ = s.pack->geo;
     const auto cores = [](int device) {
         const core::OnDevice there(device);
-        return has_cores();
+        return basalt::oldgpu::attention::has_cores();
     };
     chunk_way_ = cores(s.device) && (s.helper < 0 || cores(s.helper)) ? Way::Cores : Way::Chunk;
     const core::OnDevice on(s.device);
