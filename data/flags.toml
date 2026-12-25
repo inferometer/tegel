@@ -427,8 +427,8 @@ diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other 
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
-diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
-diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
+diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next", "mistral5"]}
+diag-teacher.doc = {binary = "CLI", text = "With `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp"]}
 diag-tensor-link.doc = {binary = "CLI, serve", default = "p2p when the cards have peer access both ways, else host", text = "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."}
 diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
@@ -454,7 +454,7 @@ prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions;
 spec-corrupt.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
 spec-corrupt.help = "replace every Nth draft with a wrong token, to test rejection"
 spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
-spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next"]}
+spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next", "mistral5"]}
 spec-oracle.help = "with --spec N on a pack without a drafter: draft from the expected continuation\nin FILE (the verify exactness test)"
 spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
 version.flag = {command = true}
