@@ -303,6 +303,10 @@ bool format(Rig& rig, ggml_type t, bool list) {
         }
         const int many = std::max(rig.sms, FEW);
         const Weights w(t, W, std::max(many, GROUP), rng);
+#if defined(BASALT_TEGEL_OLDGPU)
+        // the 16-bit tiles first: some need less shared memory than the 8-bit ones, whose limit must not follow theirs
+        if (t != GGML_TYPE_Q2_K) mmq::load((int) t, W, false, true);
+#endif
         mmq::load((int) t, W, true);
         rig.quantize(t);
         for (int opt = 8; opt <= 128; opt += 8) {
@@ -328,7 +332,6 @@ bool format(Rig& rig, ggml_type t, bool list) {
         }
 #if defined(BASALT_TEGEL_OLDGPU)
         if (t == GGML_TYPE_Q2_K) continue;   // its activations have no 16-bit codes
-        mmq::load((int) t, W, false, true);
         rig.wide = true;
         rig.quantize(t);
         for (int opt = 8; opt <= 128; opt += 8) rig.launch(w, {opt, 0, 1, opt - 1, 2}, opt, "with 16-bit codes", list, second);
