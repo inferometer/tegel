@@ -51,8 +51,17 @@ static ShortList likeliest(const std::vector<float>& l, int n) {
     return s;
 }
 
+/// The same from two cards, the first of which has the tokens up to `cut`: each lists the n likeliest of its share.
+static ShortList likeliest(const std::vector<float>& l, int n, size_t cut) {
+    if (cut == 0) return likeliest(l, n);
+    ShortList all = likeliest({l.begin(), l.begin() + (std::ptrdiff_t) cut}, n), next = likeliest({l.begin() + (std::ptrdiff_t) cut, l.end()}, n);
+    for (int32_t& v : next.ids) v += (int32_t) cut;
+    basalt::model::join_share(all, next);
+    return all;
+}
+
 /// Every setting picks from the likeliest tokens what it picks from the whole rows, or says that it needs those.
-static void short_lists(const std::vector<std::vector<float>>& rows, int draws) {
+static void short_lists(const std::vector<std::vector<float>>& rows, int draws, double first_share) {
     std::mt19937_64 rng(5);
     for (const int top_k : {0, 40, 200, 300})
         for (const float top_p : {1.0f, 0.95f})
@@ -74,7 +83,8 @@ static void short_lists(const std::vector<std::vector<float>>& rows, int draws) 
                                 p.penalty_last_n = 60, p.penalty_repeat = 1.1f, p.penalty_freq = 0.2f, p.penalty_present = 0.5f;
                             }
                             const int n = basalt::model::short_list_len(p, d, n_vocab);
-                            const ShortList list = n > 0 ? likeliest(l, n) : ShortList{};
+                            const ShortList list = n > 0 ? likeliest(l, n, (size_t) (first_share * n_vocab)) : ShortList{};
+                            if (n > 0 && (int) list.ids.size() < n) check(false, "a list has the tokens asked for");
                             for (int i = 0; i < draws; ++i, ++all) {
                                 p.counter = (uint64_t) i;
                                 int32_t part = -1;
@@ -161,7 +171,16 @@ int main() {
     SamplerParams x;
     x.xtc_prob = 0.5f;
     check(draw(l, x) == -1, "an unsupported option is refused");
-    short_lists(made_rows(), 4);
+    for (const double first_share : {0.0, 1.0 / 16, 0.5}) short_lists(made_rows(), 4, first_share);
+    p = {};
+    p.top_k = 0, p.top_p = 1.0f, p.min_p = 0.005f, p.temperature = 0.001f;
+    p.penalty_last_n = 2, p.penalty_present = 3.0f;
+    const int32_t both[2] = {0, 1};
+    d = {};
+    d.history = both, d.history_len = 2;
+    int32_t token = 0;
+    std::string err;
+    check(basalt::model::sample_short({{0, 1}, {5.0f, 4.0f}}, p, d, token, err) && token == -1, "penalties under all of a list leave the row to decide");
     p = {};
     p.top_k = 0, p.top_p = 1.0f, p.min_p = 0.005f;
     d = {};

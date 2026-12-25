@@ -21,12 +21,45 @@ constexpr int kLongSpan = 1024;  ///< the same with one lane to a thread, which 
 
 #define ROW_FN __device__ __forceinline__
 
+/// Before sm_70 the read-only load is the faster one for packed weights and what many rows share.  Only for memory that the
+/// launch does not write.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+template <typename T> ROW_FN T cached(const T* p) { return __ldg(p); }
+#else
+template <typename T> ROW_FN T cached(const T* p) { return *p; }
+#endif
 ROW_FN uint32_t u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }   ///< a word on a 2-byte boundary
-ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
+ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const unsigned int*>(p); }
+ROW_FN uint32_t u32_cached(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
 ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
+
+// A conversion from integer to float takes four times as long as a sum or a byte_perm.  So codes become floats by their
+// place under the exponent of 1, and the step to the weight is an FMA of exact terms with the one rounding of
+// lowbit_decode.hpp's.
+/// 1 + (b & 127) / 128 for byte i of w, b, whose top bit is set.
+ROW_FN float unit(uint32_t w, int i) { return __uint_as_float(__byte_perm(w, 0x3Fu, 0x4055u | (static_cast<uint32_t>(i) << 8))); }
+/// 1 + b / 2^15 for byte i of w.
+ROW_FN float unit8(uint32_t w, int i) { return __uint_as_float(__byte_perm(w, 0x3F80u, 0x5406u | (static_cast<uint32_t>(i) << 4))); }
+/// v[i] = s * (code i - Zero) for the codes of `Bits` bits in the upper bits of w's bytes, below a set top bit; s times
+/// 2^Bits + Zero is exact.
+template <int Bits, int Zero>
+ROW_FN void centred(uint32_t w, float s, float (&v)[4]) {
+    const float a = s * static_cast<float>(1 << Bits), b = s * -static_cast<float>((1 << Bits) + Zero);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = fmaf(a, unit(w, i), b);
+}
+/// v[i] = s * code i + m, rounded once, for codes as centred takes them.
+template <int Bits>
+ROW_FN void above(uint32_t w, float s, float m, float (&v)[4]) {
+    const float a = s * static_cast<float>(1 << Bits);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = fmaf(a, unit(w, i) - 1.0f, m);
+}
+/// w rotated left; a rotation to the right by r is one to the left by 32 - r.
+ROW_FN uint32_t turned(uint32_t w, int left) { return __funnelshift_lc(w, w, static_cast<uint32_t>(left) & 31u); }
 /// v as the CPU holds it: `Round`, the nearest BF16 value, ties to even.
 template <bool Round>
 ROW_FN float stored(float v) {
@@ -38,23 +71,14 @@ ROW_FN float stored(float v) {
     }
 }
 
-/// Before sm_70 a read takes the memory unit once per row of the warp, whatever its size, so there the formats that need
-/// many small reads take whole aligned words, a different one on each thread, and pass them on by shuffles.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-constexpr bool kWholeWords = true;
-#else
-constexpr bool kWholeWords = false;
-#endif
-/// There the read-only load is also the faster one for packed weights and what many rows share.  Only for memory that the
-/// launch does not write.
-template <typename T>
-ROW_FN T cached(const T* p) {
-    if constexpr (kWholeWords) return __ldg(p);
-    else return *p;
-}
-ROW_FN uint32_t u32_cached(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
+// A read takes the memory unit as long for one word a thread as for four, and longer the more rows the warp reads, so a
+// span is read in few whole aligned words, a different one on each thread, and passed on by shuffles.  Every thread of
+// the warp takes part.  Such a Span has its `read` in two parts, so that a caller can have several loads under way before
+// the first shuffle waits for one: `load`, then `share`.
 /// v of thread `from` of the caller's row.
 ROW_FN uint32_t of_thread(uint32_t v, int from) { return __shfl_sync(0xFFFFFFFFu, v, (threadIdx.x & 24) + from); }
+/// v of the thread whose number differs in the bits `x`.
+ROW_FN uint32_t across(uint32_t v, int x) { return __shfl_xor_sync(0xFFFFFFFFu, v, x); }
 
 template <QuantFormat F> constexpr int kBlockElems = backend::lowbit::block_elems(F);
 
@@ -98,62 +122,70 @@ template <int G, bool Round>
 struct Span<QuantFormat::Q8_0, G, Round> {
     static constexpr int kBytes = 34 * G;
     uint32_t d[G], q[G];
-    ROW_FN void read(const uint8_t* p, int t) {
-        if constexpr (kWholeWords && G == 8) {
-            // Two blocks are 17 words: a scale, 32 codes and a scale over words 0 to 8, 32 codes in words 9 to 16.  The odd
-            // rows of a matrix with an odd number of blocks a row begin half a word late, and there the codes that
-            // straddled words are whole and the others straddle.
-            const bool late = (reinterpret_cast<uintptr_t>(p) & 2) != 0;
+    bool late;
+    ROW_FN void load(const uint8_t* p, int t) requires (G == 8) {
+        // Two blocks are 17 words: a scale, 32 codes and a scale over words 0 to 8, 32 codes in words 9 to 16.  The odd
+        // rows of a matrix with an odd number of blocks a row begin half a word late, and there the codes that
+        // straddled words are whole and the others straddle.
+        late = (reinterpret_cast<uintptr_t>(p) & 2) != 0;
 #pragma unroll
-            for (int g = 0; g < G; g += 2) {
-                const uint8_t* b = p + 34 * g - (late ? 2 : 0);
-                const uint32_t one = u32_cached(b + 4 * t + (late ? 4 : 0)), two = u32_cached(b + 36 + 4 * t);
-                const uint32_t edge = u32_cached(b + (!late ? 32 : t == 0 ? 0 : 68));
-                const uint32_t split = late ? two : one, whole = late ? one : two, after = of_thread(split, (t + 1) & 7);
-                const uint32_t joined = __funnelshift_rc(split, t == 7 ? edge : after, 16), low = of_thread(split, 0) & 0xffffu;
-                const uint32_t high = of_thread(edge, 0) >> 16;
-                q[g] = late ? whole : joined, q[g + 1] = late ? joined : whole;
-                d[g] = late ? high : low, d[g + 1] = late ? low : high;
-            }
+        for (int g = 0; g < G; g += 2) {
+            const uint8_t* b = p + 34 * g - (late ? 2 : 0);
+            q[g] = u32_cached(b + 4 * t + (late ? 4 : 0)), q[g + 1] = u32_cached(b + 36 + 4 * t), d[g] = u32_cached(b + (!late ? 32 : t == 0 ? 0 : 68));
+        }
+    }
+    ROW_FN void share(int t) requires (G == 8) {
+#pragma unroll
+        for (int g = 0; g < G; g += 2) {
+            const uint32_t one = q[g], two = q[g + 1], edge = d[g];
+            const uint32_t split = late ? two : one, whole = late ? one : two, after = of_thread(split, (t + 1) & 7);
+            const uint32_t joined = __funnelshift_rc(split, t == 7 ? edge : after, 16), low = of_thread(split, 0) & 0xffffu;
+            const uint32_t high = of_thread(edge, 0) >> 16;
+            q[g] = late ? whole : joined, q[g + 1] = late ? joined : whole;
+            d[g] = late ? high : low, d[g + 1] = late ? low : high;
+        }
+    }
+    ROW_FN void read(const uint8_t* p, int t) {
+        if constexpr (G == 8) {
+            load(p, t), share(t);
         } else {
 #pragma unroll
             for (int g = 0; g < G; ++g) d[g] = u16(p + 34 * g), q[g] = u32_2(p + 34 * g + 2 + 4 * t);
         }
     }
     ROW_FN void at(int g, float (&v)[4]) const {
-        const float s = half(d[g]);
+        const float s = half(d[g]), a = 32768.0f * s, b = -(32768.0f + 128.0f) * s;
+        const uint32_t c = q[g] ^ 0x80808080u;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = stored<Round>(s * byte_s(q[g], i));
+        for (int i = 0; i < 4; ++i) v[i] = stored<Round>(fmaf(a, unit8(c, i), b));
     }
 };
 
-/// Q4_K, and Q5_K with its plane of fifth bits.
+/// Q4_K, and Q5_K with its plane of fifth bits: FP16 steps of the scales and minimums, their six bits, the codes.
 template <bool Five>
 struct SpanK {
     static constexpr int kBytes = Five ? 176 : 144;
     uint4 head;
-    uint32_t c[4], high;
+    uint32_t c[4], fifth;
     ROW_FN void read(const uint8_t* p, int t) {
         head = *reinterpret_cast<const uint4*>(p);
-        high = Five ? u32(p + 16 + 4 * t) : 0u;
+        fifth = Five ? u32(p + 16 + 4 * t) : 0u;
 #pragma unroll
         for (int i = 0; i < 4; ++i) c[i] = u32(p + (Five ? 48 : 16) + 32 * i + 4 * t);
     }
+    /// The scales or minimums of groups 0 to 3, or 4 to 7, each to bits 1 to 6 of its byte.
+    ROW_FN static uint32_t six(uint32_t first, uint32_t nibbles, bool last) {
+        return (last ? (nibbles & 0x1e1e1e1eu) | ((first >> 1) & 0x60606060u) : (first << 1) & 0x7e7e7e7eu) | 0x80808080u;
+    }
     ROW_FN void at(int g, float (&v)[4]) const {
-        const float d = half(head.x), m = half(head.x >> 16);
-        const int s4 = 8 * (g & 3);
-        uint32_t sc, mn;
-        if (g < 4) {
-            sc = (head.y >> s4) & 63u, mn = (head.z >> s4) & 63u;
-        } else {
-            sc = ((head.w >> s4) & 15u) | (((head.y >> (s4 + 6)) & 3u) << 4);
-            mn = ((head.w >> (s4 + 4)) & 15u) | (((head.z >> (s4 + 6)) & 3u) << 4);
-        }
-        const float scale = d * static_cast<float>(sc), minv = m * static_cast<float>(mn);
-        uint32_t q = (c[g >> 1] >> (4 * (g & 1))) & 0x0f0f0f0fu;
-        if constexpr (Five) q |= g < 4 ? (high << (4 - g)) & 0x10101010u : (high >> (g - 4)) & 0x10101010u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = fmaf(scale, byte_u(q, i), -minv);
+        const float d = 64.0f * half(head.x), m = 64.0f * half(head.x >> 16);
+        const bool last = g >= 4;
+        const float s = fmaf(d, unit(six(head.y, head.w << 1, last), g & 3), -d), low = fmaf(-m, unit(six(head.z, head.w >> 3, last), g & 3), m);
+        const uint32_t w = c[g >> 1];
+        if constexpr (Five)
+            above<5>(((g & 1 ? w >> 2 : w << 2) & 0x3c3c3c3cu) | (turned(fifth, 6 - g) & 0x40404040u) | 0x80808080u, s, low, v);
+        else
+            above<4>(((g & 1 ? w >> 1 : w << 3) & 0x78787878u) | 0x80808080u, s, low, v);
     }
 };
 template <> struct Span<QuantFormat::Q4_K, 8> : SpanK<false> {};
@@ -163,49 +195,46 @@ template <bool Round>
 struct Span<QuantFormat::Q6_K, 8, Round> {
     static constexpr int kBytes = 210;
     uint32_t low[4], top[2], sc[4], d;
+    uint32_t shift;
     int side;
-    ROW_FN void read(const uint8_t* p, int t) {
-        side = (t >> 2) * 8;
-        if constexpr (kWholeWords) {
-            const uint8_t* b = p - (reinterpret_cast<uintptr_t>(p) & 2);
-            const uint32_t shift = 8 * static_cast<uint32_t>(p - b);
-            uint32_t w[7], tail[5];   // the 32-byte planes, then the scales' five words
+    ROW_FN void load(const uint8_t* p, int t) {   // the 32-byte planes, then the scales' five words
+        const uint8_t* b = p - (reinterpret_cast<uintptr_t>(p) & 2);
+        side = (t >> 2) * 8, shift = 8 * static_cast<uint32_t>(p - b);
 #pragma unroll
-            for (int i = 0; i < 6; ++i) w[i] = u32_cached(b + 32 * i + 4 * t);
-            w[6] = u32_cached(b + 192 + 4 * min(t, 4));
-#pragma unroll
-            for (int i = 0; i < 6; ++i) {
-                const uint32_t after = of_thread(t == 0 ? w[i + 1] : w[i], (t + 1) & 7);
-                (i < 4 ? low[i] : top[i - 4]) = __funnelshift_rc(w[i], after, shift);
-            }
-#pragma unroll
-            for (int i = 0; i < 5; ++i) tail[i] = of_thread(w[6], i);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) sc[i] = __funnelshift_rc(tail[i], tail[i + 1], shift);
-            d = tail[4] >> shift;
-        } else {
-            d = u16(p + 208);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) low[i] = u32_2(p + 32 * i + 4 * t), sc[i] = u32_2(p + 192 + 4 * i);
-#pragma unroll
-            for (int i = 0; i < 2; ++i) top[i] = u32_2(p + 128 + 32 * i + 4 * t);
-        }
+        for (int i = 0; i < 4; ++i) low[i] = u32_cached(b + 32 * i + 4 * t);
+        top[0] = u32_cached(b + 128 + 4 * t), top[1] = u32_cached(b + 160 + 4 * t), d = u32_cached(b + 192 + 4 * min(t, 4));
     }
+    ROW_FN void share(int t) {
+        uint32_t w[7] = {low[0], low[1], low[2], low[3], top[0], top[1], d}, tail[5];
+#pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const uint32_t after = of_thread(t == 0 ? w[i + 1] : w[i], (t + 1) & 7);
+            (i < 4 ? low[i] : top[i - 4]) = __funnelshift_rc(w[i], after, shift);
+        }
+#pragma unroll
+        for (int i = 0; i < 5; ++i) tail[i] = of_thread(w[6], i);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sc[i] = __funnelshift_rc(tail[i], tail[i + 1], shift);
+        d = tail[4] >> shift;
+    }
+    ROW_FN void read(const uint8_t* p, int t) { load(p, t), share(t); }
     ROW_FN void at(int g, float (&v)[4]) const {
         const int h = g >> 2, i = g & 3;
-        const uint32_t q = ((low[2 * h + (i & 1)] >> (i < 2 ? 0 : 4)) & 0x0f0f0f0fu) | (((top[h] >> (2 * i)) & 0x03030303u) << 4);
+        const uint32_t w = low[2 * h + (i & 1)];
+        const uint32_t q = ((i < 2 ? w << 1 : w >> 3) & 0x1e1e1e1eu) | (turned(top[h], 5 - 2 * i) & 0x60606060u) | 0x80808080u;
         const float s = half(d) * static_cast<float>(static_cast<int8_t>(sc[g >> 1] >> (16 * (g & 1) + side)));
+        centred<6, 32>(q, s, v);
 #pragma unroll
-        for (int k = 0; k < 4; ++k) v[k] = stored<Round>(s * (byte_u(q, k) - 32.0f));
+        for (int k = 0; k < 4; ++k) v[k] = stored<Round>(v[k]);
     }
 };
 
-/// The four signed levels of four 4-bit codes, one code a byte.
+/// The levels of four 4-bit codes, one code a byte, each plus 128.
 ROW_FN uint32_t iq4_levels(uint32_t c) {
     uint32_t sel = (c | (c >> 4)) & 0x00ff00ffu;
     sel = (sel | (sel >> 8)) & 0x7777u;
     const uint32_t up = ((c >> 3) & 0x01010101u) * 255u;
-    return (__byte_perm(0xBFAD9881u, 0xF6EADDCFu, sel) & ~up) | (__byte_perm(0x26190D01u, 0x71594535u, sel) & up);
+    return (__byte_perm(0x3F2D1801u, 0x766A5D4Fu, sel) & ~up) | (__byte_perm(0xA6998D81u, 0xF1D9C5B5u, sel) & up);
 }
 
 template <>
@@ -214,62 +243,135 @@ struct Span<QuantFormat::IQ4_XS, 8> {
     uint2 head;
     uint32_t c[8];
     int shift;
-    ROW_FN void read(const uint8_t* p, int t) {
+    ROW_FN void load(const uint8_t* p, int t) {
         head = *reinterpret_cast<const uint2*>(p);
         shift = t < 4 ? 0 : 4;
-        if constexpr (kWholeWords) {
 #pragma unroll
-            for (int g = 0; g < 8; g += 2) {
-                const uint32_t mine = u32(p + 8 + 16 * g + 4 * t), other = of_thread(mine, t ^ 4);
-                c[g] = t < 4 ? mine : other, c[g + 1] = t < 4 ? other : mine;
-            }
-        } else {
+        for (int g = 0; g < 8; g += 2) c[g] = u32(p + 8 + 16 * g + 4 * t);
+    }
+    ROW_FN void share(int t) {
 #pragma unroll
-            for (int g = 0; g < 8; ++g) c[g] = u32(p + 8 + 16 * g + 4 * (t & 3));
+        for (int g = 0; g < 8; g += 2) {
+            const uint32_t mine = c[g], other = across(mine, 4);
+            c[g] = t < 4 ? mine : other, c[g + 1] = t < 4 ? other : mine;
         }
     }
+    ROW_FN void read(const uint8_t* p, int t) { load(p, t), share(t); }
     ROW_FN void at(int g, float (&v)[4]) const {
         const int ls = static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32;
-        const float s = half(head.x) * static_cast<float>(ls);
+        const float a = 32768.0f * half(head.x) * static_cast<float>(ls);
         const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = s * byte_s(q, i);
+        for (int i = 0; i < 4; ++i) v[i] = a * (unit8(q, i) - (1.0f + 128.0f / 32768.0f));   // both sides of the product exact
     }
 };
 
+/// The 16 bytes of codes at `At` in each of eight blocks of `Bytes` bytes, 4 k + 2 of them.  After `share` c[g] is word
+/// t & 3 of block g's, which thread t ^ 4 wants too.
+template <int Bytes, int At>
+struct SplitCodes {
+    uint32_t c[8];
+    bool late;   ///< of two blocks one has its codes in whole words, the other half a word past them: which one depends on p
+    ROW_FN void load(const uint8_t* p, int t) {
+        const bool second = t >= 4;
+        late = (reinterpret_cast<uintptr_t>(p) & 2) != 0;
+        const uint8_t* const w = p + At + 4 * (t & 3);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[2 * j] = u32(w + Bytes * (2 * j + late) - 2 + 4 * second);
+        c[1] = u32(w + Bytes * (2 * second + !late)), c[5] = u32(w + Bytes * (4 + 2 * second + !late));
+    }
+    ROW_FN void share(int t) {
+        const bool second = t >= 4;
+        uint32_t split[4], whole[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t mine = c[2 * j], other = across(mine, 4);
+            split[j] = __funnelshift_rc(second ? other : mine, second ? mine : other, 16);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const uint32_t mine = c[2 * j + 1], other = across(mine, 4);
+            whole[j] = second ? other : mine, whole[j + 1] = second ? mine : other;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[2 * j] = late ? whole[j] : split[j], c[2 * j + 1] = late ? split[j] : whole[j];
+    }
+};
+/// The halves h of eight threads, two a word.
+ROW_FN void share_halves(uint32_t h, int t, uint32_t (&d)[4]) {
+    const uint32_t other = across(h, 1), two = t & 1 ? other | (h << 16) : h | (other << 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] = of_thread(two, 2 * i);
+}
+
+/// Blocks of an FP16 step and 16 bytes of codes: eight, or one.
 template <int G>
-struct Span<QuantFormat::IQ4_NL, G> {
-    static constexpr int kBytes = 18 * G;
-    uint32_t d[G], c[G];
-    int shift;
-    ROW_FN void read(const uint8_t* p, int t) {
-        shift = t < 4 ? 0 : 4;
-#pragma unroll
-        for (int g = 0; g < G; ++g) d[g] = u16(p + 18 * g), c[g] = u32_2(p + 18 * g + 2 + 4 * (t & 3));
-    }
-    ROW_FN void at(int g, float (&v)[4]) const {
-        const float s = half(d[g]);
-        const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = s * byte_s(q, i);
-    }
+struct Blocks18;
+template <>
+struct Blocks18<8> {
+    static constexpr int kBytes = 144;
+    SplitCodes<18, 2> codes;
+    uint32_t d[4];
+    ROW_FN void load(const uint8_t* p, int t) { codes.load(p, t), d[0] = u16(p + 18 * t); }
+    ROW_FN void share(int t) { codes.share(t), share_halves(d[0], t, d); }
+    ROW_FN void read(const uint8_t* p, int t) { load(p, t), share(t); }
+    ROW_FN uint32_t word(int g) const { return codes.c[g]; }
+    ROW_FN float step(int g) const { return half(d[g >> 1] >> (16 * (g & 1))); }
+};
+template <>
+struct Blocks18<1> {
+    static constexpr int kBytes = 18;
+    uint32_t d, c;
+    ROW_FN void read(const uint8_t* p, int t) { d = u16(p), c = u32_2(p + 2 + 4 * (t & 3)); }
+    ROW_FN uint32_t word(int) const { return c; }
+    ROW_FN float step(int) const { return half(d); }
 };
 
 template <int G>
-struct Span<QuantFormat::Q2_0, G> {
-    static constexpr int kBytes = 9 * G;
-    uint32_t d[G / 2], c[G];
-    ROW_FN void read(const uint8_t* p, int t) {
-#pragma unroll
-        for (int i = 0; i < G / 2; ++i) d[i] = u16(p + 18 * i);
-#pragma unroll
-        for (int g = 0; g < G; ++g) c[g] = p[18 * (g >> 1) + 2 + 8 * (g & 1) + t];
-    }
+struct Span<QuantFormat::IQ4_NL, G> : Blocks18<G> {
     ROW_FN void at(int g, float (&v)[4]) const {
-        const float s = half(d[g >> 1]);
+        const float s = this->step(g), a = 32768.0f * s, b = -(32768.0f + 128.0f) * s;
+        const uint32_t q = iq4_levels((this->word(g) >> (threadIdx.x & 4)) & 0x0f0f0f0fu);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = static_cast<float>(static_cast<int>((c[g] >> (2 * i)) & 3u) - 1) * s;
+        for (int i = 0; i < 4; ++i) v[i] = fmaf(a, unit8(q, i), b);
     }
+};
+
+/// Blocks of an FP16 step and 64 codes of two bits, eight groups or two: thread t takes byte t of either half.
+struct SpanQ2_0 {
+    ROW_FN static void values(uint32_t byte, float s, float (&v)[4]) {
+        const uint32_t codes = (byte & 0x33u) * 0x00020020u | (byte & 0xccu) * 0x00800800u;   // code i to bits 5 and 6 of byte i
+        centred<2, 1>((codes & 0x60606060u) | 0x80808080u, s, v);
+    }
+};
+template <>
+struct Span<QuantFormat::Q2_0, 8> : SpanQ2_0 {
+    static constexpr int kBytes = 72;
+    uint32_t c[2], d[2];   ///< c[h]: the byte of half h of each block
+    ROW_FN void load(const uint8_t* p, int t) {   // threads that take bytes of the same word read it for one block each
+        const uint8_t* b = p + 18 * (t & 3);
+        c[0] = u32_2(b + 2 + 4 * (t >> 2)), c[1] = u32_2(b + 10 + 4 * (t >> 2)), d[0] = u16(b);
+    }
+    ROW_FN void share(int t) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {   // the 4 x 4 bytes turned
+            uint32_t w = c[h], o = across(w, 2);
+            w = t & 2 ? (w & 0xffff0000u) | (o >> 16) : (w & 0xffffu) | (o << 16);
+            o = across(w, 1);
+            c[h] = t & 1 ? (w & 0xff00ff00u) | ((o >> 8) & 0x00ff00ffu) : (w & 0x00ff00ffu) | ((o & 0x00ff00ffu) << 8);
+        }
+        const uint32_t other = across(d[0], 1), two = t & 1 ? other | (d[0] << 16) : d[0] | (other << 16);
+        d[0] = of_thread(two, 0), d[1] = of_thread(two, 2);
+    }
+    ROW_FN void read(const uint8_t* p, int t) { load(p, t), share(t); }
+    ROW_FN void at(int g, float (&v)[4]) const { values(c[g & 1] >> (8 * (g >> 1)), half(d[g >> 2] >> (16 * ((g >> 1) & 1))), v); }
+};
+template <>
+struct Span<QuantFormat::Q2_0, 2> : SpanQ2_0 {
+    static constexpr int kBytes = 18;
+    uint32_t c[2], d;
+    ROW_FN void read(const uint8_t* p, int t) { d = u16(p), c[0] = p[2 + t], c[1] = p[10 + t]; }
+    ROW_FN void at(int g, float (&v)[4]) const { values(c[g], half(d), v); }
 };
 
 /// What the grid formats share: thread t is half t & 1 of 8-element group t >> 1 in every sub-block.  The sign flip and

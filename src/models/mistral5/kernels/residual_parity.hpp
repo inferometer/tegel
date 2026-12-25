@@ -10,7 +10,8 @@
 
 namespace basalt::models::mistral5::kernel_test {
 
-inline void test_residual(void (*expect)(bool, const char*)) {
+// fp8: the card has the FP8 products; decode: it has the shared decode kernels some results are compared with
+inline void test_residual(void (*expect)(bool, const char*), bool fp8, bool decode) {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
     auto st = seeded_uniform((size_t) R * kStreams * W, -2, 2, 1), lg = seeded_uniform(kStreams, -2, 2, 2), w = seeded_uniform(W, 0.5f, 1.5f, 3);
@@ -58,10 +59,12 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     report_error("step read 0", a0, ref0);
     report_error("step read 1", a1, ref1);
     expect(rel_err(a0, ref0, 1e-2) < 1e-4 && rel_err(a1, ref1, 1e-2) < 1e-4, "stream_step reads");
-    basalt::kernels::native_quantize_q8_1(d_out2, d_qref, W, R, qs);
-    cudaStreamSynchronize(qs);
     const auto codes = host(d_q, qb);
-    expect(codes == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    if (decode) {
+        basalt::kernels::native_quantize_q8_1(d_out2, d_qref, W, R, qs);
+        cudaStreamSynchronize(qs);
+        expect(codes == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    }
     // Frozen on the general cluster kernel at 3072 columns.
     expect(fnv1a64(st_got.data(), st_got.size() * sizeof(float)) == 0x58ff585fd217c5fdull &&
                fnv1a64(a0.data(), a0.size() * sizeof(float)) == 0x12e4cf128c3f5b52ull &&
@@ -102,6 +105,7 @@ inline void test_residual(void (*expect)(bool, const char*)) {
         expect(host(sa, sb.size()) == host(sc, sb.size()) && host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
                    host(oa2, (size_t) RB * WB) == host(ob2, (size_t) RB * WB) && host(qa, qn) == host(qb2, qn),
                "stream_step: a chunk's rows (a block a row) are bitwise the cluster kernel's");
+        if (fp8) {   // the direct MXFP8 reads
         namespace mx = basalt::prefill::mxfp8;
         const size_t mb = mx::act_bytes(RB, WB);
         expect(mb <= qn, "room for MXFP8 planes");
@@ -134,6 +138,7 @@ inline void test_residual(void (*expect)(bool, const char*)) {
             }
         }
         cudaFree(bf);
+        }
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);
@@ -143,6 +148,7 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     const auto z = seeded_uniform(R * W, -1, 1, 54);
     float* dz = dev(z);
     for (bool third : {false, true}) {
+        if (!decode) break;
         auto sum = up;
         for (size_t i = 0; i < sum.size(); ++i) {
             sum[i] += up2[i];
@@ -170,11 +176,11 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     float* d_y2 = zeros<float>(x.size());
     uint8_t *d_rq = zeros<uint8_t>(x.size() / 32 * 36), *d_rqr = zeros<uint8_t>(x.size() / 32 * 36);
     relu2_q8_1(d_x, d_y2, d_rq, (int64_t) x.size(), 16.f, nullptr);
-    basalt::kernels::native_quantize_q8_1(d_y, d_rqr, (int) x.size(), 1, qs);
+    if (decode) basalt::kernels::native_quantize_q8_1(d_y, d_rqr, (int) x.size(), 1, qs);
     cudaStreamSynchronize(qs);
     cudaStreamDestroy(qs);
     expect(host(d_y2, x.size()) == host(d_y, x.size()), "relu2_q8_1: relu2's bits");
-    expect(host(d_rq, x.size() / 32 * 36) == host(d_rqr, x.size() / 32 * 36), "relu2_q8_1: native_quantize_q8_1's codes");
+    expect(!decode || host(d_rq, x.size() / 32 * 36) == host(d_rqr, x.size() / 32 * 36), "relu2_q8_1: native_quantize_q8_1's codes");
     {
         float* b_h = dev(rnd(4096, -30, 30, 14));
         uint8_t* b_q = zeros<uint8_t>(4096 / 32 * 36);

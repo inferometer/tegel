@@ -2565,19 +2565,22 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
         if (!sync_stream("highest logits")) return false;
         top_listed_ = n;
     }
-    std::vector<TopLogit> all;
+    model::ShortList all;
     const int room = top_room(top_listed_);
     for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)}) {
         if (card == nullptr) continue;
         const TopLogit* list = card->h_top_ + (row - logits_from_) * room;
         if (list->index >= room) return true;   // cut short: the whole row is needed
-        for (int i = 1; i <= list->index; ++i) all.push_back({list[i].value, list[i].index + static_cast<int32_t>(card->head_from_)});
+        std::vector<TopLogit> listed(list + 1, list + 1 + list->index);
+        std::sort(listed.begin(), listed.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
+        model::ShortList share;
+        for (const auto& [value, index] : listed) {
+            share.ids.push_back(index + static_cast<int32_t>(card->head_from_));
+            share.logits.push_back(value);
+        }
+        model::join_share(all, share);
     }
-    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
-    for (const auto& [value, id] : all) {
-        out.ids.push_back(id);
-        out.logits.push_back(value);
-    }
+    out = std::move(all);
     return true;
 }
 

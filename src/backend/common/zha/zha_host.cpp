@@ -124,12 +124,12 @@ Result validate_query(const ZhaLayer& layer, const ZhaQuery& query, int rows) {
     const int expected_row = row_bytes(layer.ink, layer.heads);
     if (layer.row != expected_row) {
         return error("ZHA layer: row must be " + std::to_string(expected_row) + " for the " +
-                     (layer.ink ? "Inkling" : "Muse") + " layout (got " + std::to_string(layer.row) + ")");
+                     (layer.ink ? "head by head" : "all heads") + " layout (got " + std::to_string(layer.row) + ")");
     }
     if (layer.stride <= 0) return error("ZHA layer: stride must be positive");
     if (layer.ink) {
         if (layer.stride != layer.row) {
-            return error("ZHA layer: Inkling leaf stride must equal row (" + std::to_string(layer.row) +
+            return error("ZHA layer: a head-by-head leaf stride must equal row (" + std::to_string(layer.row) +
                          "), got " + std::to_string(layer.stride));
         }
     } else {

@@ -251,6 +251,8 @@ window.BASALT_LOCALES.hu = {
   "chat.copyCode": "Kód másolása",
   "chat.stopped": "Leállítva",
   "chat.failed": "A kérés sikertelen: {error}",
+  "chat.statIn": "{n} be",
+  "chat.statOut": "{n} ki",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

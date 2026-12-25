@@ -39,8 +39,8 @@ public:
     bool on_cpu(const Host& h, std::string&) const override {
         const ExpertLayer& l = shape_.layers[static_cast<size_t>(h.layer)];
         for (int p = 0; p < h.rows * kUsed; ++p) {
-            if (h.place[p] < 0) continue;
-            const uint8_t* e = h.base + static_cast<size_t>(h.place[p]) * h.stride;
+            if (h.ids[p] < 0) continue;
+            const uint8_t* e = h.blobs[h.ids[p]];
             float* out = h.out + static_cast<size_t>(p) * kWidth;
             std::memcpy(out, e, kPart * 4), std::memcpy(out + kPart, e + l.bytes - kPart * 4, kPart * 4);
             std::memcpy(out + 2 * kPart, h.x + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);

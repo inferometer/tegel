@@ -1,3 +1,101 @@
+# Tegel
+
+Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, RTX 20 and RTX 30 (Pascal, Turing
+and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB: the card holds
+the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU computes with them. A
+second card can take part of the work. The branch is `oldgpu/main`.
+
+What follows down to [Basalt](#basalt) is for these cards. The rest of the page is Basalt's own README: its releases, its NVFP4 packs
+and its requirements are for Blackwell cards and do not apply here.
+
+| | Runs on old cards |
+|---|---|
+| Tuned | Qwen4-35B-A3B, Qwen3.8-Flash-Next, NemoChonk Nano (`mistral5`) |
+| Runs, slowly | Nemotron Cascade 3, Qwen3.8-27B |
+| Not yet | the other models, images and video |
+
+Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
+has never run on a card.
+
+### Speed
+
+<!-- TEGEL-SPEED-TABLE: to be filled in. Each row: card, model and pack, prompt tokens and tokens/s, generated tokens and tokens/s, context, commit. -->
+
+*Measurements follow.*
+
+### From a clone to a chat
+
+You need:
+
+- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below, and its driver.
+- 32 GB of RAM for the pack of this example, and 70 GB of free disk (32 GB of downloads and the pack made from them).
+- CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card:
+
+| Card | CUDA toolkit | Compiler |
+|---|---|---|
+| RTX 20, RTX 30 | 13.0 or newer | GCC 13 or newer |
+| GTX 10 | 12.9 (CUDA 13 cannot compile for it) | GCC 13 or 14 |
+
+With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
+[patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
+
+**1. Build.** For RTX 20 and RTX 30, with `nvcc` on the `PATH`:
+
+```sh
+git clone -b oldgpu/main https://github.com/inferometer/tegel
+cd tegel
+cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
+cmake --build --preset release                                  # bin/basalt, and .venv with the server's Python packages
+```
+
+For GTX 10 the first `cmake` line names the older toolkit and its compiler:
+
+```sh
+cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+    -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=61-real
+```
+
+`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for
+RTX 30.
+
+The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
+checks the driver, the card, cuBLAS and the Python packages.
+
+**2. Get a model.** There are no ready packs for old cards. Download a GGUF and convert it, here Unsloth's Qwen4-35B-A3B in IQ4_XS
+(32 GB in two files; name the first one):
+
+```sh
+uv tool run --from huggingface-hub hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+    --compat-bf16 --no-vision --name Qwen4-35B-A3B --out models/Qwen4-35B-A3B-UD-IQ4_XS.basalt
+```
+
+The converter warns that your own packs are slower than Basalt's official ones. That is about Blackwell cards; old cards cannot run
+those. The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
+
+**3. Start the server.** Save this as `basalt_config.json`:
+
+```json
+{
+  "version": 2,
+  "models": [{ "model": "models/Qwen4-35B-A3B-UD-IQ4_XS.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
+  "server": { "port": 8080 }
+}
+```
+
+```sh
+bin/basalt serve --config basalt_config.json
+```
+
+**4. Chat.** When the terminal says `loaded`, open <http://127.0.0.1:8080> and press Chat, or point an OpenAI-compatible client at
+`http://127.0.0.1:8080/v1` with the model `qwen4`.
+
+A longer context, a second card and every other setting: [configuration](docs/configuration/index.md) and
+[multi-GPU](docs/configuration/gpus.md). For developers: [the old-GPU build](docs/oldgpu/BUILD.md) and
+[its container](docs/oldgpu/TOOLCHAIN.md).
+
+# Basalt
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
