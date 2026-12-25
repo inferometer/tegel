@@ -151,6 +151,13 @@ on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type:
 bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
 ```
 
+The drafter needs the file from before 23 December 2026: its replacement holds some matrices in BF16, and a pack made with it stops at
+start with "the drafter's selector codebooks are not Q4_K" unless `--spec 0` is given. Download it by revision:
+
+```sh
+hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --revision 50d3ef7c9a
+```
+
 - **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter. The second
   reads one prompt chunk while the first reads the next.
 - **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
