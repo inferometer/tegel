@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <map>
 
 namespace basalt::model {
@@ -23,15 +24,17 @@ double uniform(uint64_t seed, uint64_t counter) {
     return static_cast<double>(splitmix64(seed ^ (counter * 0x9e3779b97f4a7c15ull)) >> 11) * 0x1.0p-53;
 }
 
-const char* unsupported(const kernels::SamplerParams& p) {
-    if (p.tfs_z > 0.0f && p.tfs_z < 1.0f) return "tail-free sampling";
-    if (p.typical_p > 0.0f && p.typical_p < 1.0f) return "typical_p";
-    if (p.top_a > 0.0f) return "top_a";
-    if (p.xtc_prob > 0.0f) return "xtc";
-    if (p.dyna_low != p.dyna_high) return "dynamic temperature";
-    if (p.smooth_factor != 0.0f) return "smoothing";
-    if (p.think_temperature >= 0.0f) return "a separate thinking temperature";
-    return nullptr;
+bool supported(const kernels::SamplerParams& p, std::string& err) {
+    const char* what = nullptr;
+    if (p.tfs_z > 0.0f && p.tfs_z < 1.0f) what = "tail-free sampling";
+    if (p.typical_p > 0.0f && p.typical_p < 1.0f) what = "typical_p";
+    if (p.top_a > 0.0f) what = "top_a";
+    if (p.xtc_prob > 0.0f) what = "xtc";
+    if (p.dyna_low != p.dyna_high) what = "dynamic temperature";
+    if (p.smooth_factor != 0.0f) what = "smoothing";
+    if (p.think_temperature >= 0.0f) what = "a separate thinking temperature";
+    if (what != nullptr) err = std::string("the host sampler does not implement ") + what;
+    return what == nullptr;
 }
 
 bool takes_best(const kernels::SamplerParams& p) { return p.greedy || p.temperature <= 0.0f; }
@@ -41,10 +44,11 @@ int penalty_window(const kernels::SamplerParams& p, const HostDraw& d) {
     return d.history != nullptr ? std::min(p.penalty_last_n, d.history_len) : 0;
 }
 
-/// Whether min_p alone may end the list of tokens a draw is among: the sum of all the others is then not needed.
-constexpr int kMinPList = 256;   // tokens that nearly always hold all that reach a usual min_p
-bool ends_by_min_p(const kernels::SamplerParams& p) {
-    return !takes_best(p) && p.min_p > 0.0f && p.top_p >= 1.0f && (p.top_k <= 0 || p.top_k > kMinPList);
+constexpr int kOpenList = 256;   // tokens that nearly always hold those a draw without a top_k is among
+
+/// Whether a draw takes a list that no top_k ends: tokens beyond it may belong to those it is among.
+bool open_list(const kernels::SamplerParams& p) {
+    return !takes_best(p) && (p.top_k <= 0 || (p.top_k > kOpenList && p.min_p > 0.0f && p.top_p >= 1.0f));
 }
 
 constexpr int kLanes = 8, kBlock = 512;
@@ -162,13 +166,77 @@ double softmax_sum(const float* l, int n, double top, double temperature) {
     return sum;
 }
 
+namespace {
+
+/// What is known of a row's tokens beyond a list: none is above `highest`, and the sum of all weights, the list's too, is
+/// from `least` to `most`.
+struct Beyond {
+    float highest = 0.0f;
+    double least = 0.0, most = 0.0;
+};
+
+/// The pick among the `n` logits, a whole row or with `beyond` a list of its likeliest; -1 where that does not tell.
+int32_t pick_token(const float* logits, int n, float highest, const kernels::SamplerParams& p, const Beyond* beyond) {
+    const double top = highest, temperature = p.temperature;
+    const auto weigh = [&](float l) { return exp_neg((static_cast<double>(l) - top) / temperature); };
+    Ranked ranked(logits, n, highest, temperature);
+    const auto at = [&](int i) { return ranked.at(i); };
+    const auto weight = [&](int i) { return weigh(logits[at(i)]); };
+    const auto known = [&](int i) { return beyond == nullptr || (i < n && logits[at(i)] > beyond->highest); };
+
+    const int listed = kernels::sampler_list_len(p.top_k, beyond != nullptr ? std::numeric_limits<int>::max() : n);
+    double least = 0.0, most = 0.0;   // the sum of the weights the draw is among
+    if (beyond != nullptr) {
+        least = beyond->least, most = beyond->most;
+    } else if (listed < n) {
+        for (int i = 0; i < listed; ++i) least += weight(i);
+        most = least;
+    } else if (p.top_p < 1.0f || p.min_p <= 0.0f) {   // min_p alone needs no sum of all
+        least = most = softmax_sum(logits, n, top, temperature);
+    }
+
+    int kept = listed;
+    if (p.top_p < 1.0f || p.min_p > 0.0f) {
+        constexpr double kRounding = 1e-9;   // far above that of two weights
+        const double min_p = p.min_p, top_p = p.top_p;
+        double mass = 0.0;
+        for (kept = 0; kept < listed;) {
+            if (!known(kept)) {
+                if (kept > 0 && weigh(beyond->highest) < min_p * (1.0 - kRounding)) break;
+                return -1;
+            }
+            const double w = weight(kept);
+            if (kept > 0 && w < min_p) break;
+            mass += w;
+            ++kept;
+            if (p.top_p < 1.0f && kept >= p.min_keep) {
+                if (mass >= top_p * most) break;
+                if (mass >= top_p * least) return -1;
+            }
+        }
+        least = most = mass;
+    }
+    const double u = uniform(p.seed, p.counter);
+    double sum = 0.0;
+    int32_t pick = at(0);
+    for (int i = 0; i < kept; ++i) {
+        if (!known(i)) return -1;
+        const double w = weight(i);
+        if (w <= 0.0) return pick;
+        pick = at(i);
+        sum += w;
+        if (u * most < sum) return pick;
+        if (u * least < sum) return -1;
+    }
+    return pick;
+}
+
+}  // namespace
+
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err) {
     const bool greedy = takes_best(p);
-    if (const char* what = greedy ? nullptr : unsupported(p); what != nullptr) {
-        err = std::string("the host sampler does not implement ") + what;
-        return false;
-    }
+    if (!greedy && !supported(p, err)) return false;
     std::vector<float> own;
     logits = changed(logits, n_vocab, p, d, own);
     const float highest = largest(logits, n_vocab);
@@ -176,47 +244,8 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
         err = "no token is left to draw";
         return false;
     }
-    if (greedy) {
-        token = static_cast<int32_t>(std::find(logits, logits + n_vocab, highest) - logits);
-        return true;
-    }
-
-    const double top = highest, temperature = p.temperature;
-    const auto weight = [&](int32_t v) { return exp_neg((static_cast<double>(logits[v]) - top) / temperature); };
-    Ranked ranked(logits, n_vocab, highest, temperature);
-    const auto at = [&](int i) { return ranked.at(i); };
-
-    const int listed = kernels::sampler_list_len(p.top_k, n_vocab);
-    double total = 0.0;
-    if (listed < n_vocab)
-        for (int i = 0; i < listed; ++i) total += weight(at(i));
-    else if (p.top_p < 1.0f || p.min_p <= 0.0f)   // min_p alone needs no sum of all
-        total = softmax_sum(logits, n_vocab, top, temperature);
-
-    int kept = listed;
-    double mass = total;
-    if (p.top_p < 1.0f || p.min_p > 0.0f) {
-        kept = 0;
-        mass = 0.0;
-        while (kept < listed) {
-            const double w = weight(at(kept));
-            if (kept > 0 && w < static_cast<double>(p.min_p)) break;
-            mass += w;
-            ++kept;
-            if (p.top_p < 1.0f && kept >= p.min_keep && mass >= static_cast<double>(p.top_p) * total) break;
-        }
-    }
-    const double draw = uniform(p.seed, p.counter) * mass;
-    double sum = 0.0;
-    int32_t pick = at(0);
-    for (int i = 0; i < kept; ++i) {
-        const double w = weight(at(i));
-        if (w <= 0.0) break;
-        pick = at(i);
-        sum += w;
-        if (draw < sum) break;
-    }
-    token = pick;
+    token = greedy ? static_cast<int32_t>(std::find(logits, logits + n_vocab, highest) - logits)
+                   : pick_token(logits, n_vocab, highest, p, nullptr);
     return true;
 }
 
@@ -225,6 +254,8 @@ void join_share(ShortList& l, const ShortList& next) {
     if (next.ids.empty()) return;
     const float bound = std::max(*std::min_element(l.logits.begin(), l.logits.end()), *std::min_element(next.logits.begin(), next.logits.end()));
     ShortList both;
+    both.sums = l.sums;
+    both.sums.insert(both.sums.end(), next.sums.begin(), next.sums.end());
     for (const ShortList* s : {static_cast<const ShortList*>(&l), &next})
         for (size_t i = 0; i < s->ids.size(); ++i)
             if (s->logits[i] >= bound) both.ids.push_back(s->ids[i]), both.logits.push_back(s->logits[i]);
@@ -232,20 +263,23 @@ void join_share(ShortList& l, const ShortList& next) {
 }
 
 int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab) {
-    const bool by_min_p = ends_by_min_p(p);
-    const int k = takes_best(p) ? 1 : by_min_p ? kMinPList : p.top_k;
-    if (d.bias != nullptr || d.allow_mask != nullptr || k <= 0) return 0;
+    const bool open = open_list(p);
+    const int k = takes_best(p) ? 1 : open ? kOpenList : p.top_k;
+    if (d.bias != nullptr || d.allow_mask != nullptr) return 0;
     int lowered = 0;   // penalised tokens, each of which may leave its place to the next one
     if (const int window = penalty_window(p, d); window > 0) {
         if (!(p.penalty_repeat >= 1.0f && p.penalty_freq >= 0.0f && p.penalty_present >= 0.0f)) return 0;   // may raise any token
+        if (needs_sums(p)) return 0;   // they are of the logits before the penalties
         std::vector<int32_t> seen(d.history + d.history_len - window, d.history + d.history_len);
         std::sort(seen.begin(), seen.end());
         lowered = static_cast<int>(std::unique(seen.begin(), seen.end()) - seen.begin());
     }
-    // one more than top_k: sample_host adds up a whole row in another order.  sample_short sees where min_p ends a list.
-    const int n = by_min_p ? k : k + 1 + lowered;
+    // one more than top_k: sample_host adds up a whole row in another order.  sample_short sees whether an open list suffices.
+    const int n = open ? k : k + 1 + lowered;
     return n < n_vocab ? n : 0;
 }
+
+bool needs_sums(const kernels::SamplerParams& p) { return open_list(p) && (p.top_p < 1.0f || p.min_p <= 0.0f); }
 
 bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err) {
     HostDraw listed = d;
@@ -260,18 +294,27 @@ bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const Hos
         listed.history_len = window;
     }
     const int n = static_cast<int>(l.logits.size());
-    if (ends_by_min_p(p) && n > 0) {
+    if (!open_list(p)) {
+        if (!sample_host(l.logits.data(), n, p, listed, token, err)) return false;
+    } else {
+        if (!supported(p, err)) return false;
+        token = -1;
         // Penalties only lower a token here, so none beyond the list is above the list's lowest logit before them.
         std::vector<float> own;
-        const double top = largest(changed(l.logits.data(), n, p, listed, own), n);
-        const double least = *std::min_element(l.logits.begin(), l.logits.end());
-        constexpr double kRounding = 1e-9;   // far above that of two weights
-        if (top < least || !(exp_neg((least - top) / static_cast<double>(p.temperature)) < static_cast<double>(p.min_p) * (1.0 - kRounding))) {
-            token = -1;
-            return true;
+        const float* logits = changed(l.logits.data(), n, p, listed, own);
+        const float highest = largest(logits, n);
+        Beyond beyond;
+        beyond.highest = *std::min_element(l.logits.begin(), l.logits.end());
+        if (needs_sums(p)) {
+            double sum = 0.0;
+            for (const ShortList::Sum& s : l.sums) sum += s.weight * std::exp((static_cast<double>(s.base) - highest) / p.temperature);
+            constexpr double kRounding = 1e-9;   // far above that of the sums, whatever their order
+            beyond.least = sum * (1.0 - kRounding), beyond.most = sum * (1.0 + kRounding);
+            if (!(sum > 0.0 && std::isfinite(sum))) return true;
         }
+        if (std::isfinite(highest)) token = pick_token(logits, n, highest, p, &beyond);
+        if (token < 0) return true;
     }
-    if (!sample_host(l.logits.data(), n, p, listed, token, err)) return false;
     token = l.ids[static_cast<size_t>(token)];
     return true;
 }

@@ -5,6 +5,7 @@
 #include "basalt/kernels/logprobs.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -127,7 +128,7 @@ public:
         for (int v = 0; v < kVocab; ++v) out[(size_t) v] = value(row, tokens_[(size_t) row], v);
         return true;
     }
-    bool shortlist(int row, int n, ShortList& out) override {
+    bool shortlist(int row, int n, float temperature, ShortList& out) override {
         out = {};
         if (!finds) return true;
         ++lists;
@@ -138,6 +139,9 @@ public:
         ids.resize((size_t) std::min(n + 3, kVocab));
         std::sort(ids.begin(), ids.end());
         for (const int32_t v : ids) out.ids.push_back(v), out.logits.push_back(at(v));
+        if (temperature <= 0.0f) return true;
+        out.sums.push_back({});
+        for (int v = 0; v < kVocab; ++v) out.sums[0].weight += std::exp((double) at(v) / temperature);
         return true;
     }
 
@@ -178,6 +182,9 @@ static void short_lists() {
         p.seed = seed, p.top_k = 1 + (int) (seed % 40), p.temperature = 0.5f + (float) (seed % 7) * 0.2f;
         d.history = nullptr, d.history_len = 0;
         same("a sampled row takes a short list");
+        p.top_k = 0, p.top_p = 0.9f, p.temperature *= 0.5f;
+        same("without a top_k too, which takes its sum");
+        p.top_k = 1 + (int) (seed % 40), p.top_p = 1.0f, p.temperature *= 2.0f;
         p.penalty_last_n = 5, p.penalty_present = 1.5f, p.penalty_repeat = 1.2f;
         d.history = history.data(), d.history_len = 6;
         same("with penalties too");

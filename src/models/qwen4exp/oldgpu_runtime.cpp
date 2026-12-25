@@ -224,7 +224,7 @@ public:
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
-    bool shortlist(int row, int n, model::ShortList& out) override;
+    bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     void set_history(const int32_t* tokens, int64_t n) override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override {
@@ -485,6 +485,7 @@ private:
     int32_t likeliest_[backend_ext::kRowTokens] = {};      // of those rows
     TopLogit *d_top_ = nullptr, *h_top_ = nullptr;   // their top_logits lists over top_listed_ values, 0: none
     int top_listed_ = 0;
+    float top_temperature_ = 0.0f;   // of their sums, 0: without
     // With two cards the head's rows lie on both: the first card's are the lower tokens. The last card owns the results.
     int64_t head_from_ = 0, head_rows_ = 0;   // this card's rows
     OldGpuQwen4Runtime* head_peer_ = nullptr; // on the last card: the card with the rows before
@@ -708,7 +709,7 @@ private:
     int64_t split_head(OldGpuQwen4Runtime& next);
     bool find_best(const float* logits, int rows, int64_t cols);
     bool best_found(int rows);
-    bool find_top(int rows, int n);
+    bool find_top(int rows, int n, float temperature);
     std::vector<uint32_t> ple_ids_;          // the chunk's n-gram rows, then those a prompt reads ahead
     bool ask_ple_rows(const std::vector<int32_t>& seq, int rows, int64_t pos0);
     bool decode_ple_rows(int rows);
@@ -2526,11 +2527,11 @@ bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
     return true;
 }
 
-bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
+bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::ShortList& out) {
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
-        if (next_->shortlist(row, n, out)) return true;
+        if (next_->shortlist(row, n, temperature, out)) return true;
         err_ = next_->err_;
         return false;
     }
@@ -2540,18 +2541,18 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
     int most = basalt::oldgpu::most_top(static_cast<int>(head_rows_));
     if (head_peer_ != nullptr) most = std::min(most, basalt::oldgpu::most_top(static_cast<int>(head_peer_->head_rows_)));
     if (n > most) return true;
-    if (top_listed_ < n) {
+    if (top_listed_ < n || (temperature > 0.0f && top_temperature_ != temperature)) {
         top_listed_ = 0;
-        if (!find_top(logits_rows_, n)) return false;
+        if (!find_top(logits_rows_, n, temperature)) return false;
         if (head_peer_ != nullptr) {
             const core::OnDevice there(head_peer_->dev_index_);
-            if (!head_peer_->find_top(logits_rows_, n) || !head_peer_->sync_stream("highest logits")) {
+            if (!head_peer_->find_top(logits_rows_, n, temperature) || !head_peer_->sync_stream("highest logits")) {
                 err_ = head_peer_->err_;
                 return false;
             }
         }
         if (!sync_stream("highest logits")) return false;
-        top_listed_ = n;
+        top_listed_ = n, top_temperature_ = temperature;
     }
     model::ShortList all;
     for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)})
@@ -3555,9 +3556,9 @@ bool OldGpuQwen4Runtime::best_found(int rows) {
     return true;
 }
 
-/// The highest `n` of this card's logits of each row, on their way to h_top_.
-bool OldGpuQwen4Runtime::find_top(int rows, int n) {
-    const cudaError_t e = basalt::oldgpu::top_logits(d_logits_, rows, static_cast<int>(head_rows_), n, d_top_, reinterpret_cast<float*>(d_scratch_), stream_);
+/// The highest `n` of this card's logits of each row, with a `temperature` above 0 the sums too, on their way to h_top_.
+bool OldGpuQwen4Runtime::find_top(int rows, int n, float temperature) {
+    const cudaError_t e = basalt::oldgpu::top_logits(d_logits_, rows, static_cast<int>(head_rows_), n, temperature, d_top_, reinterpret_cast<float*>(d_scratch_), stream_);
     if (e != cudaSuccess) err_ = std::string("highest logits: ") + cuda_text(e);
     return e == cudaSuccess && copy_d2h_async(h_top_, d_top_, static_cast<size_t>(rows * top_room(n)) * sizeof(TopLogit),
                                               "highest logits D2H");

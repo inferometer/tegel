@@ -64,8 +64,8 @@ public:
     bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
     /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
-    /// Its `n` highest ones or a few more; an empty list where that takes the whole row.
-    bool shortlist(int row, HeadPart* rest, int n, model::ShortList& out, std::string& err);
+    /// Its `n` highest ones or a few more, with a `temperature` above 0 the sums too; an empty list where that takes the whole row.
+    bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
