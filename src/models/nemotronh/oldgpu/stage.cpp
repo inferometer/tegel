@@ -218,6 +218,7 @@ bool Stage::open_experts(std::string& err) {
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.stream = stream_;
+    e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
     // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.

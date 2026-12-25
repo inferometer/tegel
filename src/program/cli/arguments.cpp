@@ -102,6 +102,18 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         break;
     }
     case Flag::pool_workers: o.pool_workers = (int) v.number; o.pool_workers_given = true; break;
+    case Flag::prefill_cpu_share:
+        if (!(v.real >= 0.0 && v.real <= 1.0)) {
+            basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
+            return 2;
+        }
+        if (adapter != nullptr && !adapter->shares_prompt_experts()) {
+            basalt::log::error("basalt generate", "--prefill-cpu-share: the CPU has no share of a %s prompt on these cards", adapter->arch());
+            return 2;
+        }
+        o.prefill_cpu_share = v.real;
+        o.prefill_cpu_share_given = true;
+        break;
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto

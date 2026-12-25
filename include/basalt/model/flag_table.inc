@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 e615419d38de06280edd22ed8340e3c794b48acca3938c824d3c734817751426
+// table sha256 4882f6820938f0ea78ecd991a51ebb8bb5d8a0e163c4cf267575d2b94fd3b2bc
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -40,7 +40,6 @@ BASALT_FLAG(diag_gpu_cut, "--diag-gpu-cut", Int, true, false, 0x0, 0x0, 0, "", "
 BASALT_FLAG(diag_gpu_ref, "--diag-gpu-ref", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_gpu_same, "--diag-gpu-same", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_gpu_trace, "--diag-gpu-trace", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(diag_host_experts, "--diag-host-experts", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_logits, "--diag-logits", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
@@ -113,7 +112,7 @@ BASALT_FLAG(pool_workers, "--pool-workers", Int, true, false, 0x0, 0x0, 0, "", "
 BASALT_FLAG(ppl_base, "--ppl-base", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ppl_out, "--ppl-out", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill, "--prefill", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0xa21, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_until, "--prefill-until", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0xfff, 0, "", "", "basalt")

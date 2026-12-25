@@ -242,6 +242,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = stream_;
+    e.cpu_share = s_.cpu_share;
     e.ranked = s_.ranked;
     return true;
 }

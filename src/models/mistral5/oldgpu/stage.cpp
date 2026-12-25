@@ -326,6 +326,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = stream_;
+    e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
     return e;

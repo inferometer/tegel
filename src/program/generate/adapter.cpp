@@ -439,6 +439,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     }
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
+    lreq.prefill_cpu_share = o.prefill_cpu_share_given ? o.prefill_cpu_share : -1.0;
     lreq.pool_workers = o.pool_workers;
     lreq.pool_affinity = o.pool_affinity;
     lreq.pool_affinity_given = o.pool_affinity_given;

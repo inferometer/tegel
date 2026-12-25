@@ -53,6 +53,11 @@ CASES = [
     ("qwen4exp", [], None, "ple_io_given=false"),
     ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
     ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
+    ("qwen4exp", [], None, "prefill_cpu_share_given=false"),
+    ("qwen4exp", ["--prefill-cpu-share", "0.6"], None, "prefill_cpu_share_given=true"),   # the default given is not unset
+    ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
+    ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
+    ("gemma4", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two

@@ -44,6 +44,7 @@ public:
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
         cudaStream_t stream = nullptr;                       ///< the stage's
         uint64_t later_bytes = 0;                            ///< what the owner still takes on the main card after fill()
+        double cpu_share = -1.0;                             ///< --prefill-cpu-share; below 0: by the measured times
     };
     ~RoutedExperts() { close(); }
     /// Waits for the cards' work and frees everything. An owner calls it before its stream and the memory it gave run() go.
@@ -125,8 +126,11 @@ private:
     /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
     std::vector<std::vector<Group>> deal(std::vector<Group> coming, int layer, int rows) const;
     /// Takes out of a long feed's experts off the cards those the CPU computes with the card's integers while the link
-    /// brings the others: the ones with the fewest rows, as many as end with the uploads by the last layers' times.
-    std::vector<Group> beside(std::vector<Group>& coming, int layer, int chunk_rows);
+    /// brings the others: the ones with the fewest rows, as many as the times of the last layers make worth it. `experts`:
+    /// all the layer uses.
+    std::vector<Group> beside(std::vector<Group>& coming, int layer, int chunk_rows, int64_t experts);
+    /// The cards' times for the last layer's products, for its chunk's share.
+    void time_cards();
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
@@ -139,6 +143,8 @@ private:
         if (rows <= kSharedRows) return 0.0;
         return (side == 0 ? static_cast<double>(landed_) : static_cast<double>(rows)) * s_.model->shape().n_in * 4 / static_cast<double>(size(layer).bytes);
     }
+    /// The groups' products on a side, timed where the layer is.
+    bool launch(ExpertSide& side, const ExpertSide::Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
     bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
     std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
@@ -178,10 +184,10 @@ private:
     core::ExpertHeat heat_;
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
     std::vector<MissShare> share_;               ///< by side
-    /// Of a long feed's experts off the cards. The CPU waits for the card's steps behind the chunk's own kernels, which
-    /// are as long as the chunk has rows: a short turn does not go by the waits of a long chunk, nor the other way.
-    HostShare& host_share(int chunk_rows) { return host_share_[chunk_rows < kAheadRows ? 0 : 1]; }
-    HostShare host_share_[2];
+    HostShares host_share_;                      ///< of a long feed's experts off the cards
+    int timed_rows_ = 0;                         ///< the chunk's of the layer whose products the cards' clocks have; 0: none
+    unsigned clocked_ = 0;                       ///< layers that could have been timed
+    int sent_ahead_ = 0;                         ///< experts read_ahead sent of the layer to come
     int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first

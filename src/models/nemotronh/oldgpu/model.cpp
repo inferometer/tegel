@@ -57,6 +57,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = g.n_layers;
     s.context = context_;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    s.cpu_share = req.prefill_cpu_share;
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err_)) return fail(err_);

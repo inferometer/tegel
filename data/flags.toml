@@ -377,9 +377,9 @@ adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode 
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
-prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
-prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
-prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp", "inkling2", "nemotronh", "mistral5"]}
+prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n{default}; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value.  On GTX 10, GTX 16,\nRTX 20 and RTX 30 cards not set = what the measured times of the CPU, the\ncard and its link give, layer by layer; there every value has the same output"
+prefill-cpu-share.doc = {type = "0 to 1", default = "0.6; on GTX 10, GTX 16, RTX 20 and RTX 30 cards by measured times", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B; on GTX 10 to RTX 30 cards also Inkling 2, Nemotron Cascade 3 and NemoChonk. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. On GTX 10 to RTX 30 cards, not set, each layer gets the share that ends it soonest by the measured times of the CPU, the card and its link, and none where the card is what it waits for; `0` leaves all to the card, another value is that part of the experts not in VRAM, those with the fewest rows first, as far as the CPU's buffers take them. The output there is the same for every value."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
 adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
@@ -420,8 +420,6 @@ diag-gpu-cut.doc = {binary = "CLI, serve", text = "With `gpu-mode split`: the fi
 diag-gpu-ref.flag = {value = "FILE", type = "string"}
 diag-gpu-same.doc = {binary = "serve", text = "Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference."}
 diag-gpu-trace.flag = {value = "FILE", type = "string"}
-diag-host-experts.flag = {value = "F", type = "f64", default = -1.0, models = ["qwen4exp"]}
-diag-host-experts.doc = {binary = "CLI, serve", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B on older cards: of the experts a prompt chunk routes to that are not in VRAM, the CPU computes this part (0 to 1, those with the fewest rows first) in place of the part its measured times give. The output is the same for every value."}
 diag-logits.flag = {value = "FILE", type = "string"}
 diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
 diag-main-card-bits.flag = {models = ["qwen4exp"]}
