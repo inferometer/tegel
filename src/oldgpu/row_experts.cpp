@@ -186,7 +186,7 @@ RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who)
         const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
         forms_.push_back(shape_.gated || l.down_type != kMxfp4 || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }
-    by_column_ = down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
+    by_column_ = down.has_columns() && down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
 }
 
 bool RowExperts::rounds() const {

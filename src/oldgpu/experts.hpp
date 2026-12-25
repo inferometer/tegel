@@ -171,7 +171,8 @@ private:
         int32_t slot;
         size_t in, out;
     };
-    std::vector<Landing> landing_;               ///< uploads whose expert `in` is still read from its RAM place while `out` goes to another
+    static constexpr size_t kNobody = SIZE_MAX;
+    std::vector<Landing> landing_;               ///< uploads whose expert `in` is still read from its RAM place while `out`, if there is one, goes to another
 };
 
 }  // namespace basalt::oldgpu

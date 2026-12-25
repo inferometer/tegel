@@ -126,7 +126,8 @@ llama.cpp's NemoChonk converter bakes release transforms into the GGUF; this con
 - Routed experts: MXFP4 (ggml type 39) GGUF slices are copied bit-exact into `[up | down]` blobs in `experts`, with
   `experts.layout` v6 (one line per MoE layer with the types of up and down). Other types (IQ2_S, IQ3_S, Q3_K, ...) keep
   their bytes too, each layer with its own blob size; with `--compat-bf16` those layers are dequantized and re-encoded to
-  MXFP4 (recorded in `meta.conversions.experts` and `meta.experts.source_types`).
+  MXFP4 (recorded in `meta.conversions.experts` and `meta.experts.source_types`). The old-GPU backend refuses a kept type it
+  has no kernel for, and a layer with MXFP4 on one side only: [its types](../oldgpu/TENSOR_TYPES.md).
 - Without `--compat-bf16` a dense matrix whose sources are all quantized or BF16 keeps their bytes, with its rows reordered and
   joined as above: the pack then has the GGUF's own values. Sources of different types stay apart, as `gdp_in.0`,
   `gdp_in.1`, ... from the first row on, neighbours of one type together; the indexer's keys and weights are two tensors

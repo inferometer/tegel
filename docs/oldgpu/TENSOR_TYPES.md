@@ -83,7 +83,8 @@ NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. 
 
 - the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q2_0), each side of an expert in
   a type of its own, and MXFP4 where the activation is capped;
-- prompts over 64 tokens on the integer products, generation in FP32 with the CPU's bits.
+- prompts over 64 tokens on the integer products, generation in FP32 with the CPU's bits. The server may read a prompt in
+  parts, up to a checkpoint and then the rest; each part counts by its own length.
 
 A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
 values small. These types need the sum of every 32 inputs, and the integer kernels hold that sum in FP16, which ends at 65504.

@@ -199,7 +199,7 @@ bool RoutedExperts::land(bool wait, std::string& err) {
     }
     std::erase_if(landing_, [&](const Landing& l) {
         if (!holds(l.slot)) return false;
-        arriving_[l.out] = 0;
+        if (l.out != kNobody) arriving_[l.out] = 0;
         if (owner_[static_cast<size_t>(l.slot)] == l.in) leave_ram(l.in);
         return true;
     });
@@ -247,6 +247,8 @@ bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
             if ((keep = ram_.enter(named(out).first, named(out).second)) == nullptr) continue;   // it would be left to the file for good
             blobs_[out] = keep, arriving_[out] = kByUpload;
             landing_.push_back({slot, in, out});
+        } else if (in_ram(in) && !holds(slot)) {
+            landing_.push_back({slot, in, kNobody});   // `out` keeps its place in RAM, so this one gives its own back
         }
         heat_.take(layer, e, {}, card);
         owner_[static_cast<size_t>(slot)] = in;
