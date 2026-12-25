@@ -193,8 +193,8 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   190-token prompt at 36.8 tok/s with `--spec 16` and 21.4 with `--spec 0`; 128 tokens after a 2,129-token prompt at 21.5 and 21.3.
 - **`basalt generate` on those two cards,** one run each, a question about 2,000 tokens of source code: the prompt is read at about
   1,000 tok/s, then 128 tokens decode at 21.5 tok/s with `--spec 0` and at 14.7 tok/s with `--spec 16`, to the same tokens.
-  `generate` checks all 15 drafts of every window, of which 100 of 495 were kept. The server does not: it chooses each window's
-  length, or none, from the times and drafts it has seen.
+  That `generate` still checked all 15 drafts of every window, of which 100 of 495 were kept. It now does what the server does:
+  it chooses each window's length, or none, from the times and drafts it has seen.
 - **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, two 1,980-token prompts with 256 tokens of
   answer each, `--spec 0`: the even cut (26 and 26 layers) reads the prompt in 2.4 to 2.5 s and decodes at 16.4 tok/s; with all but
   one layer on the first card it is 3.8 s and 14.0 tok/s, with the same text. With `--spec 16` and that full first card one prompt
