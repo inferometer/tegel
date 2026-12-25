@@ -94,7 +94,7 @@ std::vector<double> attended(const std::vector<float>& q, const std::vector<floa
     std::vector<double> out(static_cast<size_t>(rows) * heads * D);
     for (int r = 0; r < rows; ++r)
         for (size_t h = 0; h < heads; ++h) {
-            const int64_t pos = a.pos0 + r, lo = std::max<int64_t>(a.from, a.sh.window ? pos - a.sh.window + 1 : 0), hi = a.last >= 0 ? a.last : pos;
+            const int64_t pos = a.pos0 + r, lo = std::max<int64_t>(0, a.sh.window ? pos - a.sh.window + 1 : 0), hi = a.last >= 0 ? a.last : pos;
             const size_t at = (static_cast<size_t>(r) * heads + h) * D, kv = h / (heads / kvs);
             std::vector<double> s;
             double top = -INFINITY, sum = 0;
@@ -168,7 +168,7 @@ void attention(const Case& c, int64_t positions, int rows) {
 
     oldgpu::Attend a;
     a.q = qo.p, a.pos0 = positions, a.sh = c.sh, a.kv = p.kv, a.gate = c.block ? nullptr : gd.p;
-    if (c.block) a.last = positions + rows - 1, a.from = std::max<int64_t>(0, positions - 700);
+    if (c.block) a.last = positions + rows - 1;
     const int seen = std::min(rows, 16);
     const auto want = attended(ready, c.block ? nullptr : &gate, cells_k, cells_v, a, seen);
     Dev<float> out(R * heads * D), one(heads * D);

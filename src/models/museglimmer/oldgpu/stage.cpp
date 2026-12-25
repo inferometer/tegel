@@ -12,8 +12,11 @@
 
 namespace basalt::models::museglimmer::oldgpu {
 
+using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail;
+
 namespace {
 constexpr int kF32 = 0, kBf16 = 30;
+constexpr const char* kNoTop = ": its values span more than the FP16 products hold";
 constexpr size_t kScratch = size_t{32} << 20;   ///< the attention's scratch, or one row's where that is more
 }  // namespace
 
@@ -46,34 +49,50 @@ bool Memory::host_bytes(void*& p, size_t n, std::string& err) {
     return true;
 }
 
-const uint8_t* Memory::upload(const TensorRef& t, const uint8_t* file, std::string& err) {
-    uint8_t* d = nullptr;
-    if (!take(d, t.bytes, t.name, err)) return nullptr;
-    if (counting) return file + t.offset;
-    return good(cudaMemcpy(d, file + t.offset, t.bytes, cudaMemcpyHostToDevice), t.name.c_str(), err) ? d : nullptr;
-}
-
 bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err) {
     const TensorRef* t = pack.find(name);
     if (t == nullptr || t->type != kF32 || t->bytes != static_cast<uint64_t>(n) * 4)
         return err = t == nullptr ? "the pack lacks " + name : name + " is not F32 of " + std::to_string(n) + " values", false;
-    out = reinterpret_cast<const float*>(upload(*t, file, err));
-    return out != nullptr;
+    float* d = nullptr;
+    if (!take(d, static_cast<size_t>(n), name, err)) return false;
+    out = d;
+    return counting || good(cudaMemcpy(d, file + t->offset, t->bytes, cudaMemcpyHostToDevice), name.c_str(), err);
 }
 
-bool Memory::matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err) {
+bool Memory::find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts) {
     const TensorRef* t = pack.find(name);
-    const uint64_t want = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, n_out, n_in) : 0;
-    if (t == nullptr || want == 0 || t->bytes != want)
-        return err = t == nullptr ? "the pack lacks " + name
-                                  : name + " (type " + std::to_string(t->type) + ", " + std::to_string(t->bytes) + " bytes) has no products as [" +
-                                        std::to_string(n_out) + "][" + std::to_string(n_in) + "]", false;
+    if (t == nullptr) return err = "the pack lacks " + name, false;
+    const uint64_t held = matrix_bytes(t->type, n_out, n_in), stored = matrix_bytes(t->type, n_out, n_in * parts);
+    if (held == 0 || held * static_cast<uint64_t>(parts) != stored || t->bytes != stored)
+        return err = name + " (type " + std::to_string(t->type) + ", " + std::to_string(t->bytes) + " bytes) has no products as [" + std::to_string(n_out) + "][" +
+                     std::to_string(n_in * parts) + "]", false;
     out.type = t->type, out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
-    out.w = upload(*t, file, err);
-    if (out.w == nullptr) return false;
+    out.tail = matrix_tail(t->type, n_in);
+    out.w = file + t->offset;
     room.need(out.type, out.n_in);
-    if (counting || basalt::oldgpu::find_top(file + t->offset, out)) return true;
-    return err = name + ": its values span more than the FP16 products hold", false;
+    return true;
+}
+
+bool Memory::matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int part, int parts) {
+    if (!find(pack, file, name, n_out, n_in, out, err, parts)) return false;
+    const size_t held = matrix_bytes(out.type, n_out, n_in);
+    const uint8_t* from = out.w;
+    uint8_t* d = nullptr;
+    if (!take(d, held + out.tail, name, err)) return false;
+    out.w = d;
+    if (counting) return true;
+    std::vector<uint8_t> cut;
+    if (parts > 1) {
+        const size_t row = held / static_cast<size_t>(n_out);
+        cut.resize(held);
+        for (size_t r = 0; r < static_cast<size_t>(n_out); ++r)
+            std::memcpy(cut.data() + r * row, from + (r * static_cast<size_t>(parts) + static_cast<size_t>(part)) * row, row);
+        from = cut.data();
+    }
+    if (!good(cudaMemcpy(d, from, held, cudaMemcpyHostToDevice), name.c_str(), err) ||
+        (out.tail > 0 && !good(cudaMemset(d + held, 0, out.tail), name.c_str(), err)))
+        return false;
+    return find_top(from, out) || (err = name + kNoTop, false);
 }
 
 bool take_rope(Memory& m, int head_dim, float base, int64_t positions, RopeTab& out, std::string& err) {
@@ -94,10 +113,10 @@ bool take_rope(Memory& m, int head_dim, float base, int64_t positions, RopeTab& 
 Stage::~Stage() {
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
-    cudaStreamSynchronize(stream_);
-    for (cudaEvent_t e : emb_ev_)
+    for (cudaStream_t s : {stream_, copy_})
+        if (s) cudaStreamSynchronize(s), cudaStreamDestroy(s);
+    for (cudaEvent_t e : {emb_ev_[0], emb_ev_[1], arrived_[0], arrived_[1], left_[0], left_[1]})
         if (e) cudaEventDestroy(e);
-    cudaStreamDestroy(stream_);
 }
 
 bool Stage::load(std::string& err) {
@@ -105,19 +124,43 @@ bool Stage::load(std::string& err) {
     const int64_t E = g_.n_embd, q = static_cast<int64_t>(g_.n_head) * g_.hd, kv = static_cast<int64_t>(g_.n_kv) * g_.hd;
     for (int i = s_.first; i < s_.last; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
+        // the streamed layers lie evenly among the others, whose work the bus has for the next one
+        const int at = i - s_.first;
+        const bool streamed = (at + 1) * s_.streamed / layers() > at * s_.streamed / layers();
         Layer l;
         l.sh = g_.shape(i);
-        const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err); };
+        const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) {
+            const std::string full = b + name + ".weight";
+            return streamed ? mem_.find(p, s_.file, full, n_out, n_in, to, err) : mem_.matrix(p, s_.file, full, n_out, n_in, to, err);
+        };
         const auto n = [&](const char* name, const float*& to) { return mem_.f32(p, s_.file, b + name + ".weight", E, to, err); };
         if (!m("attn_q", q, E, l.q) || !m("attn_gate", q, E, l.gate) || !m("attn_k", kv, E, l.k) || !m("attn_v", kv, E, l.v) ||
             !m("attn_output", E, q, l.o) || !m("ffn_gate", g_.n_ff, E, l.ffn_gate) || !m("ffn_up", g_.n_ff, E, l.up) ||
             !m("ffn_down", E, g_.n_ff, l.down) || !n("attn_norm", l.attn_norm) || !n("post_attention_norm", l.post_attn) ||
-            !n("ffn_norm", l.ffn_norm) || !n("post_ffw_norm", l.post_ffw))
+            !n("ffn_norm", l.ffn_norm) || !n("post_ffw_norm", l.post_ffw) || (streamed && !lock(l, err)))
             return false;
+        if (streamed) streamed_.push_back(at);
         layers_.push_back(l);
     }
     return s_.last < g_.n_layers || (mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err) &&
                                      mem_.f32(p, s_.file, "output_norm.weight", E, output_norm_, err));
+}
+
+bool Stage::lock(Layer& l, std::string& err) {
+    const auto room = [](const Matrix& m) { return (matrix_bytes(m.type, m.n_out, m.n_in) + m.tail + 255) / 256 * 256; };
+    for (const Matrix* m : l.matrices()) l.bytes += room(*m);
+    if (!mem_.take_host(l.host, l.bytes, err)) return false;
+    if (mem_.counting) return true;
+    uint8_t* to = l.host;
+    for (Matrix* m : l.matrices()) {
+        if (!find_top(m->w, *m)) return err = std::string("a streamed layer") + kNoTop, false;
+        const size_t held = matrix_bytes(m->type, m->n_out, m->n_in);
+        std::memcpy(to, m->w, held);
+        std::memset(to + held, 0, m->tail);
+        m->w = to;
+        to += room(*m);
+    }
+    return true;
 }
 
 bool Stage::buffers(std::string& err) {
@@ -125,12 +168,17 @@ bool Stage::buffers(std::string& err) {
     const size_t q = static_cast<size_t>(g_.n_head) * g_.hd, kv = static_cast<size_t>(g_.n_kv) * g_.hd, ff = static_cast<size_t>(g_.n_ff);
     const int64_t global = (s_.context + kKeys - 1) / kKeys * kKeys;
     for (Layer& l : layers_) {
-        l.kv.cap = l.sh.window > 0 ? std::min(s_.ring, global) : global;
+        l.kv.cap = l.sh.window > 0 ? std::min((l.sh.window + s_.chunk + kKeys - 1) / kKeys * static_cast<int64_t>(kKeys), global) : global;
         uint16_t *k = nullptr, *v = nullptr;
         const size_t cells = static_cast<size_t>(l.kv.cap) * kv;
         if (!mem_.take(k, cells, "the KV cache", err) || !mem_.take(v, cells, "the KV cache", err)) return false;
         l.kv.k = k, l.kv.v = v;
         kv_bytes_ += 4 * cells;
+    }
+    if (!streamed_.empty()) {
+        const size_t most = std::max_element(layers_.begin(), layers_.end(), [](const Layer& a, const Layer& b) { return a.bytes < b.bytes; })->bytes;
+        for (uint8_t*& slot : slot_)
+            if (!mem_.take(slot, most, "a streamed layer", err)) return false;
     }
     const std::string what = "the chunk's buffers";
     if (!take_rope(mem_, g_.hd, g_.rope_base, s_.context, rope_, err)) return false;
@@ -169,25 +217,30 @@ bool Stage::open(const Setup& s, std::string& err) {
     mem_.device = s.device;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !load(err) || !buffers(err) || !dense_.open(mem_.room, err)) return false;
-    for (cudaEvent_t& e : emb_ev_)
-        if (!good(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "an event", err)) return false;
+    for (cudaEvent_t* e : {&emb_ev_[0], &emb_ev_[1], &arrived_[0], &arrived_[1], &left_[0], &left_[1]})
+        if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
     for (Layer& l : layers_)
-        for (Matrix* m : {&l.q, &l.gate, &l.k, &l.v, &l.o, &l.ffn_gate, &l.up, &l.down}) dense_.load(*m);
+        for (Matrix* m : l.matrices()) dense_.load(*m);
     if (head_.w != nullptr) dense_.load(head_);
+    if (streamed_.empty()) return true;
+    if (!good(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "a stream", err)) return false;
+    for (int i = 0; i < kSlots; ++i)
+        if (!fetch(i, err)) return false;
     return true;
 }
 
-void Stage::rings(int64_t position, std::vector<core::DeviceRegion>& r) const {
-    const size_t cell = static_cast<size_t>(g_.n_kv) * g_.hd * 2;
-    for (const Layer& l : layers_) {
-        if (l.sh.window == 0) continue;
-        // the window's cells in two runs, the second empty where the first does not reach the ring's end
-        const int64_t n = std::min<int64_t>(position, l.sh.window), first = (position - n) % l.kv.cap, run = std::min(n, l.kv.cap - first);
-        for (void* p : {l.kv.k, l.kv.v}) {
-            r.push_back({static_cast<uint8_t*>(p) + static_cast<size_t>(first) * cell, static_cast<size_t>(run) * cell});
-            r.push_back({p, static_cast<size_t>(n - run) * cell});
-        }
-    }
+bool Stage::fetch(int64_t use, std::string& err) {
+    const Layer& l = layers_[static_cast<size_t>(streamed_[static_cast<size_t>(use) % streamed_.size()])];
+    const int slot = static_cast<int>(use % kSlots);
+    return good(cudaStreamWaitEvent(copy_, left_[slot], 0), "a streamed layer", err) &&
+           good(cudaMemcpyAsync(slot_[slot], l.host, l.bytes, cudaMemcpyHostToDevice, copy_), "a streamed layer", err) &&
+           good(cudaEventRecord(arrived_[slot], copy_), "a streamed layer", err);
+}
+
+void Stage::rings(std::vector<core::DeviceRegion>& r) const {
+    for (const Layer& l : layers_)
+        if (l.sh.window > 0)
+            for (void* p : {l.kv.k, l.kv.v}) r.push_back({p, static_cast<size_t>(l.kv.cap) * static_cast<size_t>(g_.n_kv) * static_cast<size_t>(g_.hd) * 2});
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
@@ -279,10 +332,16 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, const Tap& tap, std::st
     };
     rms_rows(x_, layers_.front().attn_norm, g_.rms_eps, rows, g_.n_embd, xn_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
-        const Layer& l = layers_[i];
+        Layer l = layers_[i];
+        const int slot = static_cast<int>(uses_ % kSlots);
+        if (l.host != nullptr) {
+            for (Matrix* m : l.matrices()) m->w = slot_[slot] + (m->w - l.host);
+            if (!good(cudaStreamWaitEvent(stream_, arrived_[slot], 0), "a streamed layer", err)) return false;
+        }
         if (!pieces([&](size_t at, int n, int64_t p) { return attention(l, xn_ + at, y_ + at, n, p, cores, err); })) return false;
         end(l.post_attn, l.ffn_norm);
         if (!pieces([&](size_t at, int n, int64_t) { return mlp(l, xn_ + at, y_ + at, n, cores, err); })) return false;
+        if (l.host != nullptr && (!good(cudaEventRecord(left_[slot], stream_), "a streamed layer", err) || !fetch(uses_++ + kSlots, err))) return false;
         end(l.post_ffw, i + 1 < layers_.size() ? layers_[i + 1].attn_norm : output_norm_);
         if (tap && !tap(s_.first + static_cast<int>(i), x_, rows, err)) return false;
     }

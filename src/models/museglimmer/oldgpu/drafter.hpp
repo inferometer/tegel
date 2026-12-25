@@ -25,10 +25,10 @@ public:
     bool begin(int rows, bool prompt, cudaEvent_t after, std::string& err);
     /// After it: the rows, at positions pos0 on, join the drafter's context.
     bool commit(int rows, int64_t pos0, bool prompt, std::string& err);
-    /// The context ends at `position`; `kept` false: and holds nothing before it.
-    void rewind(int64_t position, bool kept);
-    /// Up to n tokens after `anchor`, the token at the context's end, each with its chance.
-    bool draft(int32_t anchor, int n, int32_t* ids, float* chance, int& made, std::string& err);
+    /// Up to n tokens after `anchor`, the token at `pos`, where the context ends, each with its chance.
+    bool draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* chance, int& made, std::string& err);
+    /// The context's cells.
+    void rings(std::vector<core::DeviceRegion>& r) const;
     uint64_t bytes() const { return bytes_; }
 
 private:
@@ -56,7 +56,6 @@ private:
     const float *hidden_norm_ = nullptr, *norm_ = nullptr;
     const TensorRef *pred_ = nullptr, *succ_ = nullptr;
     RopeTab rope_;
-    int64_t from_ = 0, end_ = 0;          ///< the positions the context holds
     // a chunk's rows
     float *sum_ = nullptr, *tmp_ = nullptr, *k_ = nullptr, *v_ = nullptr;
     float* taps_h_[2][kTaps] = {};        ///< two forwards' taps on their way between cards

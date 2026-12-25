@@ -149,7 +149,7 @@ struct Span {
 };
 __host__ __device__ __forceinline__ Span span_of(const Attend& a, int64_t r) {
     const int64_t pos = a.pos0 + r, lo = a.sh.window > 0 ? pos - a.sh.window + 1 : 0;
-    return {lo > a.from ? lo : a.from, (a.last >= 0 ? a.last : pos) + 1};
+    return {lo > 0 ? lo : 0, (a.last >= 0 ? a.last : pos) + 1};
 }
 /// A block's part of one row and key head: per query head the largest score, the sum of exp(score - largest), the values' sum.
 template <int G>

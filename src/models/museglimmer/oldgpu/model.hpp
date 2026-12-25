@@ -28,7 +28,7 @@ private:
     int64_t max_context() const override { return context_; }
     int64_t position() const override { return pos_; }
     bool reset() override;
-    int feed_rows() const override { return kChunk; }
+    int feed_rows() const override { return chunk_; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     bool logits(int row, std::vector<float>& out) override;
@@ -44,18 +44,20 @@ private:
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     const std::string& error() const override { return err_; }
 
-    /// How the layers lie: the first card's end, and whether the drafter comes along.
+    /// Where the first card ends and what crosses the bus for every forward.
     struct Cut {
-        int first = 0;
+        int first = 0, streamed = 0;
         bool draft = false;
     };
-    /// The cut that keeps the most layers on the first card; without the drafter where it leaves no room for it.
-    bool choose(const model::LoadRequest& req, const Stage::Setup& s, Cut& cut);
+    /// The stages of a cut.
+    std::vector<Stage::Setup> stages_of(const Cut& cut, const model::LoadRequest& req) const;
+    /// The cut with the fewest layers streamed, then the most on the first card; without the drafter only where nothing else
+    /// makes room.
+    bool choose(const model::LoadRequest& req, Cut& cut);
     /// The head's rows cover row `row` of the last feed().
     bool have_head(int row);
 
-    static constexpr int kChunk = 512;            ///< a prompt's rows at a time
-    static constexpr int64_t kRing = 4096;        ///< positions a sliding-window layer keeps: its window, and as many to step back
+    static constexpr int kChunk = 512, kStreamedChunk = 2048;   ///< a prompt's rows at a time; more where layers cross the bus for each
 
     /// A chunk's rows between the cards.
     struct Crossing {
@@ -66,7 +68,7 @@ private:
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
-    int window_ = 1;
+    int window_ = 1, chunk_ = 0;
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<Drafter> drafter_;
     Crossing crossing_[2];

@@ -30,7 +30,7 @@ bool Drafter::load(std::string& err) {
     const auto m = [&](const std::string& name, int64_t n_out, int64_t n_in, Matrix& to) { return mem_.matrix(p, s_.file, "dflash." + name, n_out, n_in, to, err); };
     const auto f = [&](const std::string& name, int64_t n, const float*& to) { return mem_.f32(p, s_.file, "dflash." + name, n, to, err); };
     for (int j = 0; j < kTaps; ++j)
-        if (!m("fc." + std::to_string(j) + ".weight", E, E, fc_[j])) return false;
+        if (!mem_.matrix(p, s_.file, "dflash.fc.weight", E, E, fc_[j], err, j, kTaps)) return false;
     if (!f("hidden_norm.weight", E, hidden_norm_) || !f("norm.weight", E, norm_) || !m("selector.hidden.weight", d_.rank, E, select_)) return false;
     pred_ = p.find("dflash.selector.pred"), succ_ = p.find("dflash.selector.succ");
     for (const TensorRef* t : {pred_, succ_})
@@ -83,7 +83,7 @@ bool Drafter::need(const Setup& s, uint64_t& bytes, std::string& err) {
     Drafter t;
     t.mem_.counting = true;
     t.s_ = s, t.d_ = s.pack->geo.draft, t.width_ = s.pack->geo.n_embd, t.vocab_ = s.pack->geo.n_vocab;
-    const Stage none;
+    Stage none;
     if (t.s_.last == nullptr) t.s_.last = &none;
     if (!t.load(err) || !t.buffers(err)) return false;
     bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock;
@@ -158,17 +158,15 @@ bool Drafter::commit(int rows, int64_t pos0, bool prompt, std::string& err) try 
         p.k = k_, p.v = v_, p.k_weight = l.k_norm, p.eps = d_.eps, p.pos0 = pos0, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
         prepare(p, rows, stream_);
     }
-    if (pos0 != end_) from_ = pos0;
-    end_ = pos0 + rows;
     return true;
 } catch (const std::exception& e) {
     err = e.what();
     return false;
 }
 
-void Drafter::rewind(int64_t position, bool kept) {
-    from_ = kept ? std::min(from_, position) : position;
-    end_ = position;
+void Drafter::rings(std::vector<core::DeviceRegion>& r) const {
+    for (const Layer& l : layers_)
+        for (void* p : {l.kv.k, l.kv.v}) r.push_back({p, static_cast<size_t>(l.kv.cap) * static_cast<size_t>(d_.n_kv) * static_cast<size_t>(d_.hd) * 2});
 }
 
 // ---- a block ----------------------------------------------------------------------------------------------------------
@@ -186,7 +184,7 @@ bool Drafter::layer(const Layer& l, int64_t pos, std::string& err) {
     p.q_scale = 1.0f / std::sqrt(static_cast<float>(d_.hd)), p.eps = d_.eps, p.pos0 = pos, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
     prepare(p, B, stream_);
     Attend a;
-    a.q = q_, a.pos0 = pos, a.sh = sh_, a.kv = l.kv, a.last = pos + B - 1, a.from = from_, a.out = gate_;
+    a.q = q_, a.pos0 = pos, a.sh = sh_, a.kv = l.kv, a.last = pos + B - 1, a.out = gate_;
     attend_rows(a, B, scratch_, stream_);
     if (!dense_.run(stream_, l.o, gate_, y_, B, false, err)) return false;
     block_conv(y_, dyn_ + 2 * groups, ld, l.base_a + 2 * E, B, E, d_.conv_group, b_, stream_);
@@ -203,7 +201,7 @@ bool Drafter::layer(const Layer& l, int64_t pos, std::string& err) {
     return true;
 }
 
-bool Drafter::draft(int32_t anchor, int n, int32_t* ids, float* chance, int& made, std::string& err) try {
+bool Drafter::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* chance, int& made, std::string& err) try {
     made = 0;
     const core::OnDevice on(mem_.device);
     const int B = d_.block;
@@ -216,7 +214,7 @@ bool Drafter::draft(int32_t anchor, int n, int32_t* ids, float* chance, int& mad
         !good(cudaMemcpyAsync(x_, emb_h_, static_cast<size_t>(B) * E * 4, cudaMemcpyHostToDevice, stream_), "a block", err))
         return false;
     for (const Layer& l : layers_)
-        if (!layer(l, end_, err)) return false;
+        if (!layer(l, pos, err)) return false;
     // row t scores the token after row t - 1's
     rms_rows(x_ + E, norm_, d_.eps, n, width_, xn_, stream_);
     if (!dense_.run(stream_, s_.last->head_matrix(), xn_, logits_, n, false, err) || !dense_.run(stream_, select_, xn_, sel_, n, false, err)) return false;

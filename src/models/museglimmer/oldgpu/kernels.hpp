@@ -43,7 +43,6 @@ struct Attend {
     LayerShape sh;                 ///< 4 or 16 query heads per key head; 16 for attend_chunk
     SegKv kv;
     int64_t last = -1;             ///< every row sees the keys up to here (a block that is not causal); -1: up to its own
-    int64_t from = 0;              ///< the first position the cells hold
     float* out = nullptr;
 };
 /// Scratch of attend_rows for `rows` rows that see at most `keys` keys each.

@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -43,10 +44,12 @@ public:
         p = static_cast<T*>(v);
         return true;
     }
-    /// A tensor of `pack` as stored, `n` values of F32 or a matrix.
+    /// A tensor of `pack` as stored: `n` values of F32; a matrix, or the `part`-th of `parts` blocks of n_in columns of one.
+    /// find() leaves the matrix in `file`.
     bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
-    void count(uint64_t bytes) { counted_ += bytes; }
+    bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err,
+                int part = 0, int parts = 1);
+    bool find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts = 1);
     uint64_t counted() const { return counted_; }
     bool counting = false;
     int device = 0;
@@ -55,7 +58,6 @@ public:
 private:
     bool bytes(void*& p, size_t n, const std::string& what, std::string& err);
     bool host_bytes(void*& p, size_t n, std::string& err);
-    const uint8_t* upload(const TensorRef& t, const uint8_t* file, std::string& err);
     uint64_t counted_ = 0;
     std::vector<void*> owned_, owned_host_;
 };
@@ -82,7 +84,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a forward has at most
         int window = 1;                    ///< rows whose logits stay: a decode window's
-        int64_t ring = 0;                  ///< positions a sliding-window layer's cells hold
+        int streamed = 0;                  ///< layers whose matrices stay in host memory and cross the bus for every forward
     };
     ~Stage();
     /// Device bytes open() takes.
@@ -104,8 +106,8 @@ public:
     bool logits(int i, float* host, std::string& err);
     bool drain(std::string& err);
 
-    /// The cells of the sliding-window layers that a row at `position` or later reads.
-    void rings(int64_t position, std::vector<core::DeviceRegion>& r) const;
+    /// The cells of the sliding-window layers, which later rows overwrite.
+    void rings(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int first() const { return s_.first; }
@@ -120,10 +122,17 @@ private:
         LayerShape sh;
         SegKv kv;
         Matrix q, gate, k, v, o, ffn_gate, up, down;
+        std::array<Matrix*, 8> matrices() { return {&q, &gate, &k, &v, &o, &ffn_gate, &up, &down}; }
+        uint8_t* host = nullptr;           ///< a streamed layer's matrices, page-locked, `bytes` in all
+        size_t bytes = 0;
         const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     };
     bool load(std::string& err);
+    /// Moves a layer's matrices from the file to page-locked memory.
+    bool lock(Layer& l, std::string& err);
     bool buffers(std::string& err);
+    /// Queues the matrices of the `use`-th streamed layer to run, counted from open() on, behind the last use of its slot.
+    bool fetch(int64_t use, std::string& err);
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool mlp(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
 
@@ -132,6 +141,13 @@ private:
     Memory mem_;
     cudaStream_t stream_ = nullptr;
     std::vector<Layer> layers_;
+    // the streamed layers, in turn through two slots on the card: one runs while the next arrives
+    static constexpr int kSlots = 2;
+    std::vector<int> streamed_;
+    cudaStream_t copy_ = nullptr;
+    uint8_t* slot_[kSlots] = {};
+    cudaEvent_t arrived_[kSlots] = {}, left_[kSlots] = {};
+    int64_t uses_ = 0;
     Matrix head_;
     const float* output_norm_ = nullptr;
     Dense dense_;

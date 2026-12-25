@@ -42,49 +42,65 @@ Model::~Model() {
     }
 }
 
-bool Model::choose(const model::LoadRequest& req, const Stage::Setup& all, Cut& cut) {
+std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequest& req) const {
+    Stage::Setup s;
+    s.pack = &pack_, s.file = map_.data();
+    s.context = context_;
+    s.chunk = static_cast<int>(std::min<int64_t>(cut.streamed > 0 ? kStreamedChunk : kChunk, context_));
+    s.window = cut.draft ? std::clamp(req.spec, 1, kRows) : 1;
+    std::vector<Stage::Setup> v;
+    for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
+        const size_t card = v.size();
+        s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards[card].device;
+        s.first = first, s.last = card == 0 ? cut.first : pack_.geo.n_layers;
+        s.streamed = card == 0 ? cut.streamed : 0;
+        v.push_back(s);
+    }
+    return v;
+}
+
+bool Model::choose(const model::LoadRequest& req, Cut& cut) {
     const int layers = pack_.geo.n_layers;
     const auto& cards = req.gpus.cards;
     const uint64_t keep = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
-    uint64_t room[2] = {};
-    for (size_t i = 0; i < std::min<size_t>(cards.size(), 2); ++i) {
-        if (!free_bytes(cards[i].device, room[i], err_)) return false;
+    uint64_t room[2] = {}, need[2] = {};
+    for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
+        if (!free_bytes(cards.empty() ? 0 : cards[i].device, room[i], err_)) return false;
         room[i] -= std::min(room[i], keep);
     }
-    Drafter::Setup d;
-    d.pack = all.pack, d.file = all.file, d.context = all.context, d.chunk = all.chunk;
-    const bool wanted = req.draft && pack_.geo.draft.layers > 0;
-    uint64_t drafter = 0;
-    if (wanted && !Drafter::need(d, drafter, err_)) return false;
-    uint64_t need[2] = {};
-    const auto fits = [&](int first, bool draft, bool& yes) {
-        Stage::Setup s = all;
-        s.last = first;
-        if (!Stage::need(s, need[0], err_)) return false;
-        need[1] = 0;
-        if (first < layers) {
-            s.first = first, s.last = layers;
-            if (!Stage::need(s, need[1], err_)) return false;
+    const auto fits = [&](const Cut& c, bool& yes) {
+        const auto stages = stages_of(c, req);
+        yes = true;
+        for (size_t i = 0; i < stages.size(); ++i) {
+            if (!Stage::need(stages[i], need[i], err_)) return false;
+            if (c.draft && i + 1 == stages.size()) {
+                Drafter::Setup d;
+                d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = stages[i].chunk;
+                uint64_t bytes = 0;
+                if (!Drafter::need(d, bytes, err_)) return false;
+                need[i] += bytes;
+            }
+            yes = yes && need[i] <= room[i];
         }
-        need[first < layers ? 1 : 0] += draft ? drafter : 0;
-        yes = need[0] <= room[0] && need[1] <= room[1];
         return true;
     };
+    const bool wanted = req.draft && pack_.geo.draft.layers > 0, split = cards.size() > 1;
+    int most = split ? layers - 1 : layers, least = split ? 1 : layers;
+    if (split && req.gpus.given.size() == 2) most = least = std::clamp(static_cast<int>(req.gpus.given[0] * layers + 0.5), 1, layers - 1);
     for (const bool draft : {true, false}) {
         if (draft && !wanted) continue;
-        const bool given = cards.size() > 1 && req.gpus.given.size() == 2;
-        const int shared = given ? std::clamp(static_cast<int>(req.gpus.given[0] * layers + 0.5), 1, layers - 1) : 0;
-        const int most = given ? shared : cards.size() > 1 ? layers - 1 : layers, least = given ? shared : cards.size() > 1 ? 1 : layers;
-        for (int first = most; first >= least; --first) {
-            bool yes = false;
-            if (!fits(first, draft, yes)) return false;
-            if (!yes) continue;
-            cut = {first, draft};
-            if (wanted && !draft) basalt::log::warn("basalt museglimmer", "the drafter's %s do not fit beside the model: decoding without it", gib(drafter).c_str());
-            return true;
-        }
+        for (int streamed = 0; streamed <= most; ++streamed)
+            for (int first = most; first >= std::max(least, streamed); --first) {
+                bool yes = false;
+                if (!fits({first, streamed, draft}, yes)) return false;
+                if (!yes) continue;
+                cut = {first, streamed, draft};
+                if (wanted && !draft) basalt::log::warn("basalt museglimmer", "no room for the drafter beside the model: decoding without it");
+                return true;
+            }
     }
-    err_ = "the model needs " + gib(need[0] + need[1]) + " with a context of " + std::to_string(all.context) + ", and " + gib(room[0] + room[1]) + " are free; use a smaller --max-context or a second card";
+    err_ = "a context of " + std::to_string(context_) + " needs " + gib(need[0] + need[1]) + " even with every layer's matrices in host memory, and " + gib(room[0] + room[1]) +
+           " are free; use a smaller --max-context";
     return false;
 }
 
@@ -105,28 +121,19 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!map) return fail(err_);
     map_ = std::move(*map);
 
-    Stage::Setup s;
-    s.pack = &pack_, s.file = map_.data();
-    s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device;
-    s.last = g.n_layers, s.context = context_;
-    s.chunk = static_cast<int>(std::min<int64_t>(kChunk, context_));
-    s.ring = kRing;
-    s.window = g.draft.layers > 0 ? std::clamp(req.spec, 1, kRows) : 1;
     Cut cut;
-    if (!choose(req, s, cut)) return fail(err_);
-    if (!cut.draft) s.window = 1;
-    window_ = s.window;
-    for (int first = 0, card = 0; first < g.n_layers; first = s.last, ++card) {
-        s.first = first, s.last = card == 0 ? cut.first : g.n_layers;
-        if (card > 0) s.device = req.gpus.cards[static_cast<size_t>(card)].device;
+    if (!choose(req, cut)) return fail(err_);
+    for (const Stage::Setup& s : stages_of(cut, req)) {
+        chunk_ = s.chunk, window_ = s.window;
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1,
+        const std::string streamed = s.streamed > 0 ? ", " + std::to_string(s.streamed) + " of them streamed from host memory" : "";
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, streamed.c_str(),
                           s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str());
     }
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
-            if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(s.chunk) * static_cast<size_t>(g.n_embd) * 4, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
+            if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 4, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
             const core::OnDevice first(stages_[0]->device());
             if (!good(cudaEventCreateWithFlags(&c.given, cudaEventDisableTiming), "an event", err_)) return fail(err_);
             const core::OnDevice second(stages_[1]->device());
@@ -134,7 +141,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         }
     if (cut.draft) {
         Drafter::Setup d;
-        d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = s.chunk, d.last = stages_.back().get();
+        d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = chunk_, d.last = stages_.back().get();
         drafter_ = std::make_unique<Drafter>();
         if (!drafter_->open(d, err_)) return fail(err_);
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
@@ -156,7 +163,6 @@ bool Model::reset() {
 
 void Model::restored(int64_t position) {
     pos_ = position, last_rows_ = head_rows_ = 0;
-    if (drafter_) drafter_->rewind(position, false);
 }
 
 bool Model::keep(int64_t position) {
@@ -164,7 +170,6 @@ bool Model::keep(int64_t position) {
     if (position > pos_ || position <= pos_ - last_rows_) return err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(pos_), false;
     last_rows_ -= static_cast<int>(pos_ - position);
     pos_ = position;
-    if (drafter_) drafter_->rewind(position, true);
     return true;
 }
 
@@ -176,7 +181,7 @@ bool Model::settle() {
 
 // Every step only queues work, so the second card reads one chunk while the first reads the next.
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
-    if (n < 1 || n > kChunk || pos_ + n > context_ || (!prompt && n > window_)) return err_ = "a feed outside the chunk or the context", false;
+    if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > window_)) return err_ = "a feed outside the chunk or the context", false;
     Stage &a = *stages_.front(), &b = *stages_.back();
     const auto tap = [&](const Stage& s) {
         return drafter_ ? Stage::Tap([&](int l, const float* x, int rows, std::string& err) { return drafter_->tap(s, l, x, rows, prompt, err); }) : Stage::Tap();
@@ -216,14 +221,16 @@ bool Model::logits(int row, std::vector<float>& out) {
 bool Model::likeliest(int row, int32_t& token) { return have_head(row) && stages_.back()->likeliest(row - head_row_, token, err_); }
 
 bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>&, int32_t* ids, float* chance, int& made) {
-    return drafter_->draft(anchor, static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1)), ids, chance, made, err_);
+    return drafter_->draft(anchor, pos_, static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1)), ids, chance, made, err_);
 }
 
 void Model::running_state(core::RunningState& s) const {
-    stages_.front()->rings(pos_, s.regions);
+    const bool one = stages_.size() == 1;
+    stages_.front()->rings(s.regions);
+    if (drafter_) drafter_->rings(one ? s.regions : s.peer_regions);
     s.stream = stages_.front()->stream();
-    if (stages_.size() < 2) return;
-    stages_.back()->rings(pos_, s.peer_regions);
+    if (one) return;
+    stages_.back()->rings(s.peer_regions);
     s.peer_stream = stages_.back()->stream();
     s.peer_device = stages_.back()->device();
 }

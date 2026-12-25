@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(kThreads) attend_chunk_kernel(Attend a, int ro
     const size_t head = blockIdx.x, r0 = static_cast<size_t>(blockIdx.y) * kRowsHeld, r = r0 + mine;
     const bool live = r < static_cast<size_t>(rows);
     const int64_t pos = a.pos0 + static_cast<int64_t>(r), w = a.sh.window;
-    const auto first = [&](int64_t at) { return w > 0 && at - w + 1 > a.from ? at - w + 1 : a.from; };
+    const auto first = [&](int64_t at) { return w > 0 && at >= w ? at - w + 1 : 0; };
     const int64_t lo = first(pos), hi = pos + 1;
     const int64_t tile0 = first(a.pos0 + static_cast<int64_t>(r0)) / kTile;
     const int64_t tile1 = (a.pos0 + static_cast<int64_t>(min(r0 + kRowsHeld, static_cast<size_t>(rows))) - 1) / kTile;
