@@ -2,10 +2,13 @@
 // kernels fuse the last product of a step with the sum (mmq_vec_dot.cuh).
 #include "oldgpu/prompt_host.hpp"
 
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "oldgpu/prompt_host_isa.hpp"
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace basalt::oldgpu::prompt_host {
 
@@ -59,6 +62,34 @@ void product_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* 
         }
         out[r] = sum;
     }
+}
+
+namespace {
+
+/// Row by row through the product of one row.
+template <typename Scale, typename Product>
+void each_row(Product product, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    std::vector<int8_t> codes(static_cast<size_t>(cols));
+    std::vector<Scale> scales(static_cast<size_t>(cols / 128) * (16 / sizeof(Scale)));
+    for (int i = 0; i < n; ++i) {
+        for (int64_t k = 0; k < cols / 128; ++k) {
+            std::memcpy(scales.data() + k * static_cast<int64_t>(16 / sizeof(Scale)), rows[i] + k * stride, 16);
+            std::memcpy(codes.data() + k * 128, rows[i] + k * stride + 16, 128);
+        }
+        product(w, w_rows, cols, codes.data(), scales.data(), out[i]);
+    }
+}
+
+}  // namespace
+
+void products_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if (kernels::cpu::cpu_avx2_ok()) return products_iq4_xs_avx2(w, w_rows, cols, rows, stride, n, out);
+    each_row<float>(product_iq4_xs, w, w_rows, cols, rows, stride, n, out);
+}
+
+void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if (kernels::cpu::cpu_avx2_ok()) return products_q4_k_avx2(w, w_rows, cols, rows, stride, n, out);
+    each_row<uint16_t>(product_q4_k, w, w_rows, cols, rows, stride, n, out);
 }
 
 }  // namespace basalt::oldgpu::prompt_host

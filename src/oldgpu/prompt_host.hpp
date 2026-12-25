@@ -14,4 +14,9 @@ void product_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t
 /// The same for Q4_K rows. `scale_sums`: per 32 values the row's scale and its sum, the two halves mmq::quantize keeps.
 void product_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const uint16_t* scale_sums, float* out);
 
+/// The same products for `n` rows of the feed in one pass over the weights. rows[i]: the row as the card keeps it after
+/// mmq::quantize, its 128-value blocks `stride` bytes apart, each 16 bytes of scales and then the codes. out[i][w_rows].
+void products_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+
 }  // namespace basalt::oldgpu::prompt_host
