@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
+from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
                               ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
                               _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
 
@@ -813,14 +813,16 @@ class OutputParser(CodeTracker):
                 self._reset_scan()
                 self.state, self.lead = "content", True
 
-    def lacks_closer(self) -> bool:
-        """Whether the open call is complete but for its closing tag: a `</function>` ends it, after a value's end or the
-        name, not inside a value."""
-        body = self.buf.strip()
-        if self.state != "call" or not body.startswith(FUNC_START) or not body.endswith(FUNC_END):
-            return False
-        body = body[:-len(FUNC_END)].rstrip()
-        return body.endswith(PARAM_END) or body.find(">") == len(body) - 1
+    def _unclosed_call(self) -> ToolCall | None:
+        """The open call where only its closing tag is missing. The streamed reading decides, so that a reply gives the same
+        calls whether it streams or not."""
+        scan = type(self)(False, stream_tools=True)
+        scan.schemas, scan.state, scan.buf = self.schemas, "call", self.buf
+        scan._scan(final=True)
+        try:
+            return parse_tool_call(self.buf, self.schemas.get(scan.scall.name)) if scan.ss == "done" else None
+        except ValueError:
+            return None
 
     def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
@@ -838,7 +840,10 @@ class OutputParser(CodeTracker):
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "call" and capped:
+        call = self._unclosed_call() if self.state == "call" else None
+        if call is not None:
+            out.append(Event("tool_call", call=call))
+        if call is not None or self.state == "call" and capped:
             self.buf, self.state = "", "content"
             self._reset_scan()
             return out

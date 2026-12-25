@@ -694,15 +694,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if (in_call and finish != "length" and (hold.calls or markup_retried is not None)
                 and isinstance(parser, OutputParser) and parser.scall is None):
             last_evs = cut(parser.feed("", final=True))             # a closer at the reply's very end counts from here
-            if parser.lacks_closer():
-                last_evs += cut(parser.feed(parser.call_close, final=True))
-            elif parser.state == "call":
-                left_open = parser.call_open + parser.buf
+            left_open = parser.call_open + parser.buf if parser.state == "call" else ""
         if not parser_done:
             if (finish == "length" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
-                last_evs += cut(parser.finish(capped=True))         # a call the cap cut is dropped, not sent as text
+                evs = parser.finish(capped=True)                    # a call the cap cut is dropped, not sent as text
             else:
-                last_evs += cut(parser.finish())
+                evs = parser.finish()
+            if any(ev.kind == "tool_call" for ev in evs):           # it lacked only its closer
+                left_open = ""
+            last_evs += cut(evs)
         last_evs = last_evs + hold.end()
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"

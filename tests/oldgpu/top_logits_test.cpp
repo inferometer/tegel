@@ -170,7 +170,7 @@ void test_whole_rows() {
     p.penalty_present = -1.0f;
     check(basalt::model::short_list_len(p, d, 100) == 0, "a penalty that raises tokens takes the row");
     p.penalty_present = 1.0f, p.top_k = 0;
-    check(basalt::model::short_list_len(p, d, 1000) == 0, "penalties without a top_k take the row");
+    check(basalt::model::short_list_len(p, d, 1000) > 0, "penalties without a top_k take a list too");
     d = {}, p.penalty_present = 0.0f;
     check(basalt::model::short_list_len(p, d, 1000) > 0 && basalt::model::needs_sums(p), "no top_k takes a list with its sum");
     p.top_k = 99;
