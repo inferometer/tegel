@@ -59,6 +59,9 @@ public:
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    int attention_layers() const { return n_attn_; }
+    /// The first cell of the stage's `i`-th attention layer; a position takes kv_row_values() FP16 values.
+    uint16_t* cells(int i) const { return kv_ + static_cast<size_t>(i) * static_cast<size_t>(s_.context) * kv_row_values(g_.n_head_kv); }
     const RoutedExperts& experts() const { return experts_; }
 
 private:

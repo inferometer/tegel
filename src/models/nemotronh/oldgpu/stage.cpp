@@ -270,7 +270,7 @@ bool Stage::mamba(const Layer& l, const float* x, float* out, int rows, bool cor
 bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
     const int kv = g_.n_head_kv;
     const size_t q = static_cast<size_t>(g_.n_head) * kAttnDim;
-    uint16_t* cells = kv_ + static_cast<size_t>(l.state) * static_cast<size_t>(s_.context) * kv_row_values(kv);
+    uint16_t* cells = this->cells(l.state);
     float *key = in_, *value = in_ + static_cast<size_t>(rows) * static_cast<size_t>(kv) * kAttnDim;
     if (!dense_.run(stream_, l.q, x, proj_, rows, cores, err) || !dense_.run(stream_, l.k, x, key, rows, cores, err, true) ||
         !dense_.run(stream_, l.v, x, value, rows, cores, err, true))
