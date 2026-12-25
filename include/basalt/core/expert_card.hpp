@@ -23,10 +23,14 @@ public:
     static constexpr int kPartExperts = 16;
     static constexpr int kUploads = 4;           ///< experts on their way into places beside decoded tokens
 
+    /// An expert's bytes, and the zeros a card keeps after them for kernels that read on past the last row.
+    struct Size {
+        size_t bytes = 0, zeros = 0;
+    };
     struct Setup {
         int device = 0;
         cudaStream_t stream = nullptr;           ///< the owner's, on which the experts are read
-        size_t blob_bytes = 0;                   ///< an expert's room: the largest one's bytes
+        size_t blob_bytes = 0;                   ///< an expert's room: the largest one's bytes and zeros
         int parts = 0;
     };
     /// An expert's bytes in host memory. `pinned`: the card's link can read them where they are.
@@ -37,6 +41,7 @@ public:
     };
     struct Part {
         std::vector<int32_t> experts;            ///< in the order they lie
+        Size size;                               ///< of each
         const uint8_t* blob(size_t i) const { return dev + i * stride; }
 
         uint8_t* dev = nullptr;
@@ -54,8 +59,12 @@ public:
     void close();
     static size_t part_bytes(size_t blob_bytes) { return kPartExperts * blob_bytes; }
 
-    /// One place for each of `from`, filled with it, any host memory.
-    bool fill(const std::vector<const uint8_t*>& from, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// One place for each of `from`, as large as it and filled with it, any host memory.
+    struct Resident {
+        const uint8_t* from = nullptr;
+        Size size;
+    };
+    bool fill(const std::vector<Resident>& from, int64_t n_layers, int64_t n_expert, std::string& err);
     int64_t places() const { return cache_.slots(); }
     int64_t bytes() const { return cache_.bytes(); }
     uint8_t* place(int32_t p) { return cache_.device_slot(p); }
@@ -66,8 +75,8 @@ public:
     /// Bytes a second its link brings from page-locked memory, timed over the ring; nothing may be ahead in it.
     bool time_link(double& speed, std::string& err);
 
-    /// Fills the ring's next part, at most kPartExperts and at most parts() of them ahead of take().
-    bool send(const std::vector<Source>& experts, std::string& err);
+    /// Fills the ring's next part, at most kPartExperts of one size and at most parts() of them ahead of take().
+    bool send(const std::vector<Source>& experts, Size size, std::string& err);
     int parts() const { return static_cast<int>(ring_.size()); }
     /// Parts sent and not taken.
     int ahead() const { return ahead_; }
@@ -83,6 +92,7 @@ public:
         size_t at = 0;                           ///< in the part
         int32_t place = 0;
         uint8_t* keep = nullptr;                 ///< page-locked
+        size_t keep_bytes = 0;                   ///< the leaving expert's
     };
     bool done(const Part& p, const std::vector<Stay>& stay, std::string& err);
     bool settled(std::string& err);
