@@ -6,6 +6,8 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,7 +18,8 @@ namespace {
 bool memory = true;               // what the system gives
 uint64_t lockable = ~uint64_t{0}; // what the driver locks at most
 uint64_t bytes_read = 0, given_back = 0;
-bool wsl = false;                 // where the driver is asked before anything is read
+bool windows = false;             // its driver is asked before anything is read
+std::atomic<const uint8_t*> through{nullptr};   // the driver, in the first run
 enum class Reads { Fine, Fail, Throw } reads = Reads::Fine;
 int runs = 0;
 int failed = 0;
@@ -41,9 +44,19 @@ void RamAllocation::reset() {
     data_ = nullptr, bytes_ = capacity_ = 0;
 }
 uint64_t ram_padded(uint64_t bytes) { return (bytes + 4095) / 4096 * 4096; }
-std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t>, uint64_t end, uint64_t, uint64_t) { return {0, end}; }
-RamPin pin_ram(void*, uint64_t bytes, uint64_t, const std::vector<uint64_t>&, bool, const uint8_t**, bool) {
+std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t>, uint64_t end, uint64_t, uint64_t) {
+    std::vector<uint64_t> cuts;
+    for (uint64_t at = 0; at < end; at += 3 * 4096) cuts.push_back(at);
+    cuts.push_back(end);
+    return cuts;
+}
+RamPin pin_ram(void* base, uint64_t bytes, uint64_t, const std::vector<uint64_t>& cuts, bool, const uint8_t**, const std::function<void(uint64_t)>& slice_done) {
     RamPin p;
+    for (size_t i = 1; slice_done && i < cuts.size() && cuts[i] <= lockable; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        through = static_cast<uint8_t*>(base) + cuts[i];
+        slice_done(cuts[i]);
+    }
     p.registered_bytes = std::min(bytes, lockable);
     if (p.registered_bytes < bytes) p.refused = "out of memory";
     return p;
@@ -56,22 +69,21 @@ int LoadPlan::file(const std::string&) { return 0; }
 void LoadPlan::add(LoadItem item) { items_.push_back(std::move(item)); }
 bool Loader::run(const LoadPlan& plan, std::string& err) {
     plan.begin_reads();
-    if (++runs == 1 && !wsl && lockable < ~uint64_t{0}) {   // the driver refuses a part meanwhile
-        while (!plan.stopped()) std::this_thread::yield();
-        return err = "stopped", false;
-    }
+    const bool beside = ++runs == 1 && !windows;
     if (reads == Reads::Throw) throw std::bad_alloc();
     if (reads == Reads::Fail) return err = "short read", false;
     for (const LoadItem& i : plan.items()) {
+        if (!plan.may_write(i.host + i.bytes)) return err = "stopped", false;
+        check(!beside || i.host + i.bytes <= through, "nothing is read into memory the driver is not through with");
         for (uint64_t b = 0; b < i.bytes; ++b) i.host[b] = byte_of(i.off + b);
-        bytes_read += i.bytes;
     }
+    for (const LoadItem& i : plan.items()) bytes_read += i.bytes;   // of a run that is not stopped
     return true;
 }
 }  // namespace basalt::core
 bool basalt::platform::drop_mapped_view(const void*, uint64_t, uint64_t, uint64_t bytes) { return given_back += bytes, true; }
 uint64_t basalt::platform::system_page_size() { return 4096; }
-std::string basalt::platform::host_os_name() { return wsl ? "WSL2" : "Linux"; }
+bool basalt::platform::gpu_memory_pages() { return windows; }
 
 int main() {
     using basalt::oldgpu::RamExperts;
@@ -110,7 +122,7 @@ int main() {
     };
 
     for (const bool asks : {false, true}) {
-        wsl = asks;
+        windows = asks;
         const auto full = open(true, ~uint64_t{0}, false);
         check(full->bytes() == all + spares && full->refused().empty() && bytes_read == all && given_back == 0 && right(*full, 0, 0) && right(*full, 1, 3), "room for all holds all, each its own bytes");
         check(change(*full) && full->empty() == 10 && full->enter(1, 1) != nullptr, "their places go on to others");
@@ -127,7 +139,7 @@ int main() {
         check(change(*part) && part->empty() == 4, "whose places change hands");
         check(nobody(*open(true, spares + kLarge + kSmall + 100, true)), "all or nobody: a part is nobody");
     }
-    memory = true, lockable = ~uint64_t{0}, wsl = false;
+    memory = true, lockable = ~uint64_t{0}, windows = false;
     for (const Reads how : {Reads::Fail, Reads::Throw}) {
         reads = how, runs = 0;
         RamExperts r;

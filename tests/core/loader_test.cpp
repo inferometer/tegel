@@ -631,7 +631,7 @@ void page_cache_policy() {
 
 using namespace loader_test;
 
-/// A run says when it reads, and one that is stopped ends with a reason.
+/// A run says when it reads, asks before it writes to host memory, and ends with a reason when it may not.
 static void watched(const TestFile& f) {
     for (const bool ends : {false, true}) {
         std::vector<uint8_t> out(f.bytes.size());
@@ -639,13 +639,13 @@ static void watched(const TestFile& f) {
         LoadItem it;
         it.file = plan.file(f.path), it.bytes = out.size(), it.host = out.data();
         plan.add(it);
-        std::atomic<bool> stop{false};
         int begun = 0;
-        plan.watch([&] { ++begun, stop = ends; }, &stop);
+        const uint8_t* asked = nullptr;
+        plan.watch([&] { ++begun; }, [&](const uint8_t* end) { return asked = end, !ends; });
         Loader loader(1);   // the calling thread reads, after `begun`
         std::string err;
         check(loader.run(plan, err) == !ends && begun == 1 && err.empty() == !ends, "a watched run");
-        check(ends || out == f.bytes, "its bytes");
+        check(out == (ends ? std::vector<uint8_t>(out.size()) : f.bytes) && (ends || asked == out.data() + out.size()), "its bytes");
     }
 }
 

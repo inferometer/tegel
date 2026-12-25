@@ -5,9 +5,11 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <condition_variable>
 #include <exception>
 #include <mutex>
 #include <semaphore>
+#include <stop_token>
 #include <thread>
 #include <utility>
 
@@ -17,7 +19,8 @@ bool RamExperts::open(const Setup& s, std::string& err) {
     close();
     uint64_t want = places_.open(s.bytes, s.n_expert, s.order, s.room, s.spares);
     if (want == 0) return true;
-    if (!ram_.allocate(want, true, true, false)) {
+    // no huge pages: locking them can take ten times as long while the kernel gathers them, and reading them is hardly faster
+    if (!ram_.allocate(want, true, false, false)) {
         pin_.refused = "the system refused the memory";
         places_ = {};
         return true;
@@ -26,33 +29,43 @@ bool RamExperts::open(const Setup& s, std::string& err) {
     if (!ram_.allocation_pinned()) {
         const uint64_t all = core::ram_padded(want);
         // CUDA copies nothing that crosses from one locked slice into the next, so each starts with an expert
-        const auto lock = [&](bool by_slice) {
+        const auto lock = [&](const std::function<void(uint64_t)>& slice_done = {}) {
             constexpr uint64_t kSlice = uint64_t{256} << 20;
             const std::vector<uint64_t> cuts = core::ram_pin_slices(places_.starts(), core::ram_padded(want), platform::system_page_size(), kSlice);
-            pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false, nullptr, by_slice);
+            pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false, nullptr, slice_done);
             return pin_.registered_bytes >= want;
         };
         bool locked = false;
-        // the driver locks on one thread, for about as long as the drive reads the same bytes: both at once, except where it is
-        // likely to refuse a part
-        if (platform::kBoundHostRegistration || platform::host_os_name() == "WSL2") {
-            locked = lock(false);
+        // the driver locks on one thread, for about as long as the drive reads the same bytes: both at once, except under
+        // Windows' driver, which is likely to refuse a part
+        if (platform::gpu_memory_pages()) {
+            locked = lock();
         } else {
-            std::atomic<bool> stop{false};
+            // A slice is read into once the driver is through with it. Memory that a read touches first may have to be moved before
+            // it can be locked, which fails for huge pages that a read is writing into.
+            std::mutex mu;
+            std::condition_variable_any more;
+            uint64_t through = 0;
             std::binary_semaphore begun{0};
             std::once_flag once;
             const auto go = [&] { std::call_once(once, [&] { begun.release(); }); };
-            std::jthread reader([&] {
+            std::jthread reader([&](std::stop_token stop) {
                 try {
-                    placed = read(s, err, go, &stop);
+                    placed = read(s, err, go, [&](const uint8_t* end) {
+                        std::unique_lock lk(mu);
+                        return more.wait(lk, stop, [&] { return ram_.data() + through >= end; });
+                    });
                 } catch (const std::exception& e) {
                     err = std::string("reading the experts: ") + e.what();
                 }
                 go();
             });
             begun.acquire();   // the reader has mapped its buffers: each would have to wait for a slice
-            locked = lock(true);
-            stop = !locked;
+            locked = lock([&](uint64_t end) {
+                { std::lock_guard lk(mu); through = end; }
+                more.notify_all();
+            });
+            if (!locked) reader.request_stop();
             reader.join();
             if (locked && !placed) return false;
             if (!locked) placed = false, err.clear();
@@ -66,7 +79,7 @@ bool RamExperts::open(const Setup& s, std::string& err) {
                 return true;
             }
             core::unpin_ram(ram_.data(), pin_);   // the experts moved, and the slices with them
-            locked = lock(false);
+            locked = lock();
         }
         // the refused attempt may have backed the rest with memory, which the file's cache needs now
         if (const uint64_t rest = all - core::ram_padded(want); rest > 0) platform::drop_mapped_view(ram_.data() + core::ram_padded(want), rest, 0, rest);
@@ -75,9 +88,9 @@ bool RamExperts::open(const Setup& s, std::string& err) {
     return placed || read(s, err);
 }
 
-bool RamExperts::read(const Setup& s, std::string& err, std::function<void()> begun, const std::atomic<bool>* stop) const {
+bool RamExperts::read(const Setup& s, std::string& err, std::function<void()> begun, std::function<bool(const uint8_t*)> may_write) const {
     core::LoadPlan plan;
-    plan.watch(std::move(begun), stop);
+    plan.watch(std::move(begun), std::move(may_write));
     const int file = plan.file(s.file.path);
     for (const auto& [layer, expert] : places_.started()) {
         core::LoadItem item;

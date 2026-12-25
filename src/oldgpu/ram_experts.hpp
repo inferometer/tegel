@@ -7,7 +7,6 @@
 #include "basalt/core/ram_load.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <numeric>
@@ -146,8 +145,10 @@ public:
     RamExperts(const RamExperts&) = delete;
     RamExperts& operator=(const RamExperts&) = delete;
 
-    /// Reads the experts into their places while the driver page-locks them. If it refuses a part, the reading stops, and the
-    /// experts that fit what it gave are read anew; the others stay in the file. False with `err` when a read fails.
+    /// Reads the experts into their places behind the driver, which page-locks them; a slice it refuses is used unlocked. Under
+    /// Windows' driver, which limits a process, it is asked first, and the experts that fit what it gave are read; the others stay
+    /// in the file.
+    /// False with `err` when a read fails.
     bool open(const Setup& s, std::string& err);
     void close();
     uint64_t bytes() const { return bytes_; }
@@ -167,8 +168,8 @@ public:
     uint64_t room_of(int64_t layer, int64_t expert) const { return places_.room_of(layer, expert); }
 
 private:
-    /// Reads who has a place. `begun` and `stop`: LoadPlan::watch.
-    bool read(const Setup& s, std::string& err, std::function<void()> begun = {}, const std::atomic<bool>* stop = nullptr) const;
+    /// Reads who has a place. `begun` and `may_write`: LoadPlan::watch.
+    bool read(const Setup& s, std::string& err, std::function<void()> begun = {}, std::function<bool(const uint8_t*)> may_write = {}) const;
     uint8_t* in_ram(uint64_t at) const { return at == RamPlaces::kNowhere ? nullptr : ram_.data() + at; }
 
     RamPlaces places_;
