@@ -31,8 +31,9 @@ bool Drafter::load(std::string& err) {
     const int64_t E = width_, q = static_cast<int64_t>(d_.n_head) * d_.hd, kv = static_cast<int64_t>(d_.n_kv) * d_.hd, dyn = 4 * E / d_.conv_group;
     const auto m = [&](const std::string& name, int64_t n_out, int64_t n_in, Matrix& to) { return mem_.matrix(p, s_.file, "dflash." + name, n_out, n_in, to, err); };
     const auto f = [&](const std::string& name, int64_t n, const float*& to) { return mem_.f32(p, s_.file, "dflash." + name, n, to, err); };
+    const bool whole = p.find("dflash.fc.0.weight") == nullptr;   // the NVFP4 release's pack has a matrix a layer
     for (int j = 0; j < kTaps; ++j)
-        if (!mem_.matrix(p, s_.file, "dflash.fc.weight", E, E, fc_[j], err, j, kTaps)) return false;
+        if (whole ? !mem_.matrix(p, s_.file, "dflash.fc.weight", E, E, fc_[j], err, j, kTaps) : !m("fc." + std::to_string(j) + ".weight", E, E, fc_[j])) return false;
     if (!f("hidden_norm.weight", E, hidden_norm_) || !f("norm.weight", E, norm_) || !m("selector.hidden.weight", d_.rank, E, select_)) return false;
     if (d_.rank != kRank) return err = "the drafter's selector has rank " + std::to_string(d_.rank) + ", not 256", false;
     if (!pred_.open(p, s_.file, "dflash.selector.pred", vocab_, kRank, err) || !succ_.open(p, s_.file, "dflash.selector.succ", vocab_, kRank, err)) return false;

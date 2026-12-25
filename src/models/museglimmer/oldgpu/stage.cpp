@@ -76,6 +76,15 @@ bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name,
     return good(cudaMemcpy(d, halves ? static_cast<const void*>(wide.data()) : file + t->offset, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
 }
 
+static bool newer_form(const TensorRef* t) { return t != nullptr && basalt::oldgpu::block_type(t->type) != t->type; }
+
+/// The rows of the embedding or the head: NVFP4 planes fill the vocabulary's up to whole tiles.
+static int64_t vocab_rows(const Pack& pack, const std::string& name) {
+    const TensorRef* t = pack.find(name + ".weight");
+    const uint64_t n = static_cast<uint64_t>(pack.geo.n_vocab);
+    return static_cast<int64_t>(newer_form(t) && t->shape.size() == 2 && t->shape[1] > n && t->shape[1] - n < 128 ? t->shape[1] : n);
+}
+
 /// A matrix in a newer card's form and the FP32 scale beside it.
 static const TensorRef* find_form(const Pack& pack, const uint8_t* file, const std::string& name, int64_t rows, int64_t n_in, float& scale, std::string& err) {
     const TensorRef *t = pack.find(name + ".weight"), *s = pack.find(name + ".scale");
@@ -119,6 +128,7 @@ bool Memory::find(const Pack& pack, const uint8_t* file, const std::string& name
 }
 
 bool Memory::matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int part, int parts) {
+    if (parts == 1 && newer_form(pack.find(name))) return rows(pack, file, name.substr(0, name.rfind('.')), n_out, 0, n_out, n_in, true, out, err);
     if (!find(pack, file, name, n_out, n_in, out, err, parts)) return false;
     const size_t held = matrix_bytes(out.type, n_out, n_in);
     const uint8_t* from = out.w;
@@ -174,9 +184,9 @@ bool Stage::load(std::string& err) {
         l.sh = g_.shape(i);
         if (at * s_.hosted / layers() != (at + 1) * s_.hosted / layers()) l.hosted = at * s_.hosted / layers();
         const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to, bool card = true) {
-            const TensorRef* t = p.find(b + name + ".weight");
-            if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return mem_.rows(p, s_.file, b + name, n_out, 0, n_out, n_in, card, to, err);
-            return card ? mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err) : mem_.find(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
+            if (card) return mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
+            if (newer_form(p.find(b + name + ".weight"))) return mem_.rows(p, s_.file, b + name, n_out, 0, n_out, n_in, false, to, err);
+            return mem_.find(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
         };
         const auto mlp = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return m(name, n_out, n_in, to, l.hosted < 0); };
         const auto attention = [&] {
@@ -199,8 +209,8 @@ bool Stage::load(std::string& err) {
     }
     const bool ends = s_.last == g_.n_layers;
     return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err) &&
-           (!ends || (p.find("output.scale") != nullptr ? mem_.rows(p, s_.file, "output", g_.n_vocab, 0, g_.n_vocab, E, true, head_, err)
-                                                        : mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err)));
+           (!ends || (newer_form(p.find("output.weight")) ? mem_.rows(p, s_.file, "output", vocab_rows(p, "output"), 0, g_.n_vocab, E, true, head_, err)
+                                                          : mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err)));
 }
 
 bool Stage::buffers(std::string& err) {
@@ -271,7 +281,7 @@ bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err) {
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
     float scale = 1.0f;
-    if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) != nullptr;
+    if (newer_form(t)) return find_form(pack, file, "token_embd", vocab_rows(pack, "token_embd"), g.n_embd, scale, err) != nullptr;
     if (t != nullptr && t->type == basalt::oldgpu::kBf16 && t->bytes == basalt::oldgpu::form_bytes(t->type, g.n_vocab, g.n_embd)) return true;
     return err = "this card's runtime reads token_embd.weight in BF16, or in NVFP4 planes, FP8 or int8 rows with one FP32 scale", false;
 }
@@ -280,15 +290,16 @@ bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
     const size_t E = static_cast<size_t>(g.n_embd);
-    if (basalt::oldgpu::block_type(t->type) != t->type) {
+    if (newer_form(t)) {
         float scale = 1.0f;
-        if (find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) == nullptr) return false;
+        const int64_t held = vocab_rows(pack, "token_embd");
+        if (find_form(pack, file, "token_embd", held, g.n_embd, scale, err) == nullptr) return false;
         const auto type = static_cast<backend::QuantFormat>(basalt::oldgpu::block_type(t->type));
         const size_t values = static_cast<size_t>(backend::lowbit::block_elems(type)), bytes = static_cast<size_t>(backend::lowbit::block_bytes(type));
         std::vector<uint8_t> blocks(E / values * bytes);
         for (int r = 0; r < rows; ++r) {
             if (tokens[r] < 0 || tokens[r] >= g.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-            basalt::oldgpu::to_blocks(t->type, file + t->offset, g.n_vocab, g.n_embd, tokens[r], 1, blocks.data());
+            basalt::oldgpu::to_blocks(t->type, file + t->offset, held, g.n_embd, tokens[r], 1, blocks.data());
             for (size_t i = 0; i < E; ++i) out[static_cast<size_t>(r) * E + i] = scale * backend::lowbit::decode_elem(type, blocks.data() + i / values * bytes, static_cast<int>(i % values));
         }
         return true;
