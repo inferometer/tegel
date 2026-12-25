@@ -2,7 +2,7 @@
 //
 // The model-owned old-GPU forward loop lives behind this entry point: it loads the pack's dense/native weights through
 // the backend codec, keeps routed expert blobs host-backed through OpTable::cpu (CpuExpertOps), gathers the PLE
-// n-gram table from the mapped pack on the host, and drives the Qwen4 extension ops (linear/rms_norm/add_rows/rope/
+// n-gram table from the mapped pack on the host, and drives the Qwen4 extension ops (linear/rms_norm/add_rows/norm_rope/
 // hc/gdn/qsa/ple/shared_expert_gated) plus host router/sampling for one single-slot text session.
 #pragma once
 

@@ -62,11 +62,16 @@ private:
     int feed_rows() const override { return chunk_; }
     void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
+    /// feed()'s work; the position stays.
+    bool advance(const int32_t* tokens, int n, bool prompt);
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override { pos_ = position; }
+    void restored(int64_t position) override { pos_ = position, last_rows_ = 0; }
+    std::vector<model::ConversationCells> cells(int64_t positions) const override;
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
+    uint64_t weights_in_file() const override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;

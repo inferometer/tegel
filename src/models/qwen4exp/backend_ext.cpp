@@ -43,35 +43,26 @@ const Ops& empty_ops() {
 
 bool linear_format_supported(backend::QuantFormat fmt) {
     switch (fmt) {
-        case backend::QuantFormat::F32:
-        case backend::QuantFormat::F16:
-        case backend::QuantFormat::BF16:
-        case backend::QuantFormat::Q8_0:
-        case backend::QuantFormat::Q4_K:
-        case backend::QuantFormat::Q5_K:
-        case backend::QuantFormat::Q6_K:
-        case backend::QuantFormat::IQ2_XXS:
-        case backend::QuantFormat::IQ2_XS:
-        case backend::QuantFormat::IQ2_S:
-        case backend::QuantFormat::IQ3_XXS:
-        case backend::QuantFormat::IQ3_S:
-        case backend::QuantFormat::IQ4_NL:
-        case backend::QuantFormat::IQ4_XS:
-        case backend::QuantFormat::Q2_0:
-            return true;
-        default:
-            return false;
+#define KNOWN(F) case backend::QuantFormat::F:
+        QWEN4_DENSE_FORMATS(KNOWN)
+        QWEN4_RARE_DENSE_FORMATS(KNOWN)
+#undef KNOWN
+        return true;
+        default: return false;
     }
 }
 
-const char* linear_supported_formats() { return "F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_0"; }
+const char* linear_supported_formats() {
+#define NAME(F) "/" #F
+    return &(QWEN4_DENSE_FORMATS(NAME) QWEN4_RARE_DENSE_FORMATS(NAME))[1];
+#undef NAME
+}
 
 const char* op_name(OpBit bit) {
     switch (bit) {
         case OpBit::Linear: return "linear";
         case OpBit::RmsNorm: return "rms_norm";
         case OpBit::AddRows: return "add_rows";
-        case OpBit::Rope: return "rope";
         case OpBit::HcRead: return "hc_read";
         case OpBit::HcWrite: return "hc_write";
         case OpBit::GdnStep: return "gdn_step";
@@ -90,6 +81,8 @@ const char* op_name(OpBit bit) {
         case OpBit::RowHistoryKeep: return "row_history_keep";
         case OpBit::RowBest: return "row_best";
         case OpBit::RoutedAdd: return "routed_add";
+        case OpBit::NormRope: return "norm_rope";
+        case OpBit::RowHcRead: return "row_hc_read";
     }
     return nullptr;
 }
@@ -116,7 +109,6 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->linear != nullptr) mask |= op_bit(OpBit::Linear);
     if (ops->rms_norm != nullptr) mask |= op_bit(OpBit::RmsNorm);
     if (ops->add_rows != nullptr) mask |= op_bit(OpBit::AddRows);
-    if (ops->rope != nullptr) mask |= op_bit(OpBit::Rope);
     if (ops->hc_read != nullptr) mask |= op_bit(OpBit::HcRead);
     if (ops->hc_write != nullptr) mask |= op_bit(OpBit::HcWrite);
     if (ops->gdn_step != nullptr) mask |= op_bit(OpBit::GdnStep);
@@ -135,6 +127,8 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->row_history_keep != nullptr) mask |= op_bit(OpBit::RowHistoryKeep);
     if (ops->row_best != nullptr) mask |= op_bit(OpBit::RowBest);
     if (ops->routed_add != nullptr) mask |= op_bit(OpBit::RoutedAdd);
+    if (ops->norm_rope != nullptr) mask |= op_bit(OpBit::NormRope);
+    if (ops->row_hc_read != nullptr) mask |= op_bit(OpBit::RowHcRead);
     return mask;
 }
 

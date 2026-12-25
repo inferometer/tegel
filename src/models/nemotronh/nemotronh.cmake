@@ -16,7 +16,7 @@ if(BASALT_TEGEL_OLDGPU)   # the runtime for cards without FP8 tensor cores
   target_link_libraries(model_nemotronh PUBLIC nemotronh_kernels tegel_oldgpu engine_session)
   if(BUILD_TESTING)
     add_executable(nemotronh_oldgpu_parity src/models/nemotronh/oldgpu/kernels_parity.cpp)
-    target_link_libraries(nemotronh_oldgpu_parity PRIVATE nemotronh_kernels)
+    target_link_libraries(nemotronh_oldgpu_parity PRIVATE nemotronh_kernels core)
     basalt_gpu_test(MUST_RUN NAME nemotronh_oldgpu_parity COMMAND nemotronh_oldgpu_parity)
     set_tests_properties(nemotronh_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()

@@ -1,6 +1,7 @@
 // src/core/device.cu - the CUDA side of the runtime core.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/tensor_cores.hpp"
 #include "basalt/core/cuda_cc.hpp"
 // TEGEL-BEGIN: old-GPU backend capability probe (T2)
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -8,6 +9,7 @@
 #endif
 // TEGEL-END
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace basalt::core {
 
@@ -63,6 +66,40 @@ int plan_sms(int ordinal) {
         g_plan_sms[dev].store(v, std::memory_order_relaxed);
     }
     return v;
+}
+
+namespace {
+/// What the rule of tensor_cores.hpp needs of a card, read once; zeros, which has none, when the runtime cannot say.
+CardChip chip_of(int ordinal) {
+    struct Card {
+        std::once_flag once;
+        cudaDeviceProp prop{};
+    };
+    static Card cards[64];
+    if ((ordinal < 0 && cudaGetDevice(&ordinal) != cudaSuccess) || ordinal < 0 || ordinal >= 64) {
+        cudaGetLastError();
+        return {};
+    }
+    cudaDeviceProp& p = cards[ordinal].prop;
+    const auto chip = [&p] { return CardChip{10 * p.major + p.minor, p.multiProcessorCount, p.name}; };
+    std::call_once(cards[ordinal].once, [&] {
+        if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+            cudaGetLastError();
+            p = {};
+        }
+        if (chip().cc == 75 && !has_tensor_cores(chip()))
+            log::info("basalt", "CUDA%d has no tensor cores: it reads prompts as a GTX 10 card does, with byte dot products and FP32 attention", ordinal);
+    });
+    return chip();
+}
+}  // namespace
+
+bool device_tensor_cores(int ordinal) { return has_tensor_cores(chip_of(ordinal)); }
+
+bool devices_tensor_cores(const std::vector<int>& ordinals) {
+    std::vector<CardChip> chips;
+    for (const int o : ordinals) chips.push_back(chip_of(o));
+    return all_have_tensor_cores(chips);
 }
 
 int device_count() {

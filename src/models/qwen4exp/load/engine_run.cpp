@@ -160,7 +160,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 const basalt::core::ModelFile::Section* sec = model_file.find(name);
                 return sec != nullptr ? sec->bytes : 0;
             };
-            survey.dense_bytes = section_bytes("dense");
+            // int8 rows become Q8_0 as they are loaded, and FP8 rows BF16
+            survey.dense_bytes = section_bytes("dense") + (section_bytes("dense_i8") + section_bytes("head_i8")) / 32 * 34 + 2 * section_bytes("hc_fp8");
             survey.gguf_bytes = section_bytes("gguf");
             survey.experts_bytes = section_bytes("experts");
             survey.hc8_bytes = section_bytes("hc8");
@@ -168,9 +169,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             survey.has_dense_section = !srcs.dense.empty();
             survey.has_hc8_section = !srcs.hc8.empty();
             survey.has_vision_pack = !srcs.vision.empty();
-            survey.has_drafter_pack = !srcs.mtp_dense.empty() || !srcs.mtp_dense_index.empty() ||
-                                      !srcs.mtp_experts.empty() || !srcs.dflash2.empty() || !srcs.dmtp.empty();
-            survey.has_hc_fp8_section = model_file.meta().get("hc_fp8") != nullptr;
+            if (!srcs.mtp_dense.empty() || !srcs.dflash2.empty() || !srcs.dmtp.empty())
+                basalt::log::info("basalt generate", "this card's runtime does not draft with the pack's own drafter sections");
+            if (section_bytes("head_i8") > 0) survey.head_fmt = QF::Q8_0;
             survey.hc_fmt = QF::BF16;
             survey.router_fmt = QF::BF16;
             survey.norm_fmt = QF::F32;

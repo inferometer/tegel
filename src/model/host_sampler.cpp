@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -33,6 +34,20 @@ bool takes_best(const kernels::SamplerParams& p) { return p.greedy || p.temperat
 /// The tokens before the pick that the penalties count.
 int penalty_window(const kernels::SamplerParams& p, const HostDraw& d) {
     return d.history != nullptr ? std::min(p.penalty_last_n, d.history_len) : 0;
+}
+
+/// The ids that the penalties and a bias with `lowered` may lower, ascending.
+std::vector<int32_t> lowered_ids(const kernels::SamplerParams& p, const HostDraw& d) {
+    std::vector<int32_t> ids;
+    if (const int window = penalty_window(p, d); window > 0) {
+        std::copy_if(d.history + d.history_len - window, d.history + d.history_len, std::back_inserter(ids), [](int32_t v) { return v >= 0; });
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    }
+    if (d.bias == nullptr) return ids;
+    std::vector<int32_t> all;
+    std::set_union(ids.begin(), ids.end(), d.lowered->begin(), d.lowered->end(), std::back_inserter(all));
+    return all;
 }
 
 constexpr int kOpenList = 256;   // tokens that nearly always hold those a draw without a top_k is among
@@ -289,20 +304,24 @@ void join_share(ShortList& l, const ShortList& next) {
     l = std::move(both);
 }
 
+bool lowered_by(const float* bias, int n_vocab, std::vector<int32_t>& ids) {
+    ids.clear();
+    for (int v = 0; v < n_vocab; ++v) {
+        if (!(bias[v] <= 0.0f)) return false;
+        if (bias[v] < 0.0f) ids.push_back(v);
+    }
+    return true;
+}
+
 int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab) {
     const bool open = open_list(p);
     const int k = takes_best(p) ? 1 : open ? kOpenList : p.top_k;
-    if (d.bias != nullptr || d.allow_mask != nullptr) return 0;
-    int lowered = 0;   // penalised tokens, each of which may leave its place to the next one
-    if (const int window = penalty_window(p, d); window > 0) {
-        if (!(p.penalty_repeat >= 1.0f && p.penalty_freq >= 0.0f && p.penalty_present >= 0.0f)) return 0;   // may raise any token
-        if (needs_sums(p)) return 0;   // they are of the logits before the penalties
-        std::vector<int32_t> seen(d.history + d.history_len - window, d.history + d.history_len);
-        std::sort(seen.begin(), seen.end());
-        lowered = static_cast<int>(std::unique(seen.begin(), seen.end()) - seen.begin());
-    }
-    // one more than top_k: sample_host adds up a whole row in another order.  sample_short sees whether an open list suffices.
-    const int n = open ? k : k + 1 + lowered;
+    if ((d.bias != nullptr && d.lowered == nullptr) || d.allow_mask != nullptr) return 0;
+    if (penalty_window(p, d) > 0 && !(p.penalty_repeat >= 1.0f && p.penalty_freq >= 0.0f && p.penalty_present >= 0.0f))
+        return 0;   // may raise any token
+    // One more than top_k: sample_host adds up a whole row in another order.  Each lowered token may leave its place to the next
+    // one.  sample_short sees whether an open list suffices.
+    const int n = open ? k : k + 1 + static_cast<int>(lowered_ids(p, d).size());
     return n < n_vocab ? n : 0;
 }
 
@@ -310,6 +329,11 @@ bool needs_sums(const kernels::SamplerParams& p) { return open_list(p) && (p.top
 
 bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err) {
     HostDraw listed = d;
+    std::vector<float> bias;
+    if (d.bias != nullptr) {
+        for (const int32_t v : l.ids) bias.push_back(d.bias[v]);
+        listed.bias = bias.data();
+    }
     std::vector<int32_t> history;
     if (const int window = penalty_window(p, d); window > 0) {
         history.reserve(static_cast<size_t>(window));
@@ -326,7 +350,7 @@ bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const Hos
     } else {
         if (err = host_sampler_refusal(p); !err.empty()) return false;
         token = -1;
-        // Penalties only lower a token here, so none beyond the list is above the list's lowest logit before them.
+        // Penalties and a bias only lower a token here, so none beyond the list is above the list's lowest logit before them.
         std::vector<float> own;
         const float* logits = changed(l.logits.data(), n, p, listed, own);
         const float highest = largest(logits, n);
@@ -335,9 +359,18 @@ bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const Hos
         if (needs_sums(p)) {
             double sum = 0.0;
             for (const ShortList::Sum& s : l.sums) sum += s.weight * std::exp((static_cast<double>(s.base) - highest) / p.temperature);
-            constexpr double kRounding = 1e-9;   // far above that of the sums, whatever their order
-            beyond.least = sum * (1.0 - kRounding), beyond.most = sum * (1.0 + kRounding);
             if (!(sum > 0.0 && std::isfinite(sum))) return true;
+            // The sums are of the logits before the changes: the listed tokens' losses are known, those beyond the list have a bound.
+            const auto weigh = [&](float logit) { return std::exp((static_cast<double>(logit) - highest) / p.temperature); };
+            double lost = 0.0;
+            for (int i = 0; i < n; ++i)
+                if (logits[i] < l.logits[static_cast<size_t>(i)]) lost += weigh(l.logits[static_cast<size_t>(i)]) - weigh(logits[i]);
+            const std::vector<int32_t> lowered = lowered_ids(p, d);
+            const auto unlisted = std::count_if(lowered.begin(), lowered.end(),
+                                                [&](int32_t v) { return !std::binary_search(l.ids.begin(), l.ids.end(), v); });
+            constexpr double kRounding = 1e-9;   // far above that of the sums, whatever their order
+            beyond.most = sum * (1.0 + kRounding) - lost;
+            beyond.least = sum * (1.0 - kRounding) - lost - static_cast<double>(unlisted) * weigh(beyond.highest);
         }
         if (std::isfinite(highest)) token = pick_token(logits, n, highest, p, &beyond);
         if (token < 0) return true;

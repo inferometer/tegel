@@ -27,6 +27,8 @@ struct Matrix {
     bool int8 = false;   ///< the int8 products take it (Dense::load)
     size_t tail = 0;     ///< zeros behind the last row
     bool by_column = false;   ///< in the form of q8_columns.hpp, for inputs that are mostly zero (lay)
+    float scale = 1.0f;              ///< a factor of every output (pack_form.hpp)
+    const float* scales = nullptr;   ///< another for each, on the card; null: none
     bool on_cpu = false; ///< the CPU may compute its few rows: Q8_0 and FP8 rows then keep the CPU's order of sums on the card too
 };
 /// The bytes of [n_out][n_in] in `type`; 0 for a type or a width without products here.
@@ -71,6 +73,8 @@ public:
     bool run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x = false, int64_t ld_out = 0);
 
 private:
+    /// run() without the matrix's scales.
+    bool multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out);
     bool half_cores_ = false;
     uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *codes_low_ = nullptr;   ///< the rows' codes, and the low bytes of 16-bit ones
