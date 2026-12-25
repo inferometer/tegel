@@ -3,8 +3,9 @@
 // allocations, the page size.
 #include "memory_internal.hpp"
 
-#include <fstream>
-#include <string>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 namespace basalt::platform {
 
@@ -70,7 +71,7 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
 }
 
 void advise_random(const void*, uint64_t) {}
-uint64_t drive_read_bytes() { return 0; }
+uint64_t thread_drive_bytes() { return 0; }
 #else
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
@@ -103,13 +104,9 @@ void advise_random(const void* p, uint64_t bytes) {
     if (p != nullptr && from < to) (void) madvise((void*) from, (size_t) (to - from), MADV_RANDOM);
 }
 
-uint64_t drive_read_bytes() {
-    std::ifstream io("/proc/self/io");
-    std::string name;
-    uint64_t v = 0;
-    while (io >> name >> v)
-        if (name == "read_bytes:") return v;
-    return 0;
+uint64_t thread_drive_bytes() {
+    rusage u{};
+    return getrusage(RUSAGE_THREAD, &u) == 0 ? static_cast<uint64_t>(u.ru_inblock) * 512 : 0;   // counted in sectors
 }
 #endif
 

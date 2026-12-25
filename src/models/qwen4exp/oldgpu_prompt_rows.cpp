@@ -4,7 +4,6 @@
 #include "oldgpu/parts.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <utility>
 
 namespace basalt::models::qwen4exp::oldgpu {
@@ -13,10 +12,11 @@ using basalt::oldgpu::in_parts;
 using basalt::oldgpu::on_thread;
 using kernels::PLE_N_HEADS;
 
-void PromptRows::open(const kernels::PleConsts& c, Ask ask, Read read) {
+void PromptRows::open(const kernels::PleConsts& c, Ask ask, Read read, Drive drive) {
     consts_ = c;
     ask_ = std::move(ask);
     read_ = std::move(read);
+    drive_ = std::move(drive);
 }
 
 void PromptRows::Chunk::set(int64_t at, int32_t before2, int32_t before1, const int32_t* t, int count) {
@@ -26,6 +26,7 @@ void PromptRows::Chunk::set(int64_t at, int32_t before2, int32_t before1, const 
     tokens[1] = before1;
     std::copy_n(t, count, tokens.begin() + 2);
     asked = false;
+    from_drive = 0;
 }
 
 void PromptRows::name_rows(Chunk& c) const {
@@ -36,18 +37,36 @@ void PromptRows::name_rows(Chunk& c) const {
 
 /// Asks for the rows of `c`, over a few threads or on this one, until stop().
 void PromptRows::ask_rows(Chunk& c, bool parts) {
-    constexpr int kAtATime = 16;       // tokens
-    constexpr double kInRamUs = 1.0;   // a row that lies in RAM is asked for in less
+    constexpr int kAtATime = 16;   // tokens
+    std::atomic<uint64_t> bytes{0}, rows{0};
     const auto some = [&](int from, int to, std::string&) {
-        for (int at = from; at < to && !stop_.load(std::memory_order_relaxed); at += kAtATime)
+        const uint64_t before = drive_();
+        int at = from;
+        for (; at < to && !stop_.load(std::memory_order_relaxed); at += kAtATime)
             ask_(&c.rows[static_cast<size_t>(at) * PLE_N_HEADS], static_cast<size_t>(std::min(kAtATime, to - at)) * PLE_N_HEADS);
+        bytes += drive_() - before;
+        rows += static_cast<uint64_t>(std::min(at, to) - from) * PLE_N_HEADS;
         return true;
     };
     std::string none;
-    const auto t0 = std::chrono::steady_clock::now();
     (void) (parts ? in_parts(c.n(), none, some) : some(0, c.n(), none));
-    from_drive_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() > kInRamUs * static_cast<double>(c.rows.size());
+    c.from_drive = bytes;
     c.asked = true;
+    tally_.rows += rows;
+    tally_.asked += bytes;
+}
+
+bool PromptRows::read_rows(std::string& err) {
+    std::atomic<uint64_t> bytes{0};
+    const bool ok = in_parts(now_.n(), err, [&](int from, int to, std::string& e) {
+        const uint64_t before = drive_();
+        const bool done = read_(now_.rows.data(), from, to, e);
+        bytes += drive_() - before;
+        return done;
+    });
+    tally_.missed += bytes;
+    kept_ = kept_ && bytes <= now_.from_drive / 4;
+    return ok;
 }
 
 void PromptRows::stop() {
@@ -61,6 +80,13 @@ void PromptRows::stop() {
 void PromptRows::coming(std::span<const int32_t> tokens) {
     stop();
     coming_ = tokens;
+    kept_ = true;
+    tally_ = {};
+}
+
+PromptRows::Tally PromptRows::tally() {
+    stop();
+    return tally_;
 }
 
 void PromptRows::name(const std::vector<int32_t>& seq, int64_t pos, int n) {
@@ -80,7 +106,7 @@ void PromptRows::begin(const std::vector<int32_t>& seq, int64_t pos, int n) {
         else name_rows(now_);
         next_.pos = -1;
         if (!now_.asked) ask_rows(now_, true);
-        read_ok_ = read(read_err_);
+        read_ok_ = read_rows(read_err_);
     });
 }
 
@@ -91,7 +117,7 @@ bool PromptRows::land(std::string& err) {
 }
 
 void PromptRows::ahead(int n) {
-    if (n <= 0 || !from_drive_) return;
+    if (n <= 0 || now_.from_drive == 0 || !kept_) return;
     const std::vector<int32_t>& t = now_.tokens;
     next_.set(now_.pos + now_.n(), t[t.size() - 2], t.back(), coming_.data(), n);
     on_thread(asking_, [this] {

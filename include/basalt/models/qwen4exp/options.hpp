@@ -23,6 +23,7 @@ struct Options : CommonOptions {
     int64_t first_request_bytes = 0;
     int64_t ple_row_cache = model::flag_default::ple_row_cache;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = model::flag_default::ple_inflight;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+    bool no_ple_ahead = false;   ///< GTX 10 to RTX 30: a chunk's rows are asked for when it begins, not while the one before it runs
     double ple_delay_us = model::flag_default::ple_delay_us;   ///< fault injection: every row read completes no earlier than this
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two

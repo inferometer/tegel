@@ -229,8 +229,6 @@ public:
     int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens, read_from_ = -1; }
     void coming(std::span<const int32_t> tokens) override;
-    int64_t coming_tokens_ = 0;      // of the prompt being read, and what the drives had given before it
-    uint64_t drive_before_ = 0;
     bool hold(int64_t positions) override;
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
@@ -938,7 +936,7 @@ private:
     bool find_top(int rows, int n, float temperature);
     PromptRows prompt_rows_;
     void ask_ple_rows(const uint32_t* ids, size_t n) const;
-    bool decode_ple_rows(const uint32_t* ids, int rows, std::string& err) const;
+    bool decode_ple_rows(const uint32_t* ids, int from, int to, std::string& err) const;
     bool fill_chunk_meta(int rows, int64_t pos0);
     bool upload_chunk_meta(int rows);
     bool read_inputs(int rows);
@@ -1496,7 +1494,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
             return false;
         }
         prompt_rows_.open(consts, [this](const uint32_t* ids, size_t n) { ask_ple_rows(ids, n); },
-                          [this](const uint32_t* ids, int rows, std::string& err) { return decode_ple_rows(ids, rows, err); });
+                          [this](const uint32_t* ids, int from, int to, std::string& err) { return decode_ple_rows(ids, from, to, err); }, platform::thread_drive_bytes);
         const auto meta_int = [&](const char* key, int64_t def) -> int64_t {
             const basalt::MetaValue* v = gguf_->get(key);
             return v != nullptr && v->is_num() ? static_cast<int64_t>(v->num()) : def;
@@ -2676,43 +2674,40 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
 }
 
 void OldGpuQwen4Runtime::coming(std::span<const int32_t> tokens) {
-    const int64_t read = coming_tokens_ - prompt_rows_.left();
+    const PromptRows::Tally t = prompt_rows_.tally();
+    const uint64_t page = platform::system_page_size();
+    if (const uint64_t bytes = t.asked + t.missed; bytes > 0)
+        basalt::log::info("basalt generate", "n-gram rows of the prompt: %.1f MB read from the drive, %.2f of a %d-byte page for each of %llu rows; %.1f MB of it not until they were needed",
+                          static_cast<double>(bytes) / 1e6, static_cast<double>(bytes) / static_cast<double>(std::max<uint64_t>(t.rows, 1) * page),
+                          static_cast<int>(page), static_cast<unsigned long long>(t.rows), static_cast<double>(t.missed) / 1e6);
     prompt_rows_.coming(tokens);
-    const uint64_t drive = has_ple_ ? platform::drive_read_bytes() : 0, got = drive - drive_before_;
-    if (read > 0 && got >= 1 << 20)
-        basalt::log::info("basalt generate", "%lld prompt tokens: %.1f MB read from the drive, %.2f of a page for every n-gram row", static_cast<long long>(read),
-                          static_cast<double>(got) / 1e6, static_cast<double>(got) / static_cast<double>(read * basalt::kernels::PLE_N_HEADS * 4096));
-    coming_tokens_ = static_cast<int64_t>(tokens.size());
-    drive_before_ = drive;
 }
 
 void OldGpuQwen4Runtime::ask_ple_rows(const uint32_t* ids, size_t n) const {
     ngram::prefetch_mapped_rows(ple_table_base_, static_cast<uint64_t>(ple_table_rows_), static_cast<uint32_t>(ple_table_row_bytes_), ids, n);
 }
 
-bool OldGpuQwen4Runtime::decode_ple_rows(const uint32_t* ids, int rows, std::string& err) const {
+bool OldGpuQwen4Runtime::decode_ple_rows(const uint32_t* ids, int from, int to, std::string& err) const {
     const int64_t N = gm_.n_embd;
     const int64_t pdim = ple_table_cols_;
     const int n_heads = basalt::kernels::PLE_N_HEADS;
-    return in_parts(rows, err, [&](int from, int to, std::string& e) {
-        std::string derr;
-        for (int i = from; i < to; ++i) {
-            float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-            for (int h = 0; h < n_heads; ++h) {
-                const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
-                if (static_cast<int64_t>(rid) >= ple_table_rows_) {
-                    e = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
-                    return false;
-                }
-                const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
-                if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_, dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
-                    e = "PLE table row decode: " + derr;
-                    return false;
-                }
+    std::string derr;
+    for (int i = from; i < to; ++i) {
+        float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
+        for (int h = 0; h < n_heads; ++h) {
+            const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
+            if (static_cast<int64_t>(rid) >= ple_table_rows_) {
+                err = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
+                return false;
+            }
+            const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
+            if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_, dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
+                err = "PLE table row decode: " + derr;
+                return false;
             }
         }
-        return true;
-    });
+    }
+    return true;
 }
 
 bool OldGpuQwen4Runtime::fill_chunk_meta(int rows, int64_t pos0) {
@@ -3143,7 +3138,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         if (has_ple_ && li == gm_.ple_layer) {
             if (r0 == 0) {
                 if (!prompt_rows_.land(err_)) return false;
-                prompt_rows_.ahead(next_rows(prompt_rows_.left()));
+                if (!o_.no_ple_ahead) prompt_rows_.ahead(next_rows(prompt_rows_.left()));
             }
             if (!send_table(d_ple_emb_, h_ple_emb_ + r0 * N, static_cast<size_t>(n * N) * sizeof(float), rows, "PLE emb")) return false;
             backend_ext::PleArgs pa;
