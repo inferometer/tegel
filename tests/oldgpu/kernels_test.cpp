@@ -3,6 +3,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -105,6 +106,27 @@ constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  Quan
                                   QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0};
 
 /// Rows of random codes with scales of about 0.001: the integer products keep a sum of 32 inputs in FP16.
+void rows_from_the_host() {
+    const int width = 768;
+    bool equal = true;
+    for (const int rows : {1, 5, 1000}) {
+        const std::vector<float> from = normal(static_cast<size_t>(rows) * width);
+        std::vector<int32_t> to(static_cast<size_t>(rows));
+        std::iota(to.begin(), to.end(), 0);
+        std::shuffle(to.begin(), to.end(), rng);
+        float* host = nullptr;
+        cudaHostAlloc(reinterpret_cast<void**>(&host), from.size() * 4, cudaHostAllocMapped);
+        std::copy(from.begin(), from.end(), host);
+        Dev<int32_t> places(to);
+        Dev<float> out(from.size());
+        land_rows(host, out.p, places.p, rows, width, nullptr);
+        const std::vector<float> got = out.host();
+        for (size_t r = 0; r < to.size(); ++r) equal &= std::memcmp(&got[static_cast<size_t>(to[r]) * width], &from[r * width], width * 4) == 0;
+        cudaFreeHost(host);
+    }
+    check(equal, "1, 5 and 1000 rows from host memory in their places");
+}
+
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int bytes = backend::lowbit::block_bytes(f);
     const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K;
@@ -180,6 +202,7 @@ int main() {
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         router(512, 10), router(128, 6);
         pairs_sum();
+        rows_from_the_host();
         for (const QuantFormat f : kTypes) experts(f, f, true, {}), experts(f, QuantFormat::Q8_0, false, {});
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
         experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});

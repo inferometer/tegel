@@ -40,7 +40,7 @@ std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
         return s.model->rounds();
     });
     for (const int d : cards) {
-        e.device = d, e.helper = !sides.empty();
+        e.device = d, e.reader = s.device, e.helper = !sides.empty();
         // full chunks keep the main card's experts waiting for the layer's other work, so its link runs further ahead
         e.parts = s.full_chunks && cards.size() > 1 && !e.helper ? kLongRing : kRing;
         sides.push_back(e);
@@ -389,13 +389,13 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     }
     if (wait && !settle_arrivals(err)) return false;
     ExpertSide::Rows rows;
-    rows.layer = c.layer, rows.rows = c.rows, rows.rounded = rounds_ && c.prompt && c.rows > kSharedRows;
+    rows.layer = c.layer, rows.rows = c.rows, rows.alone = c.prompt && c.rows > kSharedRows, rows.rounded = rounds_ && rows.alone;
     rows.x = c.x, rows.host_x = c.host_x, rows.out = c.out, rows.host_out = c.host_out;
     std::vector<std::vector<Group>> up = deal(std::move(coming));
     for (size_t i = sides_.size(); i-- > 0;) {   // the helper first: the main card still has the mixer
         ExpertSide& side = *sides_[i];
         side.begin();
-        if (side.helper())
+        if (side.helper() && !rows.alone)
             for (const std::vector<Group>* gs : {&here[i], &up[i]})
                 for (const Group& g : *gs)
                     for (const int32_t p : g.pairs) c.off[p] = 1;
