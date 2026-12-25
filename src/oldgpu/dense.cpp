@@ -4,10 +4,14 @@
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "basalt/log.hpp"
 #include "oldgpu/q8_columns.hpp"
 #include "oldgpu/row_product.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -31,6 +35,16 @@ bool int8_cores() {
 bool on_half(int type) { return type == kBf16 || type == kMxfp8; }
 /// Weights of 8 bits lose to 8-bit activations what they hold over fewer bits.
 bool on_wide(int type) { return type == kQ8; }
+
+/// Once a type and shape.
+void say_fp32(const Matrix& m) {
+    static std::mutex mu;
+    static std::set<std::tuple<int, int, int>> said;
+    const std::lock_guard<std::mutex> lk(mu);
+    if (!said.emplace(m.type, m.n_out, m.n_in).second) return;
+    log::warn("basalt", "no int8 product takes the %d x %d matrices in %s on this card: a long prompt multiplies them in FP32, which is slow", m.n_out, m.n_in,
+              backend::quant_format_name(static_cast<backend::QuantFormat>(m.type)));
+}
 
 }  // namespace
 
@@ -119,9 +133,11 @@ bool Dense::open(const Room& room, std::string& err) {
 }
 
 void Dense::load(Matrix& m) const {
-    m.int8 = int8_ && !on_half(m.type) && mmq::supported(m.type) && (!on_wide(m.type) || codes_low_ != nullptr) && mmq::fits(m.type, m.n_out) &&
-             mmq::read_past_bytes(m.type, m.n_in) <= m.tail;
+    const bool codes = int8_ && !on_half(m.type);
+    const bool taken = codes && mmq::supported(m.type) && (!on_wide(m.type) || codes_low_ != nullptr) && mmq::read_past_bytes(m.type, m.n_in) <= m.tail;
+    m.int8 = taken && mmq::fits(m.type, m.n_out);   // which says itself when a card has no tile
     if (m.int8) mmq::load(m.type, m.n_out, false, on_wide(m.type));
+    else if (codes && !taken) say_fp32(m);
 }
 
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {

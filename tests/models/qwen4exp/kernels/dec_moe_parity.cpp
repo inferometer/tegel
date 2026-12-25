@@ -23,6 +23,7 @@
 // --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the route + wait
 // with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer).
 #include "dec_moe_parity.hpp"
+#include "../../../common/card_below.hpp"
 
 using namespace dec_moe_parity_test;
 
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
     ck(cudaGetDeviceCount(&ndev), "device count");
-    const bool two = ndev >= 2;
+    const bool two = ndev >= 2 && !basalt::test::card_below(1, 8, 0, "the second card's part of this test");
     std::printf("dec_moe_parity: %d device(s)%s\n", ndev, two ? " (window test on device 1)" : "");
     // the layers' formats; by default the first layer of each pair
     std::vector<std::pair<int, int>> fmt(64, {-1, -1});

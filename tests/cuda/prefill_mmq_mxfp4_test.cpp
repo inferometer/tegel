@@ -18,6 +18,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -475,6 +476,7 @@ void bench(cudaStream_t s, const Gate& gate) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(6, 1, "the prompt products")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

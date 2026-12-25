@@ -21,12 +21,6 @@ int launch_groups(const RowCall& c, int from) {
     return from + groups * V;
 }
 
-/// Whether the current device is of sm_80 or later.
-bool ampere() {
-    int device = 0, major = 0;
-    return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 8;
-}
-
 /// Windows by eights, the rest by fours and less.  Two weight rows a thread share its reads of the activations.  With a
 /// single row of activations that pays on the older cards only, and only in a matrix of enough rows to keep all threads busy.
 template <QuantFormat F>
@@ -36,7 +30,7 @@ bool launch(const RowCall& c) {
     at = launch_groups<F, 2, 4, T>(c, at);
     at = launch_groups<F, 2, 3, T>(c, at);
     at = launch_groups<F, 2, 2, T>(c, at);
-    if (c.n_out >= 4096 && !ampere()) at = launch_groups<F, 2, 1, T>(c, at);
+    if (c.n_out >= 4096 && c.arch < 800) at = launch_groups<F, 2, 1, T>(c, at);
     launch_groups<F, 1, 1, T>(c, at);
     return true;
 }

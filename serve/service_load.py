@@ -80,6 +80,7 @@ class ServiceLoad:
         self.loading = True
         try:
             self._ensure_loaded()
+            self.drop_undrawn_defaults()
             if self.on_loaded is not None:
                 self.on_loaded()
             # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
@@ -90,6 +91,16 @@ class ServiceLoad:
             raise
         finally:
             self.loading = False
+
+    def drop_undrawn_defaults(self) -> None:
+        """Leave out the server's defaults for sampler fields the loaded model cannot draw with on this card: each request
+        would be refused for a field it never sent. A request's own field still is."""
+        info = getattr(self.engine, "info", None)
+        undrawn = str(info.get("undrawn") or "").split(",") if isinstance(info, dict) else []
+        gone = [k for k in self.sampling_defaults if k in undrawn]
+        if gone:
+            self.sampling_defaults = {k: v for k, v in self.sampling_defaults.items() if k not in gone}
+            print(f"[server] warning: no default {', '.join(gone)}: this model cannot draw with it on this card", flush=True)
 
     def _ensure_loaded(self):
         if self.stopping.is_set():

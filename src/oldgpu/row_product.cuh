@@ -46,13 +46,15 @@ int launch_groups(const RowCall& c, int from) {
     return from + groups * V;
 }
 
-/// Windows by eights, the rest by fours and less.  `One`: the weight rows a thread takes with a single activation row,
-/// `Few`: with two to four, whose reads cost more.
-template <QuantFormat F, int One, int Few>
+/// Windows by eights, the rest by fours and less, two weight rows a thread.  With a single activation row a thread takes
+/// `One`, and `Old` on cards before sm_70, where a second weight row costs more threads than it saves in reads.
+template <QuantFormat F, int One = 2, int Old = 1>
 void launch_rows(const RowCall& c) {
     int at = launch_window<F, 3, 8, 128>(c);
-    at = launch_groups<F, Few, 4, 128 / Few>(c, at);
-    at = c.rows - at == 3 ? launch_groups<F, Few, 3, 128 / Few>(c, at) : launch_groups<F, Few, 2, 128 / Few>(c, at);
+    at = launch_groups<F, 2, 4, 64>(c, at);
+    at = c.rows - at == 3 ? launch_groups<F, 2, 3, 64>(c, at) : launch_groups<F, 2, 2, 64>(c, at);
+    if constexpr (kOldestArch < 700 && Old != One)
+        if (c.arch < 700) at = launch_groups<F, Old, 1, 128 / Old>(c, at);
     launch_groups<F, One, 1, 128 / One>(c, at);
 }
 
