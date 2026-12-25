@@ -13,6 +13,8 @@ constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr int kKeys = 128;              ///< cells of a step
 constexpr int kSlice = 32;              ///< of the keys' values, then of the cells, staged at a time
 constexpr int kSliceLd = kSlice + 8;    ///< eight neighbouring rows reach different banks
+constexpr int kKeySlices = kDim / kSlice, kValueSlices = kKeys / kSlice;
+constexpr int kAhead = 3;               ///< slices whose reads are under way
 
 /// Where value `col` of a row of whole banks lies: eight neighbouring rows reach different ones.
 __device__ __forceinline__ int spread(int row, int col) { return col ^ ((row & 7) << 3); }
@@ -21,22 +23,22 @@ __device__ __forceinline__ uint32_t pack(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// Without tensor cores these are empty, and the kernel over them is never launched.
+// Below sm_75 these are empty, and the kernel over them is never launched.
 __device__ __forceinline__ void load4(uint32_t (&r)[4], const void* p) {
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
 #endif
 }
 __device__ __forceinline__ void load4_turned(uint32_t (&r)[4], const void* p) {
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
 #endif
 }
 /// c [16][8] += a [16][16] b [16][8], as two products of eight: every card rounds alike.
 __device__ __forceinline__ void product(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 750
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
@@ -76,23 +78,31 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
     const uint16_t *ck = c.k + g * c.cells * kDim, *cv = c.v + g * c.cells * kDim;
     float top = -FLT_MAX, sum = 0.0f;
     float o[2][4][4] = {};     // [16 queries][8 values]
-    uint4 mine[kSlice / 8];
+    // a slice is read kAhead slices before its turn: a thread half a cell's of the keys, or 32 of a cell's values
+    uint4 keys[kAhead][kSlice / 16], values[kAhead][kSlice / 8];
+    const int cell = t >> 1, half = t & 1, row = t >> 3, col = (t & 7) * kSlice;
+    const auto read_keys = [&](int64_t from, int step) {
+        const uint4* at = reinterpret_cast<const uint4*>(ck + min(from + cell, end - 1) * kDim + step * kSlice) + half * (kSlice / 16);
+#pragma unroll
+        for (int i = 0; i < kSlice / 16; ++i) keys[step % kAhead][i] = at[i];
+    };
+    const auto read_values = [&](int64_t from, int step) {
+        const uint4* at = reinterpret_cast<const uint4*>(cv + min(from + step * kSlice + row, end - 1) * kDim + col);
+#pragma unroll
+        for (int i = 0; i < kSlice / 8; ++i) values[step % kAhead][i] = at[i];
+    };
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i) read_keys(0, i);
     for (int64_t k0 = 0; k0 < end; k0 += kKeys) {
         const int n = static_cast<int>(min(end - k0, static_cast<int64_t>(kKeys)));
-        // scores: a warp 16 cells against every query, a slice of the values at a time; a thread stages half a cell's slice
+        // scores: a warp 16 cells against every query, a slice of the values at a time
         float acc[4][4] = {};  // [16 cells][8 queries]
-        const int cell = t >> 1, half = t & 1;
-        const auto load_keys = [&](int step) {
-            const uint4* from = reinterpret_cast<const uint4*>(ck + (k0 + min(cell, n - 1)) * kDim + step * kSlice) + half * (kSlice / 16);
 #pragma unroll
-            for (int i = 0; i < kSlice / 16; ++i) mine[i] = from[i];
-        };
-        load_keys(0);
-#pragma unroll 1
-        for (int step = 0; step < kDim / kSlice; ++step) {
+        for (int step = 0; step < kKeySlices; ++step) {
 #pragma unroll
-            for (int i = 0; i < kSlice / 16; ++i) reinterpret_cast<uint4*>(m.k[cell])[half * (kSlice / 16) + i] = mine[i];
-            if (step + 1 < kDim / kSlice) load_keys(step + 1);
+            for (int i = 0; i < kSlice / 16; ++i) reinterpret_cast<uint4*>(m.k[cell])[half * (kSlice / 16) + i] = keys[step % kAhead][i];
+            if (step + kAhead < kKeySlices) read_keys(k0, step + kAhead);
+            else read_values(k0, step + kAhead - kKeySlices);
             __syncthreads();
 #pragma unroll
             for (int k = 0; k < kSlice / 16; ++k) {
@@ -144,13 +154,7 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
         sum = fmaf(sum, fade, more), top = high;
         if (warp == 0) m.fade[lane] = fade;
         // values: a warp 32 of them for every query, a slice of the cells at a time
-        const int row = t >> 3, col = (t & 7) * kSlice, steps = (n + kSlice - 1) / kSlice;
-        const auto load_values = [&](int step) {
-            const uint4* from = reinterpret_cast<const uint4*>(cv + (k0 + min(step * kSlice + row, n - 1)) * kDim + col);
-#pragma unroll
-            for (int i = 0; i < kSlice / 8; ++i) mine[i] = from[i];
-        };
-        load_values(0);
+        const int steps = (n + kSlice - 1) / kSlice;
         __syncthreads();
 #pragma unroll
         for (int a = 0; a < 2; ++a)
@@ -160,11 +164,13 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
 #pragma unroll
                 for (int j = 0; j < 4; ++j) o[a][j][i] *= f;
             }
-#pragma unroll 1
-        for (int step = 0; step < steps; ++step) {
 #pragma unroll
-            for (int i = 0; i < kSlice / 8; ++i) *reinterpret_cast<uint4*>(m.v + row * kDim + spread(row, col + i * 8)) = mine[i];
-            if (step + 1 < steps) load_values(step + 1);
+        for (int step = 0; step < kValueSlices; ++step) {
+            if (step >= steps) break;
+#pragma unroll
+            for (int i = 0; i < kSlice / 8; ++i) *reinterpret_cast<uint4*>(m.v + row * kDim + spread(row, col + i * 8)) = values[step % kAhead][i];
+            if (step + kAhead < kValueSlices) read_values(k0, step + kAhead);
+            else if (k0 + kKeys < end) read_keys(k0 + kKeys, step + kAhead - kValueSlices);
             __syncthreads();
 #pragma unroll
             for (int k = 0; k < kSlice / 16; ++k) {
@@ -205,8 +211,9 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
 }  // namespace
 
 bool has_cores() {
-    int device = 0, major = 0;
-    return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 7;
+    int device = 0, major = 0, minor = 0;
+    return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && 10 * major + minor >= 75;
 }
 
 void attend_cores(const Shape& s, const Cache& c, const float* q, const float* qg, int64_t pos0, int rows, float* out, cudaStream_t st) {
