@@ -43,7 +43,8 @@ ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<i
 
 // A conversion from integer to float takes four times as long as a sum or a byte_perm.  So codes become floats by their
 // place under the exponent of 1, and the step to the weight is an FMA of exact terms with the one rounding of
-// lowbit_decode.hpp's.
+// lowbit_decode.hpp's.  Before sm_70 a conversion takes no longer, and a span with `converted`, which gives the bits of
+// `at`, is read by that where one row runs alone (accumulate).
 /// 1 + (b & 127) / 128 for byte i of w, b, whose top bit is set.
 ROW_FN float unit(uint32_t w, int i) { return __uint_as_float(__byte_perm(w, 0x3Fu, 0x4055u | (static_cast<uint32_t>(i) << 8))); }
 /// 1 + b / 2^15 for byte i of w.
@@ -164,6 +165,11 @@ struct Span<QuantFormat::Q8_0, G, Round> {
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = stored<Round>(fmaf(a, unit8(c, i), b));
     }
+    ROW_FN void converted(int g, float (&v)[4]) const {
+        const float s = half(d[g]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = stored<Round>(s * byte_s(q[g], i));
+    }
 };
 
 /// Q4_K, and Q5_K with its plane of fifth bits: FP16 steps of the scales and minimums, their six bits, the codes.
@@ -191,6 +197,15 @@ struct SpanK {
             above<5>(((g & 1 ? w >> 2 : w << 2) & 0x3c3c3c3cu) | (turned(fifth, 6 - g) & 0x40404040u) | 0x80808080u, s, low, v);
         else
             above<4>(((g & 1 ? w >> 1 : w << 3) & 0x78787878u) | 0x80808080u, s, low, v);
+    }
+    ROW_FN void converted(int g, float (&v)[4]) const requires Five {
+        const int at = 8 * (g & 3);
+        uint32_t sc = head.y >> at, mn = head.z >> at;
+        if (g >= 4) sc = ((head.w >> at) & 15u) | ((sc >> 2) & 48u), mn = ((head.w >> (at + 4)) & 15u) | ((mn >> 2) & 48u);
+        const float s = half(head.x) * static_cast<float>(sc & 63u), low = half(head.x >> 16) * static_cast<float>(mn & 63u);
+        const uint32_t high = g < 4 ? fifth << (4 - g) : fifth >> (g - 4), c4 = c[g >> 1] >> (4 * (g & 1));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = fmaf(s, byte_u((c4 & 0x0f0f0f0fu) | (high & 0x10101010u), i), -low);
     }
 };
 template <> struct Span<QuantFormat::Q4_K, 8> : SpanK<false> {};
@@ -507,7 +522,8 @@ ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, fl
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         float v[4];
-        s.at(g, v);
+        if constexpr (kBeforeSm70 && requires { s.converted(g, v); }) s.converted(g, v);
+        else s.at(g, v);
 #pragma unroll
         for (int k = 0; k < V; ++k) {
             a[k][0] = fmaf(v[0], xk[k][g].x, a[k][0]);
