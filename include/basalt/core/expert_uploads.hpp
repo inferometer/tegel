@@ -33,8 +33,9 @@ public:
     int room() const { return static_cast<int>(free_.size()); }
     /// Starts a copy into `place` at `dst`, which no device work reads any more. Needs room(). Copies land in the order
     /// they started, so a place taken again before its copy landed ends up with the later expert.  `zeros` more bytes are
-    /// cleared behind the blob, where a larger expert may have been.
-    void start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes, size_t zeros = 0);
+    /// cleared behind the blob, where a larger expert may have been.  `keep`: page-locked memory the first `keep_bytes` at
+    /// `dst` go to before; they are there once the copy has landed.
+    void start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes, size_t zeros = 0, uint8_t* keep = nullptr, size_t keep_bytes = 0);
     /// Whether `place` holds what was last started into it.
     bool holds(int32_t place) const { return waiting_.empty() || waiting_[static_cast<size_t>(place)] == 0; }
     /// Takes note of the copies that have landed; `wait`: of all of them. False with `err` when a copy failed.
@@ -47,6 +48,8 @@ private:
         uint8_t* dst = nullptr;
         const uint8_t* blob = nullptr;
         size_t bytes = 0, zeros = 0;
+        uint8_t* keep = nullptr;
+        size_t keep_bytes = 0;
     };
     void run();
 

@@ -23,6 +23,9 @@ bool good(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+/// Tokens. Replays of a code and a chat session: 106 and 83 of 280 experts missed a token, 126 and 107 with 300.
+constexpr double kUseHalfLife = 80;
+
 /// `n` of the pack's MoE layers.
 basalt::oldgpu::ExpertShape expert_shape(const Geometry& g, const ExpertLayer* layers, int n) {
     basalt::oldgpu::ExpertShape s;
@@ -234,6 +237,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.file = s_.pack->experts_range;
     e.all_layers = n_moe_ == g_.n_moe;
     e.log = "basalt mistral5";
+    e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;

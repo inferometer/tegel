@@ -7,6 +7,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::oldgpu {
@@ -88,10 +89,12 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         side->first = static_cast<int32_t>(slots_);
         while (slots_ < every && (left -= place(s_.ranked[static_cast<size_t>(slots_)].first)) >= 0) ++slots_;
     }
-    heat_.open(n_layers_, n_expert_, slots_, s_.ranked, layer_size, core::ExpertHeat::kHalfLife, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone);
+    heat_.open(n_layers_, n_expert_, slots_, s_.ranked, layer_size, s_.half_life, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone);
     place_.assign(static_cast<size_t>(every), -1);
     in_file_ = every - slots_;
     for (int64_t i = 0; i < slots_; ++i) owner_.push_back(key(s_.ranked[static_cast<size_t>(i)].first, s_.ranked[static_cast<size_t>(i)].second));
+    std::vector<uint64_t> expert_bytes;
+    for (int l = 0; l < n_layers_; ++l) expert_bytes.push_back(size(l).bytes);
     double links = 0.0;
     for (size_t i = 0; i < sides_.size(); ++i) {
         ExpertSide& side = *sides_[i];
@@ -101,7 +104,8 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
             const auto [layer, e] = s_.ranked[static_cast<size_t>(p)];
             from.push_back({blob(layer, e), size(layer)});
         }
-        if (!side.card.fill(from, n_layers_, n_expert_, err) || (sides_.size() > 1 && !side.card.time_link(side.link, err))) return false;
+        if (!side.card.fill(from, n_layers_, n_expert_, err) || !side.card.time_link(side.link, err)) return false;
+        share_.emplace_back().open(expert_bytes, side.link * 1e-6);
         links += side.link;
     }
     for (const auto& side : sides_) side->link /= links;
@@ -168,73 +172,66 @@ bool RoutedExperts::hold(std::string& err) {
     return true;
 }
 
-bool RoutedExperts::bring_back(int32_t slot, size_t expert, int32_t p, std::string& err) {
-    const ExpertSide& side = side_of(slot);
-    const core::OnDevice on(side.device());
-    place_[expert] = p;
-    arriving_[static_cast<size_t>(p)] = 1;
-    moved_ = true;
-    return good(cudaMemcpyAsync(place(p), on_card(slot), bytes_of(expert), cudaMemcpyDeviceToHost, side.stream()), "an expert's way back", err);
-}
-
 bool RoutedExperts::settle_arrivals(std::string& err) {
     for (const auto& side : sides_)
-        if (!good(cudaStreamSynchronize(side->stream()), "an expert's way back", err) || !side->card.settled(err)) return false;
-    std::fill(arriving_.begin(), arriving_.end(), uint8_t{0});
+        if (!side->card.settled(err)) return false;
+    for (uint8_t& a : arriving_)
+        if (a == kByStream) a = 0;
     moved_ = false;
+    return true;
+}
+
+bool RoutedExperts::land(bool wait, std::string& err) {
+    for (const auto& side : sides_) {
+        const core::OnDevice on(side->device());
+        if (side->card.places() > 0 && !side->card.uploads().collect(wait, err)) return false;
+    }
+    std::erase_if(landing_, [&](const Landing& l) {
+        if (!holds(l.slot)) return false;
+        arriving_[static_cast<size_t>(l.back)] = 0;
+        int32_t& p = place_[l.in];
+        if (owner_[static_cast<size_t>(l.slot)] == l.in && p >= 0) spare_.push_back(std::exchange(p, -1));
+        return true;
+    });
     return true;
 }
 
 bool RoutedExperts::begin(bool prompt, std::string& err) {
     if (slots_ == 0) return true;
     if (moved_ && !settle_arrivals(err)) return false;
-    for (const auto& side : sides_) {
-        const core::OnDevice on(side->device());
-        if (side->card.places() > 0 && !side->card.uploads().collect(prompt, err)) return false;
-    }
-    std::erase_if(landing_, [&](const auto& l) {
-        if (!holds(l.first)) return false;
-        int32_t& p = place_[l.second];
-        if (owner_[static_cast<size_t>(l.first)] == l.second && p >= 0) spare_.push_back(std::exchange(p, -1));
-        return true;
-    });
+    if (!land(prompt, err)) return false;
     std::sort(missed_.begin(), missed_.end(), [&](const auto& a, const auto& b) {
         const double x = heat_.heat(a.first, a.second), y = heat_.heat(b.first, b.second);
         return x != y ? x > y : a < b;
     });
-    struct Start {
-        int32_t slot;
-        const uint8_t* from;
-        ExpertCard::Size size;
-    };
-    std::vector<Start> starts;
+    // the places of a quick card change hands in run()
+    const auto uploads = [&](size_t i) { return !quick(i) && sides_[i]->card.places() > 0; };
+    const bool first = uploads(0), second = sides_.size() > 1 && uploads(1);
+    const int card = first == second ? core::ExpertHeat::kNone : second ? 1 : 0;
     const auto room = [&] {   // the coldest place may be on any card
-        return std::all_of(sides_.begin(), sides_.end(), [&](const auto& side) {
-            return side->card.places() == 0 || std::count_if(starts.begin(), starts.end(), [&](const Start& s) { return &side_of(s.slot) == side.get(); }) < side->card.uploads().room();
-        });
+        return (!first || sides_[0]->card.uploads().room() > 0) && (!second || sides_[1]->card.uploads().room() > 0);
     };
-    bool back = false;
     for (const auto& [layer, e] : missed_) {
-        if (prompt || !room() || (places_ > 0 && spare_.empty())) break;
-        const int32_t slot = heat_.take(layer, e);
+        if (prompt || !(first || second) || !room() || (places_ > 0 && spare_.empty())) break;
+        const size_t in = key(layer, e);
+        if (place_[in] >= 0 && arriving_[static_cast<size_t>(place_[in])] != 0) continue;
+        const int32_t slot = heat_.take(layer, e, n_layers_, card);
         if (slot == core::ExpertHeat::kNone) continue;
-        const size_t in = key(layer, e), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
+        const size_t out = std::exchange(owner_[static_cast<size_t>(slot)], in);
+        uint8_t* keep = nullptr;
         // an expert whose own upload has yet to land is not in the place, and is still where that upload reads it
         if (place_[out] < 0 && place_[in] >= 0 && holds(slot)) {
-            if (!bring_back(slot, out, spare_.back(), err)) return false;
+            const int32_t p = place_[out] = spare_.back();
             spare_.pop_back();
-            back = true;
-            landing_.emplace_back(slot, in);
+            arriving_[static_cast<size_t>(p)] = kByUpload;
+            landing_.push_back({slot, in, p});
+            keep = place(p);
         }
-        starts.push_back({slot, blob(layer, e), size(layer)});
+        ExpertSide& side = side_of(slot);
+        const core::OnDevice on(side.device());
+        side.card.uploads().start(slot - side.first, on_card(slot), blob(layer, e), size(layer).bytes, size(layer).zeros, keep, bytes_of(out));
     }
     missed_.clear();
-    if (back && !settle_arrivals(err)) return false;
-    for (const Start& s : starts) {
-        ExpertSide& side = side_of(s.slot);
-        const core::OnDevice on(side.device());
-        side.card.uploads().start(s.slot - side.first, on_card(s.slot), s.from, s.size.bytes, s.size.zeros);
-    }
     return true;
 }
 
@@ -294,9 +291,29 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<G
     return of;
 }
 
+std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::share(int layer, std::vector<Group>& missed) {
+    std::vector<std::vector<Group>> of(sides_.size());
+    // the hottest to the cards, where they may stay; an expert in the file would hold up the host
+    const auto end = std::partition(missed.begin(), missed.end(), [&](const Group& g) { return place_[key(layer, g.expert)] >= 0; });
+    std::sort(missed.begin(), end, [&](const Group& a, const Group& b) {
+        const double x = heat_.heat(layer, a.expert), y = heat_.heat(layer, b.expert);
+        return x != y ? x > y : a.expert < b.expert;
+    });
+    const std::ptrdiff_t in_ram = end - missed.begin();
+    std::ptrdiff_t at = 0;
+    for (size_t i = 0; i < sides_.size() && at < in_ram; ++i) {
+        std::ptrdiff_t n = share_[i].to_card(layer, static_cast<int>(std::ssize(missed) - at), 0.0);
+        if (n == 0 && quick(i) && heat_.earns(layer, missed[static_cast<size_t>(at)].expert, layer, static_cast<int>(i))) n = 1;
+        for (n = std::min(n, in_ram - at); n > 0; --n) of[i].push_back(std::move(missed[static_cast<size_t>(at++)]));
+    }
+    missed.erase(missed.begin(), missed.begin() + at);
+    return of;
+}
+
 bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err) {
     const core::OnDevice on(side.device());
     ExpertCard& card = side.card;
+    const bool stays = c.prompt || quick(side.helper() ? 1 : 0);
     std::vector<int> group_of(static_cast<size_t>(n_expert_), -1);
     for (size_t i = 0; i < g.size(); ++i) group_of[static_cast<size_t>(g[i].expert)] = static_cast<int>(i);
     const auto run = [&](ExpertCard::Part& b) {
@@ -310,7 +327,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
             dev.push_back(b.blob(i));
             at_part.push_back(i);
         }
-        return part.empty() || (card.wait(b, err) && side.launch(rows, part, dev, err) && card.done(b, stay(side, c.layer, part, at_part), err));
+        return part.empty() || (card.wait(b, err) && side.launch(rows, part, dev, err) && card.done(b, stays ? stay(side, c.layer, part, at_part) : std::vector<ExpertCard::Stay>{}, err));
     };
     while (card.ahead() > 0)
         if (!run(card.take())) return false;
@@ -352,13 +369,17 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         if (g < 0) g = static_cast<int>(all.size()), all.push_back({c.ids[p], {}});
         all[static_cast<size_t>(g)].pairs.push_back(p);
     }
+    const auto arriving = [&](const Group& g) {
+        const int32_t p = place_[key(c.layer, g.expert)];
+        return p >= 0 && arriving_[static_cast<size_t>(p)] != 0;
+    };
+    if (std::any_of(all.begin(), all.end(), arriving) && !(settle_arrivals(err) && land(true, err))) return false;
     std::vector<std::vector<Group>> here(sides_.size());
     std::vector<std::vector<const uint8_t*>> places(sides_.size());
-    std::vector<Group> coming;
+    std::vector<Group> coming, missed;
     ram_ids_.assign(static_cast<size_t>(pairs), -1);
     file_ids_.assign(static_cast<size_t>(pairs), -1);
     std::memset(c.off, 0, static_cast<size_t>(pairs));
-    bool ram = false, file = false, wait = false;
     lookups_ += pairs;
     for (int r = 0; r < c.rows; ++r) {
         const double w = heat_.use_weight(r);
@@ -373,25 +394,22 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             here[on].push_back(std::move(g));
             continue;
         }
-        if (c.prompt && (c.rows > kSharedRows || static_cast<int>(g.pairs.size()) >= kStreamPairs)) {
-            coming.push_back(g);
-        } else {
-            if (!c.prompt) missed_.emplace_back(c.layer, g.expert);
-            const int32_t at = place_[key(c.layer, g.expert)];
-            (at >= 0 ? ram : file) = true;
-            for (const int32_t p : g.pairs) {
-                c.off[p] = 1;
-                (at >= 0 ? ram_ids_ : file_ids_)[static_cast<size_t>(p)] = at >= 0 ? at : g.expert;
-            }
-        }
-        if (slot == core::ExpertHeat::kNone)
-            if (const int32_t at = place_[key(c.layer, g.expert)]; at >= 0) wait |= arriving_[static_cast<size_t>(at)] != 0;
+        if (!c.prompt) missed_.emplace_back(c.layer, g.expert);
+        (c.prompt && (c.rows > kSharedRows || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
-    if (wait && !settle_arrivals(err)) return false;
+    std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming)) : share(c.layer, missed);
+    bool ram = false, file = false;
+    for (const Group& g : missed) {   // the CPU's
+        const int32_t at = place_[key(c.layer, g.expert)];
+        (at >= 0 ? ram : file) = true;
+        for (const int32_t p : g.pairs) {
+            c.off[p] = 1;
+            (at >= 0 ? ram_ids_ : file_ids_)[static_cast<size_t>(p)] = at >= 0 ? at : g.expert;
+        }
+    }
     ExpertSide::Rows rows;
     rows.layer = c.layer, rows.rows = c.rows, rows.rounded = rounds_ && c.prompt && c.rows > kSharedRows;
     rows.x = c.x, rows.host_x = c.host_x, rows.out = c.out, rows.host_out = c.host_out;
-    std::vector<std::vector<Group>> up = deal(std::move(coming));
     for (size_t i = sides_.size(); i-- > 0;) {   // the helper first: the main card still has the mixer
         ExpertSide& side = *sides_[i];
         side.begin();
@@ -404,7 +422,11 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     ExpertModel::Host h;
     h.layer = c.layer, h.x = c.host_x, h.out = c.host_out, h.rows = c.rows;
     h.base = ram_.data(), h.stride = place_bytes_, h.count = static_cast<int>(places_), h.place = ram_ids_.data();
+    const auto t0 = std::chrono::steady_clock::now();
     if (ram && !s_.model->on_cpu(h, err)) return false;
+    if (ram && !file && !c.prompt)
+        for (MissShare& m : share_)
+            m.cpu_took(c.layer, static_cast<int>(missed.size()), std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     h.base = in_file(c.layer, 0), h.stride = layout(c.layer).bytes, h.count = n_expert_, h.place = file_ids_.data();
     if (file && !s_.model->on_cpu(h, err)) return false;
     return sides_.size() == 1 || sides_[1]->returned(s_.stream, err);

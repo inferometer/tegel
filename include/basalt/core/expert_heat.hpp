@@ -71,24 +71,9 @@ public:
     /// `last_layer`: only the layers up to it give up places.  Within a long chunk the later ones have yet to add their
     /// uses, so their experts look cold just before they are needed.  `card`: only its places, 0 or 1 (kNone: any).
     int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(), int card = kNone) {
+        Places* from = coldest(layer, expert, last_layer, card);
+        if (from == nullptr) return kNone;
         const size_t k = key(layer, expert);
-        if (owner_.empty() || slot_[k] != kNone) return kNone;
-        Places* from = nullptr;
-        const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_ * cards();
-        for (size_t c = 0; c < end; ++c) {
-            Places& p = coldest_[c];
-            if (p.empty() || c / cards() % sizes_ < static_cast<size_t>(layer_size_[static_cast<size_t>(layer)]) ||
-                (card != kNone && c % cards() != static_cast<size_t>(card)))
-                continue;
-            // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
-            while (p.top().first != heat_[owner_[static_cast<size_t>(p.top().second)]]) {
-                const int32_t s = p.top().second;
-                p.pop();
-                p.push({heat_[owner_[static_cast<size_t>(s)]], s});
-            }
-            if (from == nullptr || p.top() < from->top()) from = &p;
-        }
-        if (from == nullptr || heat_[k] <= from->top().first * kMargin) return kNone;
         const int32_t s = from->top().second;
         from->pop();
         slot_[owner_[static_cast<size_t>(s)]] = kNone;
@@ -96,6 +81,10 @@ public:
         owner_[static_cast<size_t>(s)] = k;
         places_of(static_cast<size_t>(s)).push({heat_[k], s});
         return s;
+    }
+    /// Whether take() would give it a place.
+    bool earns(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(), int card = kNone) {
+        return coldest(layer, expert, last_layer, card) != nullptr;
     }
 
 private:
@@ -115,6 +104,27 @@ private:
     std::vector<Places> coldest_;       // by the resident's layer, then the place's size, then its card
     int32_t second_card_ = kNone;
     size_t cards() const { return second_card_ == kNone ? 1 : 2; }
+    /// The queue with the place take() gives on top, or null.
+    Places* coldest(int64_t layer, int64_t expert, int64_t last_layer, int card) {
+        const size_t k = key(layer, expert);
+        if (owner_.empty() || slot_[k] != kNone) return nullptr;
+        Places* from = nullptr;
+        const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_ * cards();
+        for (size_t c = 0; c < end; ++c) {
+            Places& p = coldest_[c];
+            if (p.empty() || c / cards() % sizes_ < static_cast<size_t>(layer_size_[static_cast<size_t>(layer)]) ||
+                (card != kNone && c % cards() != static_cast<size_t>(card)))
+                continue;
+            // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
+            while (p.top().first != heat_[owner_[static_cast<size_t>(p.top().second)]]) {
+                const int32_t s = p.top().second;
+                p.pop();
+                p.push({heat_[owner_[static_cast<size_t>(s)]], s});
+            }
+            if (from == nullptr || p.top() < from->top()) from = &p;
+        }
+        return from != nullptr && heat_[k] > from->top().first * kMargin ? from : nullptr;
+    }
     Places& places_of(size_t place) {
         const size_t card = second_card_ != kNone && place >= static_cast<size_t>(second_card_) ? 1 : 0;
         return coldest_[(owner_[place] / static_cast<size_t>(n_expert_) * sizes_ + static_cast<size_t>(size_[place])) * cards() + card];

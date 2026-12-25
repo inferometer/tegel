@@ -55,8 +55,8 @@ void ExpertUploads::close() {
     stop_ = false;
 }
 
-void ExpertUploads::start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes, size_t zeros) {
-    const Copy c{free_.back(), place, dst, blob, bytes, zeros};
+void ExpertUploads::start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes, size_t zeros, uint8_t* keep, size_t keep_bytes) {
+    const Copy c{free_.back(), place, dst, blob, bytes, zeros, keep, keep_bytes};
     free_.pop_back();
     ++waiting_[static_cast<size_t>(place)];
     started_.push_back(c);
@@ -104,6 +104,7 @@ void ExpertUploads::run() {
             c = todo_.front();
             todo_.pop_front();
         }
+        if (e == cudaSuccess && c.keep != nullptr) e = cudaMemcpyAsync(c.keep, c.dst, c.keep_bytes, cudaMemcpyDeviceToHost, stream_);
         uint8_t* staged = pinned_ + static_cast<size_t>(c.buffer) * blob_;
         std::memcpy(staged, c.blob, c.bytes);
         std::memset(staged + c.bytes, 0, c.zeros);
