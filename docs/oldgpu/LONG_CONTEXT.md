@@ -8,10 +8,14 @@ every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and
 2,051 cells of a layer, which the index picks. The card fetches those it lacks before the attention runs. The arithmetic is the same,
 so the output has the same bits as with the K/V in VRAM.
 
-- **By itself** the engine does this for a `--max-context` above 40,960 when the card cannot hold the K/V, or when the experts that fit
-  in its place save more time than fetching blocks can cost. That is so for one card with few experts on a fast link. Two cards
-  that hold half the experts, or a card on a slow link, keep the K/V in VRAM. So does a PC without enough free RAM. The start log
-  gives the estimate and the choice. Flash-Next never does it by itself: there it is untested.
+- **By itself** the engine does this for a `--max-context` above 40,960 when the card cannot hold the K/V, or when both of these hold:
+  - The experts that fit in its place save at least a quarter more time than fetching blocks can cost. That is so for one card with
+    few experts on a fast link, and not for two cards that hold half the experts, or a card on a slow link.
+  - RAM has room for the K/V and every expert that is not on the card. With 16 GB of RAM it has not: the K/V stays in VRAM, since
+    in RAM it would leave more experts to the SSD.
+
+  The start log gives the estimate and the choice. When neither a single card nor RAM can hold the K/V, the start ends and
+  says what to change. Flash-Next never moves it by itself: there it is untested.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
 - **`--kv int8`** halves the RAM and the traffic, and changes the output.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.

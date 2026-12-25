@@ -42,9 +42,11 @@ The drive makes the difference. It read at over 1,000 MB/s at some times and at 
 read from it; why is not known. The same PC with all experts in RAM generated 51 to 56 tokens a second, and 8 to 9 when the
 n-gram rows had to come from the SSD while it was slow.
 
-A long context takes RAM as well: at `--max-context 131072` the K/V may lie there with 2.5 GiB ([LONG_CONTEXT.md](LONG_CONTEXT.md)), and
-the SSD then has 6.8 GiB of the experts. A prompt of 100,000 tokens was read at 175 tokens a second that way, and an answer
-came at 0.9. Leave `--max-context` at what you use.
+So at 16 GB the drive decides the speed. A drive that stays fast, or 32 GB of RAM, helps more than any setting.
+
+A long context takes room from the experts: at `--max-context 131072` the K/V has 2.5 GiB, in VRAM on such a PC unless the card cannot
+hold it or `--kv-resident` puts it in RAM ([LONG_CONTEXT.md](LONG_CONTEXT.md)). In RAM, the SSD had 6.8 GiB of the experts: a prompt
+of 100,000 tokens was read at 175 tokens a second that way, and an answer came at 0.9. Leave `--max-context` at what you use.
 
 ## Getting the most of little RAM
 
