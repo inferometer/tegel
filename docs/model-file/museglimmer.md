@@ -115,7 +115,7 @@ Every tensor keeps the GGUF's bytes and type, and lies in the pack once: nothing
   NVFP4 release's are half a head apart. There is no `dense` section: packs made before 25 December 2026 have one, a second
   copy of the 314 float tensors (2.70 GB) that nothing reads.
 - The drafter's 81 tensors as `dflash.*`, under the names of the table above, with F32 norms and convolution bases and
-  Q4_K or Q6_K matrices. Its feature projection stays one matrix, `dflash.fc.weight` (33,280 columns, 6,656 per target
+  the matrices as the file has them (Q4_K, some in BF16 or Q6_K by the file's revision). Its feature projection stays one matrix, `dflash.fc.weight` (33,280 columns, 6,656 per target
   layer); the loader cuts it. Its metadata becomes `museglimmer.dflash.*`: llama.cpp numbers a target layer by the layer
   that reads its output, the pack by the one that writes it (`[2, 14, 26, 38, 50]` becomes `[1, 13, 25, 37, 49]`).
 - `gguf_kv`: `general.architecture` normalized to `museglimmer` and every `muse-glimmer.*` key renamed to
@@ -135,7 +135,7 @@ Refused: routed-expert tensors, vision or drafter tensors inside the model's GGU
 than 128, widths not multiples of 256, head counts not fitting the engine's 32 heads / power-of-two groups, wrong
 per-layer pattern, missing tokenizer template/tokens/`<|image|>`), quantized norm weights, a q norm that is not one
 positive constant, a k norm that is not all ones, missing/extra/wrong-shape tensors, a drafter of another width,
-vocabulary or kind, and the options `--dflash2`, `--dfly`, `--dspark`, `--mmproj`, `--sections-from`, `--mtp-source`,
+vocabulary or kind or with matrices in a type the engine cannot run, and the options `--dflash2`, `--dfly`, `--dspark`, `--mmproj`, `--sections-from`, `--mtp-source`,
 `--mtp-dense`, `--draft-vocab`. The GGUFs hold no vision tower; a pack from the NVFP4 release does.
 
 These packs run in Tegel's builds for cards without FP4 tensor cores
