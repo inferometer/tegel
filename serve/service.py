@@ -105,11 +105,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
-        def answers(ev):
-            return ev.kind in ("tool_start", "tool_call") or ev.kind == "content" and bool(ev.text)
-
         def cut(evs):
             """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
+            if fallback and any(ev.kind in ("tool_start", "tool_call") or (ev.kind == "content" and ev.text)
+                                for ev in evs):
+                fallback.clear()
             if stops is None:
                 return hold.push(evs)
             out = []
@@ -389,8 +389,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 else:
                                     items = []
                                 items, evs = again.push(items, evs)
-                                if fallback and any(map(answers, evs)):    # sent, so no repeat of the first text
-                                    fallback.clear()
                                 for item in items:
                                     if defer:
                                         rejected.append(("logprobs", item))
@@ -686,8 +684,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             if lp_channels is not None:       # written by the server: no entry of its own
                                 items = lp_channels.token(None, state0, parser.state, evs, held_chars=len(hold.text))
                             items, evs = again.push(items, evs)
-                            if fallback and any(map(answers, evs)):    # sent, so no repeat of the first text
-                                fallback.clear()
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
                             for item in items:
@@ -782,7 +778,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         for ev in last_evs + evs:
             yield "event", ev
         # a retry that ends in an open call of its own is named in the done line instead
-        if fallback and finish in ("stop", "length") and not left_open and not any(map(answers, last_evs + evs)):
+        if fallback and finish in ("stop", "length") and not left_open:
             yield from fallback
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
