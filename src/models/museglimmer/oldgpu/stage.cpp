@@ -247,7 +247,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     }
     mem_.room.rows = static_cast<int>(P);
-    return s_.hosted == 0 || mem_.take_host(host_rows_, static_cast<size_t>(few_rows()) * E, err);
+    return s_.hosted == 0 || mem_.take_host(host_rows_, kDivided * E, err);
 }
 
 bool Stage::need(const Setup& s, uint64_t& bytes, std::string& err) {
@@ -379,7 +379,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
 
 bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err) {
     basalt::oldgpu::Mlp m = l.mlp;
-    if (l.hosted >= 0 && !cores && rows <= few_rows()) {
+    if (l.hosted >= 0 && !cores && rows <= kDivided) {
         bool card = false;
         if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
         if (!card) {   // kernels move the rows: a copy would wait behind the MLP on the link
