@@ -14,7 +14,9 @@ needs: 64 GB of RAM is the size to have. It has run on an RTX 3070 with an RTX 2
 - **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 65,536 on two 8 GB cards. Longer
   ones need `split`, and `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
 - **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
-- **One request at a time,** text only, and no drafter: the pack holds none, so leave `spec` unset.
+- **One request at a time,** text only, and no drafter: the pack holds none. `--spec N` (2 to 8, off by default) lets the
+  server verify up to N tokens a pass where a reply repeats text of its conversation (prompt lookup); the tokens are those of
+  plain decoding.
 
 The rest of this page describes Blackwell cards.
 

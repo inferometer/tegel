@@ -65,6 +65,9 @@ private:
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
+    int window_rows() const override { return window_; }
+    bool keep(int64_t position) override;
+    double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { pos_ = position; }
     model::ModelSession::ExpertCounts expert_counts() const override;
@@ -74,12 +77,14 @@ private:
     const std::string& error() const override { return err_; }
 
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
+    static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
 
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
     int chunk_ = kChunk;
+    int window_ = 1;                   ///< rows a decoded feed may hold (--spec)
     int64_t reading_ = 0;              ///< tokens the feeds read together
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
@@ -87,6 +92,7 @@ private:
     std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
     int last_rows_ = 0;
+    int decoded_ = 0;                  ///< rows of the last feed, if it decoded them
     std::string err_;
 };
 

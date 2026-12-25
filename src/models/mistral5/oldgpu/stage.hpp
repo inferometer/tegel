@@ -38,6 +38,7 @@ public:
         int first = 0, last = 0;           ///< blocks [first, last)
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
+        int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         uint64_t keep_free = 0;
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
@@ -62,6 +63,9 @@ public:
     /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
     /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
     bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
+    /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
+    /// again by the rows that come.
+    bool keep(int kept, std::string& err);
     /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
     /// Its `n` highest ones or a few more, with a `temperature` above 0 the sums too; an empty list where that takes the whole row.
@@ -141,9 +145,14 @@ private:
     bool gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     /// A long chunk's: each piece's recurrence runs beside the next piece's products.
     bool gdp_pieces(const Block& b, const float* x, float* out, int rows, std::string& err);
-    /// What comes before the recurrence, and after it.
-    bool gdp_in(const Block& b, const Piece& p, const float* x, int rows, bool cores, std::string& err);
+    /// What comes before the recurrence, and after it. `in_copy`: null, or where the convolution's inputs stay.
+    bool gdp_in(const Block& b, const Piece& p, float* in_copy, const float* x, int rows, bool cores, std::string& err);
     bool gdp_out(const Block& b, const Piece& p, float* out, int rows, bool cores, std::string& err);
+    /// Mixer `i`'s scan state and convolution history.
+    float* scan_state(int i) const { return gdp_state_ + static_cast<size_t>(i) * g_.gdp.heads * kGdpV * kGdpK; }
+    float* history(int i) const { return conv_state_ + static_cast<size_t>(i) * static_cast<size_t>(g_.gdp.conv - 1) * static_cast<size_t>(g_.gdp.conv_cols()); }
+    /// Copies the recurrent state to `before_`, or back.
+    bool copy_state(bool back, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool route_rows(const Block& b, int rows, bool cores, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
@@ -173,6 +182,10 @@ private:
     uint16_t* kv_ = nullptr;
     uint8_t* idx_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep)
+    uint8_t* before_ = nullptr;
+    float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
+    int decoded_ = 0;                    ///< rows of the last forward, if it decoded them
 
     // a chunk's rows
     float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
