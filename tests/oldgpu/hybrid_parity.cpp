@@ -151,6 +151,34 @@ void recurrent() {
     expect(o.host() == y1 && after.host() == s1 && last.host() == l1, "gated delta net: the same bits in calls of 1, 2, 9, 1, 4, 3 and 1 rows");
     gdn::scan(s, w, h.p, d_ab.p, d_state.p, after.p, rows, nullptr, nullptr);
     expect(after.host() == s1, "gated delta net: the same state without the output");
+    // A card's share when cards divide the heads: some key heads and the value heads that read them, in their order.
+    bool same = true;
+    for (int share = 0; share < HK; ++share) {
+        const gdn::Shape part{1, HV / HK, s.eps};
+        std::vector<int> channels{share, HK + share}, values;
+        for (int v = share; v < HV; v += HK) values.push_back(v), channels.push_back(2 * HK + v);
+        /// Of rows of `heads` heads of `unit` values each, the heads in `which`.
+        const auto of = [](const Floats& all, int heads, int unit, const std::vector<int>& which) {
+            Floats out;
+            for (size_t row = 0; row < all.size() / (static_cast<size_t>(heads) * unit); ++row)
+                for (const int head : which) {
+                    const float* from = all.data() + (row * heads + head) * unit;
+                    out.insert(out.end(), from, from + unit);
+                }
+            return out;
+        };
+        const int heads = 2 * HK + HV, n = part.v_heads;
+        Dev<float> p_raw(of(raw, heads, D, channels)), p_z(of(z, HV, D, values)), p_ab(of(ab, HV, 1, values)), p_taps(of(taps, heads, 4 * D, channels));
+        Dev<float> p_dt(of(dt, HV, 1, values)), p_a(of(a, HV, 1, values)), p_before(of(before, heads, D, channels)), p_state(of(state, HV, D, values));
+        const gdn::Weights pw{p_taps.p, p_dt.p, p_a.p, d_norm.p};
+        Dev<float> ph(p_raw.n), po(p_z.n), p_after(p_state.n), p_last(p_before.n);
+        gdn::inputs(part, pw, p_raw.p, p_before.p, rows, ph.p, nullptr);
+        gdn::history(part, p_raw.p, p_before.p, rows, p_last.p, nullptr);
+        gdn::scan(part, pw, ph.p, p_ab.p, p_state.p, p_after.p, rows, po.p, nullptr);
+        gdn::close(part, pw, p_z.p, rows, po.p, nullptr);
+        same = same && n * HK == HV && po.host() == of(y1, HV, D, values) && p_after.host() == of(s1, HV, D, values) && p_last.host() == of(l1, heads, D, channels);
+    }
+    expect(same, "gated delta net: a share of the heads alone has the bits it has among all");
 }
 
 void attend(int rows, int64_t pos0) {
