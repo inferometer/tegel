@@ -436,6 +436,7 @@ private:
     static constexpr int kStreamParts = 12;    // the parts are filled and read in turn
     static constexpr int kOwnParts = 3;        // of them a chunk without borrowed places has
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
+    static constexpr int kItemsPerSum = 4 * kItemsPerCall;   // whose outputs join the rows' sums at once
     static constexpr int kReadAheadRows = 512;   // a chunk this long uses most of a layer's experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
@@ -1891,7 +1892,7 @@ OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, 
     floats(b.R, rows * gm_.hc * gm_.n_embd);
     floats(b.mixed, rows * gm_.n_embd);
     floats(b.block_out, rows * gm_.n_embd);
-    floats(b.card_slots, std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerCall) * gm_.n_embd);
+    floats(b.card_slots, std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerSum) * gm_.n_embd);
     floats(b.inject, rows * gm_.hc);
     floats(b.inject2, rows * gm_.hc);
     floats(b.router_logits, rows * gm_.n_expert);
@@ -2972,9 +2973,10 @@ bool OldGpuQwen4Runtime::read_ahead(int64_t li) {
     return true;
 }
 
-/// Runs the resident experts and with `stream_misses` the others too, in ascending order.  A chunk of up to kCpuRows
-/// rows keeps every output, named by its routed slot in h_route_src_; a longer one adds the outputs to
-/// d_block_out_ whenever d_card_slots_ is full, so its sums go by the experts' order alone.
+/// Runs the resident experts and with `stream_misses` the others too.  A chunk of up to kCpuRows rows keeps every output,
+/// named by its routed slot in h_route_src_; a longer one adds the outputs to d_block_out_, a row's in its experts'
+/// ascending order, so the sums do not depend on which are resident.  When d_card_slots_ holds all of a chunk's outputs the
+/// residents run first, beside the uploads; else the experts run in ascending order and add whenever it is full.
 bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses,
                                           int& n_items) {
     const int64_t li = &L - layers_.data();
@@ -2996,6 +2998,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         int rows = 0, n_rows = 0;   // the rows it adds to
     };
     struct Span {
+        int32_t expert;
         const uint8_t* blob;
         const int32_t* slots;
         int count;
@@ -3014,9 +3017,12 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     std::vector<Span> spans;
     size_t batch = 0;
     n_items = 0;
-    for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e) {
+    std::vector<int32_t> order;
+    for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e)
+        if (!by_expert[static_cast<size_t>(e)].empty()) order.push_back(e);
+    if (n_slots <= kItemsPerSum) std::stable_partition(order.begin(), order.end(), [&](int32_t e) { return on_card(li, e); });
+    for (const int32_t e : order) {
         const std::vector<int32_t>& at = by_expert[static_cast<size_t>(e)];
-        if (at.empty()) continue;
         const uint8_t* blob = nullptr;
         if (on_card(li, e)) {
             blob = tier_.device_slot(heat_.slot_of(li, e));
@@ -3045,7 +3051,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             }
             Call& c = calls.back();
             const int take = std::min(static_cast<int>(at.size() - i), kItemsPerCall - c.count);
-            spans.push_back({blob, at.data() + i, take});
+            spans.push_back({e, blob, at.data() + i, take});
             ++c.n_spans;
             c.count += take;
             c.max_rows = std::max(c.max_rows, take);
@@ -3060,7 +3066,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     std::vector<Sum> sums;
     for (size_t ci = 0; add && ci < calls.size(); ++ci) {
         const Call& c = calls[ci];
-        if (sums.empty() || sums.back().count + c.count > kItemsPerCall) {
+        if (sums.empty() || sums.back().count + c.count > kItemsPerSum) {
             sums.emplace_back();
             sums.back().from = c.from;
             sums.back().span = c.span;
@@ -3102,13 +3108,14 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             }
         }
     }
-    // each sum's items by row, a row's experts still ascending
+    // each sum's items by row, a row's experts ascending
     for (size_t k = 0; k < sums.size(); ++k) {
         Sum& m = sums[k];
-        const Span *first = spans.data() + m.span, *last = first + m.n_spans;
+        std::vector<Span> all(spans.begin() + m.span, spans.begin() + m.span + m.n_spans);
+        std::stable_sort(all.begin(), all.end(), [](const Span& a, const Span& b) { return a.expert < b.expert; });
         std::fill(row_end.begin(), row_end.end(), 0);
-        for (const Span* s = first; s < last; ++s)
-            for (int i = 0; i < s->count; ++i) ++row_end[static_cast<size_t>(s->slots[i] / top_k)];
+        for (const Span& s : all)
+            for (int i = 0; i < s.count; ++i) ++row_end[static_cast<size_t>(s.slots[i] / top_k)];
         m.rows = n_sums;
         int at = m.from;
         for (int r = 0; r < rows; ++r) {
@@ -3121,9 +3128,9 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         }
         h_sum_bounds_[n_sums + static_cast<int>(k)] = at;
         m.n_rows = n_sums - m.rows;
-        for (const Span* s = first; s < last; ++s)
-            for (int i = 0; i < s->count; ++i) {
-                const size_t slot = static_cast<size_t>(s->slots[i]);
+        for (const Span& s : all)
+            for (int i = 0; i < s.count; ++i) {
+                const size_t slot = static_cast<size_t>(s.slots[i]);
                 const int to = row_end[slot / static_cast<size_t>(top_k)]++;
                 h_route_src_[to] = item_of[slot] - m.from;
                 h_route_w_[to] = weights[slot];
