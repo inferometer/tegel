@@ -28,6 +28,7 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 
 Stage::~Stage() {
     if (stream_ == nullptr) return;
+    experts_.close();
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
     for (void* p : owned_) backend::WeightMemory::instance().free(p);

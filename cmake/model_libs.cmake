@@ -425,11 +425,13 @@ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/ink
   src/models/inkling2/cpu_experts.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_inkling2 PUBLIC model tokenizer spec engine_session inkling2_kernels tiers session_core kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
-if(BASALT_TEGEL_OLDGPU)   # attention and layer steps for cards without FP8 tensor cores
+if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   add_library(inkling2_oldgpu STATIC src/models/inkling2/oldgpu/kernels.cu src/models/inkling2/oldgpu/attend.cu)
   target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
   set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp)
+  target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
   if(BUILD_TESTING)
     add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)
     target_link_libraries(inkling2_oldgpu_parity PRIVATE inkling2_oldgpu)
