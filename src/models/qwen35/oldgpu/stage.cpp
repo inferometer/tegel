@@ -323,14 +323,18 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
 }
 
 bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& err) {
-    if (l.hosted >= 0 && !cores && rows <= s_.window) {
-        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4;
-        return good(cudaMemcpyAsync(mlp_h_, normed_, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
-               host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err) &&
-               good(cudaMemcpyAsync(out, mlp_h_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
-    }
     Mlp m = l.mlp;
-    if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) return false;
+    if (l.hosted >= 0 && !cores && rows <= s_.window) {
+        bool card = false;
+        if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
+        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4;
+        if (!card)
+            return good(cudaMemcpyAsync(mlp_h_, normed_, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
+                   host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err) &&
+                   good(cudaMemcpyAsync(out, mlp_h_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
+    } else if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) {
+        return false;
+    }
     const int64_t values = static_cast<int64_t>(rows) * m.up.n_out;
     float *up = work_, *gate = work_ + values;
     if (!dense_.run(stream_, m.up, normed_, up, rows, cores, err) || !dense_.run(stream_, m.gate, normed_, gate, rows, cores, err, true)) return false;
