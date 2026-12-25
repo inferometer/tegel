@@ -27,7 +27,7 @@
 "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
 "                       all of it in VRAM. A context of N cells or fewer is not streamed.\n"
 "                       Cards before Blackwell: 0 streams a --max-context above 40960 with N = 20480\n"
-"                       where the K/V would take VRAM from experts; N = --max-context keeps it in VRAM\n"
+"                       where the VRAM is worth more to the experts; N = --max-context keeps it in VRAM\n"
 "                       The dense stack: each attention layer keeps its first N cells in VRAM and\n"
 "                       the rest in pinned RAM, read over the bus by every decoded token (no minimum)\n"
 "  --kv-disk DIR        disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\n"

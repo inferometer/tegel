@@ -27,6 +27,7 @@
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_history.hpp"
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "program/cli/tokens.hpp"
@@ -404,6 +405,7 @@ private:
     std::thread behind_;        // the chunk under way on this card, started by the card before it
     bool behind_ok_ = true;
     bool start();
+    void count_dense(std::vector<double>& layers, double& head) const;
     int64_t split_layer(uint64_t free_here, uint64_t free_there) const;
     bool run_stage(int rows, int64_t pos0, bool prompt);
     bool hand_over(int rows, int64_t pos0, bool prompt, bool aside);
@@ -715,9 +717,9 @@ private:
     int64_t history_cells_ = 0;             // of a layer on the card; 0: all of the K/V
     uint64_t history_to_come_ = 0;          // RAM that this card's experts leave to the histories
     bool place_history(OldGpuQwen4Runtime* next);
-    int64_t cells_on_card() const;
-    /// This card's K/V over the whole context.
-    uint64_t context_kv_bytes() const;
+    bool history_card(int64_t kept, HistoryCard& c) const;
+    /// This card's K/V over `cells` cells of every layer.
+    uint64_t kv_bytes(int64_t cells) const;
     int generate();
 
     // ---- helpers -----------------------------------------------------------------------------------------------
@@ -1799,48 +1801,65 @@ bool OldGpuQwen4Runtime::setup_layers() {
     return true;
 }
 
-uint64_t OldGpuQwen4Runtime::context_kv_bytes() const {
+uint64_t OldGpuQwen4Runtime::kv_bytes(int64_t cells) const {
     const int64_t layers = hi_ / gm_.qsa_interval - lo_ / gm_.qsa_interval;   // the last of every interval attends
-    return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, o_.max_context);
+    return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, cells);
 }
 
-/// The cells of a layer that the card keeps of a K/V in RAM, 0 when all of it goes to the card: as --kv-resident says; without
-/// it the K/V of a long context goes to RAM when the card's free memory does not hold it and every expert.
-int64_t OldGpuQwen4Runtime::cells_on_card() const {
-    int64_t cells = o_.kv_resident > 0 ? o_.kv_resident : kHistoryCells;
-    cells = (cells + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize;
-    if (context_kv_bytes() == 0 || cells >= o_.max_context) return 0;
-    if (o_.kv_resident > 0) return cells;
-    if (o_.max_context <= 2 * cells) return 0;
+/// What history_belongs_in_ram() weighs for this card, before anything is loaded; false when its memory cannot be read.
+bool OldGpuQwen4Runtime::history_card(int64_t kept, HistoryCard& c) const {
+    constexpr double kBuffers = 1073741824.0;   // about what the chunks' buffers take
     const core::OnDevice on(dev_index_);
     size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return cells;
-    uint64_t want = context_kv_bytes();
-    for (int64_t l = lo_; l < hi_; ++l) want += expert_place(l) * static_cast<uint64_t>(gm_.n_expert);
-    return want > free_b ? cells : 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+    std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0);
+    double head = 0.0;
+    count_dense(dense, head);
+    c.room = static_cast<double>(free_b) - static_cast<double>(static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) - kBuffers;
+    if (hi_ == gm_.n_layers) c.room -= head;
+    for (int64_t l = lo_; l < hi_; ++l) {
+        c.room -= dense[static_cast<size_t>(l)];
+        c.experts += static_cast<double>(expert_place(l)) * static_cast<double>(gm_.n_expert);
+        c.used += static_cast<double>(expert_place(l)) * static_cast<double>(gm_.n_expert_used);
+    }
+    c.kv = static_cast<double>(kv_bytes(o_.max_context));
+    c.kept = static_cast<double>(kv_bytes(kept));
+    c.picked = static_cast<double>(kv_bytes(std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1)));
+    c.link = core::device_rates(dev_index_).link_bytes;
+    return true;
 }
 
 /// Decides for both cards where the K/V lies, before either takes memory: the RAM for it comes before the experts'.
+/// --kv-resident says it; without it a long context's goes to RAM where that is faster.
 bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
-    uint64_t ram = 0;
-    for (OldGpuQwen4Runtime* r : {next, this}) {   // in the order they load: a card's experts leave room for what is not yet there
-        if (r == nullptr) continue;
-        r->history_cells_ = r->cells_on_card();
-        r->history_to_come_ = r->history_cells_ > 0 ? r->context_kv_bytes() : 0;
-        ram += r->history_to_come_;
+    int64_t cells = o_.kv_resident > 0 ? o_.kv_resident : kHistoryCells;
+    cells = (cells + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize;
+    if (cells >= o_.max_context) return true;
+    std::vector<OldGpuQwen4Runtime*> cards;   // in the order they load; one may have no layer that attends
+    for (OldGpuQwen4Runtime* r : {next, this})
+        if (r != nullptr) cards.push_back(r);
+    if (o_.kv_resident <= 0) {
+        if (o_.max_context <= 2 * cells) return true;
+        std::vector<HistoryCard> weighed(cards.size());
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (!cards[i]->history_card(cells, weighed[i])) return true;
+        if (!history_belongs_in_ram(weighed)) return true;
     }
-    if (ram == 0) return true;
+    uint64_t ram = 0;
+    for (const OldGpuQwen4Runtime* r : cards) ram += r->kv_bytes(o_.max_context);
     platform::HostMemory hm;
     const uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) : UINT64_MAX;
-    const std::string why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
-    if (ram <= room) {
-        if (next != nullptr) next->history_to_come_ = ram;
+    if (ram > room) {
+        const std::string why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
+        if (o_.kv_resident > 0) return err_ = why + ": a lower --max-context or --kv int8 takes less", false;
+        basalt::log::warn("basalt generate", "%s: it stays in VRAM", why.c_str());
         return true;
     }
-    if (o_.kv_resident > 0) return err_ = why + ": a lower --max-context or --kv int8 takes less", false;
-    basalt::log::warn("basalt generate", "%s: it stays in VRAM", why.c_str());
-    for (OldGpuQwen4Runtime* r : {next, this})
-        if (r != nullptr) r->history_cells_ = 0, r->history_to_come_ = 0;
+    for (OldGpuQwen4Runtime* r : cards) {   // a card's experts leave room for the histories that are not yet there
+        r->history_cells_ = r->kv_bytes(cells) > 0 ? cells : 0;
+        r->history_to_come_ = ram;
+        ram -= r->kv_bytes(o_.max_context);
+    }
     return true;
 }
 
@@ -4239,6 +4258,18 @@ bool OldGpuQwen4Runtime::start() {
     return parse_pack();
 }
 
+/// The bytes of every layer's weights beside its experts, and of the output's with the draft layer's.
+void OldGpuQwen4Runtime::count_dense(std::vector<double>& layers, double& head) const {
+    for (const auto& [name, row] : dense_rows_) {
+        const auto native = meta_tensors_.find(name);
+        const double bytes = static_cast<double>(row.dst_bytes > 0 ? row.dst_bytes : native != meta_tensors_.end() ? native->second.bytes : 0);
+        int layer = -1;
+        if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers) layers[static_cast<size_t>(layer)] += bytes;
+        else if (name.rfind("output", 0) == 0) head += bytes;
+    }
+    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes);
+}
+
 /// The first layer of the second card: gpu-share's part of the layers, or where the cards hold the same share of their
 /// experts, so neither is the one that waits for the host.
 int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there) const {
@@ -4250,21 +4281,11 @@ int64_t OldGpuQwen4Runtime::split_layer(uint64_t free_here, uint64_t free_there)
     }
     std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0), experts(dense);
     double head = 0.0, head_here = 0.0;
-    const auto count = [&](const std::string& name, uint64_t bytes) {
-        int layer = -1;
-        if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers)
-            dense[static_cast<size_t>(layer)] += static_cast<double>(bytes);
-        else if (name.rfind("output", 0) == 0) head += static_cast<double>(bytes);
-    };
-    for (const auto& [name, row] : dense_rows_) {
-        const auto native = meta_tensors_.find(name);
-        count(name, row.dst_bytes > 0 ? row.dst_bytes : native != meta_tensors_.end() ? native->second.bytes : 0);
-    }
+    count_dense(dense, head);
     for (size_t l = 0; l < experts.size(); ++l)
         experts[l] = static_cast<double>(expert_layers_[l].blob_bytes) * static_cast<double>(gm_.n_expert);
     if (const auto w = meta_tensors_.find("output.weight"); w != meta_tensors_.end())
         head_here = static_cast<double>(head_rows_ * w->second.row_bytes);
-    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes);
     const auto share = [&](int64_t from, int64_t to, double room) {
         double want = 0.0;
         for (int64_t l = from; l < to; ++l) {

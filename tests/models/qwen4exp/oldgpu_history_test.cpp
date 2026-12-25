@@ -6,6 +6,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/oldgpu_history.hpp"
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +24,8 @@
 
 using namespace basalt;
 namespace ext = basalt::models::qwen4exp::backend_ext;
-using basalt::models::qwen4exp::oldgpu::History;
+namespace oldgpu = basalt::models::qwen4exp::oldgpu;
+using oldgpu::History;
 
 namespace {
 
@@ -180,13 +182,35 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
     }
 }
 
+/// Where the K/V of 128K tokens goes: `places` experts are on the card with the K/V in VRAM.
+void placements() {
+    using oldgpu::HistoryCard;
+    constexpr double kGib = 1073741824.0, kFast = 15.75e9, kSlow = 7.88e9;
+    const auto card = [](double places, double share, double link, double experts, double uses, double blob, double token) {
+        HistoryCard c;
+        c.kv = 131072 * token * share, c.kept = 20480 * token * share, c.picked = 2052 * token * share;
+        c.experts = experts * blob * share, c.used = uses * blob * share, c.link = link, c.room = c.kv + places * blob;
+        return c;
+    };
+    const auto small = [&](double places, double share, double link) { return card(places, share, link, 10240, 320, 1703936, 20480); };
+    const auto large = [&](double places, double share, double link) { return card(places, share, link, 24576, 480, 1.78e6, 24576); };
+    check(oldgpu::history_belongs_in_ram({small(1001, 1, kFast)}), "one card with few experts: RAM");
+    check(!oldgpu::history_belongs_in_ram({small(1001, 1, kSlow)}), "the same behind a slow link: VRAM");
+    check(!oldgpu::history_belongs_in_ram({small(2900, 0.5, kFast), small(2600, 0.5, kSlow)}), "two cards with half the experts: VRAM");
+    check(!oldgpu::history_belongs_in_ram({large(1700, 0.5, kFast), large(1470, 0.5, kSlow)}), "a large model on two cards: VRAM");
+    HistoryCard full = large(0, 1, kSlow);
+    full.room -= 0.1 * kGib;
+    check(oldgpu::history_belongs_in_ram({full}), "a card that cannot hold it: RAM");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    placements();
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("SKIP: no CUDA device\n");
-        return 77;
+        return fails == 0 ? 77 : 1;
     }
     const int ordinal = argc > 1 ? std::atoi(argv[1]) : 0;
     std::unique_ptr<backend::Device> device;
