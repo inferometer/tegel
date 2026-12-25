@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "oldgpu/pack_form.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -142,8 +143,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     map_ = std::move(*map);
 
     const TensorRef* e = pack_.find("token_embd.weight");
-    if (e == nullptr || e->type != basalt::oldgpu::kBf16 || e->bytes != static_cast<uint64_t>(g.n_vocab) * static_cast<uint64_t>(g.n_embd) * 2)
-        return fail("this card's runtime reads a BF16 token_embd.weight only");
+    if (e == nullptr || (e->type != basalt::oldgpu::kBf16 && basalt::oldgpu::block_type(e->type) == e->type) || e->bytes != basalt::oldgpu::form_bytes(e->type, g.n_vocab, g.n_embd))
+        return fail("this card's runtime reads a BF16 or NVFP4 token_embd.weight only");
 
     std::vector<int> devices{0};
     if (!req.gpus.cards.empty()) devices.clear();

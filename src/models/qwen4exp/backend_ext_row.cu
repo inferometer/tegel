@@ -256,6 +256,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
+    int rare_end[kRowProducts], rare_blocks = 0;   // the same for the products of the rare kernels, which have no block in the others
     bool lanes[kRowProducts];
     const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
@@ -273,23 +274,26 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
-            if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
+            if (!linear_format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
                 return refused("row_products: unsupported weight format");
             if (p.data == nullptr || p.cols <= 0 || p.cols % 32 != 0 || p.cols % math::block_elems(p.fmt) != 0)
                 return refused("row_products: unsupported matrix shape");
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");
+            const bool rare = rare_dense_format(p.fmt);
             lanes[i] = by_lanes(p, few_rows);
             const int n = lanes[i] ? kLaneRows : kProductRows;
-            widest = std::max(widest, p.cols);
-            blocks += (p.rows + n - 1) / n;
+            if (!rare) widest = std::max(widest, p.cols);
+            (rare ? rare_blocks : blocks) += (p.rows + n - 1) / n;
         }
-        end[i] = blocks;
+        end[i] = blocks, rare_end[i] = rare_blocks;
     }
     static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
-    const bool ahead = widest > kShortRow;
-    if (most == 1 && args.count <= kFewProducts) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
+    const bool ahead = widest > kShortRow, one = most == 1 && args.count <= kFewProducts;
+    if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(row_products_fn_v4_rare(), args, rare_end, lanes);
+    if (blocks == 0) return launch_check("row_products");
+    if (one) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
     else if (most <= 2) launch_products(ahead ? row_products_fn_v2_ahead() : row_products_fn_v2(), args, end, lanes);
     else launch_products(ahead ? row_products_fn_v4_ahead() : row_products_fn_v4(), args, end, lanes);
     return launch_check("row_products");

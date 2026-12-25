@@ -43,28 +43,20 @@ const Ops& empty_ops() {
 
 bool linear_format_supported(backend::QuantFormat fmt) {
     switch (fmt) {
-        case backend::QuantFormat::F32:
-        case backend::QuantFormat::F16:
-        case backend::QuantFormat::BF16:
-        case backend::QuantFormat::Q8_0:
-        case backend::QuantFormat::Q4_K:
-        case backend::QuantFormat::Q5_K:
-        case backend::QuantFormat::Q6_K:
-        case backend::QuantFormat::IQ2_XXS:
-        case backend::QuantFormat::IQ2_XS:
-        case backend::QuantFormat::IQ2_S:
-        case backend::QuantFormat::IQ3_XXS:
-        case backend::QuantFormat::IQ3_S:
-        case backend::QuantFormat::IQ4_NL:
-        case backend::QuantFormat::IQ4_XS:
-        case backend::QuantFormat::Q2_0:
-            return true;
-        default:
-            return false;
+#define KNOWN(F) case backend::QuantFormat::F:
+        QWEN4_DENSE_FORMATS(KNOWN)
+        QWEN4_RARE_DENSE_FORMATS(KNOWN)
+#undef KNOWN
+        return true;
+        default: return false;
     }
 }
 
-const char* linear_supported_formats() { return "F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_0"; }
+const char* linear_supported_formats() {
+#define NAME(F) "/" #F
+    return &(QWEN4_DENSE_FORMATS(NAME) QWEN4_RARE_DENSE_FORMATS(NAME))[1];
+#undef NAME
+}
 
 const char* op_name(OpBit bit) {
     switch (bit) {

@@ -5,6 +5,7 @@
 #include "models/qwen4exp/backend_ext_row_products.hpp"
 
 #include "models/qwen4exp/backend_ext_matrix.hpp"
+#include "oldgpu/row_spans_k.cuh"
 #include "oldgpu/row_tile.cuh"
 
 #include <cuda_runtime.h>
@@ -32,21 +33,20 @@ __device__ __forceinline__ void product_dot(const RowProduct& p, const float* co
     switch (p.fmt) {
 #define Q4_FORMAT_CASE(F) \
     case QuantFormat::F: return row::dot<QuantFormat::F, Ahead>(w, x, p.cols, s);
-        Q4_FORMAT_CASE(F32)
-        Q4_FORMAT_CASE(F16)
-        Q4_FORMAT_CASE(BF16)
-        Q4_FORMAT_CASE(Q8_0)
-        Q4_FORMAT_CASE(Q4_K)
-        Q4_FORMAT_CASE(Q5_K)
-        Q4_FORMAT_CASE(Q6_K)
-        Q4_FORMAT_CASE(IQ2_XXS)
-        Q4_FORMAT_CASE(IQ2_XS)
-        Q4_FORMAT_CASE(IQ2_S)
-        Q4_FORMAT_CASE(IQ3_XXS)
-        Q4_FORMAT_CASE(IQ3_S)
-        Q4_FORMAT_CASE(IQ4_NL)
-        Q4_FORMAT_CASE(IQ4_XS)
-        Q4_FORMAT_CASE(Q2_0)
+        QWEN4_DENSE_FORMATS(Q4_FORMAT_CASE)
+#undef Q4_FORMAT_CASE
+        default: break;
+    }
+}
+
+/// The same for the types of QWEN4_RARE_DENSE_FORMATS.
+template <bool Ahead, int V>
+__device__ __forceinline__ void product_dot_rare(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
+    const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
+    switch (p.fmt) {
+#define Q4_FORMAT_CASE(F) \
+    case QuantFormat::F: return row::dot<QuantFormat::F, Ahead>(w, x, p.cols, s);
+        QWEN4_RARE_DENSE_FORMATS(Q4_FORMAT_CASE)
 #undef Q4_FORMAT_CASE
         default: break;
     }
@@ -66,7 +66,7 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 
 /// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
 /// rows they join.
-template <int V, bool Ahead>
+template <int V, bool Ahead, bool Rare>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
     if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
@@ -83,7 +83,7 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
 #pragma unroll
     for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k] * static_cast<int64_t>(p.x_stride);
     float s[V];
-    if (lanes) {
+    if (!Rare && lanes) {
         const int r = block * kLaneRows + (tid >> 5);
         product_dot_lanes(p, x, r < p.rows ? r : 0, s);
         if (r >= p.rows || (tid & 31) != 0) return;
@@ -95,7 +95,8 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     int r = i;
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
-    product_dot<Ahead>(p, x, live ? r : 0, s);
+    if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
+    else product_dot<Ahead>(p, x, live ? r : 0, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
     if (p.post == RowPost::GdnConv) {
@@ -141,20 +142,20 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     }
 }
 
-/// Products of up to V tokens each.
-template <int V, int P, bool Ahead>
+/// Products of up to V tokens each.  Rare: those of the types of QWEN4_RARE_DENSE_FORMATS, instead of all others.
+template <int V, int P, bool Ahead, bool Rare = false>
 __global__ void row_products_kernel(ProductsKernelArgs<P> a) {
     int k = 0;
     while (static_cast<int>(blockIdx.x) >= a.end[k]) ++k;
     const RowProduct& p = a.p[k];
     const int block = static_cast<int>(blockIdx.x) - (k > 0 ? a.end[k - 1] : 0);
     if constexpr (V >= 4)
-        if (p.tokens == 4) return run_product<4, Ahead>(p, block, a.lanes[k]);
+        if (p.tokens == 4) return run_product<4, Ahead, Rare>(p, block, a.lanes[k]);
     if constexpr (V >= 3)
-        if (p.tokens == 3) return run_product<3, Ahead>(p, block, a.lanes[k]);
+        if (p.tokens == 3) return run_product<3, Ahead, Rare>(p, block, a.lanes[k]);
     if constexpr (V >= 2)
-        if (p.tokens == 2) return run_product<2, Ahead>(p, block, a.lanes[k]);
-    run_product<1, Ahead>(p, block, a.lanes[k]);
+        if (p.tokens == 2) return run_product<2, Ahead, Rare>(p, block, a.lanes[k]);
+    run_product<1, Ahead, Rare>(p, block, a.lanes[k]);
 }
 
 }  // namespace

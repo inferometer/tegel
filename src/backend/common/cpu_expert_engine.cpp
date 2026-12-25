@@ -755,6 +755,8 @@ Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatri
         from.resize(static_cast<size_t>(rows)), to.resize(static_cast<size_t>(rows));
         for (size_t t = 0; t < static_cast<size_t>(rows); ++t) from[t] = in + t * static_cast<size_t>(m.n_in), to[t] = out + t * ld;
         expert_rows(m.fmt, m.w + b * row_bytes, row_bytes, m.n_in, from.data(), rows, to.data(), static_cast<int>(e - b));
+        for (size_t t = 0; m.scale != 1.0f && t < to.size(); ++t)
+            for (int64_t i = 0; i < e - b; ++i) to[t][i] *= m.scale;
     };
     parallel_for(n_threads, up.n_out, kRowsATask, [&, h](int64_t b, int64_t e) {
         thread_local std::vector<float> gate_out;

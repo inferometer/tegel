@@ -25,12 +25,15 @@ struct ProductsKernelArgs {
 template <int P>
 using ProductsKernel = void (*)(ProductsKernelArgs<P>);
 
-// The name carries the most tokens a product may have (v1, v2, v4) and whether the kernel reads the weights ahead.
+// The name carries the most tokens a product may have (v1, v2, v4) and whether the kernel reads the weights ahead. The rare ones
+// (QWEN4_RARE_DENSE_FORMATS) always do.
 ProductsKernel<kFewProducts> row_products_fn_v1();
 ProductsKernel<kFewProducts> row_products_fn_v1_ahead();
 ProductsKernel<kRowProducts> row_products_fn_v2();
 ProductsKernel<kRowProducts> row_products_fn_v2_ahead();
 ProductsKernel<kRowProducts> row_products_fn_v4();
 ProductsKernel<kRowProducts> row_products_fn_v4_ahead();
+ProductsKernel<kFewProducts> row_products_fn_v1_rare();
+ProductsKernel<kRowProducts> row_products_fn_v4_rare();
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

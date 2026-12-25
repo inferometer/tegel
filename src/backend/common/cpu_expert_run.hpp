@@ -14,6 +14,7 @@ struct CpuMatrix {
     QuantFormat fmt = QuantFormat::Unknown;
     const uint8_t* w = nullptr;
     int n_out = 0, n_in = 0;
+    float scale = 1.0f;   ///< a factor of every output
 };
 /// y [rows][] = down (silu(gate x) * up x) with the bits of an expert's rows, each matrix in a format of its own.
 Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads);

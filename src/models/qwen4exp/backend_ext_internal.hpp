@@ -22,6 +22,17 @@ backend::Result norm_rope_op(backend::Device& device, const NormRopeArgs& args);
 backend::Result row_hc_read_op(backend::Device& device, const RowHcReadArgs& args);
 bool row_hc_read_in_one(backend::Device& device, const RowHcReadArgs& args);   ///< the op takes one launch for it
 
+/// Whether the format is one of QWEN4_RARE_DENSE_FORMATS.
+constexpr bool rare_dense_format(backend::QuantFormat f) {
+    switch (f) {
+#define RARE(F) case backend::QuantFormat::F:
+        QWEN4_RARE_DENSE_FORMATS(RARE)
+#undef RARE
+        return true;
+        default: return false;
+    }
+}
+
 // One-row op entry points implemented in backend_ext_row.cu.
 backend::Result row_products_op(backend::Device& device, const RowProductsArgs& args);
 backend::Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first);   ///< first: the tokens share its shape

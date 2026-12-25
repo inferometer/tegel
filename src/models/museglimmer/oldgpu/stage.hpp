@@ -44,12 +44,16 @@ public:
         p = static_cast<T*>(v);
         return true;
     }
-    /// A tensor of `pack` as stored: `n` values of F32; a matrix, or the `part`-th of `parts` blocks of n_in columns of one.
+    /// A tensor of `pack`: `n` values of F32 or BF16; a matrix as stored, or the `part`-th of `parts` blocks of n_in columns of one.
     /// find() leaves the matrix in `file`.
     bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err);
     bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err,
                 int part = 0, int parts = 1);
     bool find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts = 1);
+    /// n_out rows from `first` on of a matrix of `rows` rows in a newer card's form (pack_form.hpp), `name`.weight with
+    /// `name`.scale; without `card` they stay in `made`.
+    bool rows(const Pack& pack, const uint8_t* file, const std::string& name, int64_t rows, int64_t first, int64_t n_out, int64_t n_in, bool card, Matrix& out, std::string& err);
+    std::vector<std::vector<uint8_t>> made;
     /// The keys' and values' cells of a layer, `cap` of `width` values each, all zero: attend_chunk multiplies the cells after
     /// the last row by zero too, which an Inf left in fresh memory would not survive.
     bool cells(SegKv& kv, int64_t cap, size_t width, std::string& err);
@@ -65,7 +69,7 @@ private:
     std::vector<void*> owned_, owned_host_;
 };
 bool good(cudaError_t e, const char* what, std::string& err);
-/// The tokens' rows of the pack's embedding, as stored.
+/// The tokens' rows of the pack's embedding.
 bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens, int rows, float* out, std::string& err);
 /// The rotary tables of `positions` positions on the current card.
 bool take_rope(Memory& m, int head_dim, float base, int64_t positions, RopeTab& out, std::string& err);

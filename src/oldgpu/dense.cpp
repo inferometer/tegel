@@ -5,6 +5,7 @@
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/log.hpp"
+#include "oldgpu/blocks.hpp"
 #include "oldgpu/q8_columns.hpp"
 #include "oldgpu/row_product.hpp"
 
@@ -141,8 +142,14 @@ void Dense::load(Matrix& m) const {
 }
 
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
-    if (!same_x) coded_ = nullptr;
     if (ld_out == 0) ld_out = m.n_out;
+    if (!multiply(s, m, x, out, rows, cores, err, same_x, ld_out)) return false;
+    if (m.scale != 1.0f || m.scales != nullptr) scale_rows(out, rows, m.n_out, ld_out, m.scale, m.scales, s);
+    return true;
+}
+
+bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
+    if (!same_x) coded_ = nullptr;
     const int ld = static_cast<int>(ld_out);
     cores = cores && (half_cores_ || !on_half(m.type));
     if (m.by_column) {
