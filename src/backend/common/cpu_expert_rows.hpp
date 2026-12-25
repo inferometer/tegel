@@ -125,8 +125,8 @@ inline __m256i load32(const uint8_t* p) { return _mm256_loadu_si256(reinterpret_
 
 /// The low nibbles of 16 bytes, then the high ones: 32 codes in element order.
 inline __m256i split_nibbles(const uint8_t* q) {
-    const __m128i b = load16(q), low = _mm_set1_epi8(0x0F);
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b, low)), _mm_and_si128(_mm_srli_epi16(b, 4), low), 1);
+    const __m256i b = _mm256_broadcastsi128_si256(load16(q));
+    return _mm256_and_si256(_mm256_blend_epi32(b, _mm256_srli_epi16(b, 4), 0xF0), _mm256_set1_epi8(0x0F));
 }
 
 inline void scale_group(__m256 scale, Group& g) {
@@ -135,12 +135,6 @@ inline void scale_group(__m256 scale, Group& g) {
     g.v[2] = _mm256_mul_ps(scale, g.v[2]);
     g.v[3] = _mm256_mul_ps(scale, g.v[3]);
 }
-
-/// A scale for each half of a group in kUnpacked's order.
-inline __m256 lane_scales(const float& first, const float& second) {
-    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_broadcast_ss(&first)), _mm_broadcast_ss(&second), 1);
-}
-inline __m256 lane_scales(const float* two) { return lane_scales(two[0], two[1]); }
 
 inline uint32_t u32(const uint8_t* p) {
     uint32_t v;

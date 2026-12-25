@@ -63,11 +63,23 @@ struct Q5_KDec {
     }
 };
 
-/// d times 16 signed bytes.
+/// d times 16 signed bytes, in the order in which scale_pair reads them: 0 2 4 6 1 3 5 7, and the same of the last eight.
 inline void scale_bytes(float d, __m128i s, float* out) {
+    s = _mm_shuffle_epi8(s, _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15));
     const __m256 dv = _mm256_set1_ps(d);
     _mm256_store_ps(out, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s))));
     _mm256_store_ps(out + 8, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s, 8)))));
+}
+
+/// The scales of the two halves of group i in kUnpacked's order: scale 2 i in the low lane, 2 i + 1 in the high one.
+inline __m256 scale_pair(const float* scales, int i) {
+    const __m256 v = _mm256_load_ps(scales + 2 * (i & 4));
+    switch (i & 3) {
+        case 0: return _mm256_permute_ps(v, 0x00);
+        case 1: return _mm256_permute_ps(v, 0x55);
+        case 2: return _mm256_permute_ps(v, 0xAA);
+        default: return _mm256_permute_ps(v, 0xFF);
+    }
 }
 
 struct Q6_KDec {
@@ -92,7 +104,7 @@ struct Q6_KDec {
         low = _mm256_and_si256(low, _mm256_set1_epi8(0x0F));
         top = _mm256_and_si256(top, _mm256_set1_epi8(0x30));
         byte_floats(_mm256_or_si256(low, top), code_offset(32), g);
-        scale_group(lane_scales(k.scale + 2 * i), g);
+        scale_group(scale_pair(k.scale, i), g);
     }
 };
 
@@ -120,7 +132,7 @@ struct Q3_KDec {
         const __m256i low = _mm256_and_si256(two_bits(blk + 32, i), _mm256_set1_epi8(3));
         const __m256i top = _mm256_and_si256(bit_to<2>(k.high, i), _mm256_set1_epi8(4));
         unpack_floats(_mm256_or_si256(low, top), kQ3Signed, g);
-        scale_group(lane_scales(k.scale + 2 * i), g);
+        scale_group(scale_pair(k.scale, i), g);
     }
 };
 
@@ -136,9 +148,14 @@ struct Q2_KDec {
         }
     };
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
-        unpack_floats(_mm256_and_si256(two_bits(blk + 16, i), _mm256_set1_epi8(3)), kQ4Unsigned, g);
-        const __m256 s = lane_scales(k.scale + 2 * i), m = lane_scales(k.minv + 2 * i);
-        four([&](int l) { g.v[l] = _mm256_fmsub_ps(s, g.v[l], m); });
+        // Each element picks one of its half's four weights by the two low bits of a 32-bit lane; the bits above do not matter.
+        const __m256i codes = two_bits(blk + 16, i);
+        const __m256i lo = _mm256_unpacklo_epi8(codes, codes), hi = _mm256_unpackhi_epi8(codes, codes);
+        const __m256 w = _mm256_fmsub_ps(scale_pair(k.scale, i), _mm256_setr_ps(0, 1, 2, 3, 0, 1, 2, 3), scale_pair(k.minv, i));
+        g.v[0] = _mm256_permutevar_ps(w, _mm256_unpacklo_epi16(lo, lo));
+        g.v[1] = _mm256_permutevar_ps(w, _mm256_unpackhi_epi16(lo, lo));
+        g.v[2] = _mm256_permutevar_ps(w, _mm256_unpacklo_epi16(hi, hi));
+        g.v[3] = _mm256_permutevar_ps(w, _mm256_unpackhi_epi16(hi, hi));
     }
 };
 
