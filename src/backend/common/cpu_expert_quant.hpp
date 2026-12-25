@@ -427,17 +427,30 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
 
 // Scalar row dot product (the correctness reference and fallback for non-SIMD formats), in the lane and reduction order
 // of expert_math.hpp.
-inline float dot_row(QuantFormat fmt, const uint8_t* row, int64_t cols, const float* x) {
-    int elems = 0, bytes = 0;
-    if (!format_geometry(fmt, elems, bytes)) return 0.0f;
+template <typename Weight>
+inline float dot_weights(const Weight& weight, int64_t cols, const float* x) {
     float lane[expert_math::kLanes] = {};
-    for (int64_t j = 0; j < cols; ++j) {
-        const float w = decode_elem(fmt, row + (j / elems) * bytes, static_cast<int>(j % elems));
-        lane[j % expert_math::kLanes] = std::fma(w, x[j], lane[j % expert_math::kLanes]);
-    }
+    for (int64_t j = 0; j < cols; ++j)
+        lane[j % expert_math::kLanes] = std::fma(weight(j), x[j], lane[j % expert_math::kLanes]);
     for (int off = expert_math::kLanes / 2; off > 0; off /= 2)
         for (int l = 0; l < off; ++l) lane[l] += lane[l + off];
     return lane[0];
+}
+
+inline float dot_row(QuantFormat fmt, const uint8_t* row, int64_t cols, const float* x) {
+    int elems = 0, bytes = 0;
+    if (!format_geometry(fmt, elems, bytes)) return 0.0f;
+    return dot_weights([&](int64_t j) { return decode_elem(fmt, row + (j / elems) * bytes, static_cast<int>(j % elems)); },
+                       cols, x);
+}
+
+/// Row r of an MXFP4 matrix stored by column.
+inline float dot_by_column(const uint8_t* m, const expert_math::ByColumn& at, int r, const float* x) {
+    return dot_weights([&](int64_t j) {
+        const int c = static_cast<int>(j);
+        const uint8_t code = static_cast<uint8_t>((m[at.code(r, c)] >> at.shift(r)) & 0x0F);
+        return e2m1_doubled(code) * e8m0_half(m[at.scale(r, c)]);
+    }, at.cols, x);
 }
 
 // ---- activations (no clamp/softcap fields exist in CpuExpertPlan) ------------------------------------------------

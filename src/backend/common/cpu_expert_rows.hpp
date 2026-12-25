@@ -4,6 +4,8 @@
 // Included only by the files built with the AVX2 flags, one per family of formats.  A decoder is a struct with kElems and
 // kBytes of a block, Block (what the groups of a block share, built from the family's tables and the block) and
 // group(t, k, blk, i, g): the block's i-th group of 32 weights, in element order, rounded as the scalar decoder does.
+// With `static constexpr bool kUnpacked = true` group() gives them in the order in which 32 bytes unpack to 32-bit lanes:
+// vector m holds elements 4 m .. 4 m + 3 and 16 + 4 m .. 16 + 4 m + 3.
 #pragma once
 
 #include "basalt/backend/types.hpp"
@@ -77,9 +79,9 @@ struct Group {
 /// Sixteen small integers as the upper two bytes of their floats; the lower two are zero up to 8 significant bits.
 struct NibbleFloats {
     alignas(16) uint8_t b2[16], b3[16];
-    constexpr NibbleFloats(const int (&v)[16]) : b2{}, b3{} {
+    constexpr NibbleFloats(const int (&v)[16], float unit = 1.0f) : b2{}, b3{} {
         for (int i = 0; i < 16; ++i) {
-            const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(v[i]));
+            const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(v[i]) * unit);
             b2[i] = static_cast<uint8_t>(u >> 16);
             b3[i] = static_cast<uint8_t>(u >> 24);
         }
@@ -101,10 +103,11 @@ inline void upper_bytes_floats(__m256i b2, __m256i b3, Group& g) {
     g.v[3] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, hi));
 }
 
-/// The floats of 32 nibble codes in that order.
-inline void nibble_floats(__m256i codes, const NibbleFloats& t, Group& g) {
-    upper_bytes_floats(_mm256_shuffle_epi8(byte_table(t.b2), codes), _mm256_shuffle_epi8(byte_table(t.b3), codes), g);
+/// The floats of 32 nibble codes in that order; b2 and b3 are the halves of a NibbleFloats table.
+inline void unpack_floats(__m256i codes, const uint8_t* b2, const uint8_t* b3, Group& g) {
+    upper_bytes_floats(_mm256_shuffle_epi8(byte_table(b2), codes), _mm256_shuffle_epi8(byte_table(b3), codes), g);
 }
+inline void nibble_floats(__m256i codes, const NibbleFloats& t, Group& g) { unpack_floats(codes, t.b2, t.b3, g); }
 
 /// The codes of 16 bytes that hold elements 0..15 in their low nibbles and 16..31 in their high ones.
 inline __m256i nibble_codes(const uint8_t* q) {
@@ -131,6 +134,12 @@ inline __m256i load32(const uint8_t* p) { return _mm256_loadu_si256(reinterpret_
 /// 32 bytes in element order, put in the order byte_floats and nibble_floats read.
 inline __m256i spread_bytes(const uint8_t* q) {
     return _mm256_permutevar8x32_epi32(load32(q), _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+}
+
+/// The low nibbles of 16 bytes, then the high ones: 32 codes in element order.
+inline __m256i split_nibbles(const uint8_t* q) {
+    const __m128i b = load16(q), low = _mm_set1_epi8(0x0F);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b, low)), _mm_and_si128(_mm_srli_epi16(b, 4), low), 1);
 }
 
 inline void scale_group(__m256 scale, Group& g) {
@@ -192,6 +201,18 @@ inline __m256 bytes_ps(uint64_t v) {
     return _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(v))));
 }
 
+/// Asks for the bytes a block of the row will need some blocks later: the processor's own prefetch stops at every page
+/// and starts late in a new expert.  It keeps up with the two-bit formats.
+template <typename Dec>
+inline void fetch_ahead(const uint8_t* blk, int b) {
+    constexpr int kAhead = 2048;
+    if (Dec::kBytes * 8 < Dec::kElems * 3 || (Dec::kBytes <= 32 && (b & 1) != 0)) return;
+    for (int at = 0; at < Dec::kBytes; at += 64) _mm_prefetch(reinterpret_cast<const char*>(blk + kAhead + at), _MM_HINT_T0);
+}
+
+template <typename Dec>
+inline constexpr bool kUnpackedOrder = requires { requires Dec::kUnpacked; };
+
 /// One token's accumulators, 32 lanes.  Named members, not an array: they must live in registers at every
 /// optimisation level.
 struct Acc {
@@ -203,7 +224,14 @@ struct Acc {
         a3 = _mm256_fmadd_ps(g.v[3], _mm256_loadu_ps(x + 24), a3);
     }
     /// Lanes added at distance 16, 8, 4, 2, 1.
-    inline float sum() const { return hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3))); }
+    template <bool Unpacked>
+    inline float sum() const {
+        if constexpr (!Unpacked) return hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3)));
+        const auto halves = [](__m256 a, __m256 b) {
+            return _mm256_add_ps(_mm256_permute2f128_ps(a, b, 0x20), _mm256_permute2f128_ps(a, b, 0x31));
+        };
+        return hsum_ps(_mm256_add_ps(halves(a0, a1), halves(a2, a3)));
+    }
 };
 
 /// Dots of one row with T tokens.  A lone token takes a row at a time as well: decoding a group takes longer than its
@@ -217,7 +245,11 @@ inline void dot_row(const Tab& t, const uint8_t* row, int cols, const float* con
     constexpr int kGroups = Dec::kElems / 32;
     for (int b = 0; b < cols / Dec::kElems; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * Dec::kBytes;
+        fetch_ahead<Dec>(blk, b);
         const typename Dec::Block k(t, blk);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
         for (int i = 0; i < kGroups; ++i) {
             const size_t at = static_cast<size_t>(b * kGroups + i) * 32;
             Group g;
@@ -226,14 +258,13 @@ inline void dot_row(const Tab& t, const uint8_t* row, int cols, const float* con
             if constexpr (T == 2) s1.add(g, x1 + at);
         }
     }
-    out[0][r] = s0.sum();
-    if constexpr (T == 2) out[1][r] = s1.sum();
+    out[0][r] = s0.template sum<kUnpackedOrder<Dec>>();
+    if constexpr (T == 2) out[1][r] = s1.template sum<kUnpackedOrder<Dec>>();
 }
 
 /// Token pairs share a decoded row.
 template <typename Dec, typename Tab>
-bool rows_impl(const Tab& tab, const RowJob& j) {
-    if (j.cols % Dec::kElems != 0) return false;
+inline void all_rows(const Tab& tab, const RowJob& j) {
     const auto row = [&](int r) { return j.w + static_cast<size_t>(r) * static_cast<size_t>(j.row_bytes); };
     if (j.nt > 1)
         for (int r = 0; r < j.rows; ++r)
@@ -241,6 +272,32 @@ bool rows_impl(const Tab& tab, const RowJob& j) {
     if (j.nt & 1)
         for (int r = 0; r < j.rows; ++r)
             dot_row<Dec, 1>(tab, row(r), j.cols, j.act + (j.nt - 1), j.out + (j.nt - 1), r);
+}
+
+template <typename Dec, typename Tab>
+bool rows_impl(const Tab& tab, const RowJob& j) {
+    constexpr int kFloats = 16384, kTokens = 32;   // reordered at a time
+    if (j.cols % Dec::kElems != 0) return false;
+    if constexpr (!kUnpackedOrder<Dec>) {
+        all_rows<Dec>(tab, j);
+    } else {
+        if (j.cols > kFloats) return false;
+        alignas(64) float x[kFloats];
+        const int most = kFloats / j.cols < kTokens ? kFloats / j.cols : kTokens;
+        for (int from = 0; from < j.nt; from += most) {
+            const float* act[kTokens];
+            const int nt = j.nt - from < most ? j.nt - from : most;
+            for (int t = 0; t < nt; ++t) {
+                float* o = x + static_cast<size_t>(t) * static_cast<size_t>(j.cols);
+                act[t] = o;
+                for (const float *i = j.act[from + t], *end = i + j.cols; i != end; i += 32, o += 32)
+                    for (int m = 0; m < 4; ++m)
+                        _mm256_store_ps(o + 8 * m, _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(i + 4 * m)),
+                                                                        _mm_loadu_ps(i + 4 * m + 16), 1));
+            }
+            all_rows<Dec>(tab, {j.w, j.row_bytes, j.cols, act, nt, j.out + from, j.rows});
+        }
+    }
     return true;
 }
 
