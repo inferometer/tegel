@@ -141,6 +141,7 @@ bool Stage::load(std::string& err) {
             !mlp("ffn_down", E, g_.n_ff, l.mlp.down) || !n("attn_norm", l.attn_norm) || !n("post_attention_norm", l.post_attn) ||
             !n("ffn_norm", l.ffn_norm) || !n("post_ffw_norm", l.post_ffw))
             return false;
+        basalt::oldgpu::share_with_cpu(l.mlp);
         if (l.hosted >= 0) {
             host_place_ = std::max(host_place_, basalt::oldgpu::HostMlps::bytes(l.mlp));
             if (!mem_.counting && !host_.add(l.mlp, err)) return false;
