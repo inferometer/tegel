@@ -694,7 +694,10 @@ private:
     // A long context's K/V lies in RAM, and the card keeps the blocks attended to lately
     static constexpr int64_t kHistoryCells = 20480;   // of a layer on the card, unless --kv-resident says
     History history_;
-    bool history_in_ram(int64_t& cells) const;
+    int64_t history_cells_ = 0;             // of a layer on the card; 0: all of the K/V
+    uint64_t history_to_come_ = 0;          // RAM that this card's experts leave to the histories
+    bool place_history(OldGpuQwen4Runtime* next);
+    int64_t cells_on_card() const;
     /// This card's K/V over the whole context.
     uint64_t context_kv_bytes() const;
     int generate();
@@ -1782,18 +1785,44 @@ uint64_t OldGpuQwen4Runtime::context_kv_bytes() const {
     return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, o_.max_context);
 }
 
-/// Whether the K/V goes to RAM, and the cells of a layer the card then keeps: as --kv-resident says; without it when the
-/// context is long and its K/V takes VRAM from experts.
-bool OldGpuQwen4Runtime::history_in_ram(int64_t& cells) const {
-    cells = o_.kv_resident > 0 ? o_.kv_resident : kHistoryCells;
+/// The cells of a layer that the card keeps of a K/V in RAM, 0 when all of it goes to the card: as --kv-resident says; without
+/// it the K/V of a long context goes to RAM when the card's free memory does not hold it and every expert.
+int64_t OldGpuQwen4Runtime::cells_on_card() const {
+    int64_t cells = o_.kv_resident > 0 ? o_.kv_resident : kHistoryCells;
     cells = (cells + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize;
-    if (o_.kv_resident > 0) return cells < o_.max_context;
-    if (o_.max_context <= 2 * cells) return false;
+    if (context_kv_bytes() == 0 || cells >= o_.max_context) return 0;
+    if (o_.kv_resident > 0) return cells;
+    if (o_.max_context <= 2 * cells) return 0;
+    const core::OnDevice on(dev_index_);
     size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return cells;
     uint64_t want = context_kv_bytes();
     for (int64_t l = lo_; l < hi_; ++l) want += expert_place(l) * static_cast<uint64_t>(gm_.n_expert);
-    return want > free_b;
+    return want > free_b ? cells : 0;
+}
+
+/// Decides for both cards where the K/V lies, before either takes memory: the RAM for it comes before the experts'.
+bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
+    uint64_t ram = 0;
+    for (OldGpuQwen4Runtime* r : {next, this}) {   // in the order they load: a card's experts leave room for what is not yet there
+        if (r == nullptr) continue;
+        r->history_cells_ = r->cells_on_card();
+        r->history_to_come_ = r->history_cells_ > 0 ? r->context_kv_bytes() : 0;
+        ram += r->history_to_come_;
+    }
+    if (ram == 0) return true;
+    platform::HostMemory hm;
+    const uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) : UINT64_MAX;
+    const std::string why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
+    if (ram <= room) {
+        if (next != nullptr) next->history_to_come_ = ram;
+        return true;
+    }
+    if (o_.kv_resident > 0) return err_ = why + ": a lower --max-context or --kv int8 takes less", false;
+    basalt::log::warn("basalt generate", "%s: it stays in VRAM", why.c_str());
+    for (OldGpuQwen4Runtime* r : {next, this})
+        if (r != nullptr) r->history_cells_ = 0, r->history_to_come_ = 0;
+    return true;
 }
 
 bool OldGpuQwen4Runtime::allocate_layer_states() {
@@ -1839,18 +1868,18 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
     const size_t state_floats =
         static_cast<size_t>(tail_floats + idx_dim + pooled_floats) + 1;  // pooled... + block_pos (int32)
     const size_t state_bytes = state_floats * sizeof(float);
-    if (int64_t cells = 0; n_qsa_ > 0 && history_in_ram(cells)) {
+    if (history_cells_ > 0) {
         History::Shape h;
         h.qsa = qsa_shape();
         h.mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
         h.cells = o_.max_context;
         h.cap = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
-        h.places = cells / kQsaPageSize;
+        h.places = history_cells_ / kQsaPageSize;
         h.layers = n_qsa_;
         if (!history_.open(h, d_page_table_, stream_, err_)) return false;
         kv_bytes_ = history_.card_bytes();
         basalt::log::info("basalt generate", "CUDA%d: attention history in RAM (%.2f GiB), %lld of %lld cells of %d layers on the card (%.2f GiB)",
-                          dev_index_, static_cast<double>(history_.ram_bytes()) / 1073741824.0, static_cast<long long>(cells),
+                          dev_index_, static_cast<double>(history_.ram_bytes()) / 1073741824.0, static_cast<long long>(history_cells_),
                           static_cast<long long>(o_.max_context), n_qsa_, static_cast<double>(kv_bytes_) / 1073741824.0);
     }
     for (LayerRuntime& L : layers_) {
@@ -2200,9 +2229,7 @@ bool OldGpuQwen4Runtime::hold_experts() {
     };
     platform::HostMemory hm;
     const uint64_t bytes = to - from;
-    int64_t cells = 0;
-    const uint64_t history = history_in_ram(cells) ? context_kv_bytes() : 0;   // comes later, but has no other place
-    if (!platform::host_available_memory(hm) || core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) < bytes + history)
+    if (!platform::host_available_memory(hm) || core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) < bytes + history_to_come_)
         return in_file("not enough free RAM to hold them");
     if (!experts_ram_.allocate(bytes, true, true, false)) return in_file("their RAM was refused");
     experts_ram_from_ = from;
@@ -4167,7 +4194,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const int64_t head_rows = split_head(*next);
         hi_ = next->lo_ = split_layer(here, there);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
+        if (!place_history(next.get())) return fail(2, err_);
         if (!next->load_plans()) return fail(1, next->err_);
+    } else if (!place_history(nullptr)) {
+        return fail(2, err_);
     }
     if (!load_plans()) return fail(1, err_);
     if (next != nullptr) {
