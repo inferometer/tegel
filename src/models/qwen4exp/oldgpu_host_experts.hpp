@@ -33,6 +33,7 @@ public:
     cudaError_t open(int items, int64_t n_embd, int64_t n_ff, float* h_out) {
         namespace host = basalt::oldgpu::prompt_host;
         cudaError_t e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
         if (e == cudaSuccess) e = cudaMallocHost(&h_xq_, static_cast<size_t>(items * ((std::max(n_embd, n_ff) + 127) / 128) * host::kBlockBytes));
         if (e == cudaSuccess) e = cudaMallocHost(&h_gate_up_, static_cast<size_t>(items * 2 * n_ff) * sizeof(float));
         h_out_ = h_out;
@@ -41,16 +42,29 @@ public:
     }
     void close() {
         if (stream_ != nullptr) (void) cudaStreamDestroy(stream_);
+        if (done_ != nullptr) (void) cudaEventDestroy(done_);
+        done_ = nullptr;
         if (h_xq_ != nullptr) (void) cudaFreeHost(h_xq_);
         if (h_gate_up_ != nullptr) (void) cudaFreeHost(h_gate_up_);
         stream_ = nullptr, h_xq_ = h_gate_up_ = nullptr, items_ = 0;
     }
     /// The items it takes at a time; an expert of more stays with the card.
     int items() const { return items_; }
+    cudaEvent_t done() const { return done_; }
 
-    /// out[item] = the expert's output for row rows[item] of x, for the items of `experts`, which follow each other from
-    /// experts[0].from on; `d_rows` is the card's room for `h_rows`.  Returns when the outputs are on the card.
-    /// `gate_up_bytes`: where an expert's down begins.  `threads`: as CpuExpertArgs::n_threads.
+    /// The card's first step for `experts`, whose items follow each other from experts[0].from on: rows h_rows[item] of x
+    /// (`d_rows`: the card's room for them) are rounded.  Queued before the launches it would otherwise wait behind.
+    backend::Result start(const backend_ext::RoutedExpertsPlan& plan, const float* x, const int32_t* h_rows, int32_t* d_rows,
+                          const std::vector<Expert>& experts, size_t from = 0) {
+        namespace cuda = backend_ext::cuda;
+        const int first = experts[from].from, n = items(experts, from, round_end(experts, from));
+        backend::Result r = cuda::fetch_table(stream_, d_rows + first, h_rows + first, static_cast<size_t>(n) * sizeof(int32_t));
+        return r.ok() ? cuda::prompt_round(stream_, plan, x, d_rows + first, n, h_xq_) : r;
+    }
+
+    /// After start(): out[item] = the expert's output, with the bits of prompt_experts_op.  The last outputs are on their
+    /// way to the card when it returns: done() says when they are there.  `gate_up_bytes`: where an expert's down begins.
+    /// `threads`: as CpuExpertArgs::n_threads.
     backend::Result run(const backend_ext::RoutedExpertsPlan& plan, uint64_t gate_up_bytes, const float* x, const int32_t* h_rows,
                         int32_t* d_rows, const std::vector<Expert>& experts, float* out, int threads, Took& took) {
         namespace host = basalt::oldgpu::prompt_host;
@@ -65,9 +79,8 @@ public:
             return r.ok();
         };
         for (size_t b = 0, end = 0; b < experts.size(); b = end) {
-            int n = 0;
-            for (end = b; end < experts.size() && (end == b || n + experts[end].count <= items_); ++end) n += experts[end].count;
-            const int first = experts[b].from;
+            end = round_end(experts, b);
+            const int n = items(experts, b, end), first = experts[b].from;
             const int64_t stride = n * host::kBlockBytes;
             const auto products = [&](bool down) {
                 const auto t0 = std::chrono::steady_clock::now();
@@ -88,24 +101,37 @@ public:
                 });
                 took.cpu_us += micros(t0);
             };
-            r = cuda::fetch_table(stream_, d_rows + first, h_rows + first, static_cast<size_t>(n) * sizeof(int32_t));
-            if (!step(cuda::prompt_round(stream_, plan, x, d_rows + first, n, h_xq_))) break;
+            if (!step(b == 0 ? backend::Result{} : start(plan, x, h_rows, d_rows, experts, b))) break;
             products(false);
             if (!step(cuda::prompt_swiglu_round(stream_, plan, static_cast<const float*>(h_gate_up_), n, h_xq_))) break;
             products(true);
-            if (!step(cuda::fetch_table(stream_, out + static_cast<int64_t>(first) * N, h_out_, static_cast<size_t>(n * N) * sizeof(float)))) break;
+            const backend::Result sent = cuda::fetch_table(stream_, out + static_cast<int64_t>(first) * N, h_out_, static_cast<size_t>(n * N) * sizeof(float));
+            if (end < experts.size() ? !step(sent) : !(r = sent).ok()) break;   // the next round writes the same memory
         }
+        if (r.ok() && cudaEventRecord(done_, stream_) != cudaSuccess) r = backend::error("qwen4exp: experts on the CPU: no event");
         return r;
     }
 
 private:
     static constexpr int kRowsAPass = 32;   // rows of an expert in one pass over its weights
 
+    /// A round: the experts from `b` on whose items the buffers hold together, one at least.
+    size_t round_end(const std::vector<Expert>& experts, size_t b) const {
+        size_t end = b;
+        for (int n = 0; end < experts.size() && (end == b || n + experts[end].count <= items_); ++end) n += experts[end].count;
+        return end;
+    }
+    static int items(const std::vector<Expert>& experts, size_t b, size_t end) {
+        int n = 0;
+        for (size_t i = b; i < end; ++i) n += experts[i].count;
+        return n;
+    }
     static double micros(std::chrono::steady_clock::time_point t0) {
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     }
 
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t done_ = nullptr;   // the last outputs are on the card
     void *h_xq_ = nullptr, *h_gate_up_ = nullptr;   // page-locked: the items' rows as the card rounds them, and gate and up
     float* h_out_ = nullptr;
     int items_ = 0;

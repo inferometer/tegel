@@ -327,6 +327,7 @@ private:
     std::chrono::steady_clock::time_point stage_t0_;
     bool mark(Stage stage);
     void report_stages(const char* phase, int64_t tokens);
+    void report_host(const char* phase);
     int dev_index_ = -1;
     cudaStream_t stream_ = nullptr;
 
@@ -408,7 +409,7 @@ private:
     // Of a long chunk's experts that are off the card the CPU computes those with the fewest rows, the link brings the others.
     HostExperts host_;
     basalt::oldgpu::HostShare host_share_;
-    int64_t host_experts_ = 0, host_off_ = 0, host_layers_ = 0;   // since the last report: its experts, of those off the card
+    int64_t host_experts_ = 0, host_off_ = 0, host_tier_ = 0, host_layers_ = 0;   // since the last report: its experts, of those off the card, and those that entered the tier
     HostExperts::Took host_took_;
 
     // A long chunk's experts as prompt products: each item's row, and for every call its experts' matrices and bounds.
@@ -930,11 +931,16 @@ void OldGpuQwen4Runtime::report_stages(const char* phase, int64_t tokens) {
                       static_cast<long long>(tokens), line.c_str(), total / static_cast<double>(tokens));
     if (history_.on())
         basalt::log::info("basalt generate", "attention history, %s: %.1f blocks a token from RAM", phase, static_cast<double>(history_.fetched()) / static_cast<double>(tokens));
+    report_host(phase);
+}
+
+/// What the CPU took of the experts of the long chunks since the last report.
+void OldGpuQwen4Runtime::report_host(const char* phase) {
     if (host_layers_ > 0)
-        basalt::log::info("basalt generate", "experts on the CPU, %s: %lld of %lld off the card in %lld layers, %.3f ms a layer for its products, %.3f for the card's steps",
-                          phase, static_cast<long long>(host_experts_), static_cast<long long>(host_off_), static_cast<long long>(host_layers_),
+        basalt::log::info("basalt generate", "experts on the CPU, %s: %lld of %lld off the card and %lld more for the tier in %lld layers, %.3f ms a layer for its products, %.3f for the card's steps",
+                          phase, static_cast<long long>(host_experts_), static_cast<long long>(host_off_), static_cast<long long>(host_tier_), static_cast<long long>(host_layers_),
                           host_took_.cpu_us / (1e3 * static_cast<double>(host_layers_)), host_took_.card_us / (1e3 * static_cast<double>(host_layers_)));
-    host_experts_ = host_off_ = host_layers_ = 0;
+    host_experts_ = host_off_ = host_tier_ = host_layers_ = 0;
     host_took_ = {};
 }
 
@@ -3522,7 +3528,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         for (size_t p = 0; p + 1 < first_upload; ++p) before += cudaEventQuery(up_done_[p]) == cudaSuccess ? 0 : kStreamBlobs;
         for (const int32_t e : order) {
             if (on_card(li, e) || (ahead && sent[static_cast<size_t>(e)] >= 0)) continue;
-            if (measured && tier_.valid() && heat_.place_for(li, e, {li, gm_.n_expert}) != core::ExpertHeat::kNone) ++before;
+            if (measured && tier_.valid() && heat_.place_for(li, e, {li, gm_.n_expert}) != core::ExpertHeat::kNone) ++before, ++host_tier_;
             else host.push_back(e);
         }
         const auto n_rows = [&](int32_t e) { return static_cast<int32_t>(by_expert[static_cast<size_t>(e)].size()); };
@@ -3716,6 +3722,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         aa.stream = stream;
         return check_result(ext_.routed_add(device_, aa), "routed_add");
     };
+    if (!host.empty() && !check_result(host_.start(rp, d_mixed_, h_item_rows_, d_item_rows_, host_experts), "experts on the CPU")) return false;
     size_t sum = 0;
     for (size_t ci = 0; ci < calls.size(); ++ci) {
         const Call& c = calls[ci];
@@ -3771,7 +3778,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     host_share_.took(static_cast<int>(host.size()), n_all - n_items, blob_bytes, took.cpu_us, took.card_us);
     host_took_.cpu_us += took.cpu_us;
     host_took_.card_us += took.card_us;
-    return add_sum(sums[0], 0);
+    return queued(cudaStreamWaitEvent(stream_, host_.done(), 0), "experts on the CPU") && add_sum(sums[0], 0);
 }
 
 bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
@@ -4663,6 +4670,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     history_tokens_.resize(static_cast<size_t>(position_));
     history_tokens_.insert(history_tokens_.end(), tokens, tokens + n);
     if (!run_chunk(history_tokens_, n, position_, prompt)) return false;
+    if (!timing_) report_host("prompt chunk");
     position_ += n;
     last_rows_ = n;
     return true;
