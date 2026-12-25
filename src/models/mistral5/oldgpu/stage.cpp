@@ -193,13 +193,14 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
-RoutedExperts::Setup Stage::experts_setup() const {
+RoutedExperts::Setup Stage::experts_setup() {
     RoutedExperts::Setup e;
-    e.geo = &g_;
+    if (n_moe_ > 0) expert_model_ = std::make_unique<Mxfp4Experts>(g_, &s_.pack->experts[static_cast<size_t>(first_moe_)], n_moe_);
+    e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
-    e.layers = n_moe_ > 0 ? &s_.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
-    e.n_layers = n_moe_;
+    e.all_layers = n_moe_ == g_.n_moe;
+    e.log = "basalt mistral5";
     e.max_rows = s_.chunk;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;

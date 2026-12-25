@@ -1,0 +1,94 @@
+// src/oldgpu/expert_product.hpp - what the expert tier asks of a model: how each layer's experts lie, and their product on
+// a card and on the CPU. The tier decides where an expert runs; formats, activation and its cap are the product's.
+#pragma once
+
+#include "basalt/backend/types.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace basalt::oldgpu {
+
+/// One layer's experts: an expert is its gate rows (a gated model's), its up rows, then its down rows.
+struct ExpertLayer {
+    int up_type = -1;              ///< of the gate rows too
+    int down_type = -1;
+    uint64_t file_at = 0;          ///< the layer's first expert in the experts section
+    size_t bytes = 0;              ///< an expert's, and from one to the next in the file
+    size_t up_at = 0, down_at = 0; ///< in an expert; the gate rows, if any, come first
+    size_t tail = 0;               ///< zeros a card keeps after an expert, for products that read on past its last row
+};
+
+struct ExpertShape {
+    int n_in = 0, n_ff = 0;        ///< widths: up is [n_ff][n_in], down [n_in][n_ff]
+    int n_expert = 0, n_used = 0;  ///< of a layer; of a row
+    bool gated = false;
+    std::vector<ExpertLayer> layers;   ///< the tier's, any mix of types and sizes
+    /// The most bytes an expert has, with its tail or without.
+    size_t largest(bool with_tail) const;
+};
+
+/// One card's products. Every launch is one layer's, a pure enqueue on the stream. Pair p is row p / n_used's.
+class ExpertProduct {
+public:
+    struct Work {
+        const uint8_t* blob = nullptr;                ///< on the card
+        const std::vector<int32_t>* pairs = nullptr;
+    };
+    struct Launch {
+        int layer = 0;
+        const std::vector<Work>* work = nullptr;      ///< at most open()'s `most` pairs
+        const float* x = nullptr;                     ///< [rows][n_in]
+        float* out = nullptr;                         ///< [n_in] a pair, unweighted: pair p in row p,
+        bool packed = false;                          ///< or the i-th pair of the work in row i
+    };
+    virtual ~ExpertProduct() = default;
+    /// A new layer: the work launched before has run, so host tables may be written again.
+    virtual void begin() = 0;
+    /// The CPU's bits, whatever else shares the launch.
+    virtual bool exact(cudaStream_t s, const Launch& l, std::string& err) = 0;
+    /// A long chunk's, faster and with other rounding; only where ExpertModel::rounds().
+    virtual bool rounded(cudaStream_t s, const Launch& l, std::string& err) = 0;
+};
+
+class ExpertModel {
+public:
+    virtual ~ExpertModel() = default;
+    const ExpertShape& shape() const { return shape_; }
+
+    /// Whether the current card runs ExpertProduct::rounded for every type the layers have, reading no further past an
+    /// expert than its layer's tail.
+    virtual bool rounds() const = 0;
+    /// Device bytes make() takes.
+    virtual uint64_t bytes(int most, int total, bool rounded) const = 0;
+    /// The current card's products, every kernel they need loaded. `most`: the pairs of a launch. `total`: the pairs
+    /// between two begin() calls, over at most n_expert experts.
+    virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const = 0;
+
+    /// Experts in host memory, `count` places `stride` bytes apart, and the pairs that name one. A tier whose places have
+    /// several sizes makes a call for each.
+    struct Host {
+        int layer = 0;
+        const uint8_t* base = nullptr;
+        size_t stride = 0;
+        int count = 0;
+        const int32_t* place = nullptr;               ///< [rows][n_used], -1: not in this call
+        const float* x = nullptr;                     ///< [rows][n_in]
+        float* out = nullptr;                         ///< [rows * n_used][n_in], unweighted, only the named pairs'
+        int rows = 0;
+    };
+    virtual bool on_cpu(const Host& h, std::string& err) const = 0;
+
+protected:
+    /// on_cpu by the shared CPU experts, which run `activation` with the plan's cap.
+    bool run_cpu(const Host& h, backend::ActivationKind activation, float cap, const char* who, std::string& err) const;
+
+    ExpertShape shape_;
+};
+
+}  // namespace basalt::oldgpu

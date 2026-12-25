@@ -5,7 +5,7 @@
 #include "oldgpu/dense.hpp"
 #include "oldgpu/rows.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
-#include "models/mistral5/oldgpu/prompt_experts.hpp"
+#include "models/mistral5/oldgpu/expert_products.hpp"
 
 #include <cuda_runtime.h>
 
@@ -255,31 +255,45 @@ void routed_experts() {
     expect(finite && size > 0, "host experts are finite and not zero");
     expect(bits, "card and host experts have the same bits");
 
-    // the long chunks' products: several experts a launch, their pairs in any order
+    // as the tier runs them: several experts a launch, their pairs in any order
     Geometry g;
     g.n_latent = n_in, g.n_ff_exp = n_ff, g.n_used = 1, g.n_expert = experts, g.clamp = 16.0f;
-    if (!oldgpu::PromptExperts::covers(g)) return;
+    const ExpertLayer layer{39, 39, 0, blob};
+    const oldgpu::Mxfp4Experts model(g, &layer, 1);
     std::vector<std::vector<int32_t>> pairs(experts);
     for (int r = rows - 1; r >= 0; --r) {
         ids[static_cast<size_t>(r)] = r < 9 ? 2 : r % 2;
         pairs[static_cast<size_t>(ids[static_cast<size_t>(r)])].push_back(r);
     }
-    (void) bb::common::run_cpu_expert(a, "parity");
-    std::vector<oldgpu::PromptExperts::Work> work;
+    basalt::oldgpu::ExpertModel::Host on_host;
+    on_host.base = w.data(), on_host.stride = blob, on_host.count = experts, on_host.place = ids.data(), on_host.x = x.data(), on_host.out = host.data(), on_host.rows = rows;
+    expect(model.on_cpu(on_host, err), "the tier's host experts " + err);
+    std::vector<basalt::oldgpu::ExpertProduct::Work> work;
     for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});
-    oldgpu::PromptExperts pe;
-    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, false, err);
-    const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
-    expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
-
+    const auto pe = model.make(rows, rows, model.rounds(), err);
+    basalt::oldgpu::ExpertProduct::Launch l;
+    l.work = &work, l.x = dx.p, l.out = out.p;
+    expect(pe && pe->exact(nullptr, l, err) && same(out.host(), 0, host, 0, host.size()), "several experts in one launch have the host's bits " + err);
     // as a helper returns them: packed, then each row to its pair's place
     std::vector<int32_t> order;
     for (const std::vector<int32_t>& p : pairs) order.insert(order.end(), p.begin(), p.end());
     Dev<int32_t> dorder(order);
     Dev<float> tight(static_cast<size_t>(rows) * n_in), back(static_cast<size_t>(rows) * n_in);
-    const bool again = pe.run(nullptr, work, dx.p, h.p, tight.p, true, err);
+    l.out = tight.p, l.packed = true;
+    pe->begin();
+    bool again = pe->exact(nullptr, l, err);
     basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
     expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed results moved back have the same bits");
+    if (!model.rounds()) return;
+
+    l.out = out.p, l.packed = false;
+    const bool ran = pe->rounded(nullptr, l, err);
+    const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
+    expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
+    l.out = tight.p, l.packed = true;
+    again = pe->rounded(nullptr, l, err);
+    basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
+    expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed int8 results moved back have the same bits");
 }
 
 void sparse_attention() {

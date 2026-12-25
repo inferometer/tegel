@@ -5,6 +5,7 @@
 
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "models/mistral5/oldgpu/expert_products.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
@@ -96,8 +97,8 @@ private:
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
-    /// The stage's setup in the experts' terms.
-    RoutedExperts::Setup experts_setup() const;
+    /// The stage's setup in the experts' terms, once its blocks are known.
+    RoutedExperts::Setup experts_setup();
     bool load(std::string& err);
     bool buffers(std::string& err);
 
@@ -123,6 +124,7 @@ private:
     Dense dense_;
     bool q8_ = false;                    ///< a matrix is Q8_0
     const float *readout_ = nullptr, *output_norm_ = nullptr;
+    std::unique_ptr<Mxfp4Experts> expert_model_;
     RoutedExperts experts_;
 
     // the conversation
