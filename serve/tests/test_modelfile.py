@@ -72,6 +72,21 @@ class Derivation(Tmp):
         self.assertNotIn("vision", cfg)
         self.assertEqual(engine_args(cfg), cfg["args"])
 
+    def test_the_shape_names_a_qwen4exp_pack(self):
+        """A Qwen4 pack that the converter called Flash-Next is served as Qwen4, and the other way round."""
+        qwen4, flash = "Qwen4-35B-A3B", "Qwen3.8-Flash-Next"
+        for name, width, want in ((flash, 2048, qwen4), (flash + " UD-IQ4_XS", 2048, qwen4 + " UD-IQ4_XS"),
+                                  (qwen4 + " UD-IQ4_XS", 2048, qwen4 + " UD-IQ4_XS"), (qwen4, 2560, flash),
+                                  (flash + " GSQ-RCO-IQ3_XXS", 2560, flash + " GSQ-RCO-IQ3_XXS"), (flash, None, flash),
+                                  ("My finetune", 2048, "My finetune"), (None, 2048, "basalt")):
+            with self.subTest(name=name, width=width):
+                kv = {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": width}
+                path = self.build(meta={"name": name, "gguf_kv": kv})
+                cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
+                self.assertEqual(cfg["model_name"], want)
+                cfg = modelfile.model_config(modelfile.ModelSpec(path, alias="mine"), str(self.engine_bin))
+                self.assertEqual(cfg["model_name"], "mine")
+
     def test_cache_key_is_the_meta_hash(self):
         path = self.build()
         key = ModelFile(path).sections["meta"][2].hex()[:16]
