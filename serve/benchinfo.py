@@ -20,6 +20,7 @@ QUANT = re.compile(r"(?:UD-|GSQ-|RCO-)*(?:I?Q\d(?:_[A-Z0-9]+)*|(?:NV|MX)FP[48]|B
 API = {"health": "/health", "models": "/v1/models", "chat": "/v1/chat/completions", "completions": "/v1/completions",
        "tokenize": "/tokenize", "props": "/props", "metrics": "/metrics", "benchinfo": "/benchinfo"}
 
+SHARD = re.compile(r"-\d{5}-of-\d{5}")
 TABLE = "per_layer_token_embd.weight"          # the n-gram (engram) table
 # the values in effect the engine states at its start, by flag name, and the flags whose given value counts
 STATED = {"kv": "kv", "spec": "spec", "mtp-max-t": "mtp_max", "suffix-draft": "lookup", "max-context": "context", "chunk": "chunk"}
@@ -45,10 +46,11 @@ def expert_quant(layout: str) -> str | None:
 
 def model_parts(mf: ModelFile, meta: dict) -> dict:
     """The bytes of each part in the pack: no padding, no second copy in another layout."""
-    draft_layers = tuple(f"blk.{n}." for n in (meta.get("mtp") or {}).get("layers") or [])
+    layers = (meta.get("mtp") or {}).get("layers")
+    draft = ("mtp.", "dspark.", *(f"blk.{n}." for n in (layers if isinstance(layers, list) else ())))
     sizes = collections.Counter()
     for name, tensor in (meta.get("tensors") or {}).items():
-        part = "engram" if name == TABLE else "draft" if draft_layers and name.startswith(draft_layers) else "trunk"
+        part = "engram" if name == TABLE else "draft" if name.startswith(draft) else "trunk"
         sizes[part] += tensor["bytes"]
     for part, section in (("experts", "experts"), ("draft", "mtp/experts"), ("vision", "vision/mmproj")):
         if section in mf.sections:
@@ -75,11 +77,11 @@ def about_model(mf: ModelFile, meta: dict) -> dict:
         out.update(quant=found[0], quant_class=quant_class(found[0]))
     if parts := model_parts(mf, meta):
         out["parts"] = parts
-        out["weight_bytes"] = sum(parts[p]["bytes"] for p in ("experts", "trunk") if p in parts)
-    files = [f for f in meta.get("sources") or [] if not os.path.basename(f["path"]).startswith("mmproj")]
-    if files:
-        size = sum(f["size"] for f in files) - parts.get("engram", {}).get("bytes", 0)
-        out["source"] = {"file_name": os.path.basename(files[0]["path"]), "weight_bytes": size}
+        out["weight_bytes"] = sum(parts[p]["bytes"] for p in ("experts", "trunk") if p in parts) or None
+    if files := [(os.path.basename(f["path"]), f["size"]) for f in meta.get("sources") or []]:
+        # the first file and its other shards; a projector's or a drafter's file has a name of its own
+        size = sum(n for name, n in files if SHARD.sub("", name) == SHARD.sub("", files[0][0]))
+        out["source"] = {"file_name": files[0][0], "weight_bytes": size - parts.get("engram", {}).get("bytes", 0)}
     return {k: v for k, v in out.items() if v is not None}
 
 

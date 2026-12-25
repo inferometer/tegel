@@ -299,9 +299,11 @@ class AnswerNowServer(unittest.TestCase):
             "name": "wrong", "gguf_kv": {
                 "general.architecture": "qwen4exp", "general.name": "Qwen4-35B-A3B", "general.quantized_by": "Unsloth",
                 "qwen4exp.context_length": 1048576, "qwen4exp.expert_count": 256},
-            "sources": [{"path": "/b/Q-00001-of-00002.gguf", "size": 1210}, {"path": "Q-00002-of-00002.gguf", "size": 5000},
+            "sources": [{"path": "/b/Q-00001-of-00002.gguf", "size": 1210},
+                        {"path": "Q-00002-of-00002.gguf", "size": 5000}, {"path": "mtp-Q.gguf", "size": 9},
                         {"path": "mmproj-Q.gguf", "size": 40}],
-            "tensors": {"per_layer_token_embd.weight": {"bytes": 5000}, "token_embd.weight": {"bytes": 50}, "output.weight": {"bytes": 150}}})
+            "tensors": {"per_layer_token_embd.weight": {"bytes": 5000}, "token_embd.weight": {"bytes": 50},
+                        "output.weight": {"bytes": 150}}})
         model = {"served_ids": [self.svc.model], "format": "other", "name": "Qwen4-35B-A3B", "architecture": "qwen4exp",
                  "quantizer": "Unsloth", "context_length": 1048576, "experts_total": 256, "quant": "UD-IQ4_XS",
                  "quant_class": "~4bit", "file_name": "Qwen4-35B-A3B-UD-IQ4_XS.basalt", "file_bytes": 7000, "weight_bytes": 1200,
@@ -348,6 +350,9 @@ class AnswerNowServer(unittest.TestCase):
         mf = pack("/a/d", {"mtp/experts": 500, "mtp/experts.layout": "0 13 13 0 10\n"})
         meta = {"mtp": {"layers": [4]}, "tensors": {"blk.4.a": {"bytes": 30}, "blk.40.a": {"bytes": 7}}}
         self.assertEqual(model_parts(mf, meta), {"draft": {"bytes": 530, "quant": "Q5_K"}, "trunk": {"bytes": 7}})
+        # a pack that says how many layers the drafter has, under names of its own
+        meta = {"mtp": {"layers": 1}, "tensors": {"mtp.fc.weight": {"bytes": 5}, "dspark.a": {"bytes": 6}, "blk.1.a": {"bytes": 7}}}
+        self.assertEqual(model_parts(pack("/a/m", {}), meta), {"draft": {"bytes": 11}, "trunk": {"bytes": 7}})
 
     def test_capabilities_in_props(self):
         """/props names Basalt and what it offers in one added key; llama.cpp's own fields stay as they were."""
