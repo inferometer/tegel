@@ -222,13 +222,16 @@ bool Stage::open_experts(std::string& err) {
     e.stream = stream_;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
-    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
+    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
+    // The count leaves out what the driver rounds each of the tier's allocations up to.
+    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
     size_t room = 0, all = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
     RoutedExperts::Setup lending = e;
     lending.own_rows = kPiece, lending.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     lends_ = s_.chunk > kPiece && n_moe_ > 0 &&
-             chunk_rows(nullptr, kPiece).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(lending, 0) + s_.keep_free <= room;
+             chunk_rows(nullptr, kPiece).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(lending, 0) + e.later_bytes + kRounding +
+                 s_.keep_free <= room;
     const int own = lends_ ? kPiece : s_.chunk;
     if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
     use_rows(chunk_rows(own_rows_, own));
