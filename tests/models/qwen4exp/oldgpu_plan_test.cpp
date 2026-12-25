@@ -720,7 +720,7 @@ void test_small_machines() {
     const uint64_t kv = 131072ull * 20480;
     check(history_in_ram(pack, {card(4 * kGiB)}, o, 20 * kGiB) == kv, "a K/V that the card cannot hold goes to RAM");
     check(history_in_ram(pack, {card(4 * kGiB)}, o, 2 * kGiB) == 0, "not when RAM has no room for it");
-    check(history_in_ram(pack, {card(7 * kGiB)}, o, 20 * kGiB) == (weigh_history({[&] {
+    check(history_in_ram(pack, {card(7 * kGiB)}, o, 40 * kGiB) == (weigh_history({[&] {
               HistoryCard c;
               c.room = 7.0 * kGiB - static_cast<double>(o.vram_reserve_bytes) - 1.0 * kGiB - static_cast<double>(pack.dense_load_bytes());
               c.kv = static_cast<double>(kv), c.kept = 20480.0 * 20480, c.picked = 20480.0 * (pack.geo.idx_top_k + pack.geo.idx_block - 1);
@@ -728,6 +728,13 @@ void test_small_machines() {
               c.link = 12e9;
               return c;
           }()}).ram() ? kv : 0), "one that fits goes by the runtime's rule");
+    DeviceSurvey fast = card(7 * kGiB);   // to RAM by the time it saves
+    fast.link_bytes = 60e9;
+    HistoryPlace moved, kept;
+    check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes, &moved) == kv && !moved.warn && contains(moved.note, "to RAM"), "a K/V goes to RAM when the experts fit beside it");
+    check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes - 1, &kept) == 0 && !kept.warn && contains(kept.note, "do not fit there beside it"), "and stays when they do not");
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, kv) == kv, "one that the card cannot hold goes there without them");
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, kv - 1, &kept) == 0 && kept.warn, "a K/V that fits nowhere is warned of");
     PlanOptions given = o;
     given.kv_resident = 40960;
     check(history_in_ram(pack, {card(7 * kGiB)}, given, 0) == kv, "--kv-resident says so");

@@ -23,6 +23,7 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 // TEGEL-BEGIN: old-GPU Qwen4 capability/format/memory gate (model-owned extension planner)
 #if defined(BASALT_TEGEL_OLDGPU)
 #include "basalt/backend/cuda/probe.hpp"
@@ -304,7 +305,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.context = o.max_context;
             popts.kv_resident = o.kv_resident;
             popts.history_moves = shape_of(gm) != kFlashShape;
-            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::ram_for_experts(o, gm, 0).experts);
+            oldgpu::HistoryPlace history;
+            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::ram_for_experts(o, gm, 0).experts, &history);
             popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
@@ -343,7 +345,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 uint64_t bytes = 0;
                 if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) o.expert_profile = prof;
             }
-            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards);
+            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards, history);
         }
 #endif
         // TEGEL-END

@@ -28,6 +28,8 @@ struct Ops;
 
 namespace oldgpu {
 
+struct HistoryPlace;   // oldgpu_history_rule.hpp
+
 struct Card {
     backend::Device* device = nullptr;
     const backend_ext::Ops* ops = nullptr;
@@ -43,8 +45,9 @@ RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).
+/// `history`: the plan's choice for a long context's K/V.
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, const std::vector<Card>& cards);
+                       float model_eps, const std::vector<Card>& cards, const HistoryPlace& history);
 
 }  // namespace oldgpu
 }  // namespace basalt::models::qwen4exp

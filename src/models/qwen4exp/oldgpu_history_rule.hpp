@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace basalt::models::qwen4exp::oldgpu {
@@ -42,6 +44,40 @@ inline HistoryChoice weigh_history(const std::vector<HistoryCard>& cards) {
         h.spent += c.picked <= 0 ? 0 : c.link > 0 ? c.picked / (kLinkUse * c.link) : INFINITY;
     }
     return h;
+}
+
+/// The RAM a long context's K/V would take, and what else wants it, in bytes.
+struct HistoryRam {
+    double kv = 0;        ///< all cards'
+    double experts = 0;   ///< all of the model's
+    double room = 0;      ///< for both
+};
+struct HistoryPlace {
+    bool in_ram = false;
+    bool warn = false;    ///< the note is a warning
+    std::string note;     ///< the choice and why, for the start log
+};
+
+/// Where the K/V of `context` tokens goes when --kv-resident does not say it: to RAM where that is faster and the experts fit
+/// beside it, or where a card cannot hold its part. `tested`: the model's output with it in RAM was compared.
+inline HistoryPlace choose_history(const std::vector<HistoryCard>& cards, const HistoryRam& ram, long long context, long long kept, bool tested) {
+    const HistoryChoice h = weigh_history(cards);
+    HistoryPlace p;
+    char text[240];
+    if (!h.fits) {
+        p.in_ram = tested && ram.kv <= ram.room;
+        p.warn = !p.in_ram;
+        if (p.in_ram) std::snprintf(text, sizeof text, "K/V of %lld tokens to RAM: VRAM does not hold it", context);
+        else if (tested) std::snprintf(text, sizeof text, "VRAM may not hold the K/V of %lld tokens, and RAM has no room for it: a lower --max-context or --kv int8 takes less", context);
+        else std::snprintf(text, sizeof text, "VRAM may not hold the K/V of %lld tokens: --kv-resident %lld keeps it in RAM, untested for this model", context, kept);
+    } else {
+        const bool beside = ram.kv + ram.experts <= ram.room;
+        p.in_ram = h.ram() && tested && beside;
+        std::snprintf(text, sizeof text, "K/V of %lld tokens to %s: in RAM it saves about %.1f ms a token and costs up to %.1f%s (--kv-resident sets it)", context,
+                      p.in_ram ? "RAM" : "VRAM", 1e3 * h.saved, 1e3 * h.spent, h.ram() && tested && !beside ? ", but the experts do not fit there beside it" : "");
+    }
+    p.note = text;
+    return p;
 }
 
 }  // namespace basalt::models::qwen4exp::oldgpu

@@ -277,14 +277,14 @@ int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int
     });
 }
 
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room) {
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room, HistoryPlace* place) {
     const backend_ext::Geometry& g = pack.geo;
     const int64_t kept = std::max(options.kv_resident, shape::kHistoryCells);
     if (kept >= options.context || cards.empty() || g.qsa_interval <= 0) return 0;
     const uint64_t cell = cell_bytes(g, options.kv == "int8") * static_cast<uint64_t>(g.n_layers / g.qsa_interval);
     const uint64_t all = static_cast<uint64_t>(options.context) * cell;
     if (options.kv_resident > 0) return all;   // or the start fails
-    if (!options.history_moves || options.context <= 2 * kept || all > room) return 0;
+    if (options.context <= 2 * kept) return 0;
     const double shares = options.split ? static_cast<double>(cards.size()) : 1.0;
     std::vector<HistoryCard> weighed;
     for (const DeviceSurvey& d : cards) {
@@ -299,7 +299,9 @@ uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>&
         weighed.push_back(c);
         if (!options.split) break;
     }
-    return weigh_history(weighed).ram() ? all : 0;
+    const HistoryPlace p = choose_history(weighed, {static_cast<double>(all), static_cast<double>(pack.experts_bytes), static_cast<double>(room)}, options.context, kept, options.history_moves);
+    if (place != nullptr) *place = p;
+    return p.in_ram ? all : 0;
 }
 
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses

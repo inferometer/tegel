@@ -102,6 +102,8 @@ struct DeviceSurvey {
     double link_bytes = 0;              ///< a second from the host; 0: not known
 };
 
+struct HistoryPlace;   // oldgpu_history_rule.hpp
+
 struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
     std::string kv = "fp16";
@@ -114,7 +116,7 @@ struct PlanOptions {
     int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
     int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: history_in_ram() decides
     bool history_moves = false;       ///< it may do so for this model
-    uint64_t history_ram_bytes = 0;   ///< what it said
+    uint64_t history_ram_bytes = 0;   ///< what it said the K/V takes there
     bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
     bool ram_known = false;
@@ -146,9 +148,10 @@ RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t conte
 /// The longest context whose run fits `room` bytes, a multiple of 1024 tokens, at most the model's; 0: none does.
 int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room, int64_t resident = 0);
 
-/// The RAM that the runtime's place_history() will page-lock for the K/V, by the same rule from the plan's figures; 0: it stays on
-/// the cards. `room`: the RAM there is for it.
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room);
+/// The RAM that a long context's K/V takes, by --kv-resident or choose_history(); 0: it stays on the cards. `room`: the RAM there is
+/// for it and the experts. On one card the runtime does as this says; two are taken for equal, and it asks again when it has cut the
+/// layers. `place`: the choice and its note, when there was one.
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room, HistoryPlace* place = nullptr);
 
 /// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
 /// on a card nor in RAM.
