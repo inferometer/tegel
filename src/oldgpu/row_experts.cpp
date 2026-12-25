@@ -184,14 +184,8 @@ private:
         }
         used_ = (used_ + 15) / 16 * 16;
         auto* parts = reinterpret_cast<mx::Part*>(tables_ + used_);
-        int n = 0, of[3] = {};
-        for (int size = 0; size < 3; ++size)   // an expert's rows in 128s, the rest in one part of the least size that holds it
-            for (int e = 0; e < m.n; ++e)
-                for (int r = m.bounds[e]; r < m.bounds[e + 1]; r += mx::Part::kMostRows) {
-                    const int left = std::min(m.bounds[e + 1] - r, mx::Part::kMostRows);
-                    if ((left > 64 ? 0 : left > 32 ? 1 : 2) == size) parts[n++] = {static_cast<const uint8_t*>(m.w_ptrs[e]), r, left}, ++of[size];
-                }
-        used_ += static_cast<size_t>(n) * sizeof(mx::Part);
+        const std::array<int, 3> of = mx::order_parts(m.w_ptrs, m.bounds, m.n, parts);
+        used_ += static_cast<size_t>(of[0] + of[1] + of[2]) * sizeof(mx::Part);
         auto* half = static_cast<uint16_t*>(rounded_);
         return mx::to_half(s, x, from, half, rows, cols, err) &&
                mx::mxfp8_parts(s, parts, of[0], of[1], of[2], static_cast<int>(m.w_rows), cols, half, m.ids, m.dst, static_cast<int>(m.ld_dst), err);

@@ -1001,11 +1001,13 @@ void test_prompt_products() {
         free_all();
     }
     test_prompt_hc();
-    const std::vector<ExpertShape> shapes = with_every_type({{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
+    std::vector<ExpertShape> shapes = with_every_type({{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
-        "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}); });   // the others run as in test_routed_experts
+        "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}, backend::mx::half_cores()); });   // the others run as in test_routed_experts
+    if (backend::mx::half_cores())   // MXFP8 rows and integer products in one expert
+        shapes.insert(shapes.end(), {{QuantFormat::MXFP8, QuantFormat::MXFP8, 2560, 640}, {QuantFormat::MXFP8, QuantFormat::Q8_0, 2048, 512}, {QuantFormat::IQ4_XS, QuantFormat::MXFP8, 2048, 512}});
     for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;
         const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
@@ -1075,11 +1077,23 @@ void test_prompt_products() {
         a.scratch.bytes = item_rows.size() * 2 * static_cast<size_t>(sh.F) * sizeof(float);
         a.scratch.data = dev_zero<uint8_t>(a.scratch.bytes);
         a.stream = bstream();
+        /// Gives `to` the parts of `n` experts from `e` on, whose items begin at bounds[e].
+        const auto with_parts = [&](ext::PromptExpertsArgs& to, int e, int n) {
+            std::vector<int32_t> b;
+            for (int i = 0; i <= n; ++i) b.push_back(bounds[static_cast<size_t>(e + i)] - bounds[static_cast<size_t>(e)]);
+            for (const auto& [w, parts] : {std::pair{&gate_up, &to.gate_up_parts}, std::pair{&down, &to.down_parts}}) {
+                std::vector<backend::mx::Part> cut(static_cast<size_t>(b.back() / backend::mx::Part::kMostRows + n));
+                const auto of = backend::mx::order_parts(w->data() + e, b.data(), n, cut.data());
+                std::copy(of.begin(), of.end(), to.parts);
+                *parts = dev(cut);
+            }
+        };
+        with_parts(a, 0, a.n_experts);
         const ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F};
         run(ops->prompt_experts(*device, p, a), "prompt_experts");
         const std::string name = std::string("prompt experts ") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
         const std::vector<float> all = fetch(a.out, want.size());
-        compare_rounded(name, all, want, 1e-3, 0.03);
+        compare_rounded(name, all, want, sh.gu == QuantFormat::MXFP8 && sh.down == QuantFormat::MXFP8 ? 1e-4 : 1e-3, 0.03);   // FP16 rounds less than 8 bits
         for (int e = 0; e < a.n_experts; ++e) {   // each expert in a launch of its own
             ext::PromptExpertsArgs one = a;
             const int from = bounds[static_cast<size_t>(e)], n = bounds[static_cast<size_t>(e) + 1] - from;
@@ -1090,6 +1104,7 @@ void test_prompt_products() {
             one.out = a.out + static_cast<int64_t>(from) * sh.N;
             one.n_experts = 1;
             one.n_items = one.max_rows = n;
+            with_parts(one, e, 1);
             run(ops->prompt_experts(*device, p, one), "prompt_experts alone");
         }
         same(name, fetch(a.out, want.size()), all);

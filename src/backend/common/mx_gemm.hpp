@@ -7,6 +7,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -48,6 +50,21 @@ struct Part {
     const uint8_t* w;
     int32_t first, rows;
 };
+/// y = silu(gate) * up in FP16, for `rows` rows of [gate | up], `width` values each.
+bool swiglu_to_half(cudaStream_t s, const float* gate_up, uint16_t* y, int rows, int width, std::string& err);
+/// Rows bounds[e] to bounds[e + 1] times w[e], for `n` matrices, as mxfp8_parts takes them: in 128s, the rest of a matrix's rows
+/// in one part of the least size that holds it. Returns how many there are of each size; at most rows / 128 + n in all.
+inline std::array<int, 3> order_parts(const void* const* w, const int32_t* bounds, int n, Part* parts) {
+    std::array<int, 3> of{};
+    int at = 0;
+    for (int size = 0; size < 3; ++size)
+        for (int e = 0; e < n; ++e)
+            for (int r = bounds[e]; r < bounds[e + 1]; r += Part::kMostRows) {
+                const int left = std::min(bounds[e + 1] - r, Part::kMostRows);
+                if ((left > 64 ? 0 : left > 32 ? 1 : 2) == size) parts[at++] = {static_cast<const uint8_t*>(w[e]), r, left}, ++of[static_cast<size_t>(size)];
+            }
+    return of;
+}
 /// Products of many MXFP8 matrices of one shape on the FP16 tensor cores: out[dst[i]] = the part's w . x[i] for its rows i.
 /// x [..][n_in] in FP16; the weights exact, whatever their scales. The parts are ordered: `n128` of up to 128 rows, then
 /// `n64` of up to 64, then `n32` of up to 32. They and `dst` may lie in page-locked host memory.

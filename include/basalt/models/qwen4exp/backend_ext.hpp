@@ -696,6 +696,9 @@ struct PromptExpertsArgs {
     int n_experts = 0;
     int64_t n_items = 0;
     int64_t max_rows = 0;                    ///< the most items of one expert
+    const void* gate_up_parts = nullptr;     ///< for MXFP8 rows: the experts' items as backend::mx::order_parts() makes them, on
+    const void* down_parts = nullptr;        ///< the card or in page-locked memory, for gate_up and for down
+    int parts[3] = {0, 0, 0};                ///< how many of each size, the same for both
     backend::Scratch scratch;                ///< prompt_experts_scratch_bytes()
     backend::Stream stream;
 };

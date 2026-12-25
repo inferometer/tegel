@@ -137,6 +137,13 @@ __global__ void to_half_kernel(const float* __restrict__ x, uint16_t* __restrict
     }
 }
 /// A block a row.
+__global__ void swiglu_to_half_kernel(const float* __restrict__ gate_up, uint16_t* __restrict__ h, int width) {
+    const float* gate = gate_up + static_cast<size_t>(blockIdx.x) * 2 * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const __half v = __float2half_rn(expert_math::silu(gate[i]) * gate[width + i]);
+        h[static_cast<size_t>(blockIdx.x) * width + i] = __half_as_ushort(v);
+    }
+}
 __global__ void rows_to_half_kernel(const float* __restrict__ x, const int32_t* __restrict__ from, uint16_t* __restrict__ h, int width) {
     const float4* row = reinterpret_cast<const float4*>(x + static_cast<size_t>(from[blockIdx.x]) * width);
     uint2* to = reinterpret_cast<uint2*>(h + static_cast<size_t>(blockIdx.x) * width);
@@ -644,6 +651,11 @@ bool to_half(cudaStream_t s, const float* x, const int32_t* from, uint16_t* y, i
     if (from == nullptr) to_half_kernel<<<value_blocks(n), kThreads, 0, s>>>(x, y, n);
     else rows_to_half_kernel<<<rows, kThreads, 0, s>>>(x, from, y, width);
     return launched("to_half", err);
+}
+
+bool swiglu_to_half(cudaStream_t s, const float* gate_up, uint16_t* y, int rows, int width, std::string& err) {
+    if (rows > 0) swiglu_to_half_kernel<<<rows, kThreads, 0, s>>>(gate_up, y, width);
+    return launched("swiglu_to_half", err);
 }
 
 bool mxfp8_parts(cudaStream_t s, const Part* parts, int n128, int n64, int n32, int n_out, int n_in, const uint16_t* x, const int32_t* dst, float* out, int ld_out, std::string& err) {

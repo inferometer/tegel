@@ -59,6 +59,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -409,6 +410,13 @@ private:
     int32_t *h_bounds_ = nullptr, *d_bounds_ = nullptr;
     const void **h_matrices_ = nullptr, **d_matrices_ = nullptr;   // gate/up, then down from max_spans_ on
     size_t max_spans_ = 0;
+    backend::mx::Part *h_parts_ = nullptr, *d_parts_ = nullptr;   // of MXFP8 experts: gate/up, then down from max_parts_ on
+    size_t max_parts_ = 0;
+    bool half_cores_ = false;   // every card of the run has FP16 tensor cores, which such experts' long chunks take
+    bool prompt_covers(int64_t layer) const {
+        const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
+        return prompt_products_ && backend_ext::cuda::prompt_experts_cover({ex.gu_fmt, ex.down_fmt, static_cast<int>(gm_.n_embd), static_cast<int>(gm_.n_ff)}, half_cores_);
+    }
     int32_t *h_sum_rows_ = nullptr, *d_sum_rows_ = nullptr;       // for every call the rows its outputs go to, and
     int32_t *h_sum_bounds_ = nullptr, *d_sum_bounds_ = nullptr;   // where in d_route_src_ and d_route_w_ theirs start
     // This card's layers' experts in page-locked RAM, which the card reads without a staging copy; without room for them
@@ -2085,6 +2093,11 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         if (!r.ok() && r.status != backend::Status::Refused) return check_result(r, "prompt products");
         prompt_products_ = r.ok();
     }
+    if (std::any_of(expert_layers_.begin() + lo_, expert_layers_.begin() + hi_, [](const ExpertLayoutRow& ex) { return ex.gu_fmt == QuantFormat::MXFP8 || ex.down_fmt == QuantFormat::MXFP8; })) {
+        max_parts_ = R * K / backend::mx::Part::kMostRows + max_spans_;
+        d_parts_ = alloc_dev<backend::mx::Part>(2 * max_parts_, "expert parts");
+        if (d_parts_ == nullptr) return false;
+    }
     if (!d_shared_out_ || !d_host_slots_ || !d_route_w_ ||
         !d_route_src_ || !d_items_)
         return false;
@@ -2194,6 +2207,7 @@ bool OldGpuQwen4Runtime::allocate_host_tables() {
     h_sum_rows_ = alloc_host<int32_t>(R * K, "pinned rows with expert outputs");
     h_sum_bounds_ = alloc_host<int32_t>(R * K + max_spans_, "pinned outputs of each row");
     if (!h_item_rows_ || !h_bounds_ || !h_matrices_ || !h_sum_rows_ || !h_sum_bounds_) return false;
+    if (max_parts_ > 0 && (h_parts_ = alloc_host<backend::mx::Part>(2 * max_parts_, "pinned expert parts")) == nullptr) return false;
     if (lo_ > 0) {
         h_R_ = alloc_host<float>(R * static_cast<size_t>(gm_.hc) * N, "pinned R");
         if (!h_R_) return false;
@@ -2353,6 +2367,15 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     }
     while (chunk_rows_ > piece_rows_ && chunk_buffers(nullptr, chunk_rows_, kStreamParts).bytes > static_cast<uint64_t>(tier_.valid() ? tier_.bytes() : 0))
         chunk_rows_ = (chunk_rows_ - 1) / kPieceRows * kPieceRows;
+    int slow = 0;
+    for (int64_t l = lo_; l < hi_; ++l) {
+        const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(l)];
+        backend::common::cpu_rows_fast(ex.gu_fmt, static_cast<int>(gm_.n_embd)), backend::common::cpu_rows_fast(ex.down_fmt, static_cast<int>(gm_.n_ff));   // each says what is slow
+        slow += !prompt_covers(l);
+    }
+    if (prompt_products_ && slow > 0)
+        basalt::log::warn("basalt generate", "CUDA%d has no quick product for the experts' types in %d of its %lld layers: a prompt of more than %d tokens computes them in FP32, which is slow",
+                          dev_index_, slow, static_cast<long long>(hi_ - lo_), static_cast<int>(kCpuRows));
     basalt::log::info("basalt generate", "layers %lld-%lld on CUDA%d, experts: %zu of %zu in VRAM (%.2f GiB, %s)",
                       static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), dev_index_, slots, ranked.size(), static_cast<double>(used) / 1073741824.0,
                       o_.expert_profile.empty() ? "no profile" : "ranked by the profile");
@@ -3415,6 +3438,8 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         int from = 0, count = 0;
         backend::mx::Runs runs;
         int span = 0, n_spans = 0, bounds = 0, max_rows = 0;   // its share of the experts
+        int part = 0;                                          // and of an MXFP8 expert's parts
+        std::array<int, 3> parts{};
     };
     struct Sum {   // calls whose outputs d_card_slots_ holds together
         size_t last_call = 0;
@@ -3486,8 +3511,8 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     }
     if (n_items == 0) return true;
 
-    const bool prompt = prompt_products_ && add &&
-                        backend_ext::cuda::prompt_experts_cover({L.cpu.gate_up_fmt, L.cpu.down_fmt, L.cpu.n_embd, L.cpu.n_ff});
+    const bool prompt = add && prompt_covers(li);
+    const bool fp8 = prompt && (L.cpu.gate_up_fmt == QuantFormat::MXFP8 || L.cpu.down_fmt == QuantFormat::MXFP8);
     std::vector<Sum> sums;
     for (size_t ci = 0; add && ci < calls.size(); ++ci) {
         const Call& c = calls[ci];
@@ -3500,7 +3525,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         sums.back().count += c.count;
         sums.back().n_spans += c.n_spans;
     }
-    int n_bounds = 0, n_sums = 0;
+    int n_bounds = 0, n_sums = 0, n_parts = 0;
     std::vector<int32_t> item_of(static_cast<size_t>(n_slots)), row_end(static_cast<size_t>(rows));
     for (Call& c : calls) {
         const Span *first = spans.data() + c.span, *last = first + c.n_spans;
@@ -3517,6 +3542,12 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
                     item_of[static_cast<size_t>(s->slots[i])] = item++;
                 }
                 h_bounds_[n_bounds++] = item - c.from;
+            }
+            if (fp8) {
+                c.part = n_parts;
+                c.parts = backend::mx::order_parts(h_matrices_ + c.span, h_bounds_ + c.bounds, c.n_spans, h_parts_ + n_parts);
+                backend::mx::order_parts(h_matrices_ + max_spans_ + c.span, h_bounds_ + c.bounds, c.n_spans, h_parts_ + max_parts_ + n_parts);
+                n_parts += c.parts[0] + c.parts[1] + c.parts[2];
             }
         } else {
             for (int len = 4; len > 0; len /= 2)   // the experts' runs of 4 and 2 rows, then the rest
@@ -3575,6 +3606,9 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             !send_table(d_matrices_, h_matrices_, bytes, rows, "expert gate/up") ||
             !send_table(d_matrices_ + max_spans_, h_matrices_ + max_spans_, bytes, rows, "expert down"))
             return false;
+        const size_t cut = static_cast<size_t>(n_parts) * sizeof(backend::mx::Part);
+        if (fp8 && (!send_table(d_parts_, h_parts_, cut, rows, "expert gate/up parts") || !send_table(d_parts_ + max_parts_, h_parts_ + max_parts_, cut, rows, "expert down parts")))
+            return false;
     }
 
     backend_ext::RoutedExpertsPlan rp;
@@ -3610,6 +3644,10 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             pa.n_experts = c.n_spans;
             pa.n_items = c.count;
             pa.max_rows = c.max_rows;
+            if (fp8) {
+                pa.gate_up_parts = d_parts_ + c.part, pa.down_parts = d_parts_ + max_parts_ + c.part;
+                std::copy(c.parts.begin(), c.parts.end(), pa.parts);
+            }
             pa.scratch = scratch;
             pa.stream = stream;
             if (!check_result(ext_.prompt_experts(device_, rp, pa), "prompt_experts")) return false;
@@ -4606,6 +4644,7 @@ bool OldGpuQwen4Runtime::start() {
             return false;
         }
     timing_ = basalt::core::diagnostics().decode_timing;
+    half_cores_ = backend::mx::half_cores();
     return parse_pack();
 }
 
@@ -4664,6 +4703,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
             return 10 * r.device_.caps().cc_major + r.device_.caps().cc_minor >= backend_ext::cuda::kTensorCoreCc;
         };
         fp32_attention_ = next->fp32_attention_ = cores(*this) != cores(*next);   // the layers' bits do not go by the cut
+        half_cores_ = next->half_cores_ = half_cores_ && next->half_cores_;
         const double head_here = head_speed(), head_there = next->head_speed();
         const int64_t head_rows = split_head(*next, head_here, head_there);
         const core::CutCard first{static_cast<double>(here), layer_speed(product_speed(), head_here), link_speed()};
