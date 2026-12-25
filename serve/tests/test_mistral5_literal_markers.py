@@ -258,6 +258,53 @@ class RetryRejectedCall(Base):
         self.assertEqual(self.streamed(body), ("", self.bad, [], "stop"))
         self.assertEqual(self.engine.turns, 1)
 
+    def test_a_retry_that_repeats_the_sent_text_sends_it_once(self):
+        sent = "Let me look. I'll read the file."
+        call = [("get_weather", '{"city":"Rome"}')]
+        self.serve(sent)
+        run = self.engine.generate
+        self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+        for case, again, text, calls in (
+                ("exact", sent + self.good, sent, call),
+                ("exact, no call", sent, sent, []),
+                ("a part of it", "Let me look." + self.good, sent, call),
+                ("goes on", sent + " Now." + self.good, sent + " Now.", call),
+                ("blanks first", "\n" + sent + self.good, sent, call),
+                ("other ending", "Let me look. I'll list the folder." + self.good, sent + " list the folder.", call),
+                ("inside a word", "Let me look. I'll react." + self.good, sent + " react.", call),
+                ("no repeat", "Sorry." + self.good, sent + "Sorry.", call),
+                ("first word differs", "Letters." + self.good, sent + "Letters.", call),
+                ("ends in half a marker", sent + "[TOOL_CA", sent + "[TOOL_CA", []),
+                ("half a marker after a part", "Let me look. [TOOL_CA", sent + " [TOOL_CA", []),
+                ("ends in an open call", sent + CALL + "get_wea", sent + CALL + "get_wea", []),
+                ("thinks again", "[THINK]Again.[/THINK]" + sent + self.good, sent, call)):
+            for broken, opts in itertools.product((self.bad, self.bad * 2, self.bad[:-9]), ({}, {"stop": ["file.X"]})):
+                if opts and broken != self.bad[:-9]:
+                    continue                            # with a stop string only a cut off call is written again
+                with self.subTest(case=case, broken=broken, opts=opts):
+                    self.engine.scripts = [self.tok.encode(x + EOS, parse_special=True) for x in (sent + broken, again, "never")]
+                    self.engine.turns = 0
+                    body = {**self.body, **opts}
+                    thought = "Again." if "THINK" in again else ""
+                    self.assertEqual(self.streamed(body), (thought, text, calls, "tool_calls" if calls else "stop"))
+                    self.assertEqual(self.engine.turns, 2)
+                    self.engine.turns = 0
+                    choice = self.post({**body, "logprobs": True})["choices"][0]
+                    self.assertEqual(choice["message"]["content"], text)
+                    self.assertEqual("".join(e["token"] for e in choice["logprobs"]["content"]), text)
+                    self.assertEqual(len(choice["message"].get("tool_calls") or []), len(calls))
+
+    def test_the_turn_after_a_repeating_retry_goes_on_from_the_same_prefix(self):
+        sent = "Let me look."
+        self.serve(sent + self.bad, sent + self.good, "Sunny.")
+        message = self.post(self.body)["choices"][0]["message"]
+        kept, note = self.prompt().split(EOS + "[INST]")[0], "Your last tool call"
+        self.assertTrue(kept.endswith(sent))
+        self.post({**self.body, "messages": ASK + [message, {"role": "tool", "content": "sun",
+                                                             "tool_call_id": message["tool_calls"][0]["id"]}]})
+        self.assertTrue(self.prompt().startswith(kept + CALL))
+        self.assertNotIn(note, self.prompt())
+
     def test_rejected_tokens_are_not_in_the_retry_logprobs(self):
         self.serve("[THINK]First.[/THINK]" + self.bad, "No call.")
         run = self.engine.generate

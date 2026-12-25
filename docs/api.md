@@ -49,7 +49,8 @@ check that both pages still render.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already
   has the call's start keeps an unfinished call instead: what was sent cannot be taken back. A reply is asked for once, and not
-  after a call that is finished: an open call is then dropped. A call that lacks only its closing `</tool_call>` when the model
+  after a call that is finished: an open call is then dropped. Text the new reply repeats from the start of what was already sent
+  is not sent again. A call that lacks only its closing `</tool_call>` when the model
   ends the reply is complete, streaming or not, if it has every parameter its tool requires and its file quotes no opening that it
   leaves open; what follows its `</function>` is not part of it.
 - `ignore_eos: true` on `/v1/chat/completions` and `/v1/completions` never chooses an end token: the reply runs to `max_tokens`

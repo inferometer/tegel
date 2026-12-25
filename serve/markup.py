@@ -353,5 +353,76 @@ class ToolMarkupHold:
         self._clear_held()
         return text
 
+    def unsend(self, text: str) -> None:
+        """`text`, the last that push() gave back, never went to the client."""
+        sent = self.reply_text()
+        if text and sent.endswith(text):
+            self.sent = [sent[:-len(text)]]
+
     def reply_text(self) -> str:
         return "".join(self.sent)
+
+
+class RepeatedText:
+    """A reply's end that is written again often starts with the text the client already has. While the new text is equal
+    to the sent one, from the start, it is held back; from the first difference on it goes out, beginning with the word
+    that differs. A call or the end of the reply drops what is held: the client has it."""
+
+    def __init__(self, sent: str):
+        self.sent = sent.lstrip()
+        self.text = ""                     # the answer's new text so far
+        self.items: list = []              # its logprobs
+        self.done = not self.sent
+
+    def _new_at(self) -> int | None:
+        """Where the text the client does not have begins (None: nothing yet)."""
+        body = self.text.lstrip()
+        lead = len(self.text) - len(body)
+        if self.sent.startswith(body):
+            return None
+        if body.startswith(self.sent):
+            return lead + len(self.sent)
+        at = next(i for i, (a, b) in enumerate(zip(body, self.sent)) if a != b)
+        if not (body[at].isspace() and self.sent[at].isspace()):
+            while at and not body[at - 1].isspace() and body[at - 1] < "\u2e80":     # CJK has no spaces between words
+                at -= 1
+        while at and body[at - 1].isspace():
+            at -= 1
+        return lead + at if at else 0
+
+    def _release(self, at: int) -> tuple[list, list]:
+        skip, items = len(self.text[:at].encode("utf-8", "replace")), self.items
+        while items and len(items[0][1]["bytes"]) <= skip:
+            skip -= len(items.pop(0)[1]["bytes"])
+        self.done, self.items = True, []
+        return items, [Event("content", self.text[at:])]
+
+    def push(self, items: list, evs: list) -> tuple[list, list]:
+        """The logprobs and events to send, of those the reply's next token gave."""
+        if self.done:
+            return items, evs
+        out_items, out = [], []
+        for item in items:
+            (self.items if item[0] == "content" else out_items).append(item)
+        for ev in evs:
+            if self.done:
+                out.append(ev)
+            elif ev.kind == "content":
+                self.text += ev.text or ""
+                at = self._new_at()
+                if at is not None:
+                    new_items, new = self._release(at)
+                    out_items, out = new_items + out_items, out + new
+            else:
+                if ev.kind in ("tool_start", "tool_call"):
+                    new_items, new = self.end()
+                    out_items, out = new_items + out_items, out + new
+                out.append(ev)
+        return out_items, out
+
+    def end(self) -> tuple[list, list]:
+        """No more text to compare: only blanks are no repeat."""
+        if not self.done and self.text and not self.text.strip():
+            return self._release(0)
+        self.done, self.items = True, []
+        return [], []
