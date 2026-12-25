@@ -597,8 +597,8 @@ def convert_bf16(a) -> None:
 
 
 def warn_unofficial():
-    msg = ("WARNING: packs converted yourself are significantly slower than the official .basalt files. "
-           "Download them from https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt")
+    msg = ("WARNING: on a Blackwell card, packs converted yourself are significantly slower than the official .basalt files "
+           "(https://huggingface.co/jesdga). GTX 10, RTX 20 and RTX 30 cards cannot run the official ones: use this pack there.")
     if sys.stderr.isatty():
         msg = f"\033[1;31m{msg}\033[0m"
     print(msg, file=sys.stderr, flush=True)
