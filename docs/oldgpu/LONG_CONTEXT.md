@@ -22,11 +22,14 @@ every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and
 2,051 cells of a layer, which the index picks. The card fetches those it lacks before the attention runs. The arithmetic is the same,
 so the output has the same bits as with the K/V in VRAM.
 
-- **By itself** the engine does this for a `--max-context` above 40,960 when the card cannot hold the K/V, or when the experts that fit
-  in its place save more time than fetching blocks can cost. That is so for one card with few experts on a fast link. Two cards
-  that hold half the experts, or a card on a slow link, keep the K/V in VRAM. So does a PC without enough free RAM. The start log
-  gives the estimate and the choice. Flash-Next never does it by itself: there it is untested.
+- **By itself** the engine does this only when the card cannot hold the K/V of `--max-context`. On 8 GB with `--kv fp16` that is so at
+  262,144 for Qwen4 and at 131,072 for Flash-Next. Otherwise the K/V stays in VRAM, also where RAM would be faster. The start log says
+  when it goes to RAM. When RAM has no room for it either, the start ends before loading and names the context that VRAM holds.
+- **Just below the longest context the card holds**, few or no experts stay in VRAM: none at 237,568 with Qwen4 on an RTX 3070 (8 GB).
+  `--kv-resident 20480` keeps about 2,500 there. The speeds were not measured.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
+  It pays in long chats: a GTX 1080 (`--max-context 131072`) writes 42.3 tokens a second with 120,000 tokens in use instead of 39.9, but
+  44.3 instead of 45.4 with 4,000; the two are even at about 65,000 (calculated from these).
 - **`--kv int8`** halves the RAM and the traffic, and changes the output.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.
   The start line `attention history in RAM` states the sizes.
@@ -39,10 +42,10 @@ Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 toke
 
 | Card | K/V | Experts in VRAM | Reading the file | Generation |
 | --- | --- | --- | --- | --- |
-| RTX 3070 (PCIe 4.0 x8) | RAM, its default | 2,549 of 10,240 | 9.3 s | 53.6 and 58.3 tok/s |
+| RTX 3070 (PCIe 4.0 x8) | RAM | 2,549 of 10,240 | 9.3 s | 53.6 and 58.3 tok/s |
 | | VRAM | 1,211 | 9.1 and 9.3 s | 45.9 tok/s, and 36.2 in a run that something disturbed |
 | RTX 2070 SUPER (PCIe 3.0 x8) | RAM | 2,459 | 12.5 s | 44.4 tok/s |
-| | VRAM, its default | 1,121 | 11.9 s | 41.7 tok/s |
+| | VRAM | 1,121 | 11.9 s | 41.7 tok/s |
 
 On the 2070 SUPER the RAM pays after about 400 generated tokens for a file of this size, so there it is worth the flag for long
 answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way (commit 40819e557).

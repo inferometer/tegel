@@ -306,7 +306,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.kv_resident = o.kv_resident;
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
-            if (o.kv_resident > 0 && o.kv_resident < o.max_context) popts.history_ram_bytes = oldgpu::history_bytes(survey.geo, popts);
+            int64_t vram_context = 0;
+            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, vram_context);
             popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes);
             popts.ram_known = ram.known;
@@ -344,7 +345,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 uint64_t bytes = 0;
                 if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) o.expert_profile = prof;
             }
-            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards);
+            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards, vram_context);
         }
 #endif
         // TEGEL-END

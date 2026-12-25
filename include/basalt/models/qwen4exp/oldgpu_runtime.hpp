@@ -49,8 +49,9 @@ RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).
+/// `vram_context`: the longest context whose K/V one card holds, by history_in_ram(); two cards calculate theirs from the cut.
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, const std::vector<Card>& cards);
+                       float model_eps, const std::vector<Card>& cards, int64_t vram_context);
 
 }  // namespace oldgpu
 }  // namespace basalt::models::qwen4exp
