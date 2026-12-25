@@ -1,6 +1,7 @@
 // src/oldgpu/row_experts.cpp - see row_experts.hpp.
 #include "oldgpu/row_experts.hpp"
 
+#include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/weight_memory.hpp"
@@ -182,6 +183,8 @@ std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounde
     for (const ExpertLayer& l : shape_.layers) {
         if (!Products::mxfp4(shape_, l, act_) && (!row_format(l.up_type) || !row_format(l.down_type)))
             return err = std::string(who_) + ": experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " have no product on this card", nullptr;
+        const size_t one = static_cast<size_t>(shape_.n_ff * backend::common::cpu_detail::format_row_bytes(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in));
+        if (l.up_at != (shape_.gated ? one : 0) || l.down_at != l.up_at + one) return err = std::string(who_) + ": an expert's matrices do not follow one another", nullptr;
         if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;
     }
     auto p = std::make_unique<Products>(shape_, act_);
@@ -195,14 +198,11 @@ bool RowExperts::on_cpu(const Host& h, std::string& err) const {
     thread_local std::vector<float> ones;
     ones.resize(kRows * k, 1.0f);
     backend::CpuExpertPlan p;
-    p.n_embd = shape_.n_in, p.n_ff = shape_.n_ff, p.n_expert = h.count;
+    p.n_embd = shape_.n_in, p.n_ff = shape_.n_ff, p.n_expert = shape_.n_expert;
     p.gate_up_fmt = backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), p.down_fmt = backend::quant_format_from_type(static_cast<uint16_t>(l.down_type));
-    p.up_weights = h.base + l.up_at;
-    p.down_weights = h.base + l.down_at;
-    p.up_expert_stride = p.down_expert_stride = static_cast<int64_t>(h.stride);
+    p.blobs = h.blobs;
     p.gated = shape_.gated;
     if (shape_.gated) {
-        p.gate_weights = h.base, p.gate_expert_stride = p.up_expert_stride;
         p.gate_softcap = act_.gate_softcap, p.up_softcap = act_.up_softcap;
     } else {
         p.relu2_cap = act_.up_softcap;
@@ -213,7 +213,7 @@ bool RowExperts::on_cpu(const Host& h, std::string& err) const {
         backend::CpuExpertArgs a;
         a.plan = &p;
         a.rows = std::min(kRows, h.rows - r);
-        a.ids = h.place + at;
+        a.ids = h.ids + at;
         if (std::all_of(a.ids, a.ids + static_cast<size_t>(a.rows) * k, [](int32_t i) { return i < 0; })) continue;
         a.x = h.x + static_cast<size_t>(r) * static_cast<size_t>(shape_.n_in);
         a.slot_out = h.out + at * static_cast<size_t>(shape_.n_in);

@@ -144,7 +144,8 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act)
     const RowExperts model(s, act, "test");
     std::string err;
     ExpertModel::Host h;
-    h.base = w.data(), h.stride = stride, h.count = 3, h.place = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = rows;
+    const uint8_t* const blobs[] = {w.data(), w.data() + stride, w.data() + 2 * stride};
+    h.blobs = blobs, h.ids = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = rows;
     const bool ran = model.on_cpu(h, err);
     Dev<uint8_t> dw(w);
     Dev<float> dx(x), out(host.size());
