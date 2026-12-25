@@ -55,10 +55,23 @@ int main() {
 
     // guesses go on while they save something, by layer
     check(s.guess_pays(1) && !s.guess_pays(3), "at first, for every layer there is");
-    for (int i = 0; i < 100; ++i) s.missed(1, 10, 1, 1, 1), s.missed(2, 10, 4, 1, 1);
+    for (int i = 0; i < 100; ++i) s.missed(1, 12, 1, 1, 1), s.missed(2, 10, 4, 1, 1);
     check(!s.guess_pays(1) && s.guess_pays(2), "a single miss ends with the card's experts");
     for (int i = 0; i < 400; ++i) s.missed(2, 10, 4, 2, 0);
     check(!s.guess_pays(2), "wrong guesses save nothing");
+    for (int i = 0; i < 20000; ++i) s.missed(2, 10, 4, 0, 0);
+    check(s.guess_pays(2), "after a while they are tried again");
+    {   // misses that save the cost on average, some tokens more and some none
+        MissShare edge;
+        edge.open({bytes, bytes}, static_cast<double>(bytes) / kLink);
+        int changes = 0;
+        for (int i = 0; i < 4000; ++i) {
+            const bool before_it = edge.guess_pays(1);
+            edge.missed(1, 10, i * 7 % 10 < 5 ? 3 : 0, 1, i % 2);
+            changes += edge.guess_pays(1) != before_it;
+        }
+        check(changes <= 4000 / 100, "a layer near the cost seldom changes");
+    }
 
     check(s.ahead(2, 5, 0.0, 0.0) == 0, "no layer follows the last");
     const int kept = s.to_card(2, 6, 0.0);

@@ -15,9 +15,10 @@ class MissShare {
 public:
     static constexpr double kCardUs = 30.0;       ///< the card's launches after the weights have arrived
     static constexpr double kHeldUs = 12.0;       ///< the card computes an expert it holds: 10 to 12 on RTX 30, RTX 20 and GTX 10
-    static constexpr double kGuessUs = 20.0;      ///< what a guess has to save on average: its share of a router and of the link
+    static constexpr double kGuessUs = 20.0;      ///< a guess costs this: its share of a router and of the link
     static constexpr double kCpuRate = 20000.0;   ///< bytes a microsecond, until the CPU has been timed
     static constexpr double kStagesUs = 300.0;    ///< a layer's other stages, until they have been
+    static constexpr double kRight = 0.5;         ///< the part of the guesses that is used, until some have been sent
     static constexpr int kMostAhead = 6;          ///< experts sent for the next layer
 
     /// `layer_bytes`: one expert of each layer.  `link_rate`: bytes a microsecond to the card, 0 leaves all to the CPU.
@@ -30,7 +31,8 @@ public:
         }
         stages_us_.assign(layer_bytes.size(), kStagesUs);
         saves_us_.assign(layer_bytes.size(), 4.0 * kGuessUs);
-        right_ = 0.5;
+        guesses_.assign(layer_bytes.size(), 1);
+        right_ = kRight;
     }
     bool link() const { return link_; }
     const std::vector<double>& link_us() const { return link_us_; }
@@ -55,8 +57,9 @@ public:
         return layer_us(layer, on_cpu + 1, held) < std::max(rest, held * kHeldUs) + kCardUs;
     }
 
-    /// Whether guesses for the layer have saved more than they cost.
-    bool guess_pays(int64_t layer) const { return link() && at(layer) < saves_us_.size() && saves_us_[at(layer)] * right_ >= kGuessUs; }
+    /// Whether guesses for the layer save more than they cost.  They end at three quarters of the cost and begin at five, so
+    /// that a layer near it does not change from token to token.
+    bool guess_pays(int64_t layer) const { return link() && at(layer) < guesses_.size() && guesses_[at(layer)] != 0; }
     /// How many experts the link can bring for the layer after `layer` by the time that one routes: whole ones, for a late one
     /// holds that layer up.  This layer has `on_cpu` experts yet to be computed and waits `holds` for others on their way; the
     /// link is `busy` for that long, with these and with what no layer waits for.  None after the last layer.
@@ -76,7 +79,9 @@ public:
         const int held = experts - misses;
         const double save = misses > 0 ? layer_us(layer, misses, held) - layer_us(layer, misses - 1, held + 1) : 0.0;
         saves_us_[at(layer)] += (std::max(save, 0.0) - saves_us_[at(layer)]) / 16.0;
-        if (sent > 0) right_ += (static_cast<double>(used) / sent - right_) / 64.0;
+        // without guesses it goes back slowly, so that they are tried again
+        right_ += sent > 0 ? (static_cast<double>(used) / sent - right_) / 64.0 : (kRight - right_) / 8192.0;
+        guesses_[at(layer)] = saves_us_[at(layer)] * right_ >= (guesses_[at(layer)] != 0 ? 0.75 : 1.25) * kGuessUs;
     }
 
 private:
@@ -88,6 +93,7 @@ private:
     bool link_ = false;
     std::vector<double> cpu_us_, link_us_, stages_us_;   // an expert's by layer, and a layer's
     std::vector<double> saves_us_;                       // by layer: one miss less
+    std::vector<uint8_t> guesses_;                       // by layer: whether they go on
     double right_ = 0.0;                                 // the part of the guesses that is used
 };
 
