@@ -2,8 +2,9 @@
 
 Start with `bin/basalt serve --config basalt_config.json`. Model paths are relative to the file. Settings: [configuration](index.md).
 
-These are for Blackwell cards. For GTX 10, RTX 20 and RTX 30 cards start from the example in the [README](../../README.md#from-a-clone-to-a-chat): `kv`
-takes `fp16` or `int8` there for the Qwen4 models and `fp16` for the others, and images do not run.
+These are for Blackwell cards. For GTX 10, RTX 20 and RTX 30 cards start from the example in the
+[README](../../README.md#from-a-clone-to-a-chat). There `kv` takes `fp16` or `int8` for Qwen4-35B-A3B and Qwen3.8-Flash-Next and `fp16`
+for the other models, and images do not run.
 
 ## One GPU (32 GB) and RAM
 
