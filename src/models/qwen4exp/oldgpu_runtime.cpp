@@ -4729,13 +4729,15 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         if (!next->allocate_host_tables()) return fail(1, next->err_);
     }
     if (!allocate_host_tables()) return fail(1, err_);
-    basalt::log::info("basalt generate", "prompt chunks of %lld rows", static_cast<long long>(usual_rows_));
-    for (int64_t tokens = usual_rows_ + kPieceRows + 1; long_rows_ > usual_rows_ && tokens <= o_.max_context; tokens += usual_rows_)
+    std::string longer;   // which of the two sizes a prompt gets goes by its length
+    for (int64_t tokens = usual_rows_ + kPieceRows + 1; long_rows_ > usual_rows_ && longer.empty() && tokens <= o_.max_context; tokens += usual_rows_)
         if (core::longer_chunks_pay(cut_, tokens, usual_rows_, long_rows_, kPieceRows)) {
-            basalt::log::info("basalt generate", "prompts of %lld tokens or more: chunks of %lld rows (a chunk of %lld takes the layers %.2f s and its experts %.2f s to arrive)", static_cast<long long>(tokens),
-                              static_cast<long long>(long_rows_), static_cast<long long>(kSplitChunkRows), 1e-6 * cut_.computing, 1e-6 * cut_.uploading);
-            break;
+            char text[200];
+            std::snprintf(text, sizeof text, ", of %lld rows in prompts of %lld tokens or more (a chunk of %lld takes the layers %.2f s and its experts %.2f s to arrive)", static_cast<long long>(long_rows_),
+                          static_cast<long long>(tokens), static_cast<long long>(kSplitChunkRows), 1e-6 * cut_.computing, 1e-6 * cut_.uploading);
+            longer = text;
         }
+    basalt::log::info("basalt generate", "prompt chunks of %lld rows%s", static_cast<long long>(usual_rows_), longer.c_str());
     next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
     return generate();
