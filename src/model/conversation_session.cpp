@@ -5,6 +5,7 @@
 #include "model/host_sampler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -14,18 +15,48 @@ namespace basalt::model {
 
 namespace {
 
+/// A parked layer's buffers in the order of ConversationCells::parts.
+template <class Kv>
+auto parts_of(Kv& k) { return std::array{&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled}; }
+
 class Session final : public ModelSession {
 public:
     Session(Conversation& c, std::string kv) : c_(c), kv_(std::move(kv)) {}
 
     Result prefill_chunk(const PrefillRequest& r) override {
+        const Result read = read_chunk(r);
+        aside_at_ = -1;   // whichever way the read ended, its copy is not a checkpoint of the next one
+        return read;
+    }
+
+    Result read_chunk(const PrefillRequest& r) {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        const auto hand_aside = [&] {   // the state set aside goes to its checkpoint
+            if (aside_at_ < 0) return true;
+            const bool taken = r.kept(aside_at_);
+            aside_at_ = -1;
+            return taken;
+        };
+        static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
+        auto keep = r.keep.begin();
         c_.reading(r.n_tokens);
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
             const int n = c_.next_rows(r.n_tokens - at);
+            const int64_t end = r.pos + at + n;
+            // one copy at a time: a position reached while the last one leaves waits for the next chunk
+            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0;
+            while (here && keep != r.keep.end() && *keep <= end) ++keep;
+            if (here && c_.sets_aside()) c_.aside();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
+            if (!hand_aside()) return {Status::Error, kNotTaken};
+            if (here && c_.sets_aside()) {
+                aside_at_ = end;
+            } else if (here) {
+                if (!c_.settle()) return {Status::Error, c_.error()};
+                if (!r.kept(end)) return {Status::Error, kNotTaken};
+            }
             if (r.row_logits && at + n > r.logits_from && !c_.settle()) return {Status::Error, c_.error()};
             for (int row = std::max(0, r.logits_from - at); r.row_logits && row < n; ++row) {
                 std::vector<float> l;
@@ -35,9 +66,12 @@ public:
             at += n;
             if (r.progress) r.progress(at);
         }
-        return c_.settle() ? Result{} : Result{Status::Error, c_.error()};
+        if (!c_.settle()) return {Status::Error, c_.error()};
+        return hand_aside() ? Result{} : Result{Status::Error, kNotTaken};
     }
 
+    bool checkpoints_in_read() const override { return true; }
+    uint64_t weights_in_file() const override { return c_.weights_in_file(); }
     bool prefill_row_logits() const override { return true; }
 
     Result decode_window(const DecodeRequest& r) override {
@@ -115,6 +149,10 @@ public:
         return s.bytes();
     }
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
+        if (save && pos == aside_at_) {
+            c_.aside_state(s);
+            return {};
+        }
         if (save && pos != c_.position())
             return {Status::Refused, "the state is at position " + std::to_string(c_.position()) + ", not " + std::to_string(pos)};
         c_.running_state(s);
@@ -127,6 +165,82 @@ public:
     Result set_history(const int32_t* tokens, int64_t n) override {
         c_.set_history(tokens, n);
         return {};
+    }
+
+    size_t cells_bytes(int64_t positions) const override {
+        size_t n = 0;
+        for (const ConversationCells& l : c_.cells(positions))
+            for (const ConversationCells::Part& p : l.parts) n += p.bytes;
+        return n;
+    }
+    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        std::vector<ConversationCells> layers;
+        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
+        kv.clear();
+        for (ConversationCells& l : layers) {
+            core::ConversationKv& to = kv.emplace_back(std::move(l.shape));
+            const auto buffers = parts_of(to);
+            for (size_t i = 0; i < buffers.size(); ++i) {
+                buffers[i]->resize_for_overwrite(l.parts[i].bytes);
+                if (!buffers[i]->visit(0, l.parts[i].bytes, [&](uint8_t* p, size_t n, size_t at) {
+                        return c_.copy_cells(l.device, p, l.parts[i].at + at, n, true);
+                    }))
+                    return no_copy();
+            }
+        }
+        return {};
+    }
+    Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        std::vector<ConversationCells> layers;
+        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
+        if (!same_shapes(layers, kv)) return other_cells();
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j)
+                if (parts_of(kv[i])[j]->size() < layers[i].parts[j].bytes) return other_cells();
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j)
+                if (!parts_of(kv[i])[j]->visit(0, layers[i].parts[j].bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                        return c_.copy_cells(layers[i].device, layers[i].parts[j].at + at, p, n, false);
+                    }))
+                    return no_copy();
+        return {};
+    }
+    bool streams_cells() const override { return !c_.cells(1).empty(); }
+    int64_t disk_row_cells() const override { return c_.pooled_cells(); }
+    Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) override {
+        std::vector<ConversationCells> layers;
+        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
+        kv.clear();
+        for (const ConversationCells& l : layers) {
+            core::ConversationKvSource& to = kv.emplace_back();
+            to.format = l.shape.format;
+            to.cells = l.shape.cells;
+            to.heads = l.shape.heads;
+            to.head_dim = l.shape.head_dim;
+            to.page_size = l.shape.page_size;
+            to.pooled_rows = l.shape.pooled_rows;
+            to.idx_dim = l.shape.idx_dim;
+            for (size_t j = 0; j < l.parts.size(); ++j) {
+                to.parts[j].size = l.parts[j].bytes;
+                to.parts[j].read = [this, device = l.device, from = l.parts[j].at](uint64_t at, uint8_t* p, uint64_t n) {
+                    return c_.copy_cells(device, p, from + at, n, true);
+                };
+            }
+        }
+        return {};
+    }
+    Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) override {
+        std::vector<ConversationCells> layers;
+        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
+        if (!same_shapes(layers, shapes) || kv.layers() != layers.size()) return other_cells();
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j)
+                if (kv.bytes(i, static_cast<int>(j)) != layers[i].parts[j].bytes) return other_cells();
+        std::string err;
+        const auto sink = [&](size_t layer, int part, uint64_t at, const uint8_t* p, uint64_t n) {
+            return c_.copy_cells(layers[layer].device, layers[layer].parts[static_cast<size_t>(part)].at + at, p, n, false);
+        };
+        return kv.read(sink, err) ? Result{} : Result{Status::Error, err.empty() ? no_copy().message : err};
     }
 
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
@@ -146,6 +260,21 @@ private:
         return p;
     }
     static Result no_row() { return {Status::NotImplemented, "only the last window's logits are kept"}; }
+    static Result no_copy() { return {Status::Error, "copying a parked conversation's cells failed"}; }
+    static Result other_cells() { return {Status::Error, "a parked conversation has other cells"}; }
+    static bool same_shapes(const std::vector<ConversationCells>& layers, const std::vector<core::ConversationKv>& kv) {
+        return std::equal(layers.begin(), layers.end(), kv.begin(), kv.end(), [](const ConversationCells& l, const core::ConversationKv& k) {
+            const core::ConversationKv& s = l.shape;
+            return s.format == k.format && s.heads == k.heads && s.head_dim == k.head_dim && s.page_size == k.page_size && s.idx_dim == k.idx_dim;
+        });
+    }
+    /// The cells below `positions` with no work of a prompt read left on its way to them.
+    Result settled_cells(int64_t positions, std::vector<ConversationCells>& layers) {
+        if (positions < 0 || positions > c_.max_context()) return {Status::Error, "positions past the context"};
+        layers = c_.cells(positions);
+        if (layers.empty()) return {Status::NotImplemented, "this runtime's conversations cannot be parked"};
+        return c_.settle() ? Result{} : Result{Status::Error, c_.error()};
+    }
     bool has_row(int row) const { return row >= 0 && row < static_cast<int>(rows_.size()); }
 
     /// A row's logits, fetched when first asked for; null on an error.
@@ -210,6 +339,7 @@ private:
 
     Conversation& c_;
     std::string kv_;
+    int64_t aside_at_ = -1;                  // the position of the state the conversation set aside, not yet taken
     std::vector<float> bias_;
     std::vector<std::vector<float>> rows_;   // the last window's logits, each empty until asked for
     int64_t window_from_ = 0;                // where the last window starts

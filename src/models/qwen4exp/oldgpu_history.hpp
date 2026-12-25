@@ -42,6 +42,11 @@ public:
     bool on() const { return !layers_.empty(); }
     const backend_ext::QsaKvPools& card(int layer) const { return layers_[static_cast<size_t>(layer)].card; }
     const backend_ext::QsaKvPools& history(int layer) const { return layers_[static_cast<size_t>(layer)].history; }
+    /// Whether `p` lies in the history's host memory.
+    bool in_ram(const void* p) const {
+        const auto* b = static_cast<const uint8_t*>(p);
+        return ram_ != nullptr && b >= ram_ && b < ram_ + ram_bytes_;
+    }
     uint64_t ram_bytes() const { return ram_bytes_; }
     uint64_t card_bytes() const { return card_bytes_; }
 

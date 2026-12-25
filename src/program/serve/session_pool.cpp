@@ -178,13 +178,17 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
         std::string e;
         if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
-            if (merge_solo) {
-                merge_prefix_checkpoints(
-                    solo_checks(), image.checkpoints, ids, imgs,
-                    [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
-                    [](const int32_t* a, size_t n_ids, const int32_t* d) {
-                        return basalt::core::conversation_ids_equal(a, n_ids, d);
-                    });
+            if (merge_solo) {   // without the RAM for them all it keeps those it has
+                (void) basalt::core::copy_where_memory([&] {
+                    merge_prefix_checkpoints(
+                        solo_checks(), image.checkpoints, ids, imgs,
+                        [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                        [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                            return basalt::core::conversation_ids_equal(a, n_ids, d);
+                        });
+                    return true;
+                }, state_refused, e);
+                solo_checks().clear();   // a merge cut short has emptied some of them
             }
             bytes = image.bytes();
             const auto lock = conversations->put_slot(std::move(image), bs.size());
@@ -220,8 +224,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
             disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
-            if (capture(image, ids, imgs, {}, cvec, e)) {
-                image.checkpoints = cks;
+            if (capture(image, ids, imgs, cks, cvec, e)) {
                 bytes = image.bytes();
                 to_disk = disk.put(std::move(image), disk_queue_cap());
             } else {
