@@ -110,6 +110,7 @@ const char* cuda_text(cudaError_t e) {
 constexpr int64_t kQsaPageSize = 4;
 constexpr int64_t kCellsStep = 2048;            ///< the K/V grows by whole steps: a layer's keys of one take one allocation granule
 constexpr int64_t kCellsPast = 64;              ///< backed past the last position: the open index block and what a launch reads beyond
+constexpr int64_t kLongAnswer = 64;             ///< tokens; a shorter one beside a long chat does not pay for the experts' room: 73 us each way for 2 MiB
 
 // --decode-timing: wall time per stage.  Each mark waits for the stream, so the total is slower than an untimed run.
 enum Stage : int { kStagePle, kStageHc, kStageGdn, kStageQsa, kStageRouter, kStageShared, kStageExperts, kStageHead, kStageHost, kStageDraft, kStageCount };
@@ -511,6 +512,7 @@ private:
     core::PooledKv kv_;
     int64_t kv_cells_ = 0;   // positions kv_ backs at the full context
     int64_t read_to_ = 0;    // where the prompt being read ends, 0 for generated tokens
+    int64_t written_ = 0;    // tokens generated since the last prompt
     int64_t places_ = 0;     // the tier's places that the K/V has not taken
     bool ready_cells(int64_t positions, bool give_back);
     /// The places in the first `mapped` bytes of the tier, with room for what a kernel reads past the last.
@@ -2031,7 +2033,7 @@ bool OldGpuQwen4Runtime::end_loan() {
 }
 
 /// Room in the K/V for the first `positions` positions.  The tier's last places give way for it; `give_back`: they return
-/// where the conversation before was far longer.
+/// where a conversation before was far longer.
 bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
     const int64_t want = std::min((positions + kCellsPast + kCellsStep - 1) / kCellsStep * kCellsStep, kv_cells_);
     const bool less = give_back && tier_.segmented() && kv_.backed() - want >= 2 * kCellsStep;
@@ -2054,7 +2056,7 @@ bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
 
 /// Buffers for a chunk of `rows` rows from `pos0` on, and the K/V it writes.
 bool OldGpuQwen4Runtime::ready_buffers(int rows, int64_t pos0) {
-    if (!ready_cells(std::max(pos0 + rows, read_to_), read_to_ > 0)) return false;
+    if (!ready_cells(std::max(pos0 + rows, read_to_), written_ >= kLongAnswer)) return false;
     if (rows <= piece_rows_) return end_loan();
     if (rows <= lent_rows_) return true;
     if (!drain() || !uploads_.collect(true, err_)) return false;
@@ -2644,7 +2646,7 @@ bool OldGpuQwen4Runtime::hand_on(int rows, int64_t pos0, bool prompt, bool aside
     if (!row_products({row_copy(d_R_, n.h_R_, D, D, rows)}, "R to the next card") || !mark(kStageHost)) return false;
     cudaError_t e = cudaEventRecord(layers_done_, stream_);
     n.last_rows_ = rows;
-    n.read_to_ = read_to_;
+    n.read_to_ = read_to_, n.written_ = written_;
     n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
     n.long_ = false;
@@ -2678,7 +2680,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
         return false;
     if (!mark(kStageHost)) return false;
     n.last_rows_ = rows;
-    n.read_to_ = read_to_;
+    n.read_to_ = read_to_, n.written_ = written_;
     n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
     n.long_ = long_;
@@ -4524,7 +4526,7 @@ bool OldGpuQwen4Runtime::hold(int64_t positions) {
     if (!settle()) return false;
     for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
         const core::OnDevice on(r->dev_index_);
-        if (r->ready_cells(positions, true)) continue;
+        if (r->ready_cells(positions, false)) continue;
         err_ = r->err_;
         return false;
     }
@@ -4585,6 +4587,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     long_ = prompt && std::max<int64_t>(n, reading_) > kCpuRows;
     if (read_from_ < 0) read_from_ = position_;
     read_to_ = prompt ? std::max(position_ + n, std::min<int64_t>(read_from_ + reading_, o_.max_context)) : 0;
+    written_ = prompt ? 0 : written_ + n;
     if (!long_ && !settle()) return false;
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
