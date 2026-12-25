@@ -287,9 +287,12 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
 
 constexpr int kTopkThreads = 256;
 constexpr int kDeepThreads = 512;        ///< one multiprocessor does the choice: a pass is as short as its threads are many
-constexpr int kTopkWords = 2049;         ///< mask words of a row, 32 blocks each: a context of 262,144 cells
-constexpr int kTopkHeld = kTopkWords;    ///< blocks near the cut, and blocks that get cells, that a row keeps in shared memory
-constexpr int64_t kDeepCells = 10000;    ///< from here on the deep launch is the faster one
+constexpr int kGroupWords = 1025;        ///< a bit a group of a row: a context of 1,048,576 cells
+constexpr int kLiveGroups = 1280;        ///< groups whose blocks the choice reads
+constexpr int kLiveWords = kLiveGroups * kQsaSelectGroup / 32;
+constexpr int kTopkHeld = 1024;          ///< blocks near the cut, and blocks that get cells, that a row keeps in shared memory
+static_assert(kLiveWords <= kDeepThreads, "a thread counts a mask word");
+constexpr int64_t kDeepCells = 20000;    ///< from here on the deep launch is the faster one
 
 /// The sum of v over the threads before this one; every thread of the block calls it. `warps`: shared, one a warp.
 template <int Warps>
@@ -401,12 +404,30 @@ __global__ void qsa_select_topk_kernel(QsaSelectKernelArgs a, const float* score
     walk(true);
 }
 
-/// The same choice for many cells.  The scores are read three times: for their range, for the bin
-/// of the cut, and for a bit a block above that bin.  The bin's own blocks are settled in shared memory, and the cells
-/// are written from the bits.
-__global__ void qsa_select_deep_kernel(QsaSelectKernelArgs a, const float* scores) {
-    __shared__ uint32_t hist[kDeepThreads], over[kTopkWords], at[kTopkWords], held_key[kTopkHeld], held_block[kTopkHeld], list[kTopkHeld];
-    __shared__ uint32_t warps[kDeepThreads / 32], s_low, s_span, s_above, s_ranged, s_fits, s_held;
+/// The largest key of each group of blocks: the deep choice reads these first.
+__global__ void qsa_select_maxima_kernel(QsaSelectKernelArgs a, const float* scores, uint32_t* maxima) {
+    const int64_t row = blockIdx.y, group = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t* st = a.steps + row * kQsaStepCount;
+    const int64_t n_kv = st[kQsaStepNKv], n_bid = st[kQsaStepNBid];
+    if (n_bid < 0 || n_kv <= 0) return;
+    const int64_t blocks = min(n_bid + 1, a.max_blocks), first = group * kQsaSelectGroup;
+    if (first >= blocks) return;
+    const float* sc = scores + row * a.max_blocks;
+    uint32_t most = 0u;
+#pragma unroll
+    for (int k = 0; k < kQsaSelectGroup; ++k)
+        if (first + k < blocks) most = max(most, order_key(sc[first + k]));
+    maxima[row * ((a.max_blocks + kQsaSelectGroup - 1) / kQsaSelectGroup) + group] = most;
+}
+
+/// The same choice for many cells.  The threshold is not below the largest key of the need-th best group, when need blocks
+/// hold the width: only groups at or above that bound are listed, and the scores of their blocks alone are read.  The cut
+/// is settled in shared memory and the cells are written from a bit a listed block.
+__global__ void qsa_select_deep_kernel(QsaSelectKernelArgs a, const float* scores, const uint32_t* maxima) {
+    __shared__ uint32_t hist[kDeepThreads], up[kGroupWords], tie[kGroupWords], up_before[kGroupWords], tie_before[kGroupWords];
+    __shared__ uint32_t live[kLiveGroups], over[kLiveWords], at[kLiveWords], over_before[kLiveWords], at_before[kLiveWords];
+    __shared__ uint32_t held_key[kTopkHeld], held_slot[kTopkHeld];
+    __shared__ uint32_t warps[kDeepThreads / 32], s_low, s_high, s_span, s_above, s_fits, s_held, s_live;
     const int64_t row = blockIdx.x;
     if (row >= a.rows) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -419,119 +440,163 @@ __global__ void qsa_select_deep_kernel(QsaSelectKernelArgs a, const float* score
         return;
     }
     const float* sc = scores + row * a.max_blocks;
+    const uint32_t* mx = maxima + row * ((a.max_blocks + kQsaSelectGroup - 1) / kQsaSelectGroup);
     const int size = static_cast<int>(a.idx_block), blocks = min(n_bid + 1, static_cast<int>(min(a.max_blocks, static_cast<int64_t>(INT32_MAX))));
-    const int last = blocks - 1, words = (blocks + 31) / 32;
+    const int groups = (blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, group_words = (groups + 31) / 32;
+    const uint32_t need = static_cast<uint32_t>((width + size - 1) / size + 1);   // blocks that hold the width, a short one among them
+    const uint32_t lower = (1u << lane) - 1u;
     const auto cells = [&](int b) { return static_cast<uint32_t>(b < n_bid ? size : n_kv - n_bid * size); };
-    // The keys' range: bins over it spread the keys, where the digits of a float would send most of them to one bin.
+    const auto block_of = [&](uint32_t slot) { return static_cast<int>(live[slot / kQsaSelectGroup] * kQsaSelectGroup + slot % kQsaSelectGroup); };
+
+    // The range of the maxima: bins over it spread the keys, where the digits of a float would send most of them to one bin.
     uint32_t low = UINT32_MAX, high = 0u;
-    for (int b = tid; b < last; b += kDeepThreads) {
-        const uint32_t key = order_key(sc[b]);
-        low = min(low, key), high = max(high, key);
-    }
+    for (int g = tid; g < groups; g += kDeepThreads) low = min(low, mx[g]), high = max(high, mx[g]);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         low = min(low, __shfl_xor_sync(0xFFFFFFFFu, low, off));
         high = max(high, __shfl_xor_sync(0xFFFFFFFFu, high, off));
     }
-    if (tid == 0) s_low = UINT32_MAX, s_span = 0u;
+    if (tid == 0) s_low = UINT32_MAX, s_high = 0u, s_above = 0u, s_held = 0u;
     __syncthreads();
-    if (lane == 0) atomicMin(&s_low, low), atomicMax(&s_span, high);
+    if (lane == 0) atomicMin(&s_low, low), atomicMax(&s_high, high);
     __syncthreads();
-    if (tid == 0) {
-        // A last block above all others with fewer cells than the width is taken whatever the others score: its key (a
-        // short block's is far away) stays out of the range.
-        const uint32_t key = order_key(sc[last]);
-        const bool apart = key > s_span && cells(last) < static_cast<uint32_t>(width);
-        if (!apart) s_low = min(s_low, key), s_span = max(s_span, key);
-        s_ranged = apart ? last : blocks;
-        s_above = apart ? cells(last) : 0u;
-        s_span = s_span > s_low ? s_span - s_low : 0u;
-        s_held = 0u;
-    }
+    if (tid == 0) s_span = s_high - s_low;
 
-    // The width-th largest key lies in [s_low, s_low + s_span], below s_above cells: a pass keeps one bin of the range.  It
-    // reads the scores, or the blocks held in shared memory.
-    const auto narrow = [&](bool held) {
+    // The wanted key lies in [s_low, s_low + s_span], below s_above units: a pass keeps one bin of the range.  It counts
+    // the groups by their maxima, or the cells of the listed blocks, or of the blocks held in shared memory.
+    enum { kMaxima, kListed, kHeld };
+    const auto narrow = [&](int what) {
         hist[tid] = 0u;
         __syncthreads();
         const uint32_t from = s_low, span = s_span, before = s_above;
-        const int shift = max(23 - __clz(span), 0), n = held ? s_held : s_ranged;
+        const int shift = max(23 - __clz(span), 0);
+        const int n = what == kMaxima ? groups : what == kListed ? static_cast<int>(s_live) * kQsaSelectGroup : static_cast<int>(s_held);
         for (int i = tid; i < n; i += kDeepThreads) {
-            const uint32_t pos = (held ? held_key[i] : order_key(sc[i])) - from;
-            if (pos <= span) atomicAdd(&hist[pos >> shift], cells(held ? held_block[i] : i));
+            uint32_t key = 0u, weight = 1u;
+            if (what == kMaxima) {
+                key = mx[i];
+            } else {
+                const int b = block_of(what == kListed ? i : held_slot[i]);
+                if (b >= blocks) continue;
+                key = what == kListed ? order_key(sc[b]) : held_key[i];
+                weight = cells(b);
+            }
+            const uint32_t pos = key - from;
+            if (pos <= span) atomicAdd(&hist[pos >> shift], weight);
         }
         __syncthreads();
         const int bin = kDeepThreads - 1 - tid;   // the larger keys belong to the threads before
-        const uint32_t count = hist[bin], want = static_cast<uint32_t>(width);
+        const uint32_t count = hist[bin], want = what == kMaxima ? need : static_cast<uint32_t>(width);
         const uint32_t above = before + sum_before<kDeepThreads / 32>(count, warps);
         if (above < want && above + count >= want) {
             const uint32_t begin = static_cast<uint32_t>(bin) << shift;
             s_low = from + begin;
             s_span = min(span - begin, (1u << shift) - 1u);
             s_above = above;
-            s_fits = count / static_cast<uint32_t>(size) < static_cast<uint32_t>(kTopkHeld);   // one block more than that at most
+            // what the next step keeps: the groups from this bin up, or the bin's blocks (one more than its full ones at most)
+            s_fits = what == kMaxima ? above + count <= static_cast<uint32_t>(kLiveGroups)
+                                     : count / static_cast<uint32_t>(size) < static_cast<uint32_t>(kTopkHeld);
         }
-        if (bin == 0 && above + count < want) s_low = s_span = s_above = 0u;   // fewer cells than the width: every one
+        if (bin == 0 && above + count < want) s_low = s_span = s_above = 0u, s_fits = 1u;   // fewer than wanted: every one
         __syncthreads();
     };
-    do narrow(false);
+    do narrow(kMaxima);
     while (s_span > 0u && !s_fits);
 
-    // Last pass over the scores, a warp a mask word: which blocks lie above the bin, and the bin's own blocks.  A bin of
-    // one key is the threshold, and its blocks are the ones at it.
-    const uint32_t bin_low = s_low, bin_span = s_span, lower = (1u << lane) - 1u;
-    const int ranged = s_ranged;
-    for (int w = warp; w < words; w += kDeepThreads / 32) {
-        const int b = 32 * w + lane;
-        const uint32_t key = b < ranged ? order_key(sc[b]) : 0u;
-        const uint32_t above = __ballot_sync(0xFFFFFFFFu, b < ranged && key > bin_low + bin_span);
-        const uint32_t in = __ballot_sync(0xFFFFFFFFu, b < ranged && key - bin_low <= bin_span);
-        if (lane == 0) over[w] = above, at[w] = bin_span == 0u ? in : 0u;
-        if (bin_span > 0u && in != 0u) {
-            uint32_t to = lane == 0 ? atomicAdd(&s_held, static_cast<uint32_t>(__popc(in))) : 0u;
-            to = __shfl_sync(0xFFFFFFFFu, to, 0) + __popc(in & lower);
-            if (in >> lane & 1u) held_key[to] = key, held_block[to] = b;
+    // The groups above the bin, and the bin's own.  A bin of one key may hold any number of groups: the first `need` of
+    // them in block order hold every cell that can be taken at that key.
+    const uint32_t bound = s_low, bound_span = s_span, ties = bound_span > 0u ? UINT32_MAX : need;
+    for (int w = warp; w < group_words; w += kDeepThreads / 32) {
+        const int g = 32 * w + lane;
+        const uint32_t key = g < groups ? mx[g] : 0u;
+        const uint32_t above = __ballot_sync(0xFFFFFFFFu, g < groups && key > bound + bound_span);
+        const uint32_t in = __ballot_sync(0xFFFFFFFFu, g < groups && key - bound <= bound_span);
+        if (lane == 0) up[w] = above, tie[w] = in;
+    }
+    __syncthreads();
+    {
+        const int run = (group_words + kDeepThreads - 1) / kDeepThreads, begin = min(tid * run, group_words), end = min(begin + run, group_words);
+        uint32_t n_up = 0, n_tie = 0;
+        for (int w = begin; w < end; ++w) n_up += __popc(up[w]), n_tie += __popc(tie[w]);
+        n_up = sum_before<kDeepThreads / 32>(n_up, warps), n_tie = sum_before<kDeepThreads / 32>(n_tie, warps);
+        for (int w = begin; w < end; ++w) {
+            up_before[w] = n_up, tie_before[w] = n_tie;
+            n_up += __popc(up[w]), n_tie += __popc(tie[w]);
+        }
+        if (tid == kDeepThreads - 1) s_live = n_up + min(n_tie, ties);
+    }
+    __syncthreads();
+    for (int w = warp; w < group_words; w += kDeepThreads / 32) {
+        const uint32_t u = up_before[w] + __popc(up[w] & lower), t = tie_before[w] + __popc(tie[w] & lower);
+        if (up[w] >> lane & 1u) live[u + min(t, ties)] = 32 * w + lane;
+        else if ((tie[w] >> lane & 1u) && t < ties) live[u + t] = 32 * w + lane;
+    }
+    __syncthreads();
+
+    // The same narrowing over the listed blocks' cells, from the bound up.  A slot is a block of a listed group.
+    const int slots = static_cast<int>(s_live) * kQsaSelectGroup, slot_words = (slots + 31) / 32;
+    if (tid == 0) s_span = s_high - s_low, s_above = 0u;
+    for (int w = tid; w < slot_words; w += kDeepThreads) over[w] = at[w] = 0u;
+    do narrow(kListed);
+    while (s_span > 0u && !s_fits);
+
+    // A bit a block above the bin; the bin's own blocks go to shared memory.  A bin of one key is the threshold.
+    const uint32_t bin_low = s_low, bin_span = s_span;
+    for (int i = tid; i < slots; i += kDeepThreads) {
+        const int b = block_of(i);
+        if (b >= blocks) continue;
+        const uint32_t key = order_key(sc[b]), bit = 1u << (i & 31);
+        if (key > bin_low + bin_span) {
+            atomicOr(&over[i >> 5], bit);
+        } else if (key - bin_low <= bin_span) {
+            if (bin_span == 0u) {
+                atomicOr(&at[i >> 5], bit);
+            } else {
+                const uint32_t to = atomicAdd(&s_held, 1u);
+                held_key[to] = key, held_slot[to] = i;
+            }
         }
     }
     __syncthreads();
-    if (tid == 0 && ranged < blocks) over[last >> 5] |= 1u << (last & 31);
-    while (s_span > 0u) narrow(true);
+    while (s_span > 0u) narrow(kHeld);
     const uint32_t threshold = s_low, quota = static_cast<uint32_t>(width) - s_above;
     for (int i = tid; i < static_cast<int>(s_held); i += kDeepThreads) {
-        const uint32_t key = held_key[i], b = held_block[i];
-        if (key >= threshold) atomicOr(key > threshold ? &over[b >> 5] : &at[b >> 5], 1u << (b & 31));
+        const uint32_t key = held_key[i], slot = held_slot[i];
+        if (key >= threshold) atomicOr(key > threshold ? &over[slot >> 5] : &at[slot >> 5], 1u << (slot & 31));
     }
     __syncthreads();
 
     // Every cell above the threshold is taken, and the first ones at it until the width is full, in block order.  Only the
-    // last block may have fewer cells than the others, and none comes after it.  A thread counts a run of mask words.
-    uint32_t* const over_before = held_key;   // blocks before a word
-    uint32_t* const at_before = held_block;
-    const int run = (words + kDeepThreads - 1) / kDeepThreads, begin = min(tid * run, words), end = min(begin + run, words);
-    uint32_t n_over = 0, n_at = 0;
-    for (int w = begin; w < end; ++w) n_over += __popc(over[w]), n_at += __popc(at[w]);
-    n_over = sum_before<kDeepThreads / 32>(n_over, warps), n_at = sum_before<kDeepThreads / 32>(n_at, warps);
-    for (int w = begin; w < end; ++w) {
-        over_before[w] = n_over, at_before[w] = n_at;
-        n_over += __popc(over[w]), n_at += __popc(at[w]);
-    }
-    // The blocks that get cells, listed in block order: a thread writes one of them, since a warp waits for each write.
+    // last block may have fewer cells than the others, and none comes after it.  A thread counts a mask word.
     const uint32_t served = (quota + size - 1) / size;   // blocks at the threshold that get cells
-    if (tid == kDeepThreads - 1) s_held = n_over + min(n_at, served);
-    __syncthreads();
-    for (int w = warp; w < words; w += kDeepThreads / 32) {
-        const uint32_t above = over[w], equal = at[w];
-        const uint32_t o = over_before[w] + __popc(above & lower), e = at_before[w] + __popc(equal & lower);
-        if (above >> lane & 1u) list[o + min(e, served)] = 32 * w + lane;
-        else if ((equal >> lane & 1u) && e < served) list[o + e] = 32 * w + lane;
+    {
+        const uint32_t n_over = tid < slot_words ? __popc(over[tid]) : 0u, n_at = tid < slot_words ? __popc(at[tid]) : 0u;
+        const uint32_t o = sum_before<kDeepThreads / 32>(n_over, warps), e = sum_before<kDeepThreads / 32>(n_at, warps);
+        if (tid < slot_words) over_before[tid] = o, at_before[tid] = e;
+        if (tid == kDeepThreads - 1) s_held = o + n_over + min(e + n_at, served);
     }
     __syncthreads();
-    for (uint32_t i = tid; i < s_held; i += kDeepThreads) {
-        const int b = list[i], w = b >> 5;
-        const uint32_t below = (1u << (b & 31)) - 1u, above = over[w];
-        const uint32_t o = (over_before[w] + __popc(above & below)) * size, e = (at_before[w] + __popc(at[w] & below)) * size;
+    // The blocks that get cells, listed in block order: a thread writes one of them, since a warp waits for each write.
+    uint32_t* const list = held_key;
+    const auto before = [&](uint32_t slot, uint32_t& o, uint32_t& e) {
+        const uint32_t w = slot >> 5, below = (1u << (slot & 31)) - 1u;
+        o = over_before[w] + __popc(over[w] & below), e = at_before[w] + __popc(at[w] & below);
+    };
+    for (int i = tid; i < slots; i += kDeepThreads) {
+        uint32_t o, e;
+        before(i, o, e);
+        if (over[i >> 5] >> (i & 31) & 1u) list[o + min(e, served)] = i;
+        else if ((at[i >> 5] >> (i & 31) & 1u) && e < served) list[o + e] = i;
+    }
+    __syncthreads();
+    for (uint32_t r = tid; r < s_held; r += kDeepThreads) {
+        const uint32_t slot = list[r];
+        const int b = block_of(slot);
+        uint32_t o, e;
+        before(slot, o, e);
+        o *= size, e *= size;
         for (uint32_t c = 0; c < cells(b); ++c) {
-            if (above >> (b & 31) & 1u) out[o + c + min(e, quota)] = b * size + static_cast<int>(c);
+            if (over[slot >> 5] >> (slot & 31) & 1u) out[o + c + min(e, quota)] = b * size + static_cast<int>(c);
             else if (e + c < quota) out[o + e + c] = b * size + static_cast<int>(c);
         }
     }
@@ -1056,6 +1121,14 @@ Result qsa_index_append_op(backend::Device&, const QsaIndexPlan& plan, const Qsa
     return launch_check("qsa_index_append");
 }
 
+/// Whether the deep choice has been seen to win on this card: on sm_75 and sm_86 from kDeepCells on; a GTX 1080 lost at 32,003
+/// cells and has not been timed deeper.
+static bool deep_choice_wins() {
+    int device = 0, major = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 7;
+}
+
 Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelectArgs& args) {
     std::string why;
     if (!shape_select_ok(plan.shape, why)) return err("qsa_select: " + why);
@@ -1093,13 +1166,21 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
     const dim3 grid(static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile), static_cast<unsigned>(args.rows));
     qsa_select_scores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
-    // Both launches choose the same cells.  The deep one has a mask bit for each block of the rows and a list of the blocks
-    // that get cells; what is beyond them takes the other one.
-    const int64_t blocks = std::min(args.max_blocks, args.cells / plan.shape.idx_block + 1);
-    if (args.cells >= kDeepCells && blocks <= 32 * kTopkWords && args.cap / plan.shape.idx_block + 2 <= kTopkHeld)
-        qsa_select_deep_kernel<<<static_cast<unsigned>(args.rows), kDeepThreads, 0, stream>>>(ka, scores);
-    else
+    // Both launches choose the same cells.  The deep one keeps a bit a group, a list of the groups it reads and a list of
+    // the blocks that get cells; rows beyond them, and rows without room for the maxima, take the other one.
+    const int64_t block = plan.shape.idx_block, blocks = std::min(args.max_blocks, args.cells / block + 1);
+    const int64_t groups = (blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, need = args.cap / block + 2;
+    const uint64_t scores_bytes = (static_cast<uint64_t>(args.rows) * static_cast<uint64_t>(args.max_blocks) * 4ull + 255ull) & ~255ull;
+    const bool room = args.scratch.data != nullptr && args.scratch.bytes >= qsa_select_scratch_bytes(args.rows, args.max_blocks);
+    if (args.cells >= kDeepCells && room && groups <= 32 * kGroupWords && 2 * need <= kLiveGroups && need <= kTopkHeld &&
+        deep_choice_wins()) {
+        uint32_t* maxima = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(args.scratch.data) + scores_bytes);
+        const dim3 across(static_cast<unsigned>((groups + 255) / 256), static_cast<unsigned>(args.rows));
+        qsa_select_maxima_kernel<<<across, 256, 0, stream>>>(ka, scores, maxima);
+        qsa_select_deep_kernel<<<static_cast<unsigned>(args.rows), kDeepThreads, 0, stream>>>(ka, scores, maxima);
+    } else {
         qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), kTopkThreads, 0, stream>>>(ka, scores);
+    }
     return launch_check("qsa_select topk");
 }
 
