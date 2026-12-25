@@ -1,6 +1,6 @@
 # Tegel old-GPU build (CUDA 12.9 legacy + CUDA 13 modern)
 
-Fork-owned build documentation for the two release profiles (DECISIONS.md D8/D9). Toolchain
+Fork-owned build documentation for the two release profiles. Toolchain
 installation (g++-13, CUDA 12.9 glibc math header patch) is in
 [TOOLCHAIN.md](TOOLCHAIN.md). Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
 
