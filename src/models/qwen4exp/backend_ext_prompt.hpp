@@ -31,7 +31,7 @@ backend::Result prompt_product(cudaStream_t stream, const detail::MatView& w, co
                                const detail::MatView* before);
 
 /// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for. MXFP8 rows need the FP16
-/// tensor cores: `half_cores` where every card of the run has them (backend::mx::half_cores()).
+/// tensor cores: `half_cores` where every card of the run has them (core::devices_tensor_cores()).
 bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);
 
 /// Copies a small table (4-byte words) from page-locked memory with a kernel: a copy on `stream` would queue in the

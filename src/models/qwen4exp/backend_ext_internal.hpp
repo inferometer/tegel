@@ -32,8 +32,6 @@ constexpr bool rare_dense_format(backend::QuantFormat f) {
         default: return false;
     }
 }
-/// Launches those of the checked products whose weights have such a format.  Implemented in backend_ext_row_rare.cu.
-void launch_rare_products(const RowProductsArgs& args);
 
 // One-row op entry points implemented in backend_ext_row.cu.
 backend::Result row_products_op(backend::Device& device, const RowProductsArgs& args);

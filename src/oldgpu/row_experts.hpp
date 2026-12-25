@@ -18,7 +18,7 @@ struct ExpertActivation {
 
 class RowExperts final : public ExpertModel {
 public:
-    /// `who` begins the messages. `half_cores`: every card of the run has FP16 tensor cores (mx::half_cores), which MXFP8's
+    /// `who` begins the messages. `half_cores`: every card of the run has FP16 tensor cores (core::devices_tensor_cores), which MXFP8's
     /// rounded products need.
     RowExperts(ExpertShape shape, ExpertActivation act, const char* who, bool half_cores);
     bool rounds() const override;

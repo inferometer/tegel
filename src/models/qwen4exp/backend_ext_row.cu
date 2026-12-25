@@ -8,8 +8,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
-#include "models/qwen4exp/backend_ext_row_post.cuh"
-#include "oldgpu/row_tile.cuh"
+#include "models/qwen4exp/backend_ext_row_products.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,7 +18,6 @@
 #include <string>
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
-namespace row = basalt::oldgpu::row;
 namespace {
 
 using backend::QuantFormat;
@@ -34,115 +32,25 @@ Result launch_check(const char* what) {
     return err(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// ---- products ---------------------------------------------------------------------------------------------------
+// ---- products: the kernels are in backend_ext_row_products.cuh ---------------------------------------------------
 
-constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
-constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
-constexpr int kFewRowsNarrowLoads = 128;                            ///< the same where a narrow load costs as much as a wide one
-constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
-
+/// Enqueues `kernel` for the products of `args`.
 template <int P>
-struct ProductsKernelArgs {
-    RowProduct p[P];
-    int end[P];      ///< one past each product's last block
-    bool lanes[P];   ///< by_lanes
-};
-
-template <bool Ahead, int V>
-__device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
-    const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
-    // One token's Q8_0 rows before sm_70: alone dot()'s tile is the faster form, among all the types of this kernel the slower.
-    if constexpr (row::kBeforeSm70 && V == 1) {
-        if (p.fmt == QuantFormat::Q8_0)
-            return p.as_bf16 ? row::dot_spans<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
-                             : row::dot_spans<QuantFormat::Q8_0, Ahead, false>(w, x, p.cols, s);
-    }
-    if (p.as_bf16)
-        return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
-                                          : row::dot<QuantFormat::Q6_K, Ahead, true>(w, x, p.cols, s);
-    switch (p.fmt) {
-#define Q4_FORMAT_CASE(F) \
-    case QuantFormat::F: return row::dot<QuantFormat::F, Ahead>(w, x, p.cols, s);
-        QWEN4_DENSE_FORMATS(Q4_FORMAT_CASE)
-#undef Q4_FORMAT_CASE
-        default: break;
-    }
+void launch_products(ProductsKernel<P> kernel, const RowProductsArgs& args, const int* end, const bool* lanes) {
+    ProductsKernelArgs<P> ka;
+    for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
+    static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
+    kernel<<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
+
+constexpr int kFewRows = 512, kLongRow = 2048;   ///< where one lane to a thread is faster
+constexpr int kFewRowsNarrowLoads = 128;       ///< the same where a narrow load costs as much as a wide one
+constexpr int kShortRow = 512;                 ///< up to here the weights are not read ahead
 
 bool by_lanes(const RowProduct& p, int few_rows) {
     using enum QuantFormat;
     return (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.rows <= few_rows && p.cols >= kLongRow &&
            (p.fmt == F32 || p.fmt == F16 || p.fmt == BF16 || p.fmt == Q8_0);
-}
-
-template <int V>
-__device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
-    const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
-    switch (p.fmt) {
-        case QuantFormat::F32: return row::dot_lanes<QuantFormat::F32>(w, x, p.cols, s);
-        case QuantFormat::F16: return row::dot_lanes<QuantFormat::F16>(w, x, p.cols, s);
-        case QuantFormat::BF16: return row::dot_lanes<QuantFormat::BF16>(w, x, p.cols, s);
-        default:
-            return p.as_bf16 ? row::dot_lanes<QuantFormat::Q8_0, true>(w, x, p.cols, s) : row::dot_lanes<QuantFormat::Q8_0>(w, x, p.cols, s);
-    }
-}
-
-/// Block `block` of a product with V tokens: kProductRows consecutive rows.
-template <int V, bool Ahead>
-__device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
-    const int tid = threadIdx.x;
-    if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
-        const int i = block * kProductThreads + tid;
-        if (i >= p.rows) return;
-#pragma unroll
-        for (int k = 0; k < V; ++k) {
-            const float v = p.x[k * p.x_stride + i];
-            p.out[k * p.out_stride + i] = p.post == RowPost::Copy ? v : math::silu(v) * p.aux[k * p.aux_stride + i];
-        }
-        return;
-    }
-    const float* x[V];
-#pragma unroll
-    for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k] * static_cast<int64_t>(p.x_stride);
-    float s[V];
-    if (lanes) {
-        const int r = block * kLaneRows + (tid >> 5);
-        product_dot_lanes(p, x, r < p.rows ? r : 0, s);
-        if (r >= p.rows || (tid & 31) != 0) return;
-#pragma unroll
-        for (int k = 0; k < V; ++k) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
-        return;
-    }
-    const int i = block * kProductRows + tid / row::kRowThreads;
-    const int r = product_row(p, i);
-    const bool live = i < p.rows;
-    product_dot<Ahead>(p, x, live ? r : 0, s);
-    finish_row(p, s, r, live);
-}
-
-/// Products of up to V tokens each.
-template <int V, int P, bool Ahead>
-__global__ void row_products_kernel(ProductsKernelArgs<P> a) {
-    int k = 0;
-    while (static_cast<int>(blockIdx.x) >= a.end[k]) ++k;
-    const RowProduct& p = a.p[k];
-    const int block = static_cast<int>(blockIdx.x) - (k > 0 ? a.end[k - 1] : 0);
-    if constexpr (V >= 4)
-        if (p.tokens == 4) return run_product<4, Ahead>(p, block, a.lanes[k]);
-    if constexpr (V >= 3)
-        if (p.tokens == 3) return run_product<3, Ahead>(p, block, a.lanes[k]);
-    if constexpr (V >= 2)
-        if (p.tokens == 2) return run_product<2, Ahead>(p, block, a.lanes[k]);
-    run_product<1, Ahead>(p, block, a.lanes[k]);
-}
-
-template <int V, int P, bool Ahead>
-void launch_products(const RowProductsArgs& args, const int* end, const bool* lanes) {
-    ProductsKernelArgs<P> ka;
-    for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
-    static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
-    row_products_kernel<V, P, Ahead><<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0,
-                                       static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
 
 // ---- hyper-connections ------------------------------------------------------------------------------------------
@@ -294,6 +202,9 @@ __global__ void row_history_keep_kernel(RowHistoryKeepArgs a) {
 
 constexpr int kBestShare = 16;   // values of a row each thread reads
 
+/// The keys before any block. A memset is the copy engine's work: it would wait there behind the experts on the link.
+__global__ void row_best_none_kernel(RowBestArgs a) { reinterpret_cast<unsigned long long*>(a.best)[threadIdx.x] = 0; }
+
 /// Blocks reduce a stretch of a row each and meet in best[r], read as one 64-bit key: the value's order above, the index
 /// reversed below, so that the highest key is the highest value at its first index. row_best_done turns keys into pairs.
 __global__ void row_best_kernel(RowBestArgs a) {
@@ -345,7 +256,8 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
-    bool lanes[kRowProducts], rare = false;
+    int rare_end[kRowProducts], rare_blocks = 0;   // the same for the products of the rare kernels, which have no block in the others
+    bool lanes[kRowProducts];
     const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
@@ -369,26 +281,21 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");
-            if (rare_dense_format(p.fmt)) {   // no block here: launch_rare_products takes it
-                rare = true;
-            } else {
-                lanes[i] = by_lanes(p, few_rows);
-                const int n = lanes[i] ? kLaneRows : kProductRows;
-                widest = std::max(widest, p.cols);
-                blocks += (p.rows + n - 1) / n;
-            }
+            const bool rare = rare_dense_format(p.fmt);
+            lanes[i] = by_lanes(p, few_rows);
+            const int n = lanes[i] ? kLaneRows : kProductRows;
+            if (!rare) widest = std::max(widest, p.cols);
+            (rare ? rare_blocks : blocks) += (p.rows + n - 1) / n;
         }
-        end[i] = blocks;
+        end[i] = blocks, rare_end[i] = rare_blocks;
     }
-    constexpr int kFew = 20;   // what one token's layer needs at most
-    const auto launch = [&]<bool Ahead>() {
-        if (most == 1 && args.count <= kFew) launch_products<1, kFew, Ahead>(args, end, lanes);
-        else if (most <= 2) launch_products<2, kRowProducts, Ahead>(args, end, lanes);
-        else launch_products<kRowTokens, kRowProducts, Ahead>(args, end, lanes);
-    };
-    if (rare) launch_rare_products(args);
-    if (widest > kShortRow) launch.template operator()<true>();
-    else if (blocks > 0) launch.template operator()<false>();
+    static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
+    const bool ahead = widest > kShortRow, one = most == 1 && args.count <= kFewProducts;
+    if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(row_products_fn_v4_rare(), args, rare_end, lanes);
+    if (blocks == 0) return launch_check("row_products");
+    if (one) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
+    else if (most <= 2) launch_products(ahead ? row_products_fn_v2_ahead() : row_products_fn_v2(), args, end, lanes);
+    else launch_products(ahead ? row_products_fn_v4_ahead() : row_products_fn_v4(), args, end, lanes);
     return launch_check("row_products");
 }
 
@@ -453,7 +360,7 @@ Result row_best_op(backend::Device&, const RowBestArgs& args) {
         return err("row_best: invalid argument");
     const auto stream = static_cast<cudaStream_t>(args.stream.handle);
     const unsigned per_row = static_cast<unsigned>((args.cols + 256 * kBestShare - 1) / (256 * kBestShare));
-    if (cudaMemsetAsync(args.best, 0, static_cast<size_t>(args.rows) * sizeof(RowBest), stream) != cudaSuccess) return launch_check("row_best");
+    row_best_none_kernel<<<1, static_cast<unsigned>(args.rows), 0, stream>>>(args);
     row_best_kernel<<<per_row * static_cast<unsigned>(args.rows), 256, 0, stream>>>(args);
     row_best_done_kernel<<<1, static_cast<unsigned>(args.rows), 0, stream>>>(args);
     return launch_check("row_best");

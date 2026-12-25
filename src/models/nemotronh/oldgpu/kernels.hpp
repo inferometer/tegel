@@ -57,11 +57,11 @@ size_t attend_scratch_bytes(int rows, int64_t keys, int kv_heads);
 /// Causal attention of the rows at positions pos0 + r over 0..pos0 + r, scores times 1 / sqrt(kAttnDim); q and out
 /// [rows][kv_heads * kGroupHeads][kAttnDim]. A row's keys go in parts of kKeysPart.
 void attend(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, void* scratch, float* out, void* stream);
-/// The same on the FP16 tensor cores, for a long prompt chunk: queries and softmax weights round to FP16.
+/// The same on the FP16 tensor cores (core::has_tensor_cores), for a long prompt chunk: queries and softmax weights round
+/// to FP16.
 void attend_prompt(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, float* out, void* stream);
-/// The card's compute capability, 86 for 8.6; attend_prompt needs kTensorCores.
+/// The card's compute capability, 86 for 8.6.
 int compute_capability(int device);
-constexpr int kTensorCores = 75;
 
 // ---- between the products ---------------------------------------------------------------------------------------------
 

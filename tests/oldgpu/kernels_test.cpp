@@ -1,6 +1,7 @@
 // tests/oldgpu/kernels_test.cpp - the kernels the models share against host references, on every visible card.
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/lowbit_geometry.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
@@ -189,7 +190,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
     const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
 
-    const RowExperts model(s, act, "test", backend::mx::half_cores());
+    const RowExperts model(s, act, "test", core::device_tensor_cores());
     std::string err;
     ExpertModel::Host h;
     const uint8_t* const blobs[] = {w.data(), w.data() + stride, w.data() + 2 * stride};

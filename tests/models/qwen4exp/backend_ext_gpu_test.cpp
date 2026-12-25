@@ -4,6 +4,7 @@
 // time: a row's output must be bitwise the same alone and inside a batch.  Exit 77 without a CUDA device.
 #include "basalt/backend/cuda/probe.hpp"
 #include "basalt/backend/device.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/backend_ext_host.hpp"
@@ -1076,8 +1077,8 @@ void test_prompt_products() {
         {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
-        "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}, backend::mx::half_cores()); });   // the others run as in test_routed_experts
-    if (backend::mx::half_cores())   // MXFP8 rows and integer products in one expert
+        "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}, core::device_tensor_cores()); });   // the others run as in test_routed_experts
+    if (core::device_tensor_cores())   // MXFP8 rows and integer products in one expert
         shapes.insert(shapes.end(), {{QuantFormat::MXFP8, QuantFormat::MXFP8, 2560, 640}, {QuantFormat::MXFP8, QuantFormat::Q8_0, 2048, 512}, {QuantFormat::IQ4_XS, QuantFormat::MXFP8, 2048, 512}});
     for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;

@@ -2,6 +2,8 @@
 // visible card, each row in any division of the rows into calls, and the FP32 results of one card against the next.
 #include "models/nemotronh/oldgpu/kernels.hpp"
 
+#include "basalt/core/device.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -197,7 +199,7 @@ void attention(int device) {
     }
     expect(alone, "attention: the same bits row by row");
     as_first_card("attention", all);
-    if (compute_capability(device) < kTensorCores) return;
+    if (!basalt::core::device_tensor_cores(device)) return;
     attend_prompt(dq.p, kv_heads, pos0, rows, kv.p, out.p, nullptr);
     const Floats many = out.host();
     below(row_error(many, want, qw), 4e-3, "attention: on the tensor cores");

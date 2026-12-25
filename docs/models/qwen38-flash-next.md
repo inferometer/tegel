@@ -23,6 +23,7 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
 - **One request at a time** (`max-running` 1), and text only: `vision` is refused.
 - **No drafter.** Leave `spec` unset: above 1 it stops the start with `--spec needs a drafter: --mtp FILE`. No draft layer has been run
   with this model on these cards. A pack that carries a drafter, as Basalt's own do, is refused.
+- **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
 
 The rest of this page describes Blackwell cards.
 

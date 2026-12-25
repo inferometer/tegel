@@ -92,9 +92,17 @@ class Packages(unittest.TestCase):
         have = {"numpy": "2.4.0", "pillow": "12.0.0", "regex": "2026.9.10"}
         self.assertIsNone(doctor.package_problem(self.WANTED, have.get, managed=True))
 
-    def test_an_externally_managed_python_names_the_package_manager(self):
+    def test_an_externally_managed_python_beside_a_clone_names_uv_sync(self):
+        with mock.patch.object(doctor.os, "access", return_value=True):
+            line = doctor.package_problem(self.WANTED, {"numpy": "2.4.0"}.get, managed=True)
+        self.assertIn("lacks pillow, regex", line)
+        self.assertIn("run `uv sync` in", line)
+        self.assertNotIn("package manager", line)
+
+    def test_an_externally_managed_python_of_an_installed_server_names_the_package_manager(self):
         have = {"numpy": "2.4.0", "regex": "2026.9.10"}
-        line = doctor.package_problem(self.WANTED, have.get, managed=True)
+        with mock.patch.object(doctor.os, "access", return_value=False):
+            line = doctor.package_problem(self.WANTED, have.get, managed=True)
         self.assertIn("lacks pillow", line)
         self.assertNotIn("numpy", line)
         self.assertIn("system's package manager", line)

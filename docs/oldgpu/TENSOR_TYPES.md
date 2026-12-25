@@ -31,20 +31,28 @@ They need less memory instead.
 `oldgpu::row_product` (`src/oldgpu/row_product.hpp`) multiplies 1 to 64 rows of activations with a packed matrix in FP32,
 for generation. The bits are the same for any number of rows, on every card, and on the CPU. `prefill::mmq`
 (`include/basalt/prefill/moe_mmq.hpp`) does long prompt chunks on the integer tensor cores of RTX 20 and RTX 30 and with byte
-dot products on GTX 10. The shared expert tier (`row_experts`) runs routed experts in the K, classic and IQ1 to IQ4 types
+dot products on GTX 10 and GTX 16. The shared expert tier (`row_experts`) runs routed experts in the K, classic and IQ1 to IQ4 types
 and in NVFP4, MXFP4 and MXFP8; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights
 as the pack stores them. A model has to call them: the tables above and below say which do.
 
-GTX 16 cards run the code of RTX 20 but have no tensor cores. On a GTX 1660 SUPER the results are right (the kernel tests pass, with
-the RTX cards' bits where a test fixes them), but prompts are read slowly: 512 rows times an IQ4_XS matrix of 4096 x 4096 take
-8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations; the GTX 1660 SUPER at commit
-6ee00e193), and the other types take as long.
+GTX 16 cards (TU116 and TU117) count as sm_75 like RTX 20 but have no tensor cores. They run the tensor core instructions with the
+right bits, only many times slower. So Tegel reads long prompts on them by the arithmetic of a GTX 10, with byte dot products and
+FP32 attention, and says so in the log ("CUDA0 has no tensor cores"). Measured on a GTX 1660 SUPER (6 GB, 130 W):
+
+| | With the code of RTX 20 (6ee00e193) | As a GTX 10 (b1aa53c65) |
+|---|---|---|
+| 512 rows times an IQ4_XS matrix of 4096 x 4096, 8-bit activations | 8.2 ms | 2.0 ms |
+| Qwen4-35B-A3B UD-IQ4_XS, reading 2,047 tokens | 163 tok/s | 627 tok/s |
+| the same, reading 15,999 tokens | 156 tok/s | 625 tok/s |
+
+`oldgpu_types_bench` gives the first row; an RTX 2070 takes 0.72 ms there. The others are means of two cold runs with a context of
+17,000 and K/V in FP16, programs with sha256 5260317a318d and 733a5614b2b8.
 
 | Type | A few rows | Prompt chunks |
 |---|---|---|
 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
 | Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, Q2_0 | yes | yes |
-| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
+| Q2_K | yes | RTX 20, RTX 30 and GTX 16, with 8-bit activations only |
 | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | yes, through shared memory (`row_block.cuh`, `row_grid.cuh`) | yes |
 | NVFP4, MXFP4 | yes, through shared memory (`row_fp4.cuh`) | yes |
 | MXFP8 | yes | on the FP16 tensor cores of RTX 20 and RTX 30, in NemoChonk's dense layers and in routed experts; else FP32 rows |
@@ -119,25 +127,25 @@ decoder.
 | IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast | yes |
 | Q5_K | fast | fast | fast | yes |
 | Q6_K, Q8_0 | fast | fast | fast | dense only |
-| Q3_K | fast | fast | fast | experts, in answers up to 64 tokens |
-| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, in answers up to 64 tokens |
+| Q3_K | fast | fast | fast | experts, one question of 36 tokens |
+| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, one question of 36 tokens |
 | Q4_0, Q4_1, Q5_0, Q5_1 | fast | fast | fast | not run |
 | MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
 | NVFP4 | fast | fast | refused | not run |
-| MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 | fast | refused | not run |
+| MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | not run |
 
 - "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
   type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
   compare it with the CPU.
-- Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started. Flash-Next
-  GSQ-RCO-Q2_0 does, in Q3_K and a little Q4_0 and Q5_0.
+- Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started.
+  Flash-Next GSQ-RCO-Q2_0 is such a file, with Q3_K and a little Q4_0 and Q5_0.
 - The public NVFP4 pack for newer cards holds its dense matrices as int8 and FP8 rows, which become Q8_0 and BF16: see the forms
   above.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
   n-gram table of Qwen4's UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
-- "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
+- "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10 and GTX 16,
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
 
@@ -190,17 +198,26 @@ its own size only.
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
 | Muse Glimmer 1.5 GSQ-RCO-IQ3_S with its DFlash 2 drafter | none (dense) | IQ1_S to IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_K, Q8_0, BF16; the drafter Q4_K and BF16 |
 
+On the CPU, the AVX2 rows gave the bits of the scalar decoder on real experts of Q2_K to Q5_K, Q4_0, Q8_0, Q2_0, the IQ2,
+IQ3 and IQ4 types, NVFP4, MXFP4 and MXFP8. Q6_K, Q4_1, Q5_0, Q5_1, IQ1_S and IQ1_M were compared on random blocks only: no
+pack at hand has such experts.
+
 ## Same output on every card?
 
 For Qwen4 and Flash-Next, up to 64 prompt tokens read at once and every generated token give the same bits on all cards.
-Longer prompts are read with rounded activations: RTX 20 and RTX 30 agree, a GTX 10 differs slightly from them, because
-its prompt attention has no tensor cores to use. In a split of a GTX 10 and an RTX both cards leave them out, so the
-output does not depend on which card has which layer.
+Longer prompts are read with rounded activations: RTX 20 and RTX 30 agree, a GTX 10 or GTX 16 differs slightly from them,
+because its prompt attention has no tensor cores to use. In a split of such a card and an RTX both cards leave them out, so
+the output does not depend on which card has which layer.
+
+GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
+logits after 4,000 prompt tokens. To check a GTX 16, compare it with a GTX 10, not with an RTX card. A pack with Q2_K matrices is
+the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10, whose blocks have too little shared
+memory for that tile (read from the code, not run).
 
 ## NVFP4 and FP8
 
 These are made for the FP4 and FP8 tensor cores of newer cards, which old cards lack. NVFP4 and MXFP4 run on the integer
-cores instead, like the other types, and MXFP8 on the FP16 tensor cores of RTX 20 and RTX 30. A GTX 10 computes MXFP8 in FP32
+cores instead, like the other types, and MXFP8 on the FP16 tensor cores of RTX 20 and RTX 30. A GTX 10 or GTX 16 computes MXFP8 in FP32
 rows. Eight matrices of 6144 x 2304, 64 rows each, in 10^12 multiplications a second: 5.9 on the RTX 2070 and 10.0 on the RTX
 3070; in FP32 rows 0.39 on both. For a model without a backend of its own the shared codec decodes NVFP4 on RTX 20 and RTX 30
 and repacks it to Q8_0 on GTX 10.
@@ -209,8 +226,15 @@ and repacks it to Q8_0 on GTX 10.
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
 - UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
-- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is
-  probably also the least accurate; that has not been measured, and its speed not either.
+- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the
+  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there, since the small
+  file gains little speed. GTX 1660 SUPER, context 17,000, prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
+
+  | Pack | Size | Experts on the card | Experts in RAM | Reading, tok/s | Writing, tok/s |
+  |---|---|---|---|---|---|
+  | UD-IQ4_XS | 32.6 GB | 1,592 of 10,240 | 13.2 GiB | 627, 625 | 49.7, 49.7 |
+  | UD-IQ1_S | 22.0 GB | 4,073 of 10,240 | 3.4 GiB | 590, 581 | 58.2, 57.3 |
+
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`
   ([download and commands](../model-file/mistral5.md#gguf-conversion-nemochonk)). An IQ3 build only when the RAM is too small for
   that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is expected

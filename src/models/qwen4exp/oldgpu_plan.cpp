@@ -425,8 +425,12 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     plan.status = plan.supported ? backend::Status::Ok : backend::Status::Refused;
 
     // ---- diagnostic text --------------------------------------------------------------------------------------
+    std::string first;   // the server's terminal shows a failed start's first line alone
+    for (const CardPlan& c : plan.cards)
+        if (first.empty() && !c.refusals.empty()) first = "card " + c.label + ": " + c.refusals.front();
+    if (first.empty() && !global_refusals.empty()) first = global_refusals.front();
     std::ostringstream out;
-    out << "old-GPU Qwen4 plan: " << (plan.supported ? "supported" : "REFUSED") << "\n";
+    out << "old-GPU Qwen4 plan: " << (plan.supported ? "supported" : "REFUSED: " + first) << "\n";
     out << "  pack: qwen4exp " << pack.geo.n_layers << " layers, n_embd " << pack.geo.n_embd << ", ";
     if (pack.geo.has_experts()) {
         out << pack.geo.n_expert << " experts top-" << pack.geo.n_expert_used << ", ff " << pack.geo.n_ff

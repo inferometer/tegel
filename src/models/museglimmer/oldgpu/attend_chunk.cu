@@ -4,6 +4,8 @@
 // depend on the rows beside it.
 #include "models/museglimmer/oldgpu/kernels.hpp"
 
+#include "basalt/core/device.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -199,11 +201,7 @@ __global__ void __launch_bounds__(kThreads) attend_chunk_kernel(Attend a, int ro
 
 }  // namespace
 
-bool attend_cores() {
-    int device = 0, major = 0, minor = 0;
-    return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && 10 * major + minor >= 75;
-}
+bool attend_cores() { return core::device_tensor_cores(); }
 
 void attend_chunk(const Attend& a, int rows, void* stream) {
     if (rows <= 0) return;
