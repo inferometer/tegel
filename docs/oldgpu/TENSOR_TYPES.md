@@ -47,8 +47,10 @@ here is not yet a type that each model above runs.
 | Q3_K, Q4_K, Q5_K, Q6_K | yes | yes |
 | Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
 | IQ2_XXS to IQ4_XS, IQ4_NL, Q2_0 | yes | yes |
+| IQ1_S, IQ1_M, NVFP4, MXFP4, MXFP8 | yes | yes |
 
-The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. `oldgpu_types_bench`
+The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. The shared expert
+tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types. `oldgpu_types_bench`
 prints the speed of each type on a card.
 
 ## What was run

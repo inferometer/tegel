@@ -28,9 +28,10 @@ template <typename T> ROW_FN T cached(const T* p) { return __ldg(p); }
 #else
 template <typename T> ROW_FN T cached(const T* p) { return *p; }
 #endif
-ROW_FN uint32_t u16(const uint8_t* p) { return cached(reinterpret_cast<const uint16_t*>(p)); }
+ROW_FN uint32_t u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }   ///< a word on a 2-byte boundary
-ROW_FN uint32_t u32(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
+ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const unsigned int*>(p); }
+ROW_FN uint32_t u32_cached(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
 ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
@@ -130,7 +131,7 @@ struct Span<QuantFormat::Q8_0, G, Round> {
 #pragma unroll
         for (int g = 0; g < G; g += 2) {
             const uint8_t* b = p + 34 * g - (late ? 2 : 0);
-            q[g] = u32(b + 4 * t + (late ? 4 : 0)), q[g + 1] = u32(b + 36 + 4 * t), d[g] = u32(b + (!late ? 32 : t == 0 ? 0 : 68));
+            q[g] = u32_cached(b + 4 * t + (late ? 4 : 0)), q[g + 1] = u32_cached(b + 36 + 4 * t), d[g] = u32_cached(b + (!late ? 32 : t == 0 ? 0 : 68));
         }
     }
     ROW_FN void share(int t) requires (G == 8) {
@@ -167,7 +168,7 @@ struct SpanK {
     uint4 head;
     uint32_t c[4], fifth;
     ROW_FN void read(const uint8_t* p, int t) {
-        head = cached(reinterpret_cast<const uint4*>(p));
+        head = *reinterpret_cast<const uint4*>(p);
         fifth = Five ? u32(p + 16 + 4 * t) : 0u;
 #pragma unroll
         for (int i = 0; i < 4; ++i) c[i] = u32(p + (Five ? 48 : 16) + 32 * i + 4 * t);
@@ -200,8 +201,8 @@ struct Span<QuantFormat::Q6_K, 8, Round> {
         const uint8_t* b = p - (reinterpret_cast<uintptr_t>(p) & 2);
         side = (t >> 2) * 8, shift = 8 * static_cast<uint32_t>(p - b);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) low[i] = u32(b + 32 * i + 4 * t);
-        top[0] = u32(b + 128 + 4 * t), top[1] = u32(b + 160 + 4 * t), d = u32(b + 192 + 4 * min(t, 4));
+        for (int i = 0; i < 4; ++i) low[i] = u32_cached(b + 32 * i + 4 * t);
+        top[0] = u32_cached(b + 128 + 4 * t), top[1] = u32_cached(b + 160 + 4 * t), d = u32_cached(b + 192 + 4 * min(t, 4));
     }
     ROW_FN void share(int t) {
         uint32_t w[7] = {low[0], low[1], low[2], low[3], top[0], top[1], d}, tail[5];
@@ -243,7 +244,7 @@ struct Span<QuantFormat::IQ4_XS, 8> {
     uint32_t c[8];
     int shift;
     ROW_FN void load(const uint8_t* p, int t) {
-        head = cached(reinterpret_cast<const uint2*>(p));
+        head = *reinterpret_cast<const uint2*>(p);
         shift = t < 4 ? 0 : 4;
 #pragma unroll
         for (int g = 0; g < 8; g += 2) c[g] = u32(p + 8 + 16 * g + 4 * t);
