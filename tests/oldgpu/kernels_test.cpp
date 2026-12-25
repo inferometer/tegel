@@ -131,7 +131,7 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
 }
 
 /// Experts of two types, a card's against the CPU's.
-void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act) {
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11) {
     const auto cols = [](QuantFormat f, int narrow, int wide) { return backend::lowbit::block_elems(f) <= 64 ? narrow : wide; };
     ExpertShape s;
     s.n_in = cols(up, 576, 768), s.n_ff = cols(down, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
@@ -145,7 +145,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act)
     const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
     std::vector<uint8_t> w(stride * 3);
     for (int e = 0; e < 3; ++e) random_rows(up, &w[e * stride], s.n_ff * (gated ? 2 : 1), s.n_in), random_rows(down, &w[e * stride + l.down_at], s.n_in, s.n_ff);
-    const int rows = 11, pairs = rows * s.n_used;   // runs of every length
+    const int pairs = rows * s.n_used;   // 11 rows: runs of every length
     std::vector<int32_t> ids(pairs);
     std::vector<std::vector<int32_t>> of(3);
     for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
@@ -214,6 +214,7 @@ int main() {
         refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});
         refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
+        experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;

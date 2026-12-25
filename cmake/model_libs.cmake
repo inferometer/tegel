@@ -120,7 +120,7 @@ target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
 # TEGEL-BEGIN: qwen4exp old-GPU extension registration/planner links the old-GPU backend registries
 if(BASALT_TEGEL_OLDGPU)
-  target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext)
+  target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext tegel_oldgpu)
   tegel_link_backends(model_qwen4exp)
 endif()
 # TEGEL-END
@@ -265,7 +265,7 @@ if(BUILD_TESTING)
       src/models/qwen4exp/backend_ext.cpp)
     target_include_directories(qwen4exp_backend_ext_gpu_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-    target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
+    target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext tegel_oldgpu)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_gpu_test)
     basalt_gpu_test(MUST_RUN NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
     set_tests_properties(qwen4exp_backend_ext_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

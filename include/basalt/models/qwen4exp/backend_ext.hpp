@@ -765,7 +765,6 @@ enum class RowPost : uint8_t {
     ScaledSilu,  ///< out[r] = silu(s[r] * scale)
     GdnConv,     ///< out[r] = silu(conv of channel r's history and s[r]); aux = taps F32 [rows][4], state = history [rows][3],
                  ///< which the tokens advance in order
-    ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
     Copy,        ///< no weights: out[r] = x[r]
