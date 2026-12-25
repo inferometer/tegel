@@ -506,7 +506,7 @@ int main() {
         {
             model::LoadRequest req;
             req.paths = {pack_path};
-            oldgpu::Model m;
+            models::nemotronh::oldgpu::Model m;
             core::LoadPlan reads;
             std::vector<std::unique_ptr<model::ModelSession>> sessions;
             check(m.plan(model::LoadRequest{}, reads, sessions).status == model::Status::Error,
