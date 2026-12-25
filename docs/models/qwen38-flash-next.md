@@ -21,8 +21,11 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
 - **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
 - **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
 - **One request at a time** (`max-running` 1), and text only: `vision` is refused.
-- **No drafter.** Leave `spec` unset: above 1 it stops the start with `--spec needs a drafter: --mtp FILE`. No draft layer has been run
-  with this model on these cards. A pack that carries a drafter, as Basalt's own do, is refused.
+- **No draft layer.** None has been run with this model on these cards, and a pack that carries a drafter, as Basalt's own
+  do, is refused. A server can draft by lookup in the conversation instead: off by default, `--suffix-draft 3` or `--spec 4`
+  turns it on ([Qwen4's page](qwen4-35b-a3b.md) describes it). No run on these cards has measured it with this model, neither
+  that the text stays that of plain decode nor the speed. Outside a server, `spec` above 1 stops the start with
+  `--spec needs a drafter`.
 - **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
 
 The rest of this page describes Blackwell cards.
@@ -90,7 +93,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Drafting
 
-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
+On when the pack has the MTP drafter (GTX 10, RTX 20 and RTX 30 cards: [above](#on-gtx-10-rtx-20-and-rtx-30-cards)). `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
