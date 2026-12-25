@@ -426,6 +426,9 @@ void test_experts_layout_parser() {
           "non-uniform layer formats parsed and reported non-uniform");
 }
 
+/// All a server's terminal shows of a plan that refuses.
+std::string first_line(const OldGpuPlan& p) { return p.reason.substr(0, p.reason.find('\n')); }
+
 void test_planner_refusals() {
     const PackSurvey pack = local_a3b_pack();
     FakeDevice f;
@@ -440,6 +443,8 @@ void test_planner_refusals() {
         check(contains(p.reason, "REFUSED"), "refusal reason banner");
         check(contains(p.reason, "no qwen4exp backend extension v1 registered on this device"),
               "no extension diagnostic");
+        check(contains(first_line(p), "REFUSED: card ") && contains(first_line(p), "no qwen4exp backend extension v1"),
+              "the first line names the card's refusal");
         for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
                                  "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
                                  "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_sum"}) {
@@ -542,6 +547,7 @@ void test_planner_refusals() {
         o.vision_requested = true;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
         check(!p.supported && contains(p.reason, "vision/image input is not implemented"), "vision request refused");
+        check(contains(first_line(p), "REFUSED: vision/image input"), "the first line names the request's refusal");
     }
     {
         PlanOptions o = text_options();
