@@ -223,7 +223,15 @@ public:
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
-    virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
+    struct Spilled {
+        size_t written = 0;
+        bool refused = false;   // a conversation the disk tier lacks stayed unwritten
+        bool stopped = false;   // a line came first
+    };
+    /// Writes the conversations the engine holds that the disk tier lacks, up to `limit` of them.  Before the exit each is
+    /// written once after its last turn: with a budget too small for them all, one's write evicts another's.  `yields`: a line
+    /// that comes ends it, a write from the session too.
+    virtual Spilled spill_to_disk(bool at_exit, size_t limit, bool yields = false) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
     /// when none is waiting to ripen, 0 when one is ripe and the park ladder would not take it.  The idle wait stays
@@ -509,6 +517,7 @@ public:
     // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
+        double resume_said = -1;       ///< the busy clock when a failed resume was last logged (once a second)
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
@@ -523,6 +532,7 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
+        double disk_noted = -1;        ///< the idle_busy after which it was written to disk
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
@@ -680,6 +690,7 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    double solo_disk_noted = -1;         ///< as BSlot::disk_noted
     Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
     /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
     double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }
@@ -745,6 +756,7 @@ public:
     }
     bool batch_on();
     bool try_next_line(std::string& out);
+    bool line_waits();
 };
 
 }  // namespace basalt::program::serve

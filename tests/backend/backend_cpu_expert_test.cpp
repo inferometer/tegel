@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -720,6 +721,14 @@ void test_avx2_rows_have_the_oracle_bits() {
         const double t = g[i] > 0 ? 16.0 * std::tanh(static_cast<double>(g[i]) / 16.0) : 0.0;
         check(std::fabs(ref - t * t) <= 1e-6 * t * t + 1e-37, "capped ReLU2 is within a few ulp");
     }
+    u.assign(g.rbegin(), g.rend());
+    common::cpu_expert_swiglu_softcapped_avx2(g.data(), u.data(), h.data(), 4.0f, 25.0f, static_cast<int>(g.size()));
+    for (size_t i = 0; i < g.size(); ++i) {
+        const float ref = expert_math::swiglu_softcapped(g[i], u[i], 4.0f, 25.0f);
+        check(std::memcmp(&ref, &h[i], 4) == 0, "soft-capped SwiGLU vector has the scalar's bits");
+        const double gd = g[i], ud = u[i], want = 4.0 * std::tanh(gd / 4.0) / (1.0 + std::exp(-gd)) * 25.0 * std::tanh(ud / 25.0);
+        check(std::fabs(ref - want) <= 1e-6 * std::fabs(want) + 1e-30, "soft-capped SwiGLU is within a few ulp");
+    }
 #endif
 }
 
@@ -756,33 +765,116 @@ void test_engine_has_the_oracle_bits() {
         p.down_fmt = down_fmt;
         p.gate_up_weights = gu.data();
         p.down_weights = down.data();
-        std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f), ff(static_cast<size_t>(n_ff));
-        for (int s = 0; s < rows * top_k; ++s) {
-            if (ids[s] < 0) continue;
-            const uint8_t* g = gu.data() + ids[s] * 2 * n_ff * gb;
-            const float* xr = x.data() + s / top_k * n_embd;
-            for (int f = 0; f < n_ff; ++f)
-                ff[static_cast<size_t>(f)] = expert_math::silu(common::cpu_detail::dot_row(gu_fmt, g + f * gb, n_embd, xr)) *
-                                             common::cpu_detail::dot_row(gu_fmt, g + (n_ff + f) * gb, n_embd, xr);
-            for (int d = 0; d < n_embd; ++d)
-                want[static_cast<size_t>(s * n_embd + d)] =
-                    common::cpu_detail::dot_row(down_fmt, down.data() + (ids[s] * n_embd + d) * db, n_ff, ff.data());
+        for (const bool capped : {false, true}) {
+            if (capped) p.gate_softcap = 4.0f, p.up_softcap = 25.0f;
+            std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f), ff(static_cast<size_t>(n_ff));
+            for (int s = 0; s < rows * top_k; ++s) {
+                if (ids[s] < 0) continue;
+                const uint8_t* g = gu.data() + ids[s] * 2 * n_ff * gb;
+                const float* xr = x.data() + s / top_k * n_embd;
+                for (int f = 0; f < n_ff; ++f) {
+                    const float gate = common::cpu_detail::dot_row(gu_fmt, g + f * gb, n_embd, xr);
+                    const float up = common::cpu_detail::dot_row(gu_fmt, g + (n_ff + f) * gb, n_embd, xr);
+                    ff[static_cast<size_t>(f)] = capped ? expert_math::swiglu_softcapped(gate, up, p.gate_softcap, p.up_softcap)
+                                                        : expert_math::silu(gate) * up;
+                }
+                for (int d = 0; d < n_embd; ++d)
+                    want[static_cast<size_t>(s * n_embd + d)] =
+                        common::cpu_detail::dot_row(down_fmt, down.data() + (ids[s] * n_embd + d) * db, n_ff, ff.data());
+            }
+            for (const int threads : {1, 0}) {
+                std::vector<float> got(want.size(), 7.0f);
+                CpuExpertArgs a;
+                a.plan = &p;
+                a.x = x.data();
+                a.slot_out = got.data();
+                a.rows = rows;
+                a.ids = ids;
+                a.top_k = top_k;
+                a.n_threads = threads;
+                check(common::run_cpu_expert(a, "test").ok(), "engine run ok");
+                check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+                      (std::string(quant_format_name(gu_fmt)) + " engine output has the oracle's bits").c_str());
+            }
         }
+    }
+}
+
+// A down matrix by column gives the bits of the same one by row, with both kernels, wherever the zeros are; so do experts
+// named by their addresses.
+void test_down_by_column() {
+    const int n_embd = 160, n_ff = 416, n_expert = 3, top_k = 2, rows = 3;
+    std::vector<uint8_t> up = make_weights(QuantFormat::MXFP4, n_expert * n_ff, n_embd);
+    std::vector<uint8_t> down = make_weights(QuantFormat::MXFP4, n_expert * n_embd, n_ff);
+    for (int b = 0; b < 8; ++b) down[static_cast<size_t>(b) * 17] = static_cast<uint8_t>(b & 1);   // the two smallest scales
+    const size_t ub = up.size() / n_expert, db = down.size() / n_expert;
+    const expert_math::ByColumn at{n_embd, n_ff};
+    std::vector<uint8_t> turned(down.size()), whole(n_expert * (ub + db));
+    std::vector<const uint8_t*> blobs;
+    for (int e = 0; e < n_expert; ++e) {
+        const uint8_t* from = down.data() + e * db;
+        uint8_t* to = turned.data() + e * db;
+        for (int r = 0; r < n_embd; ++r)
+            for (int c = 0; c < n_ff; ++c) {
+                const uint8_t* blk = from + (r * (n_ff / 32) + c / 32) * 17;
+                const int code = blk[1 + c % 16] >> (c % 32 < 16 ? 0 : 4) & 15;
+                to[at.scale(r, c)] = blk[0];
+                to[at.code(r, c)] = static_cast<uint8_t>(to[at.code(r, c)] | code << at.shift(r));
+            }
+        blobs.push_back(whole.data() + e * (ub + db));
+        std::memcpy(whole.data() + e * (ub + db), up.data() + e * ub, ub);
+        std::memcpy(whole.data() + e * (ub + db) + ub, to, db);
+    }
+    std::vector<float> x(static_cast<size_t>(rows * n_embd));
+    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 9000.0f;
+    const int32_t ids[rows * top_k] = {2, 0, 1, -1, 0, 2};
+    CpuExpertPlan p;
+    p.n_embd = n_embd, p.n_ff = n_ff, p.n_expert = n_expert, p.gated = false;
+    p.gate_up_fmt = p.down_fmt = QuantFormat::MXFP4;
+    p.flags = static_cast<uint32_t>(ActivationKind::ReLU2);
+    p.relu2_cap = 16.0f;
+    std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f);
+    const auto same = [&](const char* what) {
         for (const int threads : {1, 0}) {
             std::vector<float> got(want.size(), 7.0f);
             CpuExpertArgs a;
-            a.plan = &p;
-            a.x = x.data();
-            a.slot_out = got.data();
-            a.rows = rows;
-            a.ids = ids;
-            a.top_k = top_k;
-            a.n_threads = threads;
-            check(common::run_cpu_expert(a, "test").ok(), "engine run ok");
-            check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
-                  (std::string(quant_format_name(gu_fmt)) + " engine output has the oracle's bits").c_str());
+            a.plan = &p, a.x = x.data(), a.slot_out = got.data(), a.rows = rows, a.ids = ids, a.top_k = top_k, a.n_threads = threads;
+            check(common::run_cpu_expert(a, "test").ok(), "down by column run ok");
+            if (want[0] == 7.0f) want = got;
+            check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0, what);
         }
+    };
+    p.up_weights = up.data();
+    p.down_weights = down.data();
+    same("down by row with any thread count");
+    p.down_weights = turned.data();
+    p.down_by_column = true;
+    same("down by column has the bits of down by row");
+    p.up_weights = p.down_weights = nullptr;
+    p.blobs = blobs.data();
+    same("ungated experts named by address");
+
+    std::vector<float> h(static_cast<size_t>(n_ff));
+    for (float& f : h) f = rng32() % 4 == 0 ? static_cast<float>(rng32() % 1000) / 100.0f : 0.0f;
+    const float* act = h.data();
+    std::vector<float> got(static_cast<size_t>(n_embd));
+    float* out = got.data() + 32;
+    for (int r = 32; r < n_embd; ++r) {
+        const float by_row = common::cpu_detail::dot_row(QuantFormat::MXFP4, down.data() + r * (n_ff / 32) * 17, n_ff, act);
+        got[static_cast<size_t>(r)] = common::cpu_detail::dot_by_column(turned.data(), at, r, act);
+        check(std::memcmp(&by_row, &got[static_cast<size_t>(r)], sizeof by_row) == 0, "scalar by column has the bits of by row");
     }
+#if defined(__GNUC__) && (defined(__x86_64__))
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
+        const std::vector<float> scalar = got;
+        check(common::cpu_expert_rows_by_column_avx2(turned.data(), n_embd, n_ff, &act, 1, &out, 32, n_embd - 32), "by column runs");
+        check(std::memcmp(got.data(), scalar.data(), got.size() * sizeof(float)) == 0, "the AVX2 kernel has the scalar's bits");
+    }
+#endif
+    p.down_fmt = QuantFormat::IQ4_NL;
+    CpuExpertArgs a;
+    a.plan = &p, a.x = x.data(), a.slot_out = want.data(), a.rows = rows, a.ids = ids, a.top_k = top_k;
+    check(common::run_cpu_expert(a, "test").status == Status::Refused, "only MXFP4 lies by column");
 }
 
 // slot_out holds each slot's own output: their weighted sum is `out`, and a skipped slot is left alone.
@@ -829,6 +921,50 @@ void test_slot_outputs() {
         }
     check(sum_ok, "weighted slot outputs add up to out");
     check(kept, "a skipped slot is not written");
+
+    // what the caller does beside the workers runs once, also where no slot is left to compute, and changes no output
+    const int32_t none[] = {-1, -1, -1, -1, -1, -1};
+    for (const int threads : {1, 4})
+        for (const int32_t* const which : {ids, none}) {
+            int runs = 0;
+            const std::function<void()> beside = [&runs] { ++runs; };
+            std::vector<float> got(slots.size(), 7.0f);
+            CpuExpertArgs b = a;
+            b.n_threads = threads;
+            b.ids = which;
+            b.slot_out = got.data();
+            b.beside = &beside;
+            check(common::run_cpu_expert(b, "test").ok() && runs == 1, "the caller's part runs once");
+            check(got == (which == ids ? slots : std::vector<float>(slots.size(), 7.0f)), "the caller's part changes no output");
+            const std::function<void()> throws = [] { throw 1; };
+            bool caught = false;
+            b.beside = &throws;
+            try {
+                (void) common::run_cpu_expert(b, "test");
+            } catch (int) {
+                caught = true;
+            }
+            b.beside = nullptr;
+            check(caught && common::run_cpu_expert(b, "test").ok(), "what the caller's part throws arrives, and the workers go on");
+        }
+
+    // the same experts, each wherever it lies
+    const size_t gu_bytes = gu.size() / 4, down_bytes = down.size() / 4;
+    std::vector<std::vector<uint8_t>> apart(4);
+    const uint8_t* blobs[4] = {};
+    for (size_t e = 4; e-- > 0;) {
+        apart[e].assign(gu.begin() + static_cast<std::ptrdiff_t>(e * gu_bytes), gu.begin() + static_cast<std::ptrdiff_t>((e + 1) * gu_bytes));
+        apart[e].insert(apart[e].end(), down.begin() + static_cast<std::ptrdiff_t>(e * down_bytes), down.begin() + static_cast<std::ptrdiff_t>((e + 1) * down_bytes));
+        blobs[e] = apart[e].data();
+    }
+    p.gate_up_weights = p.down_weights = nullptr;
+    p.blobs = blobs;
+    std::vector<float> scattered(slots.size(), 7.0f);
+    a.slot_out = scattered.data();
+    check(common::run_cpu_expert(a, "test").ok(), "run by address ok");
+    check(scattered == slots, "experts by address have the bits of experts in a row");
+    p.gated = false;
+    check(!common::run_cpu_expert(a, "test").ok(), "an ungated plan by address is refused");
 }
 
 }  // namespace
@@ -836,6 +972,7 @@ void test_slot_outputs() {
 int main() {
     test_avx2_rows_have_the_oracle_bits();
     test_engine_has_the_oracle_bits();
+    test_down_by_column();
     test_slot_outputs();
     test_q4_0_ungated_relu2();
     test_gated_formats();

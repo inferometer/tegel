@@ -19,11 +19,11 @@ refuses them, and all hardware/arch-specific fast paths they enable are either a
 ```sh
 # modern: CUDA 13.0 + system g++ (sm_75/80/86 profile, ampere lib compiles 80;86)
 tests/backend/arch/ampere/run_host_tests.sh modern
-# legacy: CUDA 12.9 + /home/shogo/opt/gcc-13-local (sm_60..86 profile, ampere lib compiles 80;86)
+# legacy: CUDA 12.9 ($CUDA_12_9_ROOT) + g++-13 (sm_60..86 profile, ampere lib compiles 80;86)
 tests/backend/arch/ampere/run_host_tests.sh legacy
 ```
 
-Both configure with `/usr/bin/cmake` + Ninja into `/tmp/opencode/infero-t4-<profile>-build`, build only
+Both configure with `/usr/bin/cmake` + Ninja into `$BUILD_ROOT` (a folder under `/tmp` by default), build only
 `basalt_backend_ampere`, compile the host test, and run it with `device_index = -1` (no CUDA runtime calls). The
 full `basalt` target still hits the upstream blockers documented in `docs/oldgpu/BUILD.md` (region_copy parameter
 size, sm60 kernel guards, Blackwell/TMA prefill targets); that is independent of this library. `cuobjdump` shows
@@ -150,7 +150,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` (FP32-dequantized weights, FP32 activations) and a
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` (FP32-dequantized weights, FP32 activations) and a
   scalar decoder fallback for every other `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2
   (`static_cast<uint32_t>(ActivationKind)`, 0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields;
   external per-expert scales are not applied (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).

@@ -39,7 +39,8 @@ Result launch_check(const char* what) {
 constexpr int kProductThreads = 128;
 constexpr int kProductRows = kProductThreads / row::kRowThreads;   ///< rows of a block
 constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
-constexpr int kFewRows = 512, kFewRowsPascal = 128, kLongRow = 2048;   ///< where one lane to a thread is faster
+constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
+constexpr int kFewRowsNarrowLoads = 128;                            ///< the same where a narrow load costs as much as a wide one
 constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
 constexpr int kConvTaps = 4;
 
@@ -102,11 +103,14 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 template <int V, bool Ahead>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
-    if (p.post == RowPost::SwiGlu) {
+    if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
         const int i = block * kProductThreads + tid;
         if (i >= p.rows) return;
 #pragma unroll
-        for (int k = 0; k < V; ++k) p.out[k * p.out_stride + i] = math::silu(p.x[k * p.x_stride + i]) * p.aux[k * p.aux_stride + i];
+        for (int k = 0; k < V; ++k) {
+            const float v = p.x[k * p.x_stride + i];
+            p.out[k * p.out_stride + i] = p.post == RowPost::Copy ? v : math::silu(v) * p.aux[k * p.aux_stride + i];
+        }
         return;
     }
     const float* x[V];
@@ -403,7 +407,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
     bool lanes[kRowProducts];
-    const int few_rows = device.caps().cc_major < 7 ? kFewRowsPascal : kFewRows;
+    const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
         if (p.rows <= 0 || p.x == nullptr || p.out == nullptr) return err("row_products: invalid product");
@@ -416,7 +420,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         if ((p.post == RowPost::HcMix && p.rows % 4 != 0) || (p.post == RowPost::ExpertPair && p.rows % 2 != 0))
             return err("row_products: rows do not divide");
         lanes[i] = false;
-        if (p.post == RowPost::SwiGlu) {
+        if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
             if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))

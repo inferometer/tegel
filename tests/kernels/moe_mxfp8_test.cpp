@@ -4,6 +4,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #define GGML_COMMON_DECL_CPP
 #include "basalt/ggml/ggml_common.h"
+#include "../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -443,6 +444,7 @@ void mxfp4_bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP8 product")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
 

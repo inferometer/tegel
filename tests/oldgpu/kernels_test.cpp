@@ -1,0 +1,211 @@
+// tests/oldgpu/kernels_test.cpp - the kernels the models share against host references, on every visible card.
+#include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/lowbit_geometry.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/routing.hpp"
+#include "oldgpu/row_experts.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace basalt;
+using namespace basalt::oldgpu;
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    failures += !ok;
+}
+
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n;
+    explicit Dev(size_t count) : n(count) {
+        if (cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)) != cudaSuccess) std::printf("out of device memory\n"), std::exit(1);
+    }
+    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice); }
+    Dev(const Dev&) = delete;
+    ~Dev() { cudaFree(p); }
+    std::vector<T> host() const {
+        std::vector<T> v(n);
+        cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        return v;
+    }
+};
+
+std::mt19937 rng(11);
+std::vector<float> normal(size_t n, float s = 1.0f) {
+    std::normal_distribution<float> d(0.0f, s);
+    std::vector<float> v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+}
+
+void router(int n, int k) {
+    const int rows = 6;
+    std::vector<float> l = normal(static_cast<size_t>(rows) * n, 2.0f);
+    const std::vector<float> bias = normal(static_cast<size_t>(n), 0.1f);
+    std::fill_n(l.begin() + n, n, 0.5f);   // equal logits: the bias decides
+    Dev<float> dl(l), db(bias), w(static_cast<size_t>(rows) * k);
+    Dev<int32_t> ids(static_cast<size_t>(rows) * k);
+    route(dl.p, db.p, rows, n, k, 3.16f, ids.p, w.p, nullptr);
+    const std::vector<int32_t> gi = ids.host();
+    const std::vector<float> gw = w.host();
+    bool chosen = true;
+    double worst = 0;
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int> o(static_cast<size_t>(n));
+        std::iota(o.begin(), o.end(), 0);
+        const auto s = [&](int e) { return 1.0 / (1.0 + std::exp(-static_cast<double>(l[static_cast<size_t>(r) * n + e]))); };
+        std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return s(a) + bias[a] > s(b) + bias[b]; });
+        double sum = 0;
+        for (int j = 0; j < k; ++j) chosen &= gi[static_cast<size_t>(r) * k + j] == o[j], sum += s(o[j]);
+        for (int j = 0; j < k; ++j) worst = std::max(worst, std::fabs(gw[static_cast<size_t>(r) * k + j] - 3.16 * s(o[j]) / sum));
+    }
+    check(chosen && worst < 1e-6, "router, " + std::to_string(k) + " of " + std::to_string(n) + ": choices in order, weights to " + std::to_string(worst));
+}
+
+void pairs_sum() {
+    const int rows = 5, k = 8, width = 2304;
+    const size_t values = static_cast<size_t>(rows) * k * width;
+    const std::vector<float> e = normal(values), w = normal(static_cast<size_t>(rows) * k);
+    std::vector<uint8_t> off(static_cast<size_t>(rows) * k);
+    std::vector<float> card = e, want(static_cast<size_t>(rows) * width);
+    float* host = nullptr;
+    cudaHostAlloc(reinterpret_cast<void**>(&host), values * 4, cudaHostAllocMapped);
+    std::fill(host, host + values, NAN);
+    for (size_t p = 0; p < off.size(); ++p)
+        if ((off[p] = rng() & 1)) std::copy_n(&e[p * width], width, host + p * width), std::fill_n(&card[p * width], width, NAN);
+    for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < k; ++j)
+            for (int c = 0; c < width; ++c) {
+                float& o = want[static_cast<size_t>(r) * width + c];
+                o = std::fma(w[static_cast<size_t>(r) * k + j], e[(static_cast<size_t>(r) * k + j) * width + c], o);
+            }
+    Dev<float> de(card), dw(w), out(want.size());
+    Dev<uint8_t> doff(off);
+    combine_pairs(de.p, host, doff.p, dw.p, rows, k, width, out.p, nullptr);
+    check(out.host() == want, "pairs on the card and in host memory sum to the host's bits");
+    cudaFreeHost(host);
+}
+
+using backend::QuantFormat;
+constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  QuantFormat::Q5_K,   QuantFormat::Q6_K,
+                                  QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
+                                  QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0,
+                                  QuantFormat::Q2_K,    QuantFormat::Q3_K,   QuantFormat::Q4_0,   QuantFormat::Q4_1,
+                                  QuantFormat::Q5_0,    QuantFormat::Q5_1};
+
+/// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
+void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
+    const int bytes = backend::lowbit::block_bytes(f);
+    const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K || f == QuantFormat::Q2_K || f == QuantFormat::Q4_1 || f == QuantFormat::Q5_1;
+    const int at = f == QuantFormat::Q6_K ? 208 : f == QuantFormat::Q3_K ? 108 : f == QuantFormat::Q2_K ? 80 : 0;
+    for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
+        for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
+        for (int i = 0; i <= (two ? 1 : 0); ++i) {
+            const auto scale = static_cast<uint16_t>(0x2000 + rng() % 0x400);
+            std::memcpy(to + at + 2 * i, &scale, 2);
+        }
+    }
+}
+
+/// Experts of two types, a card's against the CPU's.
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act) {
+    const auto cols = [](QuantFormat f, int narrow, int wide) { return backend::lowbit::block_elems(f) <= 64 ? narrow : wide; };
+    ExpertShape s;
+    s.n_in = cols(up, 576, 768), s.n_ff = cols(down, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
+    const auto matrix = [](QuantFormat f, int rows, int n) { return static_cast<size_t>(rows) * (n / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f); };
+    ExpertLayer l;
+    l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
+    const size_t one = matrix(up, s.n_ff, s.n_in);
+    l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + matrix(down, s.n_in, s.n_ff);
+    l.tail = prefill::mmq::read_past_bytes(l.down_type, s.n_ff);
+    s.layers = {l};
+    const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
+    std::vector<uint8_t> w(stride * 3);
+    for (int e = 0; e < 3; ++e) random_rows(up, &w[e * stride], s.n_ff * (gated ? 2 : 1), s.n_in), random_rows(down, &w[e * stride + l.down_at], s.n_in, s.n_ff);
+    const int rows = 11, pairs = rows * s.n_used;   // runs of every length
+    std::vector<int32_t> ids(pairs);
+    std::vector<std::vector<int32_t>> of(3);
+    for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * s.n_in, 1.5f);
+    std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
+    const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
+
+    const RowExperts model(s, act, "test");
+    std::string err;
+    ExpertModel::Host h;
+    const uint8_t* const blobs[] = {w.data(), w.data() + stride, w.data() + 2 * stride};
+    h.blobs = blobs, h.ids = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = rows;
+    const bool ran = model.on_cpu(h, err);
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(x), out(host.size());
+    const bool rounds = model.rounds();
+    const auto product = model.make(pairs, 2 * pairs, rounds, err);
+    if (!ran || !product) return check(false, name + ": " + err);
+    std::vector<ExpertProduct::Work> work;
+    for (int e = 0; e < 3; ++e) work.push_back({dw.p + e * stride, &of[e]});
+    ExpertProduct::Launch run;
+    run.work = &work, run.x = dx.p, run.out = out.p;
+    product->begin();
+    const bool same = product->exact(nullptr, run, err) && std::memcmp(out.host().data(), host.data(), host.size() * 4) == 0;
+    double size = 0, off = 0;
+    for (const float v : host) size += static_cast<double>(v) * v;
+    std::string rounded = "no integer products";
+    if (rounds && product->rounded(nullptr, run, err)) {
+        const std::vector<float> got = out.host();
+        for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i]) - host[i], 2);
+        rounded = "integer products' error " + std::to_string(std::sqrt(off / size));
+    }
+    check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
+}
+
+/// What has no product is refused when the tier opens, not in a run.
+void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n_ff, bool gated, ExpertActivation act) {
+    ExpertShape s;
+    s.n_in = n_in, s.n_ff = n_ff, s.n_expert = 1, s.n_used = 1, s.gated = gated;
+    ExpertLayer l;
+    l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
+    const auto rows = [](QuantFormat f, int n, int cols) { return static_cast<size_t>(n * backend::common::cpu_detail::format_row_bytes(f, cols)); };
+    const size_t one = rows(up, n_ff, n_in);
+    l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
+    s.layers = {l};
+    std::string err;
+    const bool made = RowExperts(s, act, "test").make(1, 1, false, err) != nullptr;
+    check(!made && !err.empty(), std::string(what) + " refused: " + err);
+}
+
+}  // namespace
+
+int main() {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
+    for (int d = 0; d < cards; ++d) {
+        cudaDeviceProp p;
+        cudaGetDeviceProperties(&p, d);
+        cudaSetDevice(d);
+        std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
+        router(512, 10), router(128, 6);
+        pairs_sum();
+        for (const QuantFormat f : kTypes) experts(f, f, true, {}), experts(f, QuantFormat::Q8_0, false, {});
+        experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
+        experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f}), experts(QuantFormat::Q4_K, QuantFormat::Q4_K, false, {0.0f, 16.0f});
+        refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});
+        refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
+        refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
+    }
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures != 0;
+}

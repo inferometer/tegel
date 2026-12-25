@@ -37,11 +37,11 @@ Absent on sm_75 (never used or advertised by this backend):
 ```sh
 # modern: CUDA 13.0 + system g++ (sm_75/80/86 profile; turing lib compiles 75-real only)
 tests/backend/arch/turing/run_host_tests.sh modern
-# legacy: CUDA 12.9 + /home/shogo/opt/gcc-13-local (sm_60..86 profile; turing lib compiles 75-real only)
+# legacy: CUDA 12.9 ($CUDA_12_9_ROOT) + g++-13 (sm_60..86 profile; turing lib compiles 75-real only)
 tests/backend/arch/turing/run_host_tests.sh legacy
 ```
 
-Both configure with `/usr/bin/cmake` + Ninja into `/tmp/opencode/infero-t6-<profile>-build`, build
+Both configure with `/usr/bin/cmake` + Ninja into `$BUILD_ROOT` (a folder under `/tmp` by default), build
 `basalt_backend_turing` (and `basalt_backend_ampere` for the mixed sm86+sm75 planning tests), run
 `tools/backend/check_arch_coverage.py --arches 75 --forbid 60,61,70,72,80,86,89,...`, compile the host test and run
 it with `device_index = -1` (no CUDA runtime calls). `cuobjdump --list-elf` shows only `sm_75` cubins in both
@@ -60,7 +60,7 @@ instructions (no `LDGSTS`/TMA/cluster/REDUX). No GPU parity has been run yet (th
 | `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels + scalar fallback for all `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
+| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 kernels + scalar fallback for all `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls; `prepare` refuses a populated prompt plan |
 | `verify` | false | model-specific verify/window extension (T5) not implemented; attention `tree_mask` refuses; `prepare` refuses a verify plan |
 | `drafter` | false | MTP/DFlash2/DSpark extension (T5/T6 ext) not implemented; `prepare` refuses a drafter plan |
@@ -163,7 +163,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` and a scalar decoder fallback for every other
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` and a scalar decoder fallback for every other
   `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2 (`static_cast<uint32_t>(ActivationKind)`,
   0 = SwiGLU default; GELU/GELUApprox/ReLU2/SiLU/Identity supported, values > 5 refused); external per-expert scales
   are not applied (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).

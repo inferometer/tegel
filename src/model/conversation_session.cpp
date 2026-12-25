@@ -2,7 +2,6 @@
 #include "model/conversation_session.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
-#include "model/host_sampler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,9 +23,14 @@ public:
     Session(Conversation& c, std::string kv) : c_(c), kv_(std::move(kv)) {}
 
     Result prefill_chunk(const PrefillRequest& r) override {
+        const Result read = read_chunk(r);
+        aside_at_ = -1;   // whichever way the read ended, its copy is not a checkpoint of the next one
+        return read;
+    }
+
+    Result read_chunk(const PrefillRequest& r) {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
-        aside_at_ = -1;
         const auto hand_aside = [&] {   // the state set aside goes to its checkpoint
             if (aside_at_ < 0) return true;
             const bool taken = r.kept(aside_at_);
@@ -35,9 +39,10 @@ public:
         };
         static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
         auto keep = r.keep.begin();
+        c_.reading(r.n_tokens);
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
-            const int n = std::min(c_.feed_rows(), r.n_tokens - at);
+            const int n = c_.next_rows(r.n_tokens - at);
             const int64_t end = r.pos + at + n;
             // one copy at a time: a position reached while the last one leaves waits for the next chunk
             const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0;
@@ -240,7 +245,12 @@ public:
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
     std::vector<CardExperts> experts_by_card() const override { return c_.card_experts(); }
     std::vector<CardKv> kv_by_card() const override { return c_.card_kv(); }
-    std::string info_words() const override { return "kv=" + kv_; }
+    std::string info_words() const override {
+        const WeightPlaces w = c_.weight_places();
+        return "kv=" + kv_ + " chunk=" + std::to_string(c_.feed_rows()) + " experts_vram_bytes=" + std::to_string(w.experts_vram) +
+               " experts_ram_bytes=" + std::to_string(w.experts_ram) + " experts_file_bytes=" + std::to_string(w.experts_file) +
+               " trunk_host_bytes=" + std::to_string(w.trunk_host);
+    }
 
 private:
     static kernels::SamplerParams greedy() {
@@ -315,13 +325,11 @@ private:
         d.history_len = history_len_;
         kernels::SamplerParams p = params_;
         p.counter += static_cast<uint64_t>(row);
-        if (p.greedy && bias == nullptr && allow_mask == nullptr && (d.history == nullptr || p.penalty_last_n <= 0)) {
-            if (!c_.likeliest(row, token)) return {Status::Error, c_.error()};
-            if (token >= 0) return {};
-        }
+        std::string err;
+        if (!draw_short(c_, row, p, d, token, err)) return {Status::Error, err};
+        if (token >= 0) return {};
         const std::vector<float>* l = row_logits(row);
         if (l == nullptr) return {Status::Error, c_.error()};
-        std::string err;
         if (!sample_host(l->data(), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
         return {};
     }
@@ -340,6 +348,19 @@ private:
 };
 
 }  // namespace
+
+bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err) {
+    token = -1;
+    const int n = short_list_len(p, d, static_cast<int>(c.vocab()));
+    if (n == 0) return true;
+    ShortList list;
+    const bool best = p.greedy && (d.history == nullptr || p.penalty_last_n <= 0);
+    if (!(best ? c.likeliest(row, token) : c.shortlist(row, n, list))) {
+        err = c.error();
+        return false;
+    }
+    return list.ids.empty() || sample_short(list, p, d, token, err);
+}
 
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv) {
     return std::make_unique<Session>(c, std::move(kv));

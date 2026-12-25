@@ -462,12 +462,14 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         if (check_every > 0) {
             std::sort(checks.begin(), checks.end(), [](const ConvCheckpoint& a, const ConvCheckpoint& b) { return a.ids.size() < b.ids.size(); });
             std::vector<int64_t> lengths;
+            std::vector<uint64_t> stamps;
             size_t anchor = checks.size();
             for (size_t i = 0; i < checks.size(); ++i) {
                 lengths.push_back((int64_t) checks[i].ids.size());
+                stamps.push_back(checks[i].used);
                 if (checks[i].anchor) anchor = i;
             }
-            victim = basalt::program::conv_cache::spaced_victim(lengths, anchor);
+            victim = basalt::program::conv_cache::spaced_victim(lengths, stamps, anchor);
         } else {
             std::vector<uint64_t> stamps;
             stamps.reserve(checks.size());
@@ -730,7 +732,7 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
-        const size_t written = spill_to_disk(true, SIZE_MAX);
+        const size_t written = spill_to_disk(true, SIZE_MAX).written;
         const auto st = disk.stats();
         basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "

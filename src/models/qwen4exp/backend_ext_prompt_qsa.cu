@@ -574,8 +574,8 @@ __global__ void __launch_bounds__(256) qsa_union_fp32_kernel(Args a) {
 
 }  // namespace
 
-bool prompt_qsa_ready(const QsaShape& s, int64_t rows) {
-    return rows > kFewRows && s.head_dim == kDim && s.n_head % s.n_head_kv == 0;
+bool prompt_qsa_covers(const QsaShape& s) {
+    return s.head_dim == kDim && s.n_head % s.n_head_kv == 0;
 }
 
 uint64_t prompt_qsa_scratch_bytes(int64_t rows, int64_t cap) {
@@ -591,7 +591,7 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     if (e == cudaSuccess) e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
     if (e == cudaSuccess) e = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
     if (e != cudaSuccess) return backend::error(std::string("qwen4exp extension: qsa_prompt_attn: ") + cudaGetErrorString(e));
-    const bool tensor_cores = major * 10 + minor >= 75;
+    const bool tensor_cores = major * 10 + minor >= kTensorCoreCc && !plan.fp32;
     const Args a{args.q, args.q_full, args.ids, args.steps, args.pools.k_pool, args.pools.v_pool, args.pools.k_q, args.pools.v_q,
                  args.pools.k_scale, args.pools.v_scale, args.pools.page_table, static_cast<uint8_t*>(args.scratch.data), args.attn,
                  args.attn_gated, union_bytes(args.cap), static_cast<int>(args.rows), static_cast<int>(s.n_head),

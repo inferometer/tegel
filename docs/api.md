@@ -13,8 +13,11 @@ check that both pages still render.
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
-- `/benchinfo`, outside that document, gives a benchmark client the server's version, model size, context and whether it
-  drafts, in Inferometer's format.
+- `/benchinfo`, outside that document, describes the server to a benchmark client in Inferometer's format, version 1.1: the
+  engine's version, the model with its quantization, its source file and the size of each part (experts, the other weights, n-gram
+  table, drafter, vision), the machine's cards and which of them run it, the settings in effect, what the API can do and how
+  the prompt cache behaves. The old-GPU runtimes also say how much of each part is in VRAM, in RAM or read from the file. A part
+  held in two places counts in both. Paths are never included.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.
@@ -26,6 +29,10 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- `tool_choice: "none"` keeps the tool declarations in the prompt, so the conversation's prefix stays reusable, and asks
+  the model at the end of the history to answer without them.
+- A call the model writes when the request declares no tools, or with `tool_choice: "none"`, comes back as text in the
+  answer or the thinking, not as `tool_calls`.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
@@ -35,6 +42,9 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
+  kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
+  wins and becomes the pin; a request with no session identity uses the current date each render.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.

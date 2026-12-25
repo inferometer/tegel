@@ -791,28 +791,38 @@ Result routed_sum_op(backend::Device&, const RoutedSumArgs& args) {
     return launch_check("routed_sum");
 }
 
-__global__ void routed_add_kernel(RoutedAddArgs a, int64_t total) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+/// Four neighbouring values a thread, so the row's tables are read once for all four.
+__global__ void routed_add_kernel(RoutedAddArgs a, int32_t total) {
+    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= total) return;
-    const int64_t j = i / a.n_embd, d = i - j * a.n_embd;
-    float* acc = a.acc + static_cast<int64_t>(a.rows[j]) * a.n_embd + d;
-    float sum = *acc;
-    for (int32_t k = a.bounds[j]; k < a.bounds[j + 1]; ++k)
-        sum = fmaf(a.weights[k], a.v[static_cast<int64_t>(a.items[k]) * a.n_embd + d], sum);
+    const int32_t width = a.n_embd / 4, j = i / width, d = i - j * width;
+    float4* acc = reinterpret_cast<float4*>(a.acc) + static_cast<int64_t>(a.rows[j]) * width + d;
+    const float4* const v = reinterpret_cast<const float4*>(a.v) + d;
+    float4 sum = *acc;
+    const int32_t end = a.bounds[j + 1];
+    for (int32_t k = a.bounds[j]; k < end; ++k) {
+        const float w = a.weights[k];
+        const float4 x = v[static_cast<int64_t>(a.items[k]) * width];
+        sum.x = fmaf(w, x.x, sum.x);
+        sum.y = fmaf(w, x.y, sum.y);
+        sum.z = fmaf(w, x.z, sum.z);
+        sum.w = fmaf(w, x.w, sum.w);
+    }
     *acc = sum;
 }
 
 Result routed_add_op(backend::Device&, const RoutedAddArgs& args) {
     if (args.n_rows == 0) return {};
-    if (args.n_rows < 0 || args.n_embd <= 0) return err("routed_add: invalid geometry");
+    if (args.n_rows < 0 || args.n_embd <= 0 || args.n_embd % 4 != 0) return err("routed_add: invalid geometry");
     if (args.v == nullptr || args.rows == nullptr || args.bounds == nullptr || args.items == nullptr || args.weights == nullptr ||
         args.acc == nullptr)
         return err("routed_add: null argument");
     unsigned blocks = 0;
     Result e;
-    const int64_t total = static_cast<int64_t>(args.n_rows) * args.n_embd;
+    const int64_t total = static_cast<int64_t>(args.n_rows) * (args.n_embd / 4);
+    if (total > INT32_MAX) return err("routed_add: too many rows");
     if (!grid_blocks(total, kThreads, blocks, e, "routed_add")) return e;
-    routed_add_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args, total);
+    routed_add_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args, static_cast<int32_t>(total));
     return launch_check("routed_add");
 }
 

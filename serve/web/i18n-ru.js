@@ -251,6 +251,8 @@ window.BASALT_LOCALES.ru = {
   "chat.copyCode": "Копировать код",
   "chat.stopped": "Остановлено",
   "chat.failed": "Запрос не удался: {error}",
+  "chat.statIn": "{n} вх.",
+  "chat.statOut": "{n} вых.",
   "chat.statTokens": "{n} ток.",
   "chat.statRate": "{n} ток/с",
   "chat.statTtft": "TTFT {n} мс",

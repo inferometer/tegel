@@ -236,7 +236,7 @@ Geometry a3b_geometry() {
     return g;
 }
 
-// Byte sizes of the real local pack /mnt/models/tegel-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt.
+// Byte sizes of the real pack Qwen4-35B-A3B-UD-IQ4_XS.basalt.
 PackSurvey local_a3b_pack() {
     PackSurvey p;
     p.geo = a3b_geometry();

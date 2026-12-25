@@ -94,6 +94,20 @@ int main() {
         check(s.due(4250.0) == QuietSave::kWait - 250.0, "a line that is no request does not start the wait again", f(s.due(4250.0)));
         s.request();
         check(s.due(9999.0) < 0.0, "no save while a request runs", f(s.due(9999.0)));
+        s.quiet(10000.0);
+        s.refused(10300.0);   // no RAM or no room on the disk just then
+        check(s.due(10300.0) == 2 * QuietSave::kWait, "a refused save stays due, after a pause", f(s.due(10300.0)));
+        s.refused(10900.0);
+        check(s.due(10900.0) == 4 * QuietSave::kWait, "and the pauses grow", f(s.due(10900.0)));
+        s.stopped(11000.0);
+        check(s.due(11000.0) == 4 * QuietSave::kWait, "one that a line ended waits no longer than before", f(s.due(11000.0)));
+        for (int i = 0; i < 40; ++i) s.refused(20000.0);
+        check(s.due(20000.0) == QuietSave::kMost, "an hour at most", f(s.due(20000.0)));
+        s.saved();
+        check(s.due(99999.0) < 0.0, "a save ends it", f(s.due(99999.0)));
+        s.request();
+        s.quiet(100000.0);
+        check(s.due(100000.0) == QuietSave::kWait, "a request starts over", f(s.due(100000.0)));
     }
 
     std::printf("%s\n", failures ? "FAILED" : "ok");

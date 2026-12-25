@@ -1,0 +1,245 @@
+// src/oldgpu/row_experts.cpp - see row_experts.hpp.
+#include "oldgpu/row_experts.hpp"
+
+#include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/cpu_expert_run.hpp"
+#include "backend/common/lowbit_geometry.hpp"
+#include "backend/common/weight_memory.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+
+#include <algorithm>
+#include <set>
+
+namespace basalt::oldgpu {
+namespace mmq = prefill::mmq;
+namespace mx = backend::mx;
+
+namespace {
+
+constexpr int kMxfp4 = static_cast<int>(backend::QuantFormat::MXFP4);
+
+/// Floats between the products for each pair.
+size_t hidden_width(const ExpertShape& s, bool rounded) { return static_cast<size_t>(s.n_ff) * (s.gated && rounded ? 3 : 1); }
+
+/// Whether a layer's long chunks take the integer products. Its types and sizes alone decide, so every card does the same.
+bool layer_rounds(const ExpertShape& s, const ExpertLayer& l, const ExpertActivation& a) {
+    const int64_t up_rows = static_cast<int64_t>(s.n_ff) * (s.gated ? 2 : 1);
+    const float cap = a.up_softcap * (s.gated ? a.gate_softcap : a.up_softcap);   // of a value between the products, 0: none
+    // the last up row reads on into the down rows, which only their own type can take
+    return mmq::fits(l.up_type, up_rows) && mmq::fits(l.down_type, s.n_in) &&
+           (mmq::read_past_bytes(l.up_type, s.n_in) == 0 || l.up_type == l.down_type) && mmq::read_past_bytes(l.down_type, s.n_ff) <= l.tail &&
+           (!mmq::keeps_sums(l.down_type) || (cap > 0.0f && 32.0f * cap <= 65504.0f));
+}
+
+class Products final : public ExpertProduct {
+public:
+    Products(const ExpertShape& s, ExpertActivation act) : s_(s), act_(act) {}
+    ~Products() override {
+        auto& mem = backend::WeightMemory::instance();
+        for (void* p : {static_cast<void*>(items_d_), static_cast<void*>(hidden_), rounded_, static_cast<void*>(same_)})
+            if (p != nullptr) mem.free(p);
+        cudaFreeHost(items_h_);
+        cudaFreeHost(tables_);
+    }
+
+    bool open(int most, int total, bool rounded, std::string& err) {
+        auto& mem = backend::WeightMemory::instance();
+        most_ = static_cast<size_t>(most);
+        const size_t n = static_cast<size_t>(total) * sizeof(mx::Item);
+        cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n, cudaHostAllocDefault);
+        if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&items_d_), n);
+        if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&hidden_), most_ * hidden_width(s_, rounded) * 4);
+        if (e == cudaSuccess && rounded) {
+            // a launch's tables: two pointers and a bound an expert and one more bound, two rows a pair
+            const size_t bytes = static_cast<size_t>(total) * 8 + static_cast<size_t>(s_.n_expert) * (20 + 4 + 8);
+            e = mem.alloc(&rounded_, mmq::q8_bytes(most, std::max(s_.n_in, s_.n_ff)));
+            if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&same_), most_ * 4);
+            if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_), bytes, cudaHostAllocMapped);
+        }
+        if (e != cudaSuccess) return err = std::string("the experts' buffers: ") + cudaGetErrorString(e), false;
+        if (!rounded) return true;
+        mmq::iota(same_, most, nullptr);
+        std::set<int> up, down;
+        for (const ExpertLayer& l : s_.layers) {
+            rounds_.push_back(layer_rounds(s_, l, act_));
+            if (rounds_.back()) up.insert(l.up_type), down.insert(l.down_type);
+        }
+        for (const int t : up) mmq::load(t, up_rows(), true);
+        for (const int t : down) mmq::load(t, s_.n_in, true);
+        products_ = std::make_unique<mmq::Context>();
+        return true;
+    }
+
+    void begin() override { n_items_ = 0, used_ = 0; }
+
+    bool exact(cudaStream_t s, const Launch& l, std::string& err) override {
+        const ExpertLayer& at = s_.layers[static_cast<size_t>(l.layer)];
+        const bool fp4 = mxfp4(s_, at, act_);
+        const std::vector<Work>& work = *l.work;
+        std::vector<size_t> done(work.size(), 0);
+        std::vector<int32_t> base(work.size(), 0);   // the expert's first pair among the work's
+        for (size_t i = 1; i < work.size(); ++i) base[i] = base[i - 1] + static_cast<int32_t>(work[i - 1].pairs->size());
+        const int first = n_items_;
+        mx::Runs runs;
+        for (const int len : {8, 4, 2, 1}) {
+            int n = 0;
+            for (size_t i = 0; i < work.size() && (len < 8 || fp4); ++i) {
+                const std::vector<int32_t>& p = *work[i].pairs;
+                for (; p.size() - done[i] >= static_cast<size_t>(len); done[i] += static_cast<size_t>(len), ++n)
+                    for (size_t j = done[i]; j < done[i] + static_cast<size_t>(len); ++j)
+                        items_h_[n_items_++] = {work[i].blob, p[j] / s_.n_used, l.packed ? base[i] + static_cast<int32_t>(j) : p[j]};
+            }
+            (len == 8 ? runs.n8 : len == 4 ? runs.n4 : len == 2 ? runs.n2 : runs.n1) = n;
+        }
+        const cudaError_t e = cudaMemcpyAsync(items_d_ + first, items_h_ + first, static_cast<size_t>(n_items_ - first) * sizeof(mx::Item), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
+        if (fp4) return mx::mxfp4_experts(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, l.out, err);
+        return row_experts(s, s_, at, act_, items_d_ + first, runs, l.x, hidden_, l.out, err);
+    }
+
+    bool rounded(cudaStream_t s, const Launch& l, std::string& err) override {
+        if (!rounds_[static_cast<size_t>(l.layer)]) return exact(s, l, err);
+        const std::vector<Work>& work = *l.work;
+        if (work.empty()) return true;
+        const size_t n = work.size();
+        size_t pairs = 0, longest = 0;
+        for (const Work& w : work) pairs += w.pairs->size(), longest = std::max(longest, w.pairs->size());
+        used_ = (used_ + 7) / 8 * 8;
+        auto** up = reinterpret_cast<const void**>(tables_ + used_);
+        used_ += n * 16 + (n + 1) * 4 + pairs * 8;
+        const void** down = up + n;
+        auto* bounds = reinterpret_cast<int32_t*>(down + n);
+        int32_t *from = bounds + n + 1, *to = from + pairs;
+        const ExpertLayer& at = s_.layers[static_cast<size_t>(l.layer)];
+        int32_t i = 0;
+        for (size_t e = 0; e < n; ++e) {
+            up[e] = work[e].blob + (s_.gated ? 0 : at.up_at);
+            down[e] = work[e].blob + at.down_at;
+            bounds[e] = i;
+            for (const int32_t p : *work[e].pairs) from[i] = p / s_.n_used, to[i] = l.packed ? i : p, ++i;
+        }
+        bounds[n] = i;
+
+        mmq::Product m;
+        m.type = at.up_type;
+        m.n = static_cast<int>(n);
+        m.xq = rounded_;
+        m.bounds = bounds;
+        m.total_rows = static_cast<int64_t>(pairs), m.max_rows = static_cast<int64_t>(longest);
+        mmq::quantize(l.x, from, rounded_, at.up_type, s_.n_in, s_.n_in, m.total_rows, s);
+        m.w_rows = up_rows(), m.w_cols = s_.n_in, m.expert_bytes = at.down_at - (s_.gated ? 0 : at.up_at);
+        m.w_ptrs = up;
+        float* product = hidden_ + (s_.gated ? most_ * static_cast<size_t>(s_.n_ff) : 0);
+        m.ids = same_, m.dst = product, m.ld_dst = up_rows();
+        products_->run(m, s);
+        if (s_.gated) {
+            mmq::SwigluForm f;
+            f.gate_softcap = act_.gate_softcap, f.up_softcap = act_.up_softcap;
+            mmq::swiglu(product, hidden_, m.total_rows, s_.n_ff, false, s, nullptr, nullptr, 0, f);
+        } else if (!relu2_values(s, hidden_, m.total_rows * s_.n_ff, act_.up_softcap, err)) {
+            return false;
+        }
+        mmq::quantize(hidden_, nullptr, rounded_, at.down_type, s_.n_ff, s_.n_ff, m.total_rows, s);
+        m.type = at.down_type;
+        m.w_rows = s_.n_in, m.w_cols = s_.n_ff, m.expert_bytes = at.bytes - at.down_at;
+        m.w_ptrs = down;
+        m.ids = to, m.dst = l.out, m.ld_dst = s_.n_in;
+        products_->run(m, s);
+        return true;
+    }
+
+    /// MXFP4 rows with a capped activation have a product of their own.
+    static bool mxfp4(const ExpertShape& s, const ExpertLayer& l, const ExpertActivation& a) {
+        return !s.gated && a.up_softcap > 0.0f && l.up_type == kMxfp4 && l.down_type == kMxfp4;
+    }
+
+private:
+    int64_t up_rows() const { return s_.gated ? 2 * static_cast<int64_t>(s_.n_ff) : s_.n_ff; }
+
+    const ExpertShape& s_;
+    ExpertActivation act_;
+    size_t most_ = 0;
+    mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
+    int n_items_ = 0;
+    float* hidden_ = nullptr;     ///< the down product's input; behind it a gated rounded launch's gate and up products
+    std::vector<bool> rounds_;    ///< by layer
+    std::unique_ptr<mmq::Context> products_;
+    void* rounded_ = nullptr;
+    int32_t* same_ = nullptr;     ///< i at i
+    uint8_t* tables_ = nullptr;   ///< page-locked; the card reads them in place: a copy would wait behind the experts on their way up
+    size_t used_ = 0;
+};
+
+}  // namespace
+
+bool RowExperts::rounds() const {
+    int device = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
+        return false;
+    if (!mmq::built() || 10 * major + minor < mmq::kLeastCc) return false;
+    return std::any_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return layer_rounds(shape_, l, act_); });
+}
+
+uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
+    const uint64_t n = static_cast<uint64_t>(most);
+    return static_cast<uint64_t>(total) * sizeof(mx::Item) + n * hidden_width(shape_, rounded) * 4 +
+           (rounded ? mmq::q8_bytes(most, std::max(shape_.n_in, shape_.n_ff)) + n * 4 : 0);
+}
+
+std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounded, std::string& err) const {
+    const float g = act_.gate_softcap, u = act_.up_softcap;
+    if (shape_.gated ? (g > 0.0f) != (u > 0.0f) : g != 0.0f) return err = std::string(who_) + ": a gated expert has both soft caps or none, another none on a gate", nullptr;
+    const auto reads = [](int type, int cols) {
+        const int elems = row_format(type) ? backend::lowbit::block_elems(backend::quant_format_from_type(static_cast<uint16_t>(type))) : 0;
+        return elems > 0 && cols % std::max(elems, 32) == 0;
+    };
+    for (const ExpertLayer& l : shape_.layers) {
+        if (!Products::mxfp4(shape_, l, act_) && (!reads(l.up_type, shape_.n_in) || !reads(l.down_type, shape_.n_ff)))
+            return err = std::string(who_) + ": experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " in this size have no product on this card", nullptr;
+        const size_t one = static_cast<size_t>(shape_.n_ff * backend::common::cpu_detail::format_row_bytes(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in));
+        if (l.up_at != (shape_.gated ? one : 0) || l.down_at != l.up_at + one) return err = std::string(who_) + ": an expert's matrices do not follow one another", nullptr;
+        if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;
+    }
+    auto p = std::make_unique<Products>(shape_, act_);
+    return p->open(most, total, rounded, err) ? std::move(p) : nullptr;
+}
+
+bool RowExperts::on_cpu(const Host& h, std::string& err) const {
+    constexpr int kRows = 256;
+    const ExpertLayer& l = shape_.layers[static_cast<size_t>(h.layer)];
+    const size_t k = static_cast<size_t>(shape_.n_used);
+    thread_local std::vector<float> ones;
+    ones.resize(kRows * k, 1.0f);
+    backend::CpuExpertPlan p;
+    p.n_embd = shape_.n_in, p.n_ff = shape_.n_ff, p.n_expert = shape_.n_expert;
+    p.gate_up_fmt = backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), p.down_fmt = backend::quant_format_from_type(static_cast<uint16_t>(l.down_type));
+    p.blobs = h.blobs;
+    p.scale_tail = p.gate_up_fmt == backend::QuantFormat::NVFP4 && p.down_fmt == backend::QuantFormat::NVFP4;
+    p.gated = shape_.gated;
+    if (shape_.gated) {
+        p.gate_softcap = act_.gate_softcap, p.up_softcap = act_.up_softcap;
+    } else {
+        p.relu2_cap = act_.up_softcap;
+    }
+    p.flags = static_cast<uint32_t>(shape_.gated ? backend::ActivationKind::SwiGLU : backend::ActivationKind::ReLU2);
+    for (int r = 0; r < h.rows; r += kRows) {
+        const size_t at = static_cast<size_t>(r) * k;
+        backend::CpuExpertArgs a;
+        a.plan = &p;
+        a.rows = std::min(kRows, h.rows - r);
+        a.ids = h.ids + at;
+        if (std::all_of(a.ids, a.ids + static_cast<size_t>(a.rows) * k, [](int32_t i) { return i < 0; })) continue;
+        a.x = h.x + static_cast<size_t>(r) * static_cast<size_t>(shape_.n_in);
+        a.slot_out = h.out + at * static_cast<size_t>(shape_.n_in);
+        a.weights = ones.data();
+        a.top_k = shape_.n_used;
+        if (const backend::Result res = backend::common::run_cpu_expert(a, who_); !res.ok()) {
+            err = "the CPU's experts: " + res.message;
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace basalt::oldgpu

@@ -230,7 +230,9 @@ void test_env_and_sampler_rules() {
     sp.row_offsets = offs;
     check(!sample_params_supported(sp, &why), "row_offsets unsupported");
     sp = kernels::SamplerParams{};
-    sp.draw_drafts = true;
+    sp.draw_drafts = true;   // every request without a seed
+    check(sample_params_supported(sp, &why), "a request that allows drawn drafts and has none supported");
+    sp.n_drawn = 1;
     check(!sample_params_supported(sp, &why), "draft sampling unsupported");
 }
 

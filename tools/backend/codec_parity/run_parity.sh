@@ -4,9 +4,8 @@
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-cxx="${CXX:-/home/shogo/opt/gcc-13-local/bin/g++-13}"
-if [ ! -x "${cxx}" ]; then cxx="$(command -v g++ || command -v /usr/bin/g++)"; fi
-build_dir="${CODEC_TEST_BUILD_DIR:-/tmp/opencode/tegel-codec-parity}"
+cxx="${CXX:-g++}"
+build_dir="${CODEC_TEST_BUILD_DIR:-${TMPDIR:-/tmp}/tegel-codec-parity}"
 mkdir -p "${build_dir}"
 
 flags=(-std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror -I "${repo_dir}/include" -I "${repo_dir}/src" -I "${repo_dir}/tests/backend")

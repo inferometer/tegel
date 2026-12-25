@@ -34,7 +34,8 @@ Protocol (one line each):
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
-    (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
+    (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
+    no active slot can run beside a disk write (the scheduler waits for room, not hung); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
     `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`);
@@ -235,7 +236,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         else:
             self.__dict__["_net_read"] = value
 
-    # The prompt read of the request in progress on this thread (`progress` is the last line of any request):
+    # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
         return dict(getattr(self._tl, "state", None) or {})
@@ -283,6 +284,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _reset_read(self) -> None:
         self._tl.state = None
+
+    def _start_read(self) -> None:
+        """Reset shared progress only once this request owns the prompt read."""
+        self._end_read()
+        self._reset_read()
+
+    def _end_read(self) -> None:
+        """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self.progress = None
+        self.prefill_tok_s_mean = None
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):

@@ -1,8 +1,8 @@
 # Volta backend (`cuda-volta`, sm_70 / sm_72)
 
 Fork-owned Tegel backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
-coverage + generic correctness fallbacks. There is no local Volta hardware on the kengamine box; this backend is
-verified by source compile, host tests and `cuobjdump` coverage only (no GPU execution). Ampere/Turing/Pascal have
+coverage + generic correctness fallbacks. **It has never run on a Volta card**: it is verified by source compile, host
+tests and `cuobjdump` coverage only. Ampere/Turing/Pascal have
 their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported targets (D1/D3) and refused by
 `supports_device` (sm_71 is also refused).
 
@@ -19,11 +19,11 @@ their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported t
 ## Build / test (CPU only, no GPU execution)
 
 ```sh
-# legacy: CUDA 12.9 + /home/shogo/opt/gcc-13-local (sm_60..86 profile; volta lib compiles 70;72)
+# legacy: CUDA 12.9 ($CUDA_12_9_ROOT) + g++-13 (sm_60..86 profile; volta lib compiles 70;72)
 tests/backend/arch/volta/run_host_tests.sh legacy
 ```
 
-The script configures with `/usr/bin/cmake` + Ninja into `/tmp/opencode/infero-t7-legacy-build`, builds the backend
+The script configures with `/usr/bin/cmake` + Ninja into `$BUILD_ROOT` (a folder under `/tmp` by default), builds the backend
 libraries listed in the generated `builtin_backends.inc` (pascal, volta, ampere), compiles the host test and runs it
 with `device_index = -1` (no CUDA runtime calls). `cuobjdump --list-elf libbasalt_backend_volta.a` shows `sm_70` and
 `sm_72` cubins only (each `.cu` object carries both); `tools/backend/check_arch_coverage.py --arches 70,72` passes for
@@ -65,7 +65,7 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 | `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
+| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls |
 | `verify` | false | model-specific verify/window extension not implemented; attention `tree_mask` refuses |
 | `drafter` | false | MTP/DFlash2/DSpark extension not implemented |
@@ -164,7 +164,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` and a scalar decoder fallback for every other
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` and a scalar decoder fallback for every other
   `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2 (`static_cast<uint32_t>(ActivationKind)`,
   0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields; external per-expert scales are not applied
   (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).

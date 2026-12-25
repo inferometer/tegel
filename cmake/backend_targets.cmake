@@ -108,14 +108,10 @@ target_link_libraries(basalt_backend_common PUBLIC warnings platform Threads::Th
 # Shared CPU expert AVX2 kernels live in common code but must be compiled with the AVX2/FMA/F16C ISA flags; the
 # runtime probe in cpu_expert_engine.cpp guards every call. Older/minimal host test builds can still compile the
 # engine (the scalar fallback remains) if _isa_avx2_flags is unavailable.
-if(EXISTS "${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp" AND DEFINED _isa_avx2_flags)
-  if(MSVC)
-    set_source_files_properties("${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp"
-      PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
-  else()
-    set_source_files_properties("${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp"
-      PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
-  endif()
+if(DEFINED _isa_avx2_flags)
+  file(GLOB _cpu_expert_avx2 "${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_avx2.cpp"
+    "${BASALT_BACKEND_ROOT}/src/backend/common/cpu_expert_rows_*.cpp")
+  set_source_files_properties(${_cpu_expert_avx2} PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 endif()
 
 # ---- per-arch backend libraries -------------------------------------
@@ -276,7 +272,7 @@ if(BUILD_TESTING)
       ${_gpu_include_directories})
     target_link_libraries(tegel_gpu_parity_test PRIVATE basalt_backend_common warnings)
     tegel_link_backends(tegel_gpu_parity_test)
-    basalt_gpu_test(NAME tegel_gpu_parity_test COMMAND tegel_gpu_parity_test)
+    basalt_gpu_test(MUST_RUN NAME tegel_gpu_parity_test COMMAND tegel_gpu_parity_test)
     set_tests_properties(tegel_gpu_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 
@@ -296,7 +292,7 @@ if(BUILD_TESTING)
       "${BASALT_BACKEND_ROOT}/tests"
       ${_gpu_include_directories})
     target_link_libraries(tegel_zha_gpu_test PRIVATE basalt_backend_common warnings)
-    basalt_gpu_test(NAME tegel_zha_gpu_test COMMAND tegel_zha_gpu_test)
+    basalt_gpu_test(MUST_RUN NAME tegel_zha_gpu_test COMMAND tegel_zha_gpu_test)
     set_tests_properties(tegel_zha_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 endif()

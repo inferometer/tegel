@@ -13,6 +13,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -164,6 +165,12 @@ double cold_us(F&& call, cudaStream_t s, int reps = 15) {
     return t[t.size() / 2];
 }
 
+// The frozen outputs are sm_120's, and the prompt product's tensor cores are its own.
+bool blackwell() {
+    static const bool below = basalt::test::card_below(12, 0, "the frozen outputs' and the prompt product's part of this test");
+    return !below;
+}
+
 void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0) {
     const int n_in = m.cols, n_out = m.rows;
     if (bench) max_cols = std::max(max_cols, 8);
@@ -227,7 +234,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
             }
         }
         std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
-        check(hash == frozen, what);
+        if (blackwell()) check(hash == frozen, what);
         // A dependent product may prefetch weights but must wait for fresh activations.
         for (int cols : {1, 4}) {
             if (cols > max_cols) continue;
@@ -965,8 +972,10 @@ int main(int argc, char** argv) {
         native_case(make_matrix(46, 12288, 3072, 19), 1, true);
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
-    mmq_case(1280, 5120, 300, false);
-    mmq_case(512, 2304, 77, false);
+    if (blackwell()) {
+        mmq_case(1280, 5120, 300, false);
+        mmq_case(512, 2304, 77, false);
+    }
     if (bench) {
         mmq_case(1280, 5120, 4096, true);
         mmq_case(5120, 8192, 4096, true);

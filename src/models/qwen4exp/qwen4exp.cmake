@@ -71,8 +71,8 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/kernels/hc_fused.cu
     src/models/qwen4exp/kernels/hc_fused_a3b.cu)
   list(APPEND _model_qwen4exp_kernels_sources
-    src/oldgpu/stubs/qwen4exp_hc_fused_stub.cu
-    src/oldgpu/stubs/qwen4exp_hc_fused_a3b_stub.cu)
+    src/models/qwen4exp/oldgpu/hc_fused_stub.cu
+    src/models/qwen4exp/oldgpu/hc_fused_a3b_stub.cu)
 endif()
 # TEGEL-END
 add_library(model_qwen4exp_kernels STATIC ${_model_qwen4exp_kernels_sources})
@@ -82,9 +82,9 @@ add_library(model_qwen4exp_kernels STATIC ${_model_qwen4exp_kernels_sources})
 # src is added to its includes for the shared fp4_cvt.cuh.
 # TEGEL-BEGIN: old-GPU profiles replace the Blackwell/Ada conversion and FP8 mix targets with refusing stubs
 if(BASALT_TEGEL_OLDGPU)
-  set(_qwen4exp_prompt_attn_srcs src/oldgpu/stubs/qwen4exp_prompt_attn_stub.cu)
-  set(_qwen4exp_peer_tiles_srcs src/oldgpu/stubs/qwen4exp_peer_tiles_stub.cu)
-  set(_qwen4exp_hc_fp8_mix_srcs src/oldgpu/stubs/qwen4exp_hc_fp8_mix_stub.cu)
+  set(_qwen4exp_prompt_attn_srcs src/models/qwen4exp/oldgpu/prompt_attn_stub.cu)
+  set(_qwen4exp_peer_tiles_srcs src/models/qwen4exp/oldgpu/peer_tiles_stub.cu)
+  set(_qwen4exp_hc_fp8_mix_srcs src/models/qwen4exp/oldgpu/hc_fp8_mix_stub.cu)
 else()
   set(_qwen4exp_prompt_attn_srcs
       src/models/qwen4exp/kernels/qsa_prompt_attn.cu
@@ -96,17 +96,17 @@ else()
   set(_qwen4exp_hc_fp8_mix_srcs src/models/qwen4exp/kernels/hc_fp8_mix.cu)
 endif()
 add_library(model_qwen4exp_prompt_attn STATIC ${_qwen4exp_prompt_attn_srcs})
-set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu prefill_i8)
 # the peer window kernel on the tensor-core experts: the a-variant architecture, its E2M1 codes convert with cvt.rn.f16x2.e2m1x2
 add_library(model_qwen4exp_peer_tiles STATIC ${_qwen4exp_peer_tiles_srcs})
-set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(model_qwen4exp_peer_tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_peer_tiles PUBLIC kernels kernels_cpu)
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
 add_library(model_qwen4exp_hc_fp8_mix STATIC ${_qwen4exp_hc_fp8_mix_srcs})
-set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 # TEGEL-END
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)

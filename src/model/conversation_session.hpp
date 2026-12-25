@@ -6,6 +6,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_stream.hpp"
 #include "basalt/model/adapter.hpp"
+#include "model/host_sampler.hpp"
 
 #include <array>
 #include <cstdint>
@@ -29,6 +30,14 @@ struct ConversationCells {
     int device = -1;
 };
 
+/// Where a loaded model's weights are, in bytes of its file.
+struct WeightPlaces {
+    uint64_t experts_vram = 0;
+    uint64_t experts_ram = 0;    ///< held in RAM, copies of experts that are on a card included
+    uint64_t experts_file = 0;   ///< read from the mapped file
+    uint64_t trunk_host = 0;     ///< of the other weights, what no card holds; a lookup table is not among them
+};
+
 /// Every call makes the devices it uses current itself. A call that returns false leaves its reason in error().
 class Conversation {
 public:
@@ -38,8 +47,13 @@ public:
     virtual int64_t position() const = 0;
     /// Back to position 0 with empty state.
     virtual bool reset() = 0;
-    /// The most tokens one feed() takes.
+    /// The tokens one feed() takes of a long prompt.
     virtual int feed_rows() const = 0;
+    /// How many of the `left` prompt tokens still to read the next feed() takes.
+    virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }
+    /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
+    /// that the output does not depend on feed_rows().
+    virtual void reading(int64_t tokens) { (void) tokens; }
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
@@ -49,6 +63,8 @@ public:
     /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without
     /// the logits on the host; -1 where it does not.
     virtual bool likeliest(int row, int32_t& token) { (void) row; token = -1; return true; }
+    /// The same for its `n` likeliest tokens, or more of them; an empty list where it does not find them.
+    virtual bool shortlist(int row, int n, ShortList& out) { (void) row; (void) n; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
@@ -89,8 +105,12 @@ public:
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
+    virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;
 };
+
+/// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.
+bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
 
 /// A session over `c`, which outlives it. `kv`: the KV format's name for the start line.
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv);

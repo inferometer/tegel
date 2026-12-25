@@ -28,6 +28,12 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
 bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
              basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
+    return basalt::core::copy_where_memory([&] { return capture_image(image, ids, imgs, cks, cvec, e, pool, reuse_restored); }, state_refused, e);
+}
+
+bool SessionRuntime::capture_image(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
+             basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
@@ -97,7 +103,8 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
 /// (write_beside) when they can; `failed` then tells a failed window, which ends the request.  True when the disk
 /// tier holds it afterwards.
 bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed) {
+                        const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed,
+                        const std::function<bool()>& stop) {
     const int64_t positions = (int64_t) ids.size();
     basalt::core::SavedConversation head;   // the running state: the tokens and checkpoints are read where they are
     head.cvec = cvec;
@@ -116,7 +123,7 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
         // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
-        return disk.write(src, e, [] { basalt::core::progress_beat(); });
+        return disk.write(src, e, [] { basalt::core::progress_beat(); }, stop);
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
         return false;
@@ -161,20 +168,9 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
         window_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         seg = Clock::now();
     };
-    const auto stop = [&failed](basalt::core::ConversationBytes& b) {   // a window that failed ends the write
-        if (b.read)
-            b.read = [r = std::move(b.read), &failed](uint64_t o, uint8_t* d, uint64_t n) { return !failed && r(o, d, n); };
-        if (b.view)
-            b.view = [v = std::move(b.view), &failed](uint64_t o, uint64_t n) -> const uint8_t* {
-                return failed ? nullptr : v(o, n);
-            };
-    };
-    for (auto& b : src.live) stop(b);
-    for (auto& k : src.kv)
-        for (auto& b : k.parts) stop(b);
     checks_read = true;   // `src` points at the checkpoints: a turn end a window saves waits with its trim
     const uint64_t bytes = src.bytes();
-    const bool ok = disk.write(src, e, tick);
+    const bool ok = disk.write(src, e, tick, [&failed] { return failed; });   // a window that failed ends the write
     checks_read = false;
     trim_check_pool();   // `src` is not read past this
     if (windows > 0)
@@ -192,7 +188,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
                     const char* what, std::string& e,
-                    bool say, bool* failed, bool* refused_before) {
+                    bool say, bool* failed, bool* refused_before, const std::function<bool()>& stop) {
     if (refused_before) *refused_before = false;
     if (disk.writing_here()) {
         e = "a write from a session is going on";
@@ -216,8 +212,8 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
         return false;
     }
     parking_admitted();
-    if (!write_from_session(ids, imgs, cks, cvec, e, failed)) {
-        if (say && !(failed && *failed)) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
+    if (!write_from_session(ids, imgs, cks, cvec, e, failed, stop)) {
+        if (say && !(failed && *failed) && !(stop && stop())) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
         return false;
     }
     return true;
@@ -362,8 +358,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    if (!basalt::core::copy_where_memory(
-            [&] { return capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true); }, state_refused, err)) {
+    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
         if (!state_refused) return false;
         image = {};
         // not a failure of the request: the conversation is read again if it comes back
@@ -419,8 +414,7 @@ bool SessionRuntime::park_untiered() {
     }
     const size_t warm_bytes = pool.bytes();
     basalt::core::SavedConversation image;
-    const bool captured = basalt::core::copy_where_memory(
-        [&] { return capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr); }, state_refused, err);
+    const bool captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
     const size_t reused = warm_bytes - pool.bytes();
     pool.clear(/*reclaim_heap=*/false);
     if (!captured) {

@@ -101,7 +101,7 @@ constexpr uint32_t kExpertLayerFlagHostBacked = 1u << 0;
 ///   * gated = true (default, legacy): `gate_up` fused ([2*n_ff][n_embd]) or split `gate` + `up`
 ///     ([n_ff][n_embd] each), plus `down` ([n_embd][n_ff]); h = activation(gate, up) e.g. SwiGLU or ReLU2
 ///     (relu(gate)^2 * up).
-///   * gated = false (ungated, e.g. Nemotron-H / Mistral 5 ReLU2 experts): only `up` ([n_ff][n_embd]) + `down`
+///   * gated = false (ungated, e.g. ReLU2 experts): only `up` ([n_ff][n_embd]) + `down`
 ///     ([n_embd][n_ff]); no gate matrix may be populated. h = activation_single(up) (ReLU2: relu(up)^2; also
 ///     GELU/GELUApprox/SiLU/Identity; SwiGLU is gated-only and refused). The activation comes from MoePlan::act.
 /// Per-role expert strides (bytes between consecutive experts in a concatenated per-expert blob) default to
@@ -133,7 +133,7 @@ struct ExpertLayerView {
 ///
 /// gated = true (default): gate + up + down; activation(gate, up) (SwiGLU default, ReLU2 => relu(gate)^2 * up).
 /// gated = false: up + down only (gate must be left empty); activation_single(up) (ReLU2 => relu(up)^2; GELU/
-///   GELUApprox/SiLU/Identity also accepted; SwiGLU is gated-only and refused). Used by Nemotron-H's shared expert.
+///   GELUApprox/SiLU/Identity also accepted; SwiGLU is gated-only and refused).
 struct SharedExpertPlan {
     WeightPlan gate;
     WeightPlan up;
@@ -170,7 +170,7 @@ struct MoePlan {
     /// synchronises MoePlan::gated and ExpertLayerView::gated (either set false selects ungated); gate blobs must be
     /// empty when ungated and the activation must be a single-argument kind (ReLU2/GELU/GELUApprox/SiLU/Identity).
     bool gated = true;
-    ActivationKind act = ActivationKind::SwiGLU; ///< routed+shared activation; ReLU2 for Nemotron-H
+    ActivationKind act = ActivationKind::SwiGLU; ///< routed+shared activation
     float swiglu_clamp = 0.0f;
     float gate_softcap = 0.0f;
     float up_softcap = 0.0f;

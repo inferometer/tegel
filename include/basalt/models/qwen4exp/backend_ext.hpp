@@ -3,7 +3,7 @@
 // Qwen4-Exp (Qwen3.8-Flash-Next / Qwen4-35B-A3B) has its own engine and its own Blackwell-oriented CUDA
 // kernels (QSA sparse attention + indexer, hyper-connections, Qwen4's GDN convention, PLE, BF16/GGUF dense
 // projections).  The generic T0 stage table (include/basalt/backend/ops.hpp) cannot express those stages, and
-// the old-GPU builds of the upstream kernels are refusing stubs (see src/oldgpu/stubs/qwen4exp_*).  This
+// the old-GPU builds of the upstream kernels are refusing stubs (src/models/qwen4exp/oldgpu).  This
 // header is the model-owned extension contract an old-GPU backend implements so a Qwen4 engine can run on
 // Pascal through Ampere without calling any upstream Blackwell kernel.
 //
@@ -248,8 +248,8 @@ struct NormRopeArgs {
 // Hyper-connections (hc_fused.hpp, fused_gr.hpp, prefill/kernels_body_hc.inc)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product over at
-/// most kFewRows rows rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
+/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product but a
+/// prompt product rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
 inline constexpr bool rounds_to_bf16(backend::QuantFormat f) {
     return f == backend::QuantFormat::Q8_0 || f == backend::QuantFormat::Q6_K;
 }
@@ -538,6 +538,7 @@ struct QsaAttnPlan {
     QsaKvMode kv_mode = QsaKvMode::F16;
     bool gated_output = true;
     float eps = 0.0f;
+    bool fp32 = false;   ///< the prompt attention without tensor cores, whose bits are the same on every card
 };
 
 /// QSA attention call.  The model produces q/q_full (normed + rotated), new_k/new_v (normed + rotated), indexer
@@ -720,12 +721,14 @@ inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t 
     return (static_cast<uint64_t>(n_items) * 3 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
 }
 
-/// Chunks of at most this many rows keep the arithmetic every op shares with the CPU expert engine; the prompt products
-/// below take over beyond it.
+/// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
+/// in the prompt arithmetic, whatever the rows of its chunks and of a call: how a card cuts it does not change a bit.
+/// Cards below sm_75 have no tensor cores for the prompt attention and give slightly different bits there, unless
+/// QsaAttnPlan::fp32 keeps the others from using theirs.
 inline constexpr int kFewRows = 64;
 
-/// Readies the prompt products on the current device: from then on every op's products over more than kFewRows rows run
-/// on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
+/// Readies the prompt products on the current device: in the prompt arithmetic (cuda::prompt_arithmetic) every op's products
+/// then run on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
 struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs
@@ -792,10 +795,12 @@ enum class RowPost : uint8_t {
     ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
+    Copy,        ///< no weights: out[r] = x[r]
 };
 
 /// One matrix over the activations of `tokens` tokens; its weights are read once.  Token k reads x + token[k] * x_stride
-/// (SwiGlu: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// (SwiGlu and Copy: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// out may be page-locked host memory; the values are there once the stream has passed the launch.
 struct RowProduct {
     const void* data = nullptr;   ///< device weight rows
     backend::QuantFormat fmt = backend::QuantFormat::Unknown;

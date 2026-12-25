@@ -29,8 +29,11 @@ public:
     int64_t position() const override { return pos_; }
     bool reset() override { return pos_ = 0, true; }
     int feed_rows() const override { return 3; }
+    void reading(int64_t tokens) override { left_ = tokens; }
+    int64_t unread() const { return left_; }
     bool feed(const int32_t* t, int n, bool prompt) override {
         fed_.assign(t, t + n);
+        if (prompt) left_ -= n;
         pos_ += n;
         settled_ = !prompt;
         return true;
@@ -46,6 +49,7 @@ public:
     ModelSession::ExpertCounts expert_counts() const override { return {}; }
     std::vector<ModelSession::CardExperts> card_experts() const override { return {}; }
     std::vector<ModelSession::CardKv> card_kv() const override { return {}; }
+    basalt::model::WeightPlaces weight_places() const override { return {.experts_vram = 5, .experts_ram = 7, .experts_file = 0, .trunk_host = 3}; }
     const std::string& error() const override { return error_; }
     int window_rows() const override { return 4; }
     bool keep(int64_t position) override {
@@ -63,7 +67,7 @@ public:
     }
 
 private:
-    int64_t pos_ = 0;
+    int64_t pos_ = 0, left_ = 0;
     bool settled_ = false;
     std::vector<int32_t> fed_;
     std::string error_ = "counting";
@@ -102,6 +106,87 @@ static void windows() {
           "as many drafts as a window has room for");
     const auto need = [](const float* conf, int j, int) { return conf[j] > 0.8f; };
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
+}
+
+/// Finds the likeliest tokens itself, three more than asked for, and counts the rows of logits it hands out.
+class Listing final : public Counting {
+public:
+    static constexpr int kVocab = 400;
+    int whole_rows = 0, lists = 0;
+    bool finds = true;
+    static float value(int row, int32_t token, int v) { return (float) ((v * 37 + token * 11 + row * 5) % 101) * 0.1f; }
+    int64_t vocab() const override { return kVocab; }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        tokens_.assign(t, t + n);
+        return Counting::feed(t, n, prompt);
+    }
+    bool logits(int row, std::vector<float>& out) override {
+        ++whole_rows;
+        out.resize(kVocab);
+        for (int v = 0; v < kVocab; ++v) out[(size_t) v] = value(row, tokens_[(size_t) row], v);
+        return true;
+    }
+    bool shortlist(int row, int n, ShortList& out) override {
+        out = {};
+        if (!finds) return true;
+        ++lists;
+        std::vector<int32_t> ids(kVocab);
+        for (int v = 0; v < kVocab; ++v) ids[(size_t) v] = v;
+        const auto at = [&](int32_t v) { return value(row, tokens_[(size_t) row], v); };
+        std::sort(ids.begin(), ids.end(), [&](int32_t a, int32_t b) { return at(a) != at(b) ? at(a) > at(b) : a < b; });
+        ids.resize((size_t) std::min(n + 3, kVocab));
+        std::sort(ids.begin(), ids.end());
+        for (const int32_t v : ids) out.ids.push_back(v), out.logits.push_back(at(v));
+        return true;
+    }
+
+private:
+    std::vector<int32_t> tokens_;
+};
+
+/// A draw takes a row's likeliest tokens alone where they decide it, and picks what the whole row gives.
+static void short_lists() {
+    Listing c;
+    const auto s = make_conversation_session(c, "none");
+    const std::vector<int32_t> tokens = {3, 14, 15, 92};
+    std::vector<int32_t> history;
+    for (int i = 0; i < 4 * 6; ++i) history.push_back(i * 7 % Listing::kVocab);
+    int32_t picks[2][4] = {};
+    basalt::kernels::SamplerParams p;
+    DecodeRequest d;
+    d.tokens = tokens.data();
+    d.n_tokens = 4;
+    d.sampling = &p;
+    const auto same = [&](const char* what) {
+        for (const bool finds : {true, false}) {
+            c.finds = finds;
+            c.whole_rows = c.lists = 0;
+            d.pos = c.position();
+            d.row_tokens = picks[finds ? 0 : 1];
+            if (d.pos + 4 > c.max_context()) s->running_restored(0, nullptr), d.pos = 0;
+            check(s->decode_window(d).ok() && c.whole_rows == (finds ? 0 : 4) && c.lists == (finds ? 4 : 0), what);
+        }
+        check(std::equal(picks[0], picks[0] + 4, picks[1]), what);
+    };
+    for (uint64_t seed = 0; seed < 200; ++seed) {
+        p = {};
+        p.seed = seed, p.top_k = 1 + (int) (seed % 40), p.temperature = 0.5f + (float) (seed % 7) * 0.2f;
+        d.history = nullptr, d.history_len = 0;
+        same("a sampled row takes a short list");
+        p.penalty_last_n = 5, p.penalty_present = 1.5f, p.penalty_repeat = 1.2f;
+        d.history = history.data(), d.history_len = 6;
+        same("with penalties too");
+        p.greedy = true;
+        same("and greedy with penalties");
+    }
+    const std::vector<float> bias(Listing::kVocab, 0.0f);
+    c.finds = true;
+    s->running_restored(0, nullptr);
+    d.pos = 0;
+    check(s->decode_window(d).ok(), "a window with short lists");
+    c.whole_rows = c.lists = 0;
+    int32_t token = -1;
+    check(s->resample_row(1, nullptr, bias.data(), token).ok() && c.whole_rows == 1 && c.lists == 0, "a bias takes the whole row");
 }
 
 /// Two layers' cells, two bytes a position each and a pooled row for every four, on two devices.
@@ -208,6 +293,7 @@ public:
     void aside() override { next_ = true; }
     void aside_state(basalt::core::RunningState& s) const override { s.head.assign(1, (uint8_t) copy_); }
     bool feed(const int32_t* t, int n, bool prompt) override {
+        if (position() == fail_at) return false;
         settled = false;
         ready_ = copy_;
         if (!Counting::feed(t, n, prompt)) return false;
@@ -217,6 +303,7 @@ public:
     bool settle() override { return settled = true, ready_ = copy_, Counting::settle(); }
     bool ready() const { return ready_ == copy_; }
     bool settled = false;
+    int64_t fail_at = -1;
 
 private:
     bool next_ = false;
@@ -247,6 +334,14 @@ static void checkpoints() {
     r.keep = {40};
     r.kept = [](int64_t) { return false; };
     check(!s->prefill_chunk(r).ok(), "one that is not taken ends the read with an error");
+    Aside broken;
+    broken.fail_at = 6;
+    const auto b = make_conversation_session(broken, "none");
+    r.pos = 0;
+    r.keep = {4};
+    r.kept = [](int64_t) { return true; };
+    basalt::core::RunningState now;
+    check(!b->prefill_chunk(r).ok() && b->running_state(6, true, now).ok() && now.head.empty(), "a read that failed leaves no copy behind");
     Counting plain;
     const auto t = make_conversation_session(plain, "none");
     r.pos = 0;
@@ -295,10 +390,13 @@ static void refused_memory() {
 #endif
 
 int main() {
+    short_lists();
     Counting c;
     const auto s = make_conversation_session(c, "none");
     const std::vector<int32_t> tokens = {10, 11, 12, 13, 14, 15, 16, 17};
     check(s->prefill_row_logits(), "the session says it hands out logits");
+    check(s->info_words().ends_with(" experts_vram_bytes=5 experts_ram_bytes=7 experts_file_bytes=0 trunk_host_bytes=3"),
+          "the session says where the weights are");
     for (int from = 0; from <= 8; ++from) {
         std::vector<int> rows;
         bool right = true;
@@ -315,6 +413,7 @@ int main() {
         bool order = rows.size() == (size_t) (8 - from);
         for (size_t i = 0; i < rows.size(); ++i) order &= rows[i] == from + (int) i;
         check(order, "the rows from logits_from on, once each and in order");
+        check(c.unread() == 0, "the conversation hears how much is read together");
     }
     PrefillRequest r;
     r.tokens = tokens.data();

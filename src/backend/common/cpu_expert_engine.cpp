@@ -21,11 +21,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -140,13 +143,14 @@ public:
     ExpertThreadPool(const ExpertThreadPool&) = delete;
     ExpertThreadPool& operator=(const ExpertThreadPool&) = delete;
 
-    void run(int n_threads, int64_t total, int64_t chunk, void (*fn)(void*, int64_t, int64_t), void* ctx) {
-        if (total <= 0) return;
+    /// `beside`: what the caller does meanwhile.
+    void run(int n_threads, int64_t total, int64_t chunk, void (*fn)(void*, int64_t, int64_t), void* ctx, const std::function<void()>* beside) {
         if (chunk <= 0) chunk = 1;
         int use = n_threads < 1 ? 1 : n_threads;
         if (use > n_workers_) use = n_workers_;
         Job job(total, chunk, fn, ctx);
         if (use <= 1) {
+            if (beside != nullptr) (*beside)();
             work_loop(&job);
             return;
         }
@@ -160,11 +164,18 @@ public:
             gen_.fetch_add(1);
         }
         cv_.notify_all();
+        std::exception_ptr thrown;   // the workers still use this frame
+        try {
+            if (beside != nullptr) (*beside)();
+        } catch (...) {
+            thrown = std::current_exception();
+        }
         const auto done = [this] { return pending_.load() == 0; };
         if (!spin_until(done)) {
             std::unique_lock<std::mutex> lk(mu_);
             done_cv_.wait(lk, done);
         }
+        if (thrown) std::rethrow_exception(thrown);
     }
 
 private:
@@ -225,10 +236,10 @@ ExpertThreadPool& thread_pool() {
 }
 
 template <typename Fn>
-void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn) {
-    if (total <= 0) return;
+void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn, const std::function<void()>* beside = nullptr) {
     if (chunk <= 0) chunk = 1;
-    if (n_threads <= 1) {
+    if (n_threads <= 1 || total <= 0) {
+        if (beside != nullptr) (*beside)();
         for (int64_t b = 0; b < total; b += chunk) fn(b, std::min(b + chunk, total));
         return;
     }
@@ -236,7 +247,7 @@ void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn) {
     void (*thunk)(void*, int64_t, int64_t) = [](void* ctx, int64_t b, int64_t e) {
         (*static_cast<Fn*>(ctx))(b, e);
     };
-    thread_pool().run(n_threads, total, chunk, thunk, fp);
+    thread_pool().run(n_threads, total, chunk, thunk, fp, beside);
 }
 
 // ---- format dispatch --------------------------------------------------------------------------------------------
@@ -252,6 +263,13 @@ void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols,
             out[t][r] = cpu_detail::dot_row(fmt, row, cols, act[t]);
         }
     }
+}
+
+void expert_rows_by_column(const uint8_t* m, int n_rows, int cols, const float* const* act, int nt, float* const* out,
+                           int r0, int rows) {
+    if (cpu_expert_avx2_available() && cpu_expert_rows_by_column_avx2(m, n_rows, cols, act, nt, out, r0, rows)) return;
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < rows; ++r) out[t][r] = cpu_detail::dot_by_column(m, {n_rows, cols}, r0 + r, act[t]);
 }
 
 // ---- grouped execution ------------------------------------------------------------------------------------------
@@ -271,6 +289,7 @@ struct RunCtx {
     int64_t gu_row_bytes = 0;
     int64_t up_matrix_bytes = 0;
     int64_t down_row_bytes = 0;
+    int64_t down_matrix_bytes = 0;
     int64_t gu_stride = 0;
     int64_t gate_stride = 0;
     int64_t up_stride = 0;
@@ -281,6 +300,7 @@ struct RunCtx {
     const uint8_t* down_blob = nullptr;
     float* ff = nullptr;
     float* delta = nullptr;
+    const int32_t* used = nullptr;        ///< the experts of this block, ascending; the arrays below follow this order
     const int* offsets = nullptr;
     const int* slots = nullptr;
     std::atomic<int>* up_left = nullptr;  ///< per expert: its up/gate tasks still running or waiting
@@ -288,9 +308,23 @@ struct RunCtx {
 
 struct RowTask {
     bool down = false;
-    int expert = 0;
+    int place = 0;   ///< of the expert in RunCtx::used
     int r0 = 0;
     int r1 = 0;
+};
+
+/// A buffer that starts on a cache line, so that no vector load of the rows crosses one.
+class Floats {
+public:
+    float* at_least(size_t n) {
+        constexpr size_t kLine = 64;
+        if (v_.size() < n + kLine / sizeof(float)) v_.resize(n + kLine / sizeof(float));
+        const uintptr_t at = reinterpret_cast<uintptr_t>(v_.data());
+        return v_.data() + (kLine - at % kLine) % kLine / sizeof(float);
+    }
+
+private:
+    std::vector<float> v_;
 };
 
 inline bool slot_selected(const CpuExpertArgs& args, int global_row, int k, int n_expert, int top_k, int start,
@@ -303,12 +337,16 @@ inline bool slot_selected(const CpuExpertArgs& args, int global_row, int k, int 
     return weight != 0.0f;
 }
 
+inline const uint8_t* down_matrix(const RunCtx& ctx, int64_t e) {
+    return ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + (ctx.gated ? 2 : 1) * ctx.up_matrix_bytes
+                                      : ctx.down_blob + e * ctx.down_stride;
+}
+
 void run_up_task(const RunCtx& ctx, const RowTask& task) {
     const CpuExpertArgs& args = *ctx.args;
-    const int e = task.expert;
-    const int off = ctx.offsets[e];
-    const int count = ctx.offsets[e + 1] - off;
-    if (count <= 0) return;
+    const int off = ctx.offsets[task.place];
+    const int count = ctx.offsets[task.place + 1] - off;
+    const int64_t e = ctx.used[task.place];
     const int len = task.r1 - task.r0;
     const int top_k = ctx.top_k;
     const int n_embd = ctx.n_embd;
@@ -334,7 +372,7 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
             out_ptrs[static_cast<size_t>(t)] =
                 ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) + static_cast<size_t>(task.r0);
         }
-        const uint8_t* up = ctx.up_blob + static_cast<int64_t>(e) * ctx.up_stride +
+        const uint8_t* up = (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.up_blob + e * ctx.up_stride) +
                             static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count, out_ptrs.data(),
                     len);
@@ -367,21 +405,28 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
     }
     if (ctx.fused) {
         const uint8_t* gu =
-            ctx.gu_blob + static_cast<int64_t>(e) * ctx.gu_stride + static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
+            (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.gu_blob + e * ctx.gu_stride) +
+            static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         const uint8_t* up = gu + ctx.up_matrix_bytes;
         expert_rows(ctx.plan->gate_up_fmt, gu, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     out_ptrs.data(), len);
     } else {
-        const uint8_t* gate = ctx.gate_blob + static_cast<int64_t>(e) * ctx.gate_stride +
+        const uint8_t* gate = ctx.gate_blob + e * ctx.gate_stride +
                               static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
-        const uint8_t* up = ctx.up_blob + static_cast<int64_t>(e) * ctx.up_stride +
+        const uint8_t* up = ctx.up_blob + e * ctx.up_stride +
                             static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         expert_rows(ctx.plan->gate_up_fmt, gate, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     out_ptrs.data(), len);
+    }
+    float scale[3] = {1.0f, 1.0f, 1.0f};   // of gate, up and down
+    if (ctx.plan->scale_tail) {
+        std::memcpy(scale, down_matrix(ctx, e) + ctx.down_matrix_bytes, sizeof scale);
+        for (int j = 0; j < count * len; ++j) gate_buf[static_cast<size_t>(j)] *= scale[0];
+        for (int j = 0; j < count * len; ++j) up_buf[static_cast<size_t>(j)] *= scale[1];
     }
     for (int t = 0; t < count; ++t) {
         const int slot = slots[t];
@@ -390,19 +435,24 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         const float* g = gate_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const float* u = up_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const bool swiglu = ctx.activation == ActivationKind::SwiGLU || ctx.activation == ActivationKind::SiLU;
-        if (swiglu && cpu_expert_avx2_available()) {
+        const float gc = ctx.plan->gate_softcap, uc = ctx.plan->up_softcap;
+        if (swiglu && gc > 0.0f) {
+            if (cpu_expert_avx2_available()) cpu_expert_swiglu_softcapped_avx2(g, u, dst, gc, uc, len);
+            else for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_softcapped(g[j], u[j], gc, uc);
+        } else if (swiglu && cpu_expert_avx2_available()) {
             cpu_expert_swiglu_avx2(g, u, dst, len);
         } else {
             for (int j = 0; j < len; ++j) dst[j] = cpu_detail::activation_gated(ctx.activation, g[j], u[j]);
         }
+        if (ctx.plan->scale_tail)
+            for (int j = 0; j < len; ++j) dst[j] *= scale[2];
     }
 }
 
 void run_down_task(const RunCtx& ctx, const RowTask& task) {
-    const int e = task.expert;
-    const int off = ctx.offsets[e];
-    const int count = ctx.offsets[e + 1] - off;
-    if (count <= 0) return;
+    const int off = ctx.offsets[task.place];
+    const int count = ctx.offsets[task.place + 1] - off;
+    const int64_t e = ctx.used[task.place];
     const int len = task.r1 - task.r0;
     const int n_embd = ctx.n_embd;
     const int n_ff = ctx.n_ff;
@@ -419,13 +469,17 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
         out_ptrs[static_cast<size_t>(t)] =
             ctx.delta + static_cast<size_t>(slot) * static_cast<size_t>(n_embd) + static_cast<size_t>(task.r0);
     }
-    const uint8_t* down = ctx.down_blob + static_cast<int64_t>(e) * ctx.down_stride +
-                          static_cast<int64_t>(task.r0) * ctx.down_row_bytes;
-    expert_rows(ctx.plan->down_fmt, down, ctx.down_row_bytes, n_ff, act_ptrs.data(), count, out_ptrs.data(), len);
+    const uint8_t* down = down_matrix(ctx, e);
+    if (ctx.plan->down_by_column) {
+        expert_rows_by_column(down, n_embd, n_ff, act_ptrs.data(), count, out_ptrs.data(), task.r0, len);
+        return;
+    }
+    expert_rows(ctx.plan->down_fmt, down + static_cast<int64_t>(task.r0) * ctx.down_row_bytes, ctx.down_row_bytes, n_ff,
+                act_ptrs.data(), count, out_ptrs.data(), len);
 }
 
 void run_task(const RunCtx& ctx, const RowTask& task) {
-    std::atomic<int>& up_left = ctx.up_left[task.expert];
+    std::atomic<int>& up_left = ctx.up_left[task.place];
     if (!task.down) {
         run_up_task(ctx, task);
         up_left.fetch_sub(1, std::memory_order_release);
@@ -452,14 +506,15 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         return fail("invalid plan geometry");
     }
     const bool gated = plan->gated;
-    if (plan->down_weights == nullptr) return fail("host down weights are not populated");
-    const bool split_gated = gated && plan->gate_up_weights == nullptr;
+    if (plan->blobs == nullptr && plan->down_weights == nullptr) return fail("host down weights are not populated");
+    const bool one_blob = plan->blobs != nullptr || plan->gate_up_weights != nullptr;
+    const bool split_gated = gated && !one_blob;
     if (gated) {
-        if (plan->gate_up_weights == nullptr && (plan->gate_weights == nullptr || plan->up_weights == nullptr)) {
+        if (!one_blob && (plan->gate_weights == nullptr || plan->up_weights == nullptr)) {
             return fail("gated plan needs gate_up_weights or gate_weights+up_weights");
         }
     } else {
-        if (plan->up_weights == nullptr) {
+        if (plan->blobs == nullptr && plan->up_weights == nullptr) {
             return fail("ungated plan needs up_weights (gate_up_weights is not used)");
         }
         if (plan->gate_up_weights != nullptr || plan->gate_weights != nullptr) {
@@ -477,6 +532,13 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (!gated && !cpu_detail::activation_ungated_supported(activation)) {
         return refuse("activation kind is gated-only and cannot run on ungated experts");
     }
+    const bool capped = plan->gate_softcap != 0.0f || plan->up_softcap != 0.0f;
+    if (capped && (!gated || !(plan->gate_softcap > 0.0f) || !(plan->up_softcap > 0.0f) ||
+                   (activation != ActivationKind::SwiGLU && activation != ActivationKind::SiLU)))
+        return refuse("soft caps need a gated SwiGLU and both caps");
+    if (plan->down_by_column && (plan->down_fmt != QuantFormat::MXFP4 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
+        return refuse("down weights by column need MXFP4 and multiples of 32");
+    if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");
     const int64_t gu_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gu_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
@@ -492,6 +554,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     const int64_t gate_stride = plan->gate_expert_stride > 0 ? plan->gate_expert_stride : up_matrix_bytes;
     const int64_t up_stride = plan->up_expert_stride > 0 ? plan->up_expert_stride : up_matrix_bytes;
     const int64_t down_stride = plan->down_expert_stride > 0 ? plan->down_expert_stride : down_expert_bytes;
+    if (plan->scale_tail && plan->blobs == nullptr && down_stride < down_expert_bytes + 16)
+        return fail("the experts' stride leaves no place for their scales");
 
     int n_threads = args.n_threads > 0 ? args.n_threads : default_threads();
     if (n_threads < 1) n_threads = 1;
@@ -510,19 +574,19 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         }
     }
 
-    constexpr int kRowChunk = 64;
-    thread_local std::vector<int> counts;
+    // By column, 128 rows are one cache line of every column.
+    const int up_chunk = 64, down_chunk = plan->down_by_column ? 128 : 64;
+    thread_local std::vector<std::pair<int32_t, int>> picks;   // expert and slot of every assignment
+    thread_local std::vector<int32_t> used;
+    thread_local std::vector<int32_t> place;   // of an expert in `used`; -1 for every other one, and for all between calls
+    if (place.size() < static_cast<size_t>(n_expert)) place.resize(static_cast<size_t>(n_expert), -1);
     thread_local std::vector<int> offsets;
     thread_local std::vector<int> slot_flat;
     thread_local std::vector<RowTask> tasks;
     thread_local std::unique_ptr<std::atomic<int>[]> up_left;
     thread_local int up_left_n = 0;
-    if (up_left_n < n_expert) {
-        up_left = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n_expert));
-        up_left_n = n_expert;
-    }
-    thread_local std::vector<float> ff_scratch;
-    thread_local std::vector<float> delta_scratch;
+    thread_local Floats ff_scratch;
+    thread_local Floats delta_scratch;
 
     RunCtx ctx;
     ctx.args = &args;
@@ -538,6 +602,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     ctx.gu_row_bytes = gu_row_bytes;
     ctx.up_matrix_bytes = up_matrix_bytes;
     ctx.down_row_bytes = down_row_bytes;
+    ctx.down_matrix_bytes = down_expert_bytes;
     ctx.gu_stride = gu_stride;
     ctx.gate_stride = gate_stride;
     ctx.up_stride = up_stride;
@@ -551,46 +616,44 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         const int m = std::min(block_rows, args.rows - row_base);
         ctx.row_base = row_base;
 
-        counts.assign(static_cast<size_t>(n_expert), 0);
-        int total_assign = 0;
+        // Only the experts in use are walked: a plan may hold thousands.
+        picks.clear();
+        used.clear();
         for (int lr = 0; lr < m; ++lr) {
-            const int gr = row_base + lr;
             for (int k = 0; k < top_k; ++k) {
                 int32_t id = 0;
                 float w = 0.0f;
-                if (!slot_selected(args, gr, k, n_expert, top_k, args.expert_start, args.expert_count, id, w)) {
+                if (!slot_selected(args, row_base + lr, k, n_expert, top_k, args.expert_start, args.expert_count, id, w)) {
                     continue;
                 }
-                ++counts[static_cast<size_t>(id)];
-                ++total_assign;
-            }
-        }
-        offsets.resize(static_cast<size_t>(n_expert) + 1);
-        offsets[0] = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            offsets[static_cast<size_t>(e) + 1] = offsets[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
-        }
-        slot_flat.resize(static_cast<size_t>(total_assign));
-        for (int e = 0; e < n_expert; ++e) counts[static_cast<size_t>(e)] = offsets[static_cast<size_t>(e)];
-        for (int lr = 0; lr < m; ++lr) {
-            const int gr = row_base + lr;
-            for (int k = 0; k < top_k; ++k) {
-                int32_t id = 0;
-                float w = 0.0f;
-                if (!slot_selected(args, gr, k, n_expert, top_k, args.expert_start, args.expert_count, id, w)) {
-                    continue;
+                picks.emplace_back(id, lr * top_k + k);
+                if (place[static_cast<size_t>(id)] < 0) {
+                    place[static_cast<size_t>(id)] = 0;
+                    used.push_back(id);
                 }
-                const int pos = counts[static_cast<size_t>(id)]++;
-                slot_flat[static_cast<size_t>(pos)] = lr * top_k + k;
             }
+        }
+        std::sort(used.begin(), used.end());
+        const int n_used = static_cast<int>(used.size());
+        for (int e = 0; e < n_used; ++e) place[static_cast<size_t>(used[static_cast<size_t>(e)])] = e;
+        // offsets[e + 1] first counts, then is where the next slot of expert e goes, and ends as the end of its slots.
+        offsets.assign(static_cast<size_t>(n_used) + 2, 0);
+        for (const auto& [id, slot] : picks) ++offsets[static_cast<size_t>(place[static_cast<size_t>(id)]) + 2];
+        for (size_t e = 2; e < offsets.size(); ++e) offsets[e] += offsets[e - 1];
+        slot_flat.resize(picks.size());
+        for (const auto& [id, slot] : picks)
+            slot_flat[static_cast<size_t>(offsets[static_cast<size_t>(place[static_cast<size_t>(id)]) + 1]++)] = slot;
+        for (const int32_t id : used) place[static_cast<size_t>(id)] = -1;
+        if (up_left_n < n_used) {
+            up_left = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n_used));
+            up_left_n = n_used;
         }
 
         const size_t ff_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_ff);
         const size_t delta_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_embd);
-        if (ff_scratch.size() < ff_n) ff_scratch.resize(ff_n);
-        if (args.slot_out == nullptr && delta_scratch.size() < delta_n) delta_scratch.resize(delta_n);
-        ctx.ff = ff_scratch.data();
-        ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.data();
+        ctx.ff = ff_scratch.at_least(ff_n);
+        ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.at_least(delta_n);
+        ctx.used = used.data();
         ctx.offsets = offsets.data();
         ctx.slots = slot_flat.data();
         ctx.up_left = up_left.get();
@@ -598,18 +661,16 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         // Every up/gate task is claimed before the first down task, so a down task waits only for tasks already running.
         tasks.clear();
         for (const bool down : {false, true}) {
-            const int rows = down ? n_embd : n_ff;
-            for (int e = 0; e < n_expert; ++e) {
-                if (offsets[static_cast<size_t>(e)] == offsets[static_cast<size_t>(e) + 1]) continue;
-                if (!down) up_left[static_cast<size_t>(e)].store((rows + kRowChunk - 1) / kRowChunk);
-                for (int r0 = 0; r0 < rows; r0 += kRowChunk)
-                    tasks.push_back({down, e, r0, std::min(r0 + kRowChunk, rows)});
+            const int rows = down ? n_embd : n_ff, chunk = down ? down_chunk : up_chunk;
+            for (int e = 0; e < n_used; ++e) {
+                if (!down) up_left[static_cast<size_t>(e)].store((rows + chunk - 1) / chunk);
+                for (int r0 = 0; r0 < rows; r0 += chunk) tasks.push_back({down, e, r0, std::min(r0 + chunk, rows)});
             }
         }
         const RowTask* list = tasks.data();
         parallel_for(n_threads, static_cast<int64_t>(tasks.size()), 1, [&ctx, list](int64_t b, int64_t e) {
             for (int64_t i = b; i < e; ++i) run_task(ctx, list[i]);
-        });
+        }, row_base == 0 ? args.beside : nullptr);
 
         if (args.slot_out != nullptr) continue;
         // Weighted reduction over k in fixed ascending order, overwriting out[row][d].
@@ -639,6 +700,45 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
             reduce_range(0, total_out);
         }
     }
+    return {};
+}
+
+Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads) {
+    constexpr int kRowsATask = 64;
+    if (x == nullptr || y == nullptr || rows <= 0 || gate.n_out != up.n_out || gate.n_in != up.n_in || down.n_in != up.n_out) return error("cpu_swiglu: a bad call");
+    for (const CpuMatrix* m : {&gate, &up, &down})
+        if (m->w == nullptr || !cpu_detail::format_supported(m->fmt) || cpu_detail::format_row_bytes(m->fmt, m->n_in) <= 0) return refused("cpu_swiglu: an unsupported matrix");
+    n_threads = n_threads <= 0 ? default_threads() : std::min(n_threads, default_threads());
+    /// `v`'s room for n floats, at the start of a cache line.
+    const auto lined = [](std::vector<float>& v, size_t n) {
+        v.resize(std::max(v.size(), n + 16));
+        return reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(v.data()) + 63) / 64 * 64);
+    };
+    static thread_local std::vector<float> hidden;
+    float* h = lined(hidden, static_cast<size_t>(rows) * static_cast<size_t>(up.n_out));
+    /// Outputs [b, e) of every row; `ld` apart in `out`.
+    const auto product = [rows](const CpuMatrix& m, const float* in, float* out, size_t ld, int64_t b, int64_t e) {
+        const int64_t row_bytes = cpu_detail::format_row_bytes(m.fmt, m.n_in);
+        thread_local std::vector<const float*> from;
+        thread_local std::vector<float*> to;
+        from.resize(static_cast<size_t>(rows)), to.resize(static_cast<size_t>(rows));
+        for (size_t t = 0; t < static_cast<size_t>(rows); ++t) from[t] = in + t * static_cast<size_t>(m.n_in), to[t] = out + t * ld;
+        expert_rows(m.fmt, m.w + b * row_bytes, row_bytes, m.n_in, from.data(), rows, to.data(), static_cast<int>(e - b));
+    };
+    parallel_for(n_threads, up.n_out, kRowsATask, [&, h](int64_t b, int64_t e) {
+        thread_local std::vector<float> gate_out;
+        const int n = static_cast<int>(e - b);
+        float* g = lined(gate_out, static_cast<size_t>(rows) * kRowsATask);
+        product(gate, x, g, kRowsATask, b, e);
+        product(up, x, h + b, static_cast<size_t>(up.n_out), b, e);
+        for (int t = 0; t < rows; ++t) {
+            float* u = h + static_cast<size_t>(t) * static_cast<size_t>(up.n_out) + b;
+            const float* gt = g + static_cast<size_t>(t) * kRowsATask;
+            if (cpu_expert_avx2_available()) cpu_expert_swiglu_avx2(gt, u, u, n);
+            else for (int i = 0; i < n; ++i) u[i] = expert_math::silu(gt[i]) * u[i];
+        }
+    });
+    parallel_for(n_threads, down.n_out, kRowsATask, [&, h](int64_t b, int64_t e) { product(down, h, y + b, static_cast<size_t>(down.n_out), b, e); });
     return {};
 }
 
