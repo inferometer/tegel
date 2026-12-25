@@ -293,9 +293,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
   configure succeeds; `core` builds with cubins for every legacy arch (verified with
   `cuobjdump --list-elf`); `region_copy.cu` and `iq_kernels.cu` compile directly for sm_60 (and
   region_copy for sm_75/sm_86); legacy stubs (`prefill_i8`, `fp8_tma`) and `kernels_tile` compile
-  under the legacy toolchain. The full all-model legacy link was attempted (`ninja -C build-legacy
-  basalt`) and reached 122/711 targets with no compile errors before being stopped to hand off
-  the session; it had not finished linking when this report was written.
+  under the legacy toolchain. `basalt` with all models builds and links for all seven architectures
+  (480 MB), and `check_arch_coverage.py --profile legacy` reports them all.
 
 ### Before a release
 
