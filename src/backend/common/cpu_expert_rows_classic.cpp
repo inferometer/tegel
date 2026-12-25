@@ -45,6 +45,27 @@ struct Q4_1Dec {
     }
 };
 
+/// The five-bit codes of a block: `bits` holds the fifth bits, four bytes, and then the nibbles.
+inline __m256i five_bit_codes(const uint8_t* bits) {
+    const __m256i order = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                           0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m256i bit = _mm256_setr_epi32(0x08040201, 0x08040201, 0x08040201, 0x08040201, static_cast<int>(0x80402010),
+                                          static_cast<int>(0x80402010), static_cast<int>(0x80402010),
+                                          static_cast<int>(0x80402010));
+    const __m256i h = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(u32(bits))), order);
+    const __m256i top = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(h, bit), bit), _mm256_set1_epi8(0x10));
+    return _mm256_or_si256(nibble_codes(bits + 4), top);
+}
+
+struct Q5_0Dec {
+    static constexpr int kElems = 32, kBytes = 22;
+    using Block = BlockScale;
+    static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        byte_floats(five_bit_codes(blk + 2), code_offset(16), g);
+        scale_group(k.d, g);
+    }
+};
+
 struct Q8_0Dec {
     static constexpr int kElems = 32, kBytes = 34;
     using Block = BlockScale;
@@ -59,6 +80,7 @@ bool cpu_expert_rows_classic(QuantFormat fmt, const RowJob& job) {
     switch (fmt) {
         case QuantFormat::Q4_0: return rows_impl<Q4_0Dec>(NoTables{}, job);
         case QuantFormat::Q4_1: return rows_impl<Q4_1Dec>(NoTables{}, job);
+        case QuantFormat::Q5_0: return rows_impl<Q5_0Dec>(NoTables{}, job);
         case QuantFormat::Q8_0: return rows_impl<Q8_0Dec>(NoTables{}, job);
         default: return false;
     }
