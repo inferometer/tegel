@@ -37,7 +37,7 @@ static __device__ __forceinline__ void add_dots(int (&c)[NY][NX], const int * co
 #pragma unroll
         for (int v = 0; v < NY; ++v)
 #pragma unroll
-            for (int u = 0; u < NX; ++u) c[v][u] = __dp4a(a[u].y, b[v].y, __dp4a(a[u].x, b[v].x, c[v][u]));
+            for (int u = 0; u < NX; ++u) c[v][u] = ggml_cuda_dp4a(a[u].y, b[v].y, ggml_cuda_dp4a(a[u].x, b[v].x, c[v][u]));
     }
 }
 
@@ -56,6 +56,48 @@ static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * co
         for (int u = 0; u < NX; ++u) out[v][u] = __int_as_float(c[v][u]) - kFloatZero;
 }
 
+// sm_60 has no byte dot products but multiplies 16 bits by 16 in one instruction. So a tile keeps 16-bit codes whole there, two
+// to a word: of four codes, 0 and 1 where the others hold the high halves, 2 and 3 where they hold the low ones.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+constexpr bool kWholeCodes = true;
+#else
+constexpr bool kWholeCodes = false;
+#endif
+
+static __device__ __forceinline__ int code16(const int high, const int low, const int i) {
+    return 256 * (int8_t) (high >> (8 * i)) + (int8_t) (low >> (8 * i));
+}
+static __device__ __forceinline__ int whole_codes(const int high, const int low, const int first) {
+    return (code16(high, low, first) & 0xffff) | (code16(high, low, first + 1) << 16);
+}
+
+// add_dots with whole codes, whose halves are at y_at and low_at: a word of K at a time, unpacked once for all sums.
+template <int W, int NX, int NY>
+static __device__ __forceinline__ void add_whole_dots(int (&c)[NY][NX], const int * const (&x_at)[NX], const int * const (&y_at)[NY],
+                                                      const int * const (&low_at)[NY], const int kx, const int ky) {
+#pragma unroll 1
+    for (int k = 0; k < W; ++k) {
+        int a[4][NX], b[2][NY];
+#pragma unroll
+        for (int u = 0; u < NX; ++u) {
+            const int w = x_at[u][kx + k];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i][u] = (int8_t) (w >> (8 * i));
+        }
+#pragma unroll
+        for (int v = 0; v < NY; ++v) b[0][v] = y_at[v][ky + k], b[1][v] = low_at[v][ky + k];
+#pragma unroll
+        for (int v = 0; v < NY; ++v)
+#pragma unroll
+            for (int u = 0; u < NX; ++u)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    c[v][u] += (int16_t) a[2 * h][u] * (int16_t) b[h][v];
+                    c[v][u] += (int16_t) a[2 * h + 1][u] * (int16_t) (b[h][v] >> 16);
+                }
+    }
+}
+
 // The same for 16-bit codes, 256 times their high halves plus the low ones, in one sum (below 2^28): the low halves' dots
 // go on from the high halves', so that a thread holds one set of sums.
 template <int W, int NX, int NY>
@@ -63,12 +105,16 @@ static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * co
                                             const int * const (&low_at)[NY], const bool wide, const int kx, const int ky) {
     if (!wide) return dots<W>(out, x_at, y_at, kx, ky);
     int c[NY][NX] = {};
-    add_dots<W>(c, x_at, y_at, kx, ky);
+    if constexpr (kWholeCodes) {
+        add_whole_dots<W>(c, x_at, y_at, low_at, kx, ky);
+    } else {
+        add_dots<W>(c, x_at, y_at, kx, ky);
 #pragma unroll
-    for (int v = 0; v < NY; ++v)
+        for (int v = 0; v < NY; ++v)
 #pragma unroll
-        for (int u = 0; u < NX; ++u) c[v][u] *= 256;
-    add_dots<W>(c, x_at, low_at, kx, ky);
+            for (int u = 0; u < NX; ++u) c[v][u] *= 256;
+        add_dots<W>(c, x_at, low_at, kx, ky);
+    }
 #pragma unroll
     for (int v = 0; v < NY; ++v)
 #pragma unroll
@@ -160,7 +206,7 @@ static __device__ __forceinline__ void vec_dot(
                     for (int h = 0; h < 2; ++h) {
                         int n = kIntZero;
 #pragma unroll
-                        for (int w = 0; w < 4; ++w) n = __dp4a(0x01010101, y_at[v][4 + k + 4 * h + w], n);
+                        for (int w = 0; w < 4; ++w) n = ggml_cuda_dp4a(0x01010101, y_at[v][4 + k + 4 * h + w], n);
                         ones[h] = __int_as_float(n) - kFloatZero;
                     }
                 }

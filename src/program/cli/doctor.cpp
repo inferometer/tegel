@@ -39,14 +39,16 @@ std::string number_or_null(unsigned long long v) { return v ? std::to_string(v) 
 
 Finding check_driver(int driver_cuda, const std::string& driver_name, int need_major) {
     const std::string named = driver_name.empty() ? std::string() : " " + driver_name;
+    // TEGEL-BEGIN: the legacy profile is a CUDA 12 build
+    const std::string release = need_major < 13 ? "release 535 or newer" : "release 580 or newer";
+    // TEGEL-END
     if (driver_cuda <= 0)
-        return {true, "no NVIDIA driver was found: install the NVIDIA driver, release 580 or newer, from " +
-                          std::string(kDriverUrl)};
+        return {true, "no NVIDIA driver was found: install the NVIDIA driver, " + release + ", from " + std::string(kDriverUrl)};
     const int major = driver_cuda / 1000, minor = (driver_cuda % 1000) / 10;
     const std::string have = "the NVIDIA driver" + named + " (CUDA " + std::to_string(major) + "." + std::to_string(minor) + ")";
     if (major < need_major)
         return {true, have + " is older than Basalt needs (CUDA " + std::to_string(need_major) +
-                          "): install release 580 or newer from " + kDriverUrl};
+                          "): install " + release + " from " + kDriverUrl};
     return {false, have};
 }
 

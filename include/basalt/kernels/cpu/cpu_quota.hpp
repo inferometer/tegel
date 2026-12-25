@@ -11,4 +11,8 @@ namespace basalt::kernels::cpu {
 /// own (platform::self_cgroup_path, platform::cgroup_root), and a system with none has no quota.
 double cgroup_cpu_quota(const std::string& self_cgroup = "", const std::string& cgroup_root = "");
 
+/// `threads`, or as many as fit a quota of `cpu_quota` CPUs (0: none) beside the calling thread: a spent quota throttles the
+/// whole group.  At least 1.
+int threads_in_quota(int threads, double cpu_quota = cgroup_cpu_quota());
+
 }  // namespace basalt::kernels::cpu

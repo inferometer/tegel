@@ -3,6 +3,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "oldgpu/attend.hpp"
@@ -247,11 +248,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
-    const auto cores = [](int device) {
-        const core::OnDevice there(device);
-        return basalt::oldgpu::attention::has_cores();
-    };
-    chunk_way_ = cores(s.device) && (s.helper < 0 || cores(s.helper)) ? Way::Cores : Way::Chunk;
+    chunk_way_ = core::devices_tensor_cores({s.device, s.helper < 0 ? s.device : s.helper}) ? Way::Cores : Way::Chunk;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
@@ -260,7 +257,7 @@ bool Stage::open(const Setup& s, std::string& err) {
         for (Matrix* m : {&w.q, &w.k, &w.v, &w.gate, &w.rel, &w.sink, &w.out, &w.k_taps, &w.v_taps})
             if (m->w != nullptr) dense_.load(*m);
     RoutedExperts::Setup e;
-    return experts_setup(e, err) && experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+    return experts_setup(e, err) && experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free + state_bytes_, err) && experts_.hold(err);
 }
 
 bool Stage::reset(std::string& err) {

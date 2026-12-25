@@ -5,6 +5,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
@@ -219,7 +220,7 @@ void ExpertTier::init_sparse_down() {
             return;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
+    const int n_threads = std::min(kc::threads_in_quota((int) std::thread::hardware_concurrency() / 2), 16);
     std::atomic<int> next{0};
     std::vector<std::thread> workers;
     for (int t = 0; t < n_threads; ++t)

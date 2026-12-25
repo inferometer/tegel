@@ -78,6 +78,11 @@ double device_h2d_gbps(int ordinal);
 void plan_sms_device(int ordinal);
 int plan_sms(int ordinal = -1);
 
+// core::has_tensor_cores (tensor_cores.hpp) of a card; negative: the current one. False when the runtime cannot say.
+bool device_tensor_cores(int ordinal = -1);
+// The choice for a run on these cards (all_have_tensor_cores): whoever splits a model asks this once, for all of them.
+bool devices_tensor_cores(const std::vector<int>& ordinals);
+
 // Throws when there is no CUDA device.  The engine targets one architecture and must say so rather than
 // run slowly on something else: `CMakeLists.txt` refuses to COMPILE for another architecture, and
 // this is the matching check at run time (a binary can be carried to a different machine).

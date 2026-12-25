@@ -3,6 +3,8 @@
 // lose next to nothing against the FP32 ones.
 #include "models/mistral5/oldgpu/attend_part.hpp"
 
+#include "basalt/core/device.hpp"
+
 #include <cuda_fp16.h>
 
 namespace basalt::models::mistral5::oldgpu {
@@ -198,11 +200,7 @@ __global__ void __launch_bounds__(kThreads) prompt_attend_kernel(const float* __
 
 }  // namespace
 
-bool has_prompt_attend() {
-    int device = 0, major = 0, minor = 0;
-    return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && 10 * major + minor >= 75;
-}
+bool has_prompt_attend() { return core::device_tensor_cores(); }
 
 void prompt_attend_parts(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
                          const uint16_t* kv, int chunks, AttendPart* parts, void* stream) {

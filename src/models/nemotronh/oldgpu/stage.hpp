@@ -35,6 +35,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
@@ -55,7 +56,9 @@ public:
     /// The logits of row `row` of the last forward (the last stage).
     bool logits(int row, float* host, std::string& err);
 
-    void running_state(std::vector<core::DeviceRegion>& r) const;
+    void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
+    /// The states of `n` Mamba layers in a row, layer by layer: a saved chat's bytes do not depend on where the cards divide the layers.
+    static void state_regions(float* scan, float* history, int n, const MambaShape& shape, std::vector<core::DeviceRegion>& r);
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }

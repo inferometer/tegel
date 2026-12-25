@@ -71,7 +71,6 @@ const char* op_name(OpBit bit) {
         case OpBit::Linear: return "linear";
         case OpBit::RmsNorm: return "rms_norm";
         case OpBit::AddRows: return "add_rows";
-        case OpBit::Rope: return "rope";
         case OpBit::HcRead: return "hc_read";
         case OpBit::HcWrite: return "hc_write";
         case OpBit::GdnStep: return "gdn_step";
@@ -82,7 +81,6 @@ const char* op_name(OpBit bit) {
         case OpBit::QsaPromptAttn: return "qsa_prompt_attn";
         case OpBit::PleBlock: return "ple_block";
         case OpBit::SharedExpertGated: return "shared_expert_gated";
-        case OpBit::RoutedExperts: return "routed_experts";
         case OpBit::RoutedSum: return "routed_sum";
         case OpBit::RowProducts: return "row_products";
         case OpBit::RowHcOpen: return "row_hc_open";
@@ -91,6 +89,8 @@ const char* op_name(OpBit bit) {
         case OpBit::RowHistoryKeep: return "row_history_keep";
         case OpBit::RowBest: return "row_best";
         case OpBit::RoutedAdd: return "routed_add";
+        case OpBit::NormRope: return "norm_rope";
+        case OpBit::RowHcRead: return "row_hc_read";
     }
     return nullptr;
 }
@@ -117,7 +117,6 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->linear != nullptr) mask |= op_bit(OpBit::Linear);
     if (ops->rms_norm != nullptr) mask |= op_bit(OpBit::RmsNorm);
     if (ops->add_rows != nullptr) mask |= op_bit(OpBit::AddRows);
-    if (ops->rope != nullptr) mask |= op_bit(OpBit::Rope);
     if (ops->hc_read != nullptr) mask |= op_bit(OpBit::HcRead);
     if (ops->hc_write != nullptr) mask |= op_bit(OpBit::HcWrite);
     if (ops->gdn_step != nullptr) mask |= op_bit(OpBit::GdnStep);
@@ -128,7 +127,6 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->qsa_prompt_attn != nullptr) mask |= op_bit(OpBit::QsaPromptAttn);
     if (ops->ple_block != nullptr) mask |= op_bit(OpBit::PleBlock);
     if (ops->shared_expert_gated != nullptr) mask |= op_bit(OpBit::SharedExpertGated);
-    if (ops->routed_experts != nullptr) mask |= op_bit(OpBit::RoutedExperts);
     if (ops->routed_sum != nullptr) mask |= op_bit(OpBit::RoutedSum);
     if (ops->row_products != nullptr) mask |= op_bit(OpBit::RowProducts);
     if (ops->row_hc_open != nullptr) mask |= op_bit(OpBit::RowHcOpen);
@@ -137,13 +135,15 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->row_history_keep != nullptr) mask |= op_bit(OpBit::RowHistoryKeep);
     if (ops->row_best != nullptr) mask |= op_bit(OpBit::RowBest);
     if (ops->routed_add != nullptr) mask |= op_bit(OpBit::RoutedAdd);
+    if (ops->norm_rope != nullptr) mask |= op_bit(OpBit::NormRope);
+    if (ops->row_hc_read != nullptr) mask |= op_bit(OpBit::RowHcRead);
     return mask;
 }
 
 uint32_t required_ops(const Geometry& geometry) {
     uint32_t mask = kAllOps;
     if (!geometry.has_ple) mask &= ~op_bit(OpBit::PleBlock);
-    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedSum) |
                                              op_bit(OpBit::RoutedAdd));
     return mask;
 }

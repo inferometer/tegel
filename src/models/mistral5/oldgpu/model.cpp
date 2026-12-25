@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/model.cpp - see model.hpp.
 #include "models/mistral5/oldgpu/model.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -170,10 +171,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
     const bool two = req.gpus.cards.size() > 1;
-    s.half_cores = std::all_of(req.gpus.cards.begin(), req.gpus.cards.end(), [](const model::GpuCards::Card& c) {
-        const core::OnDevice on(c.device);
-        return has_prompt_attend();
-    });
+    std::vector<int> devices{s.device};
+    for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
+    s.half_cores = core::devices_tensor_cores(devices);
     if (two) s.head_rows = HeadPart::first(g);
     bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
     if (helper) {

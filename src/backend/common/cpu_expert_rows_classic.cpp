@@ -17,11 +17,18 @@ inline void group_i8(__m128i a, __m128i b, __m256 scale, Group& g) {
     g.v[3] = _mm256_mul_ps(i8_ps(_mm_srli_si128(b, 8)), scale);
 }
 
+/// split_nibbles in fewer instructions of twice the width: faster on Zen 2 and 3, slower on Zen+.
+inline __m256i blend_nibbles(const uint8_t* q) {
+    const __m256i b = _mm256_broadcastsi128_si256(load16(q));
+    return _mm256_and_si256(_mm256_blend_epi32(b, _mm256_srli_epi16(b, 4), 0xF0), _mm256_set1_epi8(0x0F));
+}
+
 struct Q4_0Dec {
     static constexpr int kElems = 32, kBytes = 18;
+    static constexpr bool kUnpacked = true;
     using Block = BlockScale;
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
-        nibble_floats(nibble_codes(blk + 2), kQ4Signed, g);
+        unpack_floats(blend_nibbles(blk + 2), kQ4Signed, g);
         scale_group(k.d, g);
     }
 };
@@ -38,27 +45,26 @@ struct ScaleMin {
 
 struct Q4_1Dec {
     static constexpr int kElems = 32, kBytes = 20;
+    static constexpr bool kUnpacked = true;
     using Block = ScaleMin;
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
-        nibble_floats(nibble_codes(blk + 4), kQ4Unsigned, g);
+        unpack_floats(blend_nibbles(blk + 4), kQ4Unsigned, g);
         k.apply(g);
     }
 };
 
 /// The five-bit codes of a block: `bits` holds the fifth bits, four bytes, and then the nibbles.
 inline __m256i five_bit_codes(const uint8_t* bits) {
-    const __m256i order = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
-                                           0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
-    const __m256i bit = _mm256_setr_epi32(0x08040201, 0x08040201, 0x08040201, 0x08040201, static_cast<int>(0x80402010),
-                                          static_cast<int>(0x80402010), static_cast<int>(0x80402010),
-                                          static_cast<int>(0x80402010));
+    const __m256i order = _mm256_setr_epi64x(0, 0x0101010101010101ll, 0x0202020202020202ll, 0x0303030303030303ll);
+    const __m256i bit = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
     const __m256i h = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(u32(bits))), order);
     const __m256i top = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(h, bit), bit), _mm256_set1_epi8(0x10));
-    return _mm256_or_si256(nibble_codes(bits + 4), top);
+    return _mm256_or_si256(blend_nibbles(bits + 4), top);
 }
 
 struct Q5_0Dec {
     static constexpr int kElems = 32, kBytes = 22;
+    static constexpr bool kUnpacked = true;
     using Block = BlockScale;
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
         byte_floats(five_bit_codes(blk + 2), code_offset(16), g);
@@ -68,6 +74,7 @@ struct Q5_0Dec {
 
 struct Q5_1Dec {
     static constexpr int kElems = 32, kBytes = 24;
+    static constexpr bool kUnpacked = true;
     using Block = ScaleMin;
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
         byte_floats(five_bit_codes(blk + 4), code_offset(0), g);
