@@ -36,18 +36,67 @@ ROW_FN float odd_multiple(float d, uint32_t f19) { return d * fmaf(32.0f, __uint
 /// How a type's rows are read.  256 values take kBytes, values 32 g + first(l) + (0 to 3) and those kStep further are v of
 /// thread l of four: at(b, d, table, g, l, v) with the 256 values' bytes at b, an even address in shared memory (with
 /// kWords, b + 2 lies on a word's), d = unit_of(b), and the kEntries of the type's table, entry(i) for each.
-/// kStep is 4, 8 or 16.
+/// kStep is 4, 8 or 16.  kAhead is the number of spans a row is read ahead: types that are decoded fast wait for the memory.
 template <QuantFormat F>
 struct Packed;
+
+/// How a warp copies a span of each of its 8 M rows to shared memory, kWide 16-byte words a row: here as they lie, with
+/// wide consecutive loads.  A type whose blocks lie on odd addresses brings its own.
+template <QuantFormat F, int M>
+struct Copy {
+    using Type = Packed<F>;
+    static constexpr int kRows = kBlockGroups * M;
+    static constexpr int kWide = (Type::kBytes + 14 + 15) / 16;   // a span at any even address
+    static constexpr int kStride = kWide | 1;                     // so that eight neighbouring rows begin in eight banks
+    static constexpr int kWords = kRows * kWide, kLoads = (kWords + 31) / 32;   // a warp's, a thread's
+    using Room = uint4[kRows][kStride];
+    struct Words {
+        uint4 q[kLoads];
+    };
+    const uint8_t* from[kLoads];
+    int word[kLoads];
+
+    template <typename At>
+    ROW_FN Copy(const At& at, int lane) {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i) {
+            const int j = min(lane + 32 * i, kWords - 1);
+            from[i] = at(j / kWide), word[i] = j % kWide;
+        }
+    }
+    /// The span `off` bytes into the rows, of which `here` are the rows'.
+    ROW_FN void load(Words& w, int off, int here) const {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(from[i]) + off;
+            w.q[i] = *reinterpret_cast<const uint4*>(min((p & ~uintptr_t{15}) + 16 * word[i], (p + here - 1) & ~uintptr_t{15}));
+        }
+    }
+    ROW_FN void store(const Words& w, int off, int lane, Room& room) const {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i) {
+            const int j = lane + 32 * i;
+            uint4 v = w.q[i];
+            if constexpr (Type::kWords) {   // two bytes later where the block's words would lie across the memory's
+                const uint32_t last = lane == 31 && i > 0 ? w.q[i > 0 ? i - 1 : 0].w : v.w, before = __shfl_sync(0xFFFFFFFFu, last, (lane + 31) & 31);
+                if (((reinterpret_cast<uintptr_t>(from[i]) + off) & 2) == 0)
+                    v = make_uint4(__funnelshift_lc(before, v.x, 16), __funnelshift_lc(v.x, v.y, 16), __funnelshift_lc(v.y, v.z, 16), __funnelshift_lc(v.z, v.w, 16));
+            }
+            if (j < kWords) room[j / kWide][word[i]] = v;
+        }
+    }
+    /// Where the span lies in a row's words; `p` is its address.
+    ROW_FN static int begin(uint32_t p) {
+        const int at = static_cast<int>(p & 15u);
+        return Type::kWords && (at & 2) == 0 ? at + 2 : at;
+    }
+};
 
 /// The shared memory of a block of T threads that sum M rows each; fill() before a __syncthreads().
 template <QuantFormat F, int M, int T>
 struct BlockRoom {
-    static constexpr int kRows = kBlockGroups * M;                      ///< of a warp
-    static constexpr int kWide = (Packed<F>::kBytes + 14 + 15) / 16;     ///< 16-byte words that hold a block at any even address
-    static constexpr int kStride = kWide | 1;                          ///< so that eight neighbouring rows begin in eight banks
     uint16_t table[Packed<F>::kEntries];
-    uint4 rows[T / 32][kRows][kStride];
+    alignas(16) typename Copy<F, M>::Room rows[T / 32];
     ROW_FN void fill() {
         for (int i = threadIdx.x; i < Packed<F>::kEntries; i += T) table[i] = Packed<F>::entry(i);
     }
@@ -58,60 +107,41 @@ struct BlockRoom {
 template <QuantFormat F, int M, int V, int T, typename At>
 ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* const (&x)[V], int n_in, float (&sum)[M][V]) {
     using Type = Packed<F>;
-    using Room = BlockRoom<F, M, T>;
     constexpr int kBlock = kBlockElems<F>;   // a row of smaller blocks than 256 values may end within a span
     const int bytes = kBlock < kSpan ? n_in / kBlock * (Type::kBytes / (kSpan / kBlock)) : 0;
-    constexpr int kWords = Room::kRows * Room::kWide, kLoads = (kWords + 31) / 32;   // a thread's, for a block of each row
     const int lane = threadIdx.x & 31, l = lane & 3;
-    uint4 (&mine)[Room::kRows][Room::kStride] = room.rows[threadIdx.x >> 5];
-
-    const uint8_t* from[kLoads];
-    int word[kLoads];
-#pragma unroll
-    for (int i = 0; i < kLoads; ++i) {
-        const int j = min(lane + 32 * i, kWords - 1);
-        from[i] = at(j / Room::kWide), word[i] = j % Room::kWide;
-    }
-    const auto load = [&](uint4 (&q)[kLoads], int off) {
-#pragma unroll
-        for (int i = 0; i < kLoads; ++i) {
-            const uintptr_t p = reinterpret_cast<uintptr_t>(from[i]) + off;
-            // no word past the last of the span
-            const int here = kBlock < kSpan ? min(static_cast<int>(Type::kBytes), bytes - off) : Type::kBytes;
-            q[i] = *reinterpret_cast<const uint4*>(min((p & ~uintptr_t{15}) + 16 * word[i], (p + here - 1) & ~uintptr_t{15}));
-        }
-    };
-    const auto store = [&](const uint4 (&q)[kLoads], int off) {
-#pragma unroll
-        for (int i = 0; i < kLoads; ++i) {
-            const int j = lane + 32 * i;
-            uint4 v = q[i];
-            if constexpr (Type::kWords) {   // two bytes later where the block's words would lie across the memory's
-                const uint32_t last = lane == 31 && i > 0 ? q[i > 0 ? i - 1 : 0].w : v.w, before = __shfl_sync(0xFFFFFFFFu, last, (lane + 31) & 31);
-                if (((reinterpret_cast<uintptr_t>(from[i]) + off) & 2) == 0)
-                    v = make_uint4(__funnelshift_lc(before, v.x, 16), __funnelshift_lc(v.x, v.y, 16), __funnelshift_lc(v.y, v.z, 16), __funnelshift_lc(v.z, v.w, 16));
-            }
-            if (j < kWords) mine[j / Room::kWide][word[i]] = v;
-        }
-    };
+    typename Copy<F, M>::Room& mine = room.rows[threadIdx.x >> 5];
+    const Copy<F, M> copy(at, lane);
+    const auto load = [&](typename Copy<F, M>::Words& w, int off) { copy.load(w, off, kBlock < kSpan ? min(static_cast<int>(Type::kBytes), bytes - off) : Type::kBytes); };
 
     float a[M][V][8] = {};
-    int start[M];   // of the thread's rows, modulo 16
+    uint32_t start[M];   // of the thread's rows, the address's low bits
 #pragma unroll
-    for (int m = 0; m < M; ++m) start[m] = static_cast<int>(reinterpret_cast<uintptr_t>(at(kBlockGroups * m + (lane >> 2))) & 15);
-    uint4 next[kLoads];
-    load(next, 0);
-    for (int s = 0, off = 0; s < n_in; s += kSpan) {
-        store(next, off);
+    for (int m = 0; m < M; ++m) start[m] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at(kBlockGroups * m + (lane >> 2))));
+    // the words of the next spans, which are on their way or wait to be stored
+    constexpr int kAhead = Type::kAhead;
+    typename Copy<F, M>::Words next[kAhead];
+#pragma unroll
+    for (int n = 0; n < kAhead; ++n)
+        if (n * kSpan < n_in) load(next[n], n * Type::kBytes);
+    // All warps want the same activations at the same time, so without reading them ahead each new span of them is a wait
+    // for the memory.  A warp reads a value of every 32 bytes two spans early; `seen` keeps the compiler from dropping it.
+    uint32_t early[V], seen = 0;
+    const auto touch = [&](int k, int from) { return from < n_in ? __float_as_uint(x[k][min(from + 8 * lane, n_in - 1)]) : 0u; };
+#pragma unroll
+    for (int k = 0; k < V; ++k) early[k] = touch(k, kSpan);
+    const auto sum_span = [&](typename Copy<F, M>::Words& w, int s, int off) {
+        copy.store(w, off, lane, mine);
         __syncwarp();
-        if (s + kSpan < n_in) load(next, off + Type::kBytes);
+        if (s + kAhead * kSpan < n_in) load(w, off + kAhead * Type::kBytes);
+#pragma unroll
+        for (int k = 0; k < V; ++k) seen ^= early[k], early[k] = touch(k, s + 2 * kSpan);
         const uint8_t* b[M];
         float d[M];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            int p = (start[m] + off) & 15;
-            if (Type::kWords && (p & 2) == 0) p += 2;
-            b[m] = reinterpret_cast<const uint8_t*>(mine[kBlockGroups * m + (lane >> 2)]) + p, d[m] = Type::unit_of(b[m]);
+            b[m] = reinterpret_cast<const uint8_t*>(mine[kBlockGroups * m + (lane >> 2)]) + Copy<F, M>::begin(start[m] + off);
+            d[m] = Type::unit_of(b[m]);
         }
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
@@ -134,9 +164,12 @@ ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* cons
                 }
             }
         }
-        off += Type::kBytes;
         __syncwarp();   // the blocks are read before the next are stored
-    }
+    };
+    for (int s = 0, off = 0; s < n_in;)
+#pragma unroll
+        for (int n = 0; n < kAhead && s < n_in; ++n, s += kSpan, off += Type::kBytes) sum_span(next[n], s, off);
+    reinterpret_cast<volatile uint32_t*>(&mine)[lane] = seen;
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -162,11 +195,10 @@ ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* cons
 template <QuantFormat F, int M, int V, int T>
 __global__ void __launch_bounds__(T) block_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in,
                                                  const float* __restrict__ x, float* __restrict__ out, int64_t ld_out) {
-    using Room = BlockRoom<F, M, T>;
-    __shared__ Room room;
+    __shared__ BlockRoom<F, M, T> room;
     room.fill();
     __syncthreads();
-    const int first = (blockIdx.x * (T / 32) + (threadIdx.x >> 5)) * Room::kRows, g = (threadIdx.x & 31) >> 2;
+    const int first = (blockIdx.x * (T / 32) + (threadIdx.x >> 5)) * kBlockGroups * M, g = (threadIdx.x & 31) >> 2;
     if (first >= n_out) return;
     const float* xk[V];
 #pragma unroll

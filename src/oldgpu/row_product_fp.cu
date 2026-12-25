@@ -7,7 +7,6 @@ namespace basalt::oldgpu {
 bool row_product_fp(backend::QuantFormat fmt, const RowCall& c) {
     using enum backend::QuantFormat;
     switch (fmt) {
-        case MXFP4: row::launch_rows<MXFP4, 2, 2>(c); return true;
         case MXFP8: row::launch_rows<MXFP8, 1, 2>(c); return true;
         default: return false;
     }

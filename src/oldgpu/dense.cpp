@@ -82,6 +82,7 @@ Dense::~Dense() {
 }
 
 bool Dense::open(const Room& room, std::string& err) {
+    half_cores_ = room.half_cores;
     const int rows = std::min(room.rows, kPiece);
     auto& mem = backend::WeightMemory::instance();
     cudaError_t e = cudaSuccess;
@@ -111,6 +112,7 @@ void Dense::load(Matrix& m) const {
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
     if (!same_x) coded_ = nullptr;
     if (ld_out == 0) ld_out = m.n_out;
+    cores = cores && (half_cores_ || !on_half(m.type));
     const bool lanes = m.on_cpu && !cores;
     if (!lanes && ld_out != m.n_out && rows > 1 && (on_half(m.type) || (m.type == kQ8 && !(cores && m.int8))))
         return err = "rows of out apart: not for the products of type " + std::to_string(m.type), false;
