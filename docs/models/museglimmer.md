@@ -145,11 +145,18 @@ with fp16 cells), or two 16 GB cards for the pack.
 ## Cards without FP4 tensor cores
 
 Tegel's builds ([building](../oldgpu/BUILD.md)) run the packs made from GGUFs ([model file](../model-file/museglimmer.md))
-on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type:
+on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, after `uv sync`:
 
 ```sh
-bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
+uv tool run --from huggingface-hub hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+    Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+    --drafter models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
+    --out models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --name "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"
+bin/basalt serve models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
 ```
+
+The model has 13.4 GB, the drafter 1.9 GB and the pack 15.3 GB, so 31 GB of disk while all are there. The pack does not need the GGUFs.
 
 The drafter's file was replaced on 23 December 2026: the selector and the convolutions are in BF16 now, no longer in Q4_K. Both files
 work; take the current one. With it, 104 of 435 drafts were kept on a prompt where the older file kept 100 of 495, one prompt only.
@@ -173,7 +180,7 @@ hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF dflash-Muse-Glimmer-1.
   no bit.
 - **Limits.** One request at a time, FP16 keys and values, no images or video.
 
-What has run with the whole model, the 15.1 GB pack of the command above, with 4,096 tokens of context:
+What has run with the whole model, a pack of 15.1 GB with the older drafter file, with 4,096 tokens of context:
 
 - **RTX 3070 with an RTX 2070 SUPER:** the server with the drafter answers a question and a follow-up turn correctly. After a
   33-token prompt, 24 rows of logits have the same bits as on the GTX 1080. After a 3,172-token prompt, 6 rows have the same bits

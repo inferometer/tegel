@@ -98,12 +98,12 @@ that a flipped byte is refused.
 `--drafter` names one:
 
 ```sh
-python3 tools/convert/convert.py \
+.venv/bin/python tools/convert/convert.py \
   --gguf models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
-  --drafter models/DFLASH.gguf \
-  --out models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.basalt \
+  --drafter models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
+  --out models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt \
   --name "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"
-python3 tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf --drafter models/DFLASH.gguf
+.venv/bin/python tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf --drafter DRAFTER.gguf
 ```
 
 Every tensor keeps the GGUF's bytes and type, and lies in the pack once: nothing is dequantized, requantized or rounded.
