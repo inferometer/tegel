@@ -117,8 +117,7 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
     std::normal_distribution<float> normal;
     std::vector<float> random(P * H * 2 * D + 4096);
     for (float& f : random) f = normal(rng);
-    int64_t cut = 0;
-    const auto rows_at = [&](int pos, int rows, bool prompt, int layer) {
+    const auto rows_of = [&](int layer, int pos, int rows, bool prompt, bool in_pieces) {
         const auto some = [&](float* to, size_t n) { cu(cudaMemcpy(to, random.data() + rng() % 4096, n * 4, cudaMemcpyHostToDevice), "upload"); };
         const size_t R = static_cast<size_t>(rows);
         some(q, R * H * D), some(qf, R * H * 2 * D), some(k, R * KV * D), some(v, R * KV * D);
@@ -138,9 +137,8 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
         };
         attend(whole, 0, rows, 0);
         for (int from = 0, to = rows; from < rows; from = to, to = rows) {
-            if (!history.fetch(layer, ids, steps, pos + rows, from, rows, to, err)) return check(false, name + ": " + err);
+            if (!history.fetch(layer, ids, steps, pos + rows, from, rows, in_pieces, to, err)) return check(false, name + ": " + err);
             attend(history.card(layer), from, to, 1);
-            ++cut;
         }
         std::vector<float> a(R * H * D), b(a);
         bool ok = true;
@@ -151,19 +149,33 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
         }
         check(ok, name + ": " + std::to_string(rows) + (prompt ? " prompt" : " decoded") + " rows at " + std::to_string(pos));
     };
+    // both layers get the same rows, each all pieces of a chunk before the other's turn
+    const auto rows_at = [&](int pos, int rows, bool prompt, int pieces = 1) {
+        const std::mt19937 start = rng;
+        for (int layer = 0; layer < 2; ++layer) {
+            rng = start;
+            for (int p = 0; p < pieces; ++p) rows_of(layer, pos + p * rows, rows, prompt, pieces > 1);
+        }
+    };
     int pos = 0;
-    for (; pos + kPiece < 22000; pos += kPiece) rows_at(pos, kPiece, true, 1);
-    const int64_t in_prompt = history.fetched(), calls = cut;
-    for (const int n : {75, 40, 9}) rows_at(pos, n, true, 1), pos += n;
-    for (int i = 0; i < 60; ++i) rows_at(pos, 1 + i % 4, false, 1), pos += 1 + i % 4;
+    int64_t fetched[2] = {}, pieces[2] = {};   // by pieces on their own and by chunks of four
+    for (int i = 0; pos + 4 * kPiece < 24000; ++i) {
+        const int n = i % 2 == 0 ? 4 : 1;
+        (void) history.fetched();
+        rows_at(pos, kPiece, true, n), pos += n * kPiece;
+        if (pos > 12000) fetched[n / 4] += history.fetched(), pieces[n / 4] += n;
+        for (int k = 0; k < 3; ++k) rows_at(pos, 1, false), ++pos;
+    }
+    for (const int n : {75, 40, 9}) rows_at(pos, n, true), pos += n;
+    for (int i = 0; i < 60; ++i) rows_at(pos, 1 + i % 4, false), pos += 1 + i % 4;
     for (const bool written_over : {false, true}) {   // an edit goes back over cells the card still holds; a chat that returns has others in RAM
         pos -= 150;
         if (written_over) check(history.forget(err), name + ": forget");
-        for (int i = 0; i < 30; ++i) rows_at(pos, 1, false, 1), ++pos;
-        rows_at(pos, 200, true, 1), pos += 200;
+        for (int i = 0; i < 30; ++i) rows_at(pos, 1, false), ++pos;
+        rows_at(pos, 200, true), pos += 200;
     }
-    std::printf("  %s: %lld blocks fetched for %d prompt rows in %lld calls, %lld after\n", name.c_str(), static_cast<long long>(in_prompt), pos / kPiece * kPiece,
-                static_cast<long long>(calls), static_cast<long long>(history.fetched()));
+    std::printf("  %s: blocks fetched for a piece of %d rows, two layers, past 12000: %lld on its own, %lld in a chunk of four\n", name.c_str(), kPiece,
+                static_cast<long long>(fetched[0] / pieces[0]), static_cast<long long>(fetched[1] / pieces[1]));
 
     // what one decoded row's fetch takes with none and with all of its blocks on the card
     std::vector<int32_t> hi(kCap), hs(ext::kQsaStepCount);
@@ -176,7 +188,7 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
             if (cold) check(history.forget(err), name + ": forget");
             cu(cudaStreamSynchronize(stream), "bench");
             const auto t0 = std::chrono::steady_clock::now();
-            check(history.fetch(0, ids, steps, 21001, 0, 1, to, err), name + ": fetch");
+            check(history.fetch(0, ids, steps, 21001, 0, 1, false, to, err), name + ": fetch");
             cu(cudaStreamSynchronize(stream), "bench");
             us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 30;
         }

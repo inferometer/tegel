@@ -383,7 +383,7 @@ private:
         const float* qsa_iq_norm = nullptr;
         const float* qsa_ik_norm = nullptr;
         QsaIndexerBuffers qsa_ib;
-        QsaKvPools qsa_on_card;     // the K/V, or with history_ the blocks of it that the card keeps
+        QsaKvPools qsa_on_card;     // the K/V, unless history_ has it
 
         // MoE / shared / router
         SharedExpertGatedPlan shared;
@@ -777,7 +777,7 @@ private:
 
     bool run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt);
     bool run_layer(int li, int rows, bool prompt);
-    bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt);
+    bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt);
     bool append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows);
     bool run_moe_layer(LayerRuntime& L, int rows, bool prompt);
 
@@ -1949,10 +1949,7 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
         L.qsa_ib.pooled_stride = idx_dim;
         L.qsa_ib.block_pos = reinterpret_cast<int32_t*>(p);
         L.qsa_ib.max_cells = o_.max_context;
-        if (history_.on()) {
-            L.qsa_on_card = history_.card(L.qsa_slot);
-            continue;
-        }
+        if (history_.on()) continue;
 
         // paged KV pool for this layer
         const int64_t kv_heads = gm_.n_head_kv;
@@ -2708,7 +2705,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
                      pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc))
             return false;
         if (L.is_qsa) {
-            if (!run_qsa_layer(L, r0, n, prompt)) return false;
+            if (!run_qsa_layer(L, r0, n, rows, prompt)) return false;
             if (!mark(kStageQsa)) return false;
         } else {
             backend_ext::GdnArgs ga;
@@ -2757,7 +2754,8 @@ bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const float* raw, int64_t
     return check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append");
 }
 
-bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bool prompt) {
+/// The attention of the `rows` rows from r0 on of a chunk that has `chunk` rows.
+bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt) {
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
     const int64_t n_head = gm_.n_head;
@@ -2827,14 +2825,14 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         backend_ext::QsaAttnArgs aa;
         if (history_.on()) {
             const int64_t cells = h_steps_[(r0 + rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepNKv];
-            if (!history_.fetch(L.qsa_slot, d_ids_, steps, cells, from, rows, to, err_)) return false;
+            if (!history_.fetch(L.qsa_slot, d_ids_, steps, cells, from, rows, chunk > piece_rows_, to, err_)) return false;
             aa.history = history_.history(L.qsa_slot);
         }
         aa.q = d_qcur_ + from * n_head * hd;
         aa.q_full = d_q_full_ + from * n_head * 2 * hd;
         aa.new_k = d_kcur_ + from * n_kv * hd;
         aa.new_v = d_vcur_ + from * n_kv * hd;
-        aa.pools = L.qsa_on_card;
+        aa.pools = history_.on() ? history_.card(L.qsa_slot) : L.qsa_on_card;
         aa.ids = d_ids_ + from * cap_;
         aa.steps = steps + from * backend_ext::kQsaStepCount;
         aa.cap = cap_;
@@ -2932,7 +2930,7 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     }
     if (!row_hc_read(d_R_, L.hc_attn, d_mixed_, d_hc_inject_, rows)) return false;
     if (L.is_qsa) {
-        if (!run_qsa_layer(L, 0, rows, prompt) || !mark(kStageQsa)) return false;
+        if (!run_qsa_layer(L, 0, rows, rows, prompt) || !mark(kStageQsa)) return false;
     } else {
         const GdnPlan& g = L.gdn;
         const int64_t V = gm_.ssm_value_dim, HV = gm_.ssm_v_heads, S = gm_.ssm_state_size;

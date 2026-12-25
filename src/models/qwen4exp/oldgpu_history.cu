@@ -171,8 +171,9 @@ bool History::open(const Shape& s, const int32_t* in_order, cudaStream_t stream,
     const uint64_t layer_ram = bytes(s.qsa, s.mode, s.cells), layer_card = bytes(s.qsa, s.mode, s.places * s.qsa.page_size);
     if (const uint64_t ram = layer_ram * static_cast<uint64_t>(s.layers); (ram_ == nullptr || ram_bytes_ != ram) && !take_ram(ram, err)) return false;
     max_groups_ = 65535 / kTogether + 1;
-    const int64_t a_layer = blocks_ + 2 * s.places + kState, shared = s.places + blocks_ + max_groups_;
-    table_bytes_ = static_cast<uint64_t>(s.layers * a_layer + shared) * 4;
+    all_.places = std::min(s.places * s.layers, blocks_);
+    const auto table = [&](int64_t places) { return blocks_ + 2 * places + kState; };
+    table_bytes_ = static_cast<uint64_t>(s.layers * table(s.places) + table(all_.places) + 2 * blocks_ + max_groups_) * 4;
     card_bytes_ = layer_card * static_cast<uint64_t>(s.layers) + table_bytes_;
     auto& memory = backend::WeightMemory::instance();
     void *card = nullptr, *tables = nullptr, *counts = nullptr;
@@ -186,21 +187,26 @@ bool History::open(const Shape& s, const int32_t* in_order, cudaStream_t stream,
         close();
         return false;
     }
-    layers_.resize(static_cast<size_t>(s.layers));
     int32_t* t = tables_;
-    for (int i = 0; i < s.layers; ++i) {
-        Layer& l = layers_[static_cast<size_t>(i)];
+    const auto lay_out = [&](Layer& l, uint8_t* at) {
         l.place_of = t;
         l.block_in = l.place_of + blocks_;
-        l.used = l.block_in + s.places;
-        l.state = l.used + s.places;
-        t += a_layer;
-        l.history = pools_at(ram_ + layer_ram * static_cast<uint64_t>(i), s.qsa, s.mode, blocks_, in_order);
-        l.card = pools_at(vram_ + layer_card * static_cast<uint64_t>(i), s.qsa, s.mode, s.places, l.place_of);
+        l.used = l.block_in + l.places;
+        l.state = l.used + l.places;
+        t += table(l.places);
+        l.card = pools_at(at, s.qsa, s.mode, l.places, l.place_of);
+    };
+    layers_.resize(static_cast<size_t>(s.layers));
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        layers_[i].places = s.places;
+        lay_out(layers_[i], vram_ + layer_card * i);
+        layers_[i].history = pools_at(ram_ + layer_ram * i, s.qsa, s.mode, blocks_, in_order);
     }
+    lay_out(all_, vram_);
     missed_ = t;
-    first_ = missed_ + s.places;
+    first_ = missed_ + blocks_;
     counts_ = first_ + blocks_;
+    if (!good(cudaMemsetAsync(tables_, 0, table_bytes_, stream_), "its tables", err)) return false;
     return forget(err);
 }
 
@@ -216,27 +222,36 @@ void History::close() {
     layers_.clear();
 }
 
+/// No block has a place, no place a block, and every place was last used long ago.
+bool History::empty(Layer& l, std::string& err) {
+    l.calls = 32;
+    return good(cudaMemsetAsync(l.place_of, 0xff, static_cast<size_t>(blocks_ + l.places) * 4, stream_), "its tables", err) &&
+           good(cudaMemsetAsync(l.used, 0, static_cast<size_t>(l.places + kState - 1) * 4, stream_), "its tables", err);
+}
+
 bool History::forget(std::string& err) {
-    for (Layer& l : layers_) {
-        // no block has a place, no place a block, and every place was last used long ago
-        l.calls = 32;
-        if (!good(cudaMemsetAsync(l.place_of, 0xff, static_cast<size_t>(blocks_ + s_.places) * 4, stream_), "its tables", err) ||
-            !good(cudaMemsetAsync(l.used, 0, static_cast<size_t>(s_.places + kState) * 4, stream_), "its tables", err))
-            return false;
-    }
+    owner_ = -1;
+    for (Layer& l : layers_)
+        if (!empty(l, err)) return false;
     return true;
 }
 
-bool History::fetch(int layer, const int32_t* ids, const int32_t* steps, int64_t cells, int from, int rows, int& to, std::string& err) {
-    Layer& l = layers_[static_cast<size_t>(layer)];
+bool History::fetch(int layer, const int32_t* ids, const int32_t* steps, int64_t cells, int from, int rows, bool in_pieces, int& to, std::string& err) {
+    if (in_pieces && owner_ != layer) {
+        if ((owner_ < 0 && !forget(err)) || !empty(all_, err)) return false;
+        owner_ = layer;
+    } else if (!in_pieces) {
+        owner_ = -1;   // the layers' own places are empty since all_ took their room
+    }
+    Layer& l = in_pieces ? all_ : layers_[static_cast<size_t>(layer)];
     const int page = static_cast<int>(s_.qsa.page_size), cap = static_cast<int>(s_.cap), left = rows - from;
     const int64_t a_row = blocks_a_row(s_.qsa, s_.cap);
     const unsigned across = static_cast<unsigned>((cap + kThreads - 1) / kThreads);
     ids += static_cast<int64_t>(from) * cap;
     steps += static_cast<int64_t>(from) * kQsaStepCount;
-    int64_t wanted = std::min<int64_t>(left * a_row, cells / page + 1);
+    int64_t wanted = std::min({left * a_row, cells / page + 1, blocks_});
     to = rows;
-    if (wanted > s_.places) {
+    if (wanted > l.places) {
         const int groups = (left + kTogether - 1) / kTogether;
         if (!good(cudaMemsetAsync(first_, 0x7f, static_cast<size_t>(blocks_) * 4, stream_), "its tables", err) ||
             !good(cudaMemsetAsync(counts_, 0, static_cast<size_t>(groups) * 4, stream_), "its tables", err))
@@ -247,17 +262,17 @@ bool History::fetch(int layer, const int32_t* ids, const int32_t* steps, int64_t
             !good(cudaStreamSynchronize(stream_), "counting a prompt's blocks", err))
             return false;
         int g = 0;
-        for (wanted = 0; g < groups && wanted + h_counts_[g] <= s_.places; ++g) wanted += h_counts_[g];
+        for (wanted = 0; g < groups && wanted + h_counts_[g] <= l.places; ++g) wanted += h_counts_[g];
         to = std::min(rows, from + g * kTogether);
         if (to == from) return err = "internal: eight rows want more blocks than the card holds", false;
     }
     ++l.calls;
-    const Want w{ids, steps, l.place_of, l.used, missed_, l.state, cap, page, static_cast<int>(s_.places), l.calls};
+    const Want w{ids, steps, l.place_of, l.used, missed_, l.state, cap, page, static_cast<int>(l.places), l.calls};
     want_kernel<<<dim3(across, static_cast<unsigned>(to - from)), kThreads, 0, stream_>>>(w);
     place_kernel<<<1, kThreads, 0, stream_>>>(w, l.block_in);
     Fill f{};
     uint8_t* at[4];
-    planes(l.history, s_.qsa, at, f.bytes);
+    planes(layers_[static_cast<size_t>(layer)].history, s_.qsa, at, f.bytes);
     std::copy(at, at + 4, f.from);
     planes(l.card, s_.qsa, f.to, f.bytes);
     f.place_of = l.place_of, f.missed = missed_, f.state = l.state;
@@ -267,13 +282,15 @@ bool History::fetch(int layer, const int32_t* ids, const int32_t* steps, int64_t
 
 int64_t History::fetched() {
     int64_t n = 0;
-    for (Layer& l : layers_) {
+    const auto count = [&](const Layer& l) {
         int32_t s = 0;
-        if (cudaMemcpyAsync(&s, l.state + 3, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) return -1;
+        if (cudaMemcpyAsync(&s, l.state + 3, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         n += s;
-        (void) cudaMemsetAsync(l.state + 3, 0, 4, stream_);
-    }
-    return n;
+        return cudaMemsetAsync(l.state + 3, 0, 4, stream_) == cudaSuccess;
+    };
+    for (const Layer& l : layers_)
+        if (!count(l)) return -1;
+    return count(all_) ? n : -1;
 }
 
 }  // namespace basalt::models::qwen4exp::oldgpu
