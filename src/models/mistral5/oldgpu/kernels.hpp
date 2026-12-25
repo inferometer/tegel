@@ -36,10 +36,6 @@ void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel
 /// gdp_scan in place over a prompt's rows, faster and with other FP32 rounding. How the rows divide into calls does not
 /// change a bit.
 void prompt_scan(const float* conv, const float* ab, int64_t ld_ab, float* state, int rows, const GdpShape& s, float* out, void* stream);
-/// The router from its logits [rows][n_expert]: the k experts of largest sigmoid(logit) + bias (the lower index wins a
-/// tie), largest first, and their sigmoids over their sum, times scale. k at most 16, n_expert at most 512.
-void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids,
-           float* weights, void* stream);
 /// out[r] = (x[r] - mean) / sqrt(var + eps) * w + b over rows of n values, a multiple of 256, at most 4096.
 void layernorm(const float* x, const float* w, const float* b, int rows, int n, float eps, float* out, void* stream);
 /// latent_combine over pairs whose rows are on the card (e) or, where off[r * k + j] is set, in mapped host memory
