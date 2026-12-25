@@ -35,7 +35,7 @@ std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
     ExpertSide::Setup e;
     e.model = s.model, e.max_rows = s.max_rows, e.stream = s.stream;
     // every card computes a long chunk alike
-    e.rounds = s.max_rows > kSharedRows && std::all_of(cards.begin(), cards.end(), [&](int d) {
+    e.rounds = s.rounds && s.max_rows > kSharedRows && std::all_of(cards.begin(), cards.end(), [&](int d) {
         const core::OnDevice on(d);
         return s.model->rounds();
     });
