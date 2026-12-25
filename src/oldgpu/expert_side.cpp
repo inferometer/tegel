@@ -1,14 +1,14 @@
-// src/models/mistral5/oldgpu/expert_side.cpp - see expert_side.hpp.
-#include "models/mistral5/oldgpu/expert_side.hpp"
+// src/oldgpu/expert_side.cpp - see expert_side.hpp.
+#include "oldgpu/expert_side.hpp"
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
-#include "models/mistral5/oldgpu/kernels.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <algorithm>
 #include <utility>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
 namespace mx = backend::mx;
 
 namespace {
@@ -131,4 +131,4 @@ bool ExpertSide::returned(cudaStream_t reader, std::string& err) {
                             good(cudaStreamWaitEvent(reader, back_ev_, 0), "the helper's results", err));
 }
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu
