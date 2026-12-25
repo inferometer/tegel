@@ -2244,14 +2244,21 @@ bool OldGpuQwen4Runtime::hold_experts() {
     const auto in_file = [&](const std::string& why) {
         drop_experts();
         experts_in_file_ = to - from;
-        basalt::log::info("basalt generate", "layers %lld-%lld: the experts stay in the mapped file: %s",
+        basalt::log::warn("basalt generate",
+                          "layers %lld-%lld: the experts stay in the mapped file: %s. Generation is slower: the CPU computes every "
+                          "expert the card lacks, and none is sent to the card for a token",
                           static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), why.c_str());
         return true;
     };
     platform::HostMemory hm;
     const uint64_t bytes = to - from;
-    if (!platform::host_available_memory(hm) || core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) < bytes)
-        return in_file("not enough free RAM to hold them");
+    const uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) : 0;
+    if (room < bytes) {
+        char why[96];
+        std::snprintf(why, sizeof why, "they take %.1f GiB, and %.1f GiB of RAM are free for them", static_cast<double>(bytes) / 1073741824.0,
+                      static_cast<double>(room) / 1073741824.0);
+        return in_file(why);
+    }
     if (!experts_ram_.allocate(bytes, true, true, false)) return in_file("their RAM was refused");
     experts_ram_from_ = from;
     core::LoadPlan plan;
