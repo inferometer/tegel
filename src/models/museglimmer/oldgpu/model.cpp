@@ -1,6 +1,7 @@
 // src/models/museglimmer/oldgpu/model.cpp - see model.hpp.
 #include "models/museglimmer/oldgpu/model.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/museglimmer/meta.hpp"
@@ -127,11 +128,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (e == nullptr || e->type != basalt::oldgpu::kBf16 || e->bytes != static_cast<uint64_t>(g.n_vocab) * static_cast<uint64_t>(g.n_embd) * 2)
         return fail("this card's runtime reads a BF16 token_embd.weight only");
 
-    half_cores_ = true;
-    for (size_t i = 0; i < std::max<size_t>(req.gpus.cards.size(), 1); ++i) {
-        const core::OnDevice on(req.gpus.cards.empty() ? 0 : req.gpus.cards[i].device);
-        half_cores_ = half_cores_ && attend_cores();
-    }
+    std::vector<int> devices{0};
+    if (!req.gpus.cards.empty()) devices.clear();
+    for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
+    half_cores_ = core::devices_tensor_cores(devices);
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
     for (const Stage::Setup& s : stages_of(cut, req)) {

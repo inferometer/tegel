@@ -78,11 +78,10 @@ double device_h2d_gbps(int ordinal);
 void plan_sms_device(int ordinal);
 int plan_sms(int ordinal = -1);
 
-// Whether the matrix instructions (mma) of FP16 and int8 run on tensor cores: from sm_75 on, but not on the TU116 and TU117
-// (GTX 16, MX450, T400 to T1200). Those report sm_75 too and compute the same bits, but slower than with FP32 and byte dot
-// products. Told by the SM count, which never changes: they have 24 at most, a Turing card with tensor cores 30 or more.
-// Negative: the current card.
+// core::has_tensor_cores (tensor_cores.hpp) of a card; negative: the current one. False when the runtime cannot say.
 bool device_tensor_cores(int ordinal = -1);
+// The choice for a run on these cards (all_have_tensor_cores): whoever splits a model asks this once, for all of them.
+bool devices_tensor_cores(const std::vector<int>& ordinals);
 
 // Throws when there is no CUDA device.  The engine targets one architecture and must say so rather than
 // run slowly on something else: `CMakeLists.txt` refuses to COMPILE for another architecture, and

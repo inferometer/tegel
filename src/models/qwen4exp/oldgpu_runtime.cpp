@@ -4485,7 +4485,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const core::OnDevice on(next->dev_index_);
         if (e == cudaSuccess) e = core::gpu_mem_info(&there, &total);
         if (e != cudaSuccess) return fail(1, "cannot read the cards' free memory");
-        fp32_attention_ = next->fp32_attention_ = core::device_tensor_cores(dev_index_) != core::device_tensor_cores(next->dev_index_);   // the layers' bits do not go by the cut
+        fp32_attention_ = next->fp32_attention_ = !core::devices_tensor_cores({dev_index_, next->dev_index_});   // the layers' bits do not go by the cut
         const double head_here = head_speed(), head_there = next->head_speed();
         const int64_t head_rows = split_head(*next, head_here, head_there);
         const core::CutCard first{static_cast<double>(here), layer_speed(product_speed(), head_here), link_speed()};

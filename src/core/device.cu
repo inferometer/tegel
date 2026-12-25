@@ -1,6 +1,7 @@
 // src/core/device.cu - the CUDA side of the runtime core.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/tensor_cores.hpp"
 #include "basalt/core/cuda_cc.hpp"
 // TEGEL-BEGIN: old-GPU backend capability probe (T2)
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -66,31 +67,37 @@ int plan_sms(int ordinal) {
     return v;
 }
 
-bool device_tensor_cores(int ordinal) {
-    if (ordinal < 0 && cudaGetDevice(&ordinal) != cudaSuccess) {
+namespace {
+/// What the rule of tensor_cores.hpp needs of a card; zeros, which has none, when the runtime cannot say.
+CardChip chip_of(int ordinal) {
+    int major = 0, minor = 0, sms = 0;
+    if ((ordinal < 0 && cudaGetDevice(&ordinal) != cudaSuccess) || ordinal >= 64) {
         cudaGetLastError();
-        return false;
+        return {};
     }
-    enum { Unread, Without, With };
-    static std::atomic<int> cards[64];
-    std::atomic<int>& card = cards[ordinal & 63];
-    int have = card.load(std::memory_order_relaxed);
-    if (have == Unread) {
-        int major = 0, minor = 0, sms = 0;
+    static std::atomic<int> read[64];   // 1000 * SMs + compute capability, 0 until read
+    int v = read[ordinal].load(std::memory_order_relaxed);
+    if (v == 0) {
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ordinal) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ordinal) != cudaSuccess ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {
             cudaGetLastError();
-            return false;
+            return {};
         }
-        constexpr int kMostWithout = 24;
-        const int cc = 10 * major + minor;
-        const bool turing_without = cc == 75 && sms <= kMostWithout;
-        have = cc >= 75 && !turing_without ? With : Without;
-        if (card.exchange(have) == Unread && turing_without)
+        v = 1000 * sms + 10 * major + minor;
+        if (read[ordinal].exchange(v) == 0 && 10 * major + minor == 75 && !has_tensor_cores({75, sms}))
             log::info("basalt", "CUDA%d has no tensor cores: it reads prompts as a GTX 10 card does, with byte dot products and FP32 attention", ordinal);
     }
-    return have == With;
+    return {v % 1000, v / 1000};
+}
+}  // namespace
+
+bool device_tensor_cores(int ordinal) { return has_tensor_cores(chip_of(ordinal)); }
+
+bool devices_tensor_cores(const std::vector<int>& ordinals) {
+    std::vector<CardChip> chips;
+    for (const int o : ordinals) chips.push_back(chip_of(o));
+    return all_have_tensor_cores(chips);
 }
 
 int device_count() {
