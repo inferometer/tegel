@@ -154,6 +154,22 @@ __device__ __forceinline__ float lane_sum(float a) {
     return a;
 }
 
+/// lane_sum() of N sums at once: at each distance a lane keeps half of its sums and gives its partner the other half, so
+/// they take about N additions in all and not 5 N.  The sums l * N / 32 and on end in lane l's a[0], a[1], ...
+template <int N, int Off = 16>
+__device__ __forceinline__ void lane_sums(float* a) {
+    if constexpr (Off > 0) {
+        static_assert(N % (2 * Off) == 0);
+        const bool high = (threadIdx.x & Off) != 0;
+#pragma unroll
+        for (int i = 0; i < N / 2; ++i) {
+            const float low = a[i], up = a[N / 2 + i];
+            a[i] = (high ? up : low) + __shfl_xor_sync(0xFFFFFFFFu, high ? low : up, Off);
+        }
+        lane_sums<N / 2, Off / 2>(a);
+    }
+}
+
 template <>
 struct Lane<QuantFormat::IQ4_NL> {
     static constexpr int kSpan = 32, kBytes = 18;
@@ -307,11 +323,9 @@ __global__ void gemm_wide_kernel(const uint8_t* w, int64_t row_bytes, int cols, 
     if (o >= out_rows) return;
     const int lane = threadIdx.x & 31;
     const int64_t t = static_cast<int64_t>(blockIdx.y) * kWideTokens;
-    float acc[kWideRows][kWideTokens];
+    float acc[kWideTokens * kWideRows];
 #pragma unroll
-    for (int m = 0; m < kWideRows; ++m)
-#pragma unroll
-        for (int j = 0; j < kWideTokens; ++j) acc[m][j] = 0.0f;
+    for (int i = 0; i < kWideTokens * kWideRows; ++i) acc[i] = 0.0f;
     for (int base = 0; base < cols; base += 32 * kWideSteps) {
         float xk[kWideSteps][kWideTokens], v[kWideSteps][kWideRows];
 #pragma unroll
@@ -334,15 +348,15 @@ __global__ void gemm_wide_kernel(const uint8_t* w, int64_t row_bytes, int cols, 
 #pragma unroll
             for (int m = 0; m < kWideRows; ++m)
 #pragma unroll
-                for (int j = 0; j < kWideTokens; ++j) acc[m][j] = fmaf(v[n][m], xk[n][j], acc[m][j]);
+                for (int j = 0; j < kWideTokens; ++j) acc[j * kWideRows + m] = fmaf(v[n][m], xk[n][j], acc[j * kWideRows + m]);
     }
+    constexpr int kSums = kWideTokens * kWideRows;
+    lane_sums<kSums>(acc);
 #pragma unroll
-    for (int m = 0; m < kWideRows; ++m)
-#pragma unroll
-        for (int j = 0; j < kWideTokens; ++j) {
-            const float a = lane_sum(acc[m][j]);
-            if (lane == 0 && o + m < out_rows) out[(t + j) * out_rows + o + m] = a;
-        }
+    for (int i = 0; i < kSums / 32; ++i) {
+        const int at = lane * (kSums / 32) + i, m = at % kWideRows;
+        if (o + m < out_rows) out[(t + at / kWideRows) * out_rows + o + m] = acc[i];
+    }
 }
 
 /// BF16 weights again, for cards whose cached reads are slow against their arithmetic: a block reads kTileRows weight rows
@@ -368,11 +382,9 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int64_t o = static_cast<int64_t>(blockIdx.x) * kTileRows, t = static_cast<int64_t>(blockIdx.y) * kTileTokens;
     const float4* xg = reinterpret_cast<const float4*>(x + (t + line) * cols) + q;
     const uint2* wg = reinterpret_cast<const uint2*>(w + (o + line) * row_bytes) + q;
-    float acc[M][J];
+    float acc[J * M];
 #pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int j = 0; j < J; ++j) acc[m][j] = 0.0f;
+    for (int i = 0; i < J * M; ++i) acc[i] = 0.0f;
     float4 xa = xg[0], xb = xg[8];
     uint2 wa = wg[0], wb = wg[8];
     for (int left = cols; left > 0; left -= kTileCols) {
@@ -391,16 +403,15 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
         for (int m = 0; m < M; ++m)
 #pragma unroll
-            for (int j = 0; j < J; ++j) acc[m][j] = fmaf(v[m].y, xk[j].y, fmaf(v[m].x, xk[j].x, acc[m][j]));
+            for (int j = 0; j < J; ++j) acc[j * M + m] = fmaf(v[m].y, xk[j].y, fmaf(v[m].x, xk[j].x, acc[j * M + m]));
         __syncthreads();
     }
+    lane_sums<J * M>(acc);
 #pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int j = 0; j < J; ++j) {
-            const float a = lane_sum(acc[m][j]);
-            if (lane == 0) out[(t + j0 + j) * out_rows + o + m0 + m] = a;
-        }
+    for (int i = 0; i < J * M / 32; ++i) {
+        const int at = lane * (J * M / 32) + i;
+        out[(t + j0 + at / M) * out_rows + o + m0 + at % M] = acc[i];
+    }
 }
 
 /// J neighbouring items share a blob.
