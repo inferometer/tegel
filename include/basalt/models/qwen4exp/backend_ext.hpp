@@ -478,16 +478,23 @@ struct QsaSelectArgs {
     int32_t* ids = nullptr;             ///< device [rows][cap] selection output
     int64_t cap = 0;
     int64_t max_blocks = 0;
+    int64_t cells = 0;                  ///< the most cells (n_kv) of a row, as the host knows it (0: few).  It picks the faster of two
+                                        ///< launches that choose the same ids from the device's steps: a wrong count costs time only
     int rows = 0;
     backend::Scratch scratch;           ///< when scores is null: >= qsa_select_scratch_bytes(rows, max_blocks)
     backend::Stream stream;
 };
 
-/// Scratch bytes QsaSelectArgs::scratch needs when QsaSelectArgs::scores is null: packed block scores
-/// [rows][max_blocks] FP32 (256-byte aligned).
+inline constexpr int kQsaSelectGroup = 8;   ///< blocks of a group; the choice among many cells keeps each group's largest key
+
+/// Scratch bytes of QsaSelectArgs::scratch: packed block scores [rows][max_blocks] FP32 (256-byte aligned; unused when
+/// QsaSelectArgs::scores is given), then the groups' largest keys [rows][max_blocks / kQsaSelectGroup] (256-byte aligned).
+/// A caller that passes scores may pass no scratch: its rows then take the choice for few cells.
 inline constexpr uint64_t qsa_select_scratch_bytes(int64_t rows, int64_t max_blocks) {
     if (rows <= 0 || max_blocks <= 0) return 0;
-    return (static_cast<uint64_t>(rows) * static_cast<uint64_t>(max_blocks) * 4ull + 255ull) & ~255ull;
+    const uint64_t groups = (static_cast<uint64_t>(max_blocks) + kQsaSelectGroup - 1) / kQsaSelectGroup;
+    return ((static_cast<uint64_t>(rows) * static_cast<uint64_t>(max_blocks) * 4ull + 255ull) & ~255ull) +
+           ((static_cast<uint64_t>(rows) * groups * 4ull + 255ull) & ~255ull);
 }
 
 /// QSA KV pool format and views.  v1 supports F16 and INT8 only (upstream NVFP4/K8V4/K8V5 pools are refused):
