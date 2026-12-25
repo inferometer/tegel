@@ -367,8 +367,29 @@ int main() {
         }
 
         // buffers in the caller's memory, the groups prepared one by one before the routing, every fifth expert without a row;
-        // twice in different memory of different size: the same bits as the share above
-        {
+        // twice in different memory of different size, and with the cards' parts exchanged: the same bits as the share above
+        for (const int owner : {0, 1}) {
+            const int helper = 1 - owner;
+            const basalt::core::OnDevice at(owner);
+            float *x = dx, *out = ddst;
+            cudaStream_t s = st;
+            std::vector<basalt::prefill::PeerShare::Expert> some = ex;
+            std::vector<uint8_t*> pinned;
+            if (owner == 1) {   // its input and output lie there, every expert in host memory
+                std::vector<float> hx((size_t) T * N);
+                cudaMemcpy(hx.data(), dx, hx.size() * 4, cudaMemcpyDeviceToHost);
+                ck(cudaMalloc(&x, hx.size() * 4), "x on the second card");
+                ck(cudaMalloc(&out, (size_t) T * K * N * 4), "dst on the second card");
+                ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x");
+                ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+                for (int e = 0; e < E / 2; ++e) {
+                    pinned.push_back(nullptr);
+                    ck(cudaHostAlloc((void**) &pinned.back(), g.stride, cudaHostAllocPortable), "host blob");
+                    std::memcpy(pinned.back(), blobs[(size_t) e].data(), g.bytes);
+                    some[(size_t) e].blob = pinned.back();
+                    some[(size_t) e].on_peer = false;
+                }
+            }
             basalt::prefill::PeerShare::Dims d;
             d.n_embd = N;
             d.n_ff = FF;
@@ -383,9 +404,8 @@ int main() {
             d.lent = d.inputs_by_kernel = true;
             basalt::prefill::PeerShare share;
             std::string err;
-            if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            if (!share.open(owner, helper, d, err)) throw std::runtime_error(err);
             if (std::string none; share.lend(nullptr, 0, none) || none.empty()) ++fail;
-            std::vector<basalt::prefill::PeerShare::Expert> some = ex;
             for (int e = 0; e < E; ++e) {
                 some[(size_t) e].group = e % 4 == 0;
                 if (e % 5 == 4) some[(size_t) e].n = 0;
@@ -396,7 +416,7 @@ int main() {
                 const uint64_t bytes = basalt::prefill::PeerShare::peer_bytes(fits) + 512;
                 void* lent = nullptr;
                 {
-                    const basalt::core::OnDevice od(1);
+                    const basalt::core::OnDevice od(helper);
                     ck(cudaMalloc(&lent, bytes), "lent memory");
                     cudaMemset(lent, 0x7f, bytes);
                 }
@@ -405,23 +425,29 @@ int main() {
                 int groups = 0;
                 for (; share.prepare_group(L, {some.begin() + 4 * groups, some.begin() + 4 * groups + 4}); ++groups) {}
                 if (groups != bufs || share.preparing() > groups) ++fail;
-                cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
-                if (!share.run(L, dx, T, some, ddst, st, err)) throw std::runtime_error(err);
-                if (!share.join(st, err) || !share.settle(err)) throw std::runtime_error(err);
-                ck(cudaStreamSynchronize(st), "lent share");
+                cudaMemsetAsync(out, 0, (size_t) T * K * N * 4, s);
+                if (!share.run(L, x, T, some, out, s, err)) throw std::runtime_error(err);
+                if (!share.join(s, err) || !share.settle(err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(s), "lent share");
                 {
-                    const basalt::core::OnDevice od(1);
+                    const basalt::core::OnDevice od(helper);
                     cudaFree(lent);
                 }
                 std::vector<float> block((size_t) T * K * N);
-                cudaMemcpy(block.data(), ddst, block.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(block.data(), out, block.size() * 4, cudaMemcpyDeviceToHost);
                 size_t r = 0;
                 int64_t same = 0, n = 0;
                 for (int e = 0; e < E; ++e)
                     for (int i = 0; i < some[(size_t) e].n; ++i, ++n)
                         same += std::memcmp(first.data() + (size_t) rt.pairs[(size_t) e][(size_t) i] * N, block.data() + N * r++, (size_t) N * 4) == 0;
-                std::printf("peer share in lent memory, %d groups prepared one by one: %lld/%lld rows bitwise\n", groups, (long long) same, (long long) n);
+                std::printf("card %d helps card %d in lent memory, %d groups prepared one by one: %lld/%lld rows bitwise\n", helper, owner, groups, (long long) same, (long long) n);
                 if (same != n) ++fail;
+            }
+            if (owner == 1) {
+                cudaFree(x);
+                cudaFree(out);
+                cudaStreamDestroy(s);
+                for (uint8_t* h : pinned) cudaFreeHost(h);
             }
         }
 
