@@ -44,15 +44,19 @@ logits were not compared with llama.cpp's.
 
 ## Checked through the server
 
-One run each on an RTX 2070 SUPER, commit 0213c9320, temperature 0:
+One run each on an RTX 2070 SUPER, temperature 0:
 
-- **Chat:** a short question without thinking and a calculation with thinking were answered correctly.
-- **Tool call:** the call was right (name, city and unit), but the model repeated it ten times, up to the reply's limit of 400 tokens. The
-  cause is not known; llama.cpp was not asked the same. With the tool's result the answer was right.
+- **Chat** (commit 0213c9320): a short question without thinking and a calculation with thinking were answered correctly.
+- **Tool calls** (commit 34ba5b988): one call ended the turn, with `tool_choice` auto and required; a question about two cities gave two calls, and one
+  with `parallel_tool_calls: false`. With the tool's result the answer was right. Before that commit the
+  same request repeated its call ten times, up to the reply's limit: the tool grammar, which is on by default, did not let the model end
+  its turn after the line break it writes behind a call.
 
-A continued chat and a cold read of the same text can differ slightly. With 2,100 tokens kept from the request before, the last 40 rows
+A continued chat and a cold read of the same text can differ slightly: the last token of each request is computed like a generated
+one, in FP32, and stays in the state. With 2,100 tokens kept from the request before, the last 40 rows
 of a prompt had a mean KL of 0.00036 (largest 0.0020) against a cold read at 2,561 tokens, and 0.0045 (largest 0.078) at 4,637
-tokens; the top token was the same in all 40 rows both times.
+tokens; the top token was the same in all 40 rows both times. A test build that computed that one token like the rest gave equal
+bits at 2,561, 4,100 and 4,637 tokens.
 
 The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
 RTX 3070.
