@@ -119,7 +119,7 @@ def environment_problems() -> list[str]:
     try:
         wanted = locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Basalt again"]
+        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Tegel again"]
     line = package_problem(wanted, installed_version, managed=externally_managed())
     return [line] if line else []
 
