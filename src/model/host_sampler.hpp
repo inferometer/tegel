@@ -19,6 +19,12 @@ struct HostDraw {
     int history_len = 0;
 };
 
+/// Names the request field in `p` that sample_host() does not implement; empty: none. A greedy draw reads none of them.
+std::string host_sampler_refusal(const kernels::SamplerParams& p);
+/// All of those fields, as a word of the engine's INFO line: the server leaves its defaults for them out.
+inline constexpr const char* kHostSamplerLacks =
+    " undrawn=thinking_temperature,tfs,typical,top_a,xtc_probability,dynatemp_min,dynatemp_max,smoothing_factor";
+
 /// Greedy, or temperature / top-k / top-p / min-p with the repetition, frequency and presence penalties. The draw
 /// depends on (seed, counter) only. False with `err` for a sampler option outside that list or a row with no token left.
 /// The device pointers in `p` are not read.
@@ -27,6 +33,9 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
 
 /// The ids whose logit `bias` lowers, ascending; false when it may raise one.
 bool lowered_by(const float* bias, int n_vocab, std::vector<int32_t>& ids);
+
+/// The pick's log probability and the row's `top` likeliest tokens, kLogprobStride floats (basalt/kernels/logprobs.hpp).
+void logprobs_host(const float* logits, int n_vocab, int32_t pick, int top, float* out);
 
 /// Some of a row's likeliest tokens with their logits, by ascending id: no token left out is above one of them.
 struct ShortList {

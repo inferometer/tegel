@@ -1,7 +1,7 @@
 // src/oldgpu/dense.hpp - the dense matrices of a pack, each in the type the pack stores it in, and their products.
 //
 // Two arithmetics. `cores` false: FP32 on every card, for a decoded window or a short chunk; a row's bits are its own, in any
-// call (dense_rows.hpp has the kernels per type). `cores` true: a long prompt chunk on the card's tensor cores or byte dot
+// call (row_product.hpp). `cores` true: a long prompt chunk on the card's tensor cores or byte dot
 // products, the activations rounded to 8 bits (16 against Q8_0, FP16 against BF16 and MXFP8).
 //
 // A stage keeps one Dense per card: need() every matrix, open(), then load() and run() each.
@@ -27,6 +27,7 @@ struct Matrix {
     bool int8 = false;   ///< the int8 products take it (Dense::load)
     size_t tail = 0;     ///< zeros behind the last row
     bool by_column = false;   ///< in the form of q8_columns.hpp, for inputs that are mostly zero (lay)
+    bool on_cpu = false; ///< the CPU may compute its few rows: Q8_0 and FP8 rows then keep the CPU's order of sums on the card too
 };
 /// The bytes of [n_out][n_in] in `type`; 0 for a type or a width without products here.
 uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in);
@@ -51,7 +52,7 @@ public:
         bool half = false;    ///< FP16 rows
         bool codes = false;   ///< 8-bit rows
         bool wide = false;    ///< and their low halves
-        bool half_cores = true;   ///< false when another card of the run lacks FP16 tensor cores: then FP32 on all of them
+        bool half_cores = true;   ///< every card of the run has FP16 tensor cores; else no card uses them for BF16 and MXFP8
         int columns_out = 0;  ///< the most outputs of a matrix by columns
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card

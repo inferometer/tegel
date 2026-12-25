@@ -110,6 +110,41 @@ static void windows() {
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
 }
 
+/// A setting the session cannot draw with is named before the window, and the next request draws.
+static void refusals() {
+    Counting c;
+    const auto s = make_conversation_session(c, "none");
+    basalt::kernels::SamplerParams p;
+    p.think_temperature = 0.4f;
+    check(s->sampling_refusal(p).starts_with("thinking_temperature"), "a thinking temperature is refused by name");
+    p = {};
+    p.think_temperature = 0.4f, p.tfs_z = p.typical_p = p.top_a = p.xtc_prob = 0.5f, p.dyna_high = p.dyna_low + 1.0f, p.smooth_factor = 0.5f;
+    for (int named = 0; named < 7; ++named) {
+        const std::string why = s->sampling_refusal(p), field = why.substr(0, why.find_first_of(",:"));
+        check(!field.empty() && (s->info_words() + ",").find(field + ",") != std::string::npos, "the INFO line names each field that is refused");
+        if (field == "thinking_temperature") p.think_temperature = -1.0f;
+        else if (field == "tfs") p.tfs_z = 0.0f;
+        else if (field == "typical") p.typical_p = 0.0f;
+        else if (field == "top_a") p.top_a = 0.0f;
+        else if (field == "xtc_probability") p.xtc_prob = 0.0f;
+        else if (field == "dynatemp_min") p.dyna_high = p.dyna_low;
+        else p.smooth_factor = 0.0f;
+    }
+    p.penalty_last_n = 64;
+    p.penalty_freq = p.penalty_present = 0.5f;
+    check(s->sampling_refusal(p).empty(), "the penalties are drawn with");
+    const int32_t token = 9, history[2] = {0, 1};
+    int32_t next = -1;
+    DecodeRequest d;
+    d.tokens = &token;
+    d.n_tokens = 1;
+    d.next_token = &next;
+    d.sampling = &p;
+    d.history = history;
+    d.history_len = 2;
+    check(s->decode_window(d).ok() && next >= 0, "the next request draws");
+}
+
 /// Finds the likeliest tokens itself, three more than asked for, and counts the rows of logits it hands out.
 class Listing final : public Counting {
 public:
@@ -402,12 +437,13 @@ static void refused_memory() {
 #endif
 
 int main() {
+    refusals();
     short_lists();
     Counting c;
     const auto s = make_conversation_session(c, "none");
     const std::vector<int32_t> tokens = {10, 11, 12, 13, 14, 15, 16, 17};
     check(s->prefill_row_logits(), "the session says it hands out logits");
-    check(s->info_words().ends_with(" experts_vram_bytes=5 experts_ram_bytes=7 experts_file_bytes=0 trunk_host_bytes=3"),
+    check(s->info_words().find(" experts_vram_bytes=5 experts_ram_bytes=7 experts_file_bytes=0 trunk_host_bytes=3 ") != std::string::npos,
           "the session says where the weights are");
     for (int from = 0; from <= 8; ++from) {
         std::vector<int> rows;

@@ -3,6 +3,7 @@
 
 #include "backend/common/expert_math.hpp"
 #include "oldgpu/row_formats.cuh"
+#include "oldgpu/row_grid.cuh"
 
 #include <algorithm>
 
@@ -17,7 +18,8 @@ constexpr int kThreads = 128, kRows = kThreads / row::kRowThreads;   ///< of a b
 
 /// One matrix of every expert of a launch.
 struct Step {
-    const mx::Item* items;
+    const mx::Item* many;         ///< the items on the card, or null: they are in few
+    mx::Item few[kItemsInLaunch];
     int first;                    ///< item of the launch's first run
     size_t at, up_from_gate;      ///< the matrix in an expert; a gated one's up rows after its gate rows, else 0
     int64_t row_bytes;
@@ -26,6 +28,7 @@ struct Step {
     float* out;
     bool down;                    ///< x by item and out by the item's dst; else x by the item's row and out, activated, by item
     ExpertActivation act;
+    __device__ __forceinline__ mx::Item item(int i) const { return many != nullptr ? many[i] : few[i]; }
 };
 
 __device__ __forceinline__ float activated(float v, const ExpertActivation& a) {
@@ -44,10 +47,11 @@ __global__ void step_kernel(Step s) {
     const bool gated = s.up_from_gate != 0, up = gated && (group & 1);
     const int r = gated ? group >> 1 : group;
     const bool live = r < s.n_out;
-    const uint8_t* w = s.items[i].blob + s.at + (up ? s.up_from_gate : 0) + (live ? r : 0) * s.row_bytes;
+    mx::Item item[J];
     const float* x[J];
 #pragma unroll
-    for (int j = 0; j < J; ++j) x[j] = s.x + static_cast<size_t>(s.down ? i + j : s.items[i + j].row) * s.cols;
+    for (int j = 0; j < J; ++j) item[j] = s.item(i + j), x[j] = s.x + static_cast<size_t>(s.down ? i + j : item[j].row) * s.cols;
+    const uint8_t* w = item[0].blob + s.at + (up ? s.up_from_gate : 0) + (live ? r : 0) * s.row_bytes;
     float v[J];
     row::dot<F, true>(w, x, s.cols, v);
     const bool lead = live && t % row::kRowThreads == 0 && !up;
@@ -55,19 +59,56 @@ __global__ void step_kernel(Step s) {
     for (int j = 0; j < J; ++j) {
         const float other = __shfl_down_sync(0xffffffffu, v[j], row::kRowThreads);
         if (!lead) continue;
-        const size_t to = s.down ? s.items[i + j].dst : i + j;
+        const size_t to = s.down ? item[j].dst : i + j;
         s.out[to * s.n_out + r] = s.down ? v[j] : gated ? activated(v[j], other, s.act) : activated(v[j], s.act);
+    }
+}
+
+/// step_kernel for a type that is read through shared memory. Four threads own a row, with M = 2 a gate row and its up row.
+template <QuantFormat F, int M, int J>
+__global__ void __launch_bounds__(kThreads) grid_step_kernel(Step s) {
+    __shared__ row::BlockRoom<F, M, kThreads> room;
+    room.fill();
+    __syncthreads();
+    constexpr int kGroups = row::kBlockGroups;
+    const int t = threadIdx.x, first = (static_cast<int>(blockIdx.x) * (kThreads / 32) + (t >> 5)) * kGroups, r = first + ((t & 31) >> 2);
+    const int i = s.first + static_cast<int>(blockIdx.y) * J;
+    if (first >= s.n_out) return;
+    mx::Item item[J];
+    const float* x[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) item[j] = s.item(i + j), x[j] = s.x + static_cast<size_t>(s.down ? i + j : item[j].row) * s.cols;
+    const uint8_t* matrix = item[0].blob + s.at;
+    const auto at = [=](int k) {
+        return matrix + (k < kGroups ? 0 : s.up_from_gate) + min(first + k % kGroups, s.n_out - 1) * s.row_bytes;
+    };
+    float v[M][J];
+    row::block_tile<F, M, J, kThreads>(room, at, x, s.cols, v);
+    if (t % 4 != 0 || r >= s.n_out) return;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const size_t to = s.down ? item[j].dst : i + j;
+        s.out[to * s.n_out + r] = s.down ? v[0][j] : M == 2 ? activated(v[0][j], v[M - 1][j], s.act) : activated(v[0][j], s.act);
     }
 }
 
 template <QuantFormat F>
 void launch(cudaStream_t s, Step p, const mx::Runs& r) {
-    const unsigned blocks = static_cast<unsigned>((p.n_out * (p.up_from_gate ? 2 : 1) + kRows - 1) / kRows);
-    if (r.n4 > 0) step_kernel<F, 4><<<dim3(blocks, r.n4), kThreads, 0, s>>>(p);
-    p.first += 4 * r.n4;
-    if (r.n2 > 0) step_kernel<F, 2><<<dim3(blocks, r.n2), kThreads, 0, s>>>(p);
-    p.first += 2 * r.n2;
-    if (r.n1 > 0) step_kernel<F, 1><<<dim3(blocks, r.n1), kThreads, 0, s>>>(p);
+    const auto runs = [&]<int J>(int n) {
+        const auto blocks = [&](int rows, int of) { return dim3(static_cast<unsigned>((rows + of - 1) / of), static_cast<unsigned>(n)); };
+        if (n <= 0) return;
+        if constexpr (requires { row::Packed<F>::kEntries; }) {
+            constexpr int kOf = kThreads / 4;
+            if (p.up_from_gate) grid_step_kernel<F, 2, J><<<blocks(p.n_out, kOf), kThreads, 0, s>>>(p);
+            else grid_step_kernel<F, 1, J><<<blocks(p.n_out, kOf), kThreads, 0, s>>>(p);
+        } else {
+            step_kernel<F, J><<<blocks(p.n_out * (p.up_from_gate ? 2 : 1), kRows), kThreads, 0, s>>>(p);
+        }
+        p.first += J * n;
+    };
+    runs.template operator()<4>(r.n4);
+    runs.template operator()<2>(r.n2);
+    runs.template operator()<1>(r.n1);
 }
 
 bool launch(int type, cudaStream_t s, Step p, const mx::Runs& r) {
@@ -110,10 +151,19 @@ bool row_format(int type) {
 }
 
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items,
-                 const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
-    if (runs.items() <= 0) return true;
+                 mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
+    const int n = runs.items();
+    if (n <= 0) return true;
     Step p{};
-    p.items = items, p.act = act;
+    p.act = act;
+    if (n <= kItemsInLaunch) {
+        std::copy_n(items, n, p.few);
+    } else {
+        if (on_card == nullptr) return err = "the experts' items: no room on the card for " + std::to_string(n), false;
+        const cudaError_t e = cudaMemcpyAsync(on_card, items, static_cast<size_t>(n) * sizeof(mx::Item), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
+        p.many = on_card;
+    }
     p.up_from_gate = e.gated ? l.up_at : 0, p.at = e.gated ? 0 : l.up_at, p.cols = e.n_in, p.n_out = e.n_ff, p.x = x, p.out = h;
     if (runs.n8 != 0 || !launch(l.up_type, s, p, runs)) return err = "experts of type " + std::to_string(l.up_type) + " or this width have no FP32 product", false;
     p.up_from_gate = 0, p.at = l.down_at, p.cols = e.n_ff, p.n_out = e.n_in, p.x = h, p.out = out, p.down = true;

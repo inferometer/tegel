@@ -5,7 +5,7 @@
 
 #include <algorithm>
 
-class SwappedHalves final : public basalt::core::ExpertForm {
+class SwappedHalves : public basalt::core::ExpertForm {
 public:
     explicit SwappedHalves(size_t bytes) : half_(bytes / 2) {}
     void from_file(uint8_t* e, std::vector<uint8_t>&) const override { std::swap_ranges(e, e + half_, e + half_); }

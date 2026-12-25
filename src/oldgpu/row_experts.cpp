@@ -93,13 +93,13 @@ public:
             }
             (len == 8 ? runs.n8 : len == 4 ? runs.n4 : len == 2 ? runs.n2 : runs.n1) = n;
         }
+        if (!fp4) return row_experts(s, s_, at, act_, items_h_ + first, items_d_ + first, runs, l.x, hidden_, l.out, err);
         const cudaError_t e = cudaMemcpyAsync(items_d_ + first, items_h_ + first, static_cast<size_t>(n_items_ - first) * sizeof(mx::Item), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
-        if (fp4 && l.ram_form)
+        if (l.ram_form)
             return mx::mxfp4_hidden(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, err) &&
                    mxfp4_by_column(s, {s_.n_in, s_.n_ff}, items_d_ + first, runs.items(), at.down_at, hidden_, sums_, l.out, err);
-        if (fp4) return mx::mxfp4_experts(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, l.out, err);
-        return row_experts(s, s_, at, act_, items_d_ + first, runs, l.x, hidden_, l.out, err);
+        return mx::mxfp4_experts(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, l.out, err);
     }
 
     bool rounded(cudaStream_t s, const Launch& l, std::string& err) override {
@@ -186,7 +186,7 @@ RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who)
         const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
         forms_.push_back(shape_.gated || l.down_type != kMxfp4 || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }
-    by_column_ = down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
+    by_column_ = down.has_columns() && down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
 }
 
 bool RowExperts::rounds() const {

@@ -18,7 +18,7 @@ static void check(bool ok, const char* what) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
-    constexpr size_t kBlob = 1 << 20;
+    constexpr size_t kBlob = 1 << 20, kPart = ExpertCard::kPartExperts * kBlob;
     constexpr int kExperts = 70, kParts = 2;
     std::vector<uint8_t> loose(kExperts * kBlob);
     uint8_t* pinned = nullptr;
@@ -30,7 +30,7 @@ int main() {
 
     std::string err;
     ExpertCard c;
-    check(c.open({device, s, kBlob, kParts}, err), "open");
+    check(c.open({device, s, kBlob, kParts, kPart}, err), "open");
     std::vector<ExpertCard::Resident> from;
     for (int e = 0; e < 40; ++e) from.push_back({loose.data() + (size_t) (39 - e) * kBlob, {kBlob, 0}});
     cudaLaunchHostFunc(s, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr);   // fill() may leave nothing behind it
@@ -106,15 +106,21 @@ int main() {
     ExpertCard two;
     std::vector<ExpertCard::Resident> mixed;
     for (int e = 0; e < 20; ++e) mixed.push_back({loose.data() + (size_t) e * kBlob, e % 2 ? ExpertCard::Size{kSmall, kZeros} : ExpertCard::Size{kBlob, 0}});
-    ok = two.open({device, s, kRoom, kParts}, err) && two.fill(mixed, 1, kExperts, err);
+    // a part full of small ones holds half as many large ones
+    const ExpertCard::Size small{kSmall, kZeros}, large{kBlob, 0};
+    ok = two.open({device, s, kRoom, kParts, ExpertCard::kPartExperts * ExpertCard::stride(small)}, err) && two.fill(mixed, 1, kExperts, err);
     for (int p = 0; ok && p < 20; ++p) ok = starts(two.place(p), p, mixed[(size_t) p].size.bytes, mixed[(size_t) p].size.zeros);
     check(ok, "places of two sizes hold their experts and zeros");
-    ok = !two.send({{0, pinned, true}}, {kRoom, 1}, err);
+    ok = !two.send({{0, pinned, true}}, {kRoom, 1}, err) && two.fit(small) == ExpertCard::kPartExperts && two.fit(large) == ExpertCard::kPartExperts / 2;
     // large experts through both parts first, so that zeros and short copies land on old bytes
     for (int r = 0; r < kParts; ++r) {
         std::vector<ExpertCard::Source> big;
         for (int i = 0; i < ExpertCard::kPartExperts; ++i) big.push_back({20 + i, pinned + (size_t) (20 + i) * kBlob, true});
-        ok &= two.send(big, {kBlob, 0}, err) && two.done(two.take(), err);
+        ok &= !two.send(big, large, err);
+        big.resize((size_t) two.fit(large));
+        ok &= two.send(big, large, err);
+        ExpertCard::Part& p = two.take();
+        ok &= two.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && same(p.blob(big.size() - 1), 19 + (int) big.size()) && two.done(p, err);
     }
     ok &= two.send({{40, pinned + 40 * kBlob, true}, {41, loose.data() + 41 * kBlob, false}}, {kSmall, kZeros}, err);
     {
@@ -139,7 +145,7 @@ int main() {
     ExpertCard own;
     std::vector<ExpertCard::Resident> first;
     for (int e = 0; e < 20; ++e) first.push_back({loose.data() + (size_t) e * kBlob, swapped});
-    ok = own.open({device, s, kBlob, kParts, form.scratch_bytes()}, err) && own.fill(first, 1, kExperts, err);
+    ok = own.open({device, s, kBlob, kParts, kPart, form.scratch_bytes()}, err) && own.fill(first, 1, kExperts, err);
     for (int r = 0; r < kParts; ++r) {
         std::vector<ExpertCard::Source> of;
         for (int i = 0; i < ExpertCard::kPartExperts; ++i) {
@@ -157,6 +163,23 @@ int main() {
     ok &= own.settled(err);
     for (int r = 0; r < kParts; ++r) ok &= same(own.place(2 * r), 33 + 16 * r) && same(own.place(2 * r + 1), 39 + 16 * r) && in_ram(home + (size_t) r * kBlob, 2 * r);
     check(ok, "a part's experts leave RAM's form, and an expert goes back in it");
+    {   // nothing reads a part whose turn is held up, and its room is filled again
+        struct Late final : SwappedHalves {
+            using SwappedHalves::SwappedHalves;
+            cudaError_t turn(cudaStream_t t, uint8_t* e, size_t stride, int n, bool to_ram, uint8_t* scratch) const override {
+                const cudaError_t r = cudaLaunchHostFunc(t, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr);
+                return r == cudaSuccess ? SwappedHalves::turn(t, e, stride, n, to_ram, scratch) : r;
+            }
+        };
+        const Late late(kBlob);
+        ok = own.send({{50, pinned + 50 * kBlob, true}}, {kBlob, 0, &late}, err);
+        own.take();
+        for (int e = 51; ok && e < 51 + kParts; ++e) ok = own.send({{e, loose.data() + (size_t) e * kBlob, false}}, swapped, err) && (e == 50 + kParts || own.done(own.take(), err));
+        ok = ok && own.settled(err);
+        ExpertCard::Part& p = own.take();
+        ok = ok && own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && same(p.blob(0), 50 + kParts) && own.done(p, err);
+        check(ok, "a part nothing read is filled again after its turn");
+    }
     own.uploads().start(7, own.place(7), pinned + 60 * kBlob, swapped, true, {home, swapped});
     own.uploads().start(8, own.place(8), loose.data() + 61 * kBlob, swapped);
     ok = own.uploads().collect(true, err) && own.holds(7) && own.holds(8) && same(own.place(7), 60) && same(own.place(8), 61) && in_ram(home, 7);

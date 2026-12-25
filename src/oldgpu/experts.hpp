@@ -91,7 +91,7 @@ public:
     const std::vector<std::unique_ptr<ExpertSide>>& sides() const { return sides_; }
     /// Of the experts hold() read into RAM, copies of residents included, and of those that are neither there nor on a card.
     uint64_t held_bytes() const { return held_bytes_; }
-    uint64_t in_file_bytes() const { return in_file_bytes_; }
+    uint64_t in_file_bytes() const;
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 
@@ -162,7 +162,7 @@ private:
     int64_t lookups_ = 0, hits_ = 0;
 
     RamExperts ram_;
-    uint64_t held_bytes_ = 0, in_file_bytes_ = 0;
+    uint64_t held_bytes_ = 0;
     std::vector<const uint8_t*> blobs_;          ///< by expert: its bytes in host memory
     std::vector<uint8_t> arriving_;              ///< by expert: a copy into its RAM place is queued, an upload's `keep` (kByUpload) or another
     bool moved_ = false;                         ///< experts are on their way into places or RAM
@@ -171,7 +171,8 @@ private:
         int32_t slot;
         size_t in, out;
     };
-    std::vector<Landing> landing_;               ///< uploads whose expert `in` is still read from its RAM place while `out` goes to another
+    static constexpr size_t kNobody = SIZE_MAX;
+    std::vector<Landing> landing_;               ///< uploads whose expert `in` is still read from its RAM place while `out`, if there is one, goes to another
 };
 
 }  // namespace basalt::oldgpu

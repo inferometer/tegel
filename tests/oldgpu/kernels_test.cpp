@@ -104,7 +104,10 @@ void pairs_sum() {
 using backend::QuantFormat;
 constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  QuantFormat::Q5_K,   QuantFormat::Q6_K,
                                   QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
-                                  QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0};
+                                  QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0,
+                                  QuantFormat::Q2_K,    QuantFormat::Q3_K,   QuantFormat::Q4_0,   QuantFormat::Q4_1,
+                                  QuantFormat::Q5_0,    QuantFormat::Q5_1,   QuantFormat::IQ1_S,  QuantFormat::IQ1_M,
+                                  QuantFormat::MXFP4};
 
 void rows_from_the_host() {
     const int width = 768;
@@ -130,19 +133,27 @@ void rows_from_the_host() {
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int bytes = backend::lowbit::block_bytes(f);
-    const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K;
-    const int at = f == QuantFormat::Q6_K ? 208 : 0;
+    const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K || f == QuantFormat::Q2_K || f == QuantFormat::Q4_1 || f == QuantFormat::Q5_1;
+    const int at = f == QuantFormat::Q6_K ? 208 : f == QuantFormat::Q3_K ? 108 : f == QuantFormat::Q2_K ? 80 : 0;
     for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
         for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
+        if (f == QuantFormat::MXFP4) {   // a power of two
+            to[0] = static_cast<uint8_t>(116 + rng() % 6);
+            continue;
+        }
         for (int i = 0; i <= (two ? 1 : 0); ++i) {
             const auto scale = static_cast<uint16_t>(0x2000 + rng() % 0x400);
+            if (f == QuantFormat::IQ1_M) {   // its nibbles lie at the top of the last four words
+                for (int n = 0; n < 4; ++n) to[49 + 2 * n] = static_cast<uint8_t>((to[49 + 2 * n] & 15) | ((scale >> (4 * n)) & 15) << 4);
+                continue;
+            }
             std::memcpy(to + at + 2 * i, &scale, 2);
         }
     }
 }
 
 /// Experts of two types, a card's against the CPU's.
-void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act) {
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11) {
     const auto cols = [](QuantFormat f, int narrow, int wide) { return backend::lowbit::block_elems(f) <= 64 ? narrow : wide; };
     ExpertShape s;
     s.n_in = cols(up, 576, 768), s.n_ff = cols(down, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
@@ -156,7 +167,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act)
     const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
     std::vector<uint8_t> w(stride * 3);
     for (int e = 0; e < 3; ++e) random_rows(up, &w[e * stride], s.n_ff * (gated ? 2 : 1), s.n_in), random_rows(down, &w[e * stride + l.down_at], s.n_in, s.n_ff);
-    const int rows = 11, pairs = rows * s.n_used;   // runs of every length
+    const int pairs = rows * s.n_used;   // 11 rows: runs of every length
     std::vector<int32_t> ids(pairs);
     std::vector<std::vector<int32_t>> of(3);
     for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
@@ -226,6 +237,7 @@ int main() {
         refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});
         refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
+        experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;

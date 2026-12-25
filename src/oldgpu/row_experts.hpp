@@ -32,12 +32,14 @@ private:
     const char* who_;
 };
 
+constexpr int kItemsInLaunch = 64;   ///< items that travel in a launch's arguments
 /// Whether row_experts reads rows of this ggml type.
 bool row_format(int type);
 /// One layer's experts in FP32: h[i] = the activation of items[i].blob's gate and up rows times x[items[i].row], then
-/// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats.
+/// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats. Up to kItemsInLaunch items
+/// travel with the launches; more are copied to `on_card`, from page-locked memory that stays as it is until then.
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items,
-                 const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
+                 backend::mx::Item* on_card, const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
 /// x = max(cap tanh(x / cap), 0)^2, or max(x, 0)^2 with cap 0, n values.
 bool relu2_values(cudaStream_t s, float* x, int64_t n, float cap, std::string& err);
 

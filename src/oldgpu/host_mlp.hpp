@@ -17,6 +17,9 @@ namespace basalt::oldgpu {
 struct Mlp {
     Matrix gate, up, down;
 };
+/// Sets Matrix::on_cpu where the card has rows with the CPU's bits. A model that may keep an MLP in host memory calls it for all of
+/// them, so that the output does not depend on which one that is.
+void share_with_cpu(Mlp& m);
 
 class HostMlps {
 public:

@@ -10,12 +10,23 @@ set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES "${BAS
 # TEGEL-END
 target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
+# the glue between the products runs on every card
+add_library(museglimmer_glue STATIC src/models/museglimmer/kernels/glue.cu)
+target_include_directories(museglimmer_glue PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(museglimmer_glue PUBLIC ${_gpu_runtime_target})
+if(BASALT_TEGEL_OLDGPU)   # the attention for cards without FP4 tensor cores
+  set_target_properties(museglimmer_glue PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  add_library(museglimmer_oldgpu STATIC src/models/museglimmer/oldgpu/kernels.cu src/models/museglimmer/oldgpu/attend_chunk.cu)
+  target_include_directories(museglimmer_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(museglimmer_oldgpu PUBLIC museglimmer_glue ${_gpu_runtime_target})
+  set_target_properties(museglimmer_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/attn_prompt.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_prompt.cu)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
+target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 museglimmer_glue ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
@@ -25,6 +36,11 @@ target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
   ${_gpu_runtime_target})
+if(BASALT_TEGEL_OLDGPU)
+  target_sources(model_museglimmer PRIVATE src/models/museglimmer/oldgpu/model.cpp src/models/museglimmer/oldgpu/stage.cpp
+    src/models/museglimmer/oldgpu/drafter.cpp)
+  target_link_libraries(model_museglimmer PUBLIC museglimmer_oldgpu tegel_oldgpu)
+endif()
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
@@ -69,6 +85,14 @@ if(BUILD_TESTING)
   add_executable(museglimmer_attn_parity tests/models/museglimmer/attn_parity.cpp)
   target_link_libraries(museglimmer_attn_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
+  if(BASALT_TEGEL_OLDGPU)
+    # the attention, the drafter's convolutions and the picks of oldgpu/ against double references (GPU, synthetic)
+    add_executable(museglimmer_oldgpu_parity src/models/museglimmer/oldgpu/kernels_parity.cpp)
+    target_include_directories(museglimmer_oldgpu_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(museglimmer_oldgpu_parity PRIVATE museglimmer_oldgpu museglimmer_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME museglimmer_oldgpu_parity COMMAND museglimmer_oldgpu_parity)
+    set_tests_properties(museglimmer_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)
   add_executable(museglimmer_glue_parity tests/models/museglimmer/glue_parity.cu)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})

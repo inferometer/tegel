@@ -142,6 +142,7 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    std::string sampling_refusal(const kernels::SamplerParams& p) const override;
     Result set_logit_bias(const float* bias) override;
     // session_decode.cpp
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -175,12 +176,14 @@ private:
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
 
-    // TEGEL-BEGIN: backend sample dispatch returns errors from the op; upstream path always succeeds (T5)
-    model::Result draw(int T) { return draw(T, st_.stream); }
-    model::Result draw(int T, cudaStream_t stream);
+    void draw(int T) { draw(T, st_.stream); }
+    void draw(int T, cudaStream_t stream);
+    // TEGEL-BEGIN: the backend path draws on the host (session_decode.cpp)
+    Result host_draw(const uint32_t* allow_mask, const float* bias, int32_t& token) const;
+    float* h_logits_ = nullptr;        // page-locked: the last window's row
+    std::vector<float> h_bias_;        // the request's logit bias; empty: none
+    std::vector<int32_t> h_history_;   // the tokens before the row's pick
     // TEGEL-END
-    float* be_sample_scratch_ = nullptr;
-    size_t be_sample_scratch_bytes_ = 0;
 
     struct DevFree {
         void operator()(void* p) const { cudaFree(p); }

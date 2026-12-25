@@ -1,14 +1,18 @@
 // src/model/host_sampler.cpp - see host_sampler.hpp.
 #include "model/host_sampler.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <utility>
 
 namespace basalt::model {
 
@@ -23,19 +27,6 @@ uint64_t splitmix64(uint64_t x) {
 
 double uniform(uint64_t seed, uint64_t counter) {
     return static_cast<double>(splitmix64(seed ^ (counter * 0x9e3779b97f4a7c15ull)) >> 11) * 0x1.0p-53;
-}
-
-bool supported(const kernels::SamplerParams& p, std::string& err) {
-    const char* what = nullptr;
-    if (p.tfs_z > 0.0f && p.tfs_z < 1.0f) what = "tail-free sampling";
-    if (p.typical_p > 0.0f && p.typical_p < 1.0f) what = "typical_p";
-    if (p.top_a > 0.0f) what = "top_a";
-    if (p.xtc_prob > 0.0f) what = "xtc";
-    if (p.dyna_low != p.dyna_high) what = "dynamic temperature";
-    if (p.smooth_factor != 0.0f) what = "smoothing";
-    if (p.think_temperature >= 0.0f) what = "a separate thinking temperature";
-    if (what != nullptr) err = std::string("the host sampler does not implement ") + what;
-    return what == nullptr;
 }
 
 bool takes_best(const kernels::SamplerParams& p) { return p.greedy || p.temperature <= 0.0f; }
@@ -165,6 +156,19 @@ const float* changed(const float* logits, int n_vocab, const kernels::SamplerPar
 
 }  // namespace
 
+std::string host_sampler_refusal(const kernels::SamplerParams& p) {
+    if (takes_best(p)) return {};
+    const char* field = p.think_temperature >= 0.0f               ? "thinking_temperature"
+                        : p.tfs_z > 0.0f && p.tfs_z < 1.0f         ? "tfs"
+                        : p.typical_p > 0.0f && p.typical_p < 1.0f ? "typical"
+                        : p.top_a > 0.0f                           ? "top_a"
+                        : p.xtc_prob > 0.0f                        ? "xtc_probability"
+                        : p.dyna_low != p.dyna_high                ? "dynatemp_min, dynatemp_max"
+                        : p.smooth_factor != 0.0f                  ? "smoothing_factor"
+                                                                   : nullptr;
+    return field != nullptr ? std::string(field) + ": not available for this model on this card" : std::string();
+}
+
 /// A million or more operations a draw, hence the build for AVX2 beside the plain one.
 BASALT_ALSO_AVX2
 double softmax_sum(const float* l, int n, double top, double temperature) {
@@ -251,7 +255,10 @@ int32_t pick_token(const float* logits, int n, float highest, const kernels::Sam
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err) {
     const bool greedy = takes_best(p);
-    if (!greedy && !supported(p, err)) return false;
+    if (std::string lacks = host_sampler_refusal(p); !lacks.empty()) {
+        err = std::move(lacks);
+        return false;
+    }
     std::vector<float> own;
     logits = changed(logits, n_vocab, p, d, own);
     const float highest = largest(logits, n_vocab);
@@ -262,6 +269,26 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
     token = greedy ? static_cast<int32_t>(std::find(logits, logits + n_vocab, highest) - logits)
                    : pick_token(logits, n_vocab, highest, p, nullptr);
     return true;
+}
+
+void logprobs_host(const float* logits, int n_vocab, int32_t pick, int top, float* out) {
+    const float peak = *std::max_element(logits, logits + n_vocab);
+    double sum = 0.0;
+    for (int v = 0; v < n_vocab; ++v) sum += std::exp(static_cast<double>(logits[v]) - peak);
+    const float norm = static_cast<float>(peak + std::log(sum));
+    out[0] = logits[pick] - norm;
+    out[1] = norm;
+    top = std::min(top, kernels::kLogprobMaxTop);
+    std::vector<int32_t> ids(static_cast<size_t>(n_vocab));
+    std::iota(ids.begin(), ids.end(), 0);
+    const int listed = std::min(top, n_vocab);
+    std::partial_sort(ids.begin(), ids.begin() + listed, ids.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] != logits[b] ? logits[a] > logits[b] : a < b; });
+    for (int j = 0; j < top; ++j) {
+        const int32_t id = j < listed ? ids[static_cast<size_t>(j)] : -1;
+        std::memcpy(out + 2 + 2 * j, &id, sizeof id);
+        out[3 + 2 * j] = id >= 0 ? logits[id] - norm : -INFINITY;
+    }
 }
 
 void join_share(ShortList& l, const ShortList& next) {
@@ -321,7 +348,7 @@ bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const Hos
     if (!open_list(p)) {
         if (!sample_host(l.logits.data(), n, p, listed, token, err)) return false;
     } else {
-        if (!supported(p, err)) return false;
+        if (err = host_sampler_refusal(p); !err.empty()) return false;
         token = -1;
         // Penalties and a bias only lower a token here, so none beyond the list is above the list's lowest logit before them.
         std::vector<float> own;
