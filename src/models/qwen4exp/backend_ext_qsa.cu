@@ -74,6 +74,40 @@ __device__ __forceinline__ float block_sum_256_qsa(float v, float* red) {
     return total;
 }
 
+// ---- norm_rope --------------------------------------------------------------------------------------------------
+
+constexpr int kNormThreads = 256;
+
+struct NormRopeKernelArgs {
+    NormRopeArgs a;
+    int end[3];   ///< one past each set's last block
+};
+
+/// A block a vector, a thread an element.
+__global__ void norm_rope_kernel(NormRopeKernelArgs k) {
+    __shared__ float red[8], turned[kNormThreads];
+    int i = 0;
+    while (static_cast<int>(blockIdx.x) >= k.end[i]) ++i;
+    const NormRopeSet& s = k.a.sets[i];
+    const int64_t v = static_cast<int64_t>(blockIdx.x) - (i > 0 ? k.end[i - 1] : 0);
+    const int tid = threadIdx.x, half = k.a.n_rot / 2;
+    const float x = tid < s.cols ? s.x[v * s.stride + tid] : 0.0f, gamma = tid < s.cols ? s.gamma[tid] : 0.0f;
+    const float square = __fmul_rn(x, x);   // rounded, as rms_norm has it: the compiler would fuse it with the sum
+    const float inv = rsqrt_f32(block_sum_256_qsa(square, red) / static_cast<float>(s.cols) + k.a.eps);
+    const float y = (inv * x) * gamma;
+    turned[tid] = y;
+    __syncthreads();
+    float* out = s.out + v * s.cols;
+    if (tid >= k.a.n_rot) {
+        if (tid < s.cols) out[tid] = y;
+    } else if (tid < half) {
+        const int64_t at = static_cast<int64_t>(s.pos[v]) * half + tid;
+        const float c = k.a.cos_tab[at], d = k.a.sin_tab[at], b = turned[tid + half];
+        out[tid] = fmaf(y, c, -__fmul_rn(b, d));          // the products rope fuses, named: left to the compiler
+        out[tid + half] = fmaf(b, c, __fmul_rn(y, d));    // the second one came out the other way round here
+    }
+}
+
 // ---- qsa_index_append ------------------------------------------------------------------------------------------
 
 struct QsaIndexKernelArgs {
@@ -603,6 +637,22 @@ bool shape_attn_ok(const QsaShape& s, QsaKvMode mode, std::string& why) {
 }  // namespace
 
 namespace cuda {
+
+Result norm_rope_op(backend::Device&, const NormRopeArgs& args) {
+    if (args.n_sets < 1 || args.n_sets > 3 || args.cos_tab == nullptr || args.sin_tab == nullptr) return err("norm_rope: invalid argument");
+    if (!valid_eps_nonneg(args.eps)) return err("norm_rope: eps must be finite and non-negative");
+    NormRopeKernelArgs ka{args, {}};
+    int blocks = 0;
+    for (int i = 0; i < args.n_sets; ++i) {
+        const NormRopeSet& s = args.sets[i];
+        if (s.x == nullptr || s.gamma == nullptr || s.pos == nullptr || s.out == nullptr || s.count <= 0) return err("norm_rope: invalid set");
+        if (s.cols <= 0 || s.cols > kNormThreads || args.n_rot <= 0 || args.n_rot % 2 != 0 || args.n_rot > s.cols)
+            return refused("norm_rope: unsupported width");
+        ka.end[i] = blocks += s.count;
+    }
+    norm_rope_kernel<<<static_cast<unsigned>(blocks), kNormThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    return launch_check("norm_rope");
+}
 
 Result qsa_index_append_op(backend::Device&, const QsaIndexPlan& plan, const QsaIndexArgs& args) {
     std::string why;

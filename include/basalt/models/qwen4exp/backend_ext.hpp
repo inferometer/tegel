@@ -95,6 +95,7 @@ enum class OpBit : uint32_t {
     RowHistoryKeep = 1u << 20,
     RowBest = 1u << 21,
     RoutedAdd = 1u << 22,
+    NormRope = 1u << 23,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -106,7 +107,8 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
-    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd);
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd) |
+    op_bit(OpBit::NormRope);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -218,6 +220,26 @@ struct RopeArgs {
     int rows = 0;
     int head_dim = 0;
     int n_rot = 0;
+    backend::Stream stream;
+};
+
+/// rms_norm and then rope of up to three sets of vectors in one launch, with the bits of the two ops.
+struct NormRopeSet {
+    const float* x = nullptr;       ///< vector i at i * stride
+    int64_t stride = 0;             ///< in floats
+    const float* gamma = nullptr;   ///< [cols]
+    const int32_t* pos = nullptr;   ///< [count] device positions
+    float* out = nullptr;           ///< [count][cols]; may be x when stride is cols
+    int count = 0;
+    int cols = 0;                   ///< at most 256
+};
+struct NormRopeArgs {
+    NormRopeSet sets[3];
+    int n_sets = 0;
+    const float* cos_tab = nullptr;   ///< as RopeArgs
+    const float* sin_tab = nullptr;
+    int n_rot = 0;
+    float eps = 0.0f;
     backend::Stream stream;
 };
 
@@ -925,6 +947,7 @@ struct Ops {
     backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
     backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
     backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
+    backend::Result (*norm_rope)(backend::Device& device, const NormRopeArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).

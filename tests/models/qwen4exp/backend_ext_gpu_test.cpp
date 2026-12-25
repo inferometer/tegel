@@ -490,6 +490,55 @@ void test_shared() {
     }
 }
 
+void bits(const std::string& what, const std::vector<float>& got, const std::vector<float>& want) {
+    bool finite = true;
+    for (const float v : want) finite = finite && std::isfinite(v);
+    check(finite && got.size() == want.size() && std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
+          what + " has the batched op's bits");
+}
+
+/// Three sets of heads in one launch against rms_norm and rope: a set in place, a query beside its gate, a narrow set.
+void test_norm_rope() {
+    const int n_rot = 64, max_pos = 4096;
+    std::vector<float> c(static_cast<size_t>(max_pos) * n_rot / 2), s(c.size());
+    for (size_t i = 0; i < c.size(); ++i) {
+        const double angle = static_cast<double>(i / (n_rot / 2)) * std::pow(1e6, -2.0 * static_cast<double>(i % (n_rot / 2)) / n_rot);
+        c[i] = static_cast<float>(std::cos(angle)), s[i] = static_cast<float>(std::sin(angle));
+    }
+    ext::NormRopeArgs a;
+    a.cos_tab = dev(c), a.sin_tab = dev(s), a.n_rot = n_rot, a.eps = 1e-6f, a.stream = bstream();
+    struct Shape { int count, cols, stride; bool in_place; };
+    const Shape shapes[] = {{10, 256, 256, true}, {80, 256, 512, false}, {20, 128, 128, true}};
+    std::vector<std::vector<float>> want;
+    for (const Shape& h : shapes) {
+        const size_t n = static_cast<size_t>(h.count) * h.cols;
+        const std::vector<float> x = randn(static_cast<size_t>(h.count) * h.stride), gamma = randn(static_cast<size_t>(h.cols));
+        std::vector<float> packed(n);
+        std::vector<int32_t> pos(static_cast<size_t>(h.count));
+        for (int i = 0; i < h.count; ++i) {
+            pos[static_cast<size_t>(i)] = static_cast<int32_t>(rng() % max_pos);
+            std::copy_n(x.begin() + static_cast<std::ptrdiff_t>(i) * h.stride, h.cols, packed.begin() + static_cast<std::ptrdiff_t>(i) * h.cols);
+        }
+        float *r = dev(packed), *in = dev(x);
+        ext::NormRopeSet& set = a.sets[a.n_sets++];
+        set = {in, h.stride, dev(gamma), dev(pos), h.in_place ? in : dev_zero<float>(n), h.count, h.cols};
+        ext::RmsNormArgs na;
+        na.x = r, na.gamma = set.gamma, na.out = r, na.rows = h.count, na.cols = h.cols, na.eps = a.eps, na.stream = bstream();
+        run(ops->rms_norm(*device, na), "rms_norm");
+        ext::RopeArgs ra;
+        ra.x = r, ra.pos_dev = set.pos, ra.cos_tab = a.cos_tab, ra.sin_tab = a.sin_tab, ra.rows = h.count, ra.head_dim = h.cols, ra.n_rot = n_rot;
+        ra.stream = bstream();
+        run(ops->rope(*device, ra), "rope");
+        want.push_back(fetch(r, n));
+    }
+    run(ops->norm_rope(*device, a), "norm_rope");
+    for (int i = 0; i < a.n_sets; ++i)
+        bits("norm_rope set " + std::to_string(i), fetch(a.sets[i].out, want[static_cast<size_t>(i)].size()), want[static_cast<size_t>(i)]);
+    a.sets[0].cols = 512;
+    check(!ops->norm_rope(*device, a).ok(), "norm_rope refuses a vector wider than a block");
+    free_all();
+}
+
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
 /// Up to kFewRows rows a row alone has the same bits.  More rows take the prompt attention, close but not equal.
 void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
@@ -1075,13 +1124,6 @@ void products(const std::vector<ext::RowProduct>& p) {
     run(ops->row_products(*device, {p.data(), static_cast<int>(p.size()), bstream()}), "row_products");
 }
 
-void bits(const std::string& what, const std::vector<float>& got, const std::vector<float>& want) {
-    bool finite = true;
-    for (const float v : want) finite = finite && std::isfinite(v);
-    check(finite && got.size() == want.size() && std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
-          what + " has the batched op's bits");
-}
-
 std::string tokens_name(int T) { return " tokens " + std::to_string(T); }
 
 /// The steps for a few tokens against the batched ops, bit for bit.  Token k reads row (k + 1) % T.
@@ -1483,6 +1525,7 @@ int main(int argc, char** argv) {
     test_ple();
     test_shared();
     test_routed_experts();
+    test_norm_rope();
     test_qsa_attention(16, 4, 128, 5);
     test_qsa_attention(16, 2, 256, 75);
     test_qsa_attention(24, 2, 256, 129);

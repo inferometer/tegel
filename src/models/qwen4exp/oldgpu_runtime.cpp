@@ -757,8 +757,7 @@ private:
     bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what, const float* write = nullptr,
                  const float* write_inject = nullptr);
     bool norm(const float* x, const float* gamma, float* out, int64_t rows, int64_t cols, const char* what);
-    bool rope(float* x, const int32_t* pos, int64_t rows, int64_t width, const char* what);
-    bool split_query(int64_t rows);
+    bool norm_rope(std::initializer_list<backend_ext::NormRopeSet> sets, const char* what);
     bool compute_logits(int row);
     bool run_head(int rows);
     bool take_head(const float* mixed, cudaEvent_t sent, int rows);
@@ -1362,7 +1361,7 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "this CPU lacks AVX2/FMA/F16C, which the host expert engine needs";
         return false;
     }
-    if (ext_.linear == nullptr || ext_.rms_norm == nullptr || ext_.add_rows == nullptr || ext_.rope == nullptr ||
+    if (ext_.linear == nullptr || ext_.rms_norm == nullptr || ext_.add_rows == nullptr || ext_.norm_rope == nullptr ||
         ext_.hc_read == nullptr || ext_.hc_write == nullptr || ext_.gdn_step == nullptr || ext_.gdn_chunk == nullptr ||
         ext_.qsa_index_append == nullptr || ext_.qsa_select == nullptr || ext_.qsa_decode_attn == nullptr ||
         ext_.qsa_prompt_attn == nullptr || ext_.shared_expert_gated == nullptr || ext_.row_products == nullptr ||
@@ -2438,17 +2437,16 @@ bool OldGpuQwen4Runtime::norm(const float* x, const float* gamma, float* out, in
     return check_result(ext_.rms_norm(device_, na), what);
 }
 
-bool OldGpuQwen4Runtime::rope(float* x, const int32_t* pos, int64_t rows, int64_t width, const char* what) {
-    backend_ext::RopeArgs ra;
-    ra.x = x;
-    ra.pos_dev = pos;
-    ra.cos_tab = d_cos_;
-    ra.sin_tab = d_sin_;
-    ra.rows = static_cast<int>(rows);
-    ra.head_dim = static_cast<int>(width);
-    ra.n_rot = static_cast<int>(gm_.n_rot);
-    ra.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
-    return check_result(ext_.rope(device_, ra), what);
+/// The heads of a sparse-attention layer, normed and rotated. A query is the first half of its row, the gate the second.
+bool OldGpuQwen4Runtime::norm_rope(std::initializer_list<backend_ext::NormRopeSet> sets, const char* what) {
+    backend_ext::NormRopeArgs a;
+    for (const backend_ext::NormRopeSet& s : sets) a.sets[a.n_sets++] = s;
+    a.cos_tab = d_cos_;
+    a.sin_tab = d_sin_;
+    a.n_rot = static_cast<int>(gm_.n_rot);
+    a.eps = eps_;
+    a.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+    return check_result(ext_.norm_rope(device_, a), what);
 }
 
 bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
@@ -2516,15 +2514,6 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
     return read_next || hc_write(d_hc_inject2_, 0, rows, "hc_write ffn");
 }
 
-/// The query half of each head's [query | gate] in d_q_full_, into d_qcur_.
-bool OldGpuQwen4Runtime::split_query(int64_t rows) {
-    const size_t half = static_cast<size_t>(gm_.head_dim) * sizeof(float);
-    const cudaError_t e = cudaMemcpy2DAsync(d_qcur_, half, d_q_full_, 2 * half, half, static_cast<size_t>(rows * gm_.n_head), cudaMemcpyDeviceToDevice,
-                                            stream_);
-    if (e != cudaSuccess) err_ = std::string("qsa q/gate split D2D copy failed: ") + cuda_text(e);
-    return e == cudaSuccess;
-}
-
 /// The indexer keys of `rows` rows of the chunk from r0 on.
 bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows) {
     backend_ext::QsaIndexArgs ia;
@@ -2577,11 +2566,10 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         return false;
     }
 
-    if (!norm(d_kcur_, L.qsa_k_norm, d_kcur_, rows * n_kv, hd, "qsa k norm") || !rope(d_kcur_, d_pos_k_ + r0 * n_kv, rows * n_kv, hd, "qsa k rope") ||
-        !split_query(rows) || !norm(d_qcur_, L.qsa_q_norm, d_qcur_, rows * n_head, hd, "qsa q norm") ||
-        !rope(d_qcur_, d_pos_q_ + r0 * n_head, rows * n_head, hd, "qsa q rope") ||
-        !norm(d_q_idx_, L.qsa_iq_norm, d_q_idx_, rows * idx_heads, idim, "qsa indexer q norm") ||
-        !rope(d_q_idx_, d_pos_idx_ + r0 * idx_heads, rows * idx_heads, idim, "qsa indexer q rope"))
+    if (!norm_rope({{d_kcur_, hd, L.qsa_k_norm, d_pos_k_ + r0 * n_kv, d_kcur_, static_cast<int>(rows * n_kv), static_cast<int>(hd)},
+                    {d_q_full_, 2 * hd, L.qsa_q_norm, d_pos_q_ + r0 * n_head, d_qcur_, static_cast<int>(rows * n_head), static_cast<int>(hd)},
+                    {d_q_idx_, idim, L.qsa_iq_norm, d_pos_idx_ + r0 * idx_heads, d_q_idx_, static_cast<int>(rows * idx_heads), static_cast<int>(idim)}},
+                   "qsa heads"))
         return false;
 
     // indexer key append/pooling
@@ -3645,9 +3633,9 @@ bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t 
                !linear(L.qsa_k_plan, d_mixed_, d_kcur_, n) || !linear(L.qsa_v_plan, d_mixed_, d_vcur_, n)) {
         return false;
     }
-    if (!norm(d_kcur_, L.qsa_k_norm, d_kcur_, n * NKV, HD, "draft layer k norm") || !rope(d_kcur_, d_pos_k_, n * NKV, HD, "draft layer k rope") ||
-        !split_query(n) || !norm(d_qcur_, L.qsa_q_norm, d_qcur_, n * NH, HD, "draft layer q norm") ||
-        !rope(d_qcur_, d_pos_q_, n * NH, HD, "draft layer q rope"))
+    if (!norm_rope({{d_kcur_, HD, L.qsa_k_norm, d_pos_k_, d_kcur_, static_cast<int>(n * NKV), static_cast<int>(HD)},
+                    {d_q_full_, 2 * HD, L.qsa_q_norm, d_pos_q_, d_qcur_, static_cast<int>(n * NH), static_cast<int>(HD)}},
+                   "draft layer heads"))
         return false;
     const auto attend = [&](int r0, int count, const int32_t* ids, int64_t cap) {
         backend_ext::QsaAttnArgs aa;
