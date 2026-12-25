@@ -7,6 +7,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -265,6 +266,28 @@ void Model::running_state(core::RunningState& s) const {
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
     s.peer_device = second_->stage.device();
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    for (const Stage* s : stages_)
+        for (int l = 0; l < s->n_caches(); ++l) {
+            const Cache c = s->cache(l);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 2, kSdsaHeadDim, {{c.kv, kKvRowBytes}, {c.idx, kIdxRowBytes}}));
+        }
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    for (const Stage* s : stages_)
+        if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
+    return false;
+}
+
+uint64_t Model::weights_in_file() const {
+    uint64_t n = 0;
+    for (const Stage* s : stages_) n += s->experts().in_file_bytes();
+    return n;
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {

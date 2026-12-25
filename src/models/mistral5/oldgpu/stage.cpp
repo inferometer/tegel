@@ -436,8 +436,7 @@ bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std
 
 bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
     const int64_t q = static_cast<int64_t>(g_.n_head) * g_.head_dim, width = b.qkv.n_out;
-    const Cache c{kv_ + static_cast<size_t>(b.state) * static_cast<size_t>(s_.context) * 2 * kSdsaHeadDim,
-                  idx_ + static_cast<size_t>(b.state) * static_cast<size_t>(s_.context) * kIdxRowBytes};
+    const Cache c = cache(b.state);
     layernorm(x, b.q_norm, b.q_norm_b, rows, g_.n_embd, g_.idx_eps, xln_, stream_);
     const bool apart = b.idx_kw.w == nullptr;
     const int64_t ld_k = apart ? g_.idx_dim : idx_kw_cols_, ld_w = apart ? g_.idx_heads : idx_kw_cols_;

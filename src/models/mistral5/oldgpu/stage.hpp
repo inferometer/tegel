@@ -73,6 +73,12 @@ public:
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    /// A sparse-attention layer's cache, 0 to n_caches() - 1.
+    Cache cache(int layer) const {
+        const size_t rows = static_cast<size_t>(layer) * static_cast<size_t>(s_.context);
+        return {kv_ + rows * 2 * kSdsaHeadDim, idx_ + rows * kIdxRowBytes};
+    }
+    int n_caches() const { return n_sdsa_; }
     const RoutedExperts& experts() const { return experts_; }
 
 private:
