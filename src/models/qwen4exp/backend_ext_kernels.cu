@@ -597,7 +597,26 @@ __global__ void ple_history_kernel(PleKernelArgs a) {
     for (int64_t r = 0; r < H; ++r) hist[r] = r + a.rows < H ? hist[r + a.rows] : a.normalized[(r + a.rows - H) * a.D + ch];
 }
 
-Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) {
+/// The key and value rows: a few by the row products, which have the same bits.
+Result ple_products(backend::Device& device, const PleArgs& args, const MatView& key, const MatView& value, float* key_rows, float* value_rows) {
+    if (args.rows <= kRowTokens) {
+        const auto product = [&](const MatView& w, float* out) {
+            RowProduct p;
+            p.data = w.data, p.fmt = w.fmt, p.row_bytes = w.row_bytes;
+            p.rows = p.out_stride = static_cast<int>(w.rows);
+            p.cols = p.x_stride = static_cast<int>(w.cols);
+            p.x = args.emb, p.out = out, p.tokens = args.rows;
+            return p;
+        };
+        const RowProduct both[] = {product(key, key_rows), product(value, value_rows)};
+        if (Result r = cuda::row_products_op(device, {both, 2, args.stream}); r.ok() || r.status != backend::Status::Refused) return r;
+    }
+    const auto stream = static_cast<cudaStream_t>(args.stream.handle);
+    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, args.rows, "ple key"); !r.ok()) return r;
+    return cuda::gemm(stream, value, args.emb, value_rows, args.rows, "ple value");
+}
+
+Result ple_block_op(backend::Device& device, const PlePlan& plan, const PleArgs& args) {
     if (plan.hc <= 0 || plan.n_embd <= 0 || plan.conv_kernel < 2 || plan.dilation <= 0)
         return err("ple_block: invalid hc/n_embd/conv_kernel/dilation");
     if (plan.hc > kPleMaxHc) return err("ple_block: hc exceeds the portable kernel limit (16)");
@@ -628,8 +647,7 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
     const int64_t rows = args.rows;
     float* key_rows = static_cast<float*>(args.scratch.data);
     float* value_rows = key_rows + rows * D;
-    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, rows, "ple key"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, value, args.emb, value_rows, rows, "ple value"); !r.ok()) return r;
+    if (Result r = ple_products(device, args, key, value, key_rows, value_rows); !r.ok()) return r;
     PleKernelArgs ka{conv,   key_rows,       value_rows,        plan.norm_key, plan.norm_query, plan.norm_conv,
                      args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
                      D,      K,              dilation,          hist_count};
