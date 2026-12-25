@@ -72,6 +72,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -433,10 +434,12 @@ private:
     // Experts the tier lacks pass through two halves of a device buffer: one uploads while the other computes
     static constexpr int kStreamBlobs = 16;   // blobs in a part of the upload buffer
     static constexpr int kStreamParts = 12;    // the parts are filled and read in turn
+    static constexpr int kOwnParts = 3;        // of them a chunk without borrowed places has
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
     static constexpr int kReadAheadRows = 512;   // a chunk this long uses most of a layer's experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
+    int stream_parts_ = 0;                    // its parts
     uint64_t stream_blob_ = 0;                // bytes from one blob to the next
     uint8_t* h_stream_buf_ = nullptr;         // its pinned twin, filled by the crew
     static constexpr int kCopyHelpers = 3;
@@ -531,6 +534,19 @@ private:
     std::vector<void*> host_allocs_;
 
     // Device buffers
+    // What a chunk needs by its rows.  Chunks of up to piece_rows_ have their own; a longer one borrows the last places of
+    // the expert tier, which take experts again when a short chunk follows.
+    struct ChunkBuffers {
+        float *R = nullptr, *mixed = nullptr, *block_out = nullptr, *card_slots = nullptr, *inject = nullptr, *inject2 = nullptr, *router_logits = nullptr;
+        uint8_t* stream = nullptr;
+        int parts = 0;
+        uint64_t bytes = 0;
+    };
+    ChunkBuffers chunk_buffers(uint8_t* at, int64_t rows, int parts) const;
+    void use_buffers(const ChunkBuffers& b);
+    bool ready_buffers(int rows);
+    uint8_t* d_own_ = nullptr;
+    uint64_t borrowed_ = 0;   // bytes of the tier's last places
     float* d_R_ = nullptr;
     float* d_mixed_ = nullptr;
     float* d_block_out_ = nullptr;
@@ -794,6 +810,7 @@ void OldGpuQwen4Runtime::cleanup() {
         stream_ = nullptr;
     }
     drop_experts();
+    d_own_ = nullptr;
     d_R_ = d_mixed_ = d_block_out_ = d_shared_out_ = d_card_slots_ = d_host_slots_ = d_route_w_ = d_ple_emb_ = nullptr;
     d_route_src_ = nullptr;
     d_items_ = nullptr;
@@ -1863,6 +1880,56 @@ bool OldGpuQwen4Runtime::build_rope_tables() {
     return true;
 }
 
+/// The buffers of chunks of up to `rows` rows from `at` on, and the bytes they take.
+OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, int64_t rows, int parts) const {
+    ChunkBuffers b;
+    const auto part = [&](auto*& p, int64_t bytes) {
+        p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(reinterpret_cast<uintptr_t>(at) + b.bytes);
+        b.bytes += (static_cast<uint64_t>(bytes) + 255) / 256 * 256;
+    };
+    const auto floats = [&](float*& p, int64_t n) { part(p, n * static_cast<int64_t>(sizeof(float))); };
+    floats(b.R, rows * gm_.hc * gm_.n_embd);
+    floats(b.mixed, rows * gm_.n_embd);
+    floats(b.block_out, rows * gm_.n_embd);
+    floats(b.card_slots, std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerCall) * gm_.n_embd);
+    floats(b.inject, rows * gm_.hc);
+    floats(b.inject2, rows * gm_.hc);
+    floats(b.router_logits, rows * gm_.n_expert);
+    b.parts = parts;
+    part(b.stream, static_cast<int64_t>(static_cast<uint64_t>(parts * kStreamBlobs) * stream_blob_ + core::ExpertCache::kReadPast));
+    return b;
+}
+
+void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
+    d_R_ = b.R, d_mixed_ = b.mixed, d_block_out_ = b.block_out, d_card_slots_ = b.card_slots;
+    d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits;
+    d_stream_buf_ = b.stream, stream_parts_ = b.parts;
+}
+
+/// Buffers for a chunk of `rows` rows; the chunk before is done.  Places given back stay empty until an expert misses.
+bool OldGpuQwen4Runtime::ready_buffers(int rows) {
+    if (rows <= piece_rows_) {
+        if (borrowed_ == 0) return true;
+        borrowed_ = 0;
+        use_buffers(chunk_buffers(d_own_, piece_rows_, kOwnParts));
+        heat_.reclaim();
+        return true;
+    }
+    const uint64_t need = chunk_buffers(nullptr, rows, kStreamParts).bytes;
+    if (need <= borrowed_) return true;
+    if (!uploads_.collect(true, err_)) return false;
+    int64_t from = tier_.slots();
+    while (from > 0 && static_cast<uint64_t>(tier_.bytes() - tier_.bytes_of(from)) < need) --from;
+    borrowed_ = static_cast<uint64_t>(tier_.bytes() - tier_.bytes_of(from));
+    if (borrowed_ < need) {
+        err_ = "internal: a chunk larger than the expert tier";
+        return false;
+    }
+    heat_.lend(from);
+    use_buffers(chunk_buffers(tier_.device_slot(static_cast<int32_t>(from)), rows, kStreamParts));
+    return true;
+}
+
 bool OldGpuQwen4Runtime::allocate_runtime() {
     const bool split = lo_ > 0 || hi_ < gm_.n_layers;
     chunk_rows_ = std::min(split ? kSplitChunkRows : kChunkRows, std::max<int64_t>(1, o_.max_context));
@@ -1879,12 +1946,8 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     const size_t D = static_cast<size_t>(gm_.hc) * N;
     if (!build_rope_tables()) return false;
 
-    d_R_ = alloc_dev<float>(R * D, "R");
-    d_mixed_ = alloc_dev<float>(R * N, "mixed");
-    d_block_out_ = alloc_dev<float>(R * N, "block_out");
     d_shared_out_ = alloc_dev<float>(C * N, "shared_out");
     const size_t K = static_cast<size_t>(gm_.n_expert_used);
-    d_card_slots_ = alloc_dev<float>(std::min<size_t>(R * K, kItemsPerCall) * N, "card expert outputs");
     d_host_slots_ = alloc_dev<float>(C * K * N, "host expert outputs");
     d_route_w_ = alloc_dev<float>(R * K, "routing weights");
     d_route_src_ = alloc_dev<int32_t>(R * K, "routing sources");
@@ -1911,7 +1974,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         if (!r.ok() && r.status != backend::Status::Refused) return check_result(r, "prompt products");
         prompt_products_ = r.ok();
     }
-    if (!d_R_ || !d_mixed_ || !d_block_out_ || !d_shared_out_ || !d_card_slots_ || !d_host_slots_ || !d_route_w_ ||
+    if (!d_shared_out_ || !d_host_slots_ || !d_route_w_ ||
         !d_route_src_ || !d_items_)
         return false;
     if (has_ple_) {
@@ -1931,13 +1994,10 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     }
     d_hc_lo_ = alloc_dev<float>(P * static_cast<size_t>(gm_.hc_lr), "hc lo");
     d_hc_rs_ = alloc_dev<float>(P * static_cast<size_t>(gm_.hc), "hc rs");
-    d_hc_inject_ = alloc_dev<float>(R * static_cast<size_t>(gm_.hc), "hc inject");
-    d_hc_inject2_ = alloc_dev<float>(R * static_cast<size_t>(gm_.hc), "hc inject2");
     d_head_mixed_ = alloc_dev<float>(kRowTokens * N, "head mixed");
-    d_router_logits_ = alloc_dev<float>(R * static_cast<size_t>(gm_.n_expert), "router logits");
     d_logits_ = alloc_dev<float>(kRowTokens * static_cast<size_t>(std::max<int64_t>(head_rows_, 1)), "logits");
     d_best_ = alloc_dev<backend_ext::RowBest>(kRowTokens, "likeliest tokens");
-    if (!d_hc_lo_ || !d_hc_rs_ || !d_hc_inject_ || !d_hc_inject2_ || !d_head_mixed_ || !d_router_logits_ ||
+    if (!d_hc_lo_ || !d_hc_rs_ || !d_head_mixed_ ||
         !d_logits_ || !d_best_)
         return false;
 
@@ -1983,8 +2043,9 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     }
     for (int64_t l = lo_; l < hi_; ++l)
         stream_blob_ = std::max(stream_blob_, expert_place(l));
-    d_stream_buf_ = alloc_dev_raw<uint8_t>(kStreamParts * kStreamBlobs * stream_blob_ + core::ExpertCache::kReadPast, "expert upload buffer");
-    if (d_stream_buf_ == nullptr) return false;
+    d_own_ = alloc_dev_raw<uint8_t>(chunk_buffers(nullptr, piece_rows_, kOwnParts).bytes, "chunk buffers");
+    if (d_own_ == nullptr) return false;
+    use_buffers(chunk_buffers(d_own_, piece_rows_, kOwnParts));
     if (experts_ram_.data() == nullptr) {
         h_stream_buf_ = alloc_host<uint8_t>(kStreamParts * kStreamBlobs * stream_blob_, "pinned expert upload buffer");
         if (h_stream_buf_ == nullptr) return false;
@@ -2145,6 +2206,8 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         if (!sync_stream("expert tier fill")) return false;
         if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_)) return false;
     }
+    while (chunk_rows_ > piece_rows_ && chunk_buffers(nullptr, chunk_rows_, kStreamParts).bytes > static_cast<uint64_t>(tier_.valid() ? tier_.bytes() : 0))
+        chunk_rows_ = (chunk_rows_ - 1) / kPieceRows * kPieceRows;
     basalt::log::info("basalt generate", "layers %lld-%lld on CUDA%d, experts: %zu of %zu in VRAM (%.2f GiB, %s)",
                       static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), dev_index_, slots, ranked.size(), static_cast<double>(used) / 1073741824.0,
                       o_.expert_profile.empty() ? "no profile" : "ranked by the profile");
@@ -2249,6 +2312,7 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
     const int64_t N = gm_.n_embd;
     const int64_t hc = gm_.hc;
     const int64_t D = hc * N;
+    if (!ready_buffers(rows)) return false;
     // token embedding rows, broadcast over the HC streams on the card
     const auto embed = [&](int from, int to, std::string& e) {
         for (int i = from; i < to; ++i) {
@@ -2336,7 +2400,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt) {
 bool OldGpuQwen4Runtime::take_over(int rows, int64_t pos0, bool prompt) {
     const core::OnDevice on(dev_index_);
     stage_t0_ = std::chrono::steady_clock::now();
-    return copy_h2d_async(d_R_, h_R_, static_cast<size_t>(rows * gm_.hc * gm_.n_embd) * sizeof(float), "R from the card before") &&
+    return ready_buffers(rows) && copy_h2d_async(d_R_, h_R_, static_cast<size_t>(rows * gm_.hc * gm_.n_embd) * sizeof(float), "R from the card before") &&
            run_stage(rows, pos0, prompt);
 }
 
@@ -2900,9 +2964,9 @@ bool OldGpuQwen4Runtime::read_ahead(int64_t li) {
     if (h_stream_buf_ != nullptr) return true;   // the host copies would hold up the stages they are to run beside
     for (std::vector<int32_t>& a : ahead_) a.clear();
     size_t n = 0;
-    for (int32_t e = 0; e < static_cast<int32_t>(gm_.n_expert) && n < kStreamParts * kStreamBlobs; ++e)
+    for (int32_t e = 0; e < static_cast<int32_t>(gm_.n_expert) && n < static_cast<size_t>(stream_parts_ * kStreamBlobs); ++e)
         if (!on_card(li, e)) ahead_[n++ / kStreamBlobs].push_back(e);
-    for (size_t p = 0; p < kStreamParts && !ahead_[p].empty(); ++p)
+    for (size_t p = 0; p < static_cast<size_t>(stream_parts_) && !ahead_[p].empty(); ++p)
         if (!upload_part(li, ahead_[p], p)) return false;
     if (n > 0) ahead_layer_ = li;
     return true;
@@ -2937,13 +3001,14 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         int count;
     };
     struct Upload {
-        std::vector<int32_t> experts, places;   // the places in its part of the upload buffer, (upload - 1) % kStreamParts
+        std::vector<int32_t> experts, places;   // the places in its part of the upload buffer, (upload - 1) % stream_parts_
     };
+    const size_t parts = static_cast<size_t>(stream_parts_);
     const bool ahead = std::exchange(ahead_layer_, -1) == li && stream_misses;
-    const size_t first_upload = ahead ? 1 + kStreamParts : 1;
+    const size_t first_upload = ahead ? 1 + parts : 1;
     std::vector<Upload> uploads(first_upload);
     std::vector<int32_t> sent(ahead ? by_expert.size() : 0, -1);
-    for (int32_t p = 0; ahead && p < kStreamParts; ++p)
+    for (int32_t p = 0; ahead && p < stream_parts_; ++p)
         for (size_t k = 0; k < ahead_[p].size(); ++k) sent[static_cast<size_t>(ahead_[p][k])] = p * kStreamBlobs + static_cast<int32_t>(k);
     std::vector<Call> calls;
     std::vector<Span> spans;
@@ -2967,7 +3032,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             }
             uploads[batch].experts.push_back(e);
             uploads[batch].places.push_back(place);
-            blob = stream_place((batch - 1) % kStreamParts, static_cast<size_t>(place));
+            blob = stream_place((batch - 1) % parts, static_cast<size_t>(place));
         } else {
             continue;
         }
@@ -3100,7 +3165,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     for (size_t ci = 0; ci < calls.size(); ++ci) {
         const Call& c = calls[ci];
         const Upload& t = uploads[c.batch];
-        const size_t part = c.batch > 0 ? (c.batch - 1) % kStreamParts : 0;
+        const size_t part = c.batch > 0 ? (c.batch - 1) % parts : 0;
         if (c.batch > 0 && (ci == 0 || calls[ci - 1].batch != c.batch)) {
             if (c.batch >= first_upload && !upload_part(li, t.experts, part)) return false;
             if (!queued(cudaStreamWaitEvent(stream_, up_done_[part], 0), "expert upload wait")) return false;
@@ -3976,6 +4041,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         if (!next->load_plans()) return fail(1, next->err_);
     }
     if (!load_plans()) return fail(1, err_);
+    if (next != nullptr) chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
+    basalt::log::info("basalt generate", "prompt chunks of up to %lld rows", static_cast<long long>(feed_rows()));
     next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
     return generate();

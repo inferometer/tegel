@@ -101,6 +101,17 @@ int main() {
     f.use(0, 1, 2 * f.use_weight(0));
     check(f.take(0, 0, 0, 1) == ExpertHeat::kNone, "an expert still to run keeps its place");
     check(f.take(0, 0, 0, 2) == 0, "one that has run gives it up");
+    // places lent and given back: the experts there are gone, the rest stay, and misses take the empty places first
+    ExpertHeat g;
+    g.open(1, 6, 4, {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}});
+    for (int e = 0; e < 6; ++e) g.use(0, e, g.use_weight(0) * (1 + e % 5));
+    g.lend(2);
+    check(g.slot_of(0, 1) == 1 && g.slot_of(0, 2) == ExpertHeat::kNone, "lent places hold no expert");
+    check(g.take(0, 4) == 0 && g.slot_of(0, 0) == ExpertHeat::kNone, "the places left go on changing hands");
+    check(g.take(0, 0) == ExpertHeat::kNone, "a lent place is not given out");
+    g.reclaim();
+    check(g.take(0, 0) == 2 && g.take(0, 2) == 3 && g.slot_of(0, 1) == 1, "misses take the places given back, however cold");
+    check(g.take(0, 5) == ExpertHeat::kNone, "then a place changes hands by heat again");
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

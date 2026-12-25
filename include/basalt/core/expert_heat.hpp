@@ -32,6 +32,8 @@ public:
         heat_.assign(n, 0.0);
         slot_.assign(n, kNone);
         owner_.assign(static_cast<size_t>(slots), 0);
+        empty_ = {};
+        lent_from_ = owner_.size();
         layer_size_ = std::move(layer_size);
         if (layer_size_.empty()) layer_size_.assign(static_cast<size_t>(n_layers), 0);
         size_.assign(static_cast<size_t>(slots), 0);
@@ -61,8 +63,25 @@ public:
         for (double& h : heat_) h /= weight_;
         weight_ = 1.0;
         for (Places& p : coldest_) p = {};
-        for (size_t s = 0; s < owner_.size(); ++s)
-            places_of(s).push({heat_[owner_[s]], static_cast<int32_t>(s)});
+        queue_all();
+    }
+
+    /// The places from `from` on serve something else until reclaim(): their experts are resident no more.
+    void lend(int64_t from) {
+        for (size_t s = static_cast<size_t>(from); s < lent_from_; ++s) {
+            if (owner_[s] == kNobody) continue;
+            slot_[owner_[s]] = kNone;
+            owner_[s] = kNobody;
+        }
+        lent_from_ = std::min(lent_from_, static_cast<size_t>(from));
+        std::erase_if(empty_, [&](int32_t s) { return static_cast<size_t>(s) >= lent_from_; });
+        for (Places& p : coldest_) p = {};
+        queue_all();
+    }
+    /// The lent places are back, empty: take() gives them out first.
+    void reclaim() {
+        for (size_t s = lent_from_; s < owner_.size(); ++s) empty_.push_back(static_cast<int32_t>(s));
+        lent_from_ = owner_.size();
     }
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
@@ -73,6 +92,16 @@ public:
                  int64_t last_expert = std::numeric_limits<int64_t>::max()) {
         const size_t k = key(layer, expert);
         if (owner_.empty() || slot_[k] != kNone) return kNone;
+        const int32_t size = layer_size_[static_cast<size_t>(layer)];
+        auto fits = empty_.end();   // the smallest empty place that is large enough
+        for (auto s = empty_.begin(); s != empty_.end(); ++s)
+            if (size_[static_cast<size_t>(*s)] >= size && (fits == empty_.end() || size_[static_cast<size_t>(*s)] < size_[static_cast<size_t>(*fits)])) fits = s;
+        if (fits != empty_.end()) {
+            const int32_t s = *fits;
+            empty_.erase(fits);
+            settle(k, s);
+            return s;
+        }
         Places* from = nullptr;
         const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_;
         for (size_t c = 0; c < end; ++c) {
@@ -92,13 +121,21 @@ public:
         const int32_t s = from->top().second;
         from->pop();
         slot_[owner_[static_cast<size_t>(s)]] = kNone;
-        slot_[k] = s;
-        owner_[static_cast<size_t>(s)] = k;
-        places_of(static_cast<size_t>(s)).push({heat_[k], s});
+        settle(k, s);
         return s;
     }
 
 private:
+    static constexpr size_t kNobody = std::numeric_limits<size_t>::max();
+    void settle(size_t k, int32_t s) {
+        slot_[k] = s;
+        owner_[static_cast<size_t>(s)] = k;
+        places_of(static_cast<size_t>(s)).push({heat_[k], s});
+    }
+    void queue_all() {
+        for (size_t s = 0; s < owner_.size(); ++s)
+            if (owner_[s] != kNobody) places_of(s).push({heat_[owner_[s]], static_cast<int32_t>(s)});
+    }
     size_t key(int64_t layer, int64_t expert) const { return static_cast<size_t>(layer * n_expert_ + expert); }
 
     using Entry = std::pair<double, int32_t>;   // (heat when queued, place), one per place
@@ -111,6 +148,8 @@ private:
     using Places = std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>>;
     std::vector<int32_t> layer_size_;   // by layer
     std::vector<int32_t> size_;         // by place
+    std::vector<int32_t> empty_;        // places without an expert, not lent
+    size_t lent_from_ = 0;
     size_t sizes_ = 1;
     std::vector<Places> coldest_;       // by the resident's layer, then the place's size
     Places& places_of(size_t place) {
