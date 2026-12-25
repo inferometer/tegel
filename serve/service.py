@@ -604,7 +604,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         closed_early, force, budget = True, None, None
                                     parser_done, finish = False, "length"
                                     continue
-                            deferred_evs = prose + deferred_evs
+                            deferred_evs = prose + (cut(deferred_evs) if cut_off else deferred_evs)
                             break
                         if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
                             break
@@ -697,19 +697,21 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         in_call = not parser_done and parser.state == "call"
         last_evs = deferred_evs if parser_done else []
         left_open = ""                                  # an open call that is not written again and not sent as text
-        if in_call and finish != "length" and (hold.calls or markup_retried is not None):
+        tags = isinstance(parser, OutputParser)
+        if in_call and finish == "stop" and (hold.calls or markup_retried is not None):
             if hasattr(parser, "open_call"):
                 left_open = parser.open_call() if hold.calls else ""
-            elif isinstance(parser, OutputParser) and parser.scall is None:
-                last_evs = cut(parser.feed("", final=True))         # a closer at the reply's very end counts from here
+            elif tags and parser.scall is None:
+                last_evs = cut(parser.feed("", final=True))         # the model ended the reply: that may close the call
                 left_open = parser.call_open + parser.buf if parser.state == "call" else ""
         if not parser_done:
-            if (finish == "length" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
-                evs = parser.finish(capped=True)                    # a call the cap cut is dropped, not sent as text
+            if (finish != "stop" or left_open and not tags) and (tags or self.dialect.capped_finish):
+                evs = parser.finish(capped=True)                    # a call the cap or a cancel cut is dropped, not sent as text
             else:
                 evs = parser.finish()
-            if any(ev.kind == "tool_call" for ev in evs):           # it lacked only its closer
-                left_open = ""
+                if left_open:                                       # sent when it lacks only its closer, else dropped
+                    evs = [ev for ev in evs if ev.kind == "tool_call"]
+                    left_open = "" if evs else left_open
             last_evs += cut(evs)
         last_evs = last_evs + hold.end()
         if stops is not None and stops.hit is not None and finish == "length":

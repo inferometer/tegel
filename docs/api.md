@@ -34,10 +34,15 @@ check that both pages still render.
 - A call the model writes when the request declares no tools, or with `tool_choice: "none"`, comes back as text in the
   answer or the thinking, not as `tool_calls`.
 - With `grammar` on (the default) a reply cannot end inside a call that has begun; only `max_tokens` or a stop cuts one off.
+  A call cut off that way is never reported as finished: the reply ends with `finish_reason: "length"` (Messages:
+  `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON.
+  In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
+  stands, unless another call follows it in the same reply: that one is not told from a quoted whole call, and the file could be cut.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
-  is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already has the call's start keeps an unfinished call instead:
-  what was sent cannot be taken back. A reply is asked for once, and not after a call that is finished: an open call is then
-  dropped. A call that lacks only its closing `</tool_call>` is complete, streaming or not; text between the two is dropped.
+  is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already
+  has the call's start keeps an unfinished call instead: what was sent cannot be taken back. A reply is asked for once, and not
+  after a call that is finished: an open call is then dropped. A call that lacks only its closing `</tool_call>` when the model
+  ends the reply is complete, streaming or not; what follows its `</function>` is not part of it.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.

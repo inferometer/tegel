@@ -172,6 +172,12 @@ class RetryRejectedCall(Base):
                     self.assertIn("[/INST]" + note + EOS + "[INST]", self.prompt())
                     self.assertNotIn(tail, self.prompt())
 
+    def test_a_stop_string_ends_an_open_calls_text_when_no_retry_fits(self):
+        self.serve('Look. ' + CALL + 'get_weather[ARGS]{"city":"Rome STOP and', "never")
+        body = {**self.body, "max_tokens": 80, "stop": ["STOP"]}
+        self.assertEqual(self.streamed(body), ("", 'Look. ' + CALL + 'get_weather[ARGS]{"city":"Rome ', [], "stop"))
+        self.assertEqual(self.engine.turns, 1)
+
     def test_an_open_call_after_a_finished_one_is_dropped(self):
         for tail, opts in itertools.product(('{"city":"Ro', "", '{"city":{"a":1}'), ({}, {"stop": ["STOP"]})):
             with self.subTest(tail=tail, opts=opts):
