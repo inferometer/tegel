@@ -356,7 +356,8 @@ TOKENIZER_NEEDED = ("vocab.json", "merges.txt", "token_type.json")
 
 def merge_lines(raw: bytes) -> list[str]:
     """The merges of a model file's merges.txt, one per line; a file written with CRLF reads like one written with LF."""
-    return raw.decode("utf-8").replace("\r\n", "\n").split("\n")
+    text = raw.decode("utf-8").replace("\r\n", "\n")
+    return text.split("\n") if text else []
 
 
 def tokenizer_of(files: dict):
