@@ -2,6 +2,8 @@
 #include "oldgpu/row_fp4.cuh"
 #include "oldgpu/row_grid.cuh"
 #include "oldgpu/row_product.hpp"
+#include "oldgpu/row_spans_fp.cuh"
+#include "oldgpu/row_window.cuh"
 
 namespace basalt::oldgpu {
 namespace {
@@ -18,10 +20,12 @@ int launch_groups(const RowCall& c, int from) {
         c.w, c.row_bytes, c.n_out, c.n_in, c.x + static_cast<int64_t>(from) * c.n_in, c.out + from * c.ld_out, c.ld_out);
     return from + groups * V;
 }
-/// `One`: the weight rows a thread takes with a single activation row; with more it takes two, which share their reads.
+/// Windows by eights, the rest by fours and less.  `One`: the weight rows a thread takes with a single activation row; with
+/// two to four it takes two, which share their reads.
 template <QuantFormat F, int One, int T = 128>
 bool launch(const RowCall& c) {
-    int at = launch_groups<F, 2, 4, T>(c, 0);
+    int at = row::launch_window<F, 3, 8, 128>(c);
+    at = launch_groups<F, 2, 4, T>(c, at);
     at = launch_groups<F, 2, 3, T>(c, at);
     at = launch_groups<F, 2, 2, T>(c, at);
     launch_groups<F, One, 1, T>(c, at);
