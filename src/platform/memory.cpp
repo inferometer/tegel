@@ -126,6 +126,13 @@ void release_working_set(uint64_t bytes) {
 }  // namespace
 #endif
 
+#if !defined(_WIN32)
+static std::string limit_text(rlim_t v) {
+    if (v == RLIM_INFINITY) return "unlimited";
+    return v >> 20 ? std::to_string((unsigned long long) (v >> 20)) + " MiB" : std::to_string((unsigned long long) (v >> 10)) + " KiB";
+}
+#endif
+
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
@@ -176,9 +183,9 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
             std::ostringstream o;
             o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
             struct rlimit rl {};
-            auto mib = [](rlim_t v) { return v == RLIM_INFINITY ? std::string("unlimited") : std::to_string((unsigned long long) (v >> 20)) + " MiB"; };
-            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
-                o << "the locked-memory limit is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max) << "); set it to at least "
+            r.at_limit = (err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY;
+            if (r.at_limit)
+                o << "the locked-memory limit is " << limit_text(rl.rlim_cur) << " (hard " << limit_text(rl.rlim_max) << "); set it to at least "
                   << (bytes >> 20) << " MiB plus the engine's other locks: `ulimit -l unlimited`, systemd LimitMEMLOCK=infinity, or memlock in /etc/security/limits.conf";
             else
                 o << std::strerror(err);
@@ -209,7 +216,7 @@ std::string lock_refusal(uint64_t bytes) {
     if (p == MAP_FAILED) return {};
     const bool refused = mlock2(p, (size_t) bytes, MLOCK_ONFAULT) != 0 && (errno == ENOMEM || errno == EPERM);   // a privileged process has no limit
     munmap(p, (size_t) bytes);
-    return refused ? "the locked-memory limit is " + std::to_string((unsigned long long) (rl.rlim_max >> 20)) + " MiB" : std::string();
+    return refused ? limit_text(rl.rlim_max) : std::string();
 #endif
 }
 
