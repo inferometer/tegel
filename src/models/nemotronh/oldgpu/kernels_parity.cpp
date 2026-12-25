@@ -143,7 +143,7 @@ void mamba() {
     const Result whole = run({rows});
     below(row_error(din.host(), in, cols), 2e-6, "mamba: the convolved inputs");
     below(row_error(whole.scan, out, inner), 5e-6, "mamba: the scan");
-    below(row_error(whole.state, state, kState), 1e-5, "mamba: the state behind it");
+    below(row_error(whole.state, state, static_cast<size_t>(kHeadDim) * kState), 1e-5, "mamba: the state behind it, by head");
     below(row_error(whole.gated, gated, inner), 5e-6, "mamba: the gated norm");
     Floats last;
     for (int r = rows - kTaps + 1; r < rows; ++r) {
