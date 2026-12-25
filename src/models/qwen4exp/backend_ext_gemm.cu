@@ -414,24 +414,6 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 }
 
-/// J neighbouring items share a blob.
-template <QuantFormat F, int J>
-__global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64_t row_bytes, int cols, int64_t out_rows,
-                                  const float* x, bool by_row, float* out) {
-    constexpr int M = kRowsPerWarp<J>;
-    const int64_t o = (static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5)) * M;
-    if (o >= out_rows) return;
-    const int64_t i = static_cast<int64_t>(blockIdx.y) * J;
-    const float* xt[J];
-    float* ot[J];
-#pragma unroll
-    for (int j = 0; j < J; ++j) {
-        xt[j] = x + (by_row ? items[i + j].row : i + j) * cols;
-        ot[j] = out + (i + j) * out_rows;
-    }
-    warp_dot<F, false, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
-}
-
 /// Whether gemm_tile_kernel is the faster one here.  On sm_75 it is slower for most shapes.
 bool tiles_are_faster() {
     int device = 0, major = 0;
@@ -483,28 +465,6 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
     return backend::error(std::string("qwen4exp extension: ") + what + ": " + cudaGetErrorString(e));
 }
 
-template <QuantFormat F, int J>
-void launch_runs(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t from, int64_t n, const float* x,
-                 bool by_row, float* out) {
-    if (n <= 0) return;
-    gemm_items_kernel<F, J><<<dim3(row_blocks<J>(m.rows), static_cast<unsigned>(n / J)), kThreads, 0, s>>>(
-        items + from, m.offset, math::row_bytes(F, m.cols), static_cast<int>(m.cols), m.rows,
-        by_row ? x : x + from * m.cols, by_row, out + from * m.rows);
-}
-
-template <QuantFormat F>
-Result launch_items(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t n, const int (&in_runs)[3],
-                    const float* x, bool by_row, float* out, const char* what) {
-    const int64_t a = in_runs[0], b = a + in_runs[1], c = b + in_runs[2];
-    launch_runs<F, 8>(s, m, items, 0, a, x, by_row, out);
-    launch_runs<F, 4>(s, m, items, a, b - a, x, by_row, out);
-    launch_runs<F, 2>(s, m, items, b, c - b, x, by_row, out);
-    launch_runs<F, 1>(s, m, items, c, n - c, x, by_row, out);
-    const cudaError_t e = cudaGetLastError();
-    if (e == cudaSuccess) return {};
-    return backend::error(std::string("qwen4exp extension: ") + what + ": " + cudaGetErrorString(e));
-}
-
 /// run.operator()<F>() for the format, or a refusal.
 template <typename Run>
 Result for_format(QuantFormat fmt, const char* what, Run run) {
@@ -551,18 +511,6 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
             if (w.as_bf16) return launch<F, true>(s, w, x, out, rows, what);
         return launch<F, false>(s, w, x, out, rows, what);
     });
-}
-
-Result gemm_items(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t n, const int (&in_runs)[3],
-                  const float* x, bool by_row, float* out, const char* what) {
-    if (n <= 0) return {};
-    if (in_runs[0] % 8 != 0 || in_runs[1] % 4 != 0 || in_runs[2] % 2 != 0 || in_runs[0] < 0 || in_runs[1] < 0 ||
-        in_runs[2] < 0 || static_cast<int64_t>(in_runs[0]) + in_runs[1] + in_runs[2] > n)
-        return backend::error(std::string("qwen4exp extension: ") + what + ": invalid runs");
-    if (n > 65535 || m.rows <= 0 || m.cols <= 0 || m.cols % math::block_elems(m.fmt) != 0 || m.offset % 4 != 0)
-        return backend::error(std::string("qwen4exp extension: ") + what + ": invalid item matrix");
-    return for_format(m.fmt, what,
-                      [&]<QuantFormat F>() { return launch_items<F>(s, m, items, n, in_runs, x, by_row, out, what); });
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

@@ -9,7 +9,7 @@ selection-only bias and scale 2.5), and 6 NoPE GQA attention layers (`*`, 32 que
 ## Pack
 
 No published `.basalt` pack: convert a `nemotron_h_moe` GGUF ([the rule](../model-file/nemotron-h.md)). In the toolkit's folder, after
-`uv sync`:
+`uv sync`, with a program built with `nemotronh` in `BASALT_MODELS` or with every model (the README's example builds two others):
 
 ```sh
 uv tool run --from huggingface-hub hf download Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF cascade-3-Q4_0-experts-Q8_0.gguf --local-dir models

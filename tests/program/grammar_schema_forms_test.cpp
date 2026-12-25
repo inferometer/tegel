@@ -2,6 +2,8 @@
 // tool forms, open parameters, unordered nested objects and the union/param-close exclusion.
 #include "grammar_schema_fixture.hpp"
 
+#include "basalt/program/qwen_forms.hpp"
+
 namespace grammar_schema_test {
 // A form with JSON arguments, each call its own block opened by a header that a text block shares.
 void test_json_args() {
@@ -62,6 +64,37 @@ void test_json_args() {
         CHECK(call_ok(sg, d + "{\"content\":\"c\",\"title\":\"t\"}}<|e|>"));
         CHECK(!pre(sg, d + "{\"folder\":\"f\",\"title\""));                      // content is required
         CHECK(!ok(sg, d + "{\"content\":\"c\"}}<|e|>"));                         // title is required
+    }
+    set_tool_form(saved);
+}
+
+// A model that writes a line break between its last call and the end of its turn (Nemotron).
+void test_after_calls() {
+    const ToolForm saved = tool_form();
+    const char* tools = R"([{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}])";
+    const std::string call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n</function>\n</tool_call>";
+    std::string err;
+    ToolForm f = basalt::program::qwen_tool_form();
+    set_tool_form(f);
+    const std::string without = tool_call_gbnf(tools, ToolGrammarOptions{}, err);
+    CHECK(without.find("root ::= call ([ \\t\\n]* call)*\n") != std::string::npos);   // the other models' grammar
+    auto g = Grammar::parse(without, err);
+    CHECK(g);
+    if (g) {
+        CHECK(call_ok(g, call) && call_ok(g, call + "\n" + call));
+        CHECK(pre(g, call + "\n") && !ok(g, call + "\n"));   // only another call may follow the line break
+    }
+    f.after_calls = "\n";
+    set_tool_form(f);
+    for (const bool several : {true, false}) {
+        ToolGrammarOptions opt;
+        opt.multiple_calls = several;
+        g = Grammar::parse(tool_call_gbnf(tools, opt, err), err);
+        CHECK(g);
+        if (!g) continue;
+        CHECK(call_ok(g, call) && call_ok(g, call + "\n"));
+        CHECK(call_ok(g, call + "\n" + call + "\n") == several);
+        CHECK(!pre(g, call + "\nDone."));
     }
     set_tool_form(saved);
 }
