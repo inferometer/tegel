@@ -56,6 +56,7 @@ public:
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
         uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow as well
+        uint64_t later = 0;                ///< what the server takes on the stage's card afterwards
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
