@@ -21,12 +21,12 @@ Why these numbers and not smaller:
   * The upstream GDN kernels do not support n_embd=256, hk=2, hv=4 (`gdn_prompt_supported` /
     `dec_gdn_rec_supported`), so this fixture runs through the old-GPU T5b qwen35 dense extension (`gdn_step` /
     `gdn_chunk`), whose host parity test uses hk=2, hv=4, S=128 and whose geometry check is deferred under old-GPU
-    builds. The pack is therefore for old-GPU builds with `INFERRUM_DENSE_BACKEND=auto` (default) or `force`.
+    builds. The pack is therefore for old-GPU builds with `TEGEL_DENSE_BACKEND=auto` (default) or `force`.
 
 The GGUF is written directly in engine forms and converted with `tools/convert/convert.py`'s qwen35 path
 (`tools/convert/arch/qwen35.py`); `--verify` then repeats the conversion and checks every byte.
 
-Generated files (default under /mnt/models/inferrum-models/tiny-qwen35/):
+Generated files (default under /mnt/models/tegel-models/tiny-qwen35/):
   tiny-qwen35.gguf          the source synthetic GGUF
   tiny-qwen35.basalt        the pack
   tiny-qwen35-tokens.txt    prompt token ids (deterministic: bytes of "hello" = 104,101,108,108,111)
@@ -40,7 +40,7 @@ Run (CPU-only generation):
 
 Run on GPU (manual, old-GPU build with T5b dense backend):
   LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 \\
-    basalt --model /mnt/models/inferrum-models/tiny-qwen35/tiny-qwen35.basalt \\
+    basalt --model /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt \\
            --tokens "104,101,108,108,111" --gpu 0 --max-context 1024 --max-new 8
 """
 from __future__ import annotations
@@ -65,7 +65,7 @@ import model_sections as S  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 
-DEFAULT_OUT = Path("/mnt/models/inferrum-models/tiny-qwen35/tiny-qwen35.basalt")
+DEFAULT_OUT = Path("/mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt")
 DEFAULT_SEED = 20261222
 
 # geometry (see module docstring for the engine constraints that set these)
@@ -171,7 +171,7 @@ def build_gguf(path: Path, seed: int = DEFAULT_SEED) -> Path:
     g.add("general.type", "model", "string")
     g.add("general.name", "Tiny-Qwen35-Fixture", "string")
     g.add("general.license", "apache-2.0", "string")
-    g.add("general.quantized_by", "Inferrum test fixture", "string")
+    g.add("general.quantized_by", "Tegel test fixture", "string")
     g.add("general.sampling.temp", 1.0, "f32")
     g.add("general.sampling.top_p", 0.95, "f32")
     g.add("general.sampling.top_k", 20, "u32")

@@ -3,7 +3,7 @@
 #pragma once
 
 #include "hc_fused_common.cuh"
-#include "basalt/kernels/prefetch.hpp"  // INFERRUM
+#include "basalt/kernels/prefetch.hpp"  // TEGEL
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -57,9 +57,9 @@ __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 
     const char* c = (const char*) p;
     for (size_t o = 0; o < bytes; o += 65536) {
         const unsigned sz = (unsigned) (bytes - o < 65536 ? bytes - o : 65536);
-        // INFERRUM-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
+        // TEGEL-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
         basalt::kernels::bulk_prefetch_l2(c + o, sz);
-        // INFERRUM-END
+        // TEGEL-END
     }
 }
 // DBG: the bench's phase times (a separate instantiation of the kernel); otherwise no code at all

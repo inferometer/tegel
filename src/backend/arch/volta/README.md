@@ -1,6 +1,6 @@
 # Volta backend (`cuda-volta`, sm_70 / sm_72)
 
-Fork-owned Inferrum backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
+Fork-owned Tegel backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
 coverage + generic correctness fallbacks. There is no local Volta hardware on the kengamine box; this backend is
 verified by source compile, host tests and `cuobjdump` coverage only (no GPU execution). Ampere/Turing/Pascal have
 their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported targets (D1/D3) and refused by
@@ -65,7 +65,7 @@ documented in `docs/oldgpu/BUILD.md`; that is independent of this library.
 | `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
+| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls |
 | `verify` | false | model-specific verify/window extension not implemented; attention `tree_mask` refuses |
 | `drafter` | false | MTP/DFlash2/DSpark extension not implemented |
@@ -164,7 +164,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` and a scalar decoder fallback for every other
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` and a scalar decoder fallback for every other
   `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2 (`static_cast<uint32_t>(ActivationKind)`,
   0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields; external per-expert scales are not applied
   (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).
@@ -214,16 +214,16 @@ basalt::backend::arch::volta::register_extension_table(kMyModelExt, 1);
 ## Donor attribution / licenses
 
 All borrowed code is MIT and adapted in place with attribution in file headers:
-- Basalt/Inferrum upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
+- Basalt/Tegel upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
   `include/basalt/models/qwen4exp/kernels/gdn.hpp` GDN equations/state layout.
 - llama.cpp / ggml (`3cf03257f2`, MIT, Copyright 2023-2026 The ggml authors) block layouts via
   `src/kernels/cpu/ggml/ggml_quants.c` (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_*`).
 - `2TimesMeta/basalt-sm86-port` `patches/basalt-sm86-upstream-main.patch` (MIT): software E2M1/E4M3/BF16 converters
   (`vol_cvt.cuh`), sm120a-only target stubbing/`*_supported` gating concepts (`capabilities.cpp`), non-cluster
   GDN/attention fallback concepts.
-- `dunkman/Basalt-Ampere` commit `ccb4bc08f` (MIT): matching Ampere conversion guards (copied through the Inferrum
+- `dunkman/Basalt-Ampere` commit `ccb4bc08f` (MIT): matching Ampere conversion guards (copied through the Tegel
   Ampere T4 backend and reduced to software-only paths here).
-- Inferrum T4 Ampere backend (`src/backend/arch/ampere/**`) and T7 Pascal backend
+- Tegel T4 Ampere backend (`src/backend/arch/ampere/**`) and T7 Pascal backend
   (`src/backend/arch/pascal/**`), both fork-owned: generic kernel/op/quant-math structure reused as the starting
   pattern for Volta; the sm86 tensor-core branch is removed and the dp4a warp GEMV/GEMM is used for Q8_0/I8.
 - `chris83-dev/lapilli-v100` (`include/basalt/kernels/volta_compat.cuh`, `volta_smem.hpp`, `volta_card.hpp`,

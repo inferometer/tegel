@@ -1,12 +1,11 @@
 """The server's own routes: /props, the control bodies, the console's pages, logs and events, model lookups."""
 from __future__ import annotations
 
-import os
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from serve import benchinfo
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
-from serve.engine.flags import flag_value
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
@@ -60,23 +59,9 @@ def page_routes(router, shared):
             self._json(200, props)
 
         def _benchinfo(self):
-            """What a benchmark client records of this server (Inferometer's benchinfo document, version 1): facts the server
-            knows, no paths; a field it does not know is left out."""
             svc = router.shown()
-            args = (getattr(svc.engine, "spawn", None) or (None, []))[1]
-            build = router.build() or {}
-            engine = {"name": "inferrum", "backend": "cuda", **{k: build[k] for k in ("version", "commit") if build.get(k)}}
-            if flag_value(args, "--mtp"):
-                engine.update(spec_decoding=True, spec_method="mtp")
-            model = {"served_ids": [svc.model], "format": "other"}
-            try:
-                model["weight_bytes"] = os.path.getsize(getattr(svc.engine, "model_path", None) or "")
-            except OSError:
-                pass
-            self._json(200, {"schema": "inferometer.benchinfo", "version": "1.0.0", "engine": engine, "model": model,
-                             "runtime": {"context_size": svc.engine.max_context,
-                                         "slots": sum(r.slot_stats()["total"] for r in router.replicas_for(svc))}},
-                       {"Cache-Control": "no-store"})
+            doc = benchinfo.document(svc, router.replicas_for(svc), router.build() or {}, shared.max_payload)
+            self._json(200, doc, {"Cache-Control": "no-store"})
 
         def _control_body(self) -> bool:
             """Read the unused body before replying so the client sees no TCP reset."""

@@ -13,7 +13,7 @@
 namespace basalt::kernels {
 namespace {
 
-// INFERRUM-BEGIN: portable staged copies (cp.async is sm_80+; pre-Ampere copies synchronously into shared memory)
+// TEGEL-BEGIN: portable staged copies (cp.async is sm_80+; pre-Ampere copies synchronously into shared memory)
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(glob_ptr);
@@ -35,7 +35,7 @@ __device__ __forceinline__ void mxfp4_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 #endif
 }
-// INFERRUM-END
+// TEGEL-END
 
 struct Mxfp4Q8Half {
     int q0, q1, q4, q5;

@@ -29,6 +29,10 @@ bool PromptExperts::covers(const Geometry& g) {
            mmq::read_past_bytes(kMxfp4, g.n_ff_exp) == 0 && mmq::fits(kMxfp4, g.n_ff_exp) && mmq::fits(kMxfp4, g.n_latent);
 }
 
+uint64_t PromptExperts::bytes(const Geometry& g, int most) {
+    return mmq::q8_bytes(most, std::max(g.n_latent, g.n_ff_exp)) + static_cast<uint64_t>(most) * 4;
+}
+
 bool PromptExperts::open(const Geometry& g, int most, int total, std::string& err) {
     n_in_ = g.n_latent, n_ff_ = g.n_ff_exp, k_ = g.n_used, cap_ = g.clamp;
     // a launch's tables: two pointers and a bound an expert and one more bound, two rows a pair
@@ -45,7 +49,7 @@ bool PromptExperts::open(const Geometry& g, int most, int total, std::string& er
     return true;
 }
 
-bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, std::string& err) {
+bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const float* x, float* hidden, float* out, bool packed, std::string& err) {
     if (work.empty()) return true;
     const size_t n = work.size();
     size_t pairs = 0, longest = 0;
@@ -62,7 +66,7 @@ bool PromptExperts::run(cudaStream_t s, const std::vector<Work>& work, const flo
         up[e] = work[e].blob;
         down[e] = work[e].blob + up_bytes;
         bounds[e] = i;
-        for (const int32_t p : *work[e].pairs) from[i] = p / k_, to[i++] = p;
+        for (const int32_t p : *work[e].pairs) from[i] = p / k_, to[i] = packed ? i : p, ++i;
     }
     bounds[n] = i;
 

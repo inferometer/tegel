@@ -1,6 +1,6 @@
 # Pascal backend (`cuda-pascal`, sm_60 / sm_61)
 
-Fork-owned Inferrum backend for NVIDIA Pascal GPUs (compute capability 6.0 and 6.1; primary target **sm_61 GTX 1080**
+Fork-owned Tegel backend for NVIDIA Pascal GPUs (compute capability 6.0 and 6.1; primary target **sm_61 GTX 1080**
 on the testbench). sm_62, Volta/Turing/Ampere (their own backend families) and Ada sm_89 / Blackwell sm_120/121
 (unsupported targets, D1/D3) are refused by `supports_device`.
 
@@ -59,7 +59,7 @@ still hits the upstream blockers documented in `docs/oldgpu/BUILD.md`; that is i
 | `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
+| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 kernels on AVX2/FMA/F16C hosts + scalar fallback for all other `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls |
 | `verify` | false | model-specific verify/window extension (T5) not implemented; attention `tree_mask` refuses |
 | `drafter` | false | MTP/DFlash2/DSpark extension not implemented |
@@ -158,7 +158,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` (runtime-probed; works on the AVX2-only testbench)
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` (runtime-probed; works on the AVX2-only testbench)
   and a scalar decoder fallback for every other `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits
   0..2 (`static_cast<uint32_t>(ActivationKind)`, 0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields;
   external per-expert scales are not applied (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).
@@ -209,7 +209,7 @@ basalt::backend::arch::pascal::register_extension_table(kMyModelExt, 1);
 ## Donor attribution / licenses
 
 All borrowed code is MIT and adapted in place with attribution in file headers:
-- Basalt/Inferrum upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
+- Basalt/Tegel upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
   `include/basalt/models/qwen4exp/kernels/gdn.hpp` GDN equations/state layout.
 - llama.cpp / ggml (`3cf03257f2`, MIT, Copyright 2023-2026 The ggml authors) block layouts via
   `src/kernels/cpu/ggml/ggml_quants.c` (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_*`).
@@ -217,15 +217,15 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
   (`pas_cvt.cuh`), sm120a-only target stubbing/`*_supported` gating concepts (`capabilities.cpp`), non-cluster
   GDN/attention fallback concepts.
 - `dunkman/Basalt-Ampere` commit `ccb4bc08f` (MIT): matching Ampere conversion guards on its sm86 branch (copied
-  through the Inferrum Ampere T4 backend and reduced to software-only paths here).
-- Inferrum T4 Ampere backend (`src/backend/arch/ampere/**`, fork-owned): generic warp-dot/attention/router/MoE/GDN/
+  through the Tegel Ampere T4 backend and reduced to software-only paths here).
+- Tegel T4 Ampere backend (`src/backend/arch/ampere/**`, fork-owned): generic warp-dot/attention/router/MoE/GDN/
   sampler/quant kernel structure and scalar quant math reused as the starting pattern for Pascal; the sm86
   `mma.sync.aligned.m16n8k32` path is replaced by the dp4a warp GEMV/GEMM described above.
 - `dr3murr/basalt` branch `pascal-tier` (`src/kernels/pascal/peer_experts_sm60.cu`, `PASCAL.md`, MIT; AI-written
   per its README) and `chris83-dev/lapilli-v100` (`volta_compat.cuh`, MIT, V100 port): reviewed for sm_60/sm_61
   hardware facts (no dp4a on sm_60, `__dp4a` on sm_61+, Pascal no tensor cores/no cp.async/`__nanosleep`, embedded
   legacy cubin strategy). No donor code is copied verbatim; the embedded-cubin/driver-API strategy is **not** used
-  because Inferrum's legacy build compiles sm_60/61 fatbins directly with CUDA 12.9 (D8/D9).
+  because Tegel's legacy build compiles sm_60/61 fatbins directly with CUDA 12.9 (D8/D9).
 
 ## Compromises / shortcuts / known gaps (severity + cleanup plan)
 

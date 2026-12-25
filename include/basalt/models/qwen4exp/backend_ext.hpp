@@ -225,8 +225,8 @@ struct RopeArgs {
 // Hyper-connections (hc_fused.hpp, fused_gr.hpp, prefill/kernels_body_hc.inc)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product over at
-/// most kFewRows rows rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
+/// The formats a pack also stores rounded to BF16.  A matrix marked `as_bf16` holds one of them, and every product but a
+/// prompt product rounds each weight to BF16 as it reads it: the bits of the rounded copy from about half the bytes.
 inline constexpr bool rounds_to_bf16(backend::QuantFormat f) {
     return f == backend::QuantFormat::Q8_0 || f == backend::QuantFormat::Q6_K;
 }
@@ -693,12 +693,12 @@ inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t 
     return (static_cast<uint64_t>(n_items) * 3 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
 }
 
-/// Chunks of at most this many rows keep the arithmetic every op shares with the CPU expert engine; the prompt products
-/// below take over beyond it.
+/// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
+/// in the prompt arithmetic, whatever the rows of its chunks and of a call: how a card cuts it does not change a bit.
 inline constexpr int kFewRows = 64;
 
-/// Readies the prompt products on the current device: from then on every op's products over more than kFewRows rows run
-/// on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
+/// Readies the prompt products on the current device: in the prompt arithmetic (cuda::prompt_arithmetic) every op's products
+/// then run on 16-bit activations where the format allows, and prompt_experts works.  `rows` 0 releases them.
 struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs

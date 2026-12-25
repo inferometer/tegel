@@ -58,7 +58,7 @@ private:
     int64_t max_context() const override { return context_; }
     int64_t position() const override { return pos_; }
     bool reset() override;
-    int feed_rows() const override { return kChunk; }
+    int feed_rows() const override { return chunk_; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
@@ -67,14 +67,16 @@ private:
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
+    model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
-    static constexpr int kChunk = 4096;
+    static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
 
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
+    int chunk_ = kChunk;
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
     std::vector<Stage*> stages_;         ///< first_ and the second card's

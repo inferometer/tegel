@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a CUDA binary/archive contains SASS cubins for every expected old-GPU target arch.
 
-Fork-owned verification tool for Inferrum (Pascal through Ampere). Uses cuobjdump to list the
+Fork-owned verification tool for Tegel (Pascal through Ampere). Uses cuobjdump to list the
 fatbin contents and fails if an expected arch is missing, an unexpected old-GPU-forbidden arch is
 present, or a requested PTX check fails.
 

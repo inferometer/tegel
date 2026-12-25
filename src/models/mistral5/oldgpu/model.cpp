@@ -2,11 +2,13 @@
 #include "models/mistral5/oldgpu/model.hpp"
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/mistral5/meta.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 
 namespace basalt::models::mistral5::oldgpu {
@@ -31,6 +33,33 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     for (const auto& [l, e] : listed) add(l, e);
     for (int32_t e = 0; e < experts; ++e)
         for (int32_t l = 0; l < layers; ++l) add(l, e);
+    return true;
+}
+
+/// `why` stays empty when the main card holds every layer for this context and the helper enough experts to be worth it.
+bool helper_fits(const Stage::Setup& s, std::string& why, std::string& err) {
+    Stage::Need need;
+    if (!Stage::need(s, need, err)) return false;
+    const auto room = [&](int device, uint64_t& free) {
+        const core::OnDevice on(device);
+        size_t f = 0, all = 0;
+        const cudaError_t e = cudaMemGetInfo(&f, &all);
+        free = f;
+        if (e != cudaSuccess) err = std::string("free memory: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    };
+    uint64_t main = 0, helper = 0;
+    if (!room(s.device, main) || !room(s.helper, helper)) return false;
+    const auto gib = [](uint64_t b) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.2f GiB", static_cast<double>(b) / kGiB);
+        return std::string(t);
+    };
+    const uint64_t experts = static_cast<uint64_t>(s.pack->geo.n_expert) * s.pack->experts.front().blob_bytes;
+    if (need.main + s.keep_free > main)
+        why = "every layer on the main card takes " + gib(need.main + s.keep_free) + " with a context of " + std::to_string(s.context) + ", and " + gib(main) + " are free";
+    else if (need.helper + s.keep_free + experts > helper)
+        why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
     return true;
 }
 
@@ -133,11 +162,25 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device;
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
-    s.chunk = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
+    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kMistral5Reserve.mib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
-    if (req.gpus.cards.size() > 1) {
+    const bool two = req.gpus.cards.size() > 1;
+    bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
+    if (helper) {
+        if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
+        s.helper = req.gpus.cards.at(1).device;
+        std::string why;
+        if (!helper_fits(s, why, err_)) return fail(err_);
+        if (!why.empty() && req.gpus.mode == program::GpuMode::Peer) return fail("--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context");
+        helper = why.empty();
+        if (req.gpus.mode == program::GpuMode::Auto) basalt::log::info("basalt mistral5", "gpu-mode auto: %s", helper ? "peer" : ("split, " + why).c_str());
+        if (!helper) s.helper = -1;
+    }
+    const bool split = two && !helper;
+    if (split) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
         s.last = cut_blocks(g, share);
@@ -145,7 +188,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
-    if (req.gpus.cards.size() > 1) {
+    if (split) {
         s.device = req.gpus.cards[1].device;
         s.first = std::exchange(s.last, static_cast<int>(g.blocks.size()));
         second_ = std::make_unique<SecondStage>();
@@ -156,6 +199,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB",
                           t->device(), t->blocks(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB);
+    if (helper)
+        for (const auto& side : first_->experts().sides())
+            basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
+                              static_cast<long long>(side->card.places()), 100.0 * side->link);
     return {};
 }
 
@@ -175,7 +222,7 @@ bool Model::reset() {
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
-    if (n < 1 || n > kChunk || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
     if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, err_)) return false;
     if (second_) {
@@ -212,7 +259,8 @@ model::ModelSession::ExpertCounts Model::expert_counts() const {
 
 std::vector<model::ModelSession::CardExperts> Model::card_experts() const {
     std::vector<model::ModelSession::CardExperts> v;
-    for (const Stage* s : stages_) v.push_back({s->device(), s->experts().slots(), static_cast<uint64_t>(s->experts().bytes())});
+    for (const Stage* s : stages_)
+        for (const auto& side : s->experts().sides()) v.push_back({side->device(), side->card.places(), static_cast<uint64_t>(side->card.bytes())});
     return v;
 }
 
@@ -220,6 +268,17 @@ std::vector<model::ModelSession::CardKv> Model::card_kv() const {
     std::vector<model::ModelSession::CardKv> v;
     for (const Stage* s : stages_) v.push_back({s->device(), s->kv_bytes()});
     return v;
+}
+
+model::WeightPlaces Model::weight_places() const {
+    model::WeightPlaces w;
+    for (const Stage* s : stages_) {
+        w.experts_vram += static_cast<uint64_t>(s->experts().bytes());
+        w.experts_ram += s->experts().held_bytes();
+        w.experts_file += s->experts().in_file_bytes();
+    }
+    if (const TensorRef* t = pack_.find("token_embd")) w.trunk_host = t->bytes;
+    return w;
 }
 
 }  // namespace basalt::models::mistral5::oldgpu

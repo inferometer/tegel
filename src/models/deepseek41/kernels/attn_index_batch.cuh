@@ -236,8 +236,8 @@ int device_sms() {
     return 128;
 }
 
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles: the MXFP4 TC score helpers refuse (see attn_index_score.cuh)
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles: the MXFP4 TC score helpers refuse (see attn_index_score.cuh)
 template <int kTok>
 void launch_idx_score_tc(dim3, cudaStream_t, const float*, const float*, const int32_t*, int, const uint8_t*, int, int, float,
                          float*) {
@@ -274,5 +274,5 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
 
 }  // namespace
 }  // namespace basalt::models::deepseek41
-#endif  // BASALT_INFERRUM_OLDGPU
-// INFERRUM-END
+#endif  // BASALT_TEGEL_OLDGPU
+// TEGEL-END

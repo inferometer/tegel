@@ -7,8 +7,8 @@
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 
-/// Whether prompt_qsa serves this shape and row count on the current device.
-bool prompt_qsa_ready(const QsaShape& s, int64_t rows);
+/// Whether prompt_qsa serves this shape.
+bool prompt_qsa_covers(const QsaShape& s);
 uint64_t prompt_qsa_scratch_bytes(int64_t rows, int64_t cap);
 
 /// The attention of qsa_prompt_attn over the pools as they are; the caller has appended the rows and checked the
