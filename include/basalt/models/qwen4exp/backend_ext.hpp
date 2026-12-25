@@ -96,6 +96,7 @@ enum class OpBit : uint32_t {
     RowBest = 1u << 21,
     RoutedAdd = 1u << 22,
     NormRope = 1u << 23,
+    RowHcRead = 1u << 24,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -108,7 +109,7 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
     op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd) |
-    op_bit(OpBit::NormRope);
+    op_bit(OpBit::NormRope) | op_bit(OpBit::RowHcRead);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -848,6 +849,16 @@ struct RowHcOpenArgs {
     backend::Stream stream;
 };
 
+/// A hyper-connection read: row_hc_open, then the products down and inject over its xn, then the product up over down's out.
+/// The shapes of the released models take one launch for one token; a device has these on one stream.
+struct RowHcReadArgs {
+    const RowHcOpenArgs* open = nullptr;   ///< host [tokens], with xn
+    int tokens = 1;
+    RowProduct down;     ///< RowPost::ScaledSilu
+    RowProduct inject;   ///< RowPost::Plain, or no rows
+    RowProduct up;       ///< RowPost::HcMix
+};
+
 /// The GDN step between its input and output projections: head norms of q and k, the recurrence, the closing norm and gate.
 struct RowGdnArgs {
     const float* h = nullptr;       ///< [tokens][conv_channels], after the convolution
@@ -952,6 +963,7 @@ struct Ops {
     backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
     backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
     backend::Result (*norm_rope)(backend::Device& device, const NormRopeArgs& args) = nullptr;
+    backend::Result (*row_hc_read)(backend::Device& device, const RowHcReadArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).

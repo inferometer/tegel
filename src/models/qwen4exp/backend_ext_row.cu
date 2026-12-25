@@ -5,6 +5,7 @@
 
 #include "basalt/backend/device.hpp"
 #include "backend/common/expert_math.hpp"
+#include "models/qwen4exp/backend_ext_hc_open.cuh"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
@@ -211,49 +212,7 @@ struct HcOpenKernelArgs {
 /// One block per token and stream.
 template <int V>
 __global__ void row_hc_open_kernel(HcOpenKernelArgs<V> args) {
-    const RowHcOpenArgs& a = args.token[V == 1 ? 0 : blockIdx.y];
-    const int c = blockIdx.x, N = a.n_embd;
-    float* R = a.R + static_cast<int64_t>(c) * N;
-    const float gw = a.inj != nullptr ? 2.0f * math::sigmoid(a.inj[c] / static_cast<float>(a.hc)) : 0.0f;
-    const float sg = a.shared != nullptr ? math::sigmoid(a.shared_gate[0]) : 0.0f;
-    constexpr int U = 8, kStep = 256;   // elements of a thread read at once, and their distance
-    float part = 0.0f;
-    for (int d0 = threadIdx.x; d0 < N; d0 += U * kStep) {
-        float v[U], bo[U], in[U];
-        const auto load = [&](float (&to)[U], const float* from) {
-#pragma unroll
-            for (int u = 0; u < U; ++u) to[u] = d0 + u * kStep < N ? from[d0 + u * kStep] : 0.0f;
-        };
-        load(v, R);
-        if (a.inj != nullptr) {
-#pragma unroll
-            for (int u = 0; u < U; ++u) bo[u] = 0.0f;
-            if (a.bo != nullptr) load(bo, a.bo);
-            for (int k = 0; k < a.n_slots; ++k) {
-                load(in, a.slots[k]);
-#pragma unroll
-                for (int u = 0; u < U; ++u) bo[u] = fmaf(a.weights[k], in[u], bo[u]);
-            }
-            if (a.shared != nullptr) {
-                load(in, a.shared);
-#pragma unroll
-                for (int u = 0; u < U; ++u) bo[u] = __fadd_rn(bo[u], __fmul_rn(in[u], sg));
-            }
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                v[u] = fmaf(bo[u], gw, v[u]);
-                if (d0 + u * kStep < N) R[d0 + u * kStep] = v[u];
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < U; ++u) part = fmaf(v[u], v[u], part);
-    }
-    if (a.xn == nullptr) return;
-    const float ss = block_sum_256(part);
-    const float rs = math::rsqrt_f32(ss / static_cast<float>(N) + a.eps);
-    const float* norm = a.norm + static_cast<int64_t>(c) * N;
-    float* xn = a.xn + static_cast<int64_t>(c) * N;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) xn[d] = R[d] * norm[d] * rs;
+    hc_open_stream(args.token[V == 1 ? 0 : blockIdx.y], blockIdx.x);
 }
 
 // ---- GDN --------------------------------------------------------------------------------------------------------
@@ -425,6 +384,8 @@ __global__ void row_best_done_kernel(RowBestArgs a) {
     b.index = key == ~0ull ? -1 : static_cast<int32_t>(~static_cast<unsigned>(key));
 }
 
+}  // namespace
+
 Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
     if (args.hc != first.hc) return err("row_hc_open: the tokens differ in shape");
     if (args.R == nullptr || args.hc <= 0 || args.n_embd <= 0 || args.n_slots < 0 || args.n_slots > kRowSlots)
@@ -436,8 +397,6 @@ Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
     if (args.xn != nullptr && args.norm == nullptr) return err("row_hc_open: null norm");
     return {};
 }
-
-}  // namespace
 
 Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};

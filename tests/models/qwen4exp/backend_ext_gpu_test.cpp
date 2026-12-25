@@ -1188,6 +1188,56 @@ void test_row_products() {
     free_all();
 }
 
+/// The read as one launch against its steps, for the two released shapes and one that takes the steps: with and without inject,
+/// after a mixer and after experts, and over again, as the launch leaves its counts for the next.
+void test_row_hc_read() {
+    const struct { QuantFormat down, up; int N, LR; bool as_bf16; } shapes[] = {
+        {QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true}, {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false}, {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 256, true}};
+    for (const auto& h : shapes) {
+        const int hc = 4, D = hc * h.N;
+        const auto down = mat(h.down, h.LR, D), up = mat(h.up, D, h.LR), inj = mat(h.down, hc, D);
+        const size_t n = static_cast<size_t>(h.N);
+        const float *norm = dev(randn(static_cast<size_t>(D))), *bo = dev(randn(n)), *prev = dev(randn(hc)), *shared = dev(randn(n)), *gate = dev(randn(1));
+        const float* slots = dev(randn(3 * n));
+        for (int T = 1; T <= 2; ++T)
+            for (int round = 0; round < (T == 1 ? 8 : 1); ++round) {
+                const bool experts = (round & 1) != 0, inject = (round & 2) == 0;
+                const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T) * n, TL = static_cast<size_t>(T * h.LR), TH = static_cast<size_t>(T * hc);
+                const std::vector<float> R = randn(TD);
+                std::vector<float> got[2][3];
+                for (int way = 0; way < 2; ++way) {
+                    float *r = dev(R), *xn = dev_zero<float>(TD), *lo = dev_zero<float>(TL), *io = dev_zero<float>(TH), *mixed = dev_zero<float>(TN);
+                    ext::RowHcOpenArgs o[2];
+                    for (int t = 0; t < T; ++t) {
+                        o[t].R = r + t * D, o[t].inj = prev, o[t].norm = norm, o[t].xn = xn + t * D;
+                        o[t].hc = hc, o[t].n_embd = h.N, o[t].eps = 1e-6f, o[t].stream = bstream();
+                        if (!experts) o[t].bo = bo;
+                        else o[t].n_slots = 3, o[t].shared = shared, o[t].shared_gate = gate;
+                        for (int k = 0; k < o[t].n_slots; ++k) o[t].slots[k] = slots + static_cast<size_t>(k) * n, o[t].weights[k] = 0.3f * static_cast<float>(k + 1);
+                    }
+                    ext::RowHcReadArgs a;
+                    a.open = o, a.tokens = T;
+                    a.down = product(*down, xn, lo, T, ext::RowPost::ScaledSilu), a.up = product(*up, lo, mixed, T, ext::RowPost::HcMix);
+                    a.down.scale = a.up.scale = 1.0f / hc, a.up.aux = xn;
+                    if (inject) a.inject = product(*inj, xn, io, T);
+                    a.down.as_bf16 = a.inject.as_bf16 = a.up.as_bf16 = h.as_bf16;
+                    if (way == 0) {
+                        run(ops->row_hc_open(*device, o, T), "row_hc_open");
+                        products(inject ? std::vector<ext::RowProduct>{a.down, a.inject} : std::vector<ext::RowProduct>{a.down});
+                        products({a.up});
+                    } else {
+                        run(ops->row_hc_read(*device, a), "row_hc_read");
+                    }
+                    got[way][0] = fetch(r, TD), got[way][1] = fetch(io, TH), got[way][2] = fetch(mixed, TN);
+                }
+                const char* what[] = {"residual", "inject", "mixed"};
+                for (int k = 0; k < 3; ++k)
+                    bits(std::string("row hc read ") + backend::quant_format_name(h.up) + " " + what[k] + tokens_name(T) + " round " + std::to_string(round), got[1][k], got[0][k]);
+            }
+        free_all();
+    }
+}
+
 void test_row_hc() {
     const int hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::BF16, LR, D),
@@ -1534,6 +1584,7 @@ int main(int argc, char** argv) {
     test_prompt_products();
     test_row_products();
     test_row_hc();
+    test_row_hc_read();
     test_row_gdn();
     test_row_keep();
     test_row_best();

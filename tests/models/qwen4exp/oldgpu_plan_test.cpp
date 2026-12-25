@@ -87,6 +87,7 @@ backend::Result stub_row_gdn_keep(backend::Device&, const RowGdnKeepArgs&) { ret
 backend::Result stub_row_history_keep(backend::Device&, const RowHistoryKeepArgs&) { return {}; }
 backend::Result stub_row_best(backend::Device&, const RowBestArgs&) { return {}; }
 backend::Result stub_routed_add(backend::Device&, const RoutedAddArgs&) { return {}; }
+backend::Result stub_row_hc_read(backend::Device&, const RowHcReadArgs&) { return {}; }
 backend::Result stub_norm_rope(backend::Device&, const NormRopeArgs&) { return {}; }
 
 Ops full_ops() {
@@ -115,6 +116,7 @@ Ops full_ops() {
     o.row_best = &stub_row_best;
     o.routed_add = &stub_routed_add;
     o.norm_rope = &stub_norm_rope;
+    o.row_hc_read = &stub_row_hc_read;
     return o;
 }
 

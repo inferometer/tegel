@@ -830,7 +830,7 @@ const Ops& portable_ops() {
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
         &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op, &routed_add_op,
-        &norm_rope_op,
+        &norm_rope_op, &row_hc_read_op,
     };
     return ops;
 }

@@ -744,7 +744,8 @@ private:
     uint8_t* stream_place(size_t part, size_t k) const { return d_stream_buf_ + (part * kStreamBlobs + k) * stream_blob_; }
     bool run_row_layer(int li, int rows, bool prompt);
     bool run_row_moe(LayerRuntime& L, int rows, bool prompt);
-    bool row_open(float* R, const HcPlan* plan, int rows);
+    void fill_open(float* R, const HcPlan* plan, int rows);
+    bool row_open(float* R, int rows);
     bool row_hc_read(float* R, const HcPlan& plan, float* mixed, float* inject, int rows);
     bool row_products(std::initializer_list<backend_ext::RowProduct> p, const char* what) {
         return row_products(p.begin(), static_cast<int>(p.size()), what);
@@ -1365,7 +1366,7 @@ bool OldGpuQwen4Runtime::validate_request() {
         ext_.hc_read == nullptr || ext_.hc_write == nullptr || ext_.gdn_step == nullptr || ext_.gdn_chunk == nullptr ||
         ext_.qsa_index_append == nullptr || ext_.qsa_select == nullptr || ext_.qsa_decode_attn == nullptr ||
         ext_.qsa_prompt_attn == nullptr || ext_.shared_expert_gated == nullptr || ext_.row_products == nullptr ||
-        ext_.row_hc_open == nullptr || ext_.row_gdn == nullptr || ext_.row_gdn_keep == nullptr ||
+        ext_.row_hc_open == nullptr || ext_.row_hc_read == nullptr || ext_.row_gdn == nullptr || ext_.row_gdn_keep == nullptr ||
         ext_.row_history_keep == nullptr || ext_.row_best == nullptr) {
         err_ = "qwen4exp backend extension is missing a required op";
         return false;
@@ -2313,7 +2314,7 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         const int li = static_cast<int>(l);
         if (!(few ? run_row_layer(li, rows, prompt) : run_layer(li, rows, prompt))) return false;
     }
-    if (few && !row_open(d_R_, nullptr, rows)) return false;
+    if (few && !row_open(d_R_, rows)) return false;
     if (window_open_) std::swap(d_gdn_state_all_, d_gdn_state_before_);
     if (!sync_stream("chunk end")) return false;
     if (tier_.valid()) {
@@ -2640,9 +2641,8 @@ bool OldGpuQwen4Runtime::row_products(const backend_ext::RowProduct* p, int n, c
     return check_result(ext_.row_products(device_, {p, n, backend::Stream::from_native(reinterpret_cast<void*>(stream_))}), what);
 }
 
-/// The residual write that waits, if any, and with `plan` the normed stack at the head of the scratch.
-bool OldGpuQwen4Runtime::row_open(float* R, const HcPlan* plan, int rows) {
-    if (row_write_[0].inj == nullptr && plan == nullptr) return true;
+/// row_write_ completed: the residual, and with `plan` the normed stack at the head of the scratch.
+void OldGpuQwen4Runtime::fill_open(float* R, const HcPlan* plan, int rows) {
     const int64_t D = gm_.hc * gm_.n_embd;
     for (int r = 0; r < rows; ++r) {
         backend_ext::RowHcOpenArgs& a = row_write_[r];
@@ -2655,24 +2655,32 @@ bool OldGpuQwen4Runtime::row_open(float* R, const HcPlan* plan, int rows) {
         a.xn = reinterpret_cast<float*>(d_scratch_) + r * D;
         a.eps = plan->eps;
     }
+}
+
+/// The residual write that waits, if any.
+bool OldGpuQwen4Runtime::row_open(float* R, int rows) {
+    if (row_write_[0].inj == nullptr) return true;
+    fill_open(R, nullptr, rows);
     const bool ok = check_result(ext_.row_hc_open(device_, row_write_, rows), "row_hc_open");
     std::fill_n(row_write_, rows, backend_ext::RowHcOpenArgs{});
     return ok;
 }
 
 bool OldGpuQwen4Runtime::row_hc_read(float* R, const HcPlan& plan, float* mixed, float* inject, int rows) {
-    if (!row_open(R, &plan, rows)) return false;
+    fill_open(R, &plan, rows);
     const float* xn = reinterpret_cast<const float*>(d_scratch_);
-    const float inv_hc = 1.0f / static_cast<float>(gm_.hc);
-    backend_ext::RowProduct in[2] = {product(plan.down, xn, d_hc_lo_, rows, backend_ext::RowPost::ScaledSilu)};
-    in[0].scale = inv_hc;
-    if (inject != nullptr) in[1] = product(plan.inject, xn, inject, rows);
-    in[0].as_bf16 = in[1].as_bf16 = plan.as_bf16;
-    backend_ext::RowProduct up = product(plan.up, d_hc_lo_, mixed, rows, backend_ext::RowPost::HcMix);
-    up.scale = inv_hc;
-    up.aux = xn;
-    up.as_bf16 = plan.as_bf16;
-    return row_products(in, inject != nullptr ? 2 : 1, "hc down") && row_products({up}, "hc up") && mark(kStageHc);
+    backend_ext::RowHcReadArgs a;
+    a.open = row_write_;
+    a.tokens = rows;
+    a.down = product(plan.down, xn, d_hc_lo_, rows, backend_ext::RowPost::ScaledSilu);
+    if (inject != nullptr) a.inject = product(plan.inject, xn, inject, rows);
+    a.up = product(plan.up, d_hc_lo_, mixed, rows, backend_ext::RowPost::HcMix);
+    a.up.aux = xn;
+    a.down.scale = a.up.scale = 1.0f / static_cast<float>(gm_.hc);
+    a.down.as_bf16 = a.inject.as_bf16 = a.up.as_bf16 = plan.as_bf16;
+    const bool ok = check_result(ext_.row_hc_read(device_, a), "row_hc_read");
+    std::fill_n(row_write_, rows, backend_ext::RowHcOpenArgs{});
+    return ok && mark(kStageHc);
 }
 
 /// run_layer for up to kRowTokens tokens.
@@ -2681,7 +2689,7 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     LayerRuntime& L = layers_[static_cast<size_t>(li)];
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     if (has_ple_ && li == gm_.ple_layer) {
-        if (!row_open(d_R_, nullptr, rows)) return false;
+        if (!row_open(d_R_, rows)) return false;
         if (window_open_ && !copy_dev_to_dev_async(d_ple_before_, ple_hist_dev_,
                                                    static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float), "PLE history"))
             return false;

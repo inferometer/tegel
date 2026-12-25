@@ -92,6 +92,7 @@ const char* op_name(OpBit bit) {
         case OpBit::RowBest: return "row_best";
         case OpBit::RoutedAdd: return "routed_add";
         case OpBit::NormRope: return "norm_rope";
+        case OpBit::RowHcRead: return "row_hc_read";
     }
     return nullptr;
 }
@@ -139,6 +140,7 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->row_best != nullptr) mask |= op_bit(OpBit::RowBest);
     if (ops->routed_add != nullptr) mask |= op_bit(OpBit::RoutedAdd);
     if (ops->norm_rope != nullptr) mask |= op_bit(OpBit::NormRope);
+    if (ops->row_hc_read != nullptr) mask |= op_bit(OpBit::RowHcRead);
     return mask;
 }
 
