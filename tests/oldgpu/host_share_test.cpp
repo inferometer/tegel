@@ -34,8 +34,18 @@ int main() {
                     };
                     const int k = s.to_link(rows.data(), n, kBytes, kLink, busy, room);
                     check(k >= 0 && k <= n, "a part of the experts");
-                    for (int j = 0; j <= n; ++j) check(us(k) <= us(j) + 1e-9, "no other division ends sooner");
+                    int soonest = n;
+                    for (int j = n - 1; j >= 0; --j)
+                        if (us(j) < us(soonest)) soonest = j;
+                    int64_t sum = 0;
+                    for (int i = soonest; i < n; ++i) sum += rows[static_cast<size_t>(i)];
+                    const bool worth = s.cpu_us(n - soonest, sum, kBytes) <= HostShare::kMostLinks * (n - soonest) * kLink;
+                    check(k == (worth ? soonest : n), "the division that ends soonest, or the links alone where the CPU's part costs too much");
                 }
+    {   // experts of many rows each, a card's long chunk: the CPU's part would save the links little for its time
+        const std::vector<int32_t> many = {300, 280, 250, 220, 200, 180, 150, 120, 90, 60, 40, 30, 20, 12, 8};
+        check(s.to_link(many.data(), 15, kBytes, kLink, 9000.0, 512) == 15, "a share several times as dear as its uploads is left to the links");
+    }
     const std::vector<int32_t> rows(68, 3);
     const int first = s.to_link(rows.data(), 68, kBytes, kLink, 0.0, 512);
     check(first > 0 && first < 68, "both take a part of a short turn's experts");
@@ -45,10 +55,13 @@ int main() {
     // one layer held up by something else hardly counts
     s.took(40, 120, kBytes, 1e6, 300.0);
     check(s.to_link(rows.data(), 68, kBytes, kLink, 0.0, 512) <= first + 4, "one slow layer does not turn the division over");
-    // a CPU that other programs use: three times as slow, layer after layer
-    for (int i = 0; i < 40; ++i) s.took(40, 120, kBytes, 3.0 * fresh.cpu_us(40, 120, kBytes), 300.0);
+    // a CPU that other programs use: half as slow again, layer after layer
+    for (int i = 0; i < 40; ++i) s.took(40, 120, kBytes, 1.5 * fresh.cpu_us(40, 120, kBytes), 300.0);
     const int busy_cpu = s.to_link(rows.data(), 68, kBytes, kLink, 0.0, 512);
-    check(busy_cpu > first + 8 && busy_cpu < 68, "a busy CPU gets fewer");
+    check(busy_cpu > first + 4 && busy_cpu < 68, "a busy CPU gets fewer");
+    // three times as slow: its share would cost more than kMostLinks times its uploads
+    for (int i = 0; i < 40; ++i) s.took(40, 120, kBytes, 3.0 * fresh.cpu_us(40, 120, kBytes), 300.0);
+    check(s.to_link(rows.data(), 68, kBytes, kLink, 0.0, 512) == 68, "a CPU that needs several times the links' time gets none");
     // one that is of no use: the link takes all, and the CPU is tried again after a while
     for (int i = 0; i < 40; ++i) s.took(8, 24, kBytes, 1e9, 300.0);
     check(s.to_link(rows.data(), 8, kBytes, kLink, 0.0, 512) == 8, "a CPU slower than the link gets none");

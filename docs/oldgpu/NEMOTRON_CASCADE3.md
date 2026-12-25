@@ -61,8 +61,11 @@ bits at 2,561, 4,100 and 4,637 tokens.
 The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
 RTX 3070.
 
-## Known limit
+## The CPU's share in long chunks
 
-On one RTX 3070, new prompts of several thousand tokens read 11 to 16 % slower than at ef487d22c: 8,000 tokens took 2.4 to 2.5 s instead of
-2.1 s, and 14,000 took 4.7 s instead of 4.2 s. In long chunks the CPU's share of the experts makes the card wait. A turn of 300 new tokens
-gains from the same share: 0.48 s instead of 0.89 s.
+At 26b0ec12d new prompts of several thousand tokens read 11 to 16 % slower on one RTX 3070 than at ef487d22c (8,000 tokens 2.4 to 2.5 s
+instead of 2.1 s, 14,000 tokens 4.7 s instead of 4.2 s): in a 4,096-token chunk the CPU's share of the experts was about 14 experts of 8
+to 66 rows, 25 ms of CPU for 6 ms of uploads, and the card, not the links, bounds such a layer. The share is now left to the links where it
+would cost the CPU more than twice its uploads (`HostShare::kMostLinks`): 8,000 tokens read in 2.08 s and 14,000 in 4.21 s, against 2.13 s
+and 4.20 s at ef487d22c, and a turn of 300 new tokens keeps its gain, 0.48 s instead of 0.89 s (two runs each, 64 tokens written, same
+texts). The 64 tokens after the 8,000-token read are written 3 % slower than at ef487d22c (17.9 against 17.4 ms a token).
