@@ -128,6 +128,7 @@ int main() {
         kv.pool.set_budget(UINT64_MAX);
         basalt::core::ElasticArray cells;
         if (!kv.open_reservoir(err) || !cells.open(8ull << 20, err)) return fail("cells", err);
+        if (!fill(c, 0, kSlots, kBlob)) return fail("tail refill");
         const size_t before = free_vram();
         const int64_t half = c.full_bytes() - (8ll << 20);
         if (!c.shrink(half, err, &kv.reservoir) || kv.reservoir.free_bytes() != 8ull << 20 || free_vram() != before) return fail("lend the tail", err);
