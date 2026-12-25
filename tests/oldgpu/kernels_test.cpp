@@ -181,7 +181,8 @@ void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n
     l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
     s.layers = {l};
     std::string err;
-    check(RowExperts(s, act, "test").make(1, 1, false, err) == nullptr && !err.empty(), std::string(what) + " refused: " + err);
+    const bool made = RowExperts(s, act, "test").make(1, 1, false, err) != nullptr;
+    check(!made && !err.empty(), std::string(what) + " refused: " + err);
 }
 
 }  // namespace
