@@ -81,7 +81,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         size_t room = 0, all = 0;
         if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
         const uint64_t kept = keep_free + core::ExpertCache::kReadPast;
-        places.push_back(room > kept ? std::min(static_cast<int64_t>((room - kept) / blob_bytes_), every - slots_) : 0);
+        places.push_back(room > kept ? std::min(static_cast<int64_t>((room - kept) / ((blob_bytes_ + 255) / 256 * 256)), every - slots_) : 0);
         side->first = static_cast<int32_t>(slots_);
         slots_ += places.back();
     }
@@ -93,8 +93,8 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
     for (size_t i = 0; i < sides_.size(); ++i) {
         ExpertSide& side = *sides_[i];
         const core::OnDevice on(side.device());
-        std::vector<const uint8_t*> from;
-        for (int64_t p = side.first; p < side.first + places[i]; ++p) from.push_back(blob(s_.ranked[static_cast<size_t>(p)].first, s_.ranked[static_cast<size_t>(p)].second));
+        std::vector<ExpertCard::Resident> from;
+        for (int64_t p = side.first; p < side.first + places[i]; ++p) from.push_back({blob(s_.ranked[static_cast<size_t>(p)].first, s_.ranked[static_cast<size_t>(p)].second), {blob_bytes_, 0}});
         if (!side.card.fill(from, s_.n_layers, s_.geo->n_expert, err) || (sides_.size() > 1 && !side.card.time_link(side.link, err))) return false;
         links += side.link;
     }
@@ -262,7 +262,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
                 part.push_back(source(layer, e[at]));
                 sent_[static_cast<size_t>(e[at])] = static_cast<int8_t>(to);
             }
-            if (!sides_[to]->card.send(part, err)) return false;
+            if (!sides_[to]->card.send(part, {blob_bytes_, 0}, err)) return false;
         }
     }
     return true;
@@ -310,7 +310,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
         if (group_of[static_cast<size_t>(e.expert)] >= 0) rest.push_back(source(c.layer, e.expert));
     for (size_t at = 0; at < rest.size(); at += ExpertCard::kPartExperts) {
         const auto first = rest.begin() + static_cast<std::ptrdiff_t>(at);
-        if (!card.send({first, first + static_cast<std::ptrdiff_t>(std::min<size_t>(ExpertCard::kPartExperts, rest.size() - at))}, err) || !run(card.take())) return false;
+        if (!card.send({first, first + static_cast<std::ptrdiff_t>(std::min<size_t>(ExpertCard::kPartExperts, rest.size() - at))}, {blob_bytes_, 0}, err) || !run(card.take())) return false;
     }
     return true;
 }
@@ -322,7 +322,7 @@ std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int la
         const int32_t slot = heat_.take(layer, g[i].expert, layer, side.helper() ? 1 : 0);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, g[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
-        ExpertCard::Stay e{at[i], slot - side.first, nullptr};
+        ExpertCard::Stay e{at[i], slot - side.first, nullptr, blob_bytes_};
         if (place_[out] < 0 && place_[in] >= 0) {
             const int32_t p = place_[out] = std::exchange(place_[in], -1);
             arriving_[static_cast<size_t>(p)] = 1;
