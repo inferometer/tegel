@@ -149,7 +149,7 @@ function chatSnapshot(v) {
   const n = (x, d = 0) => x.toFixed(d), gib = mib => `${(mib / 1024).toFixed(1)}`;
   const L = [`Live server state${chatTxt(v.time) ? ` (as of ${chatTxt(v.time)})` : ""}`];
   const ver = [chatTxt(v.version) && (/^v/.test(v.version) ? v.version : `v${v.version}`), chatTxt(v.commit) && `commit ${v.commit}`].filter(Boolean).join(", ");
-  if (ver) L.push(`Basalt: ${ver}`);
+  if (ver) L.push(`Tegel: ${ver}`);
   const gpus = Array.isArray(v.gpus) ? v.gpus : [];
   const gp = gpus.map(g => {
     const nm = `${chatOk(g && g.index) ? `GPU ${g.index} ` : ""}${chatTxt(g && g.name) || "GPU"}`;
@@ -200,7 +200,7 @@ function chatSnapshot(v) {
   return L.filter(Boolean).join("\n");
 }
 const SALTY_PROMPT = [
-  "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
+  "You are Salty, the assistant built into Tegel's web console. Tegel is an LLM inference server, a fork of Basalt: its program, its files and most of its docs carry that name.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
@@ -210,7 +210,7 @@ const SALTY_PROMPT = [
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
-  { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
+  { type: "function", function: { name: "search_docs", description: "Search Tegel's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } }];
 const SALTY_MAX_ROUNDS = 6;
 // sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
