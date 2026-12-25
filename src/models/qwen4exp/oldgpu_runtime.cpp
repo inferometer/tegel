@@ -504,7 +504,10 @@ private:
     int64_t max_pos_ = 0;
 
     // Runtime geometry / sizing
-    static constexpr int64_t kChunkRows = 2048;   // rows a layer's experts see together: one upload serves them all
+    // Rows a layer's experts see together: one upload serves them all, so one card takes long chunks.  Of two cards one
+    // waits during the first chunk and the other during the last, which short chunks keep short.
+    static constexpr int64_t kChunkRows = 8192;
+    static constexpr int64_t kSplitChunkRows = 2048;
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
     static constexpr int kCpuRows = backend_ext::kFewRows;           // chunks up to this may leave experts to the CPU
     int64_t chunk_rows_ = 1;
@@ -1861,7 +1864,8 @@ bool OldGpuQwen4Runtime::build_rope_tables() {
 }
 
 bool OldGpuQwen4Runtime::allocate_runtime() {
-    chunk_rows_ = std::min(kChunkRows, std::max<int64_t>(1, o_.max_context));
+    const bool split = lo_ > 0 || hi_ < gm_.n_layers;
+    chunk_rows_ = std::min(split ? kSplitChunkRows : kChunkRows, std::max<int64_t>(1, o_.max_context));
     piece_rows_ = std::min(kPieceRows, chunk_rows_);
     cap_ = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
     max_blocks_ = static_cast<int64_t>(o_.max_context / gm_.idx_block) + 2;
