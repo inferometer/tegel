@@ -971,8 +971,11 @@ class DryRunCliGuardTest(unittest.TestCase):
         out_new = self.t / "planned.basalt"
 
         with mock.patch.object(convert, "convert") as mock_convert, \
-                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(qwen_gguf), "--no-vision", "--out", str(out_new), "--dry-run"]):
+                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(qwen_gguf), "--no-vision", "--out", str(out_new), "--dry-run"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
             convert.main()
+        self.assertIn("note: on a Blackwell card", err.getvalue())
+        self.assertNotIn("WARNING", err.getvalue())
         mock_convert.assert_called_once()
         self.assertTrue(mock_convert.call_args[0][0].dry_run)
 

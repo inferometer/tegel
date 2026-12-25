@@ -605,12 +605,9 @@ def convert_bf16(a) -> None:
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
 
 
-def warn_unofficial():
-    msg = ("WARNING: packs converted yourself are significantly slower than the official .basalt files. "
-           "Download them from https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt")
-    if sys.stderr.isatty():
-        msg = f"\033[1;31m{msg}\033[0m"
-    print(msg, file=sys.stderr, flush=True)
+def note_official():
+    print("note: on a Blackwell card the official NVFP4 packs (https://huggingface.co/jesdga) are faster than a pack made "
+          "from a GGUF; cards before Blackwell cannot load them and need one made from a GGUF", file=sys.stderr, flush=True)
 
 
 def checkpoint_model_type(d: Path) -> str | None:
@@ -1058,7 +1055,7 @@ def main():
         a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
-        warn_unofficial()
+        note_official()
     else:
         from gguf_reader import GGUFFile
         a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
