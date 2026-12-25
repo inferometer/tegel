@@ -60,7 +60,7 @@ instructions (no `LDGSTS`/TMA/cluster/REDUX). No GPU parity has been run yet (th
 | `mixer` | true / true | Gated DeltaNet (GDN) conv1d+SiLU, q/k L2 norm, alpha/beta gates, scalar recurrence, RMS norm × sigmoid(z), out projection; **Mamba-2** (`MixerKind::Mamba`) conv1d+SiLU, FP32 grouped-B/C selective scan (dt = softplus(dt_raw+dt_bias), never clamped), gated group RMSNorm, out projection, state `[conv_hist][head][p][n]`; `step`/`chunk` both advance state in place (portable FP32 kernels; GPU parity pending) |
 | `head` | true / true | optional final RMSNorm + quant GEMM logits + bias/logit_scale/softcap, BF16 output option; `logits_and_sample` fused callback left null |
 | `sample` | true / true | greedy fast path; full sampler (temperature, top-k, top-p, min-p, repetition penalty, logit bias, allow_mask with **0 bit bans**, deterministic splitmix64 RNG, optional top_ids); grammar refused |
-| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels + scalar fallback for all `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
+| `cpu` (CPU experts) | true / false (host blocking) | shared host engine over host pack blobs (grouped by expert, persistent pool; AVX2 kernels + scalar fallback for all `quant_math.hpp` formats); activation from `CpuExpertPlan.flags` bits 0..2 |
 | `prompt` (whole layer loop) | false | not provided; models drive per-stage `prompt` calls; `prepare` refuses a populated prompt plan |
 | `verify` | false | model-specific verify/window extension (T5) not implemented; attention `tree_mask` refuses; `prepare` refuses a verify plan |
 | `drafter` | false | MTP/DFlash2/DSpark extension (T5/T6 ext) not implemented; `prepare` refuses a drafter plan |
@@ -163,7 +163,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` and a scalar decoder fallback for every other
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` and a scalar decoder fallback for every other
   `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2 (`static_cast<uint32_t>(ActivationKind)`,
   0 = SwiGLU default; GELU/GELUApprox/ReLU2/SiLU/Identity supported, values > 5 refused); external per-expert scales
   are not applied (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).

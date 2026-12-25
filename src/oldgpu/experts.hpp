@@ -27,6 +27,7 @@ public:
         const uint8_t* blobs = nullptr;                      ///< the pack's experts section, mapped
         core::FileRange file;                                ///< the same section
         uint64_t most_ram = UINT64_MAX;                      ///< bytes hold() takes at most
+        bool rounds = true;                                  ///< false: some card of the run lacks the rounded products
         bool all_layers = false;                             ///< no other stage has yet to load experts
         const char* log = "basalt";
         int max_rows = 0;
@@ -84,7 +85,10 @@ public:
         return n;
     }
     const std::vector<std::unique_ptr<ExpertSide>>& sides() const { return sides_; }
-    uint64_t held_bytes() const { return static_cast<uint64_t>(places_) * place_bytes_; }
+    /// Of the experts in RAM, without the places kept free for uploads.
+    uint64_t held_bytes() const { return (static_cast<uint64_t>(places_) - spare_.size()) * place_bytes_; }
+    /// Of the experts read from the mapped file, each counted as the largest.
+    uint64_t in_file_bytes() const { return static_cast<uint64_t>(in_file_) * place_bytes_; }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 
