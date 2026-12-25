@@ -21,6 +21,7 @@ public:
     Result prefill_chunk(const PrefillRequest& r) override {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        c_.reading(r.n_tokens);
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
             const int n = std::min(c_.feed_rows(), r.n_tokens - at);

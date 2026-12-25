@@ -19,8 +19,11 @@ public:
     int64_t position() const override { return pos_; }
     bool reset() override { return pos_ = 0, true; }
     int feed_rows() const override { return 3; }
+    void reading(int64_t tokens) override { left_ = tokens; }
+    int64_t unread() const { return left_; }
     bool feed(const int32_t* t, int n, bool prompt) override {
         fed_.assign(t, t + n);
+        if (prompt) left_ -= n;
         pos_ += n;
         settled_ = !prompt;
         return true;
@@ -53,7 +56,7 @@ public:
     }
 
 private:
-    int64_t pos_ = 0;
+    int64_t pos_ = 0, left_ = 0;
     bool settled_ = false;
     std::vector<int32_t> fed_;
     std::string error_ = "counting";
@@ -115,6 +118,7 @@ int main() {
         bool order = rows.size() == (size_t) (8 - from);
         for (size_t i = 0; i < rows.size(); ++i) order &= rows[i] == from + (int) i;
         check(order, "the rows from logits_from on, once each and in order");
+        check(c.unread() == 0, "the conversation hears how much is read together");
     }
     PrefillRequest r;
     r.tokens = tokens.data();
