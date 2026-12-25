@@ -122,10 +122,10 @@ class CutCalls(unittest.TestCase):
                     self.check(of, text[:end], whole, sum(e <= end for e in ends))
 
     def test_a_file_that_quotes_an_opening_call(self):
-        """Written when the model ended the reply. Not when the cap did, nor when another call opens behind it: the quote may then
-        be a whole call, and its close would cut the file."""
+        """Written when the model ended the reply, also with another call right behind it. Not when the cap did, nor when other text
+        and an opening follow: the quote may then be a whole call, and its close would cut the file."""
         for mark, of in self.parsers():
-            for calls, written in (([DOCS], [DOCS]), ([B, DOCS], [B, DOCS]), ([DOCS, A], []), ([BOTH], []), ([B, BOTH], [B])):
+            for calls, written in (([DOCS], [DOCS]), ([B, DOCS], [B, DOCS]), ([DOCS, A], [DOCS, A]), ([DOCS, DOCS], [DOCS, DOCS]), ([BOTH], []), ([B, BOTH], [B])):
                 text = mark("\n".join(call(*c) for c in calls))
                 first = len(mark(call(*B))) if calls[0] is B else len(text) + 1
                 for end in range(1, len(text) + 1):
@@ -235,11 +235,11 @@ class CutReplies(unittest.TestCase):
                     self.assertTrue(stream or all(map(whole_json, sent)))
 
     def test_both_apis_write_a_file_that_quotes_an_opening_call(self):
-        self.reply(call(*B) + "\n" + call(*DOCS))
+        self.reply("\n".join(call(*c) for c in (B, DOCS, A)))
         for (ask, reason), stream in itertools.product(((self.openai, "tool_calls"), (self.anthropic, "tool_use")), (False, True)):
             with self.subTest(stream=stream, api=ask.__name__):
                 ended, sent = ask(4000, stream)
-                self.assertEqual((ended, [json.loads(a) for a in sent]), (reason, [B[1], DOCS[1]]))
+                self.assertEqual((ended, [json.loads(a) for a in sent]), (reason, [B[1], DOCS[1], A[1]]))
 
 
 def whole_json(text):

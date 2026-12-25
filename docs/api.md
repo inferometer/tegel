@@ -38,7 +38,7 @@ check that both pages still render.
   `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON.
   (DeepSeek, Gemma 4, GLM-5.3-Flash, Hy4-flash and ERNIE-5.5-Flash close them into valid JSON of a shorter call: go by the reason.)
   In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
-  stands, unless another call follows it in the same reply: that one is not told from a quoted whole call, and the file could be cut.
+  stands, unless other text and the opening of a call follow it: the file may then quote a whole call, and would be cut at its end.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
   what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` is taken as complete when streaming and
