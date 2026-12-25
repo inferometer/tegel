@@ -19,7 +19,7 @@
 
 namespace basalt::models::mistral5::oldgpu {
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
-using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
+using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
 
 class Stage {
 public:
@@ -70,6 +70,11 @@ private:
     struct Port {
         const float *read = nullptr, *write = nullptr, *retain = nullptr;
     };
+    /// Matrices of any types whose outputs lie side by side.
+    struct Joined {
+        std::vector<Matrix> parts;
+        int n_out = 0;
+    };
     struct Block {
         Kind kind = Kind::Gdp;
         int state = -1;                        ///< its index among this stage's blocks of its kind
@@ -78,11 +83,13 @@ private:
         Port attn, ffn;
         Matrix up, down;           ///< the dense MLP, or the shared expert
         // DeltaProduct
-        Matrix gdp_in, gdp_out;
+        Joined gdp_in;
+        Matrix gdp_out;
         Matrix gdp_ab;
         const float *gdp_conv = nullptr, *gdp_a_log = nullptr, *gdp_dt_bias = nullptr, *gdp_norm = nullptr;
         // sparse attention
-        Matrix qkv, attn_out, idx_q;
+        Joined qkv;
+        Matrix attn_out, idx_q;
         Matrix idx_kw;                          ///< the keys, then the weights
         Matrix idx_k, idx_w;                   ///< or the two apart
         const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
@@ -95,11 +102,13 @@ private:
     bool take(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
     bool take_host(T*& p, size_t count, std::string& err);
-    /// The first `load` of the tensor's `bytes`.
-    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, std::string& err);
+    /// The first `load` of the tensor's `bytes`, and `tail` zeros behind them.
+    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, uint64_t tail, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
     /// `rows`: only the first ones of n_out.
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows = 0);
+    /// The matrix `name`, or its parts `name.0`, `name.1`, ... from the first row on.
+    bool joined(const std::string& name, int64_t n_out, int64_t n_in, Joined& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     /// The stage's setup in the experts' terms.
     RoutedExperts::Setup experts_setup() const;
@@ -107,6 +116,7 @@ private:
     bool buffers(std::string& err);
 
     /// `cores`: see Dense::run.
+    bool product(const Joined& m, const float* x, float* out, int rows, bool cores, std::string& err);
     bool mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);

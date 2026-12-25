@@ -57,7 +57,7 @@ bool Stage::take_host(T*& p, size_t count, std::string& err) {
     return true;
 }
 
-const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, std::string& err) {
+const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, uint64_t tail, std::string& err) {
     const TensorRef* t = s_.pack->find(name);
     if (t == nullptr || t->type != type || t->bytes != bytes) {
         err = t == nullptr ? "the pack lacks " + name
@@ -66,15 +66,15 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
         return nullptr;
     }
     uint8_t* d = nullptr;
-    if (counting_) return (void) take(d, load, name.c_str(), err), s_.file + t->offset;
-    if (!take(d, load, name.c_str(), err) ||
-        !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err))
+    if (counting_) return (void) take(d, load + tail, name.c_str(), err), s_.file + t->offset;
+    if (!take(d, load + tail, name.c_str(), err) || !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err) ||
+        (tail > 0 && !good(cudaMemset(d + load, 0, tail), name.c_str(), err)))
         return nullptr;
     return d;
 }
 
 bool Stage::f32(const std::string& name, int64_t n, const float*& out, std::string& err) {
-    out = reinterpret_cast<const float*>(tensor(name, kF32, static_cast<uint64_t>(n) * 4, static_cast<uint64_t>(n) * 4, err));
+    out = reinterpret_cast<const float*>(tensor(name, kF32, static_cast<uint64_t>(n) * 4, static_cast<uint64_t>(n) * 4, 0, err));
     return out != nullptr;
 }
 bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows) {
@@ -82,12 +82,27 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
     const TensorRef* t = s_.pack->find(name);
     out.type = t != nullptr && matrix_bytes(t->type, n_out, n_in) > 0 ? t->type : kMxfp8;
     out.n_out = static_cast<int>(rows), out.n_in = static_cast<int>(n_in);
-    out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), matrix_bytes(out.type, rows, n_in), err);
+    out.tail = matrix_tail(out.type, n_in);
+    out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), matrix_bytes(out.type, rows, n_in), out.tail, err);
     if (out.w == nullptr) return false;
     dense_room_.need(out.type, out.n_in);
     if (counting_ || find_top(s_.file + t->offset, out)) return true;
     err = name + ": its scales span more than the FP16 products hold";
     return false;
+}
+bool Stage::joined(const std::string& name, int64_t n_out, int64_t n_in, Joined& out, std::string& err) {
+    out.n_out = static_cast<int>(n_out);
+    if (s_.pack->find(name) != nullptr || s_.pack->find(name + ".0") == nullptr) return matrix(name, n_out, n_in, out.parts.emplace_back(), err);
+    int64_t rows = 0;
+    for (int i = 0; rows < n_out; ++i) {
+        const std::string part = name + "." + std::to_string(i);
+        const TensorRef* t = s_.pack->find(part);
+        const int64_t n = t != nullptr && t->shape.size() == 2 ? static_cast<int64_t>(t->shape[1]) : 0;
+        if (n <= 0 || rows + n > n_out) return err = part + " is missing, or has rows " + name + " does not", false;
+        if (!matrix(part, n, n_in, out.parts.emplace_back(), err)) return false;
+        rows += n;
+    }
+    return true;
 }
 bool Stage::port(const std::string& b, const char* what, Port& p, std::string& err) {
     return f32(b + what + "_read", kStreams, p.read, err) && f32(b + what + "_write", kStreams, p.write, err) &&
@@ -105,7 +120,7 @@ bool Stage::load(std::string& err) {
         if (w.kind != Kind::Mlp && (!f32(b + "attn_norm", E, w.attn_norm, err) || !port(b, "attn", w.attn, err))) return false;
         if (w.kind == Kind::Gdp) {
             w.state = n_gdp_++;
-            if (!matrix(b + "gdp_in", d.conv_cols() + d.out_cols(), E, w.gdp_in, err) || !matrix(b + "gdp_out", E, d.out_cols(), w.gdp_out, err) ||
+            if (!joined(b + "gdp_in", d.conv_cols() + d.out_cols(), E, w.gdp_in, err) || !matrix(b + "gdp_out", E, d.out_cols(), w.gdp_out, err) ||
                 !matrix(b + "gdp_ab", static_cast<int64_t>(d.heads) * (1 + d.n), E, w.gdp_ab, err) ||
                 !f32(b + "gdp_conv", static_cast<int64_t>(d.conv_cols()) * d.conv, w.gdp_conv, err) ||
                 !f32(b + "gdp_a_log", d.heads, w.gdp_a_log, err) || !f32(b + "gdp_dt_bias", d.heads, w.gdp_dt_bias, err) ||
@@ -114,7 +129,7 @@ bool Stage::load(std::string& err) {
         } else if (w.kind == Kind::Sdsa) {
             w.state = n_sdsa_++;
             const int64_t q = static_cast<int64_t>(g_.n_head) * g_.head_dim;
-            if (!matrix(b + "attn_qkv", q + 2 * g_.head_dim, E, w.qkv, err) || !matrix(b + "attn_out", E, q, w.attn_out, err) ||
+            if (!joined(b + "attn_qkv", q + 2 * g_.head_dim, E, w.qkv, err) || !matrix(b + "attn_out", E, q, w.attn_out, err) ||
                 !matrix(b + "idx_q", static_cast<int64_t>(g_.idx_heads) * g_.idx_dim, E, w.idx_q, err))
                 return false;
             const TensorRef* kw = s_.pack->find(b + "idx_kw");
@@ -230,10 +245,12 @@ bool Stage::open(const Setup& s, std::string& err) {
         !good(cudaEventCreateWithFlags(&normed_ev_, cudaEventDisableTiming), "an event", err))
         return false;
     if (!load(err) || !buffers(err)) return false;
-    for (Block& b : blocks_)
-        for (Matrix* m : {&b.up, &b.down, &b.gdp_in, &b.gdp_out, &b.gdp_ab, &b.qkv, &b.attn_out, &b.idx_q, &b.idx_kw, &b.idx_k, &b.idx_w, &b.router,
-                          &b.lat_down, &b.lat_up})
+    for (Block& b : blocks_) {
+        for (Joined* j : {&b.gdp_in, &b.qkv})
+            for (Matrix& m : j->parts) dense_.load(m);
+        for (Matrix* m : {&b.up, &b.down, &b.gdp_out, &b.gdp_ab, &b.attn_out, &b.idx_q, &b.idx_kw, &b.idx_k, &b.idx_w, &b.router, &b.lat_down, &b.lat_up})
             if (m->w != nullptr) dense_.load(*m);
+    }
     return experts_.open(experts_setup(), err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
@@ -287,6 +304,14 @@ bool Stage::give_streams(float* host, int rows, std::string& err) {
 }
 bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
 
+bool Stage::product(const Joined& m, const float* x, float* out, int rows, bool cores, std::string& err) {
+    for (const Matrix& p : m.parts) {
+        if (!dense_.run(stream_, p, x, out, rows, cores, err, &p != m.parts.data(), m.n_out)) return false;
+        out += p.n_out;
+    }
+    return true;
+}
+
 bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err) {
     if (!dense_.run(stream_, b.up, x, proj_, rows, cores, err)) return false;
     relu2(proj_, proj_, static_cast<int64_t>(rows) * b.up.n_out, g_.clamp, stream_);
@@ -298,7 +323,7 @@ bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores
     const int64_t cc = d.conv_cols(), width = b.gdp_in.n_out, abw = static_cast<int64_t>(d.heads) * (1 + d.n);
     float* state = gdp_state_ + static_cast<size_t>(b.state) * d.heads * kGdpV * kGdpK;
     float* conv = conv_state_ + static_cast<size_t>(b.state) * (d.conv - 1) * cc;
-    if (!dense_.run(stream_, b.gdp_in, x, proj_, rows, cores, err) ||
+    if (!product(b.gdp_in, x, proj_, rows, cores, err) ||
         !dense_.run(stream_, b.gdp_ab, x, ab_, rows, cores, err, true))
         return false;
     gdp_conv_prep(proj_, width, b.gdp_conv, conv, rows, d, conv_, nullptr, ab_, abw, b.gdp_a_log, b.gdp_dt_bias, stream_);
@@ -317,7 +342,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
     const bool apart = b.idx_kw.w == nullptr;
     const int64_t ld_k = apart ? g_.idx_dim : idx_kw_cols_, ld_w = apart ? g_.idx_heads : idx_kw_cols_;
     float* iw = kw_ + (apart ? static_cast<int64_t>(rows) * ld_k : g_.idx_dim);
-    if (!dense_.run(stream_, b.qkv, x, proj_, rows, cores, err) || !dense_.run(stream_, apart ? b.idx_k : b.idx_kw, x, kw_, rows, cores, err, true) ||
+    if (!product(b.qkv, x, proj_, rows, cores, err) || !dense_.run(stream_, apart ? b.idx_k : b.idx_kw, x, kw_, rows, cores, err, true) ||
         (apart && !dense_.run(stream_, b.idx_w, x, iw, rows, cores, err)) || !dense_.run(stream_, b.idx_q, xln_, iq_, rows, cores, err))
         return false;
     kv_store(proj_ + q, proj_ + q + g_.head_dim, width, pos0, rows, c, stream_);

@@ -106,21 +106,20 @@ void Dense::load(Matrix& m) const {
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
     if (!same_x) coded_ = nullptr;
     if (ld_out == 0) ld_out = m.n_out;
-    if (ld_out != m.n_out && rows > 1 && (on_half(m.type) || (m.type == kQ8 && !(cores && m.int8))))
-        return err = "rows of out apart: not for the products of type " + std::to_string(m.type), false;
+    const int ld = static_cast<int>(ld_out);
     if (!on_half(m.type) && !(cores && m.int8)) {
-        if (m.type == kQ8) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err);
+        if (m.type == kQ8) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err, ld);
         return rows_run(s, m, x, out, ld_out, rows, err);
     }
-    if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err);
+    if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);
     const bool held = layout >= 0 && coded_ == x && coded_as_ == layout;
     for (int r = 0; r < rows; r += kPiece) {
         const int n = std::min(kPiece, rows - r);
         const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(m.n_in);
         float* to = out + static_cast<size_t>(r) * static_cast<size_t>(ld_out);
-        if (m.type == kBf16 && !mx::bf16_batch(s, bf16(m), xr, to, n, half_, err)) return false;
-        if (m.type == kMxfp8 && !mx::mxfp8_batch(s, mxfp8(m), xr, to, n, half_, err)) return false;
+        if (m.type == kBf16 && !mx::bf16_batch(s, bf16(m), xr, to, n, half_, err, ld)) return false;
+        if (m.type == kMxfp8 && !mx::mxfp8_batch(s, mxfp8(m), xr, to, n, half_, err, ld)) return false;
         if (on_half(m.type)) continue;
         void* low = on_wide(m.type) ? codes_low_ : nullptr;
         if (!held) mmq::quantize(xr, nullptr, codes_, m.type, m.n_in, m.n_in, n, s, low);
