@@ -3140,7 +3140,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         if (has_ple_ && li == gm_.ple_layer) {
             if (r0 == 0) {
                 if (!prompt_rows_.land(err_)) return false;
-                if (!o_.no_ple_ahead) prompt_rows_.ahead(next_rows(prompt_rows_.left()));
+                prompt_rows_.ahead(next_rows(prompt_rows_.left()));
             }
             if (!send_table(d_ple_emb_, h_ple_emb_ + r0 * N, static_cast<size_t>(n * N) * sizeof(float), rows, "PLE emb")) return false;
             backend_ext::PleArgs pa;

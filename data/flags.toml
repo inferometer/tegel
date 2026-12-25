@@ -58,9 +58,6 @@ ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwe
 ple-inflight.flag = {value = "N", type = "int", default = 256, models = ["qwen4exp"]}
 ple-inflight.help = "outstanding SSD reads (default {default})"
 ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."}
-no-ple-ahead.flag = {models = ["qwen4exp"]}
-no-ple-ahead.help = "GTX 10 to RTX 30 cards: do not ask the drive for the next prompt chunk's\nn-gram rows while the card computes this one"
-no-ple-ahead.doc = {type = "`true`, `false`", default = "`false`", text = "Flash-Next and Qwen4-35B-A3B on GTX 10 to RTX 30 cards. A prompt chunk's n-gram rows are read from the drive while the card computes the chunk before it. `true` turns that off: they are read when the chunk begins."}
 ple-delay-us.flag = {value = "U", type = "f64", default = 0.0, models = ["qwen4exp"]}
 ple-delay-us.help = "fault injection: each row read completes no earlier than U us"
 ple-delay-us.doc = {binary = "engine", default = "0", text = "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."}

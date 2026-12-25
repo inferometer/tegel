@@ -100,7 +100,7 @@ void dump_common(const CommonOptions& o) {
 void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.native_dense", o.native_dense); put("qwen4exp.hc_bf16", o.hc_bf16); put("qwen4exp.window_rows", o.window_rows);
     put("qwen4exp.window_graph_bytes", o.window_graph_bytes); put("qwen4exp.first_request_bytes", o.first_request_bytes); put("qwen4exp.ple_row_cache", o.ple_row_cache);
-    put("qwen4exp.ple_inflight", o.ple_inflight); put("qwen4exp.no_ple_ahead", o.no_ple_ahead); put("qwen4exp.ple_delay_us", o.ple_delay_us); put("qwen4exp.dump_residual", o.dump_residual);
+    put("qwen4exp.ple_inflight", o.ple_inflight); put("qwen4exp.ple_delay_us", o.ple_delay_us); put("qwen4exp.dump_residual", o.dump_residual);
     put("qwen4exp.dump_mixed", o.dump_mixed); put("qwen4exp.dump_routing", o.dump_routing); put("qwen4exp.no_capture", o.no_capture);
     put("qwen4exp.no_pool", o.no_pool); put("qwen4exp.stage_timing", o.stage_timing); put("qwen4exp.graph_only", o.graph_only);
     put("qwen4exp.gpu_only_full", o.gpu_only_full); put("qwen4exp.mmap_experts", o.mmap_experts); put("qwen4exp.shared_expert_arena", o.shared_expert_arena);

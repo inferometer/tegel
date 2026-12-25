@@ -11,8 +11,6 @@
 "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start\n"
 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
 "  --ple-inflight N     outstanding SSD reads (default 256)\n"
-"  --no-ple-ahead       GTX 10 to RTX 30 cards: do not ask the drive for the next prompt chunk's\n"
-"                       n-gram rows while the card computes this one\n"
 "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
 "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"
 "                       VRAM; default fp16\n"
