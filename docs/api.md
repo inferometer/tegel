@@ -37,7 +37,7 @@ check that both pages still render.
   A call cut off that way is never reported as finished: the reply ends with `finish_reason: "length"` (Messages:
   `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON.
   In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
-  stands, unless another call follows it in the same reply: that one is not told from a quoted whole call, and the file could be cut.
+  stands, unless other text and the opening of a call follow it: the file may then quote a whole call, and would be cut at its end.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already
   has the call's start keeps an unfinished call instead: what was sent cannot be taken back. A reply is asked for once, and not

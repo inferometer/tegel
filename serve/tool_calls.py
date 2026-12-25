@@ -136,12 +136,13 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
             if fallback < 0:
                 fallback = at
         at = text.find(PARAM_END, at + 1)
-    # An unclosed quoted function must not hide the enclosing call in a reply the model ended: its close tag is that call's. With
-    # yet another call behind it nothing tells a quoted opening from a quoted whole call, whose close would cut the value.
+    # An unclosed quoted function must not hide the enclosing call in a reply the model ended: its close tag is that call's. The
+    # model's next call follows with nothing but space between. Other text and then an opening may be the value's: the close was then
+    # a quoted whole call's, and would cut the value.
     if final:
-        value, rest = text[:max(fallback, 0)], text[max(fallback, 0):]
-        closed = fallback >= 0 and not cut and close in rest and not (openings(value, opener) > value.count(close) and openings(rest, opener))
-        return fallback if closed else -1, False
+        value, (_, closer, behind) = text[:max(fallback, 0)], text[max(fallback, 0):].partition(close)
+        quotes = openings(value, opener) > value.count(close) and openings(behind, opener) and not behind.lstrip().startswith(opener)
+        return fallback if fallback >= 0 and closer and not cut and not quotes else -1, False
     return (-2, True) if fallback >= 0 else (-1, False)
 
 
