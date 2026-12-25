@@ -101,6 +101,9 @@ public:
 #if !defined(BASALT_TEGEL_OLDGPU)
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
+#else
+        // no drafter: a server's windows hold what a reply repeats of its conversation (prompt lookup)
+        if (!o.spec_given && o.serve && o.suffix_draft > 0 && !o.reproducible) o.spec = 4;
 #endif
         return std::nullopt;
     }

@@ -17,9 +17,9 @@ a GTX 10 card.
   One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
   ([MEMORY.md](../oldgpu/MEMORY.md)).
 - **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
-- **One request at a time,** text only, and no drafter: the pack holds none. `--spec N` (2 to 8, off by default) lets the
-  server verify up to N tokens a pass where a reply repeats text of its conversation (prompt lookup); the tokens are those of
-  plain decoding.
+- **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
+  reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
+  decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
 
 Tokens per second for one conversation, the prompt read cold, then 128 tokens written; means of three runs:
 
