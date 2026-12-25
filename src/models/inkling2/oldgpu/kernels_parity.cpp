@@ -392,9 +392,9 @@ void test_attend(int64_t pos, int rows, int window, bool q8) {
     const size_t n = static_cast<size_t>(rows) * kHeads;
     const Floats q = normal(n * kHeadDim, 1.2f), r = normal(n * kRel, 1.5f), sink = normal(n, 2.0f, 1.0f), gate = normal(n * kHeadDim), table = normal(kExtent * kRel, 0.3f);
     Dev<float> dq(q), dr(r), ds(sink), dg(gate), dt(table), y(n * kHeadDim), y1(n * kHeadDim), work(attend_work_floats(8, kHeads));
-    const auto run = [&](float* out, int at, int m, bool prompt) {
+    const auto run = [&](float* out, int at, int m, Way way) {
         const size_t h = static_cast<size_t>(at) * kHeads;
-        attend(c.a, dq.p + h * kHeadDim, {dr.p + h * kRel, dt.p, kRel, kExtent}, ds.p + h, dg.p + h * kHeadDim, pos + at, m, out + h * kHeadDim, work.p, prompt, nullptr);
+        attend(c.a, dq.p + h * kHeadDim, {dr.p + h * kRel, dt.p, kRel, kExtent}, ds.p + h, dg.p + h * kHeadDim, pos + at, m, out + h * kHeadDim, work.p, way, nullptr);
     };
     std::vector<int> checked;
     for (int t = 0; t < rows; t += std::max(1, rows / 6)) checked.push_back(t);
@@ -433,12 +433,15 @@ void test_attend(int64_t pos, int rows, int window, bool q8) {
     };
     const std::string what = std::string(window > 0 ? "window" : "full") + (q8 ? ", INT8" : ", FP16") + ", " + std::to_string(rows) + " rows at " + std::to_string(pos);
     if (rows <= 64) {
-        for (int t = 0; t < rows; t += 8) run(y.p, t, std::min(8, rows - t), false);
-        for (int t = 0; t < rows; ++t) run(y1.p, t, 1, false);
+        for (int t = 0; t < rows; t += 8) run(y.p, t, std::min(8, rows - t), Way::Rows);
+        for (int t = 0; t < rows; ++t) run(y1.p, t, 1, Way::Rows);
         check("attention, " + what, picked(y), ref, 2e-5), same("attention, " + what, y.host(), y1.host());
     }
-    run(y.p, 0, rows, true);   // the tensor cores round queries, weights and values to FP16
+    run(y.p, 0, rows, Way::Chunk);
     check("prompt attention, " + what, picked(y), ref, 7.5e-3);
+    if (!has_cores()) return;
+    run(y.p, 0, rows, Way::Cores);   // rounds queries, weights and values to FP16
+    check("prompt attention on tensor cores, " + what, picked(y), ref, 7.5e-3);
 }
 
 }  // namespace

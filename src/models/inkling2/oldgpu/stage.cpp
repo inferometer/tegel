@@ -244,6 +244,11 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
+    const auto cores = [](int device) {
+        const core::OnDevice there(device);
+        return has_cores();
+    };
+    chunk_way_ = cores(s.device) && (s.helper < 0 || cores(s.helper)) ? Way::Cores : Way::Chunk;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
@@ -379,7 +384,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         n = cores ? rows : std::min(kAttendRows, rows - r);
         const size_t h = static_cast<size_t>(r) * qd;
         attend(a, p.q + h, {p.rel + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, p.sink + static_cast<size_t>(r) * heads, p.gate + h, pos0 + r, n,
-               heads_ + h, attend_work_, cores, stream_);
+               heads_ + h, attend_work_, cores ? chunk_way_ : Way::Rows, stream_);
     }
     if (!dense_.run(stream_, w.out, heads_, mixed_, rows, cores, err)) return false;
     const Conv c{mixed_, w.out_conv, slot.out_conv, w.boundary, to + at};

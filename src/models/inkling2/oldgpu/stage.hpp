@@ -108,6 +108,7 @@ private:
 
     Setup s_;
     Geometry g_;
+    Way chunk_way_ = Way::Chunk;         ///< a long chunk's attention
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
