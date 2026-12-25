@@ -18,4 +18,7 @@ namespace basalt::models::qwen4exp::backend_ext::cuda {
 backend::Result gemm(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
                      const char* what, const detail::MatView* before = nullptr);
 
+/// Loads the kernels of gemm() for `fmt`, prompt products aside.
+void load_gemm(backend::QuantFormat fmt);
+
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

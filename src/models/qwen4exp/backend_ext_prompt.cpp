@@ -1,5 +1,7 @@
 // src/models/qwen4exp/backend_ext_prompt.cpp - see backend_ext_prompt.hpp.
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "models/qwen4exp/backend_ext_gemm.hpp"
+#include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -9,7 +11,9 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
@@ -63,6 +67,33 @@ bool packed(QuantFormat f, int64_t cols) {
     return f != QuantFormat::Unknown && cols % 256 == 0 && mmq::supported(static_cast<int>(f)) && f != QuantFormat::MXFP8;
 }
 
+/// Loads the kernels a prompt chunk launches on this card.
+void load_prompt(const Products& p, int cc) {
+    const PromptProductsArgs& a = p.size;
+    std::set<std::tuple<int, bool, bool>> done;   // the tiles go by the format and by whether the rows are a multiple of 128
+    const auto tiles = [&](QuantFormat f, int64_t rows, bool experts) {
+        const int type = static_cast<int>(f);
+        if (!done.emplace(type, rows % 128 == 0, experts).second) return;
+        mmq::load(type, rows, experts, !experts);
+        // the activations' rounding, by one row of what the buffer holds
+        const float* x = reinterpret_cast<const float*>(static_cast<const char*>(p.low) + p.activation_bytes / 2);
+        mmq::quantize(x, nullptr, p.activations, type, 256, 256, 1, nullptr, experts ? nullptr : p.low);
+        if (experts) mmq::swiglu_clamped_quantize(x, x, p.activations, type, 1, 256, 0.0f, nullptr, nullptr, true);
+    };
+    for (const auto& [f, rows] : a.matrices) {
+        if (packed(f, 256) && mmq::fits(static_cast<int>(f), rows)) tiles(f, rows, false);
+        else load_gemm(f);
+    }
+    for (const RoutedExpertsPlan& e : a.experts) {
+        if (!prompt_experts_cover(e, false)) continue;   // the FP16 products of MXFP8 load at their first launch
+        tiles(e.gate_up_fmt, 2 * e.n_ff, true);
+        tiles(e.down_fmt, e.n_embd, true);
+    }
+    load_block_kernels();
+    load_qsa_kernels(a.kv_mode);
+    load_prompt_qsa(a.kv_mode, cc >= kTensorCoreCc && !a.fp32);
+}
+
 }  // namespace
 
 Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
@@ -93,6 +124,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
+    if (!args.matrices.empty()) load_prompt(*p, 10 * major + minor);
     here = std::move(p);
     return {};
 }
