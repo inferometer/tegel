@@ -75,8 +75,26 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
     if (turn_token >= 0)
         for (int64_t i = end - 1; i > resume; --i)
             if (ids[(size_t) i] == turn_token) { at = i; break; }
+    if (at < 0 && turn_token >= 0 && reply_role >= 0 && resume >= 0 && resume + 1 < end && ids[(size_t) resume] == turn_token &&
+        ids[(size_t) resume + 1] == reply_role)
+        return at;   // the same turn again: the read starts at its checkpoint
     const bool opens_reply = at >= 0 && reply_role >= 0 && at + 1 < (int64_t) ids.size() && ids[(size_t) at + 1] == reply_role;
     if (at_last_token && !opens_reply && end - 1 > resume) at = end - 1;
+    return at;
+}
+
+/// Where a read of (from, to) wants checkpoints on its way to the one at `to`, ascending: no more than `every` tokens apart,
+/// closer together towards the end, where a chat is edited most.
+inline std::vector<int64_t> read_checkpoints(int64_t from, int64_t to, int64_t every) {
+    constexpr int64_t kLeast = 1024;   // reading less again is not worth a checkpoint
+    std::vector<int64_t> at;
+    if (every <= 0) return at;
+    for (int64_t next = to;;) {
+        next -= std::min(std::max(every, kLeast), std::max(kLeast, to - next));
+        if (next - from < kLeast) break;
+        at.push_back(next);
+    }
+    std::reverse(at.begin(), at.end());
     return at;
 }
 

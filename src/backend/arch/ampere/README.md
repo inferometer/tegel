@@ -150,7 +150,7 @@ applied by the generic GEMM/router paths.
 - `MoePlan.gelu`/`relu2` bools are ignored in favour of `MoePlan.act`.
 - CPU expert path (`OpTable::cpu`): host pointers assumed for x/out/ids/weights; shared host engine in
   `src/backend/common/cpu_expert_engine.cpp` (grouped by expert, persistent worker pool, per-thread scratch) with
-  AVX2 Q4_0/Q8_0/Q4_K/IQ4_XS kernels in `cpu_expert_avx2.cpp` (FP32-dequantized weights, FP32 activations) and a
+  AVX2 kernels in `cpu_expert_avx2.cpp` and `cpu_expert_rows_*.cpp` (FP32-dequantized weights, FP32 activations) and a
   scalar decoder fallback for every other `quant_math.hpp` format; activation from `CpuExpertPlan.flags` bits 0..2
   (`static_cast<uint32_t>(ActivationKind)`, 0=SwiGLU default; values > 5 refused); no clamp/softcap plan fields;
   external per-expert scales are not applied (I8/F8_E4M3 expert blobs with separate scales are refused; unit-scale flag required on MoE paths).

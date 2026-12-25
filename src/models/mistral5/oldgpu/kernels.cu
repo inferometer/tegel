@@ -277,47 +277,7 @@ __global__ void merge_kernel(const int32_t* __restrict__ pos, int top_k, int chu
     out[(r * kHeads + h) * kSdsaHeadDim + t] = o / l;
 }
 
-// ---- router and layernorm ---------------------------------------------------------------------------------------------
-
-__global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n, int k, float scale,
-                             int32_t* __restrict__ ids, float* __restrict__ weights) {
-    const size_t r = blockIdx.x;
-    const int t = threadIdx.x;
-    float key[2], sig[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int e = t + i * kThreads;
-        sig[i] = e < n ? 1.0f / (1.0f + __expf(-logits[r * n + e])) : 0.0f;
-        key[i] = e < n ? sig[i] + bias[e] : -INFINITY;
-    }
-    __shared__ float best[kWarps], picked[16];
-    __shared__ int who[kWarps];
-    for (int j = 0; j < k; ++j) {
-        const float mine = fmaxf(key[0], key[1]);
-        const float top = warp_max(mine);
-        int at = mine == top ? (key[0] == top ? t : t + kThreads) : 1 << 20;
-#pragma unroll
-        for (int o = 16; o; o >>= 1) at = min(at, __shfl_xor_sync(0xffffffffu, at, o));
-        if ((t & 31) == 0) best[t >> 5] = top, who[t >> 5] = at;
-        __syncthreads();
-        float b = best[0];
-        int w = who[0];
-#pragma unroll
-        for (int i = 1; i < kWarps; ++i)
-            if (best[i] > b || (best[i] == b && who[i] < w)) b = best[i], w = who[i];
-        __syncthreads();
-        if (w % kThreads == t) {
-            picked[j] = sig[w / kThreads];
-            key[w / kThreads] = -INFINITY;
-            ids[r * k + j] = w;
-        }
-        __syncthreads();
-    }
-    if (t >= k) return;
-    float sum = 0.0f;
-    for (int j = 0; j < k; ++j) sum += picked[j];
-    weights[r * k + t] = picked[t] / (sum + 1e-20f) * scale;
-}
+// ---- layernorm --------------------------------------------------------------------------------------------------------
 
 __device__ float block_sum(float v, float* part) {
     v = warp_sum(v);
@@ -371,11 +331,6 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
     for (int i = 0, c = t; c < width; ++i, c += kThreads) out[r * width + c] = s[i] * inv * norm[c];
 }
 
-__global__ void move_rows_kernel(const float* __restrict__ from, float* __restrict__ to, const int32_t* __restrict__ dst, int width) {
-    const size_t r = blockIdx.x, d = dst ? dst[r] : r;
-    for (int c = threadIdx.x; c < width; c += kThreads) to[d * width + c] = from[r * width + c];
-}
-
 int chunks_of(int64_t keys) { return static_cast<int>((keys + kChunk - 1) / kChunk); }
 
 }  // namespace
@@ -421,14 +376,6 @@ void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel
     check("attend");
 }
 
-void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids, float* weights,
-           void* stream) {
-    if (rows <= 0) return;
-    if (n_expert > 2 * kThreads || k > 16) throw std::runtime_error("mistral5 route: too many experts");
-    route_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(logits, bias, n_expert, k, scale, ids, weights);
-    check("route");
-}
-
 void layernorm(const float* x, const float* w, const float* b, int rows, int n, float eps, float* out, void* stream) {
     if (rows <= 0) return;
     if (n % kThreads != 0 || n > 16 * kThreads) throw std::runtime_error("mistral5 layernorm: unsupported width");
@@ -442,12 +389,6 @@ void latent_combine_split(const float* e, const float* host, const uint8_t* off,
     if (width > 4 * kThreads) throw std::runtime_error("mistral5 latent_combine: too wide");
     combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, width, norm, eps, out);
     check("latent_combine");
-}
-
-void move_rows(const float* from, float* to, const int32_t* dst, int rows, int width, void* stream) {
-    if (rows <= 0) return;
-    move_rows_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(from, to, dst, width);
-    check("move_rows");
 }
 
 }  // namespace basalt::models::mistral5::oldgpu

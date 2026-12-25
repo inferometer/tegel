@@ -13,8 +13,11 @@ check that both pages still render.
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
-- `/benchinfo`, outside that document, gives a benchmark client the server's version, model size, context and whether it
-  drafts, in Inferometer's format.
+- `/benchinfo`, outside that document, describes the server to a benchmark client in Inferometer's format, version 1.1: the
+  engine's version, the model with its quantization, its source file and the size of each part (experts, the other weights, n-gram
+  table, drafter, vision), the machine's cards and which of them run it, the settings in effect, what the API can do and how
+  the prompt cache behaves. The old-GPU runtimes also say how much of each part is in VRAM, in RAM or read from the file. A part
+  held in two places counts in both. Paths are never included.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.

@@ -35,13 +35,14 @@ int main() {
         QuantFormat::Q4_0, QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1, QuantFormat::Q8_0,
         QuantFormat::Q2_0, QuantFormat::Q2_K, QuantFormat::Q3_K, QuantFormat::Q4_K, QuantFormat::Q5_K,
         QuantFormat::Q6_K, QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS,
-        QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
+        QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
+        QuantFormat::MXFP4, QuantFormat::NVFP4, QuantFormat::MXFP8,
     };
     {
         int be = 0, bb = 0;
         check(!lowbit::geometry(QuantFormat::Q8_1, be, bb), "lowbit geometry rejects activation-only Q8_1");
         check(!lowbit::geometry(QuantFormat::Unknown, be, bb), "lowbit geometry rejects Unknown");
-        check(!lowbit::geometry(QuantFormat::IQ1_S, be, bb), "lowbit geometry rejects repack-only IQ1_S");
+        check(!lowbit::geometry(QuantFormat::NVFP4_PLANES, be, bb), "lowbit geometry rejects planes");
     }
     uint32_t rng = 0x9e3779b9u;
     for (QuantFormat f : fmts) {

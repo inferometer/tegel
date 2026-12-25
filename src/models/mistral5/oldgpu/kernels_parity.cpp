@@ -2,9 +2,10 @@
 // every visible card, and each row alone against the same row in a batch.
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
-#include "models/mistral5/oldgpu/dense.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
-#include "models/mistral5/oldgpu/prompt_experts.hpp"
+#include "oldgpu/dense.hpp"
+#include "oldgpu/row_experts.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,7 +22,7 @@ namespace {
 using namespace basalt::models::mistral5;
 namespace mx = basalt::backend::mx;
 namespace bb = basalt::backend;
-using oldgpu::Dense, oldgpu::Matrix, oldgpu::matrix_bytes, oldgpu::kQ8;
+using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::matrix_bytes, basalt::oldgpu::kQ8;
 
 int failures = 0;
 void expect(bool ok, const std::string& what) {
@@ -254,31 +255,45 @@ void routed_experts() {
     expect(finite && size > 0, "host experts are finite and not zero");
     expect(bits, "card and host experts have the same bits");
 
-    // the long chunks' products: several experts a launch, their pairs in any order
-    Geometry g;
-    g.n_latent = n_in, g.n_ff_exp = n_ff, g.n_used = 1, g.n_expert = experts, g.clamp = 16.0f;
-    if (!oldgpu::PromptExperts::covers(g)) return;
+    // as the tier runs them: several experts a launch, their pairs in any order
+    basalt::oldgpu::ExpertShape shape;
+    shape.n_in = n_in, shape.n_ff = n_ff, shape.n_used = 1, shape.n_expert = experts;
+    shape.layers.push_back({39, 39, 0, blob, 0, static_cast<size_t>(n_ff) * mx::mxfp4_row_bytes(n_in), 0});
+    const basalt::oldgpu::RowExperts model(shape, {0.0f, 16.0f}, "parity");
     std::vector<std::vector<int32_t>> pairs(experts);
     for (int r = rows - 1; r >= 0; --r) {
         ids[static_cast<size_t>(r)] = r < 9 ? 2 : r % 2;
         pairs[static_cast<size_t>(ids[static_cast<size_t>(r)])].push_back(r);
     }
-    (void) bb::common::run_cpu_expert(a, "parity");
-    std::vector<oldgpu::PromptExperts::Work> work;
+    basalt::oldgpu::ExpertModel::Host on_host;
+    on_host.base = w.data(), on_host.stride = blob, on_host.count = experts, on_host.place = ids.data(), on_host.x = x.data(), on_host.out = host.data(), on_host.rows = rows;
+    expect(model.on_cpu(on_host, err), "the tier's host experts " + err);
+    std::vector<basalt::oldgpu::ExpertProduct::Work> work;
     for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});
-    oldgpu::PromptExperts pe;
-    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, false, err);
-    const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
-    expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
-
+    const auto pe = model.make(rows, rows, model.rounds(), err);
+    basalt::oldgpu::ExpertProduct::Launch l;
+    l.work = &work, l.x = dx.p, l.out = out.p;
+    expect(pe && pe->exact(nullptr, l, err) && same(out.host(), 0, host, 0, host.size()), "several experts in one launch have the host's bits " + err);
     // as a helper returns them: packed, then each row to its pair's place
     std::vector<int32_t> order;
     for (const std::vector<int32_t>& p : pairs) order.insert(order.end(), p.begin(), p.end());
     Dev<int32_t> dorder(order);
     Dev<float> tight(static_cast<size_t>(rows) * n_in), back(static_cast<size_t>(rows) * n_in);
-    const bool again = pe.run(nullptr, work, dx.p, h.p, tight.p, true, err);
-    oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
+    l.out = tight.p, l.packed = true;
+    pe->begin();
+    bool again = pe->exact(nullptr, l, err);
+    basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
     expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed results moved back have the same bits");
+    if (!model.rounds()) return;
+
+    l.out = out.p, l.packed = false;
+    const bool ran = pe->rounded(nullptr, l, err);
+    const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
+    expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
+    l.out = tight.p, l.packed = true;
+    again = pe->rounded(nullptr, l, err);
+    basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
+    expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed int8 results moved back have the same bits");
 }
 
 void sparse_attention() {
@@ -494,30 +509,8 @@ void expert_sum() {
     cudaFreeHost(host);
 }
 
-void router_and_layernorm() {
-    const int rows = 6, n = 512, k = 10, width = 3072;
-    std::vector<float> l = normal(static_cast<size_t>(rows) * n, 2.0f);
-    const std::vector<float> bias = normal(n, 0.1f);
-    std::fill_n(l.begin(), n, 0.5f);   // equal logits: the bias and the index decide
-    Dev<float> dl(l), db(bias), w(static_cast<size_t>(rows) * k);
-    Dev<int32_t> ids(static_cast<size_t>(rows) * k);
-    oldgpu::route(dl.p, db.p, rows, n, k, 3.16f, ids.p, w.p, nullptr);
-    const std::vector<int32_t> gi = ids.host();
-    const std::vector<float> gw = w.host();
-    bool chosen = true;
-    double worst = 0;
-    for (int r = 0; r < rows; ++r) {
-        std::vector<int> o(n);
-        std::iota(o.begin(), o.end(), 0);
-        const auto s = [&](int e) { return 1.0 / (1.0 + std::exp(-static_cast<double>(l[static_cast<size_t>(r) * n + e]))); };
-        std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return s(a) + bias[a] > s(b) + bias[b]; });
-        double sum = 0;
-        for (int j = 0; j < k; ++j) chosen &= gi[static_cast<size_t>(r) * k + j] == o[j], sum += s(o[j]);
-        for (int j = 0; j < k; ++j) worst = std::max(worst, std::fabs(gw[static_cast<size_t>(r) * k + j] - 3.16 * s(o[j]) / sum));
-    }
-    expect(chosen, "router choices in order");
-    expect(worst < 1e-6, "router weights error " + num(worst));
-
+void layernorm_rows() {
+    const int rows = 6, width = 3072;
     const std::vector<float> x = normal(static_cast<size_t>(rows) * width, 3.0f), a = normal(width), b = normal(width);
     std::vector<double> want(x.size());
     for (int r = 0; r < rows; ++r) {
@@ -549,7 +542,7 @@ int main() {
         sparse_attention();
         recurrence();
     expert_sum();
-        router_and_layernorm();
+        layernorm_rows();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));
     }
