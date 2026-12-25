@@ -55,6 +55,10 @@ In the others the drive makes the difference: it read at over 1,000 MB/s at some
 other program read from it. Why is not known. The same PC with all experts in RAM generated 51 to 56 tokens a second, and 8 to 9
 when the n-gram rows had to come from the SSD while it was slow.
 
+With an SSD that stays fast it looks different. One run with nothing else running, the same prompt, limit and context, on an RTX 3070,
+a Ryzen 5 3600XT and a Samsung 970 EVO Plus 2TB, the pack's part of the page cache emptied before: **828 tokens a second for the
+prompt and 25.8 generated**. That drive read at 2,400 to 2,900 MB/s while the experts were loaded.
+
 So at 16 GB the drive decides the speed. A drive that stays fast, or 32 GB of RAM, helps more than any setting.
 
 A long context takes room from the experts: at `--max-context 131072` the K/V has 2.5 GiB, in VRAM on such a PC unless the card cannot
