@@ -2062,18 +2062,22 @@ bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
     if (want <= kv_.backed() && !less) return true;
     if (!end_loan() || !drain() || (tier_.valid() && !uploads_.collect(true, err_))) return false;
     core::KvReservoir& pages = kv_pool_.reservoir;
+    bool ok = true;
     if (less) {
         kv_.trim(want, kv_pool_);
-        if (!tier_.grow(tier_.mapped_bytes() + static_cast<int64_t>(pages.free_bytes()), err_, &pages)) return false;   // an expert brings its zero tail
     } else {
         const int64_t keep = tier_.mapped_bytes() - static_cast<int64_t>(kv_.growth(want));
         heat_.lend(places_in(keep));
         bool refused = false;
-        if (!tier_.shrink(keep, err_, &pages) || !kv_.back(want, kv_pool_, stream_, refused, err_)) return false;
+        ok = tier_.shrink(keep, err_, &pages) && kv_.back(want, kv_pool_, stream_, refused, err_);
+    }
+    if (less || !ok) {   // the pages the K/V does not have go to the experts; an expert brings its zero tail
+        std::string why;
+        if (!tier_.grow(tier_.mapped_bytes() + static_cast<int64_t>(pages.free_bytes()), why, &pages) && ok) err_ = why, ok = false;
     }
     places_ = places_in(tier_.mapped_bytes());
     heat_.reclaim(0, places_);
-    return true;
+    return ok;
 }
 
 /// Buffers for a chunk of `rows` rows from `pos0` on, and the K/V it writes.
@@ -2393,14 +2397,15 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
             used += bytes;
             slot_bytes.push_back(static_cast<int64_t>(bytes));
         }
-        if (later == 0 || (!whole && later < used && used + later > budget)) break;
-        // or the K/V has room beside every expert, or needs more than the experts have: all of it now
+        if (!whole && later > 0 && later < used && used + later > budget) break;
+        // or nothing is left to map, the K/V has room beside every expert, or it needs more than the experts have: all of it now
         bool refused = false;
         if (!kv_.back(kv_cells_, kv_pool_, stream_, refused, err_)) {
             err_ = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(later + kv_.backing()) +
                    " of VRAM, more than the weights leave: a lower --max-context or --kv int8 takes less";
             return false;
         }
+        if (later == 0) break;
         later = 0;
     }
     const size_t slots = slot_bytes.size();
