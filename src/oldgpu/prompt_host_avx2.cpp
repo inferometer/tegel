@@ -28,6 +28,23 @@ inline float half_to_float(const uint8_t* p) {
     return _cvtsh_ss(h);
 }
 
+inline int load32(const uint8_t* p) {
+    int v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+/// m[r] lane s becomes m[s] lane r.
+inline void transpose(__m256* m) {
+    __m256 t[8], u[8];
+    for (int i = 0; i < 4; ++i) t[2 * i] = _mm256_unpacklo_ps(m[2 * i], m[2 * i + 1]), t[2 * i + 1] = _mm256_unpackhi_ps(m[2 * i], m[2 * i + 1]);
+    for (int i = 0; i < 2; ++i) {
+        u[4 * i] = _mm256_shuffle_ps(t[4 * i], t[4 * i + 2], 0x44), u[4 * i + 1] = _mm256_shuffle_ps(t[4 * i], t[4 * i + 2], 0xEE);
+        u[4 * i + 2] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0x44), u[4 * i + 3] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0xEE);
+    }
+    for (int i = 0; i < 4; ++i) m[i] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x20), m[i + 4] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x31);
+}
+
 /// The rows of one group: the last ones repeat the group's last row where the matrix ends.
 inline void group_rows(const uint8_t* w, int64_t first, int64_t w_rows, int64_t row_bytes, const uint8_t** rows) {
     for (int r = 0; r < kLanes; ++r) rows[r] = w + std::min<int64_t>(first + r, w_rows - 1) * row_bytes;
@@ -47,6 +64,7 @@ void products_iq4_xs_avx2(const uint8_t* w, int64_t w_rows, int64_t cols, const 
     const int64_t blocks = cols / 256;
     const __m256i table = _mm256_broadcastsi128_si256(_mm_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113));
     const __m256i low = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1), thirty_two = _mm256_set1_epi32(32);
+    const __m128i high_shifts = _mm_setr_epi16(1 << 14, 1 << 12, 1 << 10, 1 << 8, 1 << 6, 1 << 4, 1 << 2, 1);
     for (int at = 0; at < n; at += kMostRows) {
         const int some = std::min(n - at, kMostRows);
         for (int64_t first = 0; first < w_rows; first += kLanes) {
@@ -56,24 +74,25 @@ void products_iq4_xs_avx2(const uint8_t* w, int64_t w_rows, int64_t cols, const 
             for (int i = 0; i < some; ++i) sums[i] = _mm256_setzero_ps();
             for (int64_t b = 0; b < blocks; ++b) {
                 alignas(32) __m256i value[kSteps][kLanes], size[kSteps][kLanes];   // a weight's value and its magnitude
-                alignas(32) int32_t ls[kSteps][kLanes];
-                alignas(32) float d[kLanes];
                 __m256 scale[kSteps];
                 for (int r = 0; r < kLanes; ++r) {
                     const uint8_t* p = wr[r] + b * kBlock;
-                    uint16_t high;
-                    std::memcpy(&high, p + 2, 2);
-                    d[r] = half_to_float(p);
                     for (int s = 0; s < kSteps; ++s) {   // 32 values: the low halves of 16 bytes, then their high halves
                         const __m256i q = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 8 + 16 * s)));
                         const __m256i v = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_blend_epi32(q, _mm256_srli_epi16(q, 4), 0xF0), low));
                         value[s][r] = v, size[s][r] = _mm256_abs_epi8(v);
-                        ls[s][r] = ((p[4 + s / 2] >> (4 * (s % 2))) & 15) | (((high >> (2 * s)) & 3) << 4);
                     }
+                    // a step's six bits: four of a half byte, two of the 16 bits before them
+                    uint16_t high;
+                    uint32_t halves;
+                    std::memcpy(&high, p + 2, 2), std::memcpy(&halves, p + 4, 4);
+                    const __m128i bytes = _mm_cvtsi32_si128(static_cast<int>(halves));
+                    const __m128i four = _mm_unpacklo_epi8(_mm_and_si128(bytes, _mm256_castsi256_si128(low)), _mm_and_si128(_mm_srli_epi16(bytes, 4), _mm256_castsi256_si128(low)));
+                    const __m128i two = _mm_srli_epi16(_mm_mullo_epi16(_mm_set1_epi16(static_cast<short>(high)), high_shifts), 14);
+                    const __m256i ls = _mm256_or_si256(_mm256_cvtepu8_epi32(four), _mm256_slli_epi32(_mm256_cvtepu16_epi32(two), 4));
+                    scale[r] = _mm256_mul_ps(_mm256_set1_ps(half_to_float(p)), _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, thirty_two)));
                 }
-                const __m256 dv = _mm256_load_ps(d);
-                for (int s = 0; s < kSteps; ++s)
-                    scale[s] = _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(ls[s])), thirty_two)));
+                transpose(scale);
                 for (int i = 0; i < some; ++i) {
                     __m256 sum = sums[i];
                     for (int s = 0; s < kSteps; ++s) {
@@ -98,8 +117,8 @@ void products_q4_k_avx2(const uint8_t* w, int64_t w_rows, int64_t cols, const ui
     const int64_t blocks = cols / 256;
     const __m256i low = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
     // a step's scale and minimum are products of halves, rounded to a half
-    const auto half_product = [](__m256 a, const int32_t* b) {
-        const __m256 p = _mm256_mul_ps(a, _mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(b))));
+    const auto half_product = [](__m256 a, __m256i b) {
+        const __m256 p = _mm256_mul_ps(a, _mm256_cvtepi32_ps(b));
         return _mm256_cvtph_ps(_mm256_cvtps_ph(p, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     };
     for (int at = 0; at < n; at += kMostRows) {
@@ -111,24 +130,23 @@ void products_q4_k_avx2(const uint8_t* w, int64_t w_rows, int64_t cols, const ui
             for (int i = 0; i < some; ++i) sums[i] = _mm256_setzero_ps();
             for (int64_t b = 0; b < blocks; ++b) {
                 alignas(32) __m256i value[kSteps][kLanes];
-                alignas(32) int32_t scales[kSteps][kLanes], minima[kSteps][kLanes];
-                alignas(32) float d[kLanes], least[kLanes];
                 __m256 scale[kSteps], minimum[kSteps];
                 for (int r = 0; r < kLanes; ++r) {
                     const uint8_t* p = wr[r] + b * kBlock;
-                    const uint8_t* k = p + 4;
-                    d[r] = half_to_float(p), least[r] = -half_to_float(p + 2);
-                    for (int s = 0; s < kSteps; ++s) {   // 32 values: a half of each of 32 bytes
-                        scales[s][r] = s < 4 ? k[s] & 63 : (k[s + 4] & 15) | ((k[s - 4] >> 6) << 4);
-                        minima[s][r] = s < 4 ? k[s + 4] & 63 : (k[s + 4] >> 4) | ((k[s] >> 6) << 4);
-                    }
-                    for (int s = 0; s < kSteps; s += 2) {
+                    for (int s = 0; s < kSteps; s += 2) {   // 32 values: a half of each of 32 bytes
                         const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 + 16 * s));
                         value[s][r] = _mm256_and_si256(q, low), value[s + 1][r] = _mm256_and_si256(_mm256_srli_epi16(q, 4), low);
                     }
+                    // six bits a step: the first four steps' in a byte each, the others' low four in a half byte, their high two above the first's
+                    const __m128i a = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(load32(p + 4))), m = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(load32(p + 8)));
+                    const __m128i c = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(load32(p + 12)));
+                    const __m128i six = _mm_set1_epi32(63), four = _mm_set1_epi32(15);
+                    const __m256i scales = _mm256_set_m128i(_mm_or_si128(_mm_and_si128(c, four), _mm_slli_epi32(_mm_srli_epi32(a, 6), 4)), _mm_and_si128(a, six));
+                    const __m256i minima = _mm256_set_m128i(_mm_or_si128(_mm_srli_epi32(c, 4), _mm_slli_epi32(_mm_srli_epi32(m, 6), 4)), _mm_and_si128(m, six));
+                    scale[r] = half_product(_mm256_set1_ps(half_to_float(p)), scales);
+                    minimum[r] = half_product(_mm256_set1_ps(-half_to_float(p + 2)), minima);
                 }
-                const __m256 dv = _mm256_load_ps(d), lv = _mm256_load_ps(least);
-                for (int s = 0; s < kSteps; ++s) scale[s] = half_product(dv, scales[s]), minimum[s] = half_product(lv, minima[s]);
+                transpose(scale), transpose(minimum);
                 for (int i = 0; i < some; ++i) {
                     __m256 sum = sums[i];
                     for (int half = 0; half < 2; ++half) {
