@@ -6,6 +6,7 @@ namespace basalt::backend::common {
 namespace {
 
 constexpr NibbleFloats kQ4Signed({-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7});
+constexpr NibbleFloats kQ4Unsigned({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
 
 inline __m256 i8_ps(__m128i low8) { return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low8)); }
 
@@ -25,6 +26,25 @@ struct Q4_0Dec {
     }
 };
 
+/// A block's scale and minimum: codes to weights in one rounding.
+struct ScaleMin {
+    __m256 d, m;
+    ScaleMin(const NoTables&, const uint8_t* blk)
+        : d(_mm256_set1_ps(half_to_f32(u16(blk)))), m(_mm256_set1_ps(half_to_f32(u16(blk + 2)))) {}
+    void apply(Group& g) const {
+        four([&](int l) { g.v[l] = _mm256_fmadd_ps(d, g.v[l], m); });
+    }
+};
+
+struct Q4_1Dec {
+    static constexpr int kElems = 32, kBytes = 20;
+    using Block = ScaleMin;
+    static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        nibble_floats(nibble_codes(blk + 4), kQ4Unsigned, g);
+        k.apply(g);
+    }
+};
+
 struct Q8_0Dec {
     static constexpr int kElems = 32, kBytes = 34;
     using Block = BlockScale;
@@ -38,6 +58,7 @@ struct Q8_0Dec {
 bool cpu_expert_rows_classic(QuantFormat fmt, const RowJob& job) {
     switch (fmt) {
         case QuantFormat::Q4_0: return rows_impl<Q4_0Dec>(NoTables{}, job);
+        case QuantFormat::Q4_1: return rows_impl<Q4_1Dec>(NoTables{}, job);
         case QuantFormat::Q8_0: return rows_impl<Q8_0Dec>(NoTables{}, job);
         default: return false;
     }
