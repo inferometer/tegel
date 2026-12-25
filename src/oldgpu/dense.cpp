@@ -1,5 +1,5 @@
-// src/models/mistral5/oldgpu/dense.cpp - see dense.hpp.
-#include "models/mistral5/oldgpu/dense.hpp"
+// src/oldgpu/dense.cpp - see dense.hpp.
+#include "oldgpu/dense.hpp"
 
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
 namespace mx = backend::mx;
 namespace mmq = prefill::mmq;
 
@@ -34,6 +34,8 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in) {
         default: return 0;
     }
 }
+
+uint64_t matrix_tail(int type, int64_t n_in) { return type == kQ8 && mmq::built() ? mmq::read_past_bytes(type, n_in) : 0; }
 
 bool find_top(const uint8_t* host, Matrix& m) {
     if (m.type == kMxfp8) {
@@ -82,7 +84,7 @@ bool Dense::open(int rows, int n_in, bool q8, std::string& err) {
 }
 
 void Dense::load(Matrix& m) const {
-    m.int8 = m.type == kQ8 && int8_ && mmq::fits(kQ8, m.n_out) && mmq::read_past_bytes(kQ8, m.n_in) == 0;
+    m.int8 = m.type == kQ8 && int8_ && mmq::fits(kQ8, m.n_out) && mmq::read_past_bytes(kQ8, m.n_in) <= m.tail;
     if (m.int8) mmq::load(kQ8, m.n_out, false, true);
 }
 
@@ -109,4 +111,4 @@ bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int
     return true;
 }
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu
