@@ -53,12 +53,13 @@ public:
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
 
-    /// The rows' streams from their tokens, or as the stage before left them (host memory).
+    /// The rows' streams from their tokens, or as the stage before left them (host memory). They begin a chunk.
     bool embed(const int32_t* tokens, int rows, std::string& err);
     bool take_streams(const float* host, int rows, std::string& err);
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
     bool drain(std::string& err);
+    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once; a longer chunk's rows lie in memory the experts lend
     static constexpr int kFewRows = 64;        ///< a prompt of at most this many has the bits of single rows
     /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
     /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
@@ -82,7 +83,6 @@ public:
     const RoutedExperts& experts() const { return experts_; }
 
 private:
-    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once
     static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
 
     struct Port {
@@ -139,6 +139,17 @@ private:
     RoutedExperts::Setup experts_setup();
     bool load(std::string& err);
     bool buffers(std::string& err);
+    struct ChunkRows {
+        float *streams = nullptr, *upd = nullptr, *routed = nullptr, *xr = nullptr, *xa = nullptr;
+        float *lat = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
+        int32_t *pos = nullptr, *ids = nullptr;
+        int rows = 0;
+        uint64_t bytes = 0;
+    };
+    ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    void use_rows(const ChunkRows& c);
+    /// A chunk of `rows` rows comes: its buffers are the stage's own, or lent ones.
+    bool ready(int rows, std::string& err);
 
     /// The MLPs' second matrices by rows for the tensor cores, by columns for all other products.
     bool lay_downs(bool cores, std::string& err);
@@ -182,14 +193,16 @@ private:
     uint8_t* idx_ = nullptr;
     uint64_t kv_bytes_ = 0;
 
-    // a chunk's rows
+    // a chunk's rows (use_rows)
+    uint8_t* own_rows_ = nullptr;        ///< memory for kPiece of them
+    int rows_ = 0;                       ///< as many have room in the buffers below
     float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
-    float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;
+    float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;
     int32_t *pos_ = nullptr, *ids_ = nullptr;
     // a piece's rows
     float *proj_ = nullptr, *conv_ = nullptr, *ab_ = nullptr, *mix_ = nullptr, *kw_ = nullptr, *xln_ = nullptr, *iq_ = nullptr;
     Piece piece_[2];                     ///< the first in the buffers above; no second for a small chunk
-    float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr, *rlog_ = nullptr;
+    float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr;
     int64_t score_cap_ = 0;
     int32_t* sel_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;

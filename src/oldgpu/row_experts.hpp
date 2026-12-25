@@ -20,7 +20,7 @@ public:
     RowExperts(ExpertShape shape, ExpertActivation act, const char* who);
     bool rounds() const override;
     uint64_t bytes(int most, int total, bool rounded) const override;
-    std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const override;
+    std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, uint8_t* at, std::string& err) const override;
     bool on_cpu(const Host& h, std::string& err) const override;
     const core::ExpertForm* ram_form(int layer) const override { return forms_[static_cast<size_t>(layer)].get(); }
     bool ram_form_on_card() const override { return by_column_; }
