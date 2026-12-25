@@ -2,7 +2,6 @@
 #include "model/conversation_session.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
-#include "model/host_sampler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -326,13 +325,11 @@ private:
         d.history_len = history_len_;
         kernels::SamplerParams p = params_;
         p.counter += static_cast<uint64_t>(row);
-        if (p.greedy && bias == nullptr && allow_mask == nullptr && (d.history == nullptr || p.penalty_last_n <= 0)) {
-            if (!c_.likeliest(row, token)) return {Status::Error, c_.error()};
-            if (token >= 0) return {};
-        }
+        std::string err;
+        if (!draw_short(c_, row, p, d, token, err)) return {Status::Error, err};
+        if (token >= 0) return {};
         const std::vector<float>* l = row_logits(row);
         if (l == nullptr) return {Status::Error, c_.error()};
-        std::string err;
         if (!sample_host(l->data(), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
         return {};
     }
@@ -351,6 +348,19 @@ private:
 };
 
 }  // namespace
+
+bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err) {
+    token = -1;
+    const int n = short_list_len(p, d, static_cast<int>(c.vocab()));
+    if (n == 0) return true;
+    ShortList list;
+    const bool best = p.greedy && (d.history == nullptr || p.penalty_last_n <= 0);
+    if (!(best ? c.likeliest(row, token) : c.shortlist(row, n, list))) {
+        err = c.error();
+        return false;
+    }
+    return list.ids.empty() || sample_short(list, p, d, token, err);
+}
 
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv) {
     return std::make_unique<Session>(c, std::move(kv));

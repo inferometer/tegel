@@ -39,6 +39,7 @@ basalt::oldgpu::ExpertShape expert_shape(const Geometry& g, const ExpertLayer* l
 }  // namespace
 
 Stage::~Stage() {
+    experts_.close();   // its cards still use the stream and buffers below
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);

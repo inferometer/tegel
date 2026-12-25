@@ -38,7 +38,7 @@ ExpertSide::~ExpertSide() {
 uint64_t ExpertSide::bytes(const Setup& s) {
     const ExpertShape& e = s.model->shape();
     const uint64_t rows = static_cast<uint64_t>(s.max_rows), most = static_cast<uint64_t>(most_pairs(s));
-    return static_cast<uint64_t>(s.parts) * core::ExpertCard::part_bytes(room(s)) + s.model->bytes(most_pairs(s), s.max_rows * e.n_used, s.rounds) +
+    return core::ExpertCard::ring_bytes(s.parts, room(s)) + s.model->bytes(most_pairs(s), s.max_rows * e.n_used, s.rounds) +
            (s.helper ? (rows + kOuts * most) * static_cast<uint64_t>(e.n_in) * 4 : 0);
 }
 
