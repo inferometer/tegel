@@ -29,4 +29,27 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
 /// The pick's log probability and the row's `top` likeliest tokens, kLogprobStride floats (basalt/kernels/logprobs.hpp).
 void logprobs_host(const float* logits, int n_vocab, int32_t pick, int top, float* out);
 
+/// Some of a row's likeliest tokens with their logits, by ascending id: no token left out is above one of them.
+struct ShortList {
+    std::vector<int32_t> ids;
+    std::vector<float> logits;
+};
+
+/// Joins the list of the row's next share of tokens, on another card, to that of the shares before.  Below its own lowest
+/// logit either share may have left tokens out, so what lies below the higher of the two goes.
+void join_share(ShortList& l, const ShortList& next);
+
+/// How many of a row's likeliest tokens (ties to the lower id) decide sample_host's pick, or most likely do; 0: it takes
+/// the whole row.
+int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab);
+
+/// sample_host's pick from a list of short_list_len() tokens or more.  -1 where only the whole row can tell: without a
+/// top_k, when tokens beyond the list may reach min_p.
+bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
+
+/// The sum over `n` values of exp((l[i] - top) / temperature), none above `top`, in vector code.  At temperature 1 and up to
+/// 4096 values it is within kSoftmaxSumError of the exact sum, relatively.
+double softmax_sum(const float* l, int n, double top, double temperature);
+inline constexpr double kSoftmaxSumError = 5e-13;
+
 }  // namespace basalt::model

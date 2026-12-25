@@ -1387,7 +1387,7 @@ void test_row_moe() {
 
         products({product(*g, x, sg, T), product(*u, x, su, T), product(*gv, x, go, T)});
         float* host = nullptr;   // the gates and the activations, written by the card
-        if (cudaMallocHost(&host, static_cast<size_t>(T * (N + 1)) * sizeof(float)) != cudaSuccess) std::abort();
+        if (cudaMallocHost(&host, static_cast<size_t>(T * (N + hc)) * sizeof(float)) != cudaSuccess) std::abort();
         ext::RowProduct copy;
         copy.post = ext::RowPost::Copy, copy.rows = copy.x_stride = copy.out_stride = N, copy.x = x, copy.out = host + T, copy.tokens = T;
         products({product(*gv, x, host, T), copy});
@@ -1395,6 +1395,25 @@ void test_row_moe() {
         std::vector<float> want = fetch(go, static_cast<size_t>(T)), all = fetch(x, static_cast<size_t>(T * N));
         want.insert(want.end(), all.begin(), all.end());
         bits("row products to the host" + tokens_name(T), std::vector<float>(host, host + T * (N + 1)), want);
+        // and back: rows spread over the streams, and indices
+        std::vector<int32_t> index(static_cast<size_t>(T * hc));
+        for (int32_t& i : index) i = static_cast<int32_t>(rng());
+        std::memcpy(host, index.data(), index.size() * sizeof(float));
+        std::copy(all.begin(), all.end(), host + T * hc);
+        float *spread = rows(hc * N), *indices = rows(hc);
+        std::vector<ext::RowProduct> copies;
+        for (int c = 0; c < hc; ++c) {
+            copy.x = host + T * hc, copy.out = spread + c * N, copy.out_stride = hc * N;
+            copies.push_back(copy);
+        }
+        copy.x = host, copy.out = indices, copy.rows = T * hc, copy.tokens = 1;
+        copies.push_back(copy);
+        products(copies);
+        const std::vector<float> got = fetch(spread, static_cast<size_t>(T * hc * N)), got_index = fetch(indices, index.size());
+        bool same = std::memcmp(got_index.data(), index.data(), index.size() * sizeof(float)) == 0;
+        for (int t = 0; t < T; ++t)
+            for (int c = 0; c < hc; ++c) same = same && std::equal(all.begin() + t * N, all.begin() + (t + 1) * N, got.begin() + (t * hc + c) * N);
+        check(same, "row products from the host" + tokens_name(T));
         cudaFreeHost(host);
         // a router's 256 rows, read once the event after them has passed, with another launch behind it
         const auto router = mat(QuantFormat::BF16, 256, N);

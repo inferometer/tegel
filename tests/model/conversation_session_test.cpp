@@ -131,6 +131,87 @@ static void refusals() {
     check(s->decode_window(d).ok() && next >= 0, "the next request draws");
 }
 
+/// Finds the likeliest tokens itself, three more than asked for, and counts the rows of logits it hands out.
+class Listing final : public Counting {
+public:
+    static constexpr int kVocab = 400;
+    int whole_rows = 0, lists = 0;
+    bool finds = true;
+    static float value(int row, int32_t token, int v) { return (float) ((v * 37 + token * 11 + row * 5) % 101) * 0.1f; }
+    int64_t vocab() const override { return kVocab; }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        tokens_.assign(t, t + n);
+        return Counting::feed(t, n, prompt);
+    }
+    bool logits(int row, std::vector<float>& out) override {
+        ++whole_rows;
+        out.resize(kVocab);
+        for (int v = 0; v < kVocab; ++v) out[(size_t) v] = value(row, tokens_[(size_t) row], v);
+        return true;
+    }
+    bool shortlist(int row, int n, ShortList& out) override {
+        out = {};
+        if (!finds) return true;
+        ++lists;
+        std::vector<int32_t> ids(kVocab);
+        for (int v = 0; v < kVocab; ++v) ids[(size_t) v] = v;
+        const auto at = [&](int32_t v) { return value(row, tokens_[(size_t) row], v); };
+        std::sort(ids.begin(), ids.end(), [&](int32_t a, int32_t b) { return at(a) != at(b) ? at(a) > at(b) : a < b; });
+        ids.resize((size_t) std::min(n + 3, kVocab));
+        std::sort(ids.begin(), ids.end());
+        for (const int32_t v : ids) out.ids.push_back(v), out.logits.push_back(at(v));
+        return true;
+    }
+
+private:
+    std::vector<int32_t> tokens_;
+};
+
+/// A draw takes a row's likeliest tokens alone where they decide it, and picks what the whole row gives.
+static void short_lists() {
+    Listing c;
+    const auto s = make_conversation_session(c, "none");
+    const std::vector<int32_t> tokens = {3, 14, 15, 92};
+    std::vector<int32_t> history;
+    for (int i = 0; i < 4 * 6; ++i) history.push_back(i * 7 % Listing::kVocab);
+    int32_t picks[2][4] = {};
+    basalt::kernels::SamplerParams p;
+    DecodeRequest d;
+    d.tokens = tokens.data();
+    d.n_tokens = 4;
+    d.sampling = &p;
+    const auto same = [&](const char* what) {
+        for (const bool finds : {true, false}) {
+            c.finds = finds;
+            c.whole_rows = c.lists = 0;
+            d.pos = c.position();
+            d.row_tokens = picks[finds ? 0 : 1];
+            if (d.pos + 4 > c.max_context()) s->running_restored(0, nullptr), d.pos = 0;
+            check(s->decode_window(d).ok() && c.whole_rows == (finds ? 0 : 4) && c.lists == (finds ? 4 : 0), what);
+        }
+        check(std::equal(picks[0], picks[0] + 4, picks[1]), what);
+    };
+    for (uint64_t seed = 0; seed < 200; ++seed) {
+        p = {};
+        p.seed = seed, p.top_k = 1 + (int) (seed % 40), p.temperature = 0.5f + (float) (seed % 7) * 0.2f;
+        d.history = nullptr, d.history_len = 0;
+        same("a sampled row takes a short list");
+        p.penalty_last_n = 5, p.penalty_present = 1.5f, p.penalty_repeat = 1.2f;
+        d.history = history.data(), d.history_len = 6;
+        same("with penalties too");
+        p.greedy = true;
+        same("and greedy with penalties");
+    }
+    const std::vector<float> bias(Listing::kVocab, 0.0f);
+    c.finds = true;
+    s->running_restored(0, nullptr);
+    d.pos = 0;
+    check(s->decode_window(d).ok(), "a window with short lists");
+    c.whole_rows = c.lists = 0;
+    int32_t token = -1;
+    check(s->resample_row(1, nullptr, bias.data(), token).ok() && c.whole_rows == 1 && c.lists == 0, "a bias takes the whole row");
+}
+
 /// Two layers' cells, two bytes a position each and a pooled row for every four, on two devices.
 class Parking final : public Counting {
 public:
@@ -333,6 +414,7 @@ static void refused_memory() {
 
 int main() {
     refusals();
+    short_lists();
     Counting c;
     const auto s = make_conversation_session(c, "none");
     const std::vector<int32_t> tokens = {10, 11, 12, 13, 14, 15, 16, 17};
