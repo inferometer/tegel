@@ -107,8 +107,8 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 constexpr int kAnyFormat = -1;
 
 /// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
-/// rows they join.  Only: the product's format where the kernel knows it.
-template <int V, bool Ahead, int Only = kAnyFormat>
+/// rows they join.  Only: the product's format where the kernel knows it, Round: its as_bf16.
+template <int V, bool Ahead, int Only = kAnyFormat, bool Round = false>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
     if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
@@ -127,7 +127,9 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     float s[V];
     if (lanes) {
         const int r = block * kLaneRows + (tid >> 5);
-        product_dot_lanes(p, x, r < p.rows ? r : 0, s);
+        if constexpr (Only == kAnyFormat) product_dot_lanes(p, x, r < p.rows ? r : 0, s);
+        else if constexpr (row::kBlockElems<static_cast<QuantFormat>(Only)> == 1)
+            row::dot_lanes<static_cast<QuantFormat>(Only)>(static_cast<const uint8_t*>(p.data) + (r < p.rows ? r : 0) * p.row_bytes, x, p.cols, s);
         if (r >= p.rows || (tid & 31) != 0) return;
 #pragma unroll
         for (int k = 0; k < V; ++k) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
@@ -138,7 +140,7 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
     if constexpr (Only == kAnyFormat) product_dot<Ahead>(p, x, live ? r : 0, s);
-    else row::dot<static_cast<QuantFormat>(Only), Ahead>(static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes, x, p.cols, s);
+    else row::dot<static_cast<QuantFormat>(Only), Ahead, Round>(static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes, x, p.cols, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
     if (p.post == RowPost::GdnConv) {
@@ -209,61 +211,80 @@ void launch_products(const RowProductsArgs& args, const int* end, const bool* la
                                        static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
 
-/// One token's product alone in a launch before sm_70, with its format's decoder and no other. A thread of row_products_kernel
-/// has the registers of the format that needs the most, so that fewer blocks run at once.
-template <int Only, bool Ahead>
-__global__ void row_product_kernel(RowProduct p) {
-    if constexpr (row::kBeforeSm70) run_product<1, Ahead, Only>(p, blockIdx.x, false);
+/// Whether dot_lanes_q8 takes a product.
+bool long_q8(const RowProduct& p) {
+    return p.fmt == QuantFormat::Q8_0 && (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.cols >= kLongRow &&
+           p.cols % row::LaneSpanQ8::kElems == 0;
 }
 
-/// Launches it; false for a product that row_products_kernel must take.
-bool launch_alone(const RowProductsArgs& args, bool lanes) {
-    const RowProduct& p = args.products[0];
-    if (args.count != 1 || lanes || p.tokens != 1 || p.as_bf16 || p.post == RowPost::SwiGlu || p.post == RowPost::Copy) return false;
-    const auto blocks = static_cast<unsigned>((p.rows + kProductRows - 1) / kProductRows);
-    const auto stream = static_cast<cudaStream_t>(args.stream.handle);
-    const auto launch = [&]<int Only>() {
-        if (p.cols > kShortRow) row_product_kernel<Only, true><<<blocks, kProductThreads, 0, stream>>>(p);
-        else row_product_kernel<Only, false><<<blocks, kProductThreads, 0, stream>>>(p);
-        return true;
-    };
-    switch (p.fmt) {   // the formats of the quants' dense matrices
-        case QuantFormat::Q8_0: return launch.template operator()<static_cast<int>(QuantFormat::Q8_0)>();
-        case QuantFormat::Q6_K: return launch.template operator()<static_cast<int>(QuantFormat::Q6_K)>();
-        case QuantFormat::Q5_K: return launch.template operator()<static_cast<int>(QuantFormat::Q5_K)>();
-        case QuantFormat::Q4_K: return launch.template operator()<static_cast<int>(QuantFormat::Q4_K)>();
-        default: return false;
+/// One token's products before sm_70 where all but the long Q8_0 rows have one format: that format's decoder, dot_lanes_q8 and
+/// no other.  A thread of row_products_kernel has the registers of the format that needs the most, so fewer of its blocks run
+/// at once.
+template <int Only, bool Ahead, bool Round>
+__global__ void row_format_kernel(ProductsKernelArgs<kFew> a) {
+    if constexpr (row::kBeforeSm70) {
+        int k = 0, before = 0;
+        while (static_cast<int>(blockIdx.x) >= a.end[k]) before = a.end[k++];
+        const RowProduct& p = a.p[k];
+        const int block = static_cast<int>(blockIdx.x) - before;
+        if (!(p.fmt == QuantFormat::Q8_0 && a.lanes[k])) {
+            if constexpr (Only != kAnyFormat) run_product<1, Ahead, Only, Round>(p, block, a.lanes[k]);
+            return;
+        }
+        const int r = block * kLaneRows + (threadIdx.x >> 5);
+        if (r >= p.rows) return;
+        const uint8_t* w = static_cast<const uint8_t*>(p.data) + r * p.row_bytes;
+        const float* x = p.x + p.token[0] * static_cast<int64_t>(p.x_stride);
+        const float s = p.as_bf16 ? row::dot_lanes_q8<true>(w, x, p.cols) : row::dot_lanes_q8<false>(w, x, p.cols);
+        if ((threadIdx.x & 31) == 0) p.out[r] = p.post == RowPost::ScaledSilu ? math::silu(s * p.scale) : s;
     }
 }
 
-/// Whether a launch before sm_70 takes q8_rows_kernel: long Q8_0 rows alone, for one token.
-bool q8_rows(const RowProductsArgs& args) {
+/// Launches them; false for products that row_products_kernel must take.
+bool launch_one_format(const RowProductsArgs& args, const bool* lanes) {
     if (args.count > kFew) return false;
-    return std::all_of(args.products, args.products + args.count, [](const RowProduct& p) {
-        return p.fmt == QuantFormat::Q8_0 && (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.tokens == 1 &&
-               p.cols >= kLongRow && p.cols % row::LaneSpanQ8::kElems == 0;
-    });
-}
-
-/// Their products by dot_lanes_q8.
-__global__ void q8_rows_kernel(ProductsKernelArgs<kFew> a) {
-    if constexpr (!row::kBeforeSm70) return;
-    int k = 0, before = 0;
-    while (static_cast<int>(blockIdx.x) >= a.end[k]) before = a.end[k++];
-    const RowProduct& p = a.p[k];
-    const int r = (static_cast<int>(blockIdx.x) - before) * kLaneRows + (threadIdx.x >> 5);
-    if (r >= p.rows) return;
-    const uint8_t* w = static_cast<const uint8_t*>(p.data) + r * p.row_bytes;
-    const float* x = p.x + p.token[0] * static_cast<int64_t>(p.x_stride);
-    const float s = p.as_bf16 ? row::dot_lanes_q8<true>(w, x, p.cols) : row::dot_lanes_q8<false>(w, x, p.cols);
-    if ((threadIdx.x & 31) == 0) p.out[r] = p.post == RowPost::ScaledSilu ? math::silu(s * p.scale) : s;
-}
-
-void launch_q8_rows(const RowProductsArgs& args) {
     ProductsKernelArgs<kFew> ka;
     int blocks = 0;
-    for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = blocks += (args.products[i].rows + kLaneRows - 1) / kLaneRows;
-    q8_rows_kernel<<<static_cast<unsigned>(blocks), kProductThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    bool ahead = false;
+    const RowProduct* other = nullptr;
+    for (int i = 0; i < args.count; ++i) {
+        const RowProduct& p = args.products[i];
+        if (p.tokens != 1 || p.post == RowPost::SwiGlu || p.post == RowPost::Copy) return false;
+        const bool q8 = long_q8(p);
+        if (!q8) {
+            if (other != nullptr && (other->fmt != p.fmt || other->as_bf16 != p.as_bf16)) return false;
+            if (p.fmt == QuantFormat::Q8_0 && lanes[i]) return false;   // the kernel reads lanes of Q8_0 as dot_lanes_q8's
+            other = &p;
+            ahead |= p.cols > kShortRow;
+        }
+        ka.lanes[i] = q8 || lanes[i];
+        const int n = ka.lanes[i] ? kLaneRows : kProductRows;
+        ka.p[i] = p, ka.end[i] = blocks += (p.rows + n - 1) / n;
+    }
+    const auto start = [&]<int Only, bool Round>() {
+        const auto stream = static_cast<cudaStream_t>(args.stream.handle);
+        if constexpr (Only != kAnyFormat) {
+            if (ahead) {
+                row_format_kernel<Only, true, Round><<<static_cast<unsigned>(blocks), kProductThreads, 0, stream>>>(ka);
+                return true;
+            }
+        }
+        row_format_kernel<Only, false, Round><<<static_cast<unsigned>(blocks), kProductThreads, 0, stream>>>(ka);
+        return true;
+    };
+    if (other == nullptr) return start.template operator()<kAnyFormat, false>();
+    const bool round = other->as_bf16;
+    switch (other->fmt) {   // the formats of the quants' dense matrices
+#define Q4_ONLY(F, Round) start.template operator()<static_cast<int>(QuantFormat::F), Round>()
+        case QuantFormat::F32: return Q4_ONLY(F32, false);
+        case QuantFormat::BF16: return Q4_ONLY(BF16, false);
+        case QuantFormat::Q8_0: return round ? Q4_ONLY(Q8_0, true) : Q4_ONLY(Q8_0, false);
+        case QuantFormat::Q6_K: return round ? Q4_ONLY(Q6_K, true) : Q4_ONLY(Q6_K, false);
+        case QuantFormat::Q5_K: return Q4_ONLY(Q5_K, false);
+        case QuantFormat::Q4_K: return Q4_ONLY(Q4_K, false);
+#undef Q4_ONLY
+        default: return false;
+    }
 }
 
 // ---- hyper-connections ------------------------------------------------------------------------------------------
@@ -539,13 +560,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         }
         end[i] = blocks;
     }
-    if (device.caps().cc_major < 7) {
-        if (q8_rows(args)) {
-            launch_q8_rows(args);
-            return launch_check("row_products");
-        }
-        if (launch_alone(args, lanes[0])) return launch_check("row_products");
-    }
+    if (device.caps().cc_major < 7 && launch_one_format(args, lanes)) return launch_check("row_products");
     const auto launch = [&]<bool Ahead>() {
         if (most == 1 && args.count <= kFew) launch_products<1, kFew, Ahead>(args, end, lanes);
         else if (most <= 2) launch_products<2, kRowProducts, Ahead>(args, end, lanes);
