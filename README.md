@@ -27,6 +27,8 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
+| Tesla P100 16 GB (300 W, PCIe 3.0 x16), 2x Xeon Gold 6134 | the same | 2,047 | 446 | 56.9 | 2ee63efab |
+| the same | the same | 15,999 | 469 | 54.6 | 2ee63efab |
 | GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 624 | 49.6 | ebe81a749 |
 | the same | the same | 15,999 | 624 | 51.0 | ebe81a749 |
 | RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | the same | 2,047 | 1,234 | 53.8 | 6ee00e193 |
@@ -36,14 +38,11 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
 
-K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2
-CPUs. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM, started without the expert profile that an installed Tegel
-loads by itself.
+K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
+Tesla P100 in one with 7.7. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM, started without the expert profile that
+an installed Tegel loads by itself.
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
-
-Not in the table: on a rented Tesla P100 the same Qwen4 pack with the same context read 2,047 tokens at 191 tok/s (6ee00e193). Faster
-prompt code for it is written, but not in this version yet.
 
 ### From a clone to a chat
 
