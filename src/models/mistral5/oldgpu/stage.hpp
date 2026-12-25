@@ -5,6 +5,7 @@
 
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/routing.hpp"
 #include "models/mistral5/oldgpu/expert_products.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 
@@ -18,7 +19,7 @@
 
 namespace basalt::models::mistral5::oldgpu {
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
-using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
+using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
 
 class Stage {
 public:

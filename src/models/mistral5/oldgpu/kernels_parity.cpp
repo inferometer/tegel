@@ -509,30 +509,8 @@ void expert_sum() {
     cudaFreeHost(host);
 }
 
-void router_and_layernorm() {
-    const int rows = 6, n = 512, k = 10, width = 3072;
-    std::vector<float> l = normal(static_cast<size_t>(rows) * n, 2.0f);
-    const std::vector<float> bias = normal(n, 0.1f);
-    std::fill_n(l.begin(), n, 0.5f);   // equal logits: the bias and the index decide
-    Dev<float> dl(l), db(bias), w(static_cast<size_t>(rows) * k);
-    Dev<int32_t> ids(static_cast<size_t>(rows) * k);
-    oldgpu::route(dl.p, db.p, rows, n, k, 3.16f, ids.p, w.p, nullptr);
-    const std::vector<int32_t> gi = ids.host();
-    const std::vector<float> gw = w.host();
-    bool chosen = true;
-    double worst = 0;
-    for (int r = 0; r < rows; ++r) {
-        std::vector<int> o(n);
-        std::iota(o.begin(), o.end(), 0);
-        const auto s = [&](int e) { return 1.0 / (1.0 + std::exp(-static_cast<double>(l[static_cast<size_t>(r) * n + e]))); };
-        std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return s(a) + bias[a] > s(b) + bias[b]; });
-        double sum = 0;
-        for (int j = 0; j < k; ++j) chosen &= gi[static_cast<size_t>(r) * k + j] == o[j], sum += s(o[j]);
-        for (int j = 0; j < k; ++j) worst = std::max(worst, std::fabs(gw[static_cast<size_t>(r) * k + j] - 3.16 * s(o[j]) / sum));
-    }
-    expect(chosen, "router choices in order");
-    expect(worst < 1e-6, "router weights error " + num(worst));
-
+void layernorm_rows() {
+    const int rows = 6, width = 3072;
     const std::vector<float> x = normal(static_cast<size_t>(rows) * width, 3.0f), a = normal(width), b = normal(width);
     std::vector<double> want(x.size());
     for (int r = 0; r < rows; ++r) {
@@ -564,7 +542,7 @@ int main() {
         sparse_attention();
         recurrence();
     expert_sum();
-        router_and_layernorm();
+        layernorm_rows();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));
     }
