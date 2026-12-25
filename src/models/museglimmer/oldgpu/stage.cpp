@@ -18,7 +18,7 @@ namespace basalt::models::museglimmer::oldgpu {
 using basalt::oldgpu::add_norm, basalt::oldgpu::swiglu, basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail;
 
 namespace {
-constexpr int kF32 = 0, kBf16 = 30;
+constexpr int kF32 = 0;
 constexpr int kHostRows = 1;   ///< the CPU computes a hosted MLP of so many rows; for more its matrices cross the bus
 constexpr size_t kScratch = size_t{32} << 20;   ///< the attention's scratch, or one row's where that is more
 }  // namespace
@@ -50,6 +50,14 @@ bool Memory::host_bytes(void*& p, size_t n, std::string& err) {
     if (!good(cudaHostAlloc(&p, n, cudaHostAllocMapped | cudaHostAllocPortable), "page-locked memory", err)) return false;
     owned_host_.push_back(p);
     return true;
+}
+
+bool Memory::cells(SegKv& kv, int64_t cap, size_t width, std::string& err) {
+    const size_t n = static_cast<size_t>(cap) * width;
+    uint16_t *k = nullptr, *v = nullptr;
+    if (!take(k, n, "the KV cache", err) || !take(v, n, "the KV cache", err)) return false;
+    kv.k = k, kv.v = v, kv.cap = cap;
+    return counting || (good(cudaMemset(k, 0, 2 * n), "the KV cache", err) && good(cudaMemset(v, 0, 2 * n), "the KV cache", err));
 }
 
 bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err) {
@@ -147,8 +155,9 @@ bool Stage::load(std::string& err) {
         }
         layers_.push_back(l);
     }
-    return s_.last < g_.n_layers || (mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err) &&
-                                     mem_.f32(p, s_.file, "output_norm.weight", E, output_norm_, err));
+    const bool ends = s_.last == g_.n_layers;
+    return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err) &&
+           (!ends || mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err));
 }
 
 bool Stage::buffers(std::string& err) {
@@ -156,12 +165,9 @@ bool Stage::buffers(std::string& err) {
     const size_t q = static_cast<size_t>(g_.n_head) * g_.hd, kv = static_cast<size_t>(g_.n_kv) * g_.hd, ff = static_cast<size_t>(g_.n_ff);
     const int64_t global = (s_.context + kKeys - 1) / kKeys * kKeys;
     for (Layer& l : layers_) {
-        l.kv.cap = l.sh.window > 0 ? std::min((l.sh.window + s_.chunk + kKeys - 1) / kKeys * static_cast<int64_t>(kKeys), global) : global;
-        uint16_t *k = nullptr, *v = nullptr;
-        const size_t cells = static_cast<size_t>(l.kv.cap) * kv;
-        if (!mem_.take(k, cells, "the KV cache", err) || !mem_.take(v, cells, "the KV cache", err)) return false;
-        l.kv.k = k, l.kv.v = v;
-        kv_bytes_ += 4 * cells;
+        const int64_t cap = l.sh.window > 0 ? std::min((l.sh.window + s_.chunk + kKeys - 1) / kKeys * static_cast<int64_t>(kKeys), global) : global;
+        if (!mem_.cells(l.kv, cap, kv, err)) return false;
+        kv_bytes_ += 4 * static_cast<uint64_t>(cap) * kv;
     }
     const std::string what = "the chunk's buffers";
     if (!take_rope(mem_, g_.hd, g_.rope_base, s_.context, rope_, err)) return false;
@@ -220,7 +226,6 @@ bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
     const size_t E = static_cast<size_t>(g.n_embd);
-    if (t == nullptr || t->type != kBf16 || t->bytes != static_cast<uint64_t>(g.n_vocab) * E * 2) return err = "the pack's token_embd.weight is not BF16 [n_vocab][n_embd]", false;
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
         const uint8_t* from = file + t->offset + static_cast<size_t>(tokens[r]) * E * 2;
@@ -247,12 +252,16 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
 
 bool Stage::take(const float* from, int rows, cudaEvent_t after, std::string& err) {
     const core::OnDevice on(s_.device);
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd);
     return good(cudaStreamWaitEvent(stream_, after, 0), "the residual", err) &&
-           good(cudaMemcpyAsync(x_, from, static_cast<size_t>(rows) * g_.n_embd * 4, cudaMemcpyHostToDevice, stream_), "the residual", err);
+           good(cudaMemcpyAsync(x_, from, n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err) &&
+           good(cudaMemcpyAsync(xn_, from + n, n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err);
 }
 bool Stage::give(float* to, int rows, cudaEvent_t done, std::string& err) {
     const core::OnDevice on(s_.device);
-    return good(cudaMemcpyAsync(to, x_, static_cast<size_t>(rows) * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the residual", err) &&
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd);
+    return good(cudaMemcpyAsync(to, x_, n * 4, cudaMemcpyDeviceToHost, stream_), "the residual", err) &&
+           good(cudaMemcpyAsync(to + n, xn_, n * 4, cudaMemcpyDeviceToHost, stream_), "the residual", err) &&
            good(cudaEventRecord(done, stream_), "the residual", err);
 }
 bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
@@ -268,7 +277,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
     prepare(p, rows, stream_);
     Attend a;
     a.q = q_, a.pos0 = pos0, a.gate = gate_, a.sh = l.sh, a.kv = l.kv, a.out = gate_;
-    if (cores && attend_cores()) {
+    if (cores && s_.attend_cores) {
         attend_chunk(a, rows, stream_);
     } else {
         const int64_t keys = l.sh.window > 0 ? std::min<int64_t>(l.sh.window, pos0 + rows) : pos0 + rows;
@@ -285,7 +294,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
 }
 
 bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err) {
-    if (l.hosted >= 0 && rows <= kHostRows) {
+    if (l.hosted >= 0 && !cores && rows <= kHostRows) {
         const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd) * 4;
         return good(cudaMemcpyAsync(host_rows_, x, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
                host_.run(l.hosted, host_rows_, host_rows_, rows, s_.threads, err) &&
@@ -298,11 +307,10 @@ bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores
     return dense_.run(stream_, m.down, up_, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, const Tap& tap, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
-    const bool cores = prompt && rows > kFewRows;
     const auto pieces = [&](auto&& run) {
         for (int r = 0; r < rows; r += kPiece)
             if (!run(static_cast<size_t>(r) * E, std::min(kPiece, rows - r), pos0 + r)) return false;
@@ -314,13 +322,13 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, const Tap& tap, std::st
         f.x = x_, f.mlp = y_, f.n_post = post, f.eps_post = g_.post_eps, f.eps = g_.rms_eps, f.next_w = next, f.xn = xn_;
         ffn_end(f, rows, g_.n_embd, stream_);
     };
-    add_norm(x_, nullptr, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, xn_, stream_);
+    if (s_.first == 0) add_norm(x_, nullptr, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, xn_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
         if (!pieces([&](size_t at, int n, int64_t p) { return attention(l, xn_ + at, y_ + at, n, p, cores, err); })) return false;
         end(l.post_attn, l.ffn_norm);
         if (!pieces([&](size_t at, int n, int64_t) { return mlp(l, xn_ + at, y_ + at, n, cores, err); })) return false;
-        end(l.post_ffw, i + 1 < layers_.size() ? layers_[i + 1].attn_norm : output_norm_);
+        end(l.post_ffw, i + 1 < layers_.size() ? layers_[i + 1].attn_norm : next_norm_);
         if (tap && !tap(s_.first + static_cast<int>(i), x_, rows, err)) return false;
     }
     return good(cudaGetLastError(), "the forward", err);

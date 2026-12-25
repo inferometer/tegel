@@ -19,12 +19,12 @@ public:
     bool open(const Setup& s, std::string& err);
 
     /// The residual after layer l of a forward's rows, on the card and stream of a stage. Every forward calls it for its
-    /// layers in order; what comes from another card waits in host memory for begin().
-    bool tap(const Stage& from, int l, const float* x, int rows, bool prompt, std::string& err);
+    /// layers in order; what comes from another card waits in host memory for begin(). `cores` as in Stage::forward.
+    bool tap(const Stage& from, int l, const float* x, int rows, bool cores, std::string& err);
     /// Before the last stage's forward, once the stages before it have given their rows (`after`; null: there are none).
-    bool begin(int rows, bool prompt, cudaEvent_t after, std::string& err);
+    bool begin(int rows, bool cores, cudaEvent_t after, std::string& err);
     /// After it: the rows, at positions pos0 on, join the drafter's context.
-    bool commit(int rows, int64_t pos0, bool prompt, std::string& err);
+    bool commit(int rows, int64_t pos0, bool cores, std::string& err);
     /// Up to n tokens after `anchor`, the token at `pos`, where the context ends, each with its chance.
     bool draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* chance, int& made, std::string& err);
     /// The context's cells.

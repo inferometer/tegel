@@ -60,11 +60,8 @@ bool Drafter::buffers(std::string& err) {
     const char* what = "the drafter's buffers";
     // a chunk's rows join before any of them is read, so the ring holds the window and a chunk
     const int64_t cap = (d_.window + std::max<int64_t>(s_.chunk, kKeys) + kKeys - 1) / kKeys * kKeys;
-    for (Layer& l : layers_) {
-        uint16_t *k = nullptr, *v = nullptr;
-        if (!mem_.take(k, static_cast<size_t>(cap) * kv, what, err) || !mem_.take(v, static_cast<size_t>(cap) * kv, what, err)) return false;
-        l.kv.cap = cap, l.kv.k = k, l.kv.v = v;
-    }
+    for (Layer& l : layers_)
+        if (!mem_.cells(l.kv, cap, kv, err)) return false;
     const size_t parts = static_cast<size_t>(top_parts(vocab_));
     uint8_t* scratch = nullptr;
     if (!take_rope(mem_, d_.hd, d_.rope_base, s_.context + d_.block, rope_, err) || !mem_.take(sum_, R * E, what, err) ||
@@ -122,15 +119,15 @@ bool Drafter::project(int j, const float* x, int rows, bool cores, std::string& 
     return true;
 }
 
-bool Drafter::tap(const Stage& from, int l, const float* x, int rows, bool prompt, std::string& err) {
+bool Drafter::tap(const Stage& from, int l, const float* x, int rows, bool cores, std::string& err) {
     const int j = tap_of(l);
     if (j < 0) return true;
-    if (&from == s_.last) return project(j, x, rows, prompt && rows > Stage::kFewRows, err);
+    if (&from == s_.last) return project(j, x, rows, cores, err);
     crossed_ |= 1u << j;
     return good(cudaMemcpyAsync(taps_h_[crossing_][j], x, static_cast<size_t>(rows) * width_ * 4, cudaMemcpyDeviceToHost, from.stream()), "the drafter's rows", err);
 }
 
-bool Drafter::begin(int rows, bool prompt, cudaEvent_t after, std::string& err) try {
+bool Drafter::begin(int rows, bool cores, cudaEvent_t after, std::string& err) try {
     fresh_ = true;
     if (after == nullptr) return true;
     const core::OnDevice on(mem_.device);
@@ -139,7 +136,7 @@ bool Drafter::begin(int rows, bool prompt, cudaEvent_t after, std::string& err) 
         if ((crossed_ >> j & 1u) == 0) continue;
         float* x = s_.last->spare_rows();
         if (!good(cudaMemcpyAsync(x, taps_h_[crossing_][j], static_cast<size_t>(rows) * width_ * 4, cudaMemcpyHostToDevice, stream_), "the drafter's rows", err) ||
-            !project(j, x, rows, prompt && rows > Stage::kFewRows, err))
+            !project(j, x, rows, cores, err))
             return false;
     }
     crossed_ = 0;
@@ -150,9 +147,8 @@ bool Drafter::begin(int rows, bool prompt, cudaEvent_t after, std::string& err) 
     return false;
 }
 
-bool Drafter::commit(int rows, int64_t pos0, bool prompt, std::string& err) try {
+bool Drafter::commit(int rows, int64_t pos0, bool cores, std::string& err) try {
     const core::OnDevice on(mem_.device);
-    const bool cores = prompt && rows > Stage::kFewRows;
     add_norm(sum_, nullptr, hidden_norm_, rows, width_, d_.eps, sum_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];

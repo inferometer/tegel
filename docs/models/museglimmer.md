@@ -157,8 +157,10 @@ bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --g
   computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
-- **Rounding.** Windows and chunks of up to 64 rows are FP32, with the same bits on every card and for the CPU's MLPs.
-  Longer prompt chunks round the activations to 8 bits for the products and to FP16 for the attention.
+- **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32, with the same bits on every card and for the
+  CPU's MLPs. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
+  which stays FP32 when one of the cards has no tensor cores. How the model is spread over cards and host memory changes
+  no bit.
 - **Limits.** One request at a time, FP16 keys and values, no images or video.
 
 ## Chat
