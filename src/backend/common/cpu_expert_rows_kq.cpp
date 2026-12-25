@@ -63,23 +63,12 @@ struct Q5_KDec {
     }
 };
 
-/// d times 16 signed bytes, in the order in which scale_pair reads them: 0 2 4 6 1 3 5 7, and the same of the last eight.
+/// d times 16 signed bytes, for scale_pair.
 inline void scale_bytes(float d, __m128i s, float* out) {
-    s = _mm_shuffle_epi8(s, _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15));
+    s = pair_order(s);
     const __m256 dv = _mm256_set1_ps(d);
     _mm256_store_ps(out, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s))));
     _mm256_store_ps(out + 8, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s, 8)))));
-}
-
-/// The scales of the two halves of group i in kUnpacked's order: scale 2 i in the low lane, 2 i + 1 in the high one.
-inline __m256 scale_pair(const float* scales, int i) {
-    const __m256 v = _mm256_load_ps(scales + 2 * (i & 4));
-    switch (i & 3) {
-        case 0: return _mm256_permute_ps(v, 0x00);
-        case 1: return _mm256_permute_ps(v, 0x55);
-        case 2: return _mm256_permute_ps(v, 0xAA);
-        default: return _mm256_permute_ps(v, 0xFF);
-    }
 }
 
 struct Q6_KDec {

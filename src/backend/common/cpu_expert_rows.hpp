@@ -136,6 +136,21 @@ inline void scale_group(__m256 scale, Group& g) {
     g.v[3] = _mm256_mul_ps(scale, g.v[3]);
 }
 
+/// 16 bytes in the order in which scale_pair reads the floats made of them: 0 2 4 6 1 3 5 7, and the same of the last eight.
+inline __m128i pair_order(__m128i s) {
+    return _mm_shuffle_epi8(s, _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15));
+}
+/// The scales of the two halves of group i in kUnpacked's order: scale 2 i in the low lane, 2 i + 1 in the high one.
+inline __m256 scale_pair(const float* scales, int i) {
+    const __m256 v = _mm256_load_ps(scales + 2 * (i & 4));
+    switch (i & 3) {
+        case 0: return _mm256_permute_ps(v, 0x00);
+        case 1: return _mm256_permute_ps(v, 0x55);
+        case 2: return _mm256_permute_ps(v, 0xAA);
+        default: return _mm256_permute_ps(v, 0xFF);
+    }
+}
+
 inline uint32_t u32(const uint8_t* p) {
     uint32_t v;
     std::memcpy(&v, p, sizeof v);
