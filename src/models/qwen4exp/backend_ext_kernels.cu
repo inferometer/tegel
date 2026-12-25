@@ -563,33 +563,29 @@ __device__ void ple_norm(const float* x, const float* gamma, float* y, int64_t N
     __syncthreads();
 }
 
-/// A block a row: the gated values and their norm, the convolution's input.
+/// A block a row and stream: the gated values and their norm, the convolution's input.
 __global__ void ple_gate_kernel(PleKernelArgs a) {
     const int tid = threadIdx.x;
-    const int64_t t = blockIdx.x, N = a.n_embd;
-    float* key = a.gated + t * a.D;
-    float* query = a.normalized + t * a.D;
+    const int64_t t = blockIdx.y, N = a.n_embd, at = blockIdx.x * N;
+    float* key = a.gated + t * a.D + at;
+    float* query = a.normalized + t * a.D + at;
     const float* value = a.value_rows + t * N;
-    const float inv_sqrt_n = math::rsqrt_f32(static_cast<float>(N));
     __shared__ float s_gate;
-    for (int64_t c = 0; c < a.hc; ++c) {
-        const int64_t at = c * N;
-        ple_norm(key + at, a.norm_key + at, key + at, N);
-        ple_norm(a.R + t * a.D + at, a.norm_query + at, query + at, N);
-        // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
-        float part = 0.0f;
-        for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[at + d], query[at + d], part);
-        const float sum = block_sum_256(part);
-        if (tid == 0) {
-            const float s = sum * inv_sqrt_n;
-            const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
-            s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
-        }
-        __syncthreads();
-        for (int64_t d = tid; d < N; d += blockDim.x) key[at + d] = value[d] * s_gate;
-        __syncthreads();
-        ple_norm(key + at, a.norm_conv + at, query + at, N);
+    ple_norm(key, a.norm_key + at, key, N);
+    ple_norm(a.R + t * a.D + at, a.norm_query + at, query, N);
+    // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
+    float part = 0.0f;
+    for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[d], query[d], part);
+    const float sum = block_sum_256(part);
+    if (tid == 0) {
+        const float s = sum * math::rsqrt_f32(static_cast<float>(N));
+        const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
+        s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
     }
+    __syncthreads();
+    for (int64_t d = tid; d < N; d += blockDim.x) key[d] = value[d] * s_gate;
+    __syncthreads();
+    ple_norm(key, a.norm_conv + at, query, N);
 }
 
 /// A block a row and kThreads channels: the convolution over the rows before, from the history where there are none.
@@ -614,7 +610,26 @@ __global__ void ple_history_kernel(PleKernelArgs a) {
     for (int64_t r = 0; r < H; ++r) hist[r] = r + a.rows < H ? hist[r + a.rows] : a.normalized[(r + a.rows - H) * a.D + ch];
 }
 
-Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) {
+/// The key and value rows: a few by the row products, which have the same bits.
+Result ple_products(backend::Device& device, const PleArgs& args, const MatView& key, const MatView& value, float* key_rows, float* value_rows) {
+    if (args.rows <= kRowTokens) {
+        const auto product = [&](const MatView& w, float* out) {
+            RowProduct p;
+            p.data = w.data, p.fmt = w.fmt, p.row_bytes = w.row_bytes;
+            p.rows = p.out_stride = static_cast<int>(w.rows);
+            p.cols = p.x_stride = static_cast<int>(w.cols);
+            p.x = args.emb, p.out = out, p.tokens = args.rows;
+            return p;
+        };
+        const RowProduct both[] = {product(key, key_rows), product(value, value_rows)};
+        if (Result r = cuda::row_products_op(device, {both, 2, args.stream}); r.ok() || r.status != backend::Status::Refused) return r;
+    }
+    const auto stream = static_cast<cudaStream_t>(args.stream.handle);
+    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, args.rows, "ple key"); !r.ok()) return r;
+    return cuda::gemm(stream, value, args.emb, value_rows, args.rows, "ple value");
+}
+
+Result ple_block_op(backend::Device& device, const PlePlan& plan, const PleArgs& args) {
     if (plan.hc <= 0 || plan.n_embd <= 0 || plan.conv_kernel < 2 || plan.dilation <= 0)
         return err("ple_block: invalid hc/n_embd/conv_kernel/dilation");
     if (plan.hc > kPleMaxHc) return err("ple_block: hc exceeds the portable kernel limit (16)");
@@ -645,13 +660,12 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
     const int64_t rows = args.rows;
     float* key_rows = static_cast<float*>(args.scratch.data);
     float* value_rows = key_rows + rows * D;
-    if (Result r = cuda::gemm(stream, key, args.emb, key_rows, rows, "ple key"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, value, args.emb, value_rows, rows, "ple value"); !r.ok()) return r;
+    if (Result r = ple_products(device, args, key, value, key_rows, value_rows); !r.ok()) return r;
     PleKernelArgs ka{conv,   key_rows,       value_rows,        plan.norm_key, plan.norm_query, plan.norm_conv,
                      args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
                      D,      K,              dilation,          hist_count};
     const unsigned lanes = static_cast<unsigned>((D + kThreads - 1) / kThreads);
-    ple_gate_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(ka);
+    ple_gate_kernel<<<dim3(static_cast<unsigned>(HC), static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
     ple_conv_kernel<<<dim3(lanes, static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
     ple_history_kernel<<<lanes, kThreads, 0, stream>>>(ka);
     return launch_check("ple_block");

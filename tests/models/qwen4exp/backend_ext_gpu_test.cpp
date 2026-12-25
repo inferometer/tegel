@@ -437,9 +437,10 @@ void test_gdn() {
     free_all();
 }
 
-void test_ple() {
+/// `f`: the format of the key and value matrices.  Single rows have to give the bits of the batch.
+void test_ple(QuantFormat f) {
     const int rows = 10, hc = 4, N = 512, D = hc * N, K = 4, dil = 3, H = (K - 1) * dil;
-    const auto key = mat(QuantFormat::Q8_0, D, N), val = mat(QuantFormat::Q8_0, N, N), conv = mat(QuantFormat::F32, D, K, 0.3f);
+    const auto key = mat(f, D, N), val = mat(f, N, N), conv = mat(QuantFormat::F32, D, K, 0.3f);
     const std::vector<float> nk = randn(D), nq = randn(D), nc = randn(D), emb = randn(static_cast<size_t>(rows * N)),
                              R = randn(static_cast<size_t>(rows * D)), h0 = randn(static_cast<size_t>(D * H), 0.1f);
     std::vector<float> hR = R, hh = h0;
@@ -1562,7 +1563,7 @@ int main(int argc, char** argv) {
     test_hc();
     test_hc_as_bf16();
     test_gdn();
-    test_ple();
+    for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::IQ4_NL, QuantFormat::BF16}) test_ple(f);
     test_shared();
     test_routed_experts();
     test_qsa_attention(16, 4, 128, 5, false);
