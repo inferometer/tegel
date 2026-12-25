@@ -64,9 +64,11 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
     }
 }
 
+constexpr QuantFormat kAnyFormat = QuantFormat::Unknown;
+
 /// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
-/// rows they join.
-template <int V, bool Ahead, bool Rare>
+/// rows they join.  Only: the products' format where the kernel knows it, for one token.
+template <int V, bool Ahead, bool Rare, QuantFormat Only = kAnyFormat>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
     if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
@@ -83,7 +85,7 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
 #pragma unroll
     for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k] * static_cast<int64_t>(p.x_stride);
     float s[V];
-    if (!Rare && lanes) {
+    if (!Rare && Only == kAnyFormat && lanes) {
         const int r = block * kLaneRows + (tid >> 5);
         product_dot_lanes(p, x, r < p.rows ? r : 0, s);
         if (r >= p.rows || (tid & 31) != 0) return;
@@ -95,7 +97,11 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     int r = i;
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
-    if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
+    if constexpr (Only != kAnyFormat) {
+        // With few registers in use the compiler puts dot_spans' loads of the activations just before their use, each to be waited for.
+        const uint8_t* const w[1] = {static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes};
+        row::dot_tile<Only, 1, V, false>(w, x, p.cols, reinterpret_cast<float (&)[1][V]>(s));
+    } else if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
     else product_dot<Ahead>(p, x, live ? r : 0, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;

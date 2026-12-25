@@ -7,6 +7,7 @@
 //   start:   hold(bytes)   creates floor pages (one allocation granule each) that stay this process's
 //   grow:    take()        a free page of the floor, else a new one created now (above the floor, as without a reservoir)
 //   shrink:  give(page)    back to the floor until it is whole again, released to the driver above it
+//   lend:    join(page), part()   pages move between the floor and another owner, an expert cache's tail
 //
 // A model whose sessions back cells while it loads, before the room a floor may take is known, opens the reservoir first
 // (open): pages taken meanwhile are created on demand, and hold then creates only what the floor lacks beyond them.
@@ -117,6 +118,21 @@ public:
         }
         src_.release(h);
         --owned_;
+    }
+    /// Another owner's page, unmapped everywhere, joins the floor.
+    void join(unsigned long long h) {
+        const std::lock_guard<std::mutex> lk(mu_);
+        free_.push_back(h);
+        ++owned_, ++floor_;
+    }
+    /// A free page leaves the floor for another owner. 0 when none is free.
+    unsigned long long part() {
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (free_.empty()) return 0;
+        const unsigned long long h = free_.back();
+        free_.pop_back();
+        --owned_, --floor_;
+        return h;
     }
     /// The free pages of the floor: what take() hands out without creating.
     uint64_t free_pages() const {

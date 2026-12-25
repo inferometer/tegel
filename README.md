@@ -23,8 +23,9 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 
 | Card | Model | Prompt tokens | Reading | Writing | Commit |
 |---|---|---|---|---|---|
-| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 782 | 43.3 | b6c7248a1 |
-| the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
+| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 825 | 48.2 | 5d60ae043 |
+| the same | the same | 15,999 | 791 | 46.7 | 5d60ae043 |
+| the same, `--max-context 131072` | the same | 2,047 | 771 | 48.0 | 5d60ae043 |
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
 | the same | the same | 1,911 | 982 | 55.4 | 9e15374ac |
@@ -50,7 +51,7 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 497 | 33.2 | b99933a3a |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 39.4 | b99933a3a |
 
-K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
+K/V in FP16. Qwen4: context 17,000 where the row names no other, the pack made by the steps below; the GTX 1080 wrote 256 tokens; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
 Tesla P100 in one with 7.7, the RTX 2080 Ti in one with 34.5; the latter wrote a whole answer of 460 tokens and 600 tokens of a longer one. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM. Its prompts are the first after a start,
 which also loads code onto the cards, and single reads came out 17 to 24 % slower than the others: the RTX 3070 read at 441 and at
 553 tok/s.
