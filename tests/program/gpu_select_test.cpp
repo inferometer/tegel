@@ -279,14 +279,17 @@ int main() {
                   "gpu-mode tensor: GPU 1 (RTX 2070 SUPER) is sm_75 (turing); tensor needs cards of the same backend family as "
                   "GPU 0 (RTX 3070) (sm_86, ampere); mixed-arch tensor is not supported");
         CHECK_STR(cards(pick("1", v)), "1");
-        CHECK_STR(pick("", v).warning, "GPU 1 (RTX 2070 SUPER), GPU 2 (A100-PCIE-40GB) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+        CHECK_STR(pick("", v).warning, "GPU 1 (RTX 2070 SUPER), GPU 2 (A100-PCIE-40GB) unused; to use more cards set gpu (0,1) and gpu-mode");
         CHECK_STR(pick("3", v).error, "gpu 3: GPU 3 (RTX 4090) is sm_89; " + why(8, 9));
         CHECK_STR(pick("4,0", v, "peer").error, "gpu 4,0: GPU 4 (RTX 5090) is sm_120; " + why(12, 0));
         // Pascal: its own build
         const std::vector<GpuCard> pascal = {card(0, "GTX 1080", 6, 1, 320, 8)};
         const GpuChoice c = pick("", pascal);
-        if (basalt::core::cuda_cc_is_ours(6, 1)) CHECK_STR(cards(c), "0");
-        else CHECK_STR(c.error, "gpu 0: GPU 0 (GTX 1080) is sm_61; " + why(6, 1));
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
+        CHECK_STR(cards(c), "0");
+#else
+        CHECK_STR(c.error, "gpu 0: GPU 0 (GTX 1080) is sm_61; " + why(6, 1));
+#endif
     }
 #else
     // Four mixed cards, one of them not Blackwell: all takes them all and refuses the one that cannot run.
@@ -309,7 +312,7 @@ int main() {
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(c.warning, "GPU 1 (RTX 3090), GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
 #else
-        CHECK_STR(c.warning, "GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+        CHECK_STR(c.warning, "GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,2) and gpu-mode");
 #endif
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
