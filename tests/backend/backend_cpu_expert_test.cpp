@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -829,6 +830,21 @@ void test_slot_outputs() {
         }
     check(sum_ok, "weighted slot outputs add up to out");
     check(kept, "a skipped slot is not written");
+
+    // what the caller does beside the workers runs once, also where no slot is left to compute, and changes no output
+    const int32_t none[] = {-1, -1, -1, -1, -1, -1};
+    for (const int threads : {1, 4})
+        for (const int32_t* const which : {ids, none}) {
+            int runs = 0;
+            const std::function<void()> beside = [&runs] { ++runs; };
+            std::vector<float> got(slots.size(), 7.0f);
+            a.n_threads = threads;
+            a.ids = which;
+            a.slot_out = got.data();
+            a.beside = &beside;
+            check(common::run_cpu_expert(a, "test").ok() && runs == 1, "the caller's part runs once");
+            check(got == (which == ids ? slots : std::vector<float>(slots.size(), 7.0f)), "the caller's part changes no output");
+        }
 }
 
 }  // namespace
