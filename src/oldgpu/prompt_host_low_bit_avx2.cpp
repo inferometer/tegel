@@ -62,6 +62,23 @@ inline __m256i sevens(__m256i v) {
     return _mm256_or_si256(_mm256_or_si256(at(0, 0x7F), at(1, 0x7F00)), _mm256_or_si256(at(2, 0x7F0000), at(3, 0x7F000000)));
 }
 
+/// The numbers of four entries of each row, for the look-ups. `low`: their low eight bits, four bytes a row. Byte `k` of a row's
+/// word in `upper` has the bits above: times places[l] those of entry l lie from bit 8 on, where `mask` keeps them.
+struct Numbers {
+    alignas(32) uint16_t at[kLanes][4];
+    Numbers(__m256i low, __m256i upper, int k, __m128i places, int mask) {
+        const __m256i byte = _mm256_set1_epi8(static_cast<char>(k)), none = _mm256_setzero_si256();
+        const auto wide = [&](__m256i lows, __m128i of) {   // two rows of each half
+            const __m256i high = _mm256_mullo_epi16(_mm256_shuffle_epi8(upper, _mm256_add_epi8(_mm256_broadcastsi128_si256(of), byte)), _mm256_broadcastsi128_si256(places));
+            return _mm256_or_si256(lows, _mm256_and_si256(high, _mm256_set1_epi16(static_cast<short>(mask))));
+        };
+        const __m256i a = wide(_mm256_unpacklo_epi8(low, none), _mm_set_epi32(static_cast<int>(0x80048004u), static_cast<int>(0x80048004u), static_cast<int>(0x80008000u), static_cast<int>(0x80008000u)));
+        const __m256i b = wide(_mm256_unpackhi_epi8(low, none), _mm_set_epi32(static_cast<int>(0x800C800Cu), static_cast<int>(0x800C800Cu), static_cast<int>(0x80088008u), static_cast<int>(0x80088008u)));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(at[0]), _mm256_permute2x128_si256(a, b, 0x20));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(at[4]), _mm256_permute2x128_si256(a, b, 0x31));
+    }
+};
+
 /// The step's values, raised, from their sizes and 32 sign bits a row.
 template <int Raise>
 inline void sign_and_raise(__m256i signs, Step value) {
@@ -111,7 +128,8 @@ struct Iq2S {
     static constexpr int kRaise = 43, kMost = 86;
     static void step(Rows p, int s, __m256 d, Step value, __m256 (&scale)[2]) {
         const int64_t at = 2 + 4 * s;
-        for (int l = 0; l < 4; ++l) set_eights([&](int r) { return &iq2s_grid[p[r][at + l] | (((p[r][66 + s] >> (2 * l)) & 3) << 8)]; }, value[2 * l], value[2 * l + 1]);
+        const Numbers n(words(p, at), words(p, 66 + s / 4 * 4), s % 4, _mm_setr_epi16(256, 64, 16, 4, 256, 64, 16, 4), 0x300);
+        for (int l = 0; l < 4; ++l) set_eights([&](int r) { return &iq2s_grid[n.at[r][l]]; }, value[2 * l], value[2 * l + 1]);
         sign_and_raise<kRaise>(words(p, at + 32), value);
         Iq2Xs::halves(p, 74 + s, d, scale);
     }
@@ -128,7 +146,10 @@ struct Iq3Xxs {
 struct Iq3S {
     static constexpr int kRaise = 15, kMost = 30;
     static void step(Rows p, int s, __m256 d, Step value, __m256 (&scale)[2]) {
-        for (int j = 0; j < kFours; ++j) value[j] = set_fours([&](int r) { return &iq3s_grid[p[r][2 + 8 * s + j] | (((p[r][66 + s] >> j) & 1) << 8)]; });
+        const __m256i upper = words(p, 66 + s / 4 * 4);
+        const Numbers n[2] = {{words(p, 2 + 8 * s), upper, s % 4, _mm_setr_epi16(256, 128, 64, 32, 256, 128, 64, 32), 0x100},
+                              {words(p, 6 + 8 * s), upper, s % 4, _mm_setr_epi16(16, 8, 4, 2, 16, 8, 4, 2), 0x100}};
+        for (int j = 0; j < kFours; ++j) value[j] = set_fours([&](int r) { return &iq3s_grid[n[j / 4].at[r][j % 4]]; });
         sign_and_raise<kRaise>(words(p, 74 + 4 * s), value);
         scale[0] = odd_scale(d, _mm256_and_si256(_mm256_srli_epi32(words(p, 106), 4 * s), _mm256_set1_epi32(15)), 1.0f);
     }
