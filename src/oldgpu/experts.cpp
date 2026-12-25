@@ -319,7 +319,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
 std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at) {
     std::vector<ExpertCard::Stay> v;
     for (size_t i = 0; i < g.size(); ++i) {
-        const int32_t slot = heat_.take(layer, g[i].expert, layer, side.helper() ? 1 : 0);
+        const int32_t slot = heat_.take(layer, g[i].expert, {layer}, side.helper() ? core::ExpertHeat::Card::Second : core::ExpertHeat::Card::First);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, g[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
         ExpertCard::Stay e{at[i], slot - side.first, nullptr};

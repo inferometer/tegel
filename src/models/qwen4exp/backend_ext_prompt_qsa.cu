@@ -574,8 +574,8 @@ __global__ void __launch_bounds__(256) qsa_union_fp32_kernel(Args a) {
 
 }  // namespace
 
-bool prompt_qsa_ready(const QsaShape& s, int64_t rows) {
-    return rows > kFewRows && s.head_dim == kDim && s.n_head % s.n_head_kv == 0;
+bool prompt_qsa_covers(const QsaShape& s) {
+    return s.head_dim == kDim && s.n_head % s.n_head_kv == 0;
 }
 
 uint64_t prompt_qsa_scratch_bytes(int64_t rows, int64_t cap) {

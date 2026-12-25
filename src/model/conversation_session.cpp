@@ -21,9 +21,10 @@ public:
     Result prefill_chunk(const PrefillRequest& r) override {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        c_.reading(r.n_tokens);
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
-            const int n = std::min(c_.feed_rows(), r.n_tokens - at);
+            const int n = c_.next_rows(r.n_tokens - at);
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
             if (r.row_logits && at + n > r.logits_from && !c_.settle()) return {Status::Error, c_.error()};
             for (int row = std::max(0, r.logits_from - at); r.row_logits && row < n; ++row) {

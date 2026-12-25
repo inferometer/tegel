@@ -6,6 +6,7 @@
 
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
+#include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include <cuda_runtime.h>
@@ -776,7 +777,7 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
         if (Result r = launch_check("qsa attention append int8"); !r.ok()) return r;
     }
 
-    if (prompt && prompt_qsa_ready(plan.shape, rows)) return prompt_qsa(plan, args);
+    if (prompt && prompt_arithmetic() && prompt_qsa_covers(plan.shape)) return prompt_qsa(plan, args);
     const int64_t tiles = (args.cap + kQsaAttnTile - 1) / kQsaAttnTile;
     QsaAttnKernelArgs ka{args.q,
                          args.q_full,
