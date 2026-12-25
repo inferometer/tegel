@@ -108,8 +108,8 @@ decoder.
 | IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast | yes |
 | Q5_K | fast | fast | fast | yes |
 | Q6_K, Q8_0 | fast | fast | fast | dense only |
-| Q3_K | fast | fast | refused | yes, in answers up to 64 tokens |
-| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, in answers up to 64 tokens |
+| Q3_K | fast | fast | refused | yes, one question of 36 tokens |
+| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, one question of 36 tokens |
 | Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
