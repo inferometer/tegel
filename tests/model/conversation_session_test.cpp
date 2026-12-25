@@ -35,9 +35,13 @@ public:
     int rows = 3, apart = 1;
     void reading(int64_t tokens) override { left_ = tokens; }
     int64_t unread() const { return left_; }
+    void coming(std::span<const int32_t> tokens) override { coming_ = tokens; }
+    std::span<const int32_t> coming_;
+    bool fed_as_told = true;
     bool feed(const int32_t* t, int n, bool prompt) override {
         fed_.assign(t, t + n);
         if (prompt) left_ -= n;
+        if (prompt) fed_as_told &= t >= coming_.data() && t + n <= coming_.data() + coming_.size();
         pos_ += n;
         settled_ = !prompt;
         return true;
@@ -530,12 +534,18 @@ int main() {
         for (size_t i = 0; i < rows.size(); ++i) order &= rows[i] == from + (int) i;
         check(order, "the rows from logits_from on, once each and in order");
         check(c.unread() == 0, "the conversation hears how much is read together");
+        check(c.fed_as_told && c.coming_.empty(), "and which tokens, until the read ends");
     }
     PrefillRequest r;
     r.tokens = tokens.data();
     r.n_tokens = (int) tokens.size();
     r.row_logits = [](int row, std::vector<float>&&) { return row < 4; };
-    check(!s->prefill_chunk(r).ok(), "a refused row ends the read with an error");
+    check(!s->prefill_chunk(r).ok() && c.coming_.empty(), "a refused row ends the read with an error");
+    int fed = 0;
+    r.row_logits = nullptr;
+    r.progress = [&](int n) { fed = n; };
+    r.stop = [&] { return fed > 0; };
+    check(s->prefill_chunk(r).ok() && fed == 3 && c.coming_.empty(), "a read that is stopped has no tokens to come");
     windows();
     parking();
     checkpoints();

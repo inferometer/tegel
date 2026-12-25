@@ -24,6 +24,7 @@ public:
 
     Result prefill_chunk(const PrefillRequest& r) override {
         const Result read = read_chunk(r);
+        c_.coming({});
         aside_at_ = -1;   // whichever way the read ended, its copy is not a checkpoint of the next one
         return read;
     }
@@ -40,6 +41,7 @@ public:
         static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
         auto keep = r.keep.begin();
         c_.reading(r.n_tokens);
+        c_.coming({r.tokens, static_cast<size_t>(r.n_tokens)});
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
             const int n = c_.next_rows(r.n_tokens - at);
@@ -65,6 +67,7 @@ public:
             at += n;
             if (r.progress) r.progress(at);
         }
+        c_.coming({});
         if (!c_.settle()) return {Status::Error, c_.error()};
         return hand_aside() ? Result{} : Result{Status::Error, kNotTaken};
     }
