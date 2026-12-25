@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -48,6 +49,7 @@ uint16_t f16(float x) { __half h = __float2half(x); uint16_t b; std::memcpy(&b, 
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 9, "the tensor-core decode attention")) return 77;
     namespace q4 = basalt::models::qwen4exp;
     q4::active_shape_index_ref() = q4::kA3bShape;
     k::QsaShapes s;
