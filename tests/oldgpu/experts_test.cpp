@@ -280,9 +280,9 @@ void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     Traffic traffic;
     b.traffic = &traffic;
     traffic.to_host();
-    bool ok = b.forward(48, true, [](int j) { return 8 + j; });
+    bool ok = b.forward(48, true, false, [](int j) { return 8 + j; });
     const bool late = b.late && b.again > 0;
-    ok &= b.forward(48, true, [](int j) { return j; });   // back from RAM
+    ok &= b.forward(48, true, false, [](int j) { return j; });   // back from RAM
     check(late && ok, std::string("a layer runs again while its places are written") + (late ? " " : ": they were not late ") + b.err);
 }
 
