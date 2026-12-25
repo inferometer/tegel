@@ -92,7 +92,7 @@ void test_gdp_commit() {
     for (float* p : {conv, ab, initial, ref, got}) cudaFree(p);
 }
 
-void test_gdp(bool fp8) {
+void test_gdp(bool fp8, bool decode) {
     GdpShape s;
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
     const int64_t ld = C + 64;
@@ -273,10 +273,10 @@ void test_gdp(bool fp8) {
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, GdpCodes::Q8_1, nullptr);
     cudaStream_t qs;
     cudaStreamCreate(&qs);
-    basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
+    if (decode) basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
     cudaStreamSynchronize(qs);
     cudaStreamDestroy(qs);
-    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    expect(!decode || host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
     if (fp8) {
     namespace mx = basalt::prefill::mxfp8;
     const int width = H * kGdpV;
@@ -809,18 +809,19 @@ int main(int argc, char** argv) {
     // the FP8 products, the FP8 and int8 rows of the sparse attention and the prompt scan; the counterparts of a build for older
     // cards are in oldgpu/kernels_parity.cpp
     const bool fp8 = !basalt::test::card_below(12, 0, "the FP8 part of this test");
+    const bool decode = !basalt::test::card_below(8, 0, "the comparison with the shared decode kernels");
     try {
-        test_residual(expect, fp8);
+        test_residual(expect, fp8, decode);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
-        expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
-        test_gdp(fp8);
+        expect(test_moe_ring(decode), "moe_ring host visibility, masks and abort");
+        test_gdp(fp8, decode);
         if (fp8) expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
         if (fp8) test_sdsa(KvFmt::Fp8);
         if (fp8) test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
-        test_head_screen();
+        if (decode) test_head_screen();
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();
 #if !defined(BASALT_TEGEL_OLDGPU)
