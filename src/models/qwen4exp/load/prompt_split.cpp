@@ -43,15 +43,15 @@ int split_plan(Context& context) {
             if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, st->dev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, st->dev) == cudaSuccess &&
                 !basalt::core::cuda_cc_is_ours(ccx, ccy)) {
-                // INFERRUM-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
-#if defined(BASALT_INFERRUM_OLDGPU)
+                // TEGEL-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
+#if defined(BASALT_TEGEL_OLDGPU)
                 off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
                            "; " + basalt::core::cuda_cc_unsupported_reason(ccx, ccy);
 #else
                 off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
                            ", and the prompt path runs on " + basalt::core::cuda_cc_name() + " only";
 #endif
-                // INFERRUM-END
+                // TEGEL-END
                 off = off_arch.c_str();
                 break;
             }

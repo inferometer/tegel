@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# container.sh - host-side helper for the Inferrum dev container (image build + docker run + exec).
+# container.sh - host-side helper for the Tegel dev container (image build + docker run + exec).
 #
 # Canonical image/container names:
-#   image:     inferrum-devcontainer:ubuntu-24.04
-#   container: inferrum-devcontainer
-#   workspace: /workspaces/inferrum (the repo checkout mounted from the host)
+#   image:     tegel-devcontainer:ubuntu-24.04
+#   container: tegel-devcontainer
+#   workspace: /workspaces/tegel (the repo checkout mounted from the host)
 #   CUDA:      /opt/cuda-12.9 and /opt/cuda-13.0 (read-only host bind mounts)
 #
 # Usage:
@@ -16,13 +16,13 @@
 #   tools/oldgpu/container.sh status
 #   tools/oldgpu/container.sh down
 #
-# Environment overrides: INFERRUM_DEV_IMAGE, INFERRUM_DEV_CONTAINER, CUDA_12_9_ROOT, CUDA_13_0_ROOT.
+# Environment overrides: TEGEL_DEV_IMAGE, TEGEL_DEV_CONTAINER, CUDA_12_9_ROOT, CUDA_13_0_ROOT.
 # This helper only manages the container named above; it never touches other containers.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-image="${INFERRUM_DEV_IMAGE:-inferrum-devcontainer:ubuntu-24.04}"
-name="${INFERRUM_DEV_CONTAINER:-inferrum-devcontainer}"
+image="${TEGEL_DEV_IMAGE:-tegel-devcontainer:ubuntu-24.04}"
+name="${TEGEL_DEV_CONTAINER:-tegel-devcontainer}"
 cuda12="${CUDA_12_9_ROOT:-/home/shogo/opt/cuda-12.9}"
 cuda13="${CUDA_13_0_ROOT:-/home/shogo/opt/cuda-13.0}"
 
@@ -44,26 +44,26 @@ up() {
     [ -d "$cuda13" ] || { echo "container.sh: CUDA 13.0 toolkit not found at $cuda13" >&2; exit 1; }
     docker run -d \
       --name "$name" \
-      --hostname inferrum-devcontainer \
+      --hostname tegel-devcontainer \
       --user vscode \
-      -v "$repo_root:/workspaces/inferrum" \
+      -v "$repo_root:/workspaces/tegel" \
       -v "$cuda12:/opt/cuda-12.9:ro" \
       -v "$cuda13:/opt/cuda-13.0:ro" \
-      -w /workspaces/inferrum \
+      -w /workspaces/tegel \
       "$image" sleep infinity >/dev/null
   else
-    mounted="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspaces/inferrum"}}{{.Source}}{{end}}{{end}}' "$name")"
+    mounted="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspaces/tegel"}}{{.Source}}{{end}}{{end}}' "$name")"
     if [ "$mounted" != "$repo_root" ]; then
-      echo "container.sh: existing container $name mounts $mounted at /workspaces/inferrum, not $repo_root;" >&2
-      echo "run '$0 down' first, or set INFERRUM_DEV_CONTAINER=inferrum-devcontainer-<name> for parallel worktrees" >&2
+      echo "container.sh: existing container $name mounts $mounted at /workspaces/tegel, not $repo_root;" >&2
+      echo "run '$0 down' first, or set TEGEL_DEV_CONTAINER=tegel-devcontainer-<name> for parallel worktrees" >&2
       exit 1
     fi
     if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != "true" ]; then
       docker start "$name" >/dev/null
     fi
   fi
-  if ! docker exec -u vscode "$name" test -x /opt/inferrum/toolkits/cuda-12.9-clean/bin/nvcc; then
-    docker exec -u vscode -w /workspaces/inferrum "$name" \
+  if ! docker exec -u vscode "$name" test -x /opt/tegel/toolkits/cuda-12.9-clean/bin/nvcc; then
+    docker exec -u vscode -w /workspaces/tegel "$name" \
       bash -lc 'bash tools/oldgpu/setup-cuda-overlays.sh'
   fi
 }
@@ -80,18 +80,18 @@ case "${1:-help}" in
     shift
     [ "$#" -gt 0 ] || { echo "container.sh: exec needs a command" >&2; exit 2; }
     up
-    docker exec -u vscode -w /workspaces/inferrum "$name" "$@"
+    docker exec -u vscode -w /workspaces/tegel "$name" "$@"
     ;;
   build)
     shift
     [ "$#" -ge 1 ] || { echo "usage: $0 build <legacy|modern> [build-dir]" >&2; exit 2; }
     up
-    docker exec -u vscode -w /workspaces/inferrum "$name" \
+    docker exec -u vscode -w /workspaces/tegel "$name" \
       bash tools/oldgpu/build-profile.sh "$@"
     ;;
   verify)
     up
-    docker exec -u vscode -w /workspaces/inferrum "$name" \
+    docker exec -u vscode -w /workspaces/tegel "$name" \
       bash tools/oldgpu/verify-in-container.sh
     ;;
   status)

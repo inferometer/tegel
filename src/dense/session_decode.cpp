@@ -1,18 +1,18 @@
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
 #include "session_internal.hpp"
-// INFERRUM-BEGIN: backend sample/state dispatch helpers (T5)
+// TEGEL-BEGIN: backend sample/state dispatch helpers (T5)
 #include "backend_run.hpp"
-// INFERRUM-END
+// TEGEL-END
 
 namespace basalt::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
-    // INFERRUM-BEGIN: the migrated mixer advances GDN state in place; accept single-row, non-tree windows only (T5)
+    // TEGEL-BEGIN: the migrated mixer advances GDN state in place; accept single-row, non-tree windows only (T5)
     if (m_.backend_active() && r.n_tokens != 1)
         return fail(m_.o.arch + ": backend stage-op path supports single-row decode windows (no drafting/verify)");
-    // INFERRUM-END
+    // TEGEL-END
     if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
@@ -182,7 +182,7 @@ int Session::round_rows(int slots) const {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     if (m_.backend_active()) {
         err = m_.o.arch + ": backend stage-op path disables batched multi-session windows";
         return false;
@@ -261,7 +261,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     if (m_.backend_active()) {
         err = m_.o.arch + ": backend stage-op path disables batched multi-session windows";
         return false;
@@ -379,7 +379,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 
 Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     if (m_.backend_active())
         return fail(m_.o.arch + ": backend stage-op path does not implement masked redraw/resample_row yet "
                                "(the upstream sampler kernel has no old-GPU profile cubins)");
@@ -394,7 +394,7 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (n <= 0 || row0 < 0 || row0 + n > kWindow) return fail("row_logprobs: rows out of range");
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     if (m_.backend_active())
         return fail(m_.o.arch + ": backend stage-op path does not implement row_logprobs yet "
                                "(the upstream row_logprobs kernel has no old-GPU profile cubins)");
@@ -544,7 +544,7 @@ Result Session::settle(int64_t pos, bool defer) {
 
 // The first n of the last window's T rows into the recurrent state, on the side streams (join_commit joins them).
 Result Session::commit_rows(int n, int T) {
-    // INFERRUM-BEGIN: backend mixer advances the GDN state in place; single-row non-draft windows need no replay (T5)
+    // TEGEL-BEGIN: backend mixer advances the GDN state in place; single-row non-draft windows need no replay (T5)
     if (m_.backend_active()) {
         if (T != 1 || n > 1)
             return fail(m_.o.arch + ": backend GDN state is advanced in place; multi-row windows/commit are unsupported");
@@ -553,7 +553,7 @@ Result Session::commit_rows(int n, int T) {
         st_.gdn_alt = nullptr;
         return {};
     }
-    // INFERRUM-END
+    // TEGEL-END
     // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
     const bool keep_row = T == 1 && n == 1;
     const auto take_row = [&](SessionState& s) {
@@ -659,7 +659,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
 }
 
 Result Session::draw(int T, cudaStream_t stream) {
-    // INFERRUM-BEGIN: backend SampleOps for the supported sampler subset; upstream sampler otherwise (T5)
+    // TEGEL-BEGIN: backend SampleOps for the supported sampler subset; upstream sampler otherwise (T5)
     if (m_.backend_active() && m_.backend != nullptr) {
         std::string why;
         if (backend_detail::sample_params_supported(sampling_, &why)) {
@@ -710,8 +710,8 @@ Result Session::draw(int T, cudaStream_t stream) {
         }
         // Unsupported sampler parameters/features: keep the shared upstream sampler (documented fallback).
     }
-    // INFERRUM-END
-#if defined(BASALT_INFERRUM_OLDGPU)
+    // TEGEL-END
+#if defined(BASALT_TEGEL_OLDGPU)
     if (m_.backend_active()) {
         std::string why;
         if (!backend_detail::sample_params_supported(sampling_, &why) || why.empty())

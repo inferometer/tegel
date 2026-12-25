@@ -1,4 +1,4 @@
-// tests/backend/gpu_parity_stages.cpp - MoE, attention and Mamba-2 GPU parity cases for inferrum_gpu_parity_test.
+// tests/backend/gpu_parity_stages.cpp - MoE, attention and Mamba-2 GPU parity cases for tegel_gpu_parity_test.
 #include "gpu_parity_common.hpp"
 #include "arch/mamba_test_common.hpp"
 

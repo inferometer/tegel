@@ -40,7 +40,7 @@ std::string backend_gaps_message(const Geometry& g) {
         s += "; " + std::to_string(g.n_expert) + " experts top-" + std::to_string(g.n_used) + " + " +
              std::to_string(g.n_shared) + " shared, scale " + std::to_string(g.expert_scale);
     s += "), but this build cannot run the old-GPU stage path here. Remaining backend/model gaps: ";
-    s += "(1) an old-GPU backend profile (INFERRUM_PROFILE=legacy or modern) with CUDA; ";
+    s += "(1) an old-GPU backend profile (TEGEL_PROFILE=legacy or modern) with CUDA; ";
     s += "(2) ungated ReLU^2 routed/shared expert kernels and an ExpertTier/CPU bridge; ";
     s += "(3) Mamba-2 mixer kernels behind MixerKind::Mamba (FP32 state, conv history, grouped gated RMSNorm, no dt "
          "clamp); ";
@@ -291,7 +291,7 @@ model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan&
     context_ = req.max_context > 0 ? req.max_context : std::min<int64_t>(g.context_length > 0 ? g.context_length : 8192, 8192);
     if (context_ < 2) return {model::Status::Error, "nemotronh: context too small"};
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
     return {model::Status::NotImplemented, backend_gaps_message(g)};
 #else
     int dev_index = 0;
@@ -455,7 +455,7 @@ model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan&
 
 model::Result NemotronModel::attach(const model::LoadRequest& req,
                                     std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
     (void) req;
     (void) sessions;
     return {model::Status::NotImplemented, backend_gaps_message(pack_.geo)};

@@ -235,8 +235,8 @@ void attention_decode_int8_test_set_slices(int slices) {
 
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
     if (rows <= 0) return;
-#if defined(BASALT_INFERRUM_OLDGPU)
-    // INFERRUM-BEGIN: old-GPU profiles have no thread-block clusters; use the split decode attention
+#if defined(BASALT_TEGEL_OLDGPU)
+    // TEGEL-BEGIN: old-GPU profiles have no thread-block clusters; use the split decode attention
     (void) max_keys;
     decode_prepare(pa, rows, stream);
     attention_decode(a, rows, max_keys, scratch, nullptr, stream);

@@ -15,7 +15,7 @@
 //   * include/basalt/models/qwen4exp/kernels/{ngram,rope}.hpp (host n-gram hash + float64 rope table).
 #include "basalt/models/qwen4exp/oldgpu_runtime.hpp"
 
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
@@ -343,6 +343,7 @@ public:
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
+    model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
 private:
@@ -466,6 +467,7 @@ private:
     core::RamAllocation experts_ram_;
     core::RamPin experts_pin_;
     uint64_t experts_ram_from_ = 0;   // the section offset experts_ram_ starts at
+    uint64_t experts_on_card_ = 0;    // bytes of the experts the tier was filled with
     bool hold_experts();
     void drop_experts();
     /// The zeros an expert needs after it on a card, and its place there with them.
@@ -2185,6 +2187,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         const uint64_t bytes = expert_place(l);
         if (used + bytes > budget) break;
         used += bytes;
+        experts_on_card_ += expert_layers_[static_cast<size_t>(l)].blob_bytes;
         slot_bytes.push_back(static_cast<int64_t>(bytes));
     }
     const size_t slots = slot_bytes.size();
@@ -3220,7 +3223,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
         if (c.batch == 0 || (ci + 1 < calls.size() && calls[ci + 1].batch == c.batch)) continue;
         // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
-            const int32_t slot = heat_.take(li, t.experts[k], li, t.experts.back());
+            const int32_t slot = heat_.take(li, t.experts[k], {li, t.experts.back()});
             if (slot != core::ExpertHeat::kNone &&
                 !copy_dev_to_dev_async(tier_.device_slot(slot), stream_place(part, static_cast<size_t>(t.places[k])),
                                        blob_bytes + expert_tail(li), "expert admission"))
@@ -3961,6 +3964,21 @@ std::vector<model::ModelSession::CardKv> OldGpuQwen4Runtime::card_kv() const {
     return all;
 }
 
+model::WeightPlaces OldGpuQwen4Runtime::weight_places() const {
+    model::WeightPlaces w;
+    w.experts_vram = experts_on_card_;
+    uint64_t experts = 0;
+    for (int64_t l = lo_; l < hi_; ++l) experts += static_cast<uint64_t>(gm_.n_expert) * expert_layers_[static_cast<size_t>(l)].blob_bytes;
+    (experts_ram_.data() != nullptr ? w.experts_ram : w.experts_file) = experts;
+    w.trunk_host = static_cast<uint64_t>(embed_rows_) * static_cast<uint64_t>(embed_row_bytes_);
+    if (next_ == nullptr) return w;
+    const model::WeightPlaces there = next_->weight_places();
+    w.experts_vram += there.experts_vram;
+    w.experts_ram += there.experts_ram;
+    w.experts_file += there.experts_file;
+    return w;
+}
+
 /// Opens the card's stream, checks the request and reads the pack's tables.
 bool OldGpuQwen4Runtime::start() {
     dev_index_ = device_.caps().device_index;
@@ -4228,7 +4246,7 @@ int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::Mode
 
 }  // namespace basalt::models::qwen4exp::oldgpu
 
-#else  // !BASALT_INFERRUM_OLDGPU
+#else  // !BASALT_TEGEL_OLDGPU
 
 #include "basalt/log.hpp"
 
@@ -4243,4 +4261,4 @@ int run_oldgpu_runtime(Options&, core::ModelFile&, const core::ModelGeometry&, i
 
 }  // namespace basalt::models::qwen4exp::oldgpu
 
-#endif  // BASALT_INFERRUM_OLDGPU
+#endif  // BASALT_TEGEL_OLDGPU

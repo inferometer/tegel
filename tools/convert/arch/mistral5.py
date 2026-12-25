@@ -24,6 +24,8 @@ llama.cpp's NemoChonk converter baked several release transformations into the G
     rows to MXFP4 only with `--compat-bf16`; without it the conversion refuses and names the tensor and type, never
     relabels bytes.
 
+Without `--compat-bf16` nothing rounds: a dense matrix whose sources are all Q8_0 keeps their bytes (type 8), its rows
+reordered and joined as above, for the engines that take Q8_0 there.
 Every GGUF type conversion that rounds (dense quantized -> MXFP8/BF16/F32, float -> MXFP8, non-MXFP4 experts) needs
 `--compat-bf16`, recorded in `meta.conversions`.  Exact copies/widenings (F32->F32, BF16->F32, F16->F32,
 BF16->BF16, or F32->BF16 when every low 16 bits are zero) need no flag.  Unsupported tensors, MTP/next-n blocks,

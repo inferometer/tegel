@@ -24,7 +24,7 @@ struct OpTable;
 struct StagePlan;
 
 /// Backend family tag. Kept backend-agnostic for D7: a future HIP/RDNA backend adds a value here and implements the
-/// same OpTable/stage contract without changing model, pack or server code. No HIP code is compiled in Inferrum now.
+/// same OpTable/stage contract without changing model, pack or server code. No HIP code is compiled in Tegel now.
 enum class BackendKind : uint8_t { Cuda = 0 };
 
 constexpr uint32_t kBackendApiVersion = 1;

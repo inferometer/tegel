@@ -1,18 +1,18 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
-// INFERRUM-BEGIN: qwen35 dense extension header (T5 follow-up; v2 convention-declared dense extension ABI)
+// TEGEL-BEGIN: qwen35 dense extension header (T5 follow-up; v2 convention-declared dense extension ABI)
 #include "basalt/models/qwen35/backend_ext.hpp"
-// INFERRUM-END
+// TEGEL-END
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
-// INFERRUM-BEGIN: backend device attachment for the dense stage-op path (T5)
+// TEGEL-BEGIN: backend device attachment for the dense stage-op path (T5)
 #include "basalt/backend/cuda/probe.hpp"
 #include "basalt/backend/device.hpp"
 #include "dense/backend_plan.hpp"
-// INFERRUM-END
+// TEGEL-END
 
 namespace basalt::models::qwen35 {
 
@@ -109,10 +109,10 @@ std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
 }
 
 // What a split keeps free on card `card`: a margin on every card, and the reserve beside it on the main card.
-// INFERRUM-BEGIN: 128 MiB plan margin (the split scratch already counts 512 MiB of unallocated headroom per card; 512 MiB
+// TEGEL-BEGIN: 128 MiB plan margin (the split scratch already counts 512 MiB of unallocated headroom per card; 512 MiB
 // here too kept a 14.1 GiB Q3_K_XL pack from fitting two 8 GiB cards) (T1/T2)
 uint64_t split_keep(size_t card, int reserve_mib) { return ((card == 0 ? (uint64_t) std::max(reserve_mib, 0) : 0) + 128) << 20; }
-// INFERRUM-END
+// TEGEL-END
 
 // What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: its free memory
 // (`free`, per card), less the reserve on the main card and a margin on every card.
@@ -150,9 +150,9 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
-    // INFERRUM-BEGIN: backend devices are closed after the model (plans/ops pointers) is gone (T5)
+    // TEGEL-BEGIN: backend devices are closed after the model (plans/ops pointers) is gone (T5)
     owned_backends_.clear();
-    // INFERRUM-END
+    // TEGEL-END
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
         cudaFree(b.base);
@@ -231,9 +231,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     moe_ = is_moe(gg);
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
-    // INFERRUM-BEGIN: layer-split runs read smaller prompt chunks so both cards' prompt scratch fits 8 GiB (T2)
+    // TEGEL-BEGIN: layer-split runs read smaller prompt chunks so both cards' prompt scratch fits 8 GiB (T2)
     if (req.gpus.mode == program::GpuMode::Split) o.prompt_chunk = dense::kSplitChunk;
-    // INFERRUM-END
+    // TEGEL-END
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
@@ -249,10 +249,10 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     plan_file_ = plan_.file(path);
-    // INFERRUM-BEGIN: attach/open the backend device for the dense stage-op path (T5).  Upstream profile (=!oldgpu)
+    // TEGEL-BEGIN: attach/open the backend device for the dense stage-op path (T5).  Upstream profile (=!oldgpu)
     // never opens one; the migrated path is single-card only until mixed-device splits are verified.  The dense
     // builder applies the compatibility checks and falls back to the upstream dense kernels (or errors in force mode).
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     {
         const auto mode = dense::backend_detail::backend_mode_from_env();
         if (mode != dense::backend_detail::BackendMode::Off) {
@@ -273,7 +273,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             }
             if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Split) {
                 if (mode == dense::backend_detail::BackendMode::Force) {
-                    err = "qwen35: INFERRUM_DENSE_BACKEND=force supports one card or gpu-mode split; "
+                    err = "qwen35: TEGEL_DENSE_BACKEND=force supports one card or gpu-mode split; "
                           "multi-card peer/tensor dense runs are not migrated yet";
                     return false;
                 }
@@ -306,7 +306,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                 if (!all_ok) {
                     o.backend_devices.clear();
                     if (mode == dense::backend_detail::BackendMode::Force) {
-                        err = "qwen35: INFERRUM_DENSE_BACKEND=force: " + why;
+                        err = "qwen35: TEGEL_DENSE_BACKEND=force: " + why;
                         return false;
                     }
                     basalt::log::info("basalt qwen35", "backend stage-op path unavailable (%s); using the upstream dense kernels", why.c_str());
@@ -315,7 +315,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         }
     }
 #endif
-    // INFERRUM-END
+    // TEGEL-END
     if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
@@ -479,10 +479,10 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                       (req.gpus.cards.size() < 2 ? 0
                        : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash, o.backend_devices.empty() ? 2 : 4, pchunk)
                                                  : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
-    // INFERRUM-BEGIN: on a layer split shared_bytes' 512 MiB plan spare and session_refusal's 512 MiB startup margin are
+    // TEGEL-BEGIN: on a layer split shared_bytes' 512 MiB plan spare and session_refusal's 512 MiB startup margin are
     // the same headroom counted twice; the split's own room check already held the spare, so keep one margin here (T2)
     if (split_at_ > 0) need_b -= (uint64_t) 512 << 20;
-    // INFERRUM-END
+    // TEGEL-END
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
@@ -613,15 +613,15 @@ bool Loaded::plan_stage(const GgufFile& gg, const dense::Geometry& g, const mode
     // here is the prompt split: -DPEER_ADA=ON / -DPEER_AMPERE=ON widen the expert kernels, which this model has
     // none of. An older second card is refused rather than handed layers it has no kernel image for.
     if (!core::cuda_cc_is_ours(gpus.cards[1].info.cc_major, gpus.cards[1].info.cc_minor)) {
-        // INFERRUM-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
-#if defined(BASALT_INFERRUM_OLDGPU)
+        // TEGEL-BEGIN: old-GPU profiles allow mixed-arch prompt stages; refusal names the profile's targets
+#if defined(BASALT_TEGEL_OLDGPU)
         err = "gpu-mode peer: " + gpus.cards[1].label + " reads no prompt layers; " +
               core::cuda_cc_unsupported_reason(gpus.cards[1].info.cc_major, gpus.cards[1].info.cc_minor);
 #else
         err = "gpu-mode peer: " + gpus.cards[1].label + " reads no prompt layers; they run on " +
               core::cuda_cc_name() + " only";
 #endif
-        // INFERRUM-END
+        // TEGEL-END
         return false;
     }
     {

@@ -1,5 +1,5 @@
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles: the SDSA indexer/attention kernels use Blackwell block-scaled FP8 MMA; refusing stubs
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles: the SDSA indexer/attention kernels use Blackwell block-scaled FP8 MMA; refusing stubs
 // (oldgpu/kernels.cu has their counterparts). The top-k below is common.
 #include "basalt/models/mistral5/kernels.hpp"
 #include <stdexcept>
@@ -34,14 +34,14 @@ void sdsa_attend_rows(const float*, int64_t, const int32_t*, const int32_t*, int
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
 #endif
 #include "sdsa_sampled.cuh"
 #include "sdsa_topk.cuh"
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
 #include <cuda_fp8.h>
 #endif
 #include <cuda_runtime.h>
@@ -61,7 +61,7 @@ void check(const char* what) {
         throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
 }
 
-#if !defined(BASALT_INFERRUM_OLDGPU)   // the top-k alone runs without FP8 tensor cores
+#if !defined(BASALT_TEGEL_OLDGPU)   // the top-k alone runs without FP8 tensor cores
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -641,7 +641,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
                           [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
 }
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
 template <KvFmt F, int MAX_H = kSdsaMaxHeads>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
@@ -754,7 +754,7 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
     return (int) std::max<int64_t>(1, std::min<int64_t>({by_keys, sms / std::max(rows, 1), kTopMaxChunks}));
 }
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
 template <bool Q8>
 void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
@@ -808,7 +808,7 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 #endif
 }  // namespace
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
@@ -975,7 +975,7 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     check("idx_topk");
 }
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     (void) heads;
     const size_t slice = (size_t) std::min(rows, kAttnSlice);

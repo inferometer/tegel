@@ -8,7 +8,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
-#include "models/qwen4exp/backend_ext_row.cuh"
+#include "oldgpu/row_dot.cuh"
 
 #include <cuda_runtime.h>
 
@@ -18,6 +18,7 @@
 #include <string>
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
+namespace row = basalt::oldgpu::row;
 namespace {
 
 using backend::QuantFormat;

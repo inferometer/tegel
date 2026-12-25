@@ -1,6 +1,6 @@
 # Turing backend (`cuda-turing`, sm_75)
 
-Fork-owned Inferrum backend for NVIDIA Turing GPUs (compute capability 7.5; primary target RTX 2070 SUPER sm_75).
+Fork-owned Tegel backend for NVIDIA Turing GPUs (compute capability 7.5; primary target RTX 2070 SUPER sm_75).
 Other cards (Pascal/Volta/Ampere/Ada/Blackwell) are deliberately refused: `supports_device` accepts cc 7.5 only, and
 the kernel headers `#error` if device code is compiled for any arch other than sm_75.
 

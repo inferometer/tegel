@@ -1,4 +1,4 @@
-// src/backend/arch/volta/volta.hpp - internal contract of the Inferrum Volta (sm_70/sm_72) backend.
+// src/backend/arch/volta/volta.hpp - internal contract of the Tegel Volta (sm_70/sm_72) backend.
 //
 // Fork-owned. Everything here is private to src/backend/arch/volta/*; models interact only through the T0 backend
 // API (include/basalt/backend/**). No CUDA headers are included here so host-side callbacks and host tests can include

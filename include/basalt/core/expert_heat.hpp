@@ -19,12 +19,20 @@ public:
     static constexpr double kHalfLife = 300.0;
     static constexpr double kMargin = 1.5;
     static constexpr int32_t kNone = -1;
+    enum class Card { First, Second, Any };
+    /// The last expert that has run: a layer after it gives up no place, nor does its own while a later expert is the coldest.
+    struct Ran {
+        int64_t layer = std::numeric_limits<int64_t>::max();
+        int64_t expert = std::numeric_limits<int64_t>::max();
+    };
 
     /// `ranked`: (layer, expert), hottest first.  The first `slots` start resident, pair i in place i, and the order
     /// breaks ties until experts have been used.  `layer_size`: the size class of each layer's experts, 0 the smallest
-    /// (empty: all alike); a place has the class of the expert it starts with.
+    /// (empty: all alike); a place has the class of the expert it starts with.  `second_card`: the places from it on are
+    /// another card's (kNone: one card has them all).
     void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked,
-              std::vector<int32_t> layer_size = {}, double half_life = kHalfLife) {
+              std::vector<int32_t> layer_size = {}, double half_life = kHalfLife, int32_t second_card = kNone) {
+        second_card_ = second_card;
         n_expert_ = n_expert;
         half_life_ = half_life;
         weight_ = 1.0;
@@ -38,7 +46,7 @@ public:
         if (layer_size_.empty()) layer_size_.assign(static_cast<size_t>(n_layers), 0);
         size_.assign(static_cast<size_t>(slots), 0);
         sizes_ = static_cast<size_t>(*std::max_element(layer_size_.begin(), layer_size_.end())) + 1;
-        coldest_.assign(static_cast<size_t>(n_layers) * sizes_, {});
+        coldest_.assign(static_cast<size_t>(n_layers) * sizes_ * cards(), {});
         for (size_t i = 0; i < ranked.size(); ++i) {
             const size_t k = key(ranked[i].first, ranked[i].second);
             heat_[k] = 1e-3 * (1.0 - static_cast<double>(i) / static_cast<double>(n));
@@ -85,17 +93,19 @@ public:
     }
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
-    /// `last_layer`: only the layers up to it give up places.  Within a long chunk the later ones have yet to add their
-    /// uses, so their experts look cold just before they are needed.  `last_expert`: nor does that layer give up a place
-    /// while an expert after it is its coldest.
-    int32_t take(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(),
-                 int64_t last_expert = std::numeric_limits<int64_t>::max()) {
+    /// `ran`: within a long chunk later layers have yet to add their uses, so their experts look cold just before they are
+    /// needed.  `card`: only its places.
+    int32_t take(int64_t layer, int64_t expert) { return take(layer, expert, Ran{}); }
+    int32_t take(int64_t layer, int64_t expert, const Ran& ran, Card card = Card::Any) {
         const size_t k = key(layer, expert);
         if (owner_.empty() || slot_[k] != kNone) return kNone;
         const int32_t size = layer_size_[static_cast<size_t>(layer)];
+        const auto wanted = [&](size_t of) { return card == Card::Any || of == (card == Card::Second ? 1u : 0u); };
         auto fits = empty_.end();   // the smallest empty place that is large enough
-        for (auto s = empty_.begin(); s != empty_.end(); ++s)
-            if (size_[static_cast<size_t>(*s)] >= size && (fits == empty_.end() || size_[static_cast<size_t>(*s)] < size_[static_cast<size_t>(*fits)])) fits = s;
+        for (auto s = empty_.begin(); s != empty_.end(); ++s) {
+            const size_t place = static_cast<size_t>(*s);
+            if (wanted(card_of(place)) && size_[place] >= size && (fits == empty_.end() || size_[place] < size_[static_cast<size_t>(*fits)])) fits = s;
+        }
         if (fits != empty_.end()) {
             const int32_t s = *fits;
             empty_.erase(fits);
@@ -103,10 +113,10 @@ public:
             return s;
         }
         Places* from = nullptr;
-        const size_t end = static_cast<size_t>(std::min(last_layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_;
+        const size_t end = static_cast<size_t>(std::min(ran.layer, static_cast<int64_t>(layer_size_.size()) - 1) + 1) * sizes_ * cards();
         for (size_t c = 0; c < end; ++c) {
             Places& p = coldest_[c];
-            if (p.empty() || c % sizes_ < static_cast<size_t>(layer_size_[static_cast<size_t>(layer)])) continue;
+            if (p.empty() || c / cards() % sizes_ < static_cast<size_t>(size) || !wanted(c % cards())) continue;
             // heat only grows between rescales, so an entry is a lower bound: refresh the top until it is current
             while (p.top().first != heat_[owner_[static_cast<size_t>(p.top().second)]]) {
                 const int32_t s = p.top().second;
@@ -114,7 +124,7 @@ public:
                 p.push({heat_[owner_[static_cast<size_t>(s)]], s});
             }
             const size_t coldest = owner_[static_cast<size_t>(p.top().second)];
-            if (static_cast<int64_t>(c / sizes_) == last_layer && static_cast<int64_t>(coldest) - last_layer * n_expert_ > last_expert) continue;
+            if (static_cast<int64_t>(c / cards() / sizes_) == ran.layer && static_cast<int64_t>(coldest) - ran.layer * n_expert_ > ran.expert) continue;
             if (from == nullptr || p.top() < from->top()) from = &p;
         }
         if (from == nullptr || heat_[k] <= from->top().first * kMargin) return kNone;
@@ -151,9 +161,12 @@ private:
     std::vector<int32_t> empty_;        // places without an expert, not lent
     size_t lent_from_ = 0;
     size_t sizes_ = 1;
-    std::vector<Places> coldest_;       // by the resident's layer, then the place's size
+    std::vector<Places> coldest_;       // by the resident's layer, then the place's size, then its card
+    int32_t second_card_ = kNone;
+    size_t cards() const { return second_card_ == kNone ? 1 : 2; }
+    size_t card_of(size_t place) const { return second_card_ != kNone && place >= static_cast<size_t>(second_card_) ? 1 : 0; }
     Places& places_of(size_t place) {
-        return coldest_[owner_[place] / static_cast<size_t>(n_expert_) * sizes_ + static_cast<size_t>(size_[place])];
+        return coldest_[(owner_[place] / static_cast<size_t>(n_expert_) * sizes_ + static_cast<size_t>(size_[place])) * cards() + card_of(place)];
     }
 };
 

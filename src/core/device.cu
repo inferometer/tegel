@@ -2,11 +2,11 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
-// INFERRUM-BEGIN: old-GPU backend capability probe (T2)
-#if defined(BASALT_INFERRUM_OLDGPU)
+// TEGEL-BEGIN: old-GPU backend capability probe (T2)
+#if defined(BASALT_TEGEL_OLDGPU)
 #include "basalt/backend/cuda/probe.hpp"
 #endif
-// INFERRUM-END
+// TEGEL-END
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
@@ -276,15 +276,15 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
-        // INFERRUM-BEGIN: profile-aware diagnostics (old-GPU profiles have no single compute capability)
-#if defined(BASALT_INFERRUM_OLDGPU)
+        // TEGEL-BEGIN: profile-aware diagnostics (old-GPU profiles have no single compute capability)
+#if defined(BASALT_TEGEL_OLDGPU)
         throw CudaError("no CUDA device is present; this " + cuda_cc_profile_name() +
-                            " Inferrum build supports NVIDIA compute capability " + cuda_cc_dotted(),
+                            " Tegel build supports NVIDIA compute capability " + cuda_cc_dotted(),
                         -1);
 #else
         throw CudaError("no CUDA device is present; this build needs an NVIDIA GPU of compute capability " + cuda_cc_dotted(), -1);
 #endif
-        // INFERRUM-END
+        // TEGEL-END
     }
     if (ordinal < 0 || ordinal >= count) {
         throw CudaError("device ordinal " + std::to_string(ordinal) + " is out of range (have " +
@@ -312,8 +312,8 @@ DeviceInfo device_info(int ordinal) {
 
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
-    // INFERRUM-BEGIN: old-GPU profiles check the device against the backend capability mapping/profile target set
-#if defined(BASALT_INFERRUM_OLDGPU)
+    // TEGEL-BEGIN: old-GPU profiles check the device against the backend capability mapping/profile target set
+#if defined(BASALT_TEGEL_OLDGPU)
     {
         basalt::backend::cuda::CudaDeviceProps props;
         props.ordinal = ordinal;
@@ -343,7 +343,7 @@ DeviceInfo device_info(int ordinal) {
                         -1);
     }
 #endif
-    // INFERRUM-END
+    // TEGEL-END
     return d;
 }
 

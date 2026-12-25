@@ -1,10 +1,10 @@
 // src/model/multi_gpu.cpp - see include/basalt/model/multi_gpu.hpp.
 #include "basalt/model/multi_gpu.hpp"
 
-// INFERRUM-BEGIN: backend attachment and mixed-arch helpers
+// TEGEL-BEGIN: backend attachment and mixed-arch helpers
 #include "basalt/backend/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
-// INFERRUM-END
+// TEGEL-END
 
 #include <algorithm>
 #include <cmath>
@@ -81,7 +81,7 @@ bool nearest_fit(int L, size_t n, const std::vector<uint64_t>& below, const std:
 
 // the mode's name as the settings spell it (gpu_select.cpp's, which this library does not link)
 const char* mode_name(program::GpuMode m) {
-    return m == program::GpuMode::Peer ? "peer" : m == program::GpuMode::Split ? "split" : m == program::GpuMode::Tensor ? "tensor" : "";
+    return m == program::GpuMode::Peer ? "peer" : m == program::GpuMode::Split ? "split" : m == program::GpuMode::Tensor ? "tensor" : m == program::GpuMode::Auto ? "auto" : "";
 }
 
 }  // namespace
@@ -283,6 +283,10 @@ std::string gpu_start_line(const GpuCards& c) {
     else if (!c.given.empty()) sh = shares_for(c, ShareUse::Split);
     else sh = {std::vector<double>(c.cards.size(), 1.0 / (double) c.cards.size()), "equal"};
     std::string line = std::string("gpus: ") + mode;
+    if (c.mode == program::GpuMode::Auto) {   // the model decides, and says so
+        for (size_t i = 0; i < c.cards.size(); ++i) line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : "");
+        return line;
+    }
     if (c.mode == program::GpuMode::Split && c.main_first && c.given.empty()) {   // the cut comes with the layers' bytes
         for (size_t i = 0; i < c.cards.size(); ++i) line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : " split");
         return line + " (main card first)";
@@ -292,7 +296,7 @@ std::string gpu_start_line(const GpuCards& c) {
     return line + " (" + sh.from + ")";
 }
 
-// INFERRUM-BEGIN: backend attachment and mixed-arch capability helpers
+// TEGEL-BEGIN: backend attachment and mixed-arch capability helpers
 bool attach_backend_devices(GpuCards& c, const std::vector<backend::Device*>& devices) {
     if (c.cards.size() != devices.size()) return false;
     for (size_t i = 0; i < devices.size(); ++i) c.cards[i].backend_device = devices[i];
@@ -343,7 +347,7 @@ bool cards_have_mixed_backends(const GpuCards& c) {
     }
     return differs;
 }
-// INFERRUM-END
+// TEGEL-END
 
 std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& parts) {
     std::string line;
