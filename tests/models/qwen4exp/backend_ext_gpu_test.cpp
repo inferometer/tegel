@@ -1397,6 +1397,7 @@ void test_row_products_of_one_format() {
     };
     const struct { QuantFormat f; int rows, cols; } shapes[] = {
         {QuantFormat::F32, 70, 2048},    {QuantFormat::BF16, 256, 2048}, {QuantFormat::Q8_0, 1, 2560},   {QuantFormat::Q8_0, 256, 8192},
+        {QuantFormat::BF16, 3, 2048},    {QuantFormat::BF16, 2048, 512}, {QuantFormat::Q8_0, 4112, 2048}, {QuantFormat::Q6_K, 12288, 2048},
         {QuantFormat::Q8_0, 1022, 2048}, {QuantFormat::Q8_0, 2048, 512}, {QuantFormat::Q8_0, 600, 2080}, {QuantFormat::Q6_K, 8192, 256},
         {QuantFormat::Q6_K, 510, 2048},  {QuantFormat::Q5_K, 4096, 2048}, {QuantFormat::Q5_K, 300, 256}, {QuantFormat::Q4_K, 2048, 512},
         {QuantFormat::Q4_K, 70, 256}};
@@ -1419,13 +1420,14 @@ void test_row_products_of_one_format() {
                 all.push_back(p);
             }
     }
-    for (const QuantFormat f : {QuantFormat::F32, QuantFormat::Q8_0, QuantFormat::Q6_K, QuantFormat::Q5_K, QuantFormat::Q4_K})
+    for (const QuantFormat f : {QuantFormat::F32, QuantFormat::BF16, QuantFormat::Q8_0, QuantFormat::Q6_K, QuantFormat::Q5_K, QuantFormat::Q4_K})
         for (const bool round : {false, true}) {   // the format's products, and the long Q8_0 rows beside them
             std::vector<ext::RowProduct> some;
             std::vector<size_t> of;
             for (size_t i = 0; i < all.size(); ++i) {
-                const bool long_rows = all[i].fmt == QuantFormat::Q8_0 && all[i].cols >= 2048 && all[i].cols % 256 == 0;
-                if (some.size() < 20 && ((all[i].fmt == f && all[i].as_bf16 == round) || long_rows)) some.push_back(all[i]), of.push_back(i);
+                const bool long_rows = all[i].fmt == QuantFormat::Q8_0 && all[i].cols >= 2048 && all[i].cols % 256 == 0 && all[i].rows <= 4096;
+                const bool of_f = all[i].fmt == f && all[i].as_bf16 == round && (f != QuantFormat::Q6_K || all[i].cols <= 512);
+                if (some.size() < 20 && (of_f || long_rows)) some.push_back(all[i]), of.push_back(i);
             }
             for (size_t i = 0; i < some.size(); ++i) some[i].out = dev_zero<float>(want[of[i]].size());
             products(some);

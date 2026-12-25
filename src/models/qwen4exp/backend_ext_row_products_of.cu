@@ -5,8 +5,7 @@
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 namespace {
 
-/// All but the Q8_0 rows by lanes have format Only: that format's decoder, dot_lanes_q8 and no other.  A thread of
-/// row_products_kernel has the registers of the format that needs the most, so fewer of its blocks run at once.
+/// All but the Q8_0 rows by lanes have format Only: that format's decoder, dot_lanes_q8 and no other.
 template <QuantFormat Only, bool Round, bool Ahead>
 __global__ void row_format_kernel(ProductsKernelArgs<kFewProducts> a) {
     if constexpr (row::kBeforeSm70) {
@@ -27,22 +26,15 @@ __global__ void row_format_kernel(ProductsKernelArgs<kFewProducts> a) {
     }
 }
 
-template <QuantFormat F, bool Round = false>
-ProductsKernel<kFewProducts> of(bool ahead) {
-    return ahead ? row_format_kernel<F, Round, true> : row_format_kernel<F, Round, false>;
-}
-
 }  // namespace
 
-ProductsKernel<kFewProducts> row_products_fn_of(QuantFormat fmt, bool as_bf16, bool ahead) {
-    switch (fmt) {   // the formats of the quants' dense matrices
+ProductsKernel<kFewProducts> row_products_fn_of(QuantFormat fmt, bool as_bf16, bool long_rows) {
+    switch (fmt) {
         case kAnyFormat: return row_format_kernel<kAnyFormat, false, false>;
-        case QuantFormat::F32: return of<QuantFormat::F32>(ahead);
-        case QuantFormat::BF16: return of<QuantFormat::BF16>(ahead);
-        case QuantFormat::Q8_0: return as_bf16 ? of<QuantFormat::Q8_0, true>(ahead) : of<QuantFormat::Q8_0>(ahead);
-        case QuantFormat::Q6_K: return as_bf16 ? of<QuantFormat::Q6_K, true>(ahead) : of<QuantFormat::Q6_K>(ahead);
-        case QuantFormat::Q5_K: return of<QuantFormat::Q5_K>(ahead);
-        case QuantFormat::Q4_K: return of<QuantFormat::Q4_K>(ahead);
+        case QuantFormat::BF16: return row_format_kernel<QuantFormat::BF16, false, true>;
+        case QuantFormat::Q6_K:
+            if (long_rows) return as_bf16 ? nullptr : row_format_kernel<QuantFormat::Q6_K, false, true>;
+            return as_bf16 ? row_format_kernel<QuantFormat::Q6_K, true, false> : row_format_kernel<QuantFormat::Q6_K, false, false>;
         default: return nullptr;
     }
 }

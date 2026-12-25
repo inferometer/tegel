@@ -99,8 +99,12 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     int r = i;
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
-    if constexpr (Only != kAnyFormat) row::dot<Only, Ahead, Round>(static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes, x, p.cols, s);
-    else if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
+    if constexpr (Only != kAnyFormat) {
+        // With few registers in use the compiler puts dot_spans' loads of the activations just before their use, each to be waited for.
+        const uint8_t* const w[1] = {static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes};
+        if constexpr (Ahead) row::dot_tile<Only, 1, V, Round>(w, x, p.cols, reinterpret_cast<float (&)[1][V]>(s));
+        else row::dot_spans<Only, false, Round>(w[0], x, p.cols, s);
+    } else if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
     else product_dot<Ahead>(p, x, live ? r : 0, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
