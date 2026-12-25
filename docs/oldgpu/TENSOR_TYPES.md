@@ -13,7 +13,7 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
-| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, not tuned, no drafter; the second card's experts have not been run |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, not tuned, no drafter; the second card's experts have not been run: [its page](INKLING2.md) |
 | Qwen3.8-27B (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ2, IQ3, IQ4 | decoded value by value: expect it to be slow |
 | Every other model | | | not brought up on old GPUs yet |
 
