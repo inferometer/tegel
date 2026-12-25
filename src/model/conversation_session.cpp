@@ -199,6 +199,7 @@ public:
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
         if (!same_shapes(layers, kv)) return other_cells();
+        if (!c_.hold(positions)) return {Status::Error, c_.error()};
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (parts_of(kv[i])[j]->size() < layers[i].parts[j].bytes) return other_cells();
@@ -238,6 +239,7 @@ public:
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
         if (!same_shapes(layers, shapes) || kv.layers() != layers.size()) return other_cells();
+        if (!c_.hold(positions)) return {Status::Error, c_.error()};
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (kv.bytes(i, static_cast<int>(j)) != layers[i].parts[j].bytes) return other_cells();

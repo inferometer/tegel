@@ -324,8 +324,11 @@ public:
         }
         return all;
     }
-    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool) override {
-        if (refuse || device < 0 || device > 1) return false;
+    int64_t held = 0;   // positions there is room for
+    bool full = false;
+    bool hold(int64_t positions) override { return !full && (held = positions, true); }
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {
+        if (refuse || device < 0 || device > 1 || (!to_host && (int64_t) bytes > (held + 1) / 2 * 2)) return false;
         std::memcpy(to, from, bytes);
         return true;
     }
@@ -387,6 +390,9 @@ static void parking() {
     check(!t->restore_cells_read(kv, pieces, 5).ok(), "of the position asked for only");
     d.refuse = true;
     check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && !t->save_cells(kv, 9).ok(), "a failed copy is an error");
+    d = Parking();
+    d.full = true;
+    check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && same(0, 0), "and so is no room, before anything is copied");
     Counting none;
     const auto n = make_conversation_session(none, "none");
     check(!n->streams_cells() && n->cells_bytes(9) == 0 && n->save_cells(kv, 9).status == Status::NotImplemented, "a conversation without cells is not parked");

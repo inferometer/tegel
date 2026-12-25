@@ -131,6 +131,23 @@ int main() {
         r.give(b);
         check(f.alive == 4 && r.free_pages() == 4, "and keeps its pages");
     }
+    {   // pages of another owner join the floor, serve a session and leave again
+        Fake f;
+        KvReservoir r;
+        r.open(G, f.source());
+        const unsigned long long own = r.take(), a = f.source().create(G, nullptr), b = f.source().create(G, nullptr);
+        r.hold(r.owned_bytes(), G, f.source(), err);
+        r.join(a), r.join(b);
+        check(r.free_pages() == 2 && r.floor_pages() == 3 && r.owned_pages() == 3, "a page that joins is a free one of the floor");
+        const unsigned long long x = r.take(), y = r.take();
+        check(f.alive == 3 && r.free_pages() == 0 && x + y == a + b, "a session takes it, nothing is created");
+        check(r.part() == 0, "a page in use does not leave");
+        r.give(x), r.give(y);
+        check(f.alive == 3 && r.free_pages() == 2, "the session's trim keeps it");
+        check(r.part() != 0 && r.part() != 0 && r.part() == 0 && r.floor_pages() == 1 && r.owned_pages() == 1, "both leave, the floor is as before");
+        r.give(own);
+        check(f.alive == 3 && r.free_pages() == 1, "the session's own page stays in the floor");
+    }
     {   // the destructor releases the free pages
         Fake f;
         {
