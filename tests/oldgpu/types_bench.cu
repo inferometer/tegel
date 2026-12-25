@@ -80,7 +80,8 @@ int main(int argc, char** argv) {
     mmq::Context context;
     for (const QuantFormat f : {QuantFormat::Q2_K, QuantFormat::Q3_K, QuantFormat::Q4_0, QuantFormat::Q4_1, QuantFormat::Q4_K, QuantFormat::Q5_0,
                                 QuantFormat::Q5_1, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0, QuantFormat::IQ2_XXS,
-                                QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::IQ4_NL, QuantFormat::IQ4_XS}) {
+                                QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::IQ4_NL, QuantFormat::IQ4_XS,
+                                QuantFormat::IQ1_S, QuantFormat::IQ1_M, QuantFormat::NVFP4, QuantFormat::MXFP4, QuantFormat::MXFP8}) {
         bool wanted = argc < 2;
         for (int i = 1; i < argc; ++i) wanted = wanted || std::strcmp(argv[i], quant_format_name(f)) == 0;
         if (!wanted) continue;

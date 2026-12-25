@@ -98,7 +98,8 @@ int main() {
     for (const QuantFormat f : {QuantFormat::Q3_K, QuantFormat::Q4_0, QuantFormat::Q2_K, QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1,
                                 QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
-                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS}) {
+                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
+                                QuantFormat::NVFP4, QuantFormat::MXFP4, QuantFormat::MXFP8}) {
         for (const int n_in : {256, 768, 5120}) ok = check(f, 77, n_in) && ok;
         if (lowbit::block_elems(f) > 64) continue;
         ok = check(f, 1856, 2688) && ok;

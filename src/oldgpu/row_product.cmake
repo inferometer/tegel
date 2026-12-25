@@ -1,5 +1,6 @@
 # src/oldgpu/row_product.cmake - the FP32 products of a few rows with packed weights of any quantized type
-add_library(tegel_rows STATIC src/oldgpu/row_product.cpp src/oldgpu/row_product_k.cu src/oldgpu/row_product_iq.cu)
+add_library(tegel_rows STATIC src/oldgpu/row_product.cpp src/oldgpu/row_product_k.cu src/oldgpu/row_product_iq.cu
+  src/oldgpu/row_product_block.cu src/oldgpu/row_product_fp.cu)
 target_include_directories(tegel_rows PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tegel_rows PUBLIC warnings basalt_backend_common ${_gpu_runtime_target})
 set_target_properties(tegel_rows PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_RUNTIME_LIBRARY Static

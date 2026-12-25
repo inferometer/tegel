@@ -401,6 +401,8 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
         case QuantFormat::IQ2_S:
         case QuantFormat::IQ3_XXS:
         case QuantFormat::IQ3_S:
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
             return basalt::backend::lowbit::decode_elem(fmt, blk, idx);
         case QuantFormat::NVFP4: {
             const int s = idx >> 4;
