@@ -248,6 +248,9 @@ public:
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
+    /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
+    /// Not under --reproducible, whose policy cannot measure what a row costs here and would take every such window.
+    bool lookup_drafts() const { return o_.serve && o_.suffix_draft > 0 && !o_.reproducible; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
@@ -267,6 +270,7 @@ public:
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
+    double off_card_expert_share() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
@@ -1352,8 +1356,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "the old-GPU Qwen4 runtime drafts with the model's own draft layer only: --mtp FILE";
         return false;
     }
-    if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty()) {
-        err_ = "--spec needs a drafter: --mtp FILE";
+    if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty() && !lookup_drafts()) {
+        err_ = "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -4615,6 +4619,15 @@ std::vector<model::ModelSession::CardExperts> OldGpuQwen4Runtime::card_experts()
     return all;
 }
 
+double OldGpuQwen4Runtime::off_card_expert_share() const {
+    int64_t all = 0, placed = 0;
+    for (const OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        all += (r->hi_ - r->lo_) * r->gm_.n_expert;
+        placed += r->tier_.slots();
+    }
+    return all > 0 ? std::clamp(static_cast<double>(all - placed) / static_cast<double>(all), 0.0, 1.0) : 0.0;
+}
+
 std::vector<model::ModelSession::CardKv> OldGpuQwen4Runtime::card_kv() const {
     std::vector<model::ModelSession::CardKv> all = {{dev_index_, kv_bytes_}};
     if (next_ != nullptr) all.push_back(next_->card_kv().front());
@@ -4694,7 +4707,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         return code;
     };
     if (!validate_request()) return fail(2, err_);
-    if (o_.spec_oracle.empty() && !o_.mtp.empty() && o_.spec == 0) o_.spec = kRowTokens;
+    if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
     keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
     if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
