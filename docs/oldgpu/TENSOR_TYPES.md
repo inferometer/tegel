@@ -62,7 +62,7 @@ Packs for newer cards hold some matrices in forms of their own. They become bloc
 
 | Form | Becomes | Exact |
 |---|---|---|
-| NVFP4_PLANES with one FP32 scale (Qwen3.8-27B, Muse Glimmer) | NVFP4; the scale multiplies the outputs | yes |
+| NVFP4_PLANES with one FP32 scale (Qwen3.8-27B) | NVFP4; the scale multiplies the outputs | yes |
 | FP8 rows with an FP32 scale each (the head of Qwen3.8-27B) | MXFP8; the scales multiply the outputs | yes |
 | int8 rows with an FP32 scale each (`dense_i8` and `head_i8` of Qwen4) | Q8_0 | the scale is rounded to FP16 |
 | FP8 rows with a BF16 scale each (`hc_fp8` of Qwen4) | BF16 | each weight is rounded to BF16 |
