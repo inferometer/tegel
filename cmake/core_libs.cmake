@@ -18,9 +18,9 @@ endif()
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
-# INFERRUM-BEGIN: the runtime core is arch-neutral and keeps every profile architecture (sm_60..86)
-set_target_properties(core PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
-# INFERRUM-END
+# TEGEL-BEGIN: the runtime core is arch-neutral and keeps every profile architecture (sm_60..86)
+set_target_properties(core PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
+# TEGEL-END
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -135,8 +135,8 @@ set(_kernels_sources
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
-# INFERRUM-BEGIN: old-GPU profiles replace the cluster/TMA GDN kernel TUs with refusing stubs
-if(BASALT_INFERRUM_OLDGPU)
+# TEGEL-BEGIN: old-GPU profiles replace the cluster/TMA GDN kernel TUs with refusing stubs
+if(BASALT_TEGEL_OLDGPU)
   list(REMOVE_ITEM _kernels_sources
     src/kernels/cuda/gdn_window.cu
     src/kernels/cuda/gdn_prompt.cu)
@@ -144,7 +144,7 @@ if(BASALT_INFERRUM_OLDGPU)
     src/oldgpu/stubs/gdn_window_stub.cu
     src/oldgpu/stubs/gdn_prompt_stub.cu)
 endif()
-# INFERRUM-END
+# TEGEL-END
 add_library(kernels STATIC ${_kernels_sources})
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
@@ -228,7 +228,7 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/expert_uploads.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/expert_card.cpp src/core/expert_uploads.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -240,6 +240,11 @@ if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
 endif()
 if(BUILD_TESTING)
+  add_executable(expert_card_test tests/core/expert_card_test.cpp)
+  target_link_libraries(expert_card_test PRIVATE tiers)
+  basalt_embed_manifest(expert_card_test)
+  basalt_gpu_test(NAME expert_card_test COMMAND expert_card_test)
+  set_tests_properties(expert_card_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
   target_link_libraries(file_expert_source_test PRIVATE model_qwen4exp_engine)

@@ -9,14 +9,14 @@
 
 #include "basalt/backend/ext.hpp"
 
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 #include "backend_ext_internal.hpp"
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/pascal/ext_pascal.hpp"
 #include "backend/arch/turing/ext_turing.hpp"
 #include "backend/arch/volta/ext_volta.hpp"
-#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
 #include "backend/arch/ampere/ext_ampere.hpp"
 #include "backend/arch/turing/ext_turing.hpp"
 #endif
@@ -30,7 +30,7 @@ namespace {
 
 // In old-GPU builds the table is the portable CUDA implementation (backend_ext_kernels.cu + backend_ext_qsa.cu);
 // upstream builds have no old-GPU backends and keep an empty table so nothing can be registered there.
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 const Ops& kOps() { return cuda::phase1_ops(); }
 #else
 const Ops& empty_ops() {
@@ -149,7 +149,7 @@ uint32_t required_ops(const Geometry& geometry) {
 }
 
 backend::Result register_extensions() {
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     const Ops& ops = kOps();
     if (implemented_ops(&ops) == 0) {
         return backend::not_implemented(
@@ -163,7 +163,7 @@ backend::Result register_extensions() {
     };
     keep(backend::arch::ampere::register_extension_table(entries, n));
     keep(backend::arch::turing::register_extension_table(entries, n));
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     keep(backend::arch::pascal::register_extension_table(entries, n));
     keep(backend::arch::volta::register_extension_table(entries, n));
 #endif
@@ -175,7 +175,7 @@ backend::Result register_extensions() {
 }
 
 const Ops* extension_ops() {
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     return &kOps();
 #else
     return &empty_ops();

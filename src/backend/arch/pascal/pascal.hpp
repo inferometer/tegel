@@ -1,4 +1,4 @@
-// src/backend/arch/pascal/pascal.hpp - internal contract of the Inferrum Pascal (sm_60/sm_61) backend.
+// src/backend/arch/pascal/pascal.hpp - internal contract of the Tegel Pascal (sm_60/sm_61) backend.
 //
 // Fork-owned. Everything here is private to src/backend/arch/pascal/*; models interact only through the T0 backend
 // API (include/basalt/backend/**). No CUDA headers are included here so host-side callbacks and host tests can include

@@ -28,13 +28,13 @@ function(_basalt_cuda_min)
 endfunction()
 
 function(basalt_check_build_tools)
-  # INFERRUM-BEGIN: old-GPU profiles accept the CUDA 12.9 legacy toolchain (D8/D9)
-  if(DEFINED INFERRUM_PROFILE AND NOT INFERRUM_PROFILE STREQUAL "upstream")
-    set(BASALT_CUDA_MIN "${INFERRUM_OLDGPU_ALLOWED_CUDA_MIN}")
+  # TEGEL-BEGIN: old-GPU profiles accept the CUDA 12.9 legacy toolchain (D8/D9)
+  if(DEFINED TEGEL_PROFILE AND NOT TEGEL_PROFILE STREQUAL "upstream")
+    set(BASALT_CUDA_MIN "${TEGEL_OLDGPU_ALLOWED_CUDA_MIN}")
   else()
     _basalt_cuda_min()
   endif()
-  # INFERRUM-END
+  # TEGEL-END
   # The generator and the tool it runs. CMake's own errors for these come later and run over many lines.
   if(CMAKE_GENERATOR MATCHES "^Visual Studio ([0-9]+)")
     if(CMAKE_MATCH_1 LESS 17)
@@ -106,11 +106,11 @@ function(basalt_check_build_tools)
     _basalt_requirement_failed("${_nvcc} is CUDA ${CMAKE_MATCH_1}, and Basalt needs CUDA ${BASALT_CUDA_MIN} or newer: "
                                "install it from ${_basalt_cuda_url}")
   endif()
-  # INFERRUM-BEGIN: fail early on CUDA 12.x + GCC > 14 and CUDA 12.x + glibc C23 math headers
+  # TEGEL-BEGIN: fail early on CUDA 12.x + GCC > 14 and CUDA 12.x + glibc C23 math headers
   if(COMMAND basalt_oldgpu_pre_project_check)
     basalt_oldgpu_pre_project_check("${_nvcc}" "${CMAKE_MATCH_1}")
   endif()
-  # INFERRUM-END
+  # TEGEL-END
   message(STATUS "basalt: nvcc ${_nvcc} (CUDA ${CMAKE_MATCH_1}, ${BASALT_CUDA_MIN} or newer needed)")
 endfunction()
 
@@ -125,14 +125,14 @@ function(basalt_check_host_compiler)
                                  "and configure a new build folder with -DCMAKE_C_COMPILER=gcc-13 "
                                  "-DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13")
     endif()
-    # INFERRUM-BEGIN: CUDA 12.x nvcc rejects GCC > 14 (CUDA 13 accepts GCC 15)
+    # TEGEL-BEGIN: CUDA 12.x nvcc rejects GCC > 14 (CUDA 13 accepts GCC 15)
     if(DEFINED CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0
        AND _ver VERSION_GREATER 14)
       _basalt_requirement_failed("${CMAKE_CXX_COMPILER} is GCC ${_ver}, and CUDA ${CMAKE_CUDA_COMPILER_VERSION} "
                                  "supports GCC up to 14: configure with g++-13 (docs/oldgpu/TOOLCHAIN.md) and "
                                  "-DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13")
     endif()
-    # INFERRUM-END
+    # TEGEL-END
   elseif(_id STREQUAL "MSVC")
     if(_ver VERSION_LESS 19.44)
       _basalt_requirement_failed("${CMAKE_CXX_COMPILER} is MSVC ${_ver}, and Basalt needs MSVC 19.44 or newer: update "

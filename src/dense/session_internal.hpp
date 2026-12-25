@@ -173,10 +173,10 @@ private:
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
 
-    // INFERRUM-BEGIN: backend sample dispatch returns errors from the op; upstream path always succeeds (T5)
+    // TEGEL-BEGIN: backend sample dispatch returns errors from the op; upstream path always succeeds (T5)
     model::Result draw(int T) { return draw(T, st_.stream); }
     model::Result draw(int T, cudaStream_t stream);
-    // INFERRUM-END
+    // TEGEL-END
     float* be_sample_scratch_ = nullptr;
     size_t be_sample_scratch_bytes_ = 0;
 

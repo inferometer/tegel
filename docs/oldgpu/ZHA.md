@@ -18,7 +18,7 @@ Files:
   `basalt_backend_common` for every profile architecture.
 - `tests/backend/zha_reference.hpp` - host double-precision reference and synthetic row helpers.
 - `tests/backend/zha_test.cpp` - host unit test (CMake target `backend_zha_test`).
-- `tests/backend/zha_gpu_test.cu` - GPU implementation test (target `inferrum_zha_gpu_test`).
+- `tests/backend/zha_gpu_test.cu` - GPU implementation test (target `tegel_zha_gpu_test`).
 
 ## API and registration
 
@@ -273,7 +273,7 @@ query/rows/rebuild/position-bounds-and-contiguity restrictions, capability flags
 summary rounding, and a host double-precision simulation of summary rebuild after restore (stale
 summaries overwritten from leaves reproduce identical reference output).
 
-GPU test `inferrum_zha_gpu_test` (skip code 77 without GPU) runs:
+GPU test `tegel_zha_gpu_test` (skip code 77 without GPU) runs:
 
 - donor constant-channel fixture, `n=2176`, `rows=128`, both layouts, analytic reference
   (threshold `1e-5`), single-row replay equality, `rebuild(n)` + replay, and caller chunking 2×64

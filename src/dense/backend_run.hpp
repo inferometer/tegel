@@ -1,5 +1,5 @@
 // src/dense/backend_run.hpp - runtime dispatch of the dense stack's decode window / prompt chunk / head / sample
-// through the T0 backend stage ops prepared in backend_plan.hpp (Inferrum T5).
+// through the T0 backend stage ops prepared in backend_plan.hpp (Tegel T5).
 //
 // The migrated path runs the dense stack's residual stream in FP32 (upstream uses BF16 residual rows in decode
 // windows and prompt chunks): each block pre-norms the residual through the glue adapter, calls the prepared
@@ -52,7 +52,7 @@ inline bool backend_glue_embed(Model& m, const int32_t* tok_dev, int rows, float
             plans.ext->embed_rows(*plans.device, tok_dev, m.w.embd, rows, cols, out, backend_stream(s));
         return backend_ok(r, "backend embed_rows", err);
     }
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     return backend_fail("dense backend: extension embed_rows is missing; the upstream dense glue kernel fallback "
                         "has no old-GPU profile cubins", err);
 #else
@@ -72,7 +72,7 @@ inline bool backend_glue_norm(Model& m, const float* x, const float* w, float* o
         backend::Result r = plans.ext->rms_norm(*plans.device, x, w, out, rows, cols, eps, backend_stream(s));
         return backend_ok(r, "backend rms_norm", err);
     }
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     return backend_fail("dense backend: extension rms_norm is missing; the upstream dense glue kernel fallback "
                         "has no old-GPU profile cubins", err);
 #else
@@ -87,7 +87,7 @@ inline bool backend_glue_add(Model& m, const float* src, float* acc, int64_t cou
         backend::Result r = plans.ext->add_rows(*plans.device, src, acc, count, backend_stream(s));
         return backend_ok(r, "backend add_rows", err);
     }
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     return backend_fail("dense backend: extension add_rows is missing; the upstream dense glue kernel fallback "
                         "has no old-GPU profile cubins", err);
 #else

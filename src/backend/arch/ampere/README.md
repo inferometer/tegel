@@ -1,6 +1,6 @@
 # Ampere backend (`cuda-ampere`, sm_80 / sm_86)
 
-Fork-owned Inferrum backend for NVIDIA Ampere GPUs (compute capability 8.0 and 8.6; primary target RTX 3070
+Fork-owned Tegel backend for NVIDIA Ampere GPUs (compute capability 8.0 and 8.6; primary target RTX 3070
 sm_86). Ada sm_89 and Blackwell sm_120/121 are deliberately outside the support target (D1/D3): `supports_device`
 refuses them, and all hardware/arch-specific fast paths they enable are either absent or return `false` from the
 `*_supported` gating helpers in `capabilities.cpp`.

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# setup-cuda-overlays.sh - create clean-header CUDA toolkit overlay roots inside the Inferrum container.
+# setup-cuda-overlays.sh - create clean-header CUDA toolkit overlay roots inside the Tegel container.
 #
 # The host toolkits are mounted read-only at /opt/cuda-12.9 and /opt/cuda-13.0. On the kengamine host
 # both toolkits have crt/math_functions.h patched for Ubuntu 26.04 glibc >= 2.41 (C23 cospi/sinpi/rsqrt
 # with noexcept); Ubuntu 24.04 (glibc 2.39) does not need that patch. This script builds an overlay
-# toolkit root under $INFERRUM_TOOLKIT_OVERLAY_DIR/<name>-clean whose crt/math_functions.h is the
+# toolkit root under $TEGEL_TOOLKIT_OVERLAY_DIR/<name>-clean whose crt/math_functions.h is the
 # pristine NVIDIA header and whose other files symlink into the read-only toolkit. Only bin/nvcc is
 # copied (nvcc and CMake resolve the toolkit root relative to nvcc's real path); every other file is
 # a symlink, so the overlay costs ~30 MB per toolkit.
@@ -12,7 +12,7 @@
 # Usage (inside the container): bash tools/oldgpu/setup-cuda-overlays.sh
 set -euo pipefail
 
-overlay_parent="${INFERRUM_TOOLKIT_OVERLAY_DIR:-/opt/inferrum/toolkits}"
+overlay_parent="${TEGEL_TOOLKIT_OVERLAY_DIR:-/opt/tegel/toolkits}"
 cuda12="${CUDA_12_9_ROOT:-/opt/cuda-12.9}"
 cuda13="${CUDA_13_0_ROOT:-/opt/cuda-13.0}"
 

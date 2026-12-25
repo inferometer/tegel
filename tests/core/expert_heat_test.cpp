@@ -101,6 +101,21 @@ int main() {
     f.use(0, 1, 2 * f.use_weight(0));
     check(f.take(0, 0, 0, 1) == ExpertHeat::kNone, "an expert still to run keeps its place");
     check(f.take(0, 0, 0, 2) == 0, "one that has run gives it up");
+    // two cards' places: an expert asks for one card's, and that card's coldest gives way
+    ExpertHeat t;
+    t.open(L, E, S, ranked, {}, basalt::core::ExpertHeat::kHalfLife, S / 3);
+    for (int i = 0; i < 4 * L * E; ++i) {
+        const int l = i % L, e = (i * 7 + i / L) % E, card = i % 2;
+        t.use(l, e, t.use_weight(0) * (1 + i % 5));
+        double cold = 1e300;
+        for (int k = 0; k < L * E; ++k)
+            if (const int32_t s = t.slot_of(k / E, k % E); s != ExpertHeat::kNone && (s >= S / 3) == (card == 1)) cold = std::min(cold, t.heat(k / E, k % E));
+        const bool resident = t.slot_of(l, e) != ExpertHeat::kNone;
+        const double mine = t.heat(l, e);
+        const int32_t got = t.take(l, e, L, E, card);
+        check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the card's coldest gives way");
+        check(got == ExpertHeat::kNone || (got >= S / 3) == (card == 1), "the place is the card's");
+    }
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

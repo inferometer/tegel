@@ -22,9 +22,9 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
-// INFERRUM-BEGIN: use the portable DP4A macro (sm_60 has no __dp4a)
+// TEGEL-BEGIN: use the portable DP4A macro (sm_60 has no __dp4a)
 #include "basalt/kernels/dp4a.hpp"
-// INFERRUM-END
+// TEGEL-END
 
 #include <cuda_runtime.h>
 
@@ -51,14 +51,14 @@ __host__ __device__ constexpr size_t sp_sc_bytes(int ng, int ch) { return sp_ali
 __host__ __device__ constexpr size_t sp_smem_bytes(int ng, int ch) { return sp_a_bytes(ng, ch) + sp_sc_bytes(ng, ch); }
 
 __device__ __forceinline__ void sp_cp_async_4(void* smem_ptr, const void* glob_ptr) {
-// INFERRUM-BEGIN: cp.async is sm_80+; older targets copy synchronously
+// TEGEL-BEGIN: cp.async is sm_80+; older targets copy synchronously
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     *reinterpret_cast<uint32_t*>(smem_ptr) = __ldg(reinterpret_cast<const uint32_t*>(glob_ptr));
 #else
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(a), "l"(glob_ptr));
 #endif
-// INFERRUM-END
+// TEGEL-END
 }
 
 template<int CH>
@@ -178,14 +178,14 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
                 for (int h = 0; h < NW; ++h) {
                     const uint32_t a = __byte_perm(cwv[0][h], cwv[1][h], 0x5140u), bb = __byte_perm(cwv[0][h], cwv[1][h], 0x7362u);
                     const uint32_t cc = __byte_perm(cwv[2][h], cwv[3][h], 0x5140u), dd = __byte_perm(cwv[2][h], cwv[3][h], 0x7362u);
-                    // INFERRUM-BEGIN: portable DP4A (sm_60 scalar fallback)
+                    // TEGEL-BEGIN: portable DP4A (sm_60 scalar fallback)
                     isum[4 * h + 0] = DP4A((int) __byte_perm(a, cc, 0x5410u), Qu, isum[4 * h + 0]);
                     isum[4 * h + 1] = DP4A((int) __byte_perm(a, cc, 0x7632u), Qu, isum[4 * h + 1]);
                     if constexpr (CH > 1) {
                         isum[4 * h + 2] = DP4A((int) __byte_perm(bb, dd, 0x5410u), Qu, isum[4 * h + 2]);
                         isum[4 * h + 3] = DP4A((int) __byte_perm(bb, dd, 0x7632u), Qu, isum[4 * h + 3]);
                     }
-                    // INFERRUM-END
+                    // TEGEL-END
                 }
             }
         }

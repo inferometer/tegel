@@ -1,5 +1,5 @@
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles: the TMA/mbarrier prompt attention is not built; refusing stub
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles: the TMA/mbarrier prompt attention is not built; refusing stub
 #include "basalt/models/museglimmer/kernels.hpp"
 #include <stdexcept>
 namespace basalt::models::museglimmer {
@@ -505,4 +505,4 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
 
 }  // namespace basalt::models::museglimmer
 
-#endif  // BASALT_INFERRUM_OLDGPU
+#endif  // BASALT_TEGEL_OLDGPU

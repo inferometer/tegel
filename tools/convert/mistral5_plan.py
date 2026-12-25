@@ -290,13 +290,42 @@ class Plan:
             return gen()
         return ("stream", src, dst, meth, exact, make)
 
-    def _emit(self, name: str, target: str, shape: list[int], spec):
-        kind, src, dst, meth, exact, make = spec
+    def _emit(self, name: str, target: str, shape: list[int], src: str):
+        if self._keep_q8(name, shape, [(src, False)]):
+            return
+        kind, src, dst, meth, exact, make = self._matrix_like(src, target)
         st = self.model.where[src][1].type_name if isinstance(src, str) and src in self.model.where else src
         if kind == "raw":
             self._add_raw(name, target, shape, src, meth)
         else:
             self._add_stream(name, target, shape, src, st if isinstance(src, str) else src, make, meth, exact)
+
+    def _keep_q8(self, name: str, shape: list[int], parts) -> bool:
+        """Without --compat-bf16, a matrix whose every source is Q8_0 keeps those bytes: `parts` are its (source,
+        rows are in Householder order) from the first row on."""
+        srcs = [src for src, _ in parts]
+        if self.compat or any(self.model.where[x][1].type_name != "Q8_0" for x in srcs):
+            return False
+        if len(parts) == 1 and not parts[0][1] and self.model.abs_range(srcs[0])[2] == type_bytes("Q8_0", shape):
+            self._add_raw(name, "Q8_0", shape, srcs[0], "copied as stored (Q8_0)")
+            return True
+        rows, cols = shape
+        row_bytes = type_bytes("Q8_0", [cols])
+        given = 0
+        for src in srcs:
+            sh = _esc_shape(self.model.where[src][1].shape)
+            if len(sh) != 2 or sh[0] != cols:
+                raise _err(f"{src}: shape {sh}, expected rows of {cols} values")
+            given += sh[1]
+        if given != rows:
+            raise _err(f"{name}: its sources have {given} rows, expected {rows}")
+        def gen():
+            for src, householder in parts:
+                a = np.frombuffer(self.reader.raw(src), dtype=np.uint8).reshape(-1, row_bytes)
+                yield (_unreorder_rows(a, self.geo.gdp_heads, self.geo.gdp_n) if householder else a).tobytes()
+        how = " | ".join(("unreordered " if h else "") + src.split(".", 2)[-1] for src, h in parts)
+        self._add_stream(name, "Q8_0", shape, srcs, ["Q8_0"] * len(srcs), gen, f"rows of {how} as stored (Q8_0)", True)
+        return True
 
     # ------------------------------------------------------------------ item builders
     def _build_items(self):
@@ -377,30 +406,33 @@ class Plan:
                          f"diagonal retention matrix inverted to logits (max_forget {self.max_forget:.9g})", False)
         # gdp_in: concat q, unreordered k, unreordered v, gate
         srcs = [g + "attn_q.weight", g + "attn_k.weight", g + "attn_v.weight", g + "attn_gate.weight"]
-        for x in srcs:
-            self._check(x, self.model.where[x][1].type_name, "MXFP8")
-        st = [self.model.where[x][1].type_name for x in srcs]
-        def gdp_in_gen(g=g, srcs=srcs):
-            q = self.reader.matrix(srcs[0]); k = _unreorder_rows(self.reader.matrix(srcs[1]), heads, n)
-            v = _unreorder_rows(self.reader.matrix(srcs[2]), heads, n); gate = self.reader.matrix(srcs[3])
-            for part in (q, k, v, gate):
-                yield _mxfp8_encode(part, g + "gdp_in")
-        self._add_stream(b + "gdp_in", "MXFP8", [conv_q + conv_k + conv_v + gdp_out, H], srcs, st,
-                         lambda make=gdp_in_gen: make(),
-                         "concat attn_q | unreordered attn_k | unreordered attn_v | attn_gate -> MXFP8 (own scales)", False)
+        if not self._keep_q8(b + "gdp_in", [conv_q + conv_k + conv_v + gdp_out, H],
+                             list(zip(srcs, (False, True, True, False)))):
+            for x in srcs:
+                self._check(x, self.model.where[x][1].type_name, "MXFP8")
+            st = [self.model.where[x][1].type_name for x in srcs]
+            def gdp_in_gen(g=g, srcs=srcs):
+                q = self.reader.matrix(srcs[0]); k = _unreorder_rows(self.reader.matrix(srcs[1]), heads, n)
+                v = _unreorder_rows(self.reader.matrix(srcs[2]), heads, n); gate = self.reader.matrix(srcs[3])
+                for part in (q, k, v, gate):
+                    yield _mxfp8_encode(part, g + "gdp_in")
+            self._add_stream(b + "gdp_in", "MXFP8", [conv_q + conv_k + conv_v + gdp_out, H], srcs, st,
+                             lambda make=gdp_in_gen: make(),
+                             "concat attn_q | unreordered attn_k | unreordered attn_v | attn_gate -> MXFP8 (own scales)", False)
         # gdp_ab: ssm_alpha | unreordered ssm_beta -> BF16
         ab_srcs = [g + "ssm_alpha.weight", g + "ssm_beta.weight"]
-        for x in ab_srcs:
-            self._check(x, self.model.where[x][1].type_name, "BF16")
-        st_ab = [self.model.where[x][1].type_name for x in ab_srcs]
-        def gdp_ab_gen(g=g):
-            a = self.reader.matrix(g + "ssm_alpha.weight")
-            bt = _unreorder_rows(self.reader.matrix(g + "ssm_beta.weight"), heads, n)
-            yield _bf16_bytes(a)
-            yield _bf16_bytes(bt)
-        self._add_stream(b + "gdp_ab", "BF16", [heads + heads * n, H], ab_srcs, st_ab,
-                         lambda make=gdp_ab_gen: make(),
-                         "ssm_alpha | unreordered ssm_beta -> BF16", False)
+        if not self._keep_q8(b + "gdp_ab", [heads + heads * n, H], list(zip(ab_srcs, (False, True)))):
+            for x in ab_srcs:
+                self._check(x, self.model.where[x][1].type_name, "BF16")
+            st_ab = [self.model.where[x][1].type_name for x in ab_srcs]
+            def gdp_ab_gen(g=g):
+                a = self.reader.matrix(g + "ssm_alpha.weight")
+                bt = _unreorder_rows(self.reader.matrix(g + "ssm_beta.weight"), heads, n)
+                yield _bf16_bytes(a)
+                yield _bf16_bytes(bt)
+            self._add_stream(b + "gdp_ab", "BF16", [heads + heads * n, H], ab_srcs, st_ab,
+                             lambda make=gdp_ab_gen: make(),
+                             "ssm_alpha | unreordered ssm_beta -> BF16", False)
         # gdp_conv: F32 [channels, k], split q/k/v, unreorder k/v
         conv_src = g + "ssm_conv1d.weight"
         self._check(conv_src, self.model.where[conv_src][1].type_name, "F32")
@@ -430,8 +462,7 @@ class Plan:
         self._emit_vec(b + "gdp_dt_bias", "F32", [heads], self._vector(g + "ssm_dt.bias", "F32", [heads]))
         self._emit_vec(b + "gdp_norm", "F32", [gdp_out], self._vector(g + "ssm_norm.weight", "F32", [gdp_out]))
         # gdp_out is the down projection [H, gdp_out]
-        self._emit(b + "gdp_out", "MXFP8", [H, gdp_out],
-                   self._matrix_like(g + "attn_output.weight", "MXFP8"))
+        self._emit(b + "gdp_out", "MXFP8", [H, gdp_out], g + "attn_output.weight")
 
     def _sdsa_items(self, b: str, g: str):
         geo = self.geo
@@ -454,48 +485,51 @@ class Plan:
                          f"diagonal retention matrix inverted to logits (max_forget {self.max_forget:.9g})", False)
         # attn_qkv
         srcs = [g + "attn_q.weight", g + "attn_k.weight", g + "attn_v.weight"]
-        for x in srcs:
-            self._check(x, self.model.where[x][1].type_name, "MXFP8")
-        st = [self.model.where[x][1].type_name for x in srcs]
-        def qkv_gen(srcs=srcs):
+        if not self._keep_q8(b + "attn_qkv", [q_rows + 2 * geo.head_dim, H], [(x, False) for x in srcs]):
             for x in srcs:
-                yield _mxfp8_encode(self.reader.matrix(x), x)
-        self._add_stream(b + "attn_qkv", "MXFP8", [q_rows + 2 * geo.head_dim, H], srcs, st,
-                         lambda make=qkv_gen: make(), "concat attn_q | attn_k | attn_v -> MXFP8 (own scales)", False)
-        self._emit(b + "attn_out", "MXFP8", [H, q_rows], self._matrix_like(g + "attn_output.weight", "MXFP8"))
-        self._emit(b + "idx_q", "MXFP8", [geo.idx_heads * geo.idx_dim, H],
-                   self._matrix_like(g + "indexer.attn_q_b.weight", "MXFP8"))
+                self._check(x, self.model.where[x][1].type_name, "MXFP8")
+            st = [self.model.where[x][1].type_name for x in srcs]
+            def qkv_gen(srcs=srcs):
+                for x in srcs:
+                    yield _mxfp8_encode(self.reader.matrix(x), x)
+            self._add_stream(b + "attn_qkv", "MXFP8", [q_rows + 2 * geo.head_dim, H], srcs, st,
+                             lambda make=qkv_gen: make(), "concat attn_q | attn_k | attn_v -> MXFP8 (own scales)", False)
+        self._emit(b + "attn_out", "MXFP8", [H, q_rows], g + "attn_output.weight")
+        self._emit(b + "idx_q", "MXFP8", [geo.idx_heads * geo.idx_dim, H], g + "indexer.attn_q_b.weight")
         # idx_kw: BF16 of indexer.attn_k | indexer.proj padded to a multiple of 16 rows
         kw_srcs = [g + "indexer.attn_k.weight", g + "indexer.proj.weight"]
-        meta = []
-        for x in kw_srcs:
-            t = self.model.where[x][1]
-            if t.type_name == "F32":
-                # an exact BF16 F32 segment is allowed without --compat-bf16 if every low 16 bit is zero
-                raw = self.reader.raw(x)
-                exact = not bool(np.count_nonzero(np.frombuffer(raw, dtype="<u4") & np.uint32(0xFFFF)))
-                if exact:
-                    meta.append((f"F32 -> BF16 exact (low 16 bits zero)", True))
-                else:
-                    self._check(x, "F32", "BF16")
-                    meta.append((f"F32 -> BF16 round-to-nearest-even (--compat-bf16)", False))
-            else:
-                meth, exact = self._check(x, t.type_name, "BF16")
-                meta.append((meth, exact))
         pad_rows = (-(geo.idx_dim + geo.idx_heads)) % 16
-        st_kw = [self.model.where[x][1].type_name for x in kw_srcs]
-        def idx_kw_gen(g=g):
-            parts = []
+        if self._keep_q8(b + "idx_k", [geo.idx_dim, H], [(kw_srcs[0], False)]):
+            self._emit_bf16_matrix(b + "idx_w", [geo.idx_heads, H], kw_srcs[1])
+        else:
+            meta = []
             for x in kw_srcs:
-                parts.append(self.reader.matrix(x))
-            cat = np.concatenate(parts, axis=0)
-            out = _bf16_bytes(cat)
-            if pad_rows:
-                out += bytes(pad_rows * H * 2)
-            yield out
-        self._add_stream(b + "idx_kw", "BF16", [geo.idx_dim + geo.idx_heads + pad_rows, H], kw_srcs, st_kw,
-                         lambda make=idx_kw_gen: make(),
-                         "concat indexer.attn_k | indexer.proj padded to 16 rows -> BF16", False)
+                t = self.model.where[x][1]
+                if t.type_name == "F32":
+                    # an exact BF16 F32 segment is allowed without --compat-bf16 if every low 16 bit is zero
+                    raw = self.reader.raw(x)
+                    exact = not bool(np.count_nonzero(np.frombuffer(raw, dtype="<u4") & np.uint32(0xFFFF)))
+                    if exact:
+                        meta.append((f"F32 -> BF16 exact (low 16 bits zero)", True))
+                    else:
+                        self._check(x, "F32", "BF16")
+                        meta.append((f"F32 -> BF16 round-to-nearest-even (--compat-bf16)", False))
+                else:
+                    meth, exact = self._check(x, t.type_name, "BF16")
+                    meta.append((meth, exact))
+            st_kw = [self.model.where[x][1].type_name for x in kw_srcs]
+            def idx_kw_gen(g=g):
+                parts = []
+                for x in kw_srcs:
+                    parts.append(self.reader.matrix(x))
+                cat = np.concatenate(parts, axis=0)
+                out = _bf16_bytes(cat)
+                if pad_rows:
+                    out += bytes(pad_rows * H * 2)
+                yield out
+            self._add_stream(b + "idx_kw", "BF16", [geo.idx_dim + geo.idx_heads + pad_rows, H], kw_srcs, st_kw,
+                             lambda make=idx_kw_gen: make(),
+                             "concat indexer.attn_k | indexer.proj padded to 16 rows -> BF16", False)
         self._emit_vec(b + "idx_q_norm", "F32", [H], self._vector(g + "indexer.q_norm.weight", "F32", [H]))
         self._emit_vec(b + "idx_q_norm_b", "F32", [H], self._vector(g + "indexer.q_norm.bias", "F32", [H]))
         self._emit_vec(b + "idx_k_norm", "F32", [geo.idx_dim], self._vector(g + "indexer.k_norm.weight", "F32", [geo.idx_dim]))
@@ -519,8 +553,8 @@ class Plan:
                          self.model.where[g + "hc_ffn_mix.weight"][1].type_name,
                          lambda r=ret: iter([_f32_bytes(r)]),
                          f"diagonal retention matrix inverted to logits (max_forget {self.max_forget:.9g})", False)
-        self._emit(b + "ffn_up", "MXFP8", [geo.dense_ff, H], self._matrix_like(g + "ffn_up.weight", "MXFP8"))
-        self._emit(b + "ffn_down", "MXFP8", [H, geo.dense_ff], self._matrix_like(g + "ffn_down.weight", "MXFP8"))
+        self._emit(b + "ffn_up", "MXFP8", [geo.dense_ff, H], g + "ffn_up.weight")
+        self._emit(b + "ffn_down", "MXFP8", [H, geo.dense_ff], g + "ffn_down.weight")
 
     def _moe_items(self, b: str, g: str):
         geo = self.geo
@@ -551,10 +585,12 @@ class Plan:
         self._emit_bf16_matrix(b + "moe_lat_down", [geo.latent, H], g + "ffn_latent_down.weight")
         self._emit_vec(b + "moe_lat_norm", "F32", [geo.latent], self._vector(g + "ffn_routed_norm.weight", "F32", [geo.latent]))
         self._emit_bf16_matrix(b + "moe_lat_up", [H, geo.latent], g + "ffn_latent_up.weight")
-        self._emit(b + "shexp_up", "MXFP8", [geo.expert_ff, H], self._matrix_like(g + "ffn_up_shexp.weight", "MXFP8"))
-        self._emit(b + "shexp_down", "MXFP8", [H, geo.expert_ff], self._matrix_like(g + "ffn_down_shexp.weight", "MXFP8"))
+        self._emit(b + "shexp_up", "MXFP8", [geo.expert_ff, H], g + "ffn_up_shexp.weight")
+        self._emit(b + "shexp_down", "MXFP8", [H, geo.expert_ff], g + "ffn_down_shexp.weight")
 
     def _emit_bf16_matrix(self, name: str, shape: list[int], src: str):
+        if self._keep_q8(name, shape, [(src, False)]):
+            return
         t = self.model.where[src][1]
         st = t.type_name
         if st == "BF16":
@@ -598,7 +634,7 @@ class Plan:
                 raise _err("token_embd.weight: BF16 byte size mismatch")
             self.items.append(OutItem("token_embd", "BF16", [V, H], "copied as stored (BF16)", nbytes, raw=(p, off, size)))
             self._record("token_embd", "token_embd.weight", st, "BF16", "copied as stored (BF16)", True)
-        else:
+        elif not self._keep_q8("token_embd", [V, H], [("token_embd.weight", False)]):
             meth, exact = self._check("token_embd", st, "BF16")
             def tok_gen():
                 for r0, r1, arr in self.reader_rows("token_embd.weight", 256):
@@ -615,7 +651,7 @@ class Plan:
                 raise _err("output.weight: MXFP8 byte size mismatch")
             self.items.append(OutItem("output", "MXFP8", [V, H], "copied as stored (MXFP8)", nbytes, raw=(p, off, size)))
             self._record("output", "output.weight", st, "MXFP8", "copied as stored (MXFP8)", True)
-        else:
+        elif not self._keep_q8("output", [V, H], [("output.weight", False)]):
             meth, exact = self._check("output", st, "MXFP8")
             def out_gen():
                 for r0, r1, arr in self.reader_rows("output.weight", 256):
@@ -749,6 +785,10 @@ def type_bytes(type_name: str, shape: list[int]) -> int:
         return 4 * n
     if type_name == "BF16":
         return 2 * n
+    if type_name == "Q8_0":
+        if n % 32:
+            raise _err(f"Q8_0 tensor {shape} has {n} values, not whole 32-value blocks")
+        return n // 32 * 34
     if type_name == "MXFP8":
         if n % 128:
             raise _err(f"MXFP8 tensor {shape} has {n} values, not whole 128-value blocks")

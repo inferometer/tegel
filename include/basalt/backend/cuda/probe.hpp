@@ -1,4 +1,4 @@
-// include/basalt/backend/cuda/probe.hpp - CUDA device capability probe and old-GPU profile gating (Inferrum, T2).
+// include/basalt/backend/cuda/probe.hpp - CUDA device capability probe and old-GPU profile gating (Tegel, T2).
 //
 // Fork-owned, additive to T0's backend/cuda/arch.hpp. Header-only pure pieces (no CUDA headers) are used by host
 // seams (cuda_cc.hpp, gpu_select, device.cu) and unit tests; the CUDA-runtime queries and Device creation live in
@@ -7,7 +7,7 @@
 // Behaviour:
 //   * old-GPU profiles (legacy: sm_60/61/70/72/75/80/86; modern: sm_75/80/86) accept exactly their compiled target
 //     architectures. Ada (sm_89), Blackwell (sm_100/120/121) and every non-target CC are refused with a clear message.
-//   * Upstream profile (INFERRUM_PROFILE=upstream) builds no Inferrum CUDA backends; the probe refuses with an
+//   * Upstream profile (TEGEL_PROFILE=upstream) builds no Tegel CUDA backends; the probe refuses with an
 //     explicit message so upstream single-CC host code paths stay in charge.
 //   * DeviceCaps are filled from T0's CudaArchTraits via cuda_arch_of()/apply_cuda_arch_caps() and the runtime
 //     attributes supplied by the caller.
@@ -28,11 +28,11 @@ namespace basalt::backend::cuda {
 enum class Profile : uint8_t { Upstream = 0, Legacy, Modern, Unknown };
 
 inline constexpr Profile compiled_profile() {
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     return Profile::Legacy;
-#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
     return Profile::Modern;
-#elif defined(BASALT_INFERRUM_OLDGPU)
+#elif defined(BASALT_TEGEL_OLDGPU)
     return Profile::Unknown;  // old-GPU build without a resolved legacy/modern profile: fail closed
 #else
     return Profile::Upstream;
@@ -99,17 +99,17 @@ struct CudaDeviceProps {
     bool integrated = false;
 };
 
-/// Human-readable description of an unsupported CC for diagnostics ("sm_89 (Ada) is not an Inferrum target").
+/// Human-readable description of an unsupported CC for diagnostics ("sm_89 (Ada) is not a Tegel target").
 inline std::string unsupported_cc_class(int major, int minor) {
     const int cc = major * 10 + minor;
     const std::string sm = "sm_" + std::to_string(cc);
     switch (cc) {
-        case 89: return sm + " (Ada) is not an Inferrum target";
-        case 90: return sm + " (Hopper) is not an Inferrum target";
-        case 100: return sm + " (Blackwell datacenter) is not an Inferrum target";
+        case 89: return sm + " (Ada) is not a Tegel target";
+        case 90: return sm + " (Hopper) is not a Tegel target";
+        case 100: return sm + " (Blackwell datacenter) is not a Tegel target";
         case 120:
-        case 121: return sm + " (Blackwell) is not supported by Inferrum old-GPU builds";
-        default: return sm + " is not a supported Inferrum CUDA target";
+        case 121: return sm + " (Blackwell) is not supported by Tegel old-GPU builds";
+        default: return sm + " is not a supported Tegel CUDA target";
     }
 }
 
@@ -128,15 +128,15 @@ inline Result cuda_caps_from_props(const CudaDeviceProps& p, DeviceCaps& out, st
 
     if (prof == Profile::Upstream) {
         return fail(Status::Refused,
-                    label + ": Inferrum CUDA backend probing/selection is disabled in the upstream single-CC profile "
-                            "(INFERRUM_PROFILE=upstream, sm_120/121); configure INFERRUM_PROFILE=legacy or modern");
+                    label + ": Tegel CUDA backend probing/selection is disabled in the upstream single-CC profile "
+                            "(TEGEL_PROFILE=upstream, sm_120/121); configure TEGEL_PROFILE=legacy or modern");
     }
     if (prof == Profile::Unknown) {
-        return fail(Status::Error, label + ": BASALT_INFERRUM_OLDGPU is set without a resolved legacy/modern profile");
+        return fail(Status::Error, label + ": BASALT_TEGEL_OLDGPU is set without a resolved legacy/modern profile");
     }
     if (p.cc_major <= 0) {
         return fail(Status::Refused, label + " reports an unknown compute capability (" + std::to_string(p.cc_major) +
-                                         "." + std::to_string(p.cc_minor) + "); cannot select an Inferrum CUDA backend");
+                                         "." + std::to_string(p.cc_minor) + "); cannot select a Tegel CUDA backend");
     }
     const auto arch = cuda_arch_of(p.cc_major, p.cc_minor);
     if (!arch.has_value()) {

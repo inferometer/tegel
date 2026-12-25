@@ -17,11 +17,11 @@ foreach(input IN LISTS INPUTS)
     message(FATAL_ERROR "cuobjdump failed for ${input}: ${result} ${diagnostic}")
   endif()
   string(REGEX MATCHALL "STACK:[ \t]*[0-9]+" frames "${usage}")
-  # INFERRUM-BEGIN: old-GPU profile stub archives carry host-only objects with no kernels; skip them
+  # TEGEL-BEGIN: old-GPU profile stub archives carry host-only objects with no kernels; skip them
   if(NOT frames)
     continue()
   endif()
-  # INFERRUM-END
+  # TEGEL-END
   set(found_kernels TRUE)
   foreach(frame IN LISTS frames)
     string(REGEX REPLACE "^STACK:[ \t]*" "" bytes "${frame}")

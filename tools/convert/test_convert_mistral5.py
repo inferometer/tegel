@@ -325,6 +325,15 @@ class Synth:
         return path
 
 
+class ExactProj(Synth):
+    """The indexer's F32 weights hold BF16 values, as in Unsloth's files: without --compat-bf16 the dense tensors convert."""
+
+    def add_f32_mat(self, name, arr, shape):
+        if name.endswith("indexer.proj.weight"):
+            arr = _decode_bf16(bf16_round(arr.reshape(-1))).reshape(arr.shape)
+        super().add_f32_mat(name, arr, shape)
+
+
 def make_gguf(path, **kw):
     s = Synth(**kw).make()
     s.write(path)
@@ -556,7 +565,7 @@ class Mistral5GGUFTest(unittest.TestCase):
 
     def test_non_mxfp4_experts_refused_without_compat(self):
         gguf = self.t / "q8exp.gguf"
-        make_gguf(gguf, experts_mode=("mxfp4", "q8"))
+        ExactProj(experts_mode=("mxfp4", "q8")).make().write(gguf)
         with self.assertRaises(SystemExit) as cm:
             self.convert(gguf=gguf, compat_bf16=False)
         msg = str(cm.exception)
@@ -572,6 +581,38 @@ class Mistral5GGUFTest(unittest.TestCase):
         msg = str(cm.exception)
         self.assertIn("--compat-bf16", msg)
         self.assertFalse((self.t / "out.basalt").exists())
+
+    def test_q8_0_matrices_stay_as_stored_without_compat(self):
+        s = ExactProj().make()
+        _, gguf = self.convert(s=s, compat_bf16=False)
+        pack = self.t / "out.basalt"
+        m = ModelFile(str(pack))
+        meta = json.loads(m.read("meta"))
+        blob = m.read("gguf")
+
+        def rows(name, n):
+            e = meta["tensors"][name]
+            self.assertEqual((e["type"], e["type_id"]), ("Q8_0", 8), name)
+            return np.frombuffer(blob, np.uint8, e["bytes"], e["offset"]).reshape(n, -1)
+
+        def src(name, n, householder=False):
+            a = np.frombuffer(s.raw[name], np.uint8).reshape(n, -1)
+            return GM._unreorder_rows(a, GDP_HEADS, GDP_N) if householder else a
+
+        b = "blk.0."
+        want = [src(b + "attn_q.weight", CONV_Q), src(b + "attn_k.weight", CONV_K, True),
+                src(b + "attn_v.weight", CONV_V, True), src(b + "attn_gate.weight", GDP_OUT)]
+        np.testing.assert_array_equal(rows("blk.0.gdp_in", CONV_Q + CONV_K + CONV_V + GDP_OUT), np.concatenate(want))
+        want = [src(b + "ssm_alpha.weight", GDP_HEADS), src(b + "ssm_beta.weight", GDP_HEADS * GDP_N, True)]
+        np.testing.assert_array_equal(rows("blk.0.gdp_ab", GDP_HEADS * (1 + GDP_N)), np.concatenate(want))
+        for name, source, n in (("token_embd", "token_embd.weight", VOCAB), ("output", "output.weight", VOCAB),
+                                ("blk.0.gdp_out", "blk.0.attn_output.weight", H),
+                                ("blk.2.idx_k", "blk.1.indexer.attn_k.weight", IDX_DIM), ("blk.1.ffn_up", "blk.0.ffn_up.weight", DENSE_FF)):
+            np.testing.assert_array_equal(rows(name, n), src(source, n), name)
+        for name in ("blk.4.moe_router", "blk.2.idx_w"):   # F32 in the GGUF, of BF16 values
+            self.assertEqual(meta["tensors"][name]["type"], "BF16", name)
+        self.assertNotIn("blk.2.idx_kw", meta["tensors"])
+        self.assertTrue(verify_pack.verify(str(pack), str(gguf), 2))
 
     def test_f16_retention_diagonal_edge(self):
         gguf = self.t / "f16mix.gguf"

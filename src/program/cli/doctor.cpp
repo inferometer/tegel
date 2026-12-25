@@ -54,10 +54,10 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
     if (!known)
         return {true, "the NVIDIA management library (NVML) did not load, so the GPUs cannot be listed: reinstall the "
                       "NVIDIA driver from " + std::string(kDriverUrl)};
-    // INFERRUM-BEGIN: old-GPU multi-arch profile diagnostics (build_cc == 0; upstream passes 120/121)
-#if defined(BASALT_INFERRUM_OLDGPU)
+    // TEGEL-BEGIN: old-GPU multi-arch profile diagnostics (build_cc == 0; upstream passes 120/121)
+#if defined(BASALT_TEGEL_OLDGPU)
     if (build_cc == 0) {
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
         const char* profile = "legacy";
         const char* archs = "sm_60/61/70/72/75/80/86";
         const char* dotted = "6.0/6.1/7.0/7.2/7.5/8.0/8.6";
@@ -65,7 +65,7 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
             const int cc = major * 10 + minor;
             return cc == 60 || cc == 61 || cc == 70 || cc == 72 || cc == 75 || cc == 80 || cc == 86;
         };
-#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
         const char* profile = "modern";
         const char* archs = "sm_75/80/86";
         const char* dotted = "7.5/8.0/8.6";
@@ -91,16 +91,16 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
         }
         if (cards.empty())
             return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): this " + std::string(profile) +
-                              " Inferrum build needs an NVIDIA GPU of compute capability " + archs + " (" + dotted + ")"};
+                              " Tegel build needs an NVIDIA GPU of compute capability " + archs + " (" + dotted + ")"};
         if (!usable)
             return {true, "no GPU of a supported compute capability (" + std::string(archs) + ") is visible (found " +
                               found + "): this " + profile +
-                              " Inferrum build supports Pascal through Ampere only (Ada sm_89 and Blackwell sm_120/121 "
+                              " Tegel build supports Pascal through Ampere only (Ada sm_89 and Blackwell sm_120/121 "
                               "are not targets)"};
         return {false, found};
     }
 #endif
-    // INFERRUM-END
+    // TEGEL-END
     const std::string need = cc_text(build_cc / 10, build_cc % 10);
     std::string found;
     bool usable = false;
