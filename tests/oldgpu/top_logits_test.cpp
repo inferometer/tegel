@@ -4,6 +4,7 @@
 #include "oldgpu/top_logits.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -55,8 +56,8 @@ struct Card {
     }
     ~Card() { cudaFree(x), cudaFree(scratch), cudaFree(list), cudaStreamDestroy(stream); }
     void rows(const std::vector<float>& all) { cu(cudaMemcpy(x, all.data(), all.size() * sizeof(float), cudaMemcpyHostToDevice), "upload"); }
-    std::vector<TopLogit> top(int rows, int cols, int n) {
-        cu(top_logits(x, rows, cols, n, list, scratch, stream), "top_logits");
+    std::vector<TopLogit> top(int rows, int cols, int n, float temperature = 0.0f) {
+        cu(top_logits(x, rows, cols, n, temperature, list, scratch, stream), "top_logits");
         std::vector<TopLogit> l(static_cast<size_t>(rows * top_room(n)));
         cu(cudaStreamSynchronize(stream), "top_logits");
         cu(cudaMemcpy(l.data(), list, l.size() * sizeof(TopLogit), cudaMemcpyDeviceToHost), "readback");
@@ -66,12 +67,8 @@ struct Card {
 
 /// Row r's list by ascending index; empty when it was cut short.
 ShortList listed(const std::vector<TopLogit>& all, int r, int n) {
-    const TopLogit* l = all.data() + r * top_room(n);
     ShortList s;
-    if (l->index >= top_room(n)) return s;
-    std::vector<TopLogit> v(l + 1, l + 1 + l->index);
-    std::sort(v.begin(), v.end(), [](const TopLogit& a, const TopLogit& b) { return a.index < b.index; });
-    for (const TopLogit& t : v) s.ids.push_back(t.index), s.logits.push_back(t.value);
+    (void) basalt::oldgpu::add_listed(all.data() + r * top_room(n), n, 0, s);
     return s;
 }
 
@@ -84,19 +81,24 @@ void test_lists(Card& card) {
                 all.insert(all.end(), x.begin(), x.end());
             }
             card.rows(all);
-            const std::vector<TopLogit> got = card.top(4, cols, n);
+            const float temperature = n == 1 ? 0.0f : 20.0f / static_cast<float>(n + 10);
+            const std::vector<TopLogit> got = card.top(4, cols, n, temperature);
             for (int r = 0; r < 4; ++r) {
                 const std::string what = "row kind " + std::to_string(r) + ", " + std::to_string(cols) + " values, highest " + std::to_string(n);
                 const float* x = all.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
                 const TopLogit* head = got.data() + r * top_room(n);
                 const long long from = std::count_if(x, x + cols, [&](float v) { return v >= head->value; });
                 check(head->index == from && from >= std::min(n, cols), what + ": as many values as there are from the lowest on");
-                if (r == 0 && n <= basalt::oldgpu::most_top(cols)) check(head->index < top_room(n), what + ": a usual row has room");
+                if (r == 0 && n <= basalt::oldgpu::most_top(cols)) check(head->index <= top_room(n) - kTopHead, what + ": a usual row has room");
                 const ShortList s = listed(got, r, n);
                 bool same = true;
                 for (size_t i = 0; i < s.ids.size(); ++i)
                     same = same && (i == 0 || s.ids[i] > s.ids[i - 1]) && s.logits[i] == x[s.ids[i]] && s.logits[i] >= head->value;
                 check(same, what + ": the values with their indices");
+                double sum = 0.0;
+                for (int i = cols; temperature > 0.0f && i-- > 0;) sum += std::exp((static_cast<double>(x[i]) - head->value) / temperature);
+                if (std::isfinite(head->value))   // there is none to refer to in a row with fewer groups than n
+                    check(std::fabs(std::bit_cast<double>(head[1]) - sum) <= 1e-11 * sum, what + ": the sum of the weights");
             }
         }
 }
@@ -104,7 +106,7 @@ void test_lists(Card& card) {
 /// The same picks from the lists as from the whole rows, over many draws and settings.
 void test_picks(Card& card) {
     constexpr int kCols = 248320, kDraws = 100;
-    int drawn = 0, lists = 0, picks = 0;
+    int drawn = 0, lists = 0, picks = 0, undecided = 0;
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
     std::vector<int> seen;
     for (int round = 0; round < 60; ++round) {
@@ -127,9 +129,10 @@ void test_picks(Card& card) {
             p.penalty_last_n = 64, p.penalty_repeat = 1.0f + 0.3f * u(rng), p.penalty_freq = u(rng), p.penalty_present = 1.5f * u(rng);
             p.greedy = round % 10 == 1;
         }
+        if (round % 4 == 2) p.top_k = 0;
         const int n = basalt::model::short_list_len(p, d, kCols);
         check(n > 0 && n <= kMostTop, "these settings take a list");
-        const ShortList list = listed(card.top(1, kCols, n), 0, n);
+        const ShortList list = listed(card.top(1, kCols, n, basalt::model::needs_sums(p) ? p.temperature : 0.0f), 0, n);
         if (list.ids.empty()) continue;   // cut short by ties: the runtime takes the whole row
         ++lists;
         seen.assign(kCols, 0);
@@ -138,6 +141,10 @@ void test_picks(Card& card) {
             int32_t whole = -1, part = -2;
             std::string err;
             const bool ok = basalt::model::sample_host(x.data(), kCols, p, d, whole, err) && basalt::model::sample_short(list, p, d, part, err);
+            if (ok && part == -1 && p.top_k == 0) {
+                ++undecided;
+                continue;
+            }
             if (!ok || whole != part) {
                 check(false, "round " + std::to_string(round) + ": the pick from the list is the whole row's");
                 break;
@@ -146,7 +153,7 @@ void test_picks(Card& card) {
         }
     }
     check(lists >= 30, "most rounds had a list");
-    std::printf("  %d draws from %d lists, %d different picks a list on average\n", drawn, lists, picks / std::max(lists, 1));
+    std::printf("  %d draws from %d lists, %d of them left to the row, %d different picks a list on average\n", drawn, lists, undecided, picks / std::max(lists, 1));
 }
 
 /// Settings that no short list serves.
@@ -162,8 +169,10 @@ void test_whole_rows() {
     check(basalt::model::short_list_len(p, d, 100) == 24, "and one for every penalised token");
     p.penalty_present = -1.0f;
     check(basalt::model::short_list_len(p, d, 100) == 0, "a penalty that raises tokens takes the row");
-    d = {}, p.penalty_present = 0.0f, p.top_k = 0;
-    check(basalt::model::short_list_len(p, d, 100) == 0, "no top_k takes the row");
+    p.penalty_present = 1.0f, p.top_k = 0;
+    check(basalt::model::short_list_len(p, d, 1000) == 0, "penalties without a top_k take the row");
+    d = {}, p.penalty_present = 0.0f;
+    check(basalt::model::short_list_len(p, d, 1000) > 0 && basalt::model::needs_sums(p), "no top_k takes a list with its sum");
     p.top_k = 99;
     check(basalt::model::short_list_len(p, d, 100) == 0, "a list as long as the row is the row");
     p.top_k = 20, d.bias = bias.data();
@@ -174,20 +183,20 @@ void test_whole_rows() {
 
 void bench(Card& card, int cols) {
     card.rows(row_of(0, cols));
-    for (const int n : {21, 200}) {
+    for (const auto& [n, temperature] : {std::pair{21, 0.0f}, {200, 0.0f}, {256, 0.8f}}) {
         double best = 1e9;
         for (int round = 0; round < 20; ++round) {
             cudaEvent_t a, b;
             cu(cudaEventCreate(&a), "event"), cu(cudaEventCreate(&b), "event");
             cu(cudaEventRecord(a, card.stream), "event");
-            for (int i = 0; i < 20; ++i) cu(top_logits(card.x, 1, cols, n, card.list, card.scratch, card.stream), "top_logits");
+            for (int i = 0; i < 20; ++i) cu(top_logits(card.x, 1, cols, n, temperature, card.list, card.scratch, card.stream), "top_logits");
             cu(cudaEventRecord(b, card.stream), "event"), cu(cudaEventSynchronize(b), "event");
             float ms = 0.0f;
             cu(cudaEventElapsedTime(&ms, a, b), "event");
             best = std::min(best, static_cast<double>(ms) * 1000.0 / 20.0);
             cudaEventDestroy(a), cudaEventDestroy(b);
         }
-        std::printf("  bench highest %d of %d: %.1f us, %.0f GB/s\n", n, cols, best, 2.0 * cols * sizeof(float) / best / 1e3);
+        std::printf("  bench highest %d of %d%s: %.1f us, %.0f GB/s\n", n, cols, temperature > 0.0f ? " and the sum" : "", best, 2.0 * cols * sizeof(float) / best / 1e3);
     }
 }
 

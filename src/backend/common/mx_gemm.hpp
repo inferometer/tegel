@@ -31,18 +31,19 @@ struct Mxfp8 {
 /// Finds `m.top` from the rows in host memory. False when the scales span more than the tensor-core path holds exactly.
 bool mxfp8_top(const uint8_t* host, Mxfp8& m);
 
-/// FP32 products, a few rows: x [rows][n_in], out [rows][n_out].
-bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, std::string& err);
+/// FP32 products, a few rows: x [rows][n_in], out [rows][n_out]. `ld_out` in this and the products below: the values from
+/// one row of out to the next, 0 for n_out.
+bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, std::string& err, int ld_out = 0);
 /// Many rows on the FP16 tensor cores (FP32 products on a card without them): the weights exact, x rounded to FP16 in
 /// `scratch` (rows * n_in uint16).
-bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err);
+bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err, int ld_out = 0);
 
 struct Q8 {
     const uint8_t* w = nullptr;
     int n_out = 0, n_in = 0;   ///< n_in a multiple of 128
 };
 /// FP32 products, a few rows, the weights exact.
-bool q8_rows(cudaStream_t s, const Q8& m, const float* x, float* out, int rows, std::string& err);
+bool q8_rows(cudaStream_t s, const Q8& m, const float* x, float* out, int rows, std::string& err, int ld_out = 0);
 
 struct Bf16 {
     const uint16_t* w = nullptr;
@@ -53,9 +54,9 @@ struct Bf16 {
 void bf16_top(const uint16_t* host, Bf16& m);
 
 /// FP32 products, a few rows.
-bool bf16_rows(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, std::string& err);
+bool bf16_rows(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, std::string& err, int ld_out = 0);
 /// Many rows on the FP16 tensor cores, as mxfp8_batch: weights under 2^-29 of the largest round, x rounds to FP16.
-bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err);
+bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err, int ld_out = 0);
 
 /// One row of a routed expert's product.
 struct Item {
@@ -73,5 +74,7 @@ struct Runs {
 /// A blob is up [n_ff][n_in] then down [n_in][n_ff], MXFP4 rows. h holds items * n_ff floats.
 bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,
                    float* h, float* out, std::string& err);
+/// Its first half, h.
+bool mxfp4_hidden(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x, float* h, std::string& err);
 
 }  // namespace basalt::backend::mx

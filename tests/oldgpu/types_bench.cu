@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
             std::printf(" | %d row%s %.3f ms %.0f GB/s", n, n == 1 ? "" : "s", ms, bytes / ms / 1e6);
         }
         const int type = static_cast<int>(f);
-        if (mmq::fits(type, kOut)) {
+        if (f != QuantFormat::MXFP8 && mmq::fits(type, kOut)) {   // MXFP8's activation codes are not in an old-GPU build
             const bool sixteen = f != QuantFormat::Q2_K;
             for (const bool wide : {false, true}) {
                 if (wide && !sixteen) continue;
