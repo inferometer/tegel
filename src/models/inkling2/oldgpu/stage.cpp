@@ -331,7 +331,7 @@ void Stage::control(const Layer& w, int first, int n, const float* const* cur, c
 bool Stage::project(const Layer& w, const Visit& v, int rows, bool cores, std::string& err) {
     const bool apart = w.full || v.pass > 0;
     const float *xq = in_[0], *xk = in_[apart ? 1 : 0], *xv = in_[apart ? 2 : 0];
-    if (rows == 1) {
+    if (rows == 1 && !cores) {
         Projected& o = of_row_;
         o.v = o.k + (w.full ? w.of_k.n_out : w.k.n_out), o.v_taps = o.v + w.v.n_out;
         if (!apart) return dense_.run(stream_, w.all, xq, o.q, 1, false, err);
@@ -364,7 +364,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
     }
     if (!project(w, v, rows, cores, err)) return false;
-    const Projected& p = rows == 1 ? of_row_ : of_rows_;
+    const Projected& p = rows == 1 && !cores ? of_row_ : of_rows_;
     const float alpha = w.full ? g_.log_alpha : 0.0f, floor = w.full ? g_.log_floor : 0.0f;
     const Clip clips[2] = {{p.q, w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, {p.rel, w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}};
     Attend a;
