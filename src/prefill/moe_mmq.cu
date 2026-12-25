@@ -240,8 +240,8 @@ bool fits(int t, int64_t w_rows) {
             static bool said[GGML_TYPE_COUNT] = {};
             if (t >= 0 && t < GGML_TYPE_COUNT && !said[t]) {
                 said[t] = true;
-                basalt::log::warn("basalt", "prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
-                                     "(%zu bytes of shared memory per block): that product takes the non-MMQ path ", ggml_type_name((ggml_type) t), (long long) w_rows, id, smpbo);
+                basalt::log::warn("basalt", "long prompts are read slower with this pack's %s matrices: GPU %d has too little shared memory (%zu bytes a block) "
+                                     "for their integer product of %lld rows. Generation is not affected", ggml_type_name((ggml_type) t), id, smpbo, (long long) w_rows);
             }
             return false;
         }
