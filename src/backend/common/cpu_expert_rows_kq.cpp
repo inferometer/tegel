@@ -5,6 +5,7 @@
 namespace basalt::backend::common {
 namespace {
 
+constexpr NibbleFloats kQ3Signed({-4, -3, -2, -1, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0});
 constexpr NibbleFloats kQ4Unsigned({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
 
 /// d * scale and dmin * minimum of Q4_K's and Q5_K's eight groups, from the 16 bytes both types begin with.
@@ -34,6 +35,10 @@ inline __m256i low_nibbles(const uint8_t* q, int i) {
     return _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
 }
 
+/// Bit i of every byte moved to bit To; the other bits are undefined.
+template <int To>
+inline __m256i bit_to(__m256i v, int i) { return i < To ? _mm256_slli_epi16(v, To - i) : _mm256_srli_epi16(v, i - To); }
+
 struct Q4_KDec {
     static constexpr int kElems = 256, kBytes = 144;
     static constexpr bool kUnpacked = true;
@@ -52,9 +57,7 @@ struct Q5_KDec {
         Block(const NoTables& t, const uint8_t* blk) : SixBitScales(t, blk), high(load32(blk + 16)) {}
     };
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
-        const __m256i bit = _mm256_set1_epi8(static_cast<char>(1 << i));
-        const __m256i set = _mm256_cmpeq_epi8(_mm256_and_si256(k.high, bit), bit);
-        const __m256i top = _mm256_and_si256(set, _mm256_set1_epi8(0x10));
+        const __m256i top = _mm256_and_si256(bit_to<4>(k.high, i), _mm256_set1_epi8(0x10));
         byte_floats(_mm256_or_si256(low_nibbles(blk + 48, i), top), code_offset(0), g);
         k.apply(i, g);
     }
@@ -114,10 +117,9 @@ struct Q3_KDec {
         }
     };
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
-        const __m256i bit = _mm256_set1_epi8(static_cast<char>(1 << i));
-        const __m256i set = _mm256_cmpeq_epi8(_mm256_and_si256(k.high, bit), bit);
         const __m256i low = _mm256_and_si256(two_bits(blk + 32, i), _mm256_set1_epi8(3));
-        byte_floats(_mm256_or_si256(low, _mm256_and_si256(set, _mm256_set1_epi8(4))), code_offset(4), g);
+        const __m256i top = _mm256_and_si256(bit_to<2>(k.high, i), _mm256_set1_epi8(4));
+        unpack_floats(_mm256_or_si256(low, top), kQ3Signed, g);
         scale_group(lane_scales(k.scale + 2 * i), g);
     }
 };
@@ -132,21 +134,11 @@ struct Q2_KDec {
             scale_bytes(half_to_f32(u16(blk + 80)), _mm_and_si128(b, low), scale);
             scale_bytes(half_to_f32(u16(blk + 82)), _mm_and_si128(_mm_srli_epi16(b, 4), low), minv);
         }
-        /// The four weights of each half of group i, a half in each lane.
-        __m256 weights(int i) const {
-            const __m256 codes = _mm256_setr_ps(0, 1, 2, 3, 0, 1, 2, 3);
-            return _mm256_fmsub_ps(lane_scales(scale + 2 * i), codes, lane_scales(minv + 2 * i));
-        }
     };
     static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
-        // Each element picks its weight by the two low bits of a 32-bit lane; the bits above them do not matter.
-        const __m256i codes = two_bits(blk + 16, i);
-        const __m256i lo = _mm256_unpacklo_epi8(codes, codes), hi = _mm256_unpackhi_epi8(codes, codes);
-        const __m256 w = k.weights(i);
-        g.v[0] = _mm256_permutevar_ps(w, _mm256_unpacklo_epi16(lo, lo));
-        g.v[1] = _mm256_permutevar_ps(w, _mm256_unpackhi_epi16(lo, lo));
-        g.v[2] = _mm256_permutevar_ps(w, _mm256_unpacklo_epi16(hi, hi));
-        g.v[3] = _mm256_permutevar_ps(w, _mm256_unpackhi_epi16(hi, hi));
+        unpack_floats(_mm256_and_si256(two_bits(blk + 16, i), _mm256_set1_epi8(3)), kQ4Unsigned, g);
+        const __m256 s = lane_scales(k.scale + 2 * i), m = lane_scales(k.minv + 2 * i);
+        four([&](int l) { g.v[l] = _mm256_fmsub_ps(s, g.v[l], m); });
     }
 };
 
