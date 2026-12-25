@@ -35,6 +35,15 @@ fast: [tensor types](TENSOR_TYPES.md). The NVFP4 packs of the [model's page](../
 
 `--max-context` is 16,384 unless given. The KV cache is fp16 and takes 64 KiB a position over the 16 attention layers.
 
+**For long sessions take a smaller quant.** The context that two 8 GB cards (RTX 3070 and RTX 2070 SUPER) hold before MLPs go to host memory and
+writing gets slow, calculated from the free memory of one server start and the sizes of the GGUFs, not yet run:
+
+| GGUF of unsloth/Qwen3.8-27B-GGUF | Size | Context |
+| --- | --- | --- |
+| UD-Q3_K_XL | 13.1 GB | about 22K tokens |
+| UD-IQ3_XXS | 10.9 GB | about 55K |
+| UD-Q2_K_XL | 9.9 GB | about 69K |
+
 ## Output
 
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
