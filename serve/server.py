@@ -355,7 +355,8 @@ TOKENIZER_NEEDED = ("vocab.json", "merges.txt", "token_type.json")
 
 
 def merge_lines(raw: bytes) -> list[str]:
-    """The merges of a model file's merges.txt, one per line; a file written with CRLF reads like one written with LF."""
+    """The merges of a model file's merges.txt, one per line, none in an empty file; a file written with CRLF reads like
+    one written with LF."""
     text = raw.decode("utf-8").replace("\r\n", "\n")
     return text.split("\n") if text else []
 
@@ -539,6 +540,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.gpu_index = svc.gpu_indices[0]
     svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
     svc.kv_formats = cfg.get("kv")
+    svc.about = cfg.get("about") or {}
     # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots;
     # the cards' nvidia-smi numbers name them for the chat's Salty
     svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices), "gpu_ids": list(svc.gpu_indices),
@@ -838,7 +840,10 @@ def main() -> int:
                     replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
-                    tp = totals_path_for_model(tp, s.model)
+                    try:
+                        tp = totals_path_for_model(tp, s.model)
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
                     if tp in totals_owner:
                         raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
                                          "rename one of them")
