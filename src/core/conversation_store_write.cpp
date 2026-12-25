@@ -174,7 +174,7 @@ bool ConversationStore::writing_here() const {
 }
 
 bool ConversationStore::write(const ConversationSource& src, std::string& error,
-                              const std::function<void()>& progress) try {
+                              const std::function<void()>& progress, const std::function<bool()>& stop) try {
     if (!open_ || !src.ids || !src.imgs) { error = "conversation store: nothing to write"; return false; }
     // from its own progress it would wait for write_mu_, which it holds or will take next
     if (writing_here()) { error = "conversation store: a write is in progress on this thread"; return false; }
@@ -222,6 +222,17 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         for (auto& layer : img.kv)
             for (auto& part : layer.parts) note(part);
     }
+    if (stop) {
+        const auto end = [&stop](ConversationBytes& b) {
+            if (b.read)
+                b.read = [read = std::move(b.read), &stop](uint64_t o, uint8_t* d, uint64_t n) { return !stop() && read(o, d, n); };
+            if (b.view)
+                b.view = [view = std::move(b.view), &stop](uint64_t o, uint64_t n) -> const uint8_t* { return stop() ? nullptr : view(o, n); };
+        };
+        for (auto& part : img.live) end(part);
+        for (auto& layer : img.kv)
+            for (auto& part : layer.parts) end(part);
+    }
     {   // after a write in progress on the writer thread, before the queued ones
         std::lock_guard<std::mutex> lk(mu_);
         ++direct_waiting_;
@@ -249,8 +260,10 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         ConversationStore& st;
         Job& job;
         const std::string& staged;
+        const std::function<bool()>& stop;
         bool published = false;
         ~End() {
+            const bool stopped = !published && stop && stop();
             // a failed allocation here leaves the files to a later pass
             try {
                 if (!published && !staged.empty()) basalt::platform::remove_file(staged);
@@ -263,14 +276,14 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
                 ++st.stats_.dropped;
             }
             try {
-                if (st.queue_.empty()) st.gc_locked(0);
+                if (st.queue_.empty() && !stopped) st.gc_locked(0);
                 st.unlink_unread_locked();
             } catch (const std::bad_alloc&) {
             }
             basalt::platform::unlock_file(st.writer_lock_);
             st.cv_.notify_all();
         }
-    } end{*this, job, staged};
+    } end{*this, job, staged, stop};
     uint64_t wrote = 0, whole = 0, file_bytes = 0;
     std::string why;
     Header head{};

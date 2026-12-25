@@ -7,6 +7,12 @@
 
 namespace basalt::oldgpu::row {
 
+/// The oldest card that this build has kernels for, as __CUDA_ARCH__.
+constexpr int kOldestArch = [] {
+    constexpr int archs[] = {__CUDA_ARCH_LIST__};   // in rising order
+    return archs[0];
+}();
+
 /// Block (b, r) of T threads: T / 8 * M weight rows with the activation rows V r to V r + V - 1.
 template <QuantFormat F, int M, int V, int T>
 __global__ void product_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, const float* __restrict__ x,

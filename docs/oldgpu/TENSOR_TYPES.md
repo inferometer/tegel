@@ -64,15 +64,30 @@ is slower because less of the card is busy.
 | IQ3_S, IQ3_XXS | fast | fast | fast |
 | IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast |
 | Q8_0 | fast | fast | fast |
-| Q5_K, Q6_K | fast | fast | **slow**: scalar code |
-| Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | not supported | not supported | |
-| NVFP4, MXFP4, MXFP8, IQ1_S, IQ1_M | not supported | not supported | |
+| Q5_K, Q6_K | fast | fast | fast |
+| Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | not supported | not supported | fast |
+| NVFP4, MXFP4, MXFP8, IQ1_S, IQ1_M | not supported | not supported | fast |
 
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
-- Q5_K and Q6_K are fine for dense matrices, which always run on the card. As experts they are slow once they
-  do not fit on it.
+
+## The shared kernels
+
+`src/oldgpu` and `src/prefill` hold the kernels that every model may use. A model still has to call them, so a type listed
+here is not yet a type that each model above runs.
+
+| Type | 1 to 64 rows, FP32 (`row_product`) | Long prompt chunks (`prefill::mmq`) |
+|---|---|---|
+| Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
+| Q3_K, Q4_K, Q5_K, Q6_K | yes | yes |
+| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
+| IQ2_XXS to IQ4_XS, IQ4_NL, Q2_0 | yes | yes |
+| IQ1_S, IQ1_M, NVFP4, MXFP4, MXFP8 | yes | yes |
+
+The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. The shared expert
+tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types. `oldgpu_types_bench`
+prints the speed of each type on a card.
 
 ## What was run
 
@@ -82,6 +97,13 @@ is slower because less of the card is busy.
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
+
+## Same output on every card?
+
+For Qwen4 and Flash-Next, up to 64 prompt tokens read at once and every generated token give the same bits on all cards.
+Longer prompts are read with rounded activations: RTX 20 and RTX 30 agree, a GTX 10 differs slightly from them, because
+its prompt attention has no tensor cores to use. In a split of a GTX 10 and an RTX both cards leave them out, so the
+output does not depend on which card has which layer.
 
 ## NVFP4 and FP8
 
@@ -95,5 +117,5 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `mmq::supported`
-(`src/prefill/moe_mmq.cu`) and the switch at the end of `src/backend/common/cpu_expert_avx2.cpp`. A change to one of them
-changes this page.
+(`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and
+`cpu_expert_rows_*.cpp` beside it. A change to one of them changes this page.
