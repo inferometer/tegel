@@ -720,6 +720,14 @@ void test_avx2_rows_have_the_oracle_bits() {
         const double t = g[i] > 0 ? 16.0 * std::tanh(static_cast<double>(g[i]) / 16.0) : 0.0;
         check(std::fabs(ref - t * t) <= 1e-6 * t * t + 1e-37, "capped ReLU2 is within a few ulp");
     }
+    u.assign(g.rbegin(), g.rend());
+    common::cpu_expert_swiglu_softcapped_avx2(g.data(), u.data(), h.data(), 4.0f, 25.0f, static_cast<int>(g.size()));
+    for (size_t i = 0; i < g.size(); ++i) {
+        const float ref = expert_math::swiglu_softcapped(g[i], u[i], 4.0f, 25.0f);
+        check(std::memcmp(&ref, &h[i], 4) == 0, "soft-capped SwiGLU vector has the scalar's bits");
+        const double gd = g[i], ud = u[i], want = 4.0 * std::tanh(gd / 4.0) / (1.0 + std::exp(-gd)) * 25.0 * std::tanh(ud / 25.0);
+        check(std::fabs(ref - want) <= 1e-6 * std::fabs(want) + 1e-30, "soft-capped SwiGLU is within a few ulp");
+    }
 #endif
 }
 

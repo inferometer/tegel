@@ -390,7 +390,11 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         const float* g = gate_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const float* u = up_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const bool swiglu = ctx.activation == ActivationKind::SwiGLU || ctx.activation == ActivationKind::SiLU;
-        if (swiglu && cpu_expert_avx2_available()) {
+        const float gc = ctx.plan->gate_softcap, uc = ctx.plan->up_softcap;
+        if (swiglu && gc > 0.0f) {
+            if (cpu_expert_avx2_available()) cpu_expert_swiglu_softcapped_avx2(g, u, dst, gc, uc, len);
+            else for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_softcapped(g[j], u[j], gc, uc);
+        } else if (swiglu && cpu_expert_avx2_available()) {
             cpu_expert_swiglu_avx2(g, u, dst, len);
         } else {
             for (int j = 0; j < len; ++j) dst[j] = cpu_detail::activation_gated(ctx.activation, g[j], u[j]);
@@ -477,6 +481,10 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (!gated && !cpu_detail::activation_ungated_supported(activation)) {
         return refuse("activation kind is gated-only and cannot run on ungated experts");
     }
+    const bool capped = plan->gate_softcap != 0.0f || plan->up_softcap != 0.0f;
+    if (capped && (!gated || !(plan->gate_softcap > 0.0f) || !(plan->up_softcap > 0.0f) ||
+                   (activation != ActivationKind::SwiGLU && activation != ActivationKind::SiLU)))
+        return refuse("soft caps need a gated SwiGLU and both caps");
     const int64_t gu_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gu_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
