@@ -19,9 +19,12 @@ struct Matrix {
     int n_out = 0, n_in = 0;
     int top = 0;         ///< the largest exponent, for the FP16 products of BF16 and MXFP8
     bool int8 = false;   ///< the int8 products take it (Dense::load)
+    size_t tail = 0;     ///< zeros behind the last row
 };
 /// The bytes of [n_out][n_in] in `type`; 0 for a type without products here.
 uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in);
+/// The tail the int8 products read past a matrix whose rows have n_in values; 0 for a type they do not take.
+uint64_t matrix_tail(int type, int64_t n_in);
 /// Finds `m.top` from the rows in host memory. False when the FP16 products do not hold their range.
 bool find_top(const uint8_t* host, Matrix& m);
 

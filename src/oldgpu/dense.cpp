@@ -35,6 +35,8 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in) {
     }
 }
 
+uint64_t matrix_tail(int type, int64_t n_in) { return type == kQ8 && mmq::built() ? mmq::read_past_bytes(type, n_in) : 0; }
+
 bool find_top(const uint8_t* host, Matrix& m) {
     if (m.type == kMxfp8) {
         mx::Mxfp8 t = mxfp8(m);
@@ -82,7 +84,7 @@ bool Dense::open(int rows, int n_in, bool q8, std::string& err) {
 }
 
 void Dense::load(Matrix& m) const {
-    m.int8 = m.type == kQ8 && int8_ && mmq::fits(kQ8, m.n_out) && mmq::read_past_bytes(kQ8, m.n_in) == 0;
+    m.int8 = m.type == kQ8 && int8_ && mmq::fits(kQ8, m.n_out) && mmq::read_past_bytes(kQ8, m.n_in) <= m.tail;
     if (m.int8) mmq::load(kQ8, m.n_out, false, true);
 }
 
