@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace basalt::core {
 
@@ -68,27 +69,28 @@ int plan_sms(int ordinal) {
 }
 
 namespace {
-/// What the rule of tensor_cores.hpp needs of a card; zeros, which has none, when the runtime cannot say.
+/// What the rule of tensor_cores.hpp needs of a card, read once; zeros, which has none, when the runtime cannot say.
 CardChip chip_of(int ordinal) {
-    int major = 0, minor = 0, sms = 0;
-    if ((ordinal < 0 && cudaGetDevice(&ordinal) != cudaSuccess) || ordinal >= 64) {
+    struct Card {
+        std::once_flag once;
+        cudaDeviceProp prop{};
+    };
+    static Card cards[64];
+    if ((ordinal < 0 && cudaGetDevice(&ordinal) != cudaSuccess) || ordinal < 0 || ordinal >= 64) {
         cudaGetLastError();
         return {};
     }
-    static std::atomic<int> read[64];   // 1000 * SMs + compute capability, 0 until read
-    int v = read[ordinal].load(std::memory_order_relaxed);
-    if (v == 0) {
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ordinal) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ordinal) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {
+    cudaDeviceProp& p = cards[ordinal].prop;
+    const auto chip = [&p] { return CardChip{10 * p.major + p.minor, p.multiProcessorCount, p.name}; };
+    std::call_once(cards[ordinal].once, [&] {
+        if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
             cudaGetLastError();
-            return {};
+            p = {};
         }
-        v = 1000 * sms + 10 * major + minor;
-        if (read[ordinal].exchange(v) == 0 && 10 * major + minor == 75 && !has_tensor_cores({75, sms}))
+        if (chip().cc == 75 && !has_tensor_cores(chip()))
             log::info("basalt", "CUDA%d has no tensor cores: it reads prompts as a GTX 10 card does, with byte dot products and FP32 attention", ordinal);
-    }
-    return {v % 1000, v / 1000};
+    });
+    return chip();
 }
 }  // namespace
 

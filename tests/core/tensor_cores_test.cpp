@@ -21,6 +21,12 @@ int main() {
     for (const CardChip c : {rtx2060, rtx2070s, rtx2080ti, t4}) expect(has_tensor_cores(c), "a larger Turing card has them");
     for (const CardChip c : {rtx3050, rtx3070}) expect(has_tensor_cores(c), "a newer card has them, whatever its size");
     expect(!has_tensor_cores({}), "a card the runtime cannot describe counts as one without");
+    // under MPS a process may see fewer SMs than the card has
+    for (const CardChip c : {CardChip{75, 15, "NVIDIA GeForce RTX 2060"}, {75, 24, "NVIDIA GeForce RTX 2070 SUPER"}, {75, 20, "Quadro RTX 4000"}, {75, 20, "Tesla T4"}})
+        expect(has_tensor_cores(c), "an RTX or Tesla T card has them, however few SMs a limit leaves");
+    for (const CardChip c : {CardChip{75, 22, "NVIDIA GeForce GTX 1660 SUPER"}, {75, 14, "NVIDIA GeForce GTX 1650"}, {75, 14, "NVIDIA GeForce MX450"},
+                             {75, 6, "NVIDIA T400"}, {75, 14, "NVIDIA T1000"}, {75, 16, "Quadro T2000"}})
+        expect(!has_tensor_cores(c), "the names of TU116 and TU117 cards do not pass for one of those");
 
     const auto run = [](std::vector<CardChip> cards) { return basalt::core::all_have_tensor_cores(cards); };
     expect(run({rtx2070s, rtx3070}) && run({rtx3070, rtx2070s}), "RTX 20 and RTX 30 together use them");
