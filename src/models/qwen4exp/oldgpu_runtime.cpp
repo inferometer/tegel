@@ -326,6 +326,7 @@ public:
     int64_t position() const override { return position_; }
     bool reset() override;
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
+    void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
@@ -515,7 +516,9 @@ private:
     static constexpr int64_t kChunkRows = 8192;
     static constexpr int64_t kSplitChunkRows = 2048;
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
-    static constexpr int kCpuRows = backend_ext::kFewRows;           // chunks up to this may leave experts to the CPU
+    static constexpr int kCpuRows = backend_ext::kFewRows;           // feeds up to this may leave experts to the CPU
+    int64_t reading_ = 0;      // tokens the feeds read together
+    bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
     int64_t chunk_rows_ = 1;
     int64_t piece_rows_ = 1;
     int64_t cap_ = 0;
@@ -2374,7 +2377,8 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         }
     }
     if (!mark(kStageHost)) return false;
-    const bool few = rows <= kRowTokens;
+    backend_ext::cuda::prompt_arithmetic(long_);
+    const bool few = rows <= kRowTokens && !long_;
     window_open_ = windows_ && !prompt && few && rows > 1;
     window_ = window_open_ ? rows : 0;
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
@@ -2403,7 +2407,8 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt) {
     if (!mark(kStageHost)) return false;
     n.last_rows_ = rows;
     n.chunk_tokens_ = chunk_tokens_;
-    if (rows <= kCpuRows) {   // the CPU experts serve one card at a time
+    n.long_ = long_;
+    if (!long_) {   // the CPU experts serve one card at a time
         if (n.take_over(rows, pos0, prompt)) return true;
         err_ = n.err_;
         return false;
@@ -2626,7 +2631,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
                                    static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float), "indexer state"))
             return false;
     }
-    if (rows <= kRowTokens) {
+    if (rows <= kRowTokens && !long_) {
         if (!row_products({product(L.qsa_q_plan.weight, x, d_q_full_, rows), product(L.qsa_k_plan.weight, x, d_kcur_, rows),
                            product(L.qsa_v_plan.weight, x, d_vcur_, rows), product(L.qsa_idx_k_plan.weight, x, idx_raw, rows),
                            product(L.qsa_idx_q_plan.weight, x, d_q_idx_, rows)},
@@ -2686,7 +2691,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
     }
     // output projection from the gated attention rows
     float* out = d_block_out_ + r0 * gm_.n_embd;
-    if (rows <= kRowTokens) return row_products({product(L.qsa_o_plan.weight, d_attn_gated_, out, rows)}, "qsa attn_output");
+    if (rows <= kRowTokens && !long_) return row_products({product(L.qsa_o_plan.weight, d_attn_gated_, out, rows)}, "qsa attn_output");
     return linear(L.qsa_o_plan, d_attn_gated_, out, "qsa attn_output");
 }
 
@@ -2987,15 +2992,15 @@ bool OldGpuQwen4Runtime::read_ahead(int64_t li) {
     return true;
 }
 
-/// Runs the resident experts and with `stream_misses` the others too.  A chunk of up to kCpuRows rows keeps every output,
-/// named by its routed slot in h_route_src_; a longer one adds the outputs to d_block_out_, a row's in its experts'
+/// Runs the resident experts and with `stream_misses` the others too.  A short feed's chunk keeps every output,
+/// named by its routed slot in h_route_src_; a long one's adds the outputs to d_block_out_, a row's in its experts'
 /// ascending order, so the sums do not depend on which are resident.  When d_card_slots_ holds all of a chunk's outputs the
 /// residents run first, beside the uploads; else the experts run in ascending order and add whenever it is full.
 bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses,
                                           int& n_items) {
     const int64_t li = &L - layers_.data();
     const int32_t n_slots = rows * top_k;
-    const bool add = rows > kCpuRows;
+    const bool add = long_;
     std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(gm_.n_expert));
     for (int32_t i = 0; i < n_slots; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
 
@@ -3262,7 +3267,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         la.stream = stream;
         if (!check_result(ext_.linear(device_, L.router, la), "router linear")) return false;
     }
-    const bool cpu_rows = rows <= kCpuRows;
+    const bool cpu_rows = !long_;
     if ((cpu_rows && !copy_d2h_async(h_mixed_, d_mixed_, static_cast<size_t>(rows) * static_cast<size_t>(N) * sizeof(float),
                                      "mixed D2H")) ||
         !copy_d2h_async(h_router_logits_, d_router_logits_,
@@ -3939,7 +3944,8 @@ bool OldGpuQwen4Runtime::reset() {
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
-    if (n <= kCpuRows && !settle()) return false;
+    long_ = prompt && std::max<int64_t>(n, reading_) > kCpuRows;
+    if (!long_ && !settle()) return false;
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
         return false;
@@ -4117,6 +4123,7 @@ int OldGpuQwen4Runtime::generate() {
         }
         return true;
     };
+    reading(n_prompt);
     for (int64_t p0 = 0; p0 < n_prompt;) {
         const int rows = static_cast<int>(std::min<int64_t>(chunk_rows_, n_prompt - p0));
         if (!feed(prompt.data() + p0, rows, true)) {
