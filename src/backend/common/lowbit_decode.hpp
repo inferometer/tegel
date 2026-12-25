@@ -1,6 +1,6 @@
 // src/backend/common/lowbit_decode.hpp - scalar host/device decoders for the low-bit row-block formats the old-GPU
-// dense path reads on the fly (K-quants Q2_K..Q6_K, IQ4_NL/IQ4_XS, IQ2/IQ2/IQ3 families, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0
-// and Q8_0).
+// dense path reads on the fly (K-quants Q2_K..Q6_K, IQ4_NL/IQ4_XS, IQ1/IQ2/IQ3 families, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0,
+// Q8_0, NVFP4, MXFP4 and MXFP8).
 //
 // Pure scalar arithmetic: compiles for host (g++ host tests) and CUDA device passes. The GGML table declarations come
 // from basalt/ggml/ggml_common.h: the C++ tables for a host build, the CUDA __device__ tables for a .cu translation
@@ -100,6 +100,17 @@ LOWBIT_HD inline float e4m3_to_f32(uint8_t b) {
     return sign ? -v : v;
 }
 
+/// An E2M1 code: 0, 0.5, 1, 1.5, 2, 3, 4, 6 under the sign bit.
+LOWBIT_HD inline float e2m1_to_f32(uint32_t c) {
+    const float v = static_cast<float>((0x0C080604u >> (8 * (c & 3u))) & 0xFFu), low = static_cast<float>(c & 3u);
+    const float a = ((c & 4u) ? v : low) * 0.5f;
+    return (c & 8u) ? -a : a;
+}
+/// NVFP4's scale, unsigned E4M3: bit 7 is ignored, and the NaN code is 0.
+LOWBIT_HD inline float ue4m3_to_f32(uint32_t b) { return e4m3_to_f32(static_cast<uint8_t>(b & 127u)); }
+/// The MX formats' scale 2^(b - 127); the NaN code is 0.
+LOWBIT_HD inline float ue8m0_to_f32(uint32_t b) { return b == 255u ? 0.0f : bits_f32(b == 0 ? 0x00400000u : b << 23); }
+
 LOWBIT_HD inline float fma_f32(float a, float b, float c) {
 #if defined(__CUDA_ARCH__)
     return fmaf(a, b, c);
@@ -153,6 +164,21 @@ LOWBIT_HD inline float grid_byte_u64(uint64_t grid, int j) {
 }
 LOWBIT_HD inline float grid_byte_u32(uint32_t grid, int j) {
     return static_cast<float>(static_cast<uint8_t>((grid >> (8 * j)) & 0xFFu));
+}
+
+/// Value j, -1, 0 or 1, of an entry of the IQ1 types' grid.
+LOWBIT_HD inline float iq1_value(uint32_t entry, int j) {
+#if defined(__CUDACC__) && !defined(__CUDA_ARCH__)
+    return 0.0f;  // nvcc host pass: device table unavailable; never reached from host code
+#elif defined(__CUDACC__)
+    return static_cast<float>((iq1s_grid_gpu[entry] >> (8 * (j & 3) + 4 * (j >> 2))) & 3u) - 1.0f;
+#else
+    return static_cast<float>(static_cast<int8_t>(iq1s_grid[entry] >> (8 * j)));
+#endif
+}
+/// IQ1_M's FP16 scale, a nibble in each of the block's last four 16-bit words.
+LOWBIT_HD inline uint16_t iq1m_scale(const uint8_t* p) {
+    return static_cast<uint16_t>((p[1] >> 4) | (p[3] & 0xF0u) | ((p[5] & 0xF0u) << 4) | ((p[7] & 0xF0u) << 8));
 }
 
 /// Decode element `idx` of one row block of `fmt`; returns the unscaled value (no global scale).
@@ -319,6 +345,31 @@ LOWBIT_HD inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx)
             const uint8_t b = qs[ib * 16 + (within & 15)];
             const uint8_t code = (within < 16) ? (b & 0x0F) : (b >> 4);
             return d * static_cast<float>(ls - 32) * iq4nl_value(code);
+        }
+        case QuantFormat::MXFP4: {
+            const uint32_t b = blk[1 + (idx & 15)];
+            const uint32_t e = blk[0];   // 2^(e - 128) beside twice the value, so that no byte overflows
+            return 2.0f * e2m1_to_f32(idx < 16 ? b & 15u : b >> 4) * bits_f32(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        }
+        case QuantFormat::NVFP4: {
+            const int s = idx >> 4, j = idx & 15;
+            const uint32_t b = blk[4 + 8 * s + (j & 7)];
+            return e2m1_to_f32(j < 8 ? b & 15u : b >> 4) * ue4m3_to_f32(blk[s]);
+        }
+        case QuantFormat::MXFP8:
+            return e4m3_to_f32(blk[4 + idx]) * ue8m0_to_f32(blk[idx >> 5]);
+        case QuantFormat::IQ1_S: {
+            const int g = idx >> 5, l = (idx >> 3) & 3;
+            const uint32_t h = ld16(blk + 34 + 2 * g);
+            const float d = fp16_to_f32(ld16(blk)) * static_cast<float>(2 * ((h >> 12) & 7u) + 1);
+            return d * (iq1_value(blk[2 + 4 * g + l] | (((h >> (3 * l)) & 7u) << 8), idx & 7) + ((h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA));
+        }
+        case QuantFormat::IQ1_M: {
+            const int g = idx >> 5, l = (idx >> 3) & 3;
+            const uint32_t h = blk[32 + 2 * g + (l >> 1)] >> (4 * (l & 1));
+            const uint32_t sc = ld16(blk + 48 + 2 * (g >> 1)) >> (6 * (g & 1) + 3 * (l >> 1));
+            const float d = fp16_to_f32(iq1m_scale(blk + 48)) * static_cast<float>(2 * (sc & 7u) + 1);
+            return d * (iq1_value(blk[4 * g + l] | ((h & 7u) << 8), idx & 7) + ((h & 8u) ? -IQ1M_DELTA : IQ1M_DELTA));
         }
         case QuantFormat::IQ2_XXS:
         case QuantFormat::IQ2_XS:
