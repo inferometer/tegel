@@ -189,7 +189,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
     const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
 
-    const RowExperts model(s, act, "test");
+    const RowExperts model(s, act, "test", backend::mx::half_cores());
     std::string err;
     ExpertModel::Host h;
     const uint8_t* const blobs[] = {w.data(), w.data() + stride, w.data() + 2 * stride};
@@ -208,11 +208,11 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     const bool same = product->exact(nullptr, run, err) && std::memcmp(out.host().data(), host.data(), host.size() * 4) == 0;
     double size = 0, off = 0;
     for (const float v : host) size += static_cast<double>(v) * v;
-    std::string rounded = "no integer products";
+    std::string rounded = "no rounded products";
     if (rounds && product->rounded(nullptr, run, err)) {
         const std::vector<float> got = out.host();
         for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i]) - host[i], 2);
-        rounded = "integer products' error " + std::to_string(std::sqrt(off / size));
+        rounded = "the rounded products' error " + std::to_string(std::sqrt(off / size));
     }
     check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
 }
@@ -228,7 +228,7 @@ void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n
     l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
     s.layers = {l};
     std::string err;
-    const bool made = RowExperts(s, act, "test").make(1, 1, false, err) != nullptr;
+    const bool made = RowExperts(s, act, "test", false).make(1, 1, false, err) != nullptr;
     check(!made && !err.empty(), std::string(what) + " refused: " + err);
 }
 
@@ -249,7 +249,8 @@ int main() {
             experts(f, f, true, {});
             if (f != QuantFormat::NVFP4) experts(f, QuantFormat::Q8_0, false, {});
         }
-        experts(QuantFormat::NVFP4, QuantFormat::NVFP4, true, {4.0f, 25.0f}), experts(QuantFormat::MXFP8, QuantFormat::MXFP8, true, {4.0f, 25.0f});
+        experts(QuantFormat::NVFP4, QuantFormat::NVFP4, true, {4.0f, 25.0f}), experts(QuantFormat::MXFP8, QuantFormat::Q8_0, true, {4.0f, 25.0f});
+        experts(QuantFormat::MXFP8, QuantFormat::MXFP8, true, {4.0f, 25.0f}, 200);
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
         experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f}), experts(QuantFormat::Q4_K, QuantFormat::Q4_K, false, {0.0f, 16.0f});
         refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});

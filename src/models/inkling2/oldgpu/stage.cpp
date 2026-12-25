@@ -230,7 +230,8 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
             return err = "layer " + std::to_string(i) + "'s experts have types " + std::to_string(p.gu_type) + " and " + std::to_string(p.d_type) + ", or another size than theirs", false;
         shape.layers.push_back({p.gu_type, p.d_type, p.offset, p.blob_bytes, up, 2 * up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp)});
     }
-    expert_model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{g_.gate_softcap, g_.up_softcap}, "inkling2");
+    expert_model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{g_.gate_softcap, g_.up_softcap}, "inkling2",
+                                                  chunk_way_ == Way::Cores);
     e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;

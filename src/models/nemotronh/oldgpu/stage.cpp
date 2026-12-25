@@ -184,7 +184,7 @@ bool Stage::open_experts(std::string& err) {
         l.tail = prefill::mmq::supported(l.down_type) ? prefill::mmq::read_past_bytes(l.down_type, g_.n_ff_exp) : 0;
         shape.layers.push_back(l);
     }
-    if (n_moe_ > 0) model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{}, "nemotronh");
+    if (n_moe_ > 0) model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{}, "nemotronh", s_.least_cc >= 75);
     RoutedExperts::Setup e;
     e.model = model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;

@@ -267,7 +267,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     RoutedExperts::Setup e;
     if (n_moe_ > 0)
         expert_model_ = std::make_unique<basalt::oldgpu::RowExperts>(expert_shape(g_, &s_.pack->experts[static_cast<size_t>(first_moe_)], n_moe_),
-                                                                     basalt::oldgpu::ExpertActivation{0.0f, g_.clamp}, "mistral5");
+                                                                     basalt::oldgpu::ExpertActivation{0.0f, g_.clamp}, "mistral5", s_.half_cores);
     e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;

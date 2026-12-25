@@ -38,6 +38,21 @@ bool mxfp8_rows(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int 
 /// `scratch` (rows * n_in uint16).
 bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err, int ld_out = 0);
 
+/// Whether the current device has the FP16 tensor cores of the batches here (sm_75 and up).
+bool half_cores();
+/// y[i] = x[from[i]] in FP16, `rows` rows of `width` values; `from` null: x[i].
+bool to_half(cudaStream_t s, const float* x, const int32_t* from, uint16_t* y, int rows, int width, std::string& err);
+/// Rows `first` to `first + rows` of x times one matrix.
+struct Part {
+    static constexpr int kMostRows = 128;
+    const uint8_t* w;
+    int32_t first, rows;
+};
+/// Products of many MXFP8 matrices of one shape on the FP16 tensor cores: out[dst[i]] = the part's w . x[i] for its rows i.
+/// x [..][n_in] in FP16; the weights exact, whatever their scales. The parts are ordered: `n128` of up to 128 rows, then
+/// `n64` of up to 64, then `n32` of up to 32. They and `dst` may lie in page-locked host memory.
+bool mxfp8_parts(cudaStream_t s, const Part* parts, int n128, int n64, int n32, int n_out, int n_in, const uint16_t* x, const int32_t* dst, float* out, int ld_out, std::string& err);
+
 struct Q8 {
     const uint8_t* w = nullptr;
     int n_out = 0, n_in = 0;   ///< n_in a multiple of 128

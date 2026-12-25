@@ -24,19 +24,30 @@ constexpr int kMxfp4 = static_cast<int>(backend::QuantFormat::MXFP4), kMxfp8 = s
 /// Floats between the products for each pair.
 size_t hidden_width(const ExpertShape& s, bool rounded) { return static_cast<size_t>(s.n_ff) * (s.gated && rounded ? 3 : 1); }
 
-/// Whether a layer's long chunks take the integer products. Its types and sizes alone decide, so every card does the same.
-bool layer_rounds(const ExpertShape& s, const ExpertLayer& l, const ExpertActivation& a) {
+/// Whether a layer's long chunks take the rounded products. Its types and sizes and what all cards have decide, so every
+/// card does the same.
+bool layer_rounds(const ExpertShape& s, const ExpertLayer& l, const ExpertActivation& a, bool half_cores) {
+    const auto takes = [&](int type, int64_t rows) { return type == kMxfp8 ? half_cores : mmq::fits(type, rows); };
     const int64_t up_rows = static_cast<int64_t>(s.n_ff) * (s.gated ? 2 : 1);
     const float cap = a.up_softcap * (s.gated ? a.gate_softcap : a.up_softcap);   // of a value between the products, 0: none
     // the last up row reads on into the down rows, which only their own type can take
-    return l.up_type != kMxfp8 && l.down_type != kMxfp8 && mmq::fits(l.up_type, up_rows) && mmq::fits(l.down_type, s.n_in) &&
+    return takes(l.up_type, up_rows) && takes(l.down_type, s.n_in) &&
            (mmq::read_past_bytes(l.up_type, s.n_in) == 0 || l.up_type == l.down_type) && mmq::read_past_bytes(l.down_type, s.n_ff) <= l.tail &&
-           (!mmq::keeps_sums(l.down_type) || (cap > 0.0f && 32.0f * cap <= 65504.0f));
+           ((!mmq::keeps_sums(l.down_type) && l.down_type != kMxfp8) || (cap > 0.0f && 32.0f * cap <= 65504.0f));   // both are in FP16
+}
+
+bool on_half(const ExpertShape& s) {
+    return std::any_of(s.layers.begin(), s.layers.end(), [](const ExpertLayer& l) { return l.up_type == kMxfp8 || l.down_type == kMxfp8; });
+}
+/// A rounded launch's input, for `most` pairs.
+size_t rounded_bytes(const ExpertShape& s, int most) {
+    const int width = std::max(s.n_in, s.n_ff);
+    return std::max(mmq::q8_bytes(most, width), on_half(s) ? static_cast<size_t>(most) * static_cast<size_t>(width) * 2 : 0);
 }
 
 class Products final : public ExpertProduct {
 public:
-    Products(const ExpertShape& s, ExpertActivation act, bool by_column) : s_(s), act_(act), by_column_(by_column) {}
+    Products(const ExpertShape& s, ExpertActivation act, bool by_column, bool half_cores) : s_(s), act_(act), by_column_(by_column), half_cores_(half_cores) {}
     ~Products() override {
         auto& mem = backend::WeightMemory::instance();
         for (void* p : {static_cast<void*>(items_d_), static_cast<void*>(hidden_), static_cast<void*>(sums_), rounded_, static_cast<void*>(same_)})
@@ -55,8 +66,9 @@ public:
         if (e == cudaSuccess && by_column_) e = mem.alloc(reinterpret_cast<void**>(&sums_), by_column_sums(s_.n_in) * 4);
         if (e == cudaSuccess && rounded) {
             // a launch's tables: two pointers and a bound an expert and one more bound, two rows and a scale tail a pair
-            const size_t bytes = static_cast<size_t>(total) * 12 + static_cast<size_t>(s_.n_expert) * (20 + 4 + 8);
-            e = mem.alloc(&rounded_, mmq::q8_bytes(most, std::max(s_.n_in, s_.n_ff)));
+            const size_t parts = on_half(s_) ? 2 * sizeof(mx::Part) * (static_cast<size_t>(total) / mx::Part::kMostRows + static_cast<size_t>(s_.n_expert)) : 0;
+            const size_t bytes = parts + static_cast<size_t>(total) * 12 + static_cast<size_t>(s_.n_expert) * (20 + 4 + 8);
+            e = mem.alloc(&rounded_, rounded_bytes(s_, most));
             if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&same_), most_ * 4);
             if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_), bytes, cudaHostAllocMapped);
         }
@@ -65,7 +77,7 @@ public:
         mmq::iota(same_, most, nullptr);
         std::set<int> up, down;
         for (const ExpertLayer& l : s_.layers) {
-            rounds_.push_back(layer_rounds(s_, l, act_));
+            rounds_.push_back(layer_rounds(s_, l, act_, half_cores_));
             if (rounds_.back()) up.insert(l.up_type), down.insert(l.down_type);
         }
         for (const int t : up) mmq::load(t, up_rows(), true);
@@ -131,17 +143,16 @@ public:
         bounds[n] = i;
 
         mmq::Product m;
-        m.type = at.up_type;
         m.n = static_cast<int>(n);
         m.xq = rounded_;
         m.bounds = bounds;
         m.total_rows = static_cast<int64_t>(pairs), m.max_rows = static_cast<int64_t>(longest);
-        mmq::quantize(l.x, from, rounded_, at.up_type, s_.n_in, s_.n_in, m.total_rows, s);
+        m.type = at.up_type;
         m.w_rows = up_rows(), m.w_cols = s_.n_in, m.expert_bytes = at.down_at - (s_.gated ? 0 : at.up_at);
         m.w_ptrs = up;
         float* product = hidden_ + (s_.gated ? most_ * static_cast<size_t>(s_.n_ff) : 0);
         m.ids = same_, m.dst = product, m.ld_dst = up_rows();
-        products_->run(m, s);
+        if (!run(s, m, l.x, from, err)) return false;
         if (s_.gated) {
             mmq::SwigluForm f;
             f.gate_softcap = act_.gate_softcap, f.up_softcap = act_.up_softcap;
@@ -150,13 +161,11 @@ public:
         } else if (!relu2_values(s, hidden_, m.total_rows * s_.n_ff, act_.up_softcap, err)) {
             return false;
         }
-        mmq::quantize(hidden_, nullptr, rounded_, at.down_type, s_.n_ff, s_.n_ff, m.total_rows, s);
         m.type = at.down_type;
         m.w_rows = s_.n_in, m.w_cols = s_.n_ff, m.expert_bytes = at.bytes - at.down_at;
         m.w_ptrs = down;
         m.ids = to, m.dst = l.out, m.ld_dst = s_.n_in;
-        products_->run(m, s);
-        return true;
+        return run(s, m, hidden_, nullptr, err);
     }
 
     /// MXFP4 rows with a capped activation have a product of their own.
@@ -165,11 +174,33 @@ public:
     }
 
 private:
+    /// The product m of x's rows `from` (null: in order), first rounded.
+    bool run(cudaStream_t s, const mmq::Product& m, const float* x, const int32_t* from, std::string& err) {
+        const int cols = static_cast<int>(m.w_cols), rows = static_cast<int>(m.total_rows);
+        if (m.type != kMxfp8) {
+            mmq::quantize(x, from, rounded_, m.type, cols, cols, rows, s);
+            products_->run(m, s);
+            return true;
+        }
+        used_ = (used_ + 15) / 16 * 16;
+        auto* parts = reinterpret_cast<mx::Part*>(tables_ + used_);
+        int n = 0, of[3] = {};
+        for (int size = 0; size < 3; ++size)   // an expert's rows in 128s, the rest in one part of the least size that holds it
+            for (int e = 0; e < m.n; ++e)
+                for (int r = m.bounds[e]; r < m.bounds[e + 1]; r += mx::Part::kMostRows) {
+                    const int left = std::min(m.bounds[e + 1] - r, mx::Part::kMostRows);
+                    if ((left > 64 ? 0 : left > 32 ? 1 : 2) == size) parts[n++] = {static_cast<const uint8_t*>(m.w_ptrs[e]), r, left}, ++of[size];
+                }
+        used_ += static_cast<size_t>(n) * sizeof(mx::Part);
+        auto* half = static_cast<uint16_t*>(rounded_);
+        return mx::to_half(s, x, from, half, rows, cols, err) &&
+               mx::mxfp8_parts(s, parts, of[0], of[1], of[2], static_cast<int>(m.w_rows), cols, half, m.ids, m.dst, static_cast<int>(m.ld_dst), err);
+    }
     int64_t up_rows() const { return s_.gated ? 2 * static_cast<int64_t>(s_.n_ff) : s_.n_ff; }
 
     const ExpertShape& s_;
     ExpertActivation act_;
-    bool by_column_ = false;
+    bool by_column_ = false, half_cores_ = false;
     size_t most_ = 0;
     mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
     int n_items_ = 0;
@@ -185,7 +216,7 @@ private:
 
 }  // namespace
 
-RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who) : act_(act), who_(who) {
+RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who, bool half_cores) : act_(act), who_(who), half_cores_(half_cores) {
     shape_ = std::move(shape);
     const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
     for (const ExpertLayer& l : shape_.layers) {
@@ -203,19 +234,19 @@ bool RowExperts::rounds() const {
     if (!mmq::built() || 10 * major + minor < mmq::kLeastCc) return false;
     int rounding = 0, slow = 0;   // layers; MXFP4 has quick FP32 products of its own
     for (const ExpertLayer& l : shape_.layers) {
-        const bool rounds = layer_rounds(shape_, l, act_);
+        const bool rounds = layer_rounds(shape_, l, act_, half_cores_);
         rounding += rounds, slow += !rounds && !Products::mxfp4(shape_, l, act_);
     }
     static std::atomic<bool> said{false};
     if (slow > 0 && !said.exchange(true))
-        log::warn(who_, "no int8 product takes the experts of %d of the %zu layers on this card: a long prompt computes them in FP32, which is slow", slow, shape_.layers.size());
+        log::warn(who_, "no int8 or FP16 product takes the experts of %d of the %zu layers on this card: a long prompt computes them in FP32, which is slow", slow, shape_.layers.size());
     return rounding > 0;
 }
 
 uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
     const uint64_t n = static_cast<uint64_t>(most);
     return (by_column_ ? by_column_sums(shape_.n_in) * 4 : 0) + static_cast<uint64_t>(total) * sizeof(mx::Item) + n * hidden_width(shape_, rounded) * 4 +
-           (rounded ? mmq::q8_bytes(most, std::max(shape_.n_in, shape_.n_ff)) + n * 4 : 0);
+           (rounded ? rounded_bytes(shape_, most) + n * 4 : 0);
 }
 
 std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounded, std::string& err) const {
@@ -234,7 +265,7 @@ std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounde
         if (l.up_at != (shape_.gated ? one : 0) || l.down_at != l.up_at + one) return err = std::string(who_) + ": an expert's matrices do not follow one another", nullptr;
         if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;
     }
-    auto p = std::make_unique<Products>(shape_, act_, by_column_);
+    auto p = std::make_unique<Products>(shape_, act_, by_column_, half_cores_);
     return p->open(most, total, rounded, err) ? std::move(p) : nullptr;
 }
 
