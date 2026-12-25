@@ -355,6 +355,12 @@ void test_control(int count) {
         }
     const std::string what = "controllers, " + std::to_string(count) + " at once";
     check(what, y.host(), ref, 5e-5), same(what, y.host(), y1.host());
+    // Two calls: every count of rows a token's kernel takes, and a chunk's block that holds one row.
+    for (int m = 2; m < rows; ++m) {
+        good(cudaMemset(y1.p, 0, count * n * sizeof(float)));
+        run(y1.p, 0, m), run(y1.p, m, rows - m);
+        same(what + ", " + std::to_string(m) + " and " + std::to_string(rows - m) + " rows", y.host(), y1.host());
+    }
 }
 
 /// The controllers' bits, as the first kernels gave them: every card computes the same.
