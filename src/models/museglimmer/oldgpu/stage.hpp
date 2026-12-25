@@ -69,6 +69,8 @@ private:
     std::vector<void*> owned_, owned_host_;
 };
 bool good(cudaError_t e, const char* what, std::string& err);
+/// Whether embedding_rows() reads the pack's embedding; else `err` says why.
+bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err);
 /// The tokens' rows of the pack's embedding.
 bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens, int rows, float* out, std::string& err);
 /// The rotary tables of `positions` positions on the current card.
