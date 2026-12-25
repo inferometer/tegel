@@ -37,7 +37,7 @@ static __device__ __forceinline__ void add_dots(int (&c)[NY][NX], const int * co
 #pragma unroll
         for (int v = 0; v < NY; ++v)
 #pragma unroll
-            for (int u = 0; u < NX; ++u) c[v][u] = __dp4a(a[u].y, b[v].y, __dp4a(a[u].x, b[v].x, c[v][u]));
+            for (int u = 0; u < NX; ++u) c[v][u] = ggml_cuda_dp4a(a[u].y, b[v].y, ggml_cuda_dp4a(a[u].x, b[v].x, c[v][u]));
     }
 }
 
@@ -160,7 +160,7 @@ static __device__ __forceinline__ void vec_dot(
                     for (int h = 0; h < 2; ++h) {
                         int n = kIntZero;
 #pragma unroll
-                        for (int w = 0; w < 4; ++w) n = __dp4a(0x01010101, y_at[v][4 + k + 4 * h + w], n);
+                        for (int w = 0; w < 4; ++w) n = ggml_cuda_dp4a(0x01010101, y_at[v][4 + k + 4 * h + w], n);
                         ones[h] = __int_as_float(n) - kFloatZero;
                     }
                 }
