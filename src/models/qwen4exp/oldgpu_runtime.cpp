@@ -4803,10 +4803,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         return code;
     };
     // Lookup windows are the default where a card run gave plain decode's text, a gain on repeated text and no loss beyond
-    // 1 % on new text: Qwen4-35B-A3B on one card (RTX 3070, also GTX 1080 and RTX 2080 Ti) and Flash-Next on two (RTX 3070 +
-    // RTX 2070 SUPER). Every other setup stays plain until it has such a run of its own
+    // 1 % on new text: Qwen4-35B-A3B on one card (RTX 3070, RTX 2070, GTX 1080, RTX 2080 Ti) and on two, and Flash-Next on
+    // two (both RTX 3070 + RTX 2070 SUPER). Flash-Next on one card stays plain until it has such a run of its own
     const int shape = shape_of(gm_);
-    lookup_measured_ = next == nullptr ? shape == kA3bShape : shape == kFlashShape;
+    lookup_measured_ = shape == kA3bShape || (shape == kFlashShape && next != nullptr);
     if (!validate_request()) return fail(2, err_);
     if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
