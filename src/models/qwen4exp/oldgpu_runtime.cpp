@@ -342,6 +342,7 @@ public:
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
+    model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
 private:
@@ -460,6 +461,7 @@ private:
     core::RamAllocation experts_ram_;
     core::RamPin experts_pin_;
     uint64_t experts_ram_from_ = 0;   // the section offset experts_ram_ starts at
+    uint64_t experts_on_card_ = 0;    // bytes of the experts the tier was filled with
     bool hold_experts();
     void drop_experts();
     /// The zeros an expert needs after it on a card, and its place there with them.
@@ -2112,6 +2114,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         const uint64_t bytes = expert_place(l);
         if (used + bytes > budget) break;
         used += bytes;
+        experts_on_card_ += expert_layers_[static_cast<size_t>(l)].blob_bytes;
         slot_bytes.push_back(static_cast<int64_t>(bytes));
     }
     const size_t slots = slot_bytes.size();
@@ -3790,6 +3793,21 @@ std::vector<model::ModelSession::CardKv> OldGpuQwen4Runtime::card_kv() const {
     std::vector<model::ModelSession::CardKv> all = {{dev_index_, kv_bytes_}};
     if (next_ != nullptr) all.push_back(next_->card_kv().front());
     return all;
+}
+
+model::WeightPlaces OldGpuQwen4Runtime::weight_places() const {
+    model::WeightPlaces w;
+    w.experts_vram = experts_on_card_;
+    uint64_t experts = 0;
+    for (int64_t l = lo_; l < hi_; ++l) experts += static_cast<uint64_t>(gm_.n_expert) * expert_layers_[static_cast<size_t>(l)].blob_bytes;
+    (experts_ram_.data() != nullptr ? w.experts_ram : w.experts_file) = experts;
+    w.trunk_host = static_cast<uint64_t>(embed_rows_) * static_cast<uint64_t>(embed_row_bytes_);
+    if (next_ == nullptr) return w;
+    const model::WeightPlaces there = next_->weight_places();
+    w.experts_vram += there.experts_vram;
+    w.experts_ram += there.experts_ram;
+    w.experts_file += there.experts_file;
+    return w;
 }
 
 /// Opens the card's stream, checks the request and reads the pack's tables.

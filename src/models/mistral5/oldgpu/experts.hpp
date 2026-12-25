@@ -77,6 +77,8 @@ public:
     int64_t bytes() const { return slots_ * static_cast<int64_t>(blob_bytes_); }
     const std::vector<std::unique_ptr<ExpertSide>>& sides() const { return sides_; }
     uint64_t held_bytes() const { return static_cast<uint64_t>(places_) * blob_bytes_; }
+    /// Of the experts read from the mapped file.
+    uint64_t in_file_bytes() const { return static_cast<uint64_t>(in_file_) * blob_bytes_; }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 
