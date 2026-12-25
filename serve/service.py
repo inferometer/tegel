@@ -547,12 +547,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             parser_done = True
                             rewrite = parser.call_retry_prompt if buffered and not hold.calls else None
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
+                            if unclosed and dead is not None and dead[0]:
+                                dead = 0, "unreadable"              # an opening inside the open call: the held text is that call
                             if rewrite or dead is not None:
                                 if rewrite:
                                     names, kind = [], "embedded_call"
                                     extra = self.tok.encode(rewrite, parse_special=True)
                                 else:
-                                    names = [x for x in markup_names(hold.text) if x not in declared]
+                                    # an open call names one tool: what its values quote are no names
+                                    names = [x for x in markup_names(hold.text)[:1 if unclosed else None] if x not in declared]
                                     kind = "rejected" if names else dead[1]
                                     note = tool_retry_note(kind, names[:3], declared)
                                     extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
