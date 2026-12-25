@@ -6,6 +6,7 @@
 #include "oldgpu/row_grid.cuh"
 
 #include <algorithm>
+#include <utility>
 
 namespace basalt::oldgpu {
 namespace {
@@ -52,6 +53,7 @@ __global__ void step_kernel(Step s) {
 #pragma unroll
     for (int j = 0; j < J; ++j) item[j] = s.item(i + j), x[j] = s.x + static_cast<size_t>(s.down ? i + j : item[j].row) * s.cols;
     const uint8_t* w = item[0].blob + s.at + (up ? s.up_from_gate : 0) + (live ? r : 0) * s.row_bytes;
+    if constexpr (row::kBeforeSm70) __builtin_assume(__isGlobal(w));   // a pointer from memory could be to any memory, which is slower to read there
     float v[J];
     row::dot<F, true>(w, x, s.cols, v);
     const bool lead = live && t % row::kRowThreads == 0 && !up;
@@ -111,11 +113,18 @@ void launch(cudaStream_t s, Step p, const mx::Runs& r) {
     runs.template operator()<1>(r.n1);
 }
 
+/// Values and bytes of a row's smallest part.
+std::pair<int, int> block_of(QuantFormat f) {
+    if (f == QuantFormat::F32) return {1, 4};
+    if (f == QuantFormat::F16 || f == QuantFormat::BF16) return {1, 2};
+    return {backend::lowbit::block_elems(f), backend::lowbit::block_bytes(f)};
+}
+
 bool launch(int type, cudaStream_t s, Step p, const mx::Runs& r) {
     const auto f = backend::quant_format_from_type(static_cast<uint16_t>(type));
-    const int elems = backend::lowbit::block_elems(f);
+    const auto [elems, bytes] = block_of(f);
     if (elems == 0 || p.cols % std::max(elems, 32) != 0) return false;
-    p.row_bytes = static_cast<int64_t>(p.cols / elems) * backend::lowbit::block_bytes(f);
+    p.row_bytes = static_cast<int64_t>(p.cols / elems) * bytes;
     switch (f) {
 #define LAUNCH(F) \
     case QuantFormat::F: return launch<QuantFormat::F>(s, p, r), true;

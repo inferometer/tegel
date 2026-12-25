@@ -26,6 +26,7 @@
 // mixes two rotations.
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
+#include "../../../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
     std::printf("  rope table vs float64 reference   %s (%lld of %d entries differ, worst %.1e)\n",
                 table_bad ? "*** WRONG ***" : "bit-exact", table_bad, max_pos * half * 2, table_worst);
     bad += (int) table_bad;
+    basalt::test::failed_checks(bad);
 
     // ---- 2. the rotation, against the same spec in float32 with the SAME table
     std::mt19937 rng(11);

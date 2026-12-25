@@ -51,6 +51,9 @@ public:
     virtual int feed_rows() const = 0;
     /// How many of the `left` prompt tokens still to read the next feed() takes.
     virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }
+    /// Checkpoints inside a read are taken at multiples of so many tokens from where it began. A runtime whose feed_rows() follows
+    /// the room on its cards names a multiple of all it may have: how much an edited chat reads again then follows the prompt alone.
+    virtual int checkpoint_rows() const { return 1; }
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
     /// that the output does not depend on feed_rows().
     virtual void reading(int64_t tokens) { (void) tokens; }
@@ -63,8 +66,9 @@ public:
     /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without
     /// the logits on the host; -1 where it does not.
     virtual bool likeliest(int row, int32_t& token) { (void) row; token = -1; return true; }
-    /// The same for its `n` likeliest tokens, or more of them; an empty list where it does not find them.
-    virtual bool shortlist(int row, int n, ShortList& out) { (void) row; (void) n; out = {}; return true; }
+    /// The same for its `n` likeliest tokens, or more of them; an empty list where it does not find them. With a
+    /// `temperature` above 0 the list has its sums.
+    virtual bool shortlist(int row, int n, float temperature, ShortList& out) { (void) row; (void) n; (void) temperature; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.

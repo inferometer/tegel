@@ -571,12 +571,12 @@ bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
     return false;
 }
 
-bool Stage::shortlist(int row, HeadPart* rest, int n, model::ShortList& out, std::string& err) try {
+bool Stage::shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err) try {
     out = {};
     if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->list(n, err)) ||
-        !good(list_.queue(logits_, head_.n_out, n, stream_), "the highest logits", err) ||
+    if (!head(row, rest, err) || (rest != nullptr && !rest->list(n, temperature, err)) ||
+        !good(list_.queue(logits_, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the highest logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     if (!basalt::oldgpu::add_listed(list_.host, n, 0, out) || (rest != nullptr && !rest->add_listed(n, out))) out = {};
