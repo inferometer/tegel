@@ -240,6 +240,7 @@ private:
 void moving(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t most_ram) {
     Bench b(0, helper, model, section, path, 27.0, most_ram);
     int step = 0;
+    const uint64_t in_file = b.tier.in_file_bytes();
     const auto forward = [&](int rows, bool prompt, bool rounded = false) { return b.forward(rows, prompt, rounded, [&](int j) { return (step * 9 + j * 5 + static_cast<int>(b.rng() % 5)) % kExperts; }); };
     bool longer = true, shorter = true, single = true;
     for (int i = 0; i < 6; ++i, ++step) longer &= forward(kRows, true, true);
@@ -254,6 +255,7 @@ void moving(int helper, const Named& model, const std::vector<uint8_t>& section,
     check(single, "decoded rows " + b.err);
     for (int i = 0; i < 3; ++i, ++step) longer &= forward(i % 2 ? 48 : kRows, true, i % 2 == 0);
     check(longer, "chunks after them " + b.err);
+    check(b.tier.in_file_bytes() <= in_file, "no expert was left to the file: " + std::to_string(b.tier.in_file_bytes() >> 20) + " MiB there, " + std::to_string(in_file >> 20) + " at the start");
 }
 
 /// An expert from the file is still on its way into its place when a hotter one takes that place.

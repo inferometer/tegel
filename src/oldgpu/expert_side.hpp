@@ -63,8 +63,10 @@ public:
 private:
     /// Pairs a launch takes: any expert's of a chunk, and many experts' of a short one.
     static int most_pairs(const Setup& s) { return std::min(std::max(4096, s.max_rows), s.max_rows * s.model->shape().n_used); }
-    /// An expert's room in the upload ring, one stride for every layer.
-    static size_t room(const Setup& s) { return (s.model->shape().largest(true) + 255) / 256 * 256; }
+    /// The largest expert's room in the upload ring.
+    static size_t room(const Setup& s) { return core::ExpertCard::stride({s.model->shape().largest(true), 0}); }
+    /// A part of it: full of experts as most layers have them. A part holds fewer of a larger kind.
+    static size_t part(const Setup& s);
     /// Scratch memory of the experts' forms in RAM: the ring's, and as much for the uploads beside it.
     static size_t scratch(const Setup& s) {
         size_t n = 0;
