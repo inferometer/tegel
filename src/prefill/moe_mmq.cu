@@ -257,6 +257,8 @@ size_t read_past_bytes(int t, int64_t cols) {
     return per > 1 ? (size_t) ((per - blocks % per) % per) * ggml_type_size((ggml_type) t) : 0;
 }
 
+bool keeps_sums(int t) { return t != kMxfp8 && mmq_get_q8_1_ds_layout((ggml_type) t) != MMQ_Q8_1_DS_LAYOUT_D4; }
+
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
     if (up_type == gate_type) return matrix_bytes(gate_type, 2 * n_ff, n_embd);
     if (gate_type == kMxfp8 || up_type == kMxfp8) {

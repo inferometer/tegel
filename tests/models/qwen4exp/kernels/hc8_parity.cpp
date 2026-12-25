@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -69,6 +70,7 @@ void expect(bool ok, const char* what) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (basalt::test::card_below(9, 0, "the 8-bit hyper-connection read")) return 77;
     bool bench = false, a3b = false;
     for (int i = 1; i < argc; ++i) {
         bench = bench || std::string(argv[i]) == "--bench";

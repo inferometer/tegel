@@ -18,6 +18,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -549,6 +550,7 @@ void bench_pair(const Pair& p, cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 0, "the FP16 reference of this test")) return 77;
     try {
         int n_dev = 0;
         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {

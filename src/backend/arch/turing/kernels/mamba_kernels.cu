@@ -1,7 +1,7 @@
 // src/backend/arch/turing/kernels/mamba_kernels.cu - portable FP32 Mamba-2 mixer (conv1d + selective scan + gated
 // grouped RMSNorm + out projection) for the turing backend.
 //
-// Math follows Nemotron-H / llama.cpp mamba-base and the HF NemotronH Mamba-2 block:
+// Math follows llama.cpp mamba-base and the Mamba-2 block of HF transformers:
 //   in_proj = ssm_in @ x  ->  z | xBC | dt with widths [inner, conv_dim, n_head]
 //   xBC = silu( conv1d(xBC_raw, depthwise K taps, causal) + conv_bias )  (state keeps last K-1 raw rows)
 //   B/C split xBC into x [inner] | B [G*N] | C [G*N]; group of head h is g = h / (H/G)

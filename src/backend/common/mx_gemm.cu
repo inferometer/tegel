@@ -147,7 +147,7 @@ struct Tile {
 
 // Without tensor cores these are empty and the kernel over them is never launched.
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
@@ -156,7 +156,7 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
 
 /// c += A [16][16] B^T [8][16], fragments as mma.m16n8k16 lays them out.
 __device__ __forceinline__ void mma16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
@@ -520,11 +520,12 @@ void launch_fours(cudaStream_t s, const uint8_t* w, int n_out, int n_in, const f
     if (rows > 0) fours_kernel<W><<<dim3((n_out + per_block - 1) / per_block, rows), kRowThreads, 0, s>>>(w, n_out, n_in, x, out, ld_out > 0 ? ld_out : n_out);
 }
 
-/// Whether the current device has FP16 tensor cores.
+/// Whether the current device has the FP16 tensor cores of this file: sm_75 and up (Volta's take other shapes).
 bool tensor_cores() {
-    int dev = 0, major = 0;
+    int dev = 0, major = 0, minor = 0;
     return cudaGetDevice(&dev) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && 10 * major + minor >= 75;
 }
 
 template <class W>
@@ -594,13 +595,16 @@ bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int r
     return launched("bf16_batch", err);
 }
 
+bool mxfp4_hidden(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x, float* h, std::string& err) {
+    const int64_t values = static_cast<int64_t>(runs.items()) * n_ff;
+    if (values <= 0) return true;
+    launch_product<false>(s, items, runs, n_in, n_ff, x, h);
+    relu2_kernel<<<value_blocks(values), kThreads, 0, s>>>(h, values, cap);
+    return launched("mxfp4_hidden", err);
+}
 bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,
                    float* h, float* out, std::string& err) {
-    const int n = runs.items();
-    if (n <= 0) return true;
-    launch_product<false>(s, items, runs, n_in, n_ff, x, h);
-    const int64_t values = static_cast<int64_t>(n) * n_ff;
-    relu2_kernel<<<value_blocks(values), kThreads, 0, s>>>(h, values, cap);
+    if (!mxfp4_hidden(s, items, runs, n_in, n_ff, cap, x, h, err)) return false;
     launch_product<true>(s, items, runs, n_in, n_ff, h, out);
     return launched("mxfp4_experts", err);
 }

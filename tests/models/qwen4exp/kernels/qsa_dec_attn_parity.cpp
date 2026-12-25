@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "nvfp4_oracle.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -49,6 +50,7 @@ struct Pools {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 9, "the tensor-core decode attention")) return 77;
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
     const k::QsaShapes s = k::qsa_real_shapes();
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;

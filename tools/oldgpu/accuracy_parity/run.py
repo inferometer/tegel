@@ -15,14 +15,14 @@ What it does
 The reference helper must be built against a llama.cpp tree/library; pass --build-ref (or
 build it once by hand) with --llama-src/--llama-lib.  This script never starts a server;
 each process is sequential and bounded by --timeout.  It writes only the requested logs and
-logit dumps to --out-dir (default /home/shogo/runs/infero-fork/accuracy/parity).
+logit dumps to --out-dir (default: tegel-parity under the temporary folder).
 
 Example:
-  python3 tools/oldgpu/accuracy_parity/run.py --build-ref --cases qwen38_real16,nemotron_real16
-  python3 tools/oldgpu/accuracy_parity/run.py --build-ref   # all cases (~2 min, Qwen4 is slow)
+  python3 tools/oldgpu/accuracy_parity/run.py --models models --llama-src ../llama.cpp --build-ref \\
+    --cases qwen38_real16,nemotron_real16   # without --cases: all cases (~2 min, Qwen4 is slow)
 
 Reference version used for the 2026-12-22 evidence: llama.cpp build 1.2.0-dev, commit
-14e7c7adc73efa66de842a1f89802fa03d6c34a6 (source /home/shogo/llama-nemochonk).
+14e7c7adc73efa66de842a1f89802fa03d6c34a6.
 """
 import argparse
 import array
@@ -33,20 +33,21 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
-# Model paths local to the old-GPU test box (override with --models-root if needed).
+# The files of a case, in the folder of --models.
 MODELS = {
     "qwen4": {
-        "basalt": "/mnt/models/tegel-models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.basalt",
-        "gguf": "/home/shogo/models/gsq/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "basalt": "Qwen4-35B-A3B-UD-IQ4_XS.basalt",
+        "gguf": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
     },
     "qwen38": {
-        "basalt": "/mnt/models/tegel-models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.preserve.basalt",
-        "gguf": "/mnt/models/tegel-models/qwen3.8-27b/Qwen3.8-27B-UD-Q3_K_XL.gguf",
+        "basalt": "Qwen3.8-27B-UD-Q3_K_XL.preserve.basalt",
+        "gguf": "Qwen3.8-27B-UD-Q3_K_XL.gguf",
     },
     "nemotron": {
-        "basalt": "/mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.basalt",
-        "gguf": "/mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.gguf",
+        "basalt": "cascade-3-Q4_0-experts-Q8_0.basalt",
+        "gguf": "cascade-3-Q4_0-experts-Q8_0.gguf",
     },
 }
 
@@ -176,15 +177,18 @@ def compare_logits(ref_path, bas_path, n_divergence, all_match):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--basalt", default="/home/shogo/tegel/bin/basalt")
-    ap.add_argument("--out-dir", default="/home/shogo/runs/infero-fork/accuracy/parity")
-    ap.add_argument("--llama-src", default="/home/shogo/llama-nemochonk")
-    ap.add_argument("--llama-lib", default="/home/shogo/llama-nemochonk/build-cuda/bin")
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    ap.add_argument("--models", default="models", help="folder with the packs and GGUFs of the cases")
+    ap.add_argument("--basalt", default=os.path.join(root, "bin", "basalt"))
+    ap.add_argument("--out-dir", default=os.path.join(tempfile.gettempdir(), "tegel-parity"))
+    ap.add_argument("--llama-src", default="../llama.cpp", help="llama.cpp source tree")
+    ap.add_argument("--llama-lib", default="", help="folder with libllama.so (default: build/bin of --llama-src)")
     ap.add_argument("--build-ref", action="store_true")
     ap.add_argument("--timeout", type=int, default=240, help="seconds per engine process")
     ap.add_argument("--cases", default="", help="comma-separated subset; default all")
     ap.add_argument("--threads", type=int, default=6)
     args = ap.parse_args()
+    args.llama_lib = os.path.abspath(args.llama_lib or os.path.join(args.llama_src, "build", "bin"))
     os.makedirs(args.out_dir, exist_ok=True)
     ref_bin = build_ref(args) if args.build_ref else os.path.join(args.out_dir, "ref_llama_tokens")
     if not os.path.exists(ref_bin):
@@ -193,7 +197,7 @@ def main():
     summary = []
     for name in names:
         model, tokens, max_new, bargs, diag = CASES[name]
-        paths = MODELS[model]
+        paths = {k: os.path.join(args.models, v) for k, v in MODELS[model].items()}
         tok = ",".join(str(t) for t in tokens)
         ref_log = os.path.join(args.out_dir, f"{name}.ref.log")
         bas_log = os.path.join(args.out_dir, f"{name}.basalt.log")

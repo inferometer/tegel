@@ -22,6 +22,7 @@ public:
         const ExpertModel* model = nullptr;
         int max_rows = 0;
         int device = 0;
+        int reader = 0;                          ///< the main card
         cudaStream_t stream = nullptr;           ///< the main card's; a helper makes its own
         bool helper = false;
         bool rounds = false;                     ///< long chunks take the rounded products
@@ -35,6 +36,7 @@ public:
     struct Rows {
         int layer = 0, rows = 0;
         bool rounded = false;
+        bool alone = false;                      ///< the cards compute every pair: a helper's go on from host_out into out
         const float *x = nullptr, *host_x = nullptr;
         float *out = nullptr, *host_out = nullptr;
     };
@@ -51,7 +53,7 @@ public:
     void begin();
     /// The groups' products, `blobs` naming each one's expert on this card.
     bool launch(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
-    /// Holds `reader` until the results a helper launched since begin() are in host memory.
+    /// Holds `reader` until the results a helper launched since begin() are in host memory, or in Rows::out.
     bool returned(cudaStream_t reader, std::string& err);
 
     core::ExpertCard card;
@@ -75,11 +77,22 @@ private:
     int n_in_ = 0;
     std::unique_ptr<ExpertProduct> product_;
     // a helper's
-    float *x_ = nullptr, *out_ = nullptr;
+    struct Out {
+        float* rows = nullptr;
+        cudaEvent_t full = nullptr, left = nullptr;
+    };
+    static constexpr int kOuts = 2;              ///< one leaves while the products fill the other
+    /// Sends the launch's results through host_out, packed, into out: a copy, then a kernel of the main card, each beside
+    /// its card's products.
+    bool send_back(const Rows& r, Out& o, int pairs, std::string& err);
+    float* x_ = nullptr;
+    Out outs_[kOuts];
+    unsigned next_out_ = 0;
     int32_t* pair_of_ = nullptr;                 ///< page-locked, by launched pair in order
     int n_back_ = 0;
-    bool has_x_ = false;
-    cudaEvent_t back_ev_ = nullptr;
+    bool has_x_ = false, landing_ = false;       ///< since begin(): the rows are here; results go on into out
+    cudaEvent_t back_ev_ = nullptr, landed_ev_ = nullptr;
+    cudaStream_t back_stream_ = nullptr, landing_stream_ = nullptr;   ///< the second on the main card
 };
 
 }  // namespace basalt::oldgpu

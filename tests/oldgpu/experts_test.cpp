@@ -25,8 +25,8 @@ void check(bool ok, const std::string& what) {
 /// the expert.
 class Named final : public ExpertModel {
 public:
-    /// `form`: RAM holds the experts in a form of its own.
-    explicit Named(size_t layers, bool form = false) {
+    /// `form`: RAM holds the experts in a form of its own, and `on_card`: the exact product wants them so.
+    explicit Named(size_t layers, bool form = false, bool on_card = false) : on_card_(on_card) {
         shape_.n_in = kWidth, shape_.n_ff = 64, shape_.n_expert = kExperts, shape_.n_used = kUsed;
         for (const auto& [bytes, tail] : {std::pair<size_t, size_t>{1u << 20, 72}, {655396, 0}, {1200004, 256}}) {
             if (shape_.layers.size() == layers) break;
@@ -40,11 +40,12 @@ public:
     const basalt::core::ExpertForm* ram_form(int layer) const override { return forms_[static_cast<size_t>(layer)].get(); }
     uint64_t bytes(int, int, bool) const override { return 0; }
     std::unique_ptr<ExpertProduct> make(int, int, bool, std::string&) const override { return std::make_unique<Product>(shape_); }
+    bool ram_form_on_card() const override { return on_card_; }
     bool on_cpu(const Host& h, std::string&) const override {
         const ExpertLayer& l = shape_.layers[static_cast<size_t>(h.layer)];
         for (int p = 0; p < h.rows * kUsed; ++p) {
-            if (h.place[p] < 0) continue;
-            const uint8_t* e = h.base + static_cast<size_t>(h.place[p]) * h.stride;
+            if (h.ids[p] < 0) continue;
+            const uint8_t* e = h.blobs[h.ids[p]];
             float* out = h.out + static_cast<size_t>(p) * kWidth;
             const size_t turn = h.ram_form && ram_form(h.layer) != nullptr ? l.bytes / 2 : 0;
             std::memcpy(out, e + turn, kPart * 4), std::memcpy(out + kPart, e + (turn > 0 ? turn : l.bytes) - kPart * 4, kPart * 4);
@@ -74,7 +75,8 @@ private:
             for (const Work& w : *l.work)
                 for (const int32_t p : *w.pairs) {
                     float* out = l.out + (l.packed ? i++ : static_cast<size_t>(p)) * kWidth;
-                    put(out, w.blob, kPart * 4), put(out + kPart, w.blob + e.bytes - kPart * 4, kPart * 4);
+                    const size_t turn = l.ram_form ? e.bytes / 2 : 0;
+                    put(out, w.blob + turn, kPart * 4), put(out + kPart, w.blob + (turn > 0 ? turn : e.bytes) - kPart * 4, kPart * 4);
                     put(out + 2 * kPart, l.x + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
                     if (bad == cudaSuccess) bad = cudaMemsetAsync(out + 3 * kPart, 0, kPart * 4, s);
                     put(out + 3 * kPart, w.blob + e.bytes, std::min<size_t>(e.tail, kPart * 4 - 4));
@@ -85,6 +87,7 @@ private:
         }
         const ExpertShape& s_;
     };
+    bool on_card_ = false;
     uint64_t section_ = 0;
     std::vector<std::unique_ptr<basalt::core::ExpertForm>> forms_;
 };
@@ -179,7 +182,7 @@ public:
     /// A forward visits every layer twice, as a looped model does; `pick`: slot j's expert.
     template <class Pick>
     bool forward(int rows, bool prompt, bool rounded, const Pick& pick) {
-        bool good = tier.begin(prompt, err);
+        bool good = tier.begin(prompt, rounded, err);
         for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
             int64_t hits[2] = {};
             for (int pass = 0; good && pass < 2; ++pass) {
@@ -310,6 +313,10 @@ int main() {
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);
     moving(-1, formed, section, path.string(), 30u << 20);
+    std::printf("and on the cards while they decode\n");
+    const Named turned(3, true, true);
+    moving(cards > 1 ? 1 : -1, turned, section, path.string(), UINT64_MAX);
+    moving(-1, turned, section, path.string(), 30u << 20);
     std::filesystem::remove(path);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;

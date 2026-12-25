@@ -6,6 +6,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -273,6 +274,7 @@ int main() {
         std::printf("%s: rel RMS %.2e, worst row %.2e, %.0f us/product (257 rows), %.1f int8 TOP/s  %s\n", c.what, r.rel_rms,
                     r.worst_row, r.us, r.tops, pass ? "ok" : "FAIL");
     }
+    if (basalt::test::card_below(8, 0, "the comparison with the decode kernels")) return ok ? 0 : 1;
     for (ggml_type t : {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS}) {
         ok = mmq_checks(t, 4608, 5120, rng) && ok;
         ok = mmq_checks(t, 5120, 2304, rng) && ok;

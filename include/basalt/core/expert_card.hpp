@@ -57,6 +57,8 @@ public:
     bool open(const Setup& s, std::string& err);
     void close();
     static size_t part_bytes(size_t blob_bytes) { return kPartExperts * blob_bytes; }
+    /// A ring's, with room for the kernels' last loads behind it.
+    static size_t ring_bytes(int parts, size_t blob_bytes) { return static_cast<size_t>(parts) * part_bytes(blob_bytes) + ExpertCache::kReadPast; }
 
     /// One place for each of `from`, as large as it and filled with it, any host memory.
     struct Resident {
@@ -67,6 +69,11 @@ public:
     int64_t places() const { return cache_.slots(); }
     int64_t bytes() const { return cache_.bytes(); }
     uint8_t* place(int32_t p) { return cache_.device_slot(p); }
+    /// Whether the experts in the places, and those take() gives, lie in RAM's form, for a tier whose experts have one.
+    bool ram_form() const { return ram_form_; }
+    /// Turns them, beside the owner's stream until settled(). `sizes`: by place, its expert's. Nothing may be ahead in the
+    /// ring or on its way into a place.
+    bool turn(const std::vector<Size>& sizes, bool ram_form, std::string& err);
     /// Whether place `p` holds the expert last sent there.
     bool holds(int32_t p) const { return uploads_.holds(p); }
     ExpertUploads& uploads() { return uploads_; }
@@ -104,6 +111,7 @@ private:
     static constexpr int kHostParts = 3;
     static constexpr int kCopyHelpers = 3;
     bool ready(HostPart& h, std::string& err);
+    bool ram_form_ = false;
 
     Setup s_;
     ExpertCache cache_;

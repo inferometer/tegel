@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -990,9 +991,12 @@ int main(int argc, char** argv) {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     if (prefill_only) {
         if (!run_prefill_staging(false)) ++g_fail;
-    } else if (!run(k::kKvInt8) || !run(k::kKvF16) || !run(k::kKvQ4) ||
-               !run_segments(bench, k::kKvInt8) || !run_segments(false, k::kKvQ4) || !run_prefill_staging(bench)) {
-        ++g_fail;
+    } else {
+        const bool segments = !basalt::test::card_below(8, 9, "the tensor-core decode attention's part of this test");
+        if (!run(k::kKvInt8) || !run(k::kKvF16) || !run(k::kKvQ4) ||
+            (segments && (!run_segments(bench, k::kKvInt8) || !run_segments(false, k::kKvQ4))) || !run_prefill_staging(bench)) {
+            ++g_fail;
+        }
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

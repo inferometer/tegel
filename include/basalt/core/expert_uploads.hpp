@@ -42,8 +42,11 @@ public:
     int room() const { return static_cast<int>(free_.size()); }
     /// Starts a copy into `place` at `dst`, which no device work reads any more. Needs room(). Copies land in the order
     /// they started, so a place taken again before its copy landed ends up with the later expert.  The size's zeros are
-    /// written behind the blob, where a larger expert may have been.  A form means that `blob` lies in it.
-    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving = {});
+    /// written behind the blob, where a larger expert may have been.  `ram_form`: `blob` lies in the size's form; the place
+    /// gets, and the leaving expert has, what places_in_ram_form() said.
+    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, bool ram_form = false, const LeavingExpert& leaving = {});
+    /// From the next start() on.
+    void places_in_ram_form(bool yes) { places_ram_form_ = yes; }
     /// Whether `place` holds what was last started into it.
     bool holds(int32_t place) const { return waiting_.empty() || waiting_[static_cast<size_t>(place)] == 0; }
     /// Takes note of the copies that have landed; `wait`: of all of them. False with `err` when a copy failed.
@@ -56,11 +59,13 @@ private:
         uint8_t* dst = nullptr;
         const uint8_t* blob = nullptr;
         ExpertSize size;
+        bool ram_form = false, place_ram_form = false;
         LeavingExpert leaving;
     };
     void run();
 
     int device_ = 0;
+    bool places_ram_form_ = false;
     size_t blob_ = 0;
     uint8_t *pinned_ = nullptr, *scratch_ = nullptr;
     cudaStream_t stream_ = nullptr;

@@ -11,6 +11,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "bench_mma_peak.hpp"
+#include "../../../../tests/common/card_below.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
@@ -91,7 +92,7 @@ void test_gdp_commit() {
     for (float* p : {conv, ab, initial, ref, got}) cudaFree(p);
 }
 
-void test_gdp() {
+void test_gdp(bool fp8, bool decode) {
     GdpShape s;
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
     const int64_t ld = C + 64;
@@ -169,7 +170,7 @@ void test_gdp() {
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
-    expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
+    if (fp8) expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
         // window's calls on its own buffers
         const int row0[2] = {0, 16}, rows[2] = {16, R - 16};
@@ -246,7 +247,7 @@ void test_gdp() {
     expect(host(d_o1, oref.size()) == out, "gdp_scan four-row windows and tail match the full scan");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan four-row windows and tail preserve state");
 
-    {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
+    if (fp8) {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
         const int LW = ABW + H * s.rec_n();
         float* d_abw = zeros<float>((size_t) R * LW);
         cudaMemcpy2D(d_abw, (size_t) LW * 4, d_ab, (size_t) ABW * 4, (size_t) ABW * 4, R, cudaMemcpyDeviceToDevice);
@@ -272,16 +273,18 @@ void test_gdp() {
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, GdpCodes::Q8_1, nullptr);
     cudaStream_t qs;
     cudaStreamCreate(&qs);
-    basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
+    if (decode) basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
     cudaStreamSynchronize(qs);
     cudaStreamDestroy(qs);
-    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    expect(!decode || host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    if (fp8) {
     namespace mx = basalt::prefill::mxfp8;
     const int width = H * kGdpV;
     const size_t nb = mx::act_bytes(R, width);
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, nullptr, d_gq, GdpCodes::MXFP8, nullptr);
     mx::quantize_tokens(d_y, R, width, width, d_gqr, nullptr);
     expect(host(d_gq, nb) == host(d_gqr, nb), "gdp_gate_norm: MXFP8 codes and scales match quantize_tokens");
+    }
     cudaFree(d_gq);
     cudaFree(d_gqr);
     std::vector<double> yref(oref.size());
@@ -308,7 +311,7 @@ void test_gdp() {
                 time_us([&] { gdp_prep(b_conv, b_ab, AB, b_al, b_dt, RB, full, nullptr); }, 5));
     std::printf("bench gdp_scan 2048 rows x 24 heads: %.0f us\n",
                 time_us([&] { gdp_scan(b_conv, b_ab, AB, b_S, b_S, RB, full, b_o, nullptr); }, 5));
-    {
+    if (fp8) {
         const int LW = AB + full.heads * full.rec_n();
         float* b_abw = zeros<float>((size_t) RB * LW);
         cudaMemcpy2D(b_abw, (size_t) LW * 4, b_ab, (size_t) AB * 4, (size_t) AB * 4, RB, cudaMemcpyDeviceToDevice);
@@ -803,22 +806,28 @@ int main(int argc, char** argv) {
         std::printf("mistral5_kernels_parity: no GPU\n");
         return 1;
     }
+    // the FP8 products, the FP8 and int8 rows of the sparse attention and the prompt scan; the counterparts of a build for older
+    // cards are in oldgpu/kernels_parity.cpp
+    const bool fp8 = !basalt::test::card_below(12, 0, "the FP8 part of this test");
+    const bool decode = !basalt::test::card_below(8, 0, "the comparison with the shared decode kernels");
     try {
-        test_residual(expect);
+        test_residual(expect, fp8, decode);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
-        expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
-        test_gdp();
-        expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
+        expect(test_moe_ring(decode), "moe_ring host visibility, masks and abort");
+        test_gdp(fp8, decode);
+        if (fp8) expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
-        test_sdsa(KvFmt::Fp8);
-        test_sdsa(KvFmt::Int8);
+        if (fp8) test_sdsa(KvFmt::Fp8);
+        if (fp8) test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
-        test_head_screen();
+        if (decode) test_head_screen();
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();
+#if !defined(BASALT_TEGEL_OLDGPU)
             mma_peak_detail::run_mma_peak_bench();
             prefill_bench_detail::run_prompt_prefill_bench();
+#endif
         }
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

@@ -10,7 +10,7 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cxx="${CXX:-/usr/bin/g++}"
-build_dir="${BACKEND_TEST_BUILD_DIR:-/tmp/opencode/tegel-backend-tests}"
+build_dir="${BACKEND_TEST_BUILD_DIR:-${TMPDIR:-/tmp}/tegel-backend-tests}"
 mkdir -p "${build_dir}"
 
 common_sources=(

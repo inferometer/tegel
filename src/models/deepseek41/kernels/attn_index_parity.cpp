@@ -3,6 +3,7 @@
 // CPU packing byte for byte, independence from the call width T and the position, and a microbench.
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 
@@ -712,6 +713,7 @@ void test_kv_window_batch(Verdict& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP4 product")) return 77;
     Verdict v;
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
         g_fmt = f;
