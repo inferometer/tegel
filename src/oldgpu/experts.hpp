@@ -1,4 +1,4 @@
-// src/models/mistral5/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
+// src/oldgpu/experts.hpp - a card's share of the routed experts: the most used ones resident, a
 // prompt's others streamed through staging buffers, the rest computed by the CPU. Card and CPU give the same bits, and
 // a long chunk runs on the card alone, so where an expert runs never shows in the output. The experts off the card are
 // held in page-locked RAM, as many as fit, and half the room left keeps copies of residents; a resident without one goes
@@ -8,7 +8,7 @@
 
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "models/mistral5/oldgpu/expert_side.hpp"
+#include "oldgpu/expert_side.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
 
 class RoutedExperts {
 public:
@@ -139,4 +139,4 @@ private:
     std::vector<std::pair<int32_t, size_t>> landing_;   ///< (slot, expert) uploads whose RAM place is still read
 };
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu

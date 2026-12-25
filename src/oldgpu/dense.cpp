@@ -1,5 +1,5 @@
-// src/models/mistral5/oldgpu/dense.cpp - see dense.hpp.
-#include "models/mistral5/oldgpu/dense.hpp"
+// src/oldgpu/dense.cpp - see dense.hpp.
+#include "oldgpu/dense.hpp"
 
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
 namespace mx = backend::mx;
 namespace mmq = prefill::mmq;
 
@@ -109,4 +109,4 @@ bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int
     return true;
 }
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu

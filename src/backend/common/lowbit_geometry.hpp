@@ -12,7 +12,7 @@ namespace basalt::backend::lowbit {
 using QuantFormat = basalt::backend::QuantFormat;
 
 /// Block geometry for the formats the extension decoders support (elements per block, bytes per block).
-inline bool geometry(QuantFormat fmt, int& elems, int& bytes) {
+constexpr bool geometry(QuantFormat fmt, int& elems, int& bytes) {
     switch (fmt) {
         case QuantFormat::F32: elems = 1; bytes = 4; return true;
         case QuantFormat::F16:
@@ -39,6 +39,14 @@ inline bool geometry(QuantFormat fmt, int& elems, int& bytes) {
         case QuantFormat::Q2_0: elems = 64; bytes = 18; return true;
         default: return false;
     }
+}
+constexpr int block_elems(QuantFormat fmt) {
+    int elems = 0, bytes = 0;
+    return geometry(fmt, elems, bytes) ? elems : 0;
+}
+constexpr int block_bytes(QuantFormat fmt) {
+    int elems = 0, bytes = 0;
+    return geometry(fmt, elems, bytes) ? bytes : 0;
 }
 
 }  // namespace basalt::backend::lowbit
