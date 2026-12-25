@@ -21,6 +21,7 @@ using basalt::oldgpu::add_norm, basalt::oldgpu::swiglu, basalt::oldgpu::find_top
 
 namespace {
 constexpr int kF32 = 0;
+constexpr int kHostRows = 1;   ///< the CPU computes a hosted MLP of so many rows; for more its matrices cross the bus
 constexpr size_t kScratch = size_t{32} << 20;   ///< the attention's scratch, or one row's where that is more
 }  // namespace
 
@@ -230,7 +231,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     }
     mem_.room.rows = static_cast<int>(P);
-    return s_.hosted == 0 || mem_.take_host(host_rows_, static_cast<size_t>(few_rows()) * E, err);
+    return s_.hosted == 0 || mem_.take_host(host_rows_, kHostRows * E, err);
 }
 
 bool Stage::need(const Setup& s, uint64_t& bytes, std::string& err) {
@@ -360,18 +361,14 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
 }
 
 bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err) {
-    basalt::oldgpu::Mlp m = l.mlp;
-    if (l.hosted >= 0 && !cores && rows <= few_rows()) {
-        bool card = false;
-        if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
+    if (l.hosted >= 0 && !cores && rows <= kHostRows) {
         const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd) * 4;
-        if (!card)
-            return good(cudaMemcpyAsync(host_rows_, x, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
-                   host_.run(l.hosted, host_rows_, host_rows_, rows, s_.threads, err) &&
-                   good(cudaMemcpyAsync(out, host_rows_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
-    } else if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) {
-        return false;
+        return good(cudaMemcpyAsync(host_rows_, x, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
+               host_.run(l.hosted, host_rows_, host_rows_, rows, s_.threads, err) &&
+               good(cudaMemcpyAsync(out, host_rows_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
     }
+    basalt::oldgpu::Mlp m = l.mlp;
+    if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) return false;
     if (!dense_.run(stream_, m.gate, x, gate_, rows, cores, err) || !dense_.run(stream_, m.up, x, up_, rows, cores, err, true)) return false;
     swiglu(gate_, up_, static_cast<int64_t>(rows) * g_.n_ff, stream_);
     return dense_.run(stream_, m.down, up_, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
