@@ -18,6 +18,9 @@ uv tool run --from huggingface-hub hf download ggml-org/Inkling-2-Mini-GGUF Inkl
 Both files together take 35.3 GB of disk; the GGUF can go afterwards. Leave `--compat-bf16` out: with it the output head is stored as
 BF16 and takes more VRAM. More about the types: [tensor types](TENSOR_TYPES.md).
 
+The public `Inkling-2-Mini-NVFP4-MX8.basalt` of the [model's page](../models/inkling2.md) (19.6 GB) loads as it is, without its drafter.
+It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has not been measured.
+
 ## Cards
 
 - **One card:** everything lies on it but the token embedding and the experts that do not fit, which stay in RAM. While tokens
