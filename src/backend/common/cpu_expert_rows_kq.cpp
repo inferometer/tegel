@@ -58,12 +58,45 @@ struct Q5_KDec {
     }
 };
 
+/// d times 16 signed bytes.
+inline void scale_bytes(float d, __m128i s, float* out) {
+    const __m256 dv = _mm256_set1_ps(d);
+    _mm256_store_ps(out, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s))));
+    _mm256_store_ps(out + 8, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s, 8)))));
+}
+
+struct Q6_KDec {
+    static constexpr int kElems = 256, kBytes = 210;
+    struct Block {
+        alignas(32) float scale[16];
+        Block(const NoTables&, const uint8_t* blk) { scale_bytes(half_to_f32(u16(blk + 208)), load16(blk + 192), scale); }
+    };
+    static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
+        // Half a block is 64 bytes with the low four bits of its elements, two groups in their low nibbles and two in their
+        // high ones; 32 bytes further on hold two more bits for each of the four groups.
+        const size_t half = static_cast<size_t>(i >> 2);
+        __m256i low = spread_bytes(blk + half * 64 + static_cast<size_t>(i & 1) * 32);
+        __m256i top = spread_bytes(blk + 128 + half * 32);
+        switch (i & 3) {
+            case 0: top = _mm256_slli_epi16(top, 4); break;
+            case 1: top = _mm256_slli_epi16(top, 2); break;
+            case 2: low = _mm256_srli_epi16(low, 4); break;
+            default: low = _mm256_srli_epi16(low, 4); top = _mm256_srli_epi16(top, 2); break;
+        }
+        low = _mm256_and_si256(low, _mm256_set1_epi8(0x0F));
+        top = _mm256_and_si256(top, _mm256_set1_epi8(0x30));
+        byte_floats(_mm256_or_si256(low, top), code_offset(32), g);
+        scale_halves(_mm256_broadcast_ss(&k.scale[2 * i]), _mm256_broadcast_ss(&k.scale[2 * i + 1]), g);
+    }
+};
+
 }  // namespace
 
 bool cpu_expert_rows_kq(QuantFormat fmt, const RowJob& job) {
     switch (fmt) {
         case QuantFormat::Q4_K: return rows_impl<Q4_KDec>(NoTables{}, job);
         case QuantFormat::Q5_K: return rows_impl<Q5_KDec>(NoTables{}, job);
+        case QuantFormat::Q6_K: return rows_impl<Q6_KDec>(NoTables{}, job);
         default: return false;
     }
 }

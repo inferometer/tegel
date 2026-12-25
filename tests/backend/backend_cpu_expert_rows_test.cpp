@@ -23,7 +23,8 @@ struct Type {
 };
 constexpr Type kTypes[] = {
     {QuantFormat::Q4_K, basalt::dequantize_q4_K}, {QuantFormat::Q5_K, basalt::dequantize_q5_K},
-    {QuantFormat::Q4_0, basalt::dequantize_q4_0}, {QuantFormat::Q8_0, basalt::dequantize_q8_0},
+    {QuantFormat::Q6_K, basalt::dequantize_q6_K}, {QuantFormat::Q4_0, basalt::dequantize_q4_0},
+    {QuantFormat::Q8_0, basalt::dequantize_q8_0},
 };
 
 int failures = 0;
