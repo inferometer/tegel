@@ -6,6 +6,7 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/quant.hpp"
+#include "basalt/program/conv_cache.hpp"
 #include "oldgpu/fit.hpp"
 
 #include <algorithm>
@@ -448,7 +449,9 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     // file is this power of the file's share of the experts, times what code, which uses the most, gives for each shape
     // RAM holds a copy of every expert, those on the cards too, or of none
     plan.expert_slots_ram = !options.ram_known || options.host_ram_bytes >= total_expert_bytes ? remaining_experts : 0;
-    if (plan.expert_slots_ram == 0) plan.file_cache_bytes = std::min(options.host_ram_bytes, plan.expert_bytes_host);
+    if (plan.expert_slots_ram == 0)   // a server parks conversations beside the page cache's part
+        plan.file_cache_bytes = options.serves ? program::conv_cache::file_cache(options.host_ram_bytes, plan.expert_bytes_host)
+                                               : std::min(options.host_ram_bytes, plan.expert_bytes_host);
     if (plan.expert_count > 0) {
         const uint64_t in_ram = plan.expert_slots_ram * plan.expert_blob_bytes + plan.file_cache_bytes;
         const double share = static_cast<double>(plan.expert_bytes_host - in_ram) / static_cast<double>(plan.expert_count * plan.expert_blob_bytes);

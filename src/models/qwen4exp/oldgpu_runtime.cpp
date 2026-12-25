@@ -44,6 +44,8 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/program/conv_cache.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/weight_memory.hpp"
@@ -2169,10 +2171,9 @@ bool OldGpuQwen4Runtime::hold_experts() {
                           static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), why.c_str());
         return true;
     };
-    platform::HostMemory hm;
+    bool known = false;
     const uint64_t bytes = to - from;
-    if (!platform::host_available_memory(hm) || core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) < bytes)
-        return in_file("not enough free RAM to hold them");
+    if (ram_for_experts(o_, gm_, known) < bytes) return in_file("not enough free RAM to hold them");
     if (!experts_ram_.allocate(bytes, true, true, false)) return in_file("their RAM was refused");
     experts_ram_from_ = from;
     core::LoadPlan plan;
@@ -4389,6 +4390,27 @@ int OldGpuQwen4Runtime::generate() {
 }
 
 }  // namespace
+
+uint64_t ram_for_experts(const Options& o, const core::ModelGeometry& gm, bool& known) {
+    platform::HostMemory hm;
+    known = platform::host_available_memory(hm);
+    if (!known) return 0;
+    const uint64_t reserve = platform::ram_reserve(), usable = platform::ram_usable(hm, reserve, true);
+    uint64_t later = 0;
+    if (o.serve && o.prompt_cache > 0) {   // as the server will size them, with at most half of this RAM still free then
+        const int64_t qsa = gm.qsa_interval > 0 ? gm.n_layers / gm.qsa_interval : 0;
+        const uint64_t state = 4 * static_cast<uint64_t>(qsa * gm.idx_block * gm.idx_key_dim + (gm.n_layers - qsa) *
+                                                         (gm.ssm_state_size * gm.ssm_v_heads * gm.ssm_state_size + gm.ssm_conv_channels * (gm.ssm_d_conv - 1)));
+        namespace cc = program::conv_cache;
+        const int64_t n = cc::share_ram(usable / 2, hm.capacity(platform::total_physical_memory()).available, state, o.max_context, 0,
+                                        o.prompt_cache_given ? o.prompt_cache : -1).checkpoints;
+        later = (cc::pool_checkpoints(static_cast<uint64_t>(o.checkpoint_pool_mib) << 20, state, n, o.batch) + 1) * state;
+    }
+    const uint64_t room = core::ram_tier_room(hm, core::plan_reserve(reserve), true, later);
+    if (later == 0) return room;
+    later += platform::kRamHardFloor + core::CheckpointDeferral::kBounceBytes;   // they are locked only with this much beside them
+    return std::min(room, usable > later ? usable - later : 0);
+}
 
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, const std::vector<Card>& cards) {

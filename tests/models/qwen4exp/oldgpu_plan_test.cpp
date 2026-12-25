@@ -653,7 +653,7 @@ void test_small_machines() {
     check(f.init(8, 6, true), "fake card of a small machine");
     if (!f.dev) return;
     const Ops* ext = extension_for<Ops>(*f.dev, "qwen4exp", kVersion);
-    const auto machine = [&](const char* name, uint64_t available, uint64_t free, int64_t context) {
+    const auto machine = [&](const char* name, uint64_t available, uint64_t free, int64_t context, bool serves = false) {
         platform::HostMemory m;
         m.available = m.pinnable = m.host_available = m.host_pinnable = available;
         m.cgroup_limit = m.cgroup_available = m.cgroup_free = ~0ull;
@@ -661,6 +661,7 @@ void test_small_machines() {
         o.vram_reserve_bytes = 300 * kMiB;
         o.context = context;
         o.copies_state = o.ram_known = true;
+        o.serves = serves;
         o.host_ram_bytes = core::ram_tier_room(m, core::plan_reserve(platform::kDefaultRamReserveBytes), true);
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, ext, free)}, o);
         std::printf("%s: context %lld: %llu experts on the card, %llu in RAM, %llu in the file\n", name, static_cast<long long>(context),
@@ -672,6 +673,9 @@ void test_small_machines() {
     check(small.supported, "16 GB of RAM start");
     check(small.expert_slots_ram == 0 && contains(small.reason, "read from the SSD"), "RAM without room for all holds none, and the plan says where they are read from");
     check(small.file_bytes_per_token > 15'000'000 && small.file_bytes_per_token < 25'000'000, "about 20 MB a token from the SSD beside the page cache");
+    const OldGpuPlan server = machine("16 GB / 8 GB, a server", 13 * kGiB, 7 * kGiB + 400 * kMiB, 32768, true);
+    check(server.file_cache_bytes == small.file_cache_bytes / 2 && server.file_bytes_per_token > small.file_bytes_per_token,
+          "a server promises the page cache no more than parked conversations leave it");
     const OldGpuPlan usual = machine("32 GB / 8 GB", 28 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
     check(usual.supported && usual.expert_slots_ram == usual.expert_slots_host && !contains(usual.reason, "read from the SSD"), "32 GB hold every expert");
     check(usual.file_bytes_per_token == 0, "and nothing is read for a token");

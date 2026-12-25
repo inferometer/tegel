@@ -293,9 +293,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.context = o.max_context;
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
-            basalt::platform::HostMemory hm;
-            popts.ram_known = basalt::platform::host_available_memory(hm);
-            if (popts.ram_known) popts.host_ram_bytes = basalt::core::ram_tier_room(hm, basalt::core::plan_reserve(basalt::platform::ram_reserve()), true);
+            popts.serves = o.serve;
+            popts.host_ram_bytes = oldgpu::ram_for_experts(o, gm, popts.ram_known);
             const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
             if (!plan.supported) {
                 basalt::log::error("basalt generate", "%s", plan.reason.c_str());
