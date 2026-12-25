@@ -13,6 +13,7 @@ import re
 from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
+from serve.tool_calls import NamedTags, named_value_end
 
 HEADER = "<|message_model|>"
 THINK = "<|content_thinking|>"
@@ -283,7 +284,8 @@ XML_OPENERS = ("<tool_call>", "<function_calls>", "<invoke name=", "<functions."
 _INVOKE = re.compile(r'<invoke\s+name=(["\'])([^"\'<>]*)\1\s*>')
 _PARAM = re.compile(r'<parameter\s+name=(["\'])([^"\'<>]*)\1(?:\s+string=(["\'])(true|false)\3)?\s*>')
 _FUNCTION = re.compile(r'<functions\.([^"\'<>\s]+)>')   # <functions.edit_file>: the XML form with the tool in the tag
-MORE, NO = "more", "no"                 # parse_xml: the text may still become a call; it cannot
+_WRAP = ("<tool_call>", "<function_calls>", "</function_calls>", "</tool_call>")
+MORE, NO, OPEN = "more", "no", "open"   # parse_xml: the text may still become a call; it cannot; it ends inside a value
 
 
 def _open_tag(rest: str, pattern, head: str):
@@ -357,10 +359,11 @@ def _function_wait(rest: str) -> str:
     return MORE if "<functions.".startswith(rest) else NO
 
 
-def _params(s: str, pos: int, close: str, final: bool):
+def _params(s: str, pos: int, close: str, final: bool, cut: bool):
     """The <parameter name=...> values up to `close` (which is consumed): (params, pos), or (MORE,)/(NO,) as parse_xml
     returns. params: [(key, text, string flag or None)]."""
     params = []
+    tags = NamedTags("<parameter ", "</parameter>", "<invoke " if close == "</invoke>" else close.replace("</", "<"), close, _WRAP)
     while True:
         pos = _skip(s, pos)
         if s.startswith(close, pos):
@@ -370,28 +373,20 @@ def _params(s: str, pos: int, close: str, final: bool):
         m, wait = _open_tag(s[pos:], _PARAM, "<parameter name=")
         if m is None:
             return (NO,) if final or wait == NO else (MORE,)
-        start = at = pos + m.end()
-        while True:         # a close counts when a parameter or the close of the call follows it
-            i = s.find("</parameter>", at)
-            if i < 0:
-                return (NO,) if final else (MORE, ">")
-            tail = s[_skip(s, i + len("</parameter>")):]
-            if tail.startswith(("<parameter ", close)):
-                break
-            if not tail:
-                return (NO,) if final else (MORE,)
-            if "<parameter ".startswith(tail) or close.startswith(tail):
-                return (NO,) if final else (MORE,)
-            at = i + 1      # quoted inside the value
+        start = pos + m.end()
+        i = named_value_end(s[start:], tags, final, cut)[0]
+        if i < 0:
+            return (OPEN,) if final else (MORE, ">")
+        i += start
         params.append((m.group(2), s[start:i], m.group(4)))
         pos = i + len("</parameter>")
 
 
-def parse_xml(s: str, tools: dict, final: bool):
+def parse_xml(s: str, tools: dict, final: bool, cut: bool = False):
     """The calls written at the start of `s` (which begins with an opener): ("call", [(name, params or args)], consumed),
-    (MORE,) when the text may still grow into one, or (NO,). params: [(key, text, string flag or None)]; args: the
-    object a JSON call carries. `final`: no more text follows, so calls that are whole are calls even where more could
-    have followed."""
+    (MORE,) when the text may still grow into one, (NO,), or (OPEN,) when it ends inside a value. params: [(key, text,
+    string flag or None)]; args: the object a JSON call carries. `final`: no more text follows, so calls that are whole are
+    calls even where more could have followed. `cut`: and not the model ended it."""
     pos, wrap, calls = 0, [], []
     for tag in ("<tool_call>", "<function_calls>"):     # the wrappers, in this order
         if s.startswith(tag, pos):
@@ -433,8 +428,8 @@ def parse_xml(s: str, tools: dict, final: bool):
                 return (NO,) if final else (wait,)
         if name not in tools:
             return (NO,)
-        r = _params(s, at, close, final)
-        if r[0] == MORE or r[0] == NO:  # the values are not whole yet, or are not values
+        r = _params(s, at, close, final, cut)
+        if r[0] in (MORE, NO, OPEN):    # the values are not whole yet, or are not values
             return r
         params, pos = r
         calls.append((name, params))
@@ -488,7 +483,7 @@ class _XmlCalls(frontend.CodeTracker):
             if self.stream_tools else []
         return out + [Event("tool_call", call=call)]
 
-    def push(self, text: str, final: bool = False) -> list:
+    def push(self, text: str, final: bool = False, cut: bool = False) -> list:
         if self.pend and self.wait_gt and not final and ">" not in text:     # inside a parameter value: wait for '>'
             self.buf += text
             return []
@@ -525,11 +520,13 @@ class _XmlCalls(frontend.CodeTracker):
                 self.buf, self.pend, self.wait_gt = self.buf[cut:], True, False
             body = self.buf.lstrip()
             ws = len(self.buf) - len(body)
-            r = parse_xml(body, self.tools, final)
+            r = parse_xml(body, self.tools, final, cut)
             if r[0] == MORE:
                 self.wait_gt = len(r) > 1
                 break
             self.pend = self.wait_gt = False
+            if r[0] == OPEN:            # all of it is that value's: a call it quotes is none
+                break
             if r[0] == NO:              # text after all: the whitespace and the opener
                 op = next(o for o in XML_OPENERS if body.startswith(o))
                 content(self.buf[:ws + len(op)])
@@ -555,7 +552,7 @@ class Inkling2Parser(_Blocks):
         names = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.xml = _XmlCalls(names, stream_tools) if names else None
 
-    def _through(self, events: list[Event], final: bool = False) -> list[Event]:
+    def _through(self, events: list[Event], final: bool = False, cut: bool = False) -> list[Event]:
         if self.xml is None:
             return events
         out: list[Event] = []
@@ -566,14 +563,14 @@ class Inkling2Parser(_Blocks):
                 out += self.xml.push("", final=True)
                 out.append(e)
         if final:
-            out += self.xml.push("", final=True)
+            out += self.xml.push("", final=True, cut=cut)
         return out
 
     def feed(self, delta: str) -> list[Event]:
         return self._through(super().feed(delta))
 
-    def finish(self) -> list[Event]:
-        return self._through(super().finish(), final=True)
+    def finish(self, capped: bool = False) -> list[Event]:
+        return self._through(super().finish(), final=True, cut=capped)
 
 
 class _Renderer:
@@ -613,6 +610,7 @@ class Inkling2(Dialect):
     thinks_in_blocks = True             # the grammar guard lets its thinking blocks through, unless thinking is off
     minimal_effort = True               # the template's effort map has minimal (0.1)
     none_effort = True                  # its none level (0.0) still opens a short thinking block: the level, not a ban
+    capped_finish = True
     # chat_template.jinja: tools and several calls per turn, an effort level or number, system messages, and every
     # assistant message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

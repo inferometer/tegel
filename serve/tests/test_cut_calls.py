@@ -166,19 +166,32 @@ class CutCalls(unittest.TestCase):
 
 
     def test_every_cut_of_muse_and_inkling_calls(self):
-        """No streamed call reads as whole JSON with less than its arguments."""
-        inkling = lambda n, a: HEADER + n + TOOL_JSON + json.dumps({"name": n, "args": a}) + END
-        muse = lambda n, a: written(f' to={n}{MESSAGE}<atem:function_calls>\n<atem:invoke name="{n}">\n' + "".join(
-            f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in a.items()) + "</atem:invoke>\n</atem:function_calls>" + EOT)
-        for write, parser in ((inkling, lambda: Inkling2Parser(tools=TOOLS)), (muse, lambda: GlimmerParser(False, TOOLS))):
-            for c in (A, NOTE, NOW):
+        """Under a cap no call goes out, and no streamed call reads as whole JSON, with less than its arguments, also when the file
+        quotes calls in the form of tags; ended by the model, the file is written."""
+        def tagged(p, n, a):
+            return f'<{p}invoke name="{n}">\n' + "".join(f'<{p}parameter name="{k}">{v}</{p}parameter>\n' for k, v in a.items()) + f"</{p}invoke>"
+
+        muse = lambda n, a: "<atem:function_calls>\n" + tagged("atem:", n, a) + "\n</atem:function_calls>"
+        xml = lambda n, a: "<tool_call><function_calls>" + tagged("", n, a) + "</function_calls></tool_call>"
+        native = lambda n, a: HEADER + n + TOOL_JSON + json.dumps({"name": n, "args": a}) + END
+        forms = ((xml, native, lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream)),
+                 (xml, xml, lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream)),
+                 (muse, lambda n, a: written(f" to={n}{MESSAGE}{muse(n, a)}{EOT}"),
+                  lambda stream: GlimmerParser(False, TOOLS, stream_tools=stream)))
+        for quote, write, of in forms:
+            example = quote(*B)
+            opening = example[:example.index("ls -la")]
+            for c in (A, NOW, *(("write", {"path": "own.md", "content": "See\n" + x + "\nend"}) for x in
+                                (example, example + "\n" + example, opening))):
                 text = write(*c)
-                for end in range(1, len(text) + 1):
-                    p = parser()
-                    done, parsed = outcome(read(p, text[:end], 7) + p.finish())
+                for end, stream in itertools.product(range(1, len(text) + 1), (False, True)):
+                    parser = of(stream)
+                    done, parsed = outcome(read(parser, text[:end], (1, 3, 7, 17)[end % 4]) + parser.finish(capped=True))
                     self.assertIn(done, ([], [c]), text[:end])
                     self.assertIn(parsed, ([], [c]), text[:end])
-                self.assertEqual((done, parsed), ([c], [c]), text)
+                for stream in (False, True):
+                    parser = of(stream)
+                    self.assertEqual(outcome(read(parser, text, 5) + parser.finish())[0], [c], (stream, text))
 
 
 class CutReplies(unittest.TestCase):

@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -151,6 +152,45 @@ def param_end(text: str, final: bool = False, name: str | None = None) -> int:
     inside its value. -1: none yet; -2: candidate awaiting more output. `final` falls back to the plain structural
     close."""
     return _param_end_info(text, final=final, name=name)[0]
+
+
+class NamedTags(NamedTuple):
+    """The tags of a call form that names its calls and parameters in attributes: `<call name="...">`."""
+    param: str                  # how a parameter's tag begins
+    param_end: str
+    call: str                   # how a call's tag begins
+    call_end: str
+    wrap: tuple[str, ...]       # the tags that may stand around calls
+    any_end: bool = False       # a parameter's close ends it whatever follows, else a parameter or the call's close must
+
+
+def named_value_end(text: str, tags: NamedTags, final: bool = False, cut: bool = False) -> tuple[int, int]:
+    """(where a parameter's value ends in `text`, the output from the value's start on, or -1; up to where `text` is the value's
+    for certain). It ends at the first parameter close (see any_end) before which every call that the value quotes has closed.
+    `final`: the output is over; then an opening the value quotes does not hide the end, unless `cut` (not the model ended the
+    output) or other text and an opening follow, as in _param_end_info. Only a `>` or `final` changes the answer."""
+    fallback, at = -1, text.find(tags.param_end)
+    while at >= 0:
+        after = text[at + len(tags.param_end):].lstrip()
+        if tags.any_end or after.startswith((tags.param, tags.call_end)):
+            if text.count(tags.call, 0, at) <= text.count(tags.call_end, 0, at):
+                return at, at
+            fallback = at if fallback < 0 else fallback
+        elif not final and (tags.param.startswith(after) or tags.call_end.startswith(after)):
+            return -1, at if fallback < 0 else fallback
+        at = text.find(tags.param_end, at + 1)
+    if fallback < 0:
+        return -1, len(text) - hold_back(text, (tags.param_end,))
+    if not final or cut:
+        return -1, fallback
+    behind = text[fallback:].partition(tags.call_end)[2]
+    if tags.call in behind:
+        rest = behind.lstrip()
+        while wrap := next((w for w in tags.wrap if rest.startswith(w)), None):
+            rest = rest[len(wrap):].lstrip()
+        if not rest.startswith(tags.call):
+            return -1, fallback
+    return fallback, fallback
 
 
 def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str = CALL_START, cut: bool = False) -> int:
