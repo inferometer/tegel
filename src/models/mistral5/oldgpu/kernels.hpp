@@ -46,7 +46,4 @@ void layernorm(const float* x, const float* w, const float* b, int rows, int n, 
 /// (host), at the same index.
 void latent_combine_split(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k,
                           int width, const float* norm, float eps, float* out, void* stream);
-/// Row i of `from` into row dst[i] of `to` (null: row i), either of them and dst on the card or in mapped host memory.
-void move_rows(const float* from, float* to, const int32_t* dst, int rows, int width, void* stream);
-
 }  // namespace basalt::models::mistral5::oldgpu
