@@ -203,6 +203,32 @@ class Retry(unittest.TestCase):
                 self.assertEqual((len(engine.prompts), text.rstrip(), calls), (2, "Let me look.", ["bash"]))
                 self.assertEqual(done["tool_markup_retry"]["chars"], len(reply) - len(lead))
 
+    def test_a_stop_string_changes_nothing_about_a_call_left_open(self):
+        # the text a stop string's first letters hold back goes out before the call, not with it
+        opened = "<tool_call>\n<function=bash>\n<parameter=command>\nls"
+        for stop in ("ZZZ", ".X", "k.\n\nHuman:", "<tool_call>X", "ls"):
+            with self.subTest(stop=stop):
+                engine, text, calls, done, _ = self.run_reply(["Let me look.\n\n" + opened, CALL], stream_tools=False,
+                                                              sampling={"stop": [stop]})
+                self.assertEqual((len(engine.prompts), text.rstrip(), calls), (2, "Let me look.", ["bash"]))
+                self.assertEqual(done["tool_markup_retry"]["chars"], len(opened))
+
+    def test_a_call_left_open_after_a_good_one_leaves_no_markup(self):
+        for lead, stream, stop in itertools.product(("", "x\n\n"), (False, True), ({}, {"stop": ["ZZZ"]})):
+            for opened in ("<tool_call>", "<tool_call>\n", "<tool_call>\n<function=bash>\n<parameter=command>\nls"):
+                with self.subTest(lead=lead, stream=stream, stop=stop, opened=opened):
+                    engine, text, calls, done, _ = self.run_reply([lead + CALL + "\n" + opened, "RETRY TEXT"],
+                                                                  stream_tools=stream, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text.strip(), calls), (1, lead.strip(), ["bash"]))
+                    if "<function=" in opened and not stream:
+                        self.assertEqual(done["unread_tool_markup"],
+                                         {"reason": "cut_off", "chars": len(opened), "names": ["bash"]})
+
+    def test_the_tag_as_a_word_after_a_call_stays(self):
+        for stream in (False, True):
+            engine, text, calls, done, _ = self.run_reply([CALL + "\nThat was a <tool_call>"], stream_tools=stream)
+            self.assertEqual((text, calls), ("That was a <tool_call>", ["bash"]))
+
     def test_a_stop_string_that_begins_like_the_closer_leaks_nothing(self):
         for stop in ("</tool_call>X", "\n\nHuman:"):
             with self.subTest(stop=stop):
