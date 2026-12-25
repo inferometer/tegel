@@ -7,7 +7,7 @@ what goes where. On one card, Qwen4-35B-A3B and Qwen3.8-Flash-Next refuse a cont
 |---|---|---|---|---|
 | Qwen4-35B-A3B, IQ4_XS | 40.8 GiB | 2.7 / 3.2 GiB | 142,336 / 233,472 | 21 GiB |
 | Qwen3.8-Flash-Next, IQ3_XXS | 72.7 GiB | 4.5 / 5.1 GiB | 48,128 / 124,928 | 45 GiB |
-| NemoChonk Nano 95B, Q8_0 pack | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 185,344 | 50 GiB |
+| Mistral 5 Nano (NemoChonk Nano 95B), Q8_0 | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 185,344 | 50 GiB |
 
 Calculated from the packs, the first two by the start check itself: fp16 K/V in VRAM, the default VRAM reserve included, and for the
 longest context 5.5 GiB of free VRAM (6 GB) and 7.4 (8 GB; NemoChonk 7.2). `--kv int8` (Qwen4 and Flash-Next) reaches about 1.8
@@ -16,6 +16,18 @@ GiB of them makes a token faster.
 
 The most used experts lie on the card, the next in RAM, and the others are read from the SSD when they are needed. Experts change
 places as the conversation does. The output is the same wherever an expert lies.
+
+## Start
+
+The same command starts each of them; only the pack's name changes. The model's page says where to get the pack and how to convert it:
+[Qwen4-35B-A3B](../models/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md), [Mistral 5 Nano](../models/mistral5.md).
+
+```sh
+bin/basalt serve models/Qwen4-35B-A3B-UD-IQ4_XS.basalt --max-context 32768
+```
+
+Nothing has to be set for a small card or little RAM: the start measures both and logs where the experts lie. `--max-context 8192` leaves
+more room for them.
 
 ## Qwen4-35B-A3B on a PC with 16 GB of RAM
 
