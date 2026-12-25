@@ -25,6 +25,10 @@ if(BUILD_TESTING)
   add_executable(oldgpu_prompt_host_bench EXCLUDE_FROM_ALL tests/oldgpu/prompt_host_bench.cpp src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp)
   target_include_directories(oldgpu_prompt_host_bench PRIVATE include src)
   target_link_libraries(oldgpu_prompt_host_bench PRIVATE warnings kernels_cpu Threads::Threads)
+  # the link and the CPU at once; not a test
+  add_executable(oldgpu_prompt_host_link_bench EXCLUDE_FROM_ALL tests/oldgpu/prompt_host_link_bench.cpp src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp)
+  target_include_directories(oldgpu_prompt_host_link_bench PRIVATE include src)
+  target_link_libraries(oldgpu_prompt_host_link_bench PRIVATE warnings kernels_cpu Threads::Threads ${_gpu_runtime_target})
   # a line of speeds a type; not a test
   add_executable(oldgpu_types_bench EXCLUDE_FROM_ALL tests/oldgpu/types_bench.cu)
   target_link_libraries(oldgpu_types_bench PRIVATE tegel_rows mmq basalt_backend_common ${_gpu_runtime_target})
