@@ -25,7 +25,7 @@ public:
     /// A buffer no queued chunk reads, or null with `err` when an earlier chunk failed.
     float* buffer(std::string& err);
     /// Runs the rows in the last buffer() behind the caller.
-    void queue(int rows, int64_t pos);
+    void queue(int rows, int64_t pos, bool cores);
     bool settle(std::string& err);
     Stage stage;
 
@@ -34,6 +34,7 @@ private:
     struct Job {
         int rows = 0;
         int64_t pos = 0;
+        bool cores = false;
     };
     float* streams_[2] = {nullptr, nullptr};
     int64_t queued_ = 0, done_ = 0;      ///< chunk i crosses in streams_[i % 2]
@@ -59,6 +60,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
@@ -78,8 +80,10 @@ private:
     platform::MappedFile map_;
     int64_t context_ = 0;
     int chunk_ = kChunk;
+    int64_t reading_ = 0;              ///< tokens the feeds read together
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
+    std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last block; it reads and writes the last stage's host memory
     std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
     int last_rows_ = 0;

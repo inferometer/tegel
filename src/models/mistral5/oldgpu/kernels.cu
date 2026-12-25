@@ -354,8 +354,7 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     if (rows <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned x = static_cast<unsigned>(chunks_of(keys));
-    static const bool cores = has_prompt_attend();
-    if (prompt && cores) prompt_scores(qf, qw, pos, rows, keys, c.idx, scores, ld, stream);
+    if (prompt && has_prompt_attend()) prompt_scores(qf, qw, pos, rows, keys, c.idx, scores, ld, stream);
     else if (rows == 1) idx_scores_kernel<1><<<dim3(x, 1), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     else idx_scores_kernel<8><<<dim3(x, (rows + 7) / 8), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     check("idx_scores");
@@ -369,8 +368,7 @@ void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel
     const cudaStream_t s = (cudaStream_t) stream;
     const int chunks = chunks_of(std::min<int64_t>(keys, top_k));
     AttendPart* parts = static_cast<AttendPart*>(scratch);
-    static const bool cores = has_prompt_attend();
-    if (prompt && cores) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
+    if (prompt && has_prompt_attend()) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
     else attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
     merge_kernel<<<dim3(kHeads, rows), kThreads, 0, s>>>(pos, top_k, chunks, parts, out);
     check("attend");

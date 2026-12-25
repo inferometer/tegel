@@ -33,6 +33,17 @@ inline constexpr int most_top(int cols) {
 /// x, `list` and `scratch` are on the card.
 cudaError_t top_logits(const float* x, int rows, int cols, int n, TopLogit* list, float* scratch, cudaStream_t stream);
 
+/// The buffers of one row's list on its way from a card, for up to kMostTop.
+struct RowList {
+    float* scratch = nullptr;     ///< [kTopScratch], on the card
+    TopLogit* card = nullptr;     ///< [top_room(kMostTop)]
+    TopLogit* host = nullptr;     ///< the same in page-locked memory
+    cudaError_t queue(const float* logits, int cols, int n, cudaStream_t stream) const {
+        const cudaError_t e = top_logits(logits, 1, cols, n, card, scratch, stream);
+        return e != cudaSuccess ? e : cudaMemcpyAsync(host, card, static_cast<size_t>(top_room(n)) * sizeof(TopLogit), cudaMemcpyDeviceToHost, stream);
+    }
+};
+
 /// Puts a row's list, on the host now, behind the tokens in `out`; its first value is token `from`'s, after all of them.
 /// False when it was cut short.
 inline bool add_listed(const TopLogit* list, int n, int32_t from, model::ShortList& out) {

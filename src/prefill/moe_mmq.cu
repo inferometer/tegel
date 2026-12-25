@@ -278,6 +278,8 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
 
 int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 
+int activation_layout(int t) { return t == kMxfp8 ? -1 : (int) mmq_get_q8_1_ds_layout((ggml_type) t); }
+
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
               void* xq_low) {
     if (rows <= 0) return;

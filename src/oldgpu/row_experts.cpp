@@ -5,6 +5,7 @@
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/down_by_column.hpp"
 
 #include <algorithm>
 #include <set>
@@ -156,6 +157,13 @@ private:
 
 }  // namespace
 
+RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who) : act_(act), who_(who) {
+    shape_ = std::move(shape);
+    const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
+    for (const ExpertLayer& l : shape_.layers)
+        forms_.push_back(!shape_.gated && l.down_type == kMxfp4 && down.has_columns() ? std::make_unique<DownByColumn>(down, l.down_at) : nullptr);
+}
+
 bool RowExperts::rounds() const {
     int device = 0, major = 0, minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
@@ -200,6 +208,7 @@ bool RowExperts::on_cpu(const Host& h, std::string& err) const {
     p.up_weights = h.base + l.up_at;
     p.down_weights = h.base + l.down_at;
     p.up_expert_stride = p.down_expert_stride = static_cast<int64_t>(h.stride);
+    p.down_by_column = h.ram_form && ram_form(h.layer) != nullptr;
     p.gated = shape_.gated;
     if (shape_.gated) {
         p.gate_weights = h.base, p.gate_expert_stride = p.up_expert_stride;

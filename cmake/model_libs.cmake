@@ -573,6 +573,10 @@ set_target_properties(model_qwen35 PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
 if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
+if(BASALT_TEGEL_OLDGPU)
+  target_sources(model_qwen35 PRIVATE src/models/qwen35/oldgpu/model.cpp src/models/qwen35/oldgpu/stage.cpp)
+  target_link_libraries(model_qwen35 PUBLIC tegel_oldgpu)
+endif()
 # TEGEL-END
 if(BUILD_TESTING)
   # TEGEL-BEGIN: host-only dense backend plan/extension/dispatch-fallback tests (T5); old-GPU profiles only
