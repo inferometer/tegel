@@ -71,7 +71,6 @@ const char* op_name(OpBit bit) {
         case OpBit::Linear: return "linear";
         case OpBit::RmsNorm: return "rms_norm";
         case OpBit::AddRows: return "add_rows";
-        case OpBit::Rope: return "rope";
         case OpBit::HcRead: return "hc_read";
         case OpBit::HcWrite: return "hc_write";
         case OpBit::GdnStep: return "gdn_step";
@@ -119,7 +118,6 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->linear != nullptr) mask |= op_bit(OpBit::Linear);
     if (ops->rms_norm != nullptr) mask |= op_bit(OpBit::RmsNorm);
     if (ops->add_rows != nullptr) mask |= op_bit(OpBit::AddRows);
-    if (ops->rope != nullptr) mask |= op_bit(OpBit::Rope);
     if (ops->hc_read != nullptr) mask |= op_bit(OpBit::HcRead);
     if (ops->hc_write != nullptr) mask |= op_bit(OpBit::HcWrite);
     if (ops->gdn_step != nullptr) mask |= op_bit(OpBit::GdnStep);

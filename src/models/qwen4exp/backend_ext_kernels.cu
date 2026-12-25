@@ -87,7 +87,7 @@ Result linear_op(backend::Device&, const LinearPlan& plan, const LinearArgs& arg
     return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear");
 }
 
-// ---- rms_norm / add_rows / rope -------------------------------------------------------------------------------
+// ---- rms_norm / add_rows --------------------------------------------------------------------------------------
 
 __global__ void rms_norm_kernel(const float* x, const float* gamma, float* out, int64_t cols, float eps) {
     const int64_t r = blockIdx.x;
@@ -132,40 +132,6 @@ Result add_rows_op(backend::Device&, const AddRowsArgs& args) {
     add_rows_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args.src, args.acc,
                                                                                              args.count);
     return launch_check("add_rows");
-}
-
-__global__ void rope_kernel(float* x, const int32_t* pos, const float* cos_tab, const float* sin_tab, int head_dim,
-                            int n_rot, int64_t total_pairs) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total_pairs) return;
-    const int half = n_rot / 2;
-    const int64_t r = i / half;
-    const int pair = static_cast<int>(i - r * half);
-    const int p = pos[r];
-    float* row = x + r * head_dim;
-    const float a = row[pair];
-    const float b = row[pair + half];
-    const float c = cos_tab[static_cast<int64_t>(p) * half + pair];
-    const float s = sin_tab[static_cast<int64_t>(p) * half + pair];
-    row[pair] = a * c - b * s;
-    row[pair + half] = a * s + b * c;
-}
-
-Result rope_op(backend::Device&, const RopeArgs& args) {
-    if (args.rows < 0) return err("rope: negative rows");
-    if (args.head_dim <= 0) return err("rope: head_dim must be positive");
-    if (args.n_rot <= 0 || (args.n_rot & 1) != 0 || args.n_rot > args.head_dim)
-        return err("rope: n_rot must be positive, even and <= head_dim");
-    if (args.rows == 0) return {};
-    if (args.x == nullptr || args.pos_dev == nullptr || args.cos_tab == nullptr || args.sin_tab == nullptr)
-        return err("rope: null x/pos/cos/sin");
-    const int64_t total = static_cast<int64_t>(args.rows) * (args.n_rot / 2);
-    Result e;
-    unsigned blocks = 0;
-    if (!grid_blocks(total, kThreads, blocks, e, "rope")) return e;
-    rope_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(
-        args.x, args.pos_dev, args.cos_tab, args.sin_tab, args.head_dim, args.n_rot, total);
-    return launch_check("rope");
 }
 
 // ---- hyper-connections ----------------------------------------------------------------------------------------
@@ -834,7 +800,7 @@ namespace cuda {
 namespace {
 const Ops& portable_ops() {
     static const Ops ops{
-        &linear_op,    &rms_norm_op,     &add_rows_op,    &rope_op,
+        &linear_op,    &rms_norm_op,     &add_rows_op,
         &hc_read_op,   &hc_write_op,     &gdn_step_op,    &gdn_chunk_op,
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,

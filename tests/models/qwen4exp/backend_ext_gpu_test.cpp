@@ -544,7 +544,7 @@ void test_shared() {
     }
 }
 
-/// Three sets of heads in one launch against rms_norm and rope: a set in place, a query beside its gate, a narrow set.
+/// Three sets of heads in one launch against rms_norm and the plain rotation: a set in place, a query beside its gate, a narrow set.
 void test_norm_rope() {
     const int n_rot = 64, max_pos = 4096;
     std::vector<float> c(static_cast<size_t>(max_pos) * n_rot / 2), s(c.size());
@@ -572,10 +572,8 @@ void test_norm_rope() {
         ext::RmsNormArgs na;
         na.x = r, na.gamma = set.gamma, na.out = r, na.rows = h.count, na.cols = h.cols, na.eps = a.eps, na.stream = bstream();
         run(ops->rms_norm(*device, na), "rms_norm");
-        ext::RopeArgs ra;
-        ra.x = r, ra.pos_dev = set.pos, ra.cos_tab = a.cos_tab, ra.sin_tab = a.sin_tab, ra.rows = h.count, ra.head_dim = h.cols, ra.n_rot = n_rot;
-        ra.stream = bstream();
-        run(ops->rope(*device, ra), "rope");
+        ext::rotate_reference(r, set.pos, a.cos_tab, a.sin_tab, h.count, h.cols, n_rot, stream);
+        cu(cudaStreamSynchronize(stream), "rotate reference");
         want.push_back(fetch(r, n));
     }
     run(ops->norm_rope(*device, a), "norm_rope");

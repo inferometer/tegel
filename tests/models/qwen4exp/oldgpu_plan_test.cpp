@@ -66,7 +66,6 @@ DeviceCaps caps(int major, int minor) {
 Result stub_linear(Device&, const LinearPlan&, const LinearArgs&) { return {}; }
 Result stub_rms(Device&, const RmsNormArgs&) { return {}; }
 Result stub_add(Device&, const AddRowsArgs&) { return {}; }
-Result stub_rope(Device&, const RopeArgs&) { return {}; }
 Result stub_hc_read(Device&, const HcPlan&, const HcReadArgs&) { return {}; }
 Result stub_hc_write(Device&, const HcWriteArgs&) { return {}; }
 Result stub_gdn_step(Device&, const GdnPlan&, const GdnArgs&) { return {}; }
@@ -95,7 +94,6 @@ Ops full_ops() {
     o.linear = &stub_linear;
     o.rms_norm = &stub_rms;
     o.add_rows = &stub_add;
-    o.rope = &stub_rope;
     o.hc_read = &stub_hc_read;
     o.hc_write = &stub_hc_write;
     o.gdn_step = &stub_gdn_step;
@@ -328,8 +326,8 @@ void test_abi_metadata() {
     check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
     Ops partial = full_ops();
     partial.qsa_select = nullptr;
-    partial.rope = nullptr;
-    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
+    partial.norm_rope = nullptr;
+    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::NormRope))),
           "implemented_ops derives from non-null pointers");
 
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -446,7 +444,7 @@ void test_planner_refusals() {
         check(contains(p.reason, "REFUSED"), "refusal reason banner");
         check(contains(p.reason, "no qwen4exp backend extension v1 registered on this device"),
               "no extension diagnostic");
-        for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
+        for (const char* name : {"linear", "rms_norm", "add_rows", "norm_rope", "hc_read", "hc_write", "gdn_step",
                                  "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
                                  "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_experts", "routed_sum"}) {
             check(contains(p.reason, name), (std::string("missing op named: ") + name).c_str());
