@@ -2312,7 +2312,9 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         err_ = "cannot read the card's free memory";
         return false;
     }
-    const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast;
+    core::RunningState state;   // the server takes a copy of it on the card after the load, for checkpoints
+    if (o_.serve && o_.prompt_cache > 0) running_state(state);
+    const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast + state.regions_bytes();
     const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
     std::vector<int64_t> slot_bytes;
     uint64_t used = 0;
