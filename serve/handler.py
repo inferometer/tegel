@@ -24,6 +24,7 @@ from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
+from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
@@ -183,6 +184,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
             return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
+        def _session_date_kw(self, kw, req, session, *, pin: bool = True):
+            """Template kwargs with the session's pinned date, and the call that pins it once the prompt has rendered."""
+            return session_date_kw(router.session_dates, self.svc.dialect, kw, req, session, pin=pin)
+
         def log_message(self, fmt, *args):
             pass
 
@@ -192,10 +197,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header("X-Request-Id", self.live.id)
             super().end_headers()
 
-        def _open_live(self, rid: str, req: dict) -> None:
+        def _open_live(self, rid: str, req: dict, session=None) -> None:
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
-            client = (self.headers.get("x-client-request-id") or "").strip()[:256] or None
-            self.live = router.live.open(rid, self._session_id(req), client)
+            self.live = router.live.open(rid, self._session_id(req) if session is None else session, (self.headers.get("x-client-request-id") or "").strip()[:256] or None)
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
@@ -237,7 +241,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
@@ -257,7 +261,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, forced=forced)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -310,7 +314,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.end_headers()
 
         def _stream_error(self, obj) -> None:
-            """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
+            """An error after the stream's headers went out, in the API's own form."""
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
@@ -467,7 +471,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 self._json(404, {"error": {"message": "model not found"}})
                                 return
                         else:
-                            svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
+                            svcs = list(router.services) if getattr(router, "services", None) else [router.shown()]
                         body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
