@@ -1045,14 +1045,12 @@ def main():
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
     arch = A.for_architecture(src_arch)
+    from gguf_reader import GGUFFile
+    a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata, bool(a.sections_from))
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()
-    else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
     convert(a)
 
 
