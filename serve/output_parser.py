@@ -781,12 +781,12 @@ class OutputParser(CodeTracker):
                 i = self._call_end(final) if self._call_has_end and (final or self._call_check) else -1
                 if i < 0 and not final:
                     self._call_check = False
-                call = None
+                call, closed = None, i >= 0 and self.buf.startswith(self.call_close, i)
                 if i >= 0:
                     body = self.buf[:i]
                     name = body.strip()[len("<function="):].split(">", 1)[0]
                     try:
-                        call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
+                        call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open, closed)
                     except ValueError:
                         pass
                 if self.stream_tools:
@@ -804,7 +804,6 @@ class OutputParser(CodeTracker):
                         out += self._scan(final=final)
                 if i < 0:
                     return out
-                closed = self._buf.startswith(self.call_close, i)
                 self._buf = self._buf[i + len(self.call_close) * closed:]
                 if call is None:
                     if self.scall is None:                  # one a client has the start of stays unfinished
