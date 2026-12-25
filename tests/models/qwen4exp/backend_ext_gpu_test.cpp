@@ -191,6 +191,29 @@ void test_linear() {
             run(ops->linear(*device, p, a), "linear row");
         }
         same(std::string("linear ") + backend::quant_format_name(f), fetch(dy, want.size()), got);
+        // rows whose sums tell another order of additions: huge terms that cancel, sizes 2^80 apart, zeros of both signs
+        std::vector<float> hard = x;
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) {
+                float& v = hard[static_cast<size_t>(r * cols + c)];
+                if (r % 4 == 0) v = c % 7 == 0 ? (c % 2 == 0 ? 1e12f : -1e12f) : v;
+                else if (r % 4 == 1) v = std::ldexp(v, static_cast<int>(rng() % 81) - 40);
+                else if (r % 4 == 2) v = c % 3 == 0 ? v : (c % 2 == 0 ? -0.0f : 0.0f);
+                else v = -0.0f;
+            }
+        const float* first = dev(hard);
+        a.x = first;
+        a.out = dy;
+        a.rows = rows;
+        run(ops->linear(*device, p, a), "linear hard rows");
+        const std::vector<float> together = fetch(dy, want.size());
+        for (int r = 0; r < rows; ++r) {
+            a.x = first + r * cols;
+            a.out = dy + r * outs;
+            a.rows = 1;
+            run(ops->linear(*device, p, a), "linear hard row");
+        }
+        same(std::string("linear hard rows ") + backend::quant_format_name(f), fetch(dy, want.size()), together);
         free_all();
     }
     // Element rows whose width is not a multiple of the warp.
@@ -575,7 +598,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
         run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
         compare(name + " attention", ga, want, 2e-5);
-        compare(name + " gated", gg, want_g, 2e-5);
+        compare(name + " gated", gg, want_g, 4e-5);   // the gate halves the rms the error is taken against, not the largest error
         if (prompt) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);

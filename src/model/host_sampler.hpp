@@ -33,6 +33,12 @@ void logprobs_host(const float* logits, int n_vocab, int32_t pick, int top, floa
 struct ShortList {
     std::vector<int32_t> ids;
     std::vector<float> logits;
+    /// exp((logit - base) / temperature) added up over a share of the row's tokens, listed or not.
+    struct Sum {
+        double weight = 0.0;
+        float base = 0.0f;
+    };
+    std::vector<Sum> sums;   ///< of all shares, where needs_sums()
 };
 
 /// Joins the list of the row's next share of tokens, on another card, to that of the shares before.  Below its own lowest
@@ -43,8 +49,11 @@ void join_share(ShortList& l, const ShortList& next);
 /// the whole row.
 int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab);
 
+/// Whether such a list is to come with the sums at p's temperature: it takes them to know a share of all tokens.
+bool needs_sums(const kernels::SamplerParams& p);
+
 /// sample_host's pick from a list of short_list_len() tokens or more.  -1 where only the whole row can tell: without a
-/// top_k, when tokens beyond the list may reach min_p.
+/// top_k, when tokens beyond the list may be among those the draw is from.
 bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
 
 /// The sum over `n` values of exp((l[i] - top) / temperature), none above `top`, in vector code.  At temperature 1 and up to

@@ -396,7 +396,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
     return true;
 }
 
-bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Conv& tail, std::string& err) {
+bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     const bool off_card = s_.helper >= 0 || rows <= kFewRows;   // a longer chunk's experts all run on the card
     for (int r = 0; r < rows; r += kPiece) {
@@ -420,7 +420,7 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Con
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
-    c.layer = v.layer, c.rows = rows, c.prompt = prompt, c.rounded = prompt && rows > kFewRows;
+    c.layer = v.layer, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = ffn_in_, c.host_x = x_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
@@ -461,7 +461,7 @@ bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, 
         for (int r = 0; r < rows; r += kPiece)
             if (!attention(w, v, to, std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, cores, rows <= kPiece ? &tail : nullptr, err)) return false;
         if (w.boundary) blocks_.push_back(std::exchange(cur_, to));
-        if (!moe(w, v, rows, prompt, tail, err)) return false;
+        if (!moe(w, v, rows, prompt, cores, tail, err)) return false;
     }
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
