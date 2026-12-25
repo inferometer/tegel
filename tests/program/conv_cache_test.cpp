@@ -108,6 +108,8 @@ int run_conv_cache_test() {
         const auto many = share_ram(8 * gib, 32 * gib, state, 262144, gib, 40), one = share_ram(8 * gib, 32 * gib, state, 262144, gib, 1);
         check(many.checkpoints == 40 && many.parked == gib + 41 * (state + ids), "the user's number of checkpoints fits with a whole conversation");
         check(one.checkpoints == 1 && one.every == 393216 && share_ram(8 * gib, 32 * gib, state, 262144, gib, 0).checkpoints == 0, "one: at the turn's end");
+        using basalt::program::conv_cache::file_cache;
+        check(file_cache(40 * gib, 6 * gib) == 6 * gib && file_cache(12 * gib, 17 * gib) == 6 * gib, "weights read from their file keep half the free RAM at most");
         int64_t gap = 0;
         for (size_t i = 1; i < chain.size(); ++i) gap = std::max(gap, chain[i] - chain[i - 1]);
         check(chain.size() == 24 && chain.front() == 0 && chain[20] == 118500 && gap <= 2 * 120000 / 19, "a long chat's checkpoints stay spread");

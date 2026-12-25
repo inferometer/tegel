@@ -345,7 +345,10 @@ public:
     void aside_state(core::RunningState& s) const override { state_of(s, d_ple_before_, d_gdn_state_before_, d_index_before_); }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     int64_t pooled_cells() const override { return gm_.idx_block; }
-    uint64_t weights_in_file() const override { return experts_in_file_ + (next_ != nullptr ? next_->weights_in_file() : 0); }
+    uint64_t weights_in_file() const override {
+        const uint64_t on_card = static_cast<uint64_t>(tier_.bytes());
+        return (experts_in_file_ > on_card ? experts_in_file_ - on_card : 0) + (next_ != nullptr ? next_->weights_in_file() : 0);
+    }
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
@@ -636,10 +639,10 @@ private:
     bool mtp_follow(int64_t pos0, int rows, bool prompt);
     bool mtp_draft(int32_t anchor, int64_t position, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made);
     void forget_cells(int64_t from);
+    void forget_rows();
     /// Books the stages marked since `before` as the draft layer's.
     void book_draft(const double (&before)[kStageCount]);
 
-    void forget_rows();
     // QSA per-chunk buffers
     float* d_q_full_ = nullptr;
     float* d_qcur_ = nullptr;
@@ -3773,15 +3776,15 @@ void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
     const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
     forget_cells((mine - history_tokens_.begin()) - 1);
     history_tokens_.assign(tokens, tokens + n);
-}
-
-bool OldGpuQwen4Runtime::keep(int64_t position) {
     OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
     if (last.mtp_ == nullptr || n == 0) return;
     const core::OnDevice on(last.dev_index_);
     const int64_t from = std::max<int64_t>(0, n - kContextRows);
     if (!last.note_tokens(tokens + from, static_cast<int>(n - from)) || !last.sync_stream("draft head rows"))
         basalt::log::warn("basalt generate", "drafts without this conversation's own tokens: %s", last.err_.c_str());
+}
+
+bool OldGpuQwen4Runtime::keep(int64_t position) {
     if (position == position_) return true;
     const int64_t kept = window_ - (position_ - position);
     if (position > position_ || kept < 1) {
@@ -3930,10 +3933,10 @@ bool OldGpuQwen4Runtime::reset() {
     history_tokens_.clear();
     position_ = 0;
     forget_cells(0);
+    forget_rows();
     return true;
 }
 
-    forget_rows();
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
     if (n <= kCpuRows && !settle()) return false;

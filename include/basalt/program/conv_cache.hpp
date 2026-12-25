@@ -75,6 +75,10 @@ inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (slots == 1) return (size_t) prompt_cache + kSlotCheckpoints;
     return (size_t) (2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots);
 }
+/// Of the RAM that is free, the page cache for `in_file` bytes of weights that every token may read from their file, which
+/// conversations leave alone: half at most, since a file larger than the RAM is read from the drive either way.
+inline uint64_t file_cache(uint64_t available, uint64_t in_file) { return std::min(in_file, available / 2); }
+
 /// The host RAM conversations take where no flag says it.
 struct RamShare {
     int checkpoints = 0;     ///< the live conversation's checkpoints
