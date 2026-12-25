@@ -34,10 +34,20 @@ check that both pages still render.
 - A call the model writes when the request declares no tools, or with `tool_choice: "none"`, comes back as text in the
   answer or the thinking, not as `tool_calls`.
 - With `grammar` on (the default) a reply cannot end inside a call that has begun; only `max_tokens` or a stop cuts one off.
+  A call cut off that way is not reported as finished: the reply ends with `finish_reason: "length"` (Messages:
+  `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON. Two exceptions, so check the
+  reason before you run a call: a file that quotes closing tags (`</parameter></function></tool_call>`) with no opening before them
+  counts as finished when the cut falls right behind them, and the streamed arguments of other call formats (among them Muse
+  Glimmer, Inkling, DeepSeek and Gemma 4) are closed into valid JSON at the cut.
+  In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
+  stands, unless other text and the opening of a call follow it: the file may then quote a whole call, and would be cut at its end.
+  Such a file, then prose, then a second call in the same reply therefore gives neither call (streaming: the first stays unfinished);
+  with nothing but white space between the two calls, both are given.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
-  is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
-  what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` is taken as complete when streaming and
-  asked for again otherwise. A call left open after a finished one is dropped.
+  is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already
+  has the call's start keeps an unfinished call instead: what was sent cannot be taken back. A reply is asked for once, and not
+  after a call that is finished: an open call is then dropped. A call that lacks only its closing `</tool_call>` when the model
+  ends the reply is complete, streaming or not; what follows its `</function>` is not part of it.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.

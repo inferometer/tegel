@@ -7,8 +7,6 @@
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 
-/// The first compute capability whose tensor cores prompt_qsa uses.
-inline constexpr int kTensorCoreCc = 75;
 
 /// Whether prompt_qsa serves this shape.
 bool prompt_qsa_covers(const QsaShape& s);

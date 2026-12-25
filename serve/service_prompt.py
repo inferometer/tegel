@@ -16,6 +16,8 @@ from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT
 
 # what an earlier picture that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
+UNSEEN_IMAGE = "[image omitted: this server has no image input]"
+NO_VISION = "this server was started without image input (--vision), so it cannot read images"
 
 
 def continued_reply(messages, thinking: bool) -> tuple[list, str]:
@@ -299,7 +301,7 @@ class ServicePrompt:
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
         if self.vision is None:
-            _refuse_images("this server was started without image input (--vision), so it cannot read images")
+            _refuse_images(NO_VISION)
         if images_of(m for m in messages if m.get("role") == "system"):
             _refuse_images("a system prompt cannot hold an image")
         if not all(images):
@@ -323,6 +325,10 @@ class ServicePrompt:
     def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, retry=True):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
+        if images and self.vision is None and retry:
+            kept = self._without_unreadable(messages, image_access)
+            if kept is not None:
+                return self._prompt_ids(kept, tools, kwargs, force, image_access, media_of(kept), retry=False)
         if images:
             self._check_images(messages, images)
         if videos:
@@ -491,15 +497,19 @@ class ServicePrompt:
         there is none. Clients resend the whole conversation every turn, so one picture that no longer reads (a file
         gone, a link expired, a format another server took) would fail every later request. Pictures from the last
         user message on, when the model has not replied after them, are the turn being asked and keep the refusal, as
-        does a source the server's policy refuses in any turn. The note is the same every turn, so a reused prompt
-        prefix stays valid."""
+        does a source the server's policy refuses in any turn. Without image input a tool result's picture is left out in
+        every turn: an agent that read one could not go on. The note is the same every turn, so a reused prompt prefix stays
+        valid."""
         replied = max((i for i, m in enumerate(messages[:-1]) if m.get("role") == "assistant"), default=-1)
         asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
         refusal_of: dict[str, ValueError | None] = {}
         out, left_out = list(messages), False
-        for i, m in enumerate(messages[:max(asked, replied + 1)]):
+        earlier = max(asked, replied + 1)
+        for i, m in enumerate(messages):
             content = m.get("content")
-            if not isinstance(content, list):
+            if not isinstance(content, list) or m.get("role") == "system":
+                continue
+            if i >= earlier and not (self.vision is None and m.get("role") == "tool"):
                 continue
             parts = list(content)
             for n, item in enumerate(parts):
@@ -514,14 +524,17 @@ class ServicePrompt:
                 if str(e).startswith(POLICY):
                     return None
                 why = e.log_line if isinstance(e, ImageRefused) else e
-                print(f"[server] warning: an earlier {m.get('role')} picture was left out of the prompt: {why}", flush=True)
-                parts[n] = {"type": "text", "text": OMITTED_IMAGE}
+                print(f"[server] warning: {'an earlier' if i < earlier else 'a'} {m.get('role')} picture was left out of the prompt: "
+                      f"{why}", flush=True)
+                parts[n] = {"type": "text", "text": UNSEEN_IMAGE if self.vision is None else OMITTED_IMAGE}
                 out[i] = {**m, "content": parts}
                 left_out = True
         return out if left_out else None
 
     def _unreadable(self, item, image_access) -> ValueError | None:
         """The refusal one picture gets when read and encoded alone; None when it reads (its rows are then cached)."""
+        if self.vision is None:
+            return ValueError(NO_VISION)
         try:
             self._encode_media([item], [item["source"]], [], image_access)
         except ValueError as e:

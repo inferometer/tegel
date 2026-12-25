@@ -18,7 +18,7 @@
 //       - HeadOps / SampleOps (logits + sampling; the final RMSNorm can be folded into HeadPlan::norm_w/eps).
 //   * this extension owns the Qwen4-specific stages:
 //       - dense linear projections (BF16 or decoded GGUF/K-quant/IQ4_XS WeightPlans),
-//       - weighted RMSNorm, residual row add and partial NEOX rope,
+//       - weighted RMSNorm alone or with partial NEOX rope, residual row add,
 //       - hyper-connection read/write (include/basalt/models/qwen4exp/kernels/hc_fused.hpp,
 //         kernels/fused_gr.hpp, prefill/kernels_body_hc.inc),
 //       - Qwen4 GDN step/chunk (upstream convention: conv+SiLU on the whole qkv stream, L2 q/k norm, gate =
@@ -75,7 +75,6 @@ enum class OpBit : uint32_t {
     Linear = 1u << 0,
     RmsNorm = 1u << 1,
     AddRows = 1u << 2,
-    Rope = 1u << 3,
     HcRead = 1u << 4,
     HcWrite = 1u << 5,
     GdnStep = 1u << 6,
@@ -94,18 +93,21 @@ enum class OpBit : uint32_t {
     RowHistoryKeep = 1u << 20,
     RowBest = 1u << 21,
     RoutedAdd = 1u << 22,
+    NormRope = 1u << 23,
+    RowHcRead = 1u << 24,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
 
 inline constexpr uint32_t kAllOps =
-    op_bit(OpBit::Linear) | op_bit(OpBit::RmsNorm) | op_bit(OpBit::AddRows) | op_bit(OpBit::Rope) |
+    op_bit(OpBit::Linear) | op_bit(OpBit::RmsNorm) | op_bit(OpBit::AddRows) |
     op_bit(OpBit::HcRead) | op_bit(OpBit::HcWrite) | op_bit(OpBit::GdnStep) | op_bit(OpBit::GdnChunk) |
     op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
-    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd);
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd) |
+    op_bit(OpBit::NormRope) | op_bit(OpBit::RowHcRead);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -202,21 +204,24 @@ struct AddRowsArgs {
     backend::Stream stream;
 };
 
-/// Partial NEOX rope on q/k rows.  `x` is [rows][head_dim] FP32 in place (x may alias out); only the first
-/// `n_rot` dims rotate, with NEOX pairing pair (i, i + n_rot/2) (rope.hpp / rope.cu):
-///   out[i]        = a*cos - b*sin
-///   out[i+n_rot/2]= a*sin + b*cos
-/// `cos_tab`/`sin_tab` are device FP32 [max_pos][n_rot/2] built on the host in float64 with rope scaling folded
-/// in (rope_scaling.hpp); `pos_dev` is device int32 [rows] (capture-safe, never a host scalar).  M-RoPE 3-axis
-/// tables (vision) are outside v1: text positions are equal across all axes.
-struct RopeArgs {
-    float* x = nullptr;            ///< [rows][head_dim]
-    const int32_t* pos_dev = nullptr;  ///< [rows] device positions (cell indices)
-    const float* cos_tab = nullptr;    ///< [max_pos][n_rot/2]
-    const float* sin_tab = nullptr;    ///< [max_pos][n_rot/2]
-    int rows = 0;
-    int head_dim = 0;
+/// Up to three sets of vectors in one launch: rms_norm, then the partial NEOX rope of the first n_rot values, pair
+/// (i, i + n_rot/2) = (a, b): a*cos - b*sin and a*sin + b*cos, the products with sin rounded, those with cos fused.
+struct NormRopeSet {
+    const float* x = nullptr;       ///< vector i at i * stride
+    int64_t stride = 0;             ///< in floats
+    const float* gamma = nullptr;   ///< [cols]
+    const int32_t* pos = nullptr;   ///< [count] device positions
+    float* out = nullptr;           ///< [count][cols]; may be x when stride is cols
+    int count = 0;
+    int cols = 0;                   ///< at most 256
+};
+struct NormRopeArgs {
+    NormRopeSet sets[3];
+    int n_sets = 0;
+    const float* cos_tab = nullptr;   ///< [max_pos][n_rot/2], built on the host in float64 with the rope scaling in it
+    const float* sin_tab = nullptr;
     int n_rot = 0;
+    float eps = 0.0f;
     backend::Stream stream;
 };
 
@@ -547,10 +552,13 @@ struct QsaAttnPlan {
 /// no host readback, no allocation, no synchronization.
 inline constexpr int64_t kQsaAttnTile = 256;  ///< selected cells one tile of the attention reads
 
-/// Scratch bytes QsaAttnArgs::scratch needs: every tile's maximum, weight sum and weighted value.
+/// Floats of a tile's record: the scores of its cells, which its weighted values, maximum and weight sum replace.
+inline constexpr int64_t qsa_attn_record(int64_t head_dim) { return (head_dim > kQsaAttnTile ? head_dim : kQsaAttnTile) + 2; }
+
+/// Scratch bytes QsaAttnArgs::scratch needs: every tile's record.
 inline constexpr uint64_t qsa_attn_scratch_bytes(int64_t rows, const QsaShape& s, int64_t cap) {
     const int64_t tiles = (cap + kQsaAttnTile - 1) / kQsaAttnTile;
-    return (static_cast<uint64_t>(rows * s.n_head * tiles * (s.head_dim + 2)) * 4ull + 255ull) & ~255ull;
+    return (static_cast<uint64_t>(rows * s.n_head * tiles * qsa_attn_record(s.head_dim)) * 4ull + 255ull) & ~255ull;
 }
 
 struct QsaAttnArgs {
@@ -562,6 +570,7 @@ struct QsaAttnArgs {
     const int32_t* ids = nullptr;       ///< device [rows][cap]
     const int32_t* steps = nullptr;     ///< device [rows][kQsaStepCount]
     int64_t cap = 0;
+    int64_t cells = 0;                  ///< the most cells a row of steps selects, as the host knows it (0: cap)
     float* attn = nullptr;              ///< device [rows][n_head][head_dim] FP32 raw attention output
     float* attn_gated = nullptr;        ///< optional device same shape, gated output
     int rows = 0;
@@ -810,6 +819,16 @@ struct RowHcOpenArgs {
     backend::Stream stream;
 };
 
+/// A hyper-connection read: row_hc_open, then the products down and inject over its xn, then the product up over down's out.
+/// The shapes of the released models take one launch for one token; a device has these on one stream.
+struct RowHcReadArgs {
+    const RowHcOpenArgs* open = nullptr;   ///< host [tokens], with xn
+    int tokens = 1;
+    RowProduct down;     ///< RowPost::ScaledSilu
+    RowProduct inject;   ///< RowPost::Plain, or no rows
+    RowProduct up;       ///< RowPost::HcMix
+};
+
 /// The GDN step between its input and output projections: head norms of q and k, the recurrence, the closing norm and gate.
 struct RowGdnArgs {
     const float* h = nullptr;       ///< [tokens][conv_channels], after the convolution
@@ -884,7 +903,6 @@ struct Ops {
     backend::Result (*linear)(backend::Device& device, const LinearPlan& plan, const LinearArgs& args) = nullptr;
     backend::Result (*rms_norm)(backend::Device& device, const RmsNormArgs& args) = nullptr;
     backend::Result (*add_rows)(backend::Device& device, const AddRowsArgs& args) = nullptr;
-    backend::Result (*rope)(backend::Device& device, const RopeArgs& args) = nullptr;
     backend::Result (*hc_read)(backend::Device& device, const HcPlan& plan, const HcReadArgs& args) = nullptr;
     backend::Result (*hc_write)(backend::Device& device, const HcWriteArgs& args) = nullptr;
     backend::Result (*gdn_step)(backend::Device& device, const GdnPlan& plan, const GdnArgs& args) = nullptr;
@@ -911,6 +929,8 @@ struct Ops {
     backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
     backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
     backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
+    backend::Result (*norm_rope)(backend::Device& device, const NormRopeArgs& args) = nullptr;
+    backend::Result (*row_hc_read)(backend::Device& device, const RowHcReadArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).
@@ -923,7 +943,7 @@ uint32_t required_ops(const Geometry& geometry);
 /// Registers this model's extension table with every old-GPU backend registry compiled into this build (legacy:
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
 /// an upstream profile returns NotImplemented without side effects.  The table holds every portable CUDA
-/// op (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
+/// op (linear/rms_norm/add_rows/norm_rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
 /// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_sum/routed_add and the row ops) in old-GPU builds.
 backend::Result register_extensions();
 

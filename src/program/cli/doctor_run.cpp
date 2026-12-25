@@ -63,8 +63,10 @@ bool says(const std::vector<std::string>& args, const char* word) {
 namespace {
 
 void add_ram(MachineReport& r) {
-    r.ram_total_mib = basalt::platform::total_physical_memory() >> 20;
-    r.ram_available_mib = basalt::platform::process_memory().avail_mib;
+    basalt::platform::HostMemory m;   // as the engine's plan reads it: a container has its limit, not the host's RAM
+    (void) basalt::platform::host_available_memory(m);
+    r.ram_total_mib = std::min(basalt::platform::total_physical_memory(), m.cgroup_limit) >> 20;
+    r.ram_available_mib = basalt::platform::available_memory() >> 20;
     r.findings.push_back(check_ram(r.ram_total_mib, r.ram_available_mib));
     r.findings.back().id = "ram";
 }

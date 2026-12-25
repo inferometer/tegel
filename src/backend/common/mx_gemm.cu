@@ -2,6 +2,7 @@
 #include "backend/common/mx_gemm.hpp"
 
 #include "backend/common/expert_math.hpp"
+#include "basalt/core/device.hpp"
 
 #include <cuda_fp16.h>
 
@@ -637,14 +638,6 @@ void launch_parts(cudaStream_t s, const Part* parts, int n, int n_out, int n_in,
 
 }  // namespace
 
-// Volta's tensor cores take other shapes.
-bool half_cores() {
-    int dev = 0, major = 0, minor = 0;
-    return cudaGetDevice(&dev) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && 10 * major + minor >= 75;
-}
-
 bool to_half(cudaStream_t s, const float* x, const int32_t* from, uint16_t* y, int rows, int width, std::string& err) {
     if (rows <= 0) return true;
     const int64_t n = static_cast<int64_t>(rows) * width;
@@ -694,7 +687,7 @@ bool q8_rows(cudaStream_t s, const Q8& m, const float* x, float* out, int rows, 
 
 bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err, int ld_out) {
     if (rows <= 0) return true;
-    if (!half_cores()) return mxfp8_rows(s, m, x, out, rows, err, ld_out);
+    if (!core::device_tensor_cores()) return mxfp8_rows(s, m, x, out, rows, err, ld_out);
     launch_mma<Fp8Weights>(s, m.w, m.n_out, m.n_in, m.top, x, out, ld_out, rows, scratch);
     return launched("mxfp8_batch", err);
 }
@@ -718,7 +711,7 @@ bool bf16_rows(cudaStream_t s, const Bf16& m, const float* x, float* out, int ro
 
 bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err, int ld_out) {
     if (rows <= 0) return true;
-    if (!half_cores()) return bf16_rows(s, m, x, out, rows, err, ld_out);
+    if (!core::device_tensor_cores()) return bf16_rows(s, m, x, out, rows, err, ld_out);
     launch_mma<Bf16Weights>(s, reinterpret_cast<const uint8_t*>(m.w), m.n_out, m.n_in, m.top, x, out, ld_out, rows, scratch);
     return launched("bf16_batch", err);
 }

@@ -31,6 +31,12 @@ int main() {
         check(!f.problem && has(f.text, "610.57.04") && has(f.text, "CUDA 13.3"), "a CUDA 13.3 driver: passes, named");
     }
     check(!check_driver(13000, "", 13).problem, "CUDA 13.0 exactly: passes");
+    {
+        const Finding f = check_driver(11040, "470.256.02", 12);
+        check(f.problem && has(f.text, "CUDA 12)") && has(f.text, "535 or newer") && has(check_driver(0, "", 12).text, "535 or newer"),
+              "a CUDA 12 build: its own driver release is the fix");
+        check(!check_driver(12020, "535.230.02", 12).problem, "a CUDA 12 build: a CUDA 12.2 driver passes");
+    }
 
     const DoctorCard b5090{0, "RTX 5090", 12, 0}, b4090{1, "RTX 4090", 8, 9}, spark{0, "GB10", 12, 1};
     {

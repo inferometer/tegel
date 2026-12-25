@@ -1,9 +1,9 @@
 # Tegel
 
 Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, GTX 16, RTX 20 and RTX 30 (Pascal,
-Turing and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB: the card holds
-the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU computes with them. A
-second card can take part of the work. The branch is `oldgpu/main`.
+Turing and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB, Qwen4 also
+with 6 GB: the card holds the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU
+computes with them. A second card can take part of the work. The branch is `oldgpu/main`.
 
 What follows down to [Basalt](#basalt) is for these cards. The rest of the page is Basalt's own README: its releases, its NVFP4 packs
 and its requirements are for Blackwell cards and do not apply here.
@@ -27,21 +27,24 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
-| RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | the same | 2,047 | 1,234 | 53.8 | 6ee00e193 |
+| Tesla P100 16 GB (300 W, PCIe 3.0 x16), 2x Xeon Gold 6134 | the same | 2,047 | 446 | 56.9 | 2ee63efab |
+| the same | the same | 15,999 | 469 | 54.6 | 2ee63efab |
+| GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 627 | 49.7 | b1aa53c65 |
+| the same | the same | 15,999 | 625 | 49.7 | b1aa53c65 |
+| the same | Qwen4-35B-A3B UD-IQ1_S | 2,047 | 590 | 58.2 | b1aa53c65 |
+| the same | the same | 15,999 | 581 | 57.3 | b1aa53c65 |
+| RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 1,234 | 53.8 | 6ee00e193 |
 | the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
 | Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
 | the same | the same | 15,999 | 2,166 | 72.5 | 6ee00e193 |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
 
-K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of
-free RAM, started without the expert profile that an installed Tegel loads by itself.
+K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
+Tesla P100 in one with 7.7. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM, started without the expert profile that
+an installed Tegel loads by itself.
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
-
-Not in the table: on rented cards the same Qwen4 pack with the same context read 2,047 tokens at 191 tok/s on a Tesla P100, and at
-162 on a GTX 1660 SUPER (6 GB), which wrote at about 38 (6ee00e193). Faster prompt code for both cards is written, but not in this
-version yet.
 
 ### From a clone to a chat
 
@@ -61,7 +64,7 @@ You need:
 | RTX 20, RTX 30, GTX 16 | 580 or newer | 13.0 or newer | GCC 13 or newer |
 | GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
-GTX 16 cards build like RTX 20, not like GTX 10. They have no tensor cores, so they read prompts slowly
+GTX 16 cards build like RTX 20, not like GTX 10. They have no tensor cores and read prompts as a GTX 10 does
 ([tensor types](docs/oldgpu/TENSOR_TYPES.md#kernels-any-model-can-call)). Of all cards with less than 8 GB, only the GTX 1660 SUPER
 above has run a model so far.
 
@@ -99,8 +102,7 @@ uv tool run --from huggingface-hub hf download unsloth/Qwen4-35B-A3B-GGUF --incl
     --compat-bf16 --no-vision --name Qwen4-35B-A3B --out models/Qwen4-35B-A3B-UD-IQ4_XS.basalt
 ```
 
-The converter warns that your own packs are slower than Basalt's official ones. That is about Blackwell cards; old cards cannot run
-those. The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
+The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
 
 The example leaves out the model's draft layer, so it writes without drafting. On old cards that layer is a
 [pack of its own](docs/models/qwen4-35b-a3b.md#drafting).

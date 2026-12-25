@@ -11,7 +11,7 @@
 namespace basalt::prefill::mmq {
 
 /// The least compute capability the kernels are built for, major * 10 + minor.
-constexpr int kLeastCc = 61;
+constexpr int kLeastCc = 60;
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();

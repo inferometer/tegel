@@ -160,7 +160,7 @@ class Replies(Base):
             self.assertEqual(previews, [{"name": "get_weather", "arguments": text[-2048:],
                                          "truncated": len(text) > 2048, "unvalidated": True} for text in (start, prefix)])
 
-        for case, script, cap in (("valid", raw, 4096), ("malformed", prefix, 4096), ("capped", raw, cut)):
+        for case, script, cap in (("valid", raw, 4096), ("malformed", prefix + '",}', 4096), ("capped", raw, cut)):
             with self.subTest(case=case):
                 check(case, script, cap)
 

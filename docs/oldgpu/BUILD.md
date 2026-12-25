@@ -23,6 +23,11 @@ for a quick sm_86 dev configure); only sm_60/61/70/72/75/80/86 are accepted, wit
 subset applied to the per-arch backend libraries. sm_89/90/100/103/110/120/121 are rejected in
 old-GPU profiles (use `-DTEGEL_PROFILE=upstream` for upstream Blackwell donor builds).
 
+A list with `75` holds the integer prompt kernels of sm_75 twice: with the tensor core instructions for RTX 20, and with byte dot
+products for GTX 16, which reports sm_75 too but has no tensor cores. The second form is the library `mmq_dots`, whose modules only
+such a card loads. It takes 42 MB of a program of 283 MB with code for sm_75 and sm_86 and six models (b1aa53c65 on ebe81a749). Lists
+without `75` have no `mmq_dots`; the GTX 10 kernels cannot serve a GTX 16, since sm_61 machine code does not run on sm_75.
+
 `cmake/oldgpu.cmake` validates every arch against `nvcc --list-gpu-arch` and `--list-gpu-code`,
 sets `BASALT_CUDA_ARCHS` (numeric list), `BASALT_CUDA_ARCH_IMAGES` (`sm_XX` list),
 `BASALT_CUDA_ARCH_A` (profile arch list for upstream targets that request it), and defines

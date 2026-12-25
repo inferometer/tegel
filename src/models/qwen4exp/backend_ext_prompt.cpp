@@ -1,6 +1,7 @@
 // src/models/qwen4exp/backend_ext_prompt.cpp - see backend_ext_prompt.hpp.
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "backend/common/mx_gemm.hpp"
 #include "oldgpu/row_experts.hpp"
@@ -149,7 +150,7 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     Products* p = products_here();
     const int64_t F = plan.n_ff, N = plan.n_embd;
     const bool gu_half = plan.gate_up_fmt == QuantFormat::MXFP8, down_half = plan.down_fmt == QuantFormat::MXFP8;
-    if (p == nullptr || !prompt_experts_cover(plan, (gu_half || down_half) && mx::half_cores()))
+    if (p == nullptr || !prompt_experts_cover(plan, (gu_half || down_half) && core::device_tensor_cores()))
         return backend::refused("qwen4exp extension: prompt_experts: not covered on this card");
     if (args.n_items < 0 || args.n_items > p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
         args.max_rows <= 0)
