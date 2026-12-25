@@ -36,4 +36,8 @@ ProductsKernel<kRowProducts> row_products_fn_v4_ahead();
 ProductsKernel<kFewProducts> row_products_fn_v1_rare();
 ProductsKernel<kRowProducts> row_products_fn_v4_rare();
 
+/// Before sm_70: the kernel for one token's products of format `fmt`, all with this `as_bf16`, beside Q8_0 rows that `lanes`
+/// gives a lane to a thread; Unknown where there are no others.  Null for a format without one.
+ProductsKernel<kFewProducts> row_products_fn_of(backend::QuantFormat fmt, bool as_bf16, bool ahead);
+
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

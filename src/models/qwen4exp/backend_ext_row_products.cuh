@@ -64,9 +64,11 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
     }
 }
 
+constexpr QuantFormat kAnyFormat = QuantFormat::Unknown;
+
 /// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
-/// rows they join.
-template <int V, bool Ahead, bool Rare>
+/// rows they join.  Only: the product's format where the kernel knows it, Round: its as_bf16.
+template <int V, bool Ahead, bool Rare, QuantFormat Only = kAnyFormat, bool Round = false>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
     if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
@@ -85,7 +87,9 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     float s[V];
     if (!Rare && lanes) {
         const int r = block * kLaneRows + (tid >> 5);
-        product_dot_lanes(p, x, r < p.rows ? r : 0, s);
+        if constexpr (Only == kAnyFormat) product_dot_lanes(p, x, r < p.rows ? r : 0, s);
+        else if constexpr (row::kBlockElems<Only> == 1)
+            row::dot_lanes<Only>(static_cast<const uint8_t*>(p.data) + (r < p.rows ? r : 0) * p.row_bytes, x, p.cols, s);
         if (r >= p.rows || (tid & 31) != 0) return;
 #pragma unroll
         for (int k = 0; k < V; ++k) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
@@ -95,7 +99,8 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     int r = i;
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
-    if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
+    if constexpr (Only != kAnyFormat) row::dot<Only, Ahead, Round>(static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes, x, p.cols, s);
+    else if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
     else product_dot<Ahead>(p, x, live ? r : 0, s);
     const int lane = tid & 31;
     const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;

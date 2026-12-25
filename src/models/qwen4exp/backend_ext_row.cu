@@ -9,6 +9,7 @@
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
 #include "models/qwen4exp/backend_ext_row_products.hpp"
+#include "oldgpu/row_lanes_q8.cuh"
 
 #include <cuda_runtime.h>
 
@@ -51,6 +52,32 @@ bool by_lanes(const RowProduct& p, int few_rows) {
     using enum QuantFormat;
     return (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.rows <= few_rows && p.cols >= kLongRow &&
            (p.fmt == F32 || p.fmt == F16 || p.fmt == BF16 || p.fmt == Q8_0);
+}
+
+/// Launches one token's products before sm_70 where all but the long Q8_0 rows have one format; false for others.
+bool launch_one_format(const RowProductsArgs& args, const bool* lanes) {
+    if (args.count > kFewProducts) return false;
+    int end[kFewProducts], blocks = 0;
+    bool by_lane[kFewProducts], ahead = false;
+    const RowProduct* other = nullptr;
+    for (int i = 0; i < args.count; ++i) {
+        const RowProduct& p = args.products[i];
+        if (p.tokens != 1 || p.post == RowPost::SwiGlu || p.post == RowPost::Copy) return false;
+        const bool long_q8 = p.fmt == QuantFormat::Q8_0 && (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.cols >= kLongRow &&
+                             p.cols % oldgpu::row::LaneSpanQ8::kElems == 0;
+        if (!long_q8) {
+            if (other != nullptr && (other->fmt != p.fmt || other->as_bf16 != p.as_bf16)) return false;
+            if (p.fmt == QuantFormat::Q8_0 && lanes[i]) return false;   // the kernel takes lanes of Q8_0 for long_q8
+            other = &p;
+            ahead |= p.cols > kShortRow;
+        }
+        by_lane[i] = long_q8 || lanes[i];
+        const int n = by_lane[i] ? kLaneRows : kProductRows;
+        end[i] = blocks += (p.rows + n - 1) / n;
+    }
+    const auto kernel = row_products_fn_of(other != nullptr ? other->fmt : QuantFormat::Unknown, other != nullptr && other->as_bf16, ahead);
+    if (kernel != nullptr) launch_products(kernel, args, end, by_lane);
+    return kernel != nullptr;
 }
 
 // ---- hyper-connections ------------------------------------------------------------------------------------------
@@ -289,6 +316,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         }
         end[i] = blocks, rare_end[i] = rare_blocks;
     }
+    if (device.caps().cc_major < 7 && launch_one_format(args, lanes)) return launch_check("row_products");
     static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
     const bool ahead = widest > kShortRow, one = most == 1 && args.count <= kFewProducts;
     if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(row_products_fn_v4_rare(), args, rare_end, lanes);
