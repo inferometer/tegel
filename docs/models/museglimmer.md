@@ -169,8 +169,8 @@ drafter's selector codebooks are not Q4_K" unless `--spec 0` is given. For that 
 hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --revision 50d3ef7c9a
 ```
 
-- **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter. The second
-  reads one prompt chunk while the first reads the next.
+- **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter; two cards of the
+  same kind share the layers evenly. The second reads one prompt chunk while the first reads the next. `--gpu-share` sets the cut.
 - **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
   computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
