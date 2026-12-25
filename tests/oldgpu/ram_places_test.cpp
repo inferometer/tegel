@@ -21,21 +21,21 @@ int main() {
     const std::vector<RamPlaces::Expert> order = {{1, 3}, {0, 2}, {2, 0}, {0, 1}, {1, 0}, {2, 3}, {0, 0}, {0, 3}, {1, 1}, {1, 2}, {2, 1}, {2, 2}};
     RamPlaces p;
     check(p.open(bytes, n_expert, order, 1000, 1) == 0 && p.at(1, 3) == RamPlaces::kNowhere, "too little room holds nobody");
-    // 640 + 512 + 512 + 512 beside one spare of 640
-    check(p.open(bytes, n_expert, order, 2900, 1) == 2816 && p.started().size() == 4, "as many as fit beside the spares");
+    // 640 + 512 + 512 + 512 beside a spare of 640 and one of 512
+    check(p.open(bytes, n_expert, order, 3400, 1) == 3328 && p.started().size() == 4, "as many as fit beside the spares");
     check(p.at(1, 3) != RamPlaces::kNowhere && p.at(0, 2) != RamPlaces::kNowhere && p.at(2, 0) != RamPlaces::kNowhere && p.at(0, 1) != RamPlaces::kNowhere && p.at(1, 0) == RamPlaces::kNowhere,
           "the first of the order are held");
     check(p.at(0, 2) == p.at(0, 1) + 512, "neighbours in the file are neighbours in RAM");
-    check(p.empty() == 1, "one spare");
+    check(p.empty() == 2, "a spare for each size");
 
     // (0, 1) goes to the card and (1, 0) comes back: it takes the spare, and the place left is too small for (1, 1)
-    check(p.enter(1, 0) == 2176 && p.empty() == 0, "a large one takes the large spare");
+    check(p.enter(1, 0) == 2176 && p.empty() == 1, "a large one takes the large spare");
     const uint64_t left = p.at(0, 1);
     p.leave(0, 1);
     p.leave(0, 1);
-    check(p.empty() == 1 && p.at(0, 1) == RamPlaces::kNowhere, "a place is left once");
-    check(p.enter(1, 1) == RamPlaces::kNowhere && p.empty() == 1, "no place that is too small");
-    check(p.enter(2, 3) == left && p.at(2, 3) == left && p.room_of(2, 3) == 512, "any layer's of that size may have it");
+    check(p.empty() == 2 && p.at(0, 1) == RamPlaces::kNowhere, "a place is left once");
+    check(p.enter(1, 1) == RamPlaces::kNowhere && p.empty() == 2, "no place that is too small");
+    check(p.enter(2, 2) == 2816 && p.enter(2, 3) == left && p.at(2, 3) == left && p.room_of(2, 3) == 512, "any layer's of that size may have it");
 
     // the smallest that is large enough
     p.leave(1, 3);
