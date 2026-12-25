@@ -4725,7 +4725,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
         usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);
-        long_rows_ = std::min(split_rows_, chunk_rows_);
+        // longer_chunks_pay() counts on the rows that may join the last chunk: a tier too small for them keeps the usual size
+        long_rows_ = chunk_rows_ >= split_rows_ + kPieceRows ? split_rows_ : usual_rows_;
         if (!next->allocate_host_tables()) return fail(1, next->err_);
     }
     if (!allocate_host_tables()) return fail(1, err_);
