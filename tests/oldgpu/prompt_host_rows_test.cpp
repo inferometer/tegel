@@ -88,6 +88,16 @@ int main() {
     all("picked", host::products_iq4_xs, host::products_q4_k);
     if (basalt::kernels::cpu::cpu_avx2_ok()) all("avx2", host::products_iq4_xs_avx2, host::products_q4_k_avx2);
     else std::printf("no AVX2: only the product of one row was run\n");
+    // the entry by type takes what covers() names, and nothing else
+    if (host::covers(QuantFormat::IQ4_XS) && host::covers(QuantFormat::Q4_K))
+        all("by type",
+            [](const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+                failures += !host::products(QuantFormat::IQ4_XS, w, w_rows, cols, rows, stride, n, out);
+            },
+            [](const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+                failures += !host::products(QuantFormat::Q4_K, w, w_rows, cols, rows, stride, n, out);
+            });
+    failures += host::covers(QuantFormat::Q8_0) || host::products(QuantFormat::Q8_0, nullptr, 0, 0, nullptr, 0, 0, nullptr);
     std::printf("%zu products compared\n%s\n", compared, failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

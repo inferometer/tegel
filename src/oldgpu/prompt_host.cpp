@@ -92,8 +92,16 @@ void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t
     each_row<uint16_t>(product_q4_k, w, w_rows, cols, rows, stride, n, out);
 }
 
-bool covers(backend::QuantFormat gate_up, backend::QuantFormat down) {
-    return kernels::cpu::cpu_avx2_ok() && gate_up == backend::QuantFormat::IQ4_XS && down == backend::QuantFormat::Q4_K;
+bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n,
+              float* const* out) {
+    if (!covers(f)) return false;
+    if (f == backend::QuantFormat::IQ4_XS) products_iq4_xs(w, w_rows, cols, rows, stride, n, out);
+    else products_q4_k(w, w_rows, cols, rows, stride, n, out);
+    return true;
+}
+
+bool covers(backend::QuantFormat f) {
+    return kernels::cpu::cpu_avx2_ok() && (f == backend::QuantFormat::IQ4_XS || f == backend::QuantFormat::Q4_K);
 }
 
 }  // namespace basalt::oldgpu::prompt_host

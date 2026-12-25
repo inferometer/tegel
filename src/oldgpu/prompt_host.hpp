@@ -23,7 +23,11 @@ void product_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* 
 void products_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 
-/// Whether the CPU has both products of an expert in vector code: gate and up in `gate_up`, down in `down`.
-bool covers(backend::QuantFormat gate_up, backend::QuantFormat down);
+/// products_* by the weights' type; false, with nothing written, for a type without vector code here.
+bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n,
+              float* const* out);
+
+/// Whether products() takes matrices of this type on this CPU.
+bool covers(backend::QuantFormat f);
 
 }  // namespace basalt::oldgpu::prompt_host
