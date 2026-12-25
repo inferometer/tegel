@@ -4,9 +4,11 @@
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "oldgpu/q8_columns.hpp"
 #include "oldgpu/row_product.hpp"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 namespace basalt::oldgpu {
@@ -47,6 +49,18 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in) {
 
 uint64_t matrix_tail(int type, int64_t n_in) { return !on_half(type) && mmq::built() && mmq::supported(type) ? mmq::read_past_bytes(type, n_in) : 0; }
 
+bool has_columns(const Matrix& m) { return m.type == kQ8 && !m.on_cpu && m.tail == 0 && Q8Shape{m.n_out, m.n_in}.has_columns(); }
+
+bool lay(cudaStream_t s, Matrix& m, bool by_column, uint8_t*& spare, std::string& err) {
+    if (m.by_column == by_column) return true;
+    const Q8Shape shape{m.n_out, m.n_in};
+    const cudaError_t e = by_column ? q8_to_columns(s, shape, m.w, spare) : q8_to_rows(s, shape, m.w, spare);
+    if (e != cudaSuccess) return err = std::string("a matrix's other form: ") + cudaGetErrorString(e), false;
+    spare = const_cast<uint8_t*>(std::exchange(m.w, spare));
+    m.by_column = by_column;
+    return true;
+}
+
 bool find_top(const uint8_t* host, Matrix& m) {
     if (m.type == kMxfp8) {
         mx::Mxfp8 t = mxfp8(m);
@@ -71,22 +85,23 @@ void Dense::Room::need(int type, int width) {
 
 uint64_t Dense::Room::bytes() const {
     const uint64_t n = static_cast<uint64_t>(std::min(rows, kPiece));
-    return (half ? n * static_cast<uint64_t>(n_in) * 2 : 0) +
+    return (half ? n * static_cast<uint64_t>(n_in) * 2 : 0) + static_cast<uint64_t>(columns_out) * 32 * 4 +
            (codes ? (wide ? 2 : 1) * mmq::q8_bytes(static_cast<int64_t>(n), n_in) + n * 12 + 8 : 0);
 }
 
 Dense::~Dense() {
     auto& mem = backend::WeightMemory::instance();
-    for (void* p : {static_cast<void*>(half_), codes_, codes_low_, static_cast<void*>(same_), static_cast<void*>(spans_)})
+    for (void* p : {static_cast<void*>(half_), static_cast<void*>(sums_), codes_, codes_low_, static_cast<void*>(same_), static_cast<void*>(spans_)})
         if (p != nullptr) mem.free(p);
 }
 
 bool Dense::open(const Room& room, std::string& err) {
-    half_cores_ = room.half_cores;
     const int rows = std::min(room.rows, kPiece);
+    half_cores_ = room.half_cores;
     auto& mem = backend::WeightMemory::instance();
     cudaError_t e = cudaSuccess;
     if (room.half) e = mem.alloc(reinterpret_cast<void**>(&half_), static_cast<size_t>(rows) * static_cast<size_t>(room.n_in) * 2);
+    if (e == cudaSuccess && room.columns_out > 0) e = mem.alloc(reinterpret_cast<void**>(&sums_), static_cast<size_t>(room.columns_out) * 32 * 4);
     if (e == cudaSuccess && room.codes && int8_cores()) {
         const size_t codes = mmq::q8_bytes(rows, room.n_in);
         std::vector<int32_t> spans(2 * (static_cast<size_t>(rows) + 1));
@@ -112,23 +127,29 @@ void Dense::load(Matrix& m) const {
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
     if (!same_x) coded_ = nullptr;
     if (ld_out == 0) ld_out = m.n_out;
+    const int ld = static_cast<int>(ld_out);
     cores = cores && (half_cores_ || !on_half(m.type));
-    const bool lanes = m.on_cpu && !cores;
-    if (!lanes && ld_out != m.n_out && rows > 1 && (on_half(m.type) || (m.type == kQ8 && !(cores && m.int8))))
-        return err = "rows of out apart: not for the products of type " + std::to_string(m.type), false;
-    if (lanes || (!on_half(m.type) && !(cores && m.int8))) {
-        if (m.type == kQ8 && !m.on_cpu) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err);
+    if (m.by_column) {
+        if (cores && m.int8) return err = "a matrix by columns has no product on the tensor cores", false;
+        cudaError_t e = cudaSuccess;
+        for (int r = 0; e == cudaSuccess && r < rows; ++r)
+            e = q8_by_column(s, {m.n_out, m.n_in}, m.w, x + static_cast<size_t>(r) * static_cast<size_t>(m.n_in), out + static_cast<size_t>(r) * static_cast<size_t>(ld_out), sums_);
+        if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    }
+    if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
+        if (m.type == kQ8 && !m.on_cpu) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err, ld);
         return row_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, x, out, ld_out, rows, err);
     }
-    if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err);
+    if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);
     const bool held = layout >= 0 && coded_ == x && coded_as_ == layout;
     for (int r = 0; r < rows; r += kPiece) {
         const int n = std::min(kPiece, rows - r);
         const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(m.n_in);
         float* to = out + static_cast<size_t>(r) * static_cast<size_t>(ld_out);
-        if (m.type == kBf16 && !mx::bf16_batch(s, bf16(m), xr, to, n, half_, err)) return false;
-        if (m.type == kMxfp8 && !mx::mxfp8_batch(s, mxfp8(m), xr, to, n, half_, err)) return false;
+        if (m.type == kBf16 && !mx::bf16_batch(s, bf16(m), xr, to, n, half_, err, ld)) return false;
+        if (m.type == kMxfp8 && !mx::mxfp8_batch(s, mxfp8(m), xr, to, n, half_, err, ld)) return false;
         if (on_half(m.type)) continue;
         void* low = on_wide(m.type) ? codes_low_ : nullptr;
         if (!held) mmq::quantize(xr, nullptr, codes_, m.type, m.n_in, m.n_in, n, s, low);

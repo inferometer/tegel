@@ -12,6 +12,7 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "oldgpu/row_experts.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1078,7 +1079,7 @@ ext::RowProduct product(const Mat& m, const float* x, float* out, int tokens = 1
     p.post = post;
     p.tokens = tokens;
     p.x_stride = p.cols;
-    p.out_stride = post == ext::RowPost::ExpertPair ? p.rows / 2 : post == ext::RowPost::HcMix ? p.rows / 4 : p.rows;
+    p.out_stride = post == ext::RowPost::HcMix ? p.rows / 4 : p.rows;
     p.aux_stride = p.rows;
     return p;
 }
@@ -1352,25 +1353,24 @@ void test_row_moe() {
 
         // expert k serves token t unless bit t of k is set; token 0 of one token has them all
         std::vector<ext::ExpertItem> items;
-        std::vector<ext::RowProduct> in, down;
+        std::vector<backend::mx::Item> by_run[3];   // for row_experts(): runs of 4, 2 and 1
         std::vector<int32_t> src(static_cast<size_t>(T * K), 0);
         const std::vector<float> w = randn(static_cast<size_t>(T * K), 0.3f), R = randn(static_cast<size_t>(T * hc * N)),
                                  inj = randn(static_cast<size_t>(T * hc));
         std::vector<float> used(static_cast<size_t>(T * K), 0.0f);
         float *sg = rows(F), *su = rows(F), *sh = rows(F), *go = rows(1), *so = rows(N), *mine = rows(K * N), *h = rows(K * F);
         for (int k = 0; k < K; ++k) {
-            const int at = static_cast<int>(items.size());
-            auto pi = product(*gu[static_cast<size_t>(k)], x, h + at * F, 0, ext::RowPost::ExpertPair);
-            auto po = product(*dn[static_cast<size_t>(k)], h + at * F, mine + at * N, 0);
+            std::vector<backend::mx::Item> sharing;
             for (int t = 0; t < T; ++t) {
                 if (T > 1 && ((k >> t) & 1) != 0) continue;
                 src[static_cast<size_t>(t * K + k)] = static_cast<int32_t>(items.size());
                 used[static_cast<size_t>(t * K + k)] = w[static_cast<size_t>(t * K + k)];
+                sharing.push_back({dblobs + k * (gb + db), t, static_cast<int32_t>(items.size())});
                 items.push_back({dblobs + k * (gb + db), t});
-                pi.token[pi.tokens++] = static_cast<uint8_t>(t);
-                ++po.tokens;
             }
-            if (pi.tokens > 0) in.push_back(pi), down.push_back(po);
+            auto next = sharing.begin();
+            for (int i = 0, len = 4; len > 0; ++i, len /= 2)
+                for (; sharing.end() - next >= len; next += len) by_run[i].insert(by_run[i].end(), next, next + len);
         }
         const int n = static_cast<int>(items.size());
         ext::RoutedExpertsArgs ra;
@@ -1434,10 +1434,19 @@ void test_row_moe() {
         ext::RowProduct act;
         act.post = ext::RowPost::SwiGlu, act.rows = act.x_stride = act.out_stride = act.aux_stride = F;
         act.x = sg, act.aux = su, act.out = sh, act.tokens = T;
-        in.push_back(act);
-        products(in);
-        down.push_back(product(*d, sh, so, T));
-        products(down);
+        products({act});
+        products({product(*d, sh, so, T)});
+        oldgpu::ExpertShape shape;
+        shape.n_in = N, shape.n_ff = F, shape.gated = true;
+        oldgpu::ExpertLayer layer;
+        layer.up_type = static_cast<int>(QuantFormat::IQ4_XS), layer.down_type = static_cast<int>(QuantFormat::Q4_K);
+        layer.up_at = static_cast<size_t>(gb) / 2, layer.down_at = static_cast<size_t>(gb);
+        std::vector<backend::mx::Item> sorted;
+        for (const auto& r : by_run) sorted.insert(sorted.end(), r.begin(), r.end());
+        backend::mx::Runs runs;
+        runs.n4 = static_cast<int>(by_run[0].size()) / 4, runs.n2 = static_cast<int>(by_run[1].size()) / 2, runs.n1 = static_cast<int>(by_run[2].size());
+        std::string err;
+        check(oldgpu::row_experts(stream, shape, layer, {}, sorted.data(), nullptr, runs, x, h, mine, err), "row experts " + err);
         bits("row experts" + tokens_name(T), fetch(mine, static_cast<size_t>(n * N)), fetch(slots, static_cast<size_t>(n * N)));
         std::vector<ext::RowHcOpenArgs> o(static_cast<size_t>(T));
         for (int t = 0; t < T; ++t) {

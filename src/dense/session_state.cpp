@@ -236,6 +236,10 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
 }
 
 Result Session::set_logit_bias(const float* bias) {
+    if (m_.backend_active()) {
+        h_bias_.assign(bias, bias != nullptr ? bias + g_.n_vocab : bias);
+        return {};
+    }
     std::string e;
     if (!draws_.set_bias(bias, st_.stream, e)) return fail(e);
     return {};

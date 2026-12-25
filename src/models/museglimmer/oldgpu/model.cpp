@@ -48,6 +48,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.context = context_;
     s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
     s.threads = req.pool_workers;
+    s.half_cores = half_cores_;
     s.window = cut.draft ? std::clamp(req.spec, 1, kRows) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
@@ -122,6 +123,15 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!map) return fail(err_);
     map_ = std::move(*map);
 
+    const TensorRef* e = pack_.find("token_embd.weight");
+    if (e == nullptr || e->type != basalt::oldgpu::kBf16 || e->bytes != static_cast<uint64_t>(g.n_vocab) * static_cast<uint64_t>(g.n_embd) * 2)
+        return fail("this card's runtime reads a BF16 token_embd.weight only");
+
+    half_cores_ = true;
+    for (size_t i = 0; i < std::max<size_t>(req.gpus.cards.size(), 1); ++i) {
+        const core::OnDevice on(req.gpus.cards.empty() ? 0 : req.gpus.cards[i].device);
+        half_cores_ = half_cores_ && attend_cores();
+    }
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
     for (const Stage::Setup& s : stages_of(cut, req)) {
@@ -134,7 +144,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     }
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
-            if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 4, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
+            if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 8, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
             const core::OnDevice first(stages_[0]->device());
             if (!good(cudaEventCreateWithFlags(&c.given, cudaEventDisableTiming), "an event", err_)) return fail(err_);
             const core::OnDevice second(stages_[1]->device());
@@ -142,7 +152,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         }
     if (cut.draft) {
         Drafter::Setup d;
-        d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = chunk_, d.last = stages_.back().get();
+        d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = chunk_, d.half_cores = half_cores_, d.last = stages_.back().get();
         drafter_ = std::make_unique<Drafter>();
         if (!drafter_->open(d, err_)) return fail(err_);
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
@@ -184,21 +194,22 @@ bool Model::settle() {
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > window_)) return err_ = "a feed outside the chunk or the context", false;
     Stage &a = *stages_.front(), &b = *stages_.back();
+    const bool cores = prompt && long_;
     const auto tap = [&](const Stage& s) {
-        return drafter_ ? Stage::Tap([&](int l, const float* x, int rows, std::string& err) { return drafter_->tap(s, l, x, rows, prompt, err); }) : Stage::Tap();
+        return drafter_ ? Stage::Tap([&](int l, const float* x, int rows, std::string& err) { return drafter_->tap(s, l, x, rows, cores, err); }) : Stage::Tap();
     };
     if (!a.embed(tokens, n, err_)) return false;
     if (&a != &b) {
         Crossing& c = crossing_[crossed_++ % 2];
-        if (!good(cudaEventSynchronize(c.taken), "the second card's work", err_) || !a.forward(n, pos_, prompt, tap(a), err_) || !a.give(c.rows, n, c.given, err_) ||
-            (drafter_ && !drafter_->begin(n, prompt, c.given, err_)) || !b.take(c.rows, n, c.given, err_))
+        if (!good(cudaEventSynchronize(c.taken), "the second card's work", err_) || !a.forward(n, pos_, cores, tap(a), err_) || !a.give(c.rows, n, c.given, err_) ||
+            (drafter_ && !drafter_->begin(n, cores, c.given, err_)) || !b.take(c.rows, n, c.given, err_))
             return false;
         const core::OnDevice on(b.device());
         if (!good(cudaEventRecord(c.taken, b.stream()), "the second card's work", err_)) return false;
-    } else if (drafter_ && !drafter_->begin(n, prompt, nullptr, err_)) {
+    } else if (drafter_ && !drafter_->begin(n, cores, nullptr, err_)) {
         return false;
     }
-    if (!b.forward(n, pos_, prompt, tap(b), err_) || (drafter_ && !drafter_->commit(n, pos_, prompt, err_))) return false;
+    if (!b.forward(n, pos_, cores, tap(b), err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
     pos_ += n;
     last_rows_ = n;
     head_row_ = head_rows_ = 0;

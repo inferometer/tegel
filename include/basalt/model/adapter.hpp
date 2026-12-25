@@ -321,6 +321,9 @@ public:
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
     virtual void admissions_follow(bool more) { (void) more; }
+    /// Names the request field this session cannot draw with, and why; empty: it can. Asked before a prompt is read, so that
+    /// the request is refused and the engine serves on.
+    virtual std::string sampling_refusal(const kernels::SamplerParams& p) const { (void) p; return {}; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or

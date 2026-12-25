@@ -2,6 +2,7 @@
 #include "oldgpu/ram_experts.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::oldgpu {
 
@@ -27,6 +28,8 @@ bool RamExperts::open(const Setup& s, std::string& err) {
             pin_.refused = why;
             return true;
         }
+        // the refused attempt may have backed the rest with memory, which the file's cache needs now
+        if (const uint64_t rest = cuts.back() - pin_.registered_bytes; rest > 0) platform::drop_mapped_view(ram_.data() + pin_.registered_bytes, rest, 0, rest);
     }
     bytes_ = want;
     core::LoadPlan plan;
