@@ -72,7 +72,7 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     const size_t most = static_cast<size_t>(most_pairs(s_));
     std::vector<ExpertProduct::Work> work;
     ExpertProduct::Launch l;
-    l.layer = r.layer, l.work = &work, l.packed = s_.helper;
+    l.layer = r.layer, l.work = &work, l.packed = s_.helper, l.ram_form = card.ram_form();
     l.x = s_.helper ? x_ : r.x, l.out = s_.helper ? out_ : r.out;
     for (size_t at = 0; at < g.size();) {
         size_t pairs = 0;

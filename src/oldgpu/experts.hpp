@@ -54,8 +54,8 @@ public:
     bool hold(std::string& err);
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
-    /// used more than residents start on their way into the tier. A prompt waits for them.
-    bool begin(bool prompt, std::string& err);
+    /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).
+    bool begin(bool prompt, bool rounded, std::string& err);
     /// Before a layer runs a second time in one forward: waits for the experts that took places or went back to RAM since.
     bool settle(std::string& err) { return !moved_ || settle_arrivals(err); }
     /// After its layers.
@@ -115,6 +115,8 @@ private:
     std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
     /// Waits for the copies of stay().
     bool settle_arrivals(std::string& err);
+    /// Puts the cards' experts into the form that the coming products read.
+    bool turn(bool ram_form, std::string& err);
     /// Takes note of begin()'s uploads that have landed; `wait`: of all of them.
     bool land(bool wait, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert); }

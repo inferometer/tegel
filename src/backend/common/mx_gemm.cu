@@ -594,13 +594,16 @@ bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int r
     return launched("bf16_batch", err);
 }
 
+bool mxfp4_hidden(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x, float* h, std::string& err) {
+    const int64_t values = static_cast<int64_t>(runs.items()) * n_ff;
+    if (values <= 0) return true;
+    launch_product<false>(s, items, runs, n_in, n_ff, x, h);
+    relu2_kernel<<<value_blocks(values), kThreads, 0, s>>>(h, values, cap);
+    return launched("mxfp4_hidden", err);
+}
 bool mxfp4_experts(cudaStream_t s, const Item* items, const Runs& runs, int n_in, int n_ff, float cap, const float* x,
                    float* h, float* out, std::string& err) {
-    const int n = runs.items();
-    if (n <= 0) return true;
-    launch_product<false>(s, items, runs, n_in, n_ff, x, h);
-    const int64_t values = static_cast<int64_t>(n) * n_ff;
-    relu2_kernel<<<value_blocks(values), kThreads, 0, s>>>(h, values, cap);
+    if (!mxfp4_hidden(s, items, runs, n_in, n_ff, cap, x, h, err)) return false;
     launch_product<true>(s, items, runs, n_in, n_ff, h, out);
     return launched("mxfp4_experts", err);
 }
