@@ -35,7 +35,7 @@ std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
     ExpertSide::Setup e;
     e.model = s.model, e.max_rows = s.max_rows, e.stream = s.stream;
     // every card computes a long chunk alike
-    e.rounds = s.max_rows > kSharedRows && std::all_of(cards.begin(), cards.end(), [&](int d) {
+    e.rounds = s.rounds && s.max_rows > kSharedRows && std::all_of(cards.begin(), cards.end(), [&](int d) {
         const core::OnDevice on(d);
         return s.model->rounds();
     });
@@ -332,7 +332,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
 std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at) {
     std::vector<ExpertCard::Stay> v;
     for (size_t i = 0; i < g.size(); ++i) {
-        const int32_t slot = heat_.take(layer, g[i].expert, layer, side.helper() ? 1 : 0);
+        const int32_t slot = heat_.take(layer, g[i].expert, {layer}, side.helper() ? core::ExpertHeat::Card::Second : core::ExpertHeat::Card::First);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, g[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
         ExpertCard::Stay e{at[i], slot - side.first, nullptr, bytes_of(out)};

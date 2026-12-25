@@ -38,7 +38,8 @@ Result launch_check(const char* what) {
 constexpr int kProductThreads = 128;
 constexpr int kProductRows = kProductThreads / row::kRowThreads;   ///< rows of a block
 constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
-constexpr int kFewRows = 512, kFewRowsPascal = 128, kLongRow = 2048;   ///< where one lane to a thread is faster
+constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
+constexpr int kFewRowsNarrowLoads = 128;                            ///< the same where a narrow load costs as much as a wide one
 constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
 constexpr int kConvTaps = 4;
 
@@ -447,7 +448,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
     bool lanes[kRowProducts];
-    const int few_rows = device.caps().cc_major < 7 ? kFewRowsPascal : kFewRows;
+    const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
         if (p.rows <= 0 || p.x == nullptr || p.out == nullptr) return err("row_products: invalid product");

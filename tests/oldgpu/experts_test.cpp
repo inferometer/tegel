@@ -117,6 +117,26 @@ struct Visit {
     float *x = device<float>(kRows * kWidth), *out = device<float>(kRows * kUsed * kWidth);
 };
 
+/// Holds the link up in one direction, on a stream of its own.
+class Traffic {
+public:
+    Traffic() { cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking); }
+    Traffic(const Traffic&) = delete;
+    ~Traffic() {
+        cudaStreamSynchronize(stream_), cudaStreamDestroy(stream_);
+        cudaFreeHost(host_), cudaFree(card_);
+    }
+    void to_card() { cudaMemcpyAsync(card_, host_, kBytes, cudaMemcpyHostToDevice, stream_); }
+    void to_host() { cudaMemcpyAsync(host_, card_, kBytes, cudaMemcpyDeviceToHost, stream_); }
+    bool on() const { return cudaStreamQuery(stream_) == cudaErrorNotReady; }
+    void wait() { cudaStreamSynchronize(stream_); }
+
+private:
+    static constexpr size_t kBytes = size_t{512} << 20;
+    uint8_t *host_ = host<uint8_t>(kBytes), *card_ = device<uint8_t>(kBytes);
+    cudaStream_t stream_ = nullptr;
+};
+
 /// A tier over a model's experts, room for `resident` of the first layer's on each card, and the stage around it.
 class Bench {
 public:
@@ -163,7 +183,7 @@ public:
                     for (int j = 0; j < kUsed; ++j) v.ids[r * kUsed + j] = pass ? visits_[0].ids[r * kUsed + j] : pick(j);
                 for (int i = 0; i < rows * kWidth; ++i) v.x_h[i] = static_cast<float>(rng() % 1000);
                 cudaMemcpyAsync(v.x, v.x_h, static_cast<size_t>(rows) * kWidth * 4, cudaMemcpyHostToDevice, stream);
-                if (pass > 0) good = tier.settle(err);
+                if (pass > 0) late = traffic != nullptr && traffic->on(), good = tier.settle(err);
                 RoutedExperts::Call c;
                 c.layer = l, c.rows = rows, c.prompt = prompt, c.ids = v.ids, c.x = v.x, c.host_x = v.x_h, c.out = v.out, c.host_out = v.out_h, c.off = v.off;
                 hits[pass] = -tier.hits();
@@ -182,6 +202,8 @@ public:
     std::string err;
     std::mt19937 rng{5};
     int64_t again = 0;   ///< pairs that hit on the second visit and missed on the first
+    const Traffic* traffic = nullptr;
+    bool late = false;   ///< `traffic` was still on at the last second visit
 
 private:
     bool right(const Visit& v) {
@@ -231,21 +253,29 @@ void late_upload(const std::vector<uint8_t>& section, const std::string& path) {
     const auto row = [&](std::initializer_list<int> ids) { return b.forward(1, false, [&](int j) { return ids.begin()[j]; }); };
     bool ok = true;
     for (int i = 0; i < 6; ++i) ok &= row({1, 2, 3, 4}) && row({5, 6, 7, 1});   // 0 is the coldest
-    constexpr size_t kBusy = size_t{512} << 20;
-    uint8_t *from = host<uint8_t>(kBusy), *to = device<uint8_t>(kBusy);
-    cudaStream_t busy;
-    cudaStreamCreateWithFlags(&busy, cudaStreamNonBlocking);
+    Traffic traffic;
     constexpr int kFile = kExperts - 1, kRam = 8;
     ok &= row({kFile, 1, 2, 3});
-    cudaMemcpyAsync(to, from, kBusy, cudaMemcpyHostToDevice, busy);   // holds the link up
+    traffic.to_card();
     ok &= row({kRam, kRam, kRam, 1});   // the file's expert sets out for the place of 0
     const bool late = !b.tier.sides()[0]->card.holds(0);
     ok &= row({kFile, kFile, 1, 2});    // and loses it to the other
-    cudaStreamSynchronize(busy);
+    traffic.wait();
     for (int i = 0; i < 6; ++i) ok &= row({kFile, kRam, 0, 1});
     check(late && ok, std::string("a place taken again before its expert arrived") + (late ? " " : ": the upload was not late ") + b.err);
-    cudaStreamDestroy(busy);
-    cudaFreeHost(from), cudaFree(to);
+}
+
+/// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.
+void late_place(const std::vector<uint8_t>& section, const std::string& path) {
+    const Named model(1);
+    Bench b(0, -1, model, section, path, 8.5, 24 * model.shape().layers[0].bytes);
+    Traffic traffic;
+    b.traffic = &traffic;
+    traffic.to_host();
+    bool ok = b.forward(48, true, [](int j) { return 8 + j; });
+    const bool late = b.late && b.again > 0;
+    ok &= b.forward(48, true, [](int j) { return j; });   // back from RAM
+    check(late && ok, std::string("a layer runs again while its places are written") + (late ? " " : ": they were not late ") + b.err);
 }
 
 }  // namespace
@@ -266,7 +296,7 @@ int main() {
     moving(-1, model, section, path.string(), UINT64_MAX);
     std::printf("most experts in the file\n");
     moving(-1, model, section, path.string(), 30u << 20);
-    late_upload(section, path.string());
+    late_upload(section, path.string()), late_place(section, path.string());
     if (cards > 1) std::printf("with a helper\n"), moving(1, model, section, path.string(), UINT64_MAX);
     std::filesystem::remove(path);
     std::printf("%s\n", failures ? "FAILED" : "all passed");

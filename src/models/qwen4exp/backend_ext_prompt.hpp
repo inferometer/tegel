@@ -15,8 +15,14 @@
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 
-/// Whether prompt_product() takes this product on the current device: prompt_products_op() readied it, and the format, the
-/// matrix and the row count suit it.
+/// Puts the current device's ops into the prompt arithmetic or back out of it: prompt products and prompt attention, or the
+/// bits of single rows.  Off at first.
+void prompt_arithmetic(bool on);
+/// Whether they are in it.
+bool prompt_arithmetic();
+
+/// Whether prompt_product() takes this product now: the device is in the prompt arithmetic, prompt_products_op() readied it,
+/// and the format, the matrix and the row count suit it.
 bool prompt_covers(const detail::MatView& w, int64_t rows);
 
 /// out[rows][w.rows] = x[rows][w.cols] * W^T for a product prompt_covers() names.  A pure enqueue on `stream`.

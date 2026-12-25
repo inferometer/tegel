@@ -27,6 +27,7 @@ public:
         const uint8_t* blobs = nullptr;                      ///< the pack's experts section, mapped
         core::FileRange file;                                ///< the same section
         uint64_t most_ram = UINT64_MAX;                      ///< bytes hold() takes at most
+        bool rounds = true;                                  ///< false: some card of the run lacks the rounded products
         bool all_layers = false;                             ///< no other stage has yet to load experts
         const char* log = "basalt";
         int max_rows = 0;
