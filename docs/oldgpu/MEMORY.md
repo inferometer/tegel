@@ -33,14 +33,15 @@ Measured with the program limited to 11 GB on a PC with an RTX 2070 and a Fanxia
 of 1,999 tokens, 128 generated, `--max-context 8192`. Other programs were compiling beside it, so these runs show a range and
 are no benchmark:
 
-| Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-|---|---|---|---|---|---|---|---|
-| Prompt, tokens a second | 429 | 66 | 482 | 66 | 165 | 201 | 74 |
-| Generated tokens a second | 7.5 | 8.9 | 9.8 | 2.5 | 1.6 | 1.8 | 2.4 |
+| Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Prompt, tokens a second | 429 | 66 | 482 | 66 | 165 | 201 | 74 | 495 |
+| Generated tokens a second | 7.5 | 8.9 | 9.8 | 2.5 | 1.6 | 1.8 | 2.4 | 29.9 |
 
-The drive makes the difference. It read at over 1,000 MB/s at some times and at about 100 at others, also when no other program
-read from it; why is not known. The same PC with all experts in RAM generated 51 to 56 tokens a second, and 8 to 9 when the
-n-gram rows had to come from the SSD while it was slow.
+In run 8 the n-gram rows were probably still in the PC's RAM, from the same prompt just before; a new text does not have that.
+In the others the drive makes the difference: it read at over 1,000 MB/s at some times and at about 100 at others, also when no
+other program read from it. Why is not known. The same PC with all experts in RAM generated 51 to 56 tokens a second, and 8 to 9
+when the n-gram rows had to come from the SSD while it was slow.
 
 A long context takes RAM as well: at `--max-context 131072` the K/V may lie there with 2.5 GiB ([LONG_CONTEXT.md](LONG_CONTEXT.md)), and
 the SSD then has 6.8 GiB of the experts. A prompt of 100,000 tokens was read at 175 tokens a second that way, and an answer
