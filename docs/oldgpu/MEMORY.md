@@ -17,9 +17,14 @@ GiB of them makes a token faster.
 The most used experts lie on the card, the next in RAM, and the others are read from the SSD when they are needed. Experts change
 places as the conversation does. The output is the same wherever an expert lies.
 
-Mistral 5 Nano reads a long prompt 8,192 tokens at a time while VRAM has room for that, and in shorter chunks at a longer context. With
-an 8 GB card and 32 GB of RAM each chunk reads up to 26 GiB from the SSD again, so shorter chunks cost much time. The start warns and
-names the context that still has long ones, 51,200 with 7.1 GiB free.
+Mistral 5 Nano has two limits on one 8 GB card. With 7.1 GiB free:
+
+- **Up to 51,200** it reads a long prompt 8,192 tokens at a time.
+- **Up to 165,888** it still starts, but reads fewer at a time, at the end 512. The answers are the same and long prompts take far
+  longer: every chunk reads up to 26 GiB of experts from the SSD again when the PC has 32 GB of RAM. There, 2,612 tokens took 36
+  seconds at 32,768 and were not done after 125 at 165,888 (one run each, the start included in the 125).
+
+In the second case the start warns and names the context that keeps the speed.
 
 ## Start
 
@@ -58,6 +63,9 @@ In run 8 the n-gram rows were probably still in the PC's RAM, from the same prom
 In the others the drive makes the difference: it read at over 1,000 MB/s at some times and at about 100 at others, also when no
 other program read from it. Why is not known. The same PC with all experts in RAM generated 51 to 56 tokens a second, and 8 to 9
 when the n-gram rows had to come from the SSD while it was slow.
+
+On a PC with an RTX 3070 (PCIe 4.0 x8) and a Samsung 970 EVO Plus (NVMe), the same prompt and settings with nothing else running, once
+with 11 GB: prompt 1,201 tokens a second, 44.5 generated. With all experts in RAM: 1,306 to 2,047, and 77.2 to 77.7 (four runs).
 
 So at 16 GB the drive decides the speed. A drive that stays fast, or 32 GB of RAM, helps more than any setting.
 
