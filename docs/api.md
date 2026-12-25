@@ -38,6 +38,8 @@ check that both pages still render.
   `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON.
   In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
   stands, unless other text and the opening of a call follow it: the file may then quote a whole call, and would be cut at its end.
+  Such a file, then prose, then a second call in the same reply therefore gives neither call (streaming: the first stays unfinished);
+  with nothing but white space between the two calls, both are given.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
   what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` is taken as complete when streaming and
