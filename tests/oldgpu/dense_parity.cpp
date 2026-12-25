@@ -236,7 +236,9 @@ void forms() {
                   bytes = lowbit::block_bytes(static_cast<QuantFormat>(blocks));
         bool same = basalt::oldgpu::has_blocks(type, rows, cols);
         std::vector<uint8_t> to(matrix_bytes(blocks, rows, cols));
-        basalt::oldgpu::to_blocks(type, from.data(), rows, cols, to.data());
+        same = same && basalt::oldgpu::form_bytes(type, rows, cols) == from.size();
+        basalt::oldgpu::to_blocks(type, from.data(), rows, cols, 0, 100, to.data());
+        basalt::oldgpu::to_blocks(type, from.data(), rows, cols, 100, rows - 100, to.data() + matrix_bytes(blocks, 100, cols));
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t c = 0; c < cols; ++c) {
                 const size_t i = static_cast<size_t>(r * cols + c);

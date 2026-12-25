@@ -15,7 +15,9 @@ namespace basalt::oldgpu {
 int block_type(int type);
 /// Whether a matrix of `type` has whole blocks (and planes) in this size.
 bool has_blocks(int type, int64_t rows, int64_t cols);
-/// Writes matrix_bytes(block_type(type), rows, cols) bytes to `to`.
-void to_blocks(int type, const uint8_t* from, int64_t rows, int64_t cols, uint8_t* to);
+/// The bytes of [rows][cols] in `type`.
+uint64_t form_bytes(int type, int64_t rows, int64_t cols);
+/// Rows `first` to `first + n` of the matrix `from` as blocks: matrix_bytes(block_type(type), n, cols) bytes to `to`.
+void to_blocks(int type, const uint8_t* from, int64_t rows, int64_t cols, int64_t first, int64_t n, uint8_t* to);
 
 }  // namespace basalt::oldgpu

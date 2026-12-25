@@ -55,21 +55,26 @@ int block_type(int type) {
 
 bool has_blocks(int type, int64_t rows, int64_t cols) { return (type != kPlanes || planes::fits(rows, cols)) && matrix_bytes(block_type(type), rows, cols) > 0; }
 
-void to_blocks(int type, const uint8_t* from, int64_t rows, int64_t cols, uint8_t* to) {
+uint64_t form_bytes(int type, int64_t rows, int64_t cols) {
+    return type == kPlanes ? planes::bytes(rows, cols) : type == kE4m3 || type == kInt8 ? static_cast<uint64_t>(rows * cols) : matrix_bytes(type, rows, cols);
+}
+
+void to_blocks(int type, const uint8_t* from, int64_t rows, int64_t cols, int64_t first, int64_t n, uint8_t* to) {
     const int64_t row = static_cast<int64_t>(matrix_bytes(block_type(type), 1, cols));
-    const auto part = [=](int64_t r, int64_t end) {
-        if (block_type(type) == type) std::memcpy(to + r * row, from + r * row, static_cast<size_t>((end - r) * row));
+    const auto part = [=](int64_t i, int64_t end) {
+        if (block_type(type) == type) std::memcpy(to + i * row, from + (first + i) * row, static_cast<size_t>((end - i) * row));
         else
-            for (; r < end; ++r) {
-                if (type == kPlanes) planes_row(from, rows, cols, r, to + r * row);
-                else if (type == kE4m3) e4m3_row(from + r * cols, cols, to + r * row);
-                else int8_row(from + r * cols, cols, to + r * row);
+            for (; i < end; ++i) {
+                const int64_t r = first + i;
+                if (type == kPlanes) planes_row(from, rows, cols, r, to + i * row);
+                else if (type == kE4m3) e4m3_row(from + r * cols, cols, to + i * row);
+                else int8_row(from + r * cols, cols, to + i * row);
             }
     };
-    const int64_t threads = std::clamp<int64_t>(static_cast<int64_t>(std::thread::hardware_concurrency()) / 2, 1, 8), each = (rows + threads - 1) / threads;
+    const int64_t threads = std::clamp<int64_t>(static_cast<int64_t>(std::thread::hardware_concurrency()) / 2, 1, 8), each = std::max<int64_t>((n + threads - 1) / threads, 64);
     std::vector<std::jthread> others;
-    for (int64_t r = each; r < rows; r += each) others.emplace_back(part, r, std::min(rows, r + each));
-    part(0, std::min(rows, each));
+    for (int64_t i = each; i < n; i += each) others.emplace_back(part, i, std::min(n, i + each));
+    part(0, std::min(n, each));
 }
 
 }  // namespace basalt::oldgpu

@@ -106,7 +106,7 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
     if (names.size() > 1 || stored != out.type) {
         made.resize(part * names.size());
         uint8_t* to = made.data();
-        for (const std::string& name : names) basalt::oldgpu::to_blocks(stored, s_.pack->file->tensor_data(*s_.pack->find(name)), rows, n_in, to), to += part;
+        for (const std::string& name : names) basalt::oldgpu::to_blocks(stored, s_.pack->file->tensor_data(*s_.pack->find(name)), rows, n_in, 0, rows, to), to += part;
         host = made.data();
     }
     if (!basalt::oldgpu::find_top(host, out)) return err = *names.begin() + ": its scales span more than the FP16 products hold", false;
