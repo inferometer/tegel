@@ -689,15 +689,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 Path(emb).unlink(missing_ok=True)
         yield from rejected
         in_call = not parser_done and parser.state == "call"
+        last_evs = deferred_evs if parser_done else []
         left_open = ""                                  # a call left open after the calls that went out
-        if in_call and finish != "length" and hold.calls and isinstance(parser, OutputParser):
-            left_open = parser.call_open + parser.buf if parser.scall is None else ""
-        if parser_done:
-            last_evs = deferred_evs
-        elif (finish != "stop" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
-            last_evs = cut(parser.finish(capped=True))  # a call the cap or a cancel cut is dropped, not sent as text
-        else:
-            last_evs = cut(parser.finish())
+        if in_call and finish == "stop" and hold.calls and isinstance(parser, OutputParser) and parser.scall is None:
+            last_evs = cut(parser.feed("", final=True))             # the model ended the reply: that may close the call
+            left_open = parser.call_open + parser.buf if parser.state == "call" else ""
+        if not parser_done:
+            if (finish != "stop" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
+                last_evs += cut(parser.finish(capped=True))         # a call the cap or a cancel cut is dropped, not sent as text
+            else:
+                last_evs += cut(parser.finish())
         last_evs = last_evs + hold.end()
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"

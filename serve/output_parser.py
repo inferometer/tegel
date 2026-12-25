@@ -6,7 +6,7 @@ import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
                               ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
+                              _tail, _text_kinds, _tool_properties, call_end, hold_back, openings, parse_tool_call)
 
 
 class JsonPrefix:
@@ -633,7 +633,8 @@ class OutputParser(CodeTracker):
         """Where the open call's body ends in self.buf (at its close tag, or at the next call's opening tag); -1: not yet."""
         end = call_end(self.buf, final, self.call_close, self.call_open, self.capped)
         if self.by_id and not (0 <= end and self.buf.startswith(self.call_open, end)):
-            return self.buf.find(self.call_close)
+            first = self.buf.find(self.call_close)
+            return end if first >= 0 and openings(self.buf[:first], self.call_open) else first
         return end
 
     def _open_call(self, i: int) -> None:

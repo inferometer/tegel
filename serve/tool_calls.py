@@ -87,17 +87,16 @@ def _goes_on(tail: str, close: str, opener: str) -> bool | None:
     return False
 
 
-def _opens_a_call(text: str, close: str, opener: str) -> bool:
-    """Whether `text`, from inside a value, holds the opening of another call that it does not close: the value may be cut
-    off there, and that call the model's next one."""
-    return len(re.findall(re.escape(opener) + r"\s*" + FUNC_START, text)) > text.count(close)
+def openings(text: str, opener: str) -> int:
+    """How many calls open in `text`."""
+    return len(re.findall(re.escape(opener) + r"\s*" + FUNC_START, text))
 
 
 def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
                     opener: str = CALL_START, cut: bool = False) -> tuple[int, bool]:
     """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
     </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True.
-    `cut`: the token cap ended the output, so a value that may go on has no end."""
+    `cut`: the token cap ended the output, not the model, so a value that may go on has no end."""
     at = text.find(PARAM_END)
     fallback = -1
     while at >= 0:
@@ -137,9 +136,11 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
             if fallback < 0:
                 fallback = at
         at = text.find(PARAM_END, at + 1)
-    # An unclosed quoted function must not hide the enclosing call at end of output, when that call has its closer.
+    # An unclosed quoted function must not hide the enclosing call in a reply the model ended: its close tag is that call's. With
+    # yet another call behind it nothing tells a quoted opening from a quoted whole call, whose close would cut the value.
     if final:
-        closed = fallback >= 0 and not cut and close in text[fallback:] and not _opens_a_call(text[:fallback], close, opener)
+        value, rest = text[:max(fallback, 0)], text[max(fallback, 0):]
+        closed = fallback >= 0 and not cut and close in rest and not (openings(value, opener) > value.count(close) and openings(rest, opener))
         return fallback if closed else -1, False
     return (-2, True) if fallback >= 0 else (-1, False)
 
@@ -496,7 +497,7 @@ def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
         end, _ = _param_end_info(rest + "\n" + close, True, pname.strip() if keep_reopen else None, close, opener)
         end = end if end < len(rest) else -1
-        if end < 0 and _opens_a_call(rest, close, opener):
+        if end < 0 and openings(rest, opener) > rest.count(close):
             raise ValueError("another call opens inside a value: " + rest[:80])
         value = rest[:end] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""
