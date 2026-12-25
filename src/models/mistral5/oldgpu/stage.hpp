@@ -106,6 +106,12 @@ private:
         Matrix router, lat_down, lat_up;
     };
 
+    struct Piece {                             ///< a DeltaProduct piece's rows between its kernels
+        float *proj = nullptr, *conv = nullptr, *ab = nullptr, *mix = nullptr;
+        void* codes = nullptr;
+        cudaEvent_t ready = nullptr, scanned = nullptr;
+    };
+
     template <class T>
     bool take(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
@@ -129,6 +135,11 @@ private:
     bool product(const Joined& m, const float* x, float* out, int rows, bool cores, std::string& err);
     bool mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
+    /// A long chunk's: each piece's recurrence runs beside the next piece's products.
+    bool gdp_pieces(const Block& b, const float* x, float* out, int rows, std::string& err);
+    /// What comes before the recurrence, and after it.
+    bool gdp_in(const Block& b, const Piece& p, const float* x, int rows, bool cores, std::string& err);
+    bool gdp_out(const Block& b, const Piece& p, float* out, int rows, bool cores, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool route_rows(const Block& b, int rows, bool cores, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
@@ -138,6 +149,7 @@ private:
     bool counting_ = false;              ///< take() counts and gives nothing (need)
     backend::WeightMemory::Count counted_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
     cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
     std::vector<Block> blocks_;
@@ -164,13 +176,14 @@ private:
     int32_t *pos_ = nullptr, *ids_ = nullptr;
     // a piece's rows
     float *proj_ = nullptr, *conv_ = nullptr, *ab_ = nullptr, *mix_ = nullptr, *kw_ = nullptr, *xln_ = nullptr, *iq_ = nullptr;
+    Piece piece_[2];                     ///< the first in the buffers above; no second for a small chunk
     float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr, *rlog_ = nullptr;
     int64_t score_cap_ = 0;
     int32_t* sel_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
     float* logits_ = nullptr;
     // host memory the card reads or writes
-    float* emb_h_ = nullptr;
+    uint8_t* emb_h_ = nullptr;           ///< as the pack stores them
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
     float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     uint8_t* off_h_ = nullptr;

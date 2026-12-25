@@ -47,7 +47,7 @@ std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
         return s.model->rounds();
     });
     for (const int d : cards) {
-        e.device = d, e.helper = !sides.empty();
+        e.device = d, e.reader = s.device, e.helper = !sides.empty();
         // full chunks keep the main card's experts waiting for the layer's other work, so its link runs further ahead
         e.parts = s.full_chunks && cards.size() > 1 && !e.helper ? kLongRing : kRing;
         sides.push_back(e);
@@ -273,10 +273,13 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
     // spare time to compute them
     std::vector<int> parts(sides_.size(), 0);
     for (size_t at = 0; at < n; at += ExpertCard::kPartExperts) {
-        size_t to = 0;
-        for (size_t i = 1; i < sides_.size(); ++i)
-            if ((parts[i] + 1) / sides_[i]->link < (parts[to] + 1) / sides_[to]->link) to = i;
-        if (parts[to] == sides_[to]->card.parts()) break;
+        size_t to = sides_.size();
+        double least = 0.0;
+        for (size_t i = 0; i < sides_.size(); ++i) {
+            const double t = (parts[i] + 1 + beside_uploads(i, layer, rows) / ExpertCard::kPartExperts) / sides_[i]->link;
+            if (parts[i] < sides_[i]->card.parts() && (to == sides_.size() || t < least)) to = i, least = t;
+        }
+        if (to == sides_.size()) break;
         ++parts[to];
     }
     size_t at = 0;
@@ -294,7 +297,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
     return true;
 }
 
-std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<Group> coming) const {
+std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<Group> coming, int layer, int rows) const {
     std::vector<std::vector<Group>> of(sides_.size());
     if (sides_.size() == 1) return of[0] = std::move(coming), of;
     std::vector<Group> rest;
@@ -306,7 +309,8 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<G
     std::stable_sort(rest.begin(), rest.end(), [](const Group& a, const Group& b) { return a.pairs.size() > b.pairs.size(); });
     const auto here = std::count(sent_.begin(), sent_.end(), int8_t{0}), there = std::count(sent_.begin(), sent_.end(), int8_t{1});
     const double uploads = static_cast<double>(here + there) + static_cast<double>(rest.size());
-    const auto mine = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(uploads * sides_[0]->link + 0.5) - here, 0, std::ssize(rest));
+    const double back = beside_uploads(0, layer, rows), over = beside_uploads(1, layer, rows);
+    const auto mine = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>((uploads + back + over) * sides_[0]->link - back + 0.5) - here, 0, std::ssize(rest));
     for (std::ptrdiff_t i = 0; i < std::ssize(rest); ++i) of[i < std::ssize(rest) - mine ? 1 : 0].push_back(std::move(rest[static_cast<size_t>(i)]));
     return of;
 }
@@ -417,7 +421,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         if (const size_t k = key(c.layer, g.expert); c.rows < kAheadRows && !in_ram(k)) platform::advise_willneed(blobs_[k], size(c.layer).bytes);
         (c.prompt && (c.rounded || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
-    std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming)) : share(c.layer, missed);
+    std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming), c.layer, c.rows) : share(c.layer, missed);
     bool ram = false, file = false;
     const bool alike = s_.model->ram_form(c.layer) == nullptr;   // then one call computes both
     for (const Group& g : missed) {   // the CPU's
@@ -426,12 +430,17 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         for (const int32_t p : g.pairs) c.off[p] = 1, (in || alike ? ram_ids_ : file_ids_)[static_cast<size_t>(p)] = g.expert;
     }
     ExpertSide::Rows rows;
-    rows.layer = c.layer, rows.rows = c.rows, rows.rounded = rounds_ && c.rounded;
+    rows.layer = c.layer, rows.rows = c.rows, rows.alone = c.prompt && c.rows > kSharedRows, rows.rounded = rounds_ && c.rounded;
     rows.x = c.x, rows.host_x = c.host_x, rows.out = c.out, rows.host_out = c.host_out;
+    if (rows.alone && sides_.size() > 1) {
+        landed_ = 0;
+        for (const std::vector<Group>* gs : {&here[1], &up[1]})
+            for (const Group& g : *gs) landed_ += g.pairs.size();
+    }
     for (size_t i = sides_.size(); i-- > 0;) {   // the helper first: the main card still has the mixer
         ExpertSide& side = *sides_[i];
         side.begin();
-        if (side.helper())
+        if (side.helper() && !rows.alone)
             for (const std::vector<Group>* gs : {&here[i], &up[i]})
                 for (const Group& g : *gs)
                     for (const int32_t p : g.pairs) c.off[p] = 1;
