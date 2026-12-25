@@ -8,6 +8,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <vector>
 
@@ -89,7 +90,7 @@ void products_mxfp4_columns_avx2(const uint8_t* w, int64_t n_out, int64_t cols, 
                 }
             };
             for (int added = 0; some != 0; some &= some - 1) {
-                const int l = __builtin_ctz(some);
+                const int l = std::countr_zero(some);
                 const __m256i code = _mm256_set1_epi16(c[l]);
                 const uint8_t* q = lanes + (l * steps + j) * (n_out / 2);
                 for (int64_t g = 0; g < groups; ++g) {   // 16 bytes: rows 32 g to 32 g + 15 in the low halves, the next 16 in the high ones
