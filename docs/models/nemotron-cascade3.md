@@ -8,14 +8,18 @@ selection-only bias and scale 2.5), and 6 NoPE GQA attention layers (`*`, 32 que
 
 ## Pack
 
-No published `.basalt` pack: convert a `nemotron_h_moe` GGUF with the merged rule in
-[docs/model-file/nemotron-h.md](../model-file/nemotron-h.md):
+No published `.basalt` pack: convert a `nemotron_h_moe` GGUF ([the rule](../model-file/nemotron-h.md)). In the toolkit's folder, after
+`uv sync`:
 
 ```sh
-python3 tools/convert/convert.py --gguf MODEL.gguf --out MODEL.basalt --name "Nemotron Cascade 3"
+uv tool run --from huggingface-hub hf download Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF cascade-3-Q4_0-experts-Q8_0.gguf --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/cascade-3-Q4_0-experts-Q8_0.gguf \
+    --out models/cascade-3-Q4_0-experts-Q8_0.basalt --name "Nemotron Cascade 3"
 ```
 
-The runtime takes one layout, that of `cascade-3-Q4_0-experts-Q8_0.gguf`: every dense matrix and the token table in Q8_0, the
+The GGUF has 18.9 GB and the pack 19.0 GB, so 38 GB of disk while both are there. The pack does not need the GGUF.
+
+The runtime takes one layout, that of this file: every dense matrix and the token table in Q8_0, the
 router and all 1-D tensors in FP32. It refuses other types for these at load. The routed experts have run in Q4_0 only.
 
 The pack keeps every tensor in its GGUF type; routed experts are ungated `[up | down]` blobs in `experts.layout` v5. The
