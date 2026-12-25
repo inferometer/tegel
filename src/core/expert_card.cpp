@@ -26,19 +26,31 @@ bool ExpertCard::open(const Setup& s, std::string& err) {
         !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), ring_bytes(s.parts, s.part_bytes)), "the experts' upload buffer", err) ||
         (s.scratch_bytes > 0 && !good(cudaMalloc(reinterpret_cast<void**>(&scratch_), s.scratch_bytes), "the experts' upload buffer", err)))
         return false;
-    ring_.resize(static_cast<size_t>(s.parts));
-    for (size_t i = 0; i < ring_.size(); ++i) {
-        Part& p = ring_[i];
-        p.dev = ring_mem_ + i * s.part_bytes;
-        if (!good(cudaEventCreateWithFlags(&p.copied, cudaEventDisableTiming), "an event", err) ||
-            !good(cudaEventCreateWithFlags(&p.read, cudaEventDisableTiming), "an event", err))
-            return false;
-    }
+    if (!more_parts(ring_mem_, s.parts, err)) return false;
+    parts_ = s.parts;
     for (HostPart& h : host_)
         if (!good(cudaHostAlloc(reinterpret_cast<void**>(&h.mem), s.part_bytes, cudaHostAllocDefault), "the experts' staging memory", err) ||
             !good(cudaEventCreateWithFlags(&h.copied, cudaEventDisableTiming), "an event", err))
             return false;
     crew_.open(kCopyHelpers);
+    return true;
+}
+
+bool ExpertCard::more_parts(uint8_t* at, int parts, std::string& err) {
+    for (int i = 0; i < parts; ++i) {
+        Part& p = ring_.emplace_back();
+        p.dev = at + static_cast<size_t>(i) * s_.part_bytes;
+        if (!good(cudaEventCreateWithFlags(&p.copied, cudaEventDisableTiming), "an event", err) ||
+            !good(cudaEventCreateWithFlags(&p.read, cudaEventDisableTiming), "an event", err))
+            return false;
+    }
+    return true;
+}
+
+bool ExpertCard::use_more(bool yes, std::string& err) {
+    if (!good(cudaStreamSynchronize(copy_), "the experts' copies", err) || !settled(err)) return false;
+    parts_ = yes ? static_cast<int>(ring_.size()) : s_.parts;
+    next_ = 0, ahead_ = 0;
     return true;
 }
 
@@ -51,7 +63,7 @@ void ExpertCard::close() {
         if (p.copied != nullptr) cudaEventDestroy(p.copied);
         if (p.read != nullptr) cudaEventDestroy(p.read);
     }
-    ring_.clear();
+    ring_.clear(), parts_ = 0;
     for (uint8_t** m : {&ring_mem_, &scratch_})
         if (*m != nullptr) cudaFree(std::exchange(*m, nullptr));
     for (HostPart& h : host_) {
@@ -107,7 +119,7 @@ bool ExpertCard::time_link(double& speed, std::string& err) {
 bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string& err) {
     if (ahead_ >= parts()) return err = "the experts' upload buffer is full", false;
     if (size.bytes + size.zeros > s_.blob_bytes || experts.size() > static_cast<size_t>(fit(size))) return err = "more experts than a part of the upload buffer holds", false;
-    Part& p = ring_[(next_ + static_cast<unsigned>(ahead_)) % ring_.size()];
+    Part& p = ring_[(next_ + static_cast<unsigned>(ahead_)) % static_cast<unsigned>(parts_)];
     p.experts.clear();
     p.size = size;
     p.stride = stride(size);
@@ -147,7 +159,7 @@ bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string
 
 ExpertCard::Part& ExpertCard::take() {
     --ahead_;
-    return ring_[next_++ % ring_.size()];
+    return ring_[next_++ % static_cast<unsigned>(parts_)];
 }
 bool ExpertCard::wait(const Part& p, std::string& err) { return good(cudaStreamWaitEvent(s_.stream, p.copied, 0), "an expert copy", err); }
 bool ExpertCard::done(const Part& p, std::string& err) { return good(cudaEventRecord(p.read, s_.stream), "the experts' kernels", err); }

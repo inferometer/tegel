@@ -72,8 +72,9 @@ public:
     /// Whether ExpertProduct::exact is faster with the experts in that form.
     virtual bool ram_form_on_card() const { return false; }
     /// The current card's products, every kernel they need loaded. `most`: the pairs of a launch. `total`: the pairs
-    /// between two begin() calls, over at most n_expert experts.
-    virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const = 0;
+    /// between two begin() calls, over at most n_expert experts. `at`: bytes() of device memory for its buffers, which others
+    /// may write whenever none of its work is queued; null: memory of its own.
+    virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, uint8_t* at, std::string& err) const = 0;
 
     struct Host {
         int layer = 0;

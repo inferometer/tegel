@@ -295,7 +295,7 @@ void routed_experts() {
     expect(model.on_cpu(on_host, err), "the tier's host experts " + err);
     std::vector<basalt::oldgpu::ExpertProduct::Work> work;
     for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});
-    const auto pe = model.make(rows, rows, model.rounds(), err);
+    const auto pe = model.make(rows, rows, model.rounds(), nullptr, err);
     basalt::oldgpu::ExpertProduct::Launch l;
     l.work = &work, l.x = dx.p, l.out = out.p;
     expect(pe && pe->exact(nullptr, l, err) && same(out.host(), 0, host, 0, host.size()), "several experts in one launch have the host's bits " + err);

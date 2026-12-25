@@ -199,7 +199,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     Dev<uint8_t> dw(w);
     Dev<float> dx(x), out(host.size());
     const bool rounds = model.rounds();
-    const auto product = model.make(pairs, 2 * pairs, rounds, err);
+    const auto product = model.make(pairs, 2 * pairs, rounds, nullptr, err);
     if (!ran || !product) return check(false, name + ": " + err);
     std::vector<ExpertProduct::Work> work;
     for (int e = 0; e < 3; ++e) work.push_back({dw.p + e * stride, &of[e]});
@@ -229,7 +229,7 @@ void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n
     l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
     s.layers = {l};
     std::string err;
-    const bool made = RowExperts(s, act, "test", false).make(1, 1, false, err) != nullptr;
+    const bool made = RowExperts(s, act, "test", false).make(1, 1, false, nullptr, err) != nullptr;
     check(!made && !err.empty(), std::string(what) + " refused: " + err);
 }
 

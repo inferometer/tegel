@@ -30,7 +30,7 @@ public:
         int device = 0;
         cudaStream_t stream = nullptr;           ///< the owner's, on which the experts are read
         size_t blob_bytes = 0;                   ///< the largest expert's bytes and zeros
-        int parts = 0;
+        int parts = 0;                           ///< of its own
         size_t part_bytes = 0;                   ///< of each: room for one of the largest at least
         size_t scratch_bytes = 0;                ///< the most an expert's form needs
     };
@@ -88,7 +88,11 @@ public:
     int fit(const Size& s) const { return static_cast<int>(std::min<size_t>(kPartExperts, s_.part_bytes / stride(s))); }
     /// Fills the ring's next part, at most fit() of one size and at most parts() of them ahead of take().
     bool send(const std::vector<Source>& experts, Size size, std::string& err);
-    int parts() const { return static_cast<int>(ring_.size()); }
+    int parts() const { return parts_; }
+    /// `parts` more in memory of the owner's, which has other uses: the ring has them while use_more(true) says so.
+    bool more_parts(uint8_t* at, int parts, std::string& err);
+    /// Waits for the ring's copies and those of done(), so nothing of them reaches memory that changes its use.
+    bool use_more(bool yes, std::string& err);
     /// Parts sent and not taken.
     int ahead() const { return ahead_; }
     void forget_ahead() { ahead_ = 0; }
@@ -124,7 +128,8 @@ private:
     CopyCrew crew_;
     cudaStream_t copy_ = nullptr, stay_ = nullptr;
     uint8_t *ring_mem_ = nullptr, *scratch_ = nullptr;   ///< scratch_: stay_'s
-    std::vector<Part> ring_;
+    std::vector<Part> ring_;                 ///< its own parts, then those of more_parts()
+    int parts_ = 0;                          ///< in use, the first ones
     HostPart host_[kHostParts];
     unsigned next_ = 0, next_host_ = 0;
     int ahead_ = 0;
