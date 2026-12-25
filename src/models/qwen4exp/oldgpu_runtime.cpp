@@ -743,6 +743,10 @@ private:
         p.tokens = tokens;
         return p;
     }
+    /// `n` indices, which pass as FP32 values do: a copy keeps the bits.
+    static backend_ext::RowProduct table_copy(const int32_t* from, int32_t* to, int64_t n) {
+        return row_copy(reinterpret_cast<const float*>(from), reinterpret_cast<float*>(to), static_cast<int>(n), 0, 1);
+    }
     /// With `write_inject` it first takes along the write of `write` by that injection.
     bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what, const float* write = nullptr,
                  const float* write_inject = nullptr);
@@ -2571,15 +2575,12 @@ bool OldGpuQwen4Runtime::read_inputs(int rows) {
     const int N = static_cast<int>(gm_.n_embd), hc = static_cast<int>(gm_.hc);
     backend_ext::RowProduct p[backend_ext::kRowProducts];
     int n = 0;
-    if (n_qsa_ > 0) {   // indices pass as FP32 values do: a copy keeps the bits
-        const auto table = [&](const int32_t* from, int32_t* to, int64_t width) {
-            p[n++] = row_copy(reinterpret_cast<const float*>(from), reinterpret_cast<float*>(to), static_cast<int>(width) * rows, 0, 1);
-        };
-        table(h_steps_, d_steps_, backend_ext::kQsaStepCount);
-        table(h_pos_input_, d_pos_input_, 1);
-        table(h_pos_k_, d_pos_k_, gm_.n_head_kv);
-        table(h_pos_q_, d_pos_q_, gm_.n_head);
-        table(h_pos_idx_, d_pos_idx_, gm_.idx_q_heads);
+    if (n_qsa_ > 0) {
+        p[n++] = table_copy(h_steps_, d_steps_, rows * backend_ext::kQsaStepCount);
+        p[n++] = table_copy(h_pos_input_, d_pos_input_, rows);
+        p[n++] = table_copy(h_pos_k_, d_pos_k_, rows * gm_.n_head_kv);
+        p[n++] = table_copy(h_pos_q_, d_pos_q_, rows * gm_.n_head);
+        p[n++] = table_copy(h_pos_idx_, d_pos_idx_, rows * gm_.idx_q_heads);
     }
     if (lo_ > 0) p[n++] = row_copy(h_R_, d_R_, hc * N, hc * N, rows);
     for (int c = 0; lo_ == 0 && c < hc; ++c) p[n++] = row_copy(h_emb_, d_R_ + c * N, N, hc * N, rows);
@@ -3028,7 +3029,7 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
                                                    static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float), "PLE history"))
             return false;
         if (!run_beside() || !decode_ple_rows(rows) ||
-            !copy_h2d_async(d_ple_emb_, h_ple_emb_, static_cast<size_t>(rows * gm_.n_embd) * sizeof(float), "PLE emb"))
+            !row_products({row_copy(h_ple_emb_, d_ple_emb_, rows * static_cast<int>(gm_.n_embd), 0, 1)}, "PLE emb"))   // by a launch, as the CPU's outputs
             return false;
         backend_ext::PleArgs pa;
         pa.emb = d_ple_emb_;
@@ -3828,7 +3829,7 @@ bool OldGpuQwen4Runtime::take_head(const float* mixed, cudaEvent_t sent, int row
         err_ = std::string("head input: ") + cuda_text(e);
         return false;
     }
-    return copy_h2d_async(d_head_mixed_, mixed, static_cast<size_t>(rows * gm_.n_embd) * sizeof(float), "head input") && run_head(rows);
+    return row_products({row_copy(mixed, d_head_mixed_, rows * static_cast<int>(gm_.n_embd), 0, 1)}, "head input") && run_head(rows);
 }
 
 /// Starts this card's part of the logits on its way into `host`, [rows][n_vocab].
@@ -4166,11 +4167,10 @@ bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t 
         h_steps_[last * backend_ext::kQsaStepCount + backend_ext::kQsaStepWidth] = static_cast<int32_t>(width);
         n_ids = kMtpRows + width;
     }
-    if (!copy_h2d_async(m.d_ids, m.h_ids, n_ids * sizeof(int32_t), "draft layer cells") ||
-        !copy_h2d_async(d_steps_, h_steps_, rows * backend_ext::kQsaStepCount * sizeof(int32_t), "draft layer steps") ||
-        !copy_h2d_async(d_pos_k_, h_pos_k_, rows * static_cast<size_t>(NKV) * sizeof(int32_t), "draft layer positions") ||
-        !copy_h2d_async(d_pos_q_, h_pos_q_, rows * static_cast<size_t>(NH) * sizeof(int32_t), "draft layer positions") ||
-        !copy_h2d_async(m.d_tokens, m.h_tokens, rows * static_cast<size_t>(N) * f, "draft layer tokens") ||
+    if (!row_products({table_copy(m.h_ids, m.d_ids, static_cast<int64_t>(n_ids)), table_copy(h_steps_, d_steps_, n * backend_ext::kQsaStepCount),
+                       table_copy(h_pos_k_, d_pos_k_, n * NKV), table_copy(h_pos_q_, d_pos_q_, n * NH),
+                       row_copy(m.h_tokens, m.d_tokens, static_cast<int>(n * N), 0, 1)},
+                      "draft layer inputs") ||
         !norm(R, m.stack_norm, m.d_stack, n, D, "draft layer stack norm") ||
         !copy2d(m.d_x + N, static_cast<size_t>(2 * N) * f, m.d_stack, static_cast<size_t>(N) * f, static_cast<size_t>(N) * f, rows * static_cast<size_t>(hc),
                 cudaMemcpyDeviceToDevice))

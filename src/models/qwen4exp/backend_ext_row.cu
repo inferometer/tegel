@@ -395,6 +395,9 @@ __global__ void row_history_keep_kernel(RowHistoryKeepArgs a) {
 
 constexpr int kBestShare = 16;   // values of a row each thread reads
 
+/// The keys before any block. A memset is the copy engine's work: it would wait there behind the experts on the link.
+__global__ void row_best_none_kernel(RowBestArgs a) { reinterpret_cast<unsigned long long*>(a.best)[threadIdx.x] = 0; }
+
 /// Blocks reduce a stretch of a row each and meet in best[r], read as one 64-bit key: the value's order above, the index
 /// reversed below, so that the highest key is the highest value at its first index. row_best_done turns keys into pairs.
 __global__ void row_best_kernel(RowBestArgs a) {
@@ -549,7 +552,7 @@ Result row_best_op(backend::Device&, const RowBestArgs& args) {
         return err("row_best: invalid argument");
     const auto stream = static_cast<cudaStream_t>(args.stream.handle);
     const unsigned per_row = static_cast<unsigned>((args.cols + 256 * kBestShare - 1) / (256 * kBestShare));
-    if (cudaMemsetAsync(args.best, 0, static_cast<size_t>(args.rows) * sizeof(RowBest), stream) != cudaSuccess) return launch_check("row_best");
+    row_best_none_kernel<<<1, static_cast<unsigned>(args.rows), 0, stream>>>(args);
     row_best_kernel<<<per_row * static_cast<unsigned>(args.rows), 256, 0, stream>>>(args);
     row_best_done_kernel<<<1, static_cast<unsigned>(args.rows), 0, stream>>>(args);
     return launch_check("row_best");
