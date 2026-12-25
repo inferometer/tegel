@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -281,6 +282,7 @@ struct RunCtx {
     const uint8_t* down_blob = nullptr;
     float* ff = nullptr;
     float* delta = nullptr;
+    const int32_t* used = nullptr;        ///< the experts of this block, ascending; the arrays below follow this order
     const int* offsets = nullptr;
     const int* slots = nullptr;
     std::atomic<int>* up_left = nullptr;  ///< per expert: its up/gate tasks still running or waiting
@@ -288,7 +290,7 @@ struct RunCtx {
 
 struct RowTask {
     bool down = false;
-    int expert = 0;
+    int place = 0;   ///< of the expert in RunCtx::used
     int r0 = 0;
     int r1 = 0;
 };
@@ -305,10 +307,9 @@ inline bool slot_selected(const CpuExpertArgs& args, int global_row, int k, int 
 
 void run_up_task(const RunCtx& ctx, const RowTask& task) {
     const CpuExpertArgs& args = *ctx.args;
-    const int e = task.expert;
-    const int off = ctx.offsets[e];
-    const int count = ctx.offsets[e + 1] - off;
-    if (count <= 0) return;
+    const int off = ctx.offsets[task.place];
+    const int count = ctx.offsets[task.place + 1] - off;
+    const int64_t e = ctx.used[task.place];
     const int len = task.r1 - task.r0;
     const int top_k = ctx.top_k;
     const int n_embd = ctx.n_embd;
@@ -334,7 +335,7 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
             out_ptrs[static_cast<size_t>(t)] =
                 ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) + static_cast<size_t>(task.r0);
         }
-        const uint8_t* up = ctx.up_blob + static_cast<int64_t>(e) * ctx.up_stride +
+        const uint8_t* up = ctx.up_blob + e * ctx.up_stride +
                             static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count, out_ptrs.data(),
                     len);
@@ -367,16 +368,16 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
     }
     if (ctx.fused) {
         const uint8_t* gu =
-            ctx.gu_blob + static_cast<int64_t>(e) * ctx.gu_stride + static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
+            ctx.gu_blob + e * ctx.gu_stride + static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         const uint8_t* up = gu + ctx.up_matrix_bytes;
         expert_rows(ctx.plan->gate_up_fmt, gu, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     out_ptrs.data(), len);
     } else {
-        const uint8_t* gate = ctx.gate_blob + static_cast<int64_t>(e) * ctx.gate_stride +
+        const uint8_t* gate = ctx.gate_blob + e * ctx.gate_stride +
                               static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
-        const uint8_t* up = ctx.up_blob + static_cast<int64_t>(e) * ctx.up_stride +
+        const uint8_t* up = ctx.up_blob + e * ctx.up_stride +
                             static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         expert_rows(ctx.plan->gate_up_fmt, gate, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
@@ -403,10 +404,9 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
 }
 
 void run_down_task(const RunCtx& ctx, const RowTask& task) {
-    const int e = task.expert;
-    const int off = ctx.offsets[e];
-    const int count = ctx.offsets[e + 1] - off;
-    if (count <= 0) return;
+    const int off = ctx.offsets[task.place];
+    const int count = ctx.offsets[task.place + 1] - off;
+    const int64_t e = ctx.used[task.place];
     const int len = task.r1 - task.r0;
     const int n_embd = ctx.n_embd;
     const int n_ff = ctx.n_ff;
@@ -423,13 +423,13 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
         out_ptrs[static_cast<size_t>(t)] =
             ctx.delta + static_cast<size_t>(slot) * static_cast<size_t>(n_embd) + static_cast<size_t>(task.r0);
     }
-    const uint8_t* down = ctx.down_blob + static_cast<int64_t>(e) * ctx.down_stride +
+    const uint8_t* down = ctx.down_blob + e * ctx.down_stride +
                           static_cast<int64_t>(task.r0) * ctx.down_row_bytes;
     expert_rows(ctx.plan->down_fmt, down, ctx.down_row_bytes, n_ff, act_ptrs.data(), count, out_ptrs.data(), len);
 }
 
 void run_task(const RunCtx& ctx, const RowTask& task) {
-    std::atomic<int>& up_left = ctx.up_left[task.expert];
+    std::atomic<int>& up_left = ctx.up_left[task.place];
     if (!task.down) {
         run_up_task(ctx, task);
         up_left.fetch_sub(1, std::memory_order_release);
@@ -519,16 +519,15 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     }
 
     constexpr int kRowChunk = 64;
-    thread_local std::vector<int> counts;
+    thread_local std::vector<std::pair<int32_t, int>> picks;   // expert and slot of every assignment
+    thread_local std::vector<int32_t> used;
+    thread_local std::vector<int32_t> place;   // of an expert in `used`; -1 for every other one, and for all between calls
+    if (place.size() < static_cast<size_t>(n_expert)) place.resize(static_cast<size_t>(n_expert), -1);
     thread_local std::vector<int> offsets;
     thread_local std::vector<int> slot_flat;
     thread_local std::vector<RowTask> tasks;
     thread_local std::unique_ptr<std::atomic<int>[]> up_left;
     thread_local int up_left_n = 0;
-    if (up_left_n < n_expert) {
-        up_left = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n_expert));
-        up_left_n = n_expert;
-    }
     thread_local std::vector<float> ff_scratch;
     thread_local std::vector<float> delta_scratch;
 
@@ -559,38 +558,37 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         const int m = std::min(block_rows, args.rows - row_base);
         ctx.row_base = row_base;
 
-        counts.assign(static_cast<size_t>(n_expert), 0);
-        int total_assign = 0;
+        // Only the experts in use are walked: a plan may hold thousands.
+        picks.clear();
+        used.clear();
         for (int lr = 0; lr < m; ++lr) {
-            const int gr = row_base + lr;
             for (int k = 0; k < top_k; ++k) {
                 int32_t id = 0;
                 float w = 0.0f;
-                if (!slot_selected(args, gr, k, n_expert, top_k, args.expert_start, args.expert_count, id, w)) {
+                if (!slot_selected(args, row_base + lr, k, n_expert, top_k, args.expert_start, args.expert_count, id, w)) {
                     continue;
                 }
-                ++counts[static_cast<size_t>(id)];
-                ++total_assign;
-            }
-        }
-        offsets.resize(static_cast<size_t>(n_expert) + 1);
-        offsets[0] = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            offsets[static_cast<size_t>(e) + 1] = offsets[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
-        }
-        slot_flat.resize(static_cast<size_t>(total_assign));
-        for (int e = 0; e < n_expert; ++e) counts[static_cast<size_t>(e)] = offsets[static_cast<size_t>(e)];
-        for (int lr = 0; lr < m; ++lr) {
-            const int gr = row_base + lr;
-            for (int k = 0; k < top_k; ++k) {
-                int32_t id = 0;
-                float w = 0.0f;
-                if (!slot_selected(args, gr, k, n_expert, top_k, args.expert_start, args.expert_count, id, w)) {
-                    continue;
+                picks.emplace_back(id, lr * top_k + k);
+                if (place[static_cast<size_t>(id)] < 0) {
+                    place[static_cast<size_t>(id)] = 0;
+                    used.push_back(id);
                 }
-                const int pos = counts[static_cast<size_t>(id)]++;
-                slot_flat[static_cast<size_t>(pos)] = lr * top_k + k;
             }
+        }
+        std::sort(used.begin(), used.end());
+        const int n_used = static_cast<int>(used.size());
+        for (int e = 0; e < n_used; ++e) place[static_cast<size_t>(used[static_cast<size_t>(e)])] = e;
+        // offsets[e + 1] first counts, then is where the next slot of expert e goes, and ends as the end of its slots.
+        offsets.assign(static_cast<size_t>(n_used) + 2, 0);
+        for (const auto& [id, slot] : picks) ++offsets[static_cast<size_t>(place[static_cast<size_t>(id)]) + 2];
+        for (size_t e = 2; e < offsets.size(); ++e) offsets[e] += offsets[e - 1];
+        slot_flat.resize(picks.size());
+        for (const auto& [id, slot] : picks)
+            slot_flat[static_cast<size_t>(offsets[static_cast<size_t>(place[static_cast<size_t>(id)]) + 1]++)] = slot;
+        for (const int32_t id : used) place[static_cast<size_t>(id)] = -1;
+        if (up_left_n < n_used) {
+            up_left = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n_used));
+            up_left_n = n_used;
         }
 
         const size_t ff_n = static_cast<size_t>(m) * static_cast<size_t>(top_k) * static_cast<size_t>(n_ff);
@@ -599,6 +597,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         if (args.slot_out == nullptr && delta_scratch.size() < delta_n) delta_scratch.resize(delta_n);
         ctx.ff = ff_scratch.data();
         ctx.delta = args.slot_out != nullptr ? args.slot_out : delta_scratch.data();
+        ctx.used = used.data();
         ctx.offsets = offsets.data();
         ctx.slots = slot_flat.data();
         ctx.up_left = up_left.get();
@@ -607,8 +606,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         tasks.clear();
         for (const bool down : {false, true}) {
             const int rows = down ? n_embd : n_ff;
-            for (int e = 0; e < n_expert; ++e) {
-                if (offsets[static_cast<size_t>(e)] == offsets[static_cast<size_t>(e) + 1]) continue;
+            for (int e = 0; e < n_used; ++e) {
                 if (!down) up_left[static_cast<size_t>(e)].store((rows + kRowChunk - 1) / kRowChunk);
                 for (int r0 = 0; r0 < rows; r0 += kRowChunk)
                     tasks.push_back({down, e, r0, std::min(r0 + kRowChunk, rows)});
