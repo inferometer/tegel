@@ -58,6 +58,19 @@ def _clean_log_token(text: str, limit: int = 64) -> str:
     return clean[:limit] + ("..." if len(clean) > limit else "")
 
 
+NOTED_MAX = 64                              # names a client made up that one set keeps
+
+
+def _once(noted: set, names, known=()) -> list[str]:
+    """The names to log now, clean and sorted: each once, those not in `known` while `noted` has room."""
+    out = []
+    for name in sorted(set(names) - noted):
+        if name in known or len(noted) < NOTED_MAX:
+            noted.add(name)
+            out.append(_clean_log_token(name))
+    return out
+
+
 _UNREAD_BACKOFF_S = 0.5                             # wait before re-peeking a socket that still holds unread bytes
 # The whole time a request line and its headers have to arrive in, from the connection's start. They come before any
 # authentication and a client has no reason to send them slowly; the per-read deadline (handler.HTTP_BODY_S) alone

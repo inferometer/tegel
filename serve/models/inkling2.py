@@ -275,7 +275,7 @@ _INVOKE = re.compile(r'<invoke\s+name=(["\'])([^"\'<>]*)\1\s*>')
 _PARAM = re.compile(r'<parameter\s+name=(["\'])([^"\'<>]*)\1(?:\s+string=(["\'])(true|false)\3)?\s*>')
 _FUNCTION = re.compile(r'<functions\.([^"\'<>\s]+)>')   # <functions.edit_file>: the XML form with the tool in the tag
 _WRAP = ("<tool_call>", "<function_calls>", "</function_calls>", "</tool_call>")
-MORE, NO, OPEN = "more", "no", "open"   # parse_xml: the text may still become a call; it cannot; it ends inside a value
+MORE, NO, OPEN = "more", "no", "open"   # parse_xml: the text may still become a call; it cannot; it ends inside a call
 
 
 def _open_tag(rest: str, pattern, head: str):
@@ -350,19 +350,19 @@ def _function_wait(rest: str) -> str:
 
 
 def _params(s: str, pos: int, close: str, final: bool, cut: bool):
-    """The <parameter name=...> values up to `close` (which is consumed): (params, pos), or (MORE,)/(NO,) as parse_xml
-    returns. params: [(key, text, string flag or None)]."""
+    """The <parameter name=...> values up to `close` (which is consumed): (params, pos), or (MORE,), (NO, length) or (OPEN,) as
+    parse_xml returns. params: [(key, text, string flag or None)]."""
     params = []
     tags = NamedTags("<parameter ", "</parameter>", "<invoke " if close == "</invoke>" else close.replace("</", "<"), close, _WRAP)
     while True:
-        pos = _skip(s, pos)
+        read, pos = pos, _skip(s, pos)
         if s.startswith(close, pos):
             return params, pos + len(close)
         if close.startswith(s[pos:]):
-            return (NO,) if final else (MORE,)
+            return (OPEN,) if final else (MORE,)
         m, wait = _open_tag(s[pos:], _PARAM, "<parameter name=")
         if m is None:
-            return (NO,) if final or wait == NO else (MORE,)
+            return (NO, read) if wait == NO else (OPEN,) if final else (MORE,)
         start = pos + m.end()
         i = named_value_end(s[start:], tags, final, cut)[0]
         if i < 0:
@@ -374,8 +374,9 @@ def _params(s: str, pos: int, close: str, final: bool, cut: bool):
 
 def parse_xml(s: str, tools: dict, final: bool, cut: bool = False):
     """The calls written at the start of `s` (which begins with an opener): ("call", [(name, params or args)], consumed),
-    (MORE,) when the text may still grow into one, (NO,), or (OPEN,) when it ends inside a value. params: [(key, text,
-    string flag or None)]; args: the object a JSON call carries. `final`: no more text follows, so calls that are whole are
+    (MORE,) when the text may still grow into one, (NO,), (NO, length) with the length already read as a call's, which is text and
+    not searched for calls, or (OPEN,) when it ends inside a call. params: [(key, text, string flag or None)]; args: the object a
+    JSON call carries. `final`: no more text follows, so calls that are whole are
     calls even where more could have followed. `cut`: and not the model ended it."""
     pos, wrap, calls = 0, [], []
     for tag in ("<tool_call>", "<function_calls>"):     # the wrappers, in this order
@@ -416,11 +417,13 @@ def parse_xml(s: str, tools: dict, final: bool, cut: bool = False):
                         return (MORE,)
                     break               # the calls are over: what follows is not one
                 return (NO,) if final else (wait,)
-        if name not in tools:
-            return (NO,)
-        r = _params(s, at, close, final, cut)
+        r = _params(s, at, close, final, cut) if name in tools else (NO, at)
         if r[0] in (MORE, NO, OPEN):    # the values are not whole yet, or are not values
-            return r
+            if r[0] == MORE or not calls:
+                return r
+            if final and not cut:       # what follows the calls is no whole call: they count where they need no such proof (`cut`)
+                return parse_xml(s, tools, final, True)
+            break
         params, pos = r
         calls.append((name, params))
         pos = _skip(s, pos)
@@ -505,9 +508,9 @@ class _XmlCalls(frontend.CodeTracker):
                     content(self.buf[:i + len(op)])
                     self.buf = self.buf[i + len(op):]
                     continue
-                cut = len(self.buf[:i].rstrip())
-                content(self.buf[:cut])
-                self.buf, self.pend, self.wait_gt = self.buf[cut:], True, False
+                before = len(self.buf[:i].rstrip())
+                content(self.buf[:before])
+                self.buf, self.pend, self.wait_gt = self.buf[before:], True, False
             body = self.buf.lstrip()
             ws = len(self.buf) - len(body)
             r = parse_xml(body, self.tools, final, cut)
@@ -515,12 +518,12 @@ class _XmlCalls(frontend.CodeTracker):
                 self.wait_gt = len(r) > 1
                 break
             self.pend = self.wait_gt = False
-            if r[0] == OPEN:            # all of it is that value's: a call it quotes is none
+            if r[0] == OPEN:            # all of it is that call's: one that a value quotes is none
                 break
-            if r[0] == NO:              # text after all: the whitespace and the opener
-                op = next(o for o in XML_OPENERS if body.startswith(o))
-                content(self.buf[:ws + len(op)])
-                self.buf = self.buf[ws + len(op):]
+            if r[0] == NO:              # text after all: the whitespace and the opener, or all that was read
+                end = ws + (r[1] if len(r) > 1 else len(next(o for o in XML_OPENERS if body.startswith(o))))
+                content(self.buf[:end])
+                self.buf = self.buf[end:]
                 continue
             for name, params in r[1]:
                 out += self._call(name, params)
