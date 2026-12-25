@@ -1,5 +1,7 @@
 # Tegel
 
+<p align="center"><img src="assets/tegel-mark.svg" alt="Tegel" width="160"></p>
+
 Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, GTX 16, RTX 20 and RTX 30 (Pascal,
 Turing and Ampere, sm_61, sm_75, sm_80 and sm_86). A mixture-of-experts model runs with one card of 8 GB, Qwen4 also
 with 6 GB: the card holds the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU
