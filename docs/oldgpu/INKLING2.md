@@ -29,6 +29,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   same bits, while the others are copied: on a GTX 1080 (PCIe 3.0 x8, Ryzen 5 2600) a cold prompt of 99 to 399 tokens was read
   19 to 23 % sooner (1,528 to 1,175 ms at 99 tokens, 2,798 to 2,277 ms at 399; commit 8dc8f5ae7 against 9a91f20fa, two runs each),
   one of 699 or 1,999 tokens as before. Not measured on other cards.
+- **Known limit:** a CPU share that takes over twice the time of the uploads it saves goes to the link (`HostShare::kMostLinks`). On that
+  GTX 1080 this makes a read of 6,600 tokens 2.5 % slower: 28.0 and 28.1 s with the limit, 27.4 and 27.4 s in a test build without it
+  (214b5977c, same texts). On an RTX 3070 (PCIe 4.0 x8) 8,192 tokens read as fast as before the limit.
 - **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 - A prompt chunk of more than 512 tokens keeps its rows in the places of the least used experts in VRAM, which leave the card for
