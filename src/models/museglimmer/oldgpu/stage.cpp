@@ -7,6 +7,7 @@
 #include "backend/common/lowbit_decode.hpp"
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/pack_form.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -364,11 +365,12 @@ bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores
     if (l.hosted >= 0 && !cores && rows <= few_rows()) {
         bool card = false;
         if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
-        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd) * 4;
-        if (!card)
-            return good(cudaMemcpyAsync(host_rows_, x, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
-                   host_.run(l.hosted, host_rows_, host_rows_, rows, s_.threads, err) &&
-                   good(cudaMemcpyAsync(out, host_rows_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
+        if (!card) {   // kernels move the rows: a copy would wait behind the MLP on the link
+            basalt::oldgpu::move_rows(x, host_rows_, nullptr, rows, g_.n_embd, stream_);
+            if (!drain(err) || !host_.run(l.hosted, host_rows_, host_rows_, rows, s_.threads, err)) return false;
+            basalt::oldgpu::move_rows(host_rows_, out, nullptr, rows, g_.n_embd, stream_);
+            return true;
+        }
     } else if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) {
         return false;
     }

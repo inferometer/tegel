@@ -42,7 +42,9 @@ public:
     bool on_card(int i, cudaStream_t s, Mlp& m, std::string& err);
     bool used(int i, cudaStream_t s, std::string& err);
     /// Who computes the up to kFew rows of MLP i, the layers taking the MLPs in their order: `card` with `m` as on_card()
-    /// gives it and used() behind it, or the CPU with run(). It also sends the link ahead.
+    /// gives it and used() behind it, or the CPU with run(). Three ways serve a row count: the CPU alone, the link alone,
+    /// or both with the link sent ahead. Each is tried for a few walks through the MLPs, the quickest is kept, and the
+    /// trial comes again every kEvery walks: a PC on which a way loses walks it 3 times in 1,024.
     bool few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::string& err);
     static constexpr int kFew = 64;
     /// y [rows][] from x [rows][] in host memory, with the bits of the card's few rows. `threads` 0: as many as the CPU has cores.
@@ -73,6 +75,20 @@ private:
     std::vector<Held> mlps_;
     Place places_[2];
     cudaStream_t link_ = nullptr;
+    enum Way : uint8_t { kCpu, kBoth, kLink, kWays };
+    struct Trial {                       ///< of a row count
+        Way way = kCpu, best = kCpu;     ///< in use, and the quickest so far
+        double least[kWays] = {};        ///< a walk's shortest time in this trial, 0: not walked
+        int left = kWalks;               ///< walks left on `way` in the trial; 0: settled on `best`
+        int settled = 0;                 ///< walks since the trial
+    };
+    static constexpr int kWalks = 3;     ///< of a way in a trial; the first, with the way before still in the places, does not count
+    static constexpr int kEvery = 1024;  ///< walks between trials
+    /// A walk of `rows` rows through the MLPs took `s`, to the start of the next one.
+    void walked(int rows, double s);
+    Trial trial_[kFew + 1];
+    int walk_at_ = -1, walk_rows_ = 0;   ///< the walk under way: the MLP it saw last, and its rows
+    double walk_from_ = 0;
     double link_byte_ = 0;               ///< seconds a byte takes over the link
     double link_free_ = 0;               ///< when the link has nothing left to copy
     Pace pace_[kFew + 1];
