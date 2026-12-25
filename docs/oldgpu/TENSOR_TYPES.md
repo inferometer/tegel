@@ -34,6 +34,10 @@ dot products on GTX 10. The shared expert tier (`row_experts`) runs routed exper
 and in MXFP4; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights as the pack
 stores them. A model has to call them: the tables above and below say which do.
 
+GTX 16 cards run the code of RTX 20 but have no tensor cores. On a GTX 1660 SUPER the results are right (the kernel tests pass, with
+the RTX cards' bits where a test fixes them), but prompts are read slowly: 512 rows times an IQ4_XS matrix of 4096 x 4096 take
+8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations), and the other types take as long.
+
 | Type | A few rows | Prompt chunks |
 |---|---|---|
 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
