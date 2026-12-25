@@ -3,11 +3,11 @@
 // convolution state of their own, and from the second on they read the pass before through their controllers.
 #pragma once
 
-#include "models/inkling2/oldgpu/expert_products.hpp"
 #include "models/inkling2/oldgpu/kernels.hpp"
 #include "models/inkling2/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/row_experts.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 
@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace basalt::models::inkling2::oldgpu {
-using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
+using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts, basalt::oldgpu::RowExperts;
 
 class Stage {
 public:
@@ -36,11 +36,6 @@ public:
     };
     ~Stage();
     bool open(const Setup& s, std::string& err);
-    /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
-    struct Need {
-        uint64_t main = 0, helper = 0;
-    };
-    static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
 
     /// The tokens' rows at positions pos0 .., moving the state past them.
@@ -65,6 +60,7 @@ private:
         bool full = false, boundary = false;
         const float *norm[3] = {}, *mix = nullptr;             ///< of Q, K and V; the attention's queries over depth
         Matrix q, k, v, gate, rel, sink, out, k_taps, v_taps;
+        Matrix of_q, of_k, of_v, all;                          ///< neighbours as one: q, gate, rel, sink; k and v with their taps; every one
         const float *q_clip = nullptr, *rel_clip = nullptr, *rel_table = nullptr;
         const float *k_conv = nullptr, *v_conv = nullptr, *out_conv = nullptr, *ffn_conv = nullptr;
         const float *ffn_mix = nullptr, *ffn_norm = nullptr, *router = nullptr, *router_bias = nullptr;
@@ -80,26 +76,31 @@ private:
     bool take(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
     bool take_host(T*& p, size_t count, std::string& err);
-    bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
+    /// `columns`: of a table the pack stores by columns; the card gets rows.
+    bool f32(const std::string& name, int64_t n, const float*& out, std::string& err, int64_t columns = 1);
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
-    RoutedExperts::Setup experts_setup();
+    /// A layer's projections of its normed rows, one after the other on the card.
+    bool projections(const std::string& layer, Layer& w, std::string& err);
+    bool project(const Layer& w, const Visit& v, int rows, bool cores, std::string& err);
+    bool experts_setup(RoutedExperts::Setup& e, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
 
     bool embed(const int32_t* tokens, int rows, std::string& err);
     /// The blocks and `cur` at chunk row `at`, weighed by `n_query` queries.
     Mix states(const float* query, int n_query, size_t at) const;
-    /// Puts the last pass's message through the controllers of streams [first, first + n) into `out`.
-    void control(const Layer& w, int first, int n, const float* const* cur, float* const* out, int rows, size_t at);
-    bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, std::string& err);
-    bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::string& err);
+    /// The last pass's messages for streams [first, first + n), into msg_ of the same numbers.
+    Mix messages(const Layer& w, int first, int n, size_t at) const;
+    /// Puts messages through the controllers of streams [first, first + n): cur into ctl_, normed by `norm` into `out`.
+    void control(const Layer& w, int first, int n, const float* const* cur, const float* const* norm, float* const* out, int rows, float* copy = nullptr);
+    /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
+    bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err);
+    bool moe(const Layer& w, const Visit& v, int rows, bool prompt, const Conv& tail, std::string& err);
     float* fresh();
     void release(const float* p);
 
     Setup s_;
     Geometry g_;
-    bool counting_ = false;              ///< take() counts and gives nothing (need)
-    uint64_t counted_ = 0;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
@@ -108,7 +109,7 @@ private:
     Matrix head_;
     const float *embed_norm_ = nullptr, *output_norm_ = nullptr, *output_mix_ = nullptr;
     Dense dense_;
-    std::unique_ptr<GatedExperts> expert_model_;
+    std::unique_ptr<RowExperts> expert_model_;
     RoutedExperts experts_;
 
     // the conversation
@@ -122,10 +123,12 @@ private:
     std::vector<const float*> blocks_, bank_;   ///< the residual streams a visit mixes; the last pass's, its output at the end
     float* cur_ = nullptr;
     float *ffn_in_ = nullptr, *logit_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr, *ffn_out_ = nullptr;
-    int32_t* ids_ = nullptr;
     // a piece's rows
     float *in_[4] = {}, *msg_[4] = {}, *ctl_[4] = {}, *control_work_ = nullptr;
-    float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *gate_ = nullptr, *rel_ = nullptr, *sink_ = nullptr, *k_taps_ = nullptr, *v_taps_ = nullptr;
+    struct Projected {
+        float *q = nullptr, *gate = nullptr, *rel = nullptr, *sink = nullptr, *k = nullptr, *k_taps = nullptr, *v = nullptr, *v_taps = nullptr;
+    };
+    Projected of_rows_, of_row_;         ///< of a piece; of a single row, one after the other as the matrices lie
     float *heads_ = nullptr, *mixed_ = nullptr, *attend_work_ = nullptr;
     float* logits_ = nullptr;
     // host memory the card reads or writes

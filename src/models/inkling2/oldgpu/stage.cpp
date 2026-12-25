@@ -5,7 +5,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
-#include "oldgpu/rows.hpp"
+#include "oldgpu/routing.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -40,7 +40,6 @@ Stage::~Stage() {
 
 template <class T>
 bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
-    if (counting_) return counted_ += count * sizeof(T) + backend::WeightMemory::kAlign, true;
     void* v = nullptr;
     if (!good(backend::WeightMemory::instance().alloc(&v, count * sizeof(T)), what, err)) return false;
     owned_.push_back(v);
@@ -50,7 +49,6 @@ bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
 
 template <class T>
 bool Stage::take_host(T*& p, size_t count, std::string& err) {
-    if (counting_) return true;
     void* v = nullptr;
     if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable), "page-locked memory", err)) return false;
     owned_host_.push_back(v);
@@ -59,22 +57,24 @@ bool Stage::take_host(T*& p, size_t count, std::string& err) {
 }
 
 /// FP32 values, stored so or in BF16.
-bool Stage::f32(const std::string& name, int64_t n, const float*& out, std::string& err) {
+bool Stage::f32(const std::string& name, int64_t n, const float*& out, std::string& err, int64_t columns) {
     const TensorRef* t = s_.pack->find(name);
     const uint64_t size = t != nullptr && t->type == basalt::oldgpu::kBf16 ? 2 : 4;
     if (t == nullptr || (t->type != kF32 && t->type != basalt::oldgpu::kBf16) || t->bytes != static_cast<uint64_t>(n) * size)
         return err = t == nullptr ? "the pack lacks " + name : name + " is not FP32 or BF16 of " + std::to_string(n) + " values", false;
     float* d = nullptr;
     if (!take(d, static_cast<size_t>(n), name.c_str(), err)) return false;
-    if (counting_) return true;
     const uint8_t* from = s_.file + t->offset;
-    std::vector<float> wide;
-    if (size == 2) {
-        for (int64_t i = 0; i < n; ++i) wide.push_back(bf16_to_fp32(read_u16(from + 2 * i)));
-        from = reinterpret_cast<const uint8_t*>(wide.data());
+    const int64_t rows = n / columns;
+    std::vector<float> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const uint8_t* at = from + static_cast<uint64_t>(i) * size;
+        float& to = v[static_cast<size_t>(i % rows * columns + i / rows)];
+        if (size == 2) to = bf16_to_fp32(read_u16(at));
+        else std::memcpy(&to, at, 4);
     }
     out = d;
-    return good(cudaMemcpy(d, from, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
+    return good(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice), name.c_str(), err);
 }
 
 bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err) {
@@ -84,11 +84,48 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
     out.type = t->type, out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
     uint8_t* d = nullptr;
     if (!take(d, bytes, name.c_str(), err)) return false;
-    if (counting_) return true;
     if (!good(cudaMemcpy(d, s_.file + t->offset, bytes, cudaMemcpyHostToDevice), name.c_str(), err)) return false;
     out.w = d;
     if (basalt::oldgpu::find_top(s_.file + t->offset, out)) return true;
     return err = name + ": its scales span more than the FP16 products hold", false;
+}
+
+bool Stage::projections(const std::string& b, Layer& w, std::string& err) {
+    const int64_t E = g_.n_embd, heads = g_.n_head, kv = static_cast<int64_t>(g_.n_head_kv) * g_.head_dim, qd = heads * g_.head_dim, taps = kTaps * g_.n_head_kv;
+    struct Part {
+        const char* name;
+        int64_t n_out;
+        Matrix* m;
+        Matrix* group;
+    };
+    std::vector<Part> parts = {{"attn_q", qd, &w.q, &w.of_q}, {"attn_gate", qd, &w.gate, &w.of_q}, {"attn_rel", heads * g_.rel, &w.rel, &w.of_q}, {"attn_sink", heads, &w.sink, &w.of_q}, {"attn_k", kv, &w.k, &w.of_k}};
+    if (w.full) parts.push_back({"attn_k_conv_proj", taps, &w.k_taps, &w.of_k});
+    parts.push_back({"attn_v", kv, &w.v, &w.of_v});
+    if (w.full) parts.push_back({"attn_v_conv_proj", taps, &w.v_taps, &w.of_v});
+    const TensorRef* first = s_.pack->find(b + "attn_q.weight");
+    uint64_t bytes = 0;
+    for (const Part& p : parts) {
+        const std::string name = b + p.name + ".weight";
+        const TensorRef* t = s_.pack->find(name);
+        const uint64_t size = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, p.n_out, E) : 0;
+        if (size == 0 || t->bytes != size || t->type != first->type) return err = t == nullptr ? "the pack lacks " + name : name + " has another shape or type than expected", false;
+        bytes += size;
+    }
+    uint8_t* d = nullptr;
+    if (!take(d, bytes, (b + "attn").c_str(), err)) return false;
+    for (const Part& p : parts) {
+        const TensorRef* t = s_.pack->find(b + p.name + ".weight");
+        Matrix& m = *p.m;
+        m.type = t->type, m.n_out = static_cast<int>(p.n_out), m.n_in = static_cast<int>(E), m.w = d;
+        if (!good(cudaMemcpy(d, s_.file + t->offset, t->bytes, cudaMemcpyHostToDevice), t->name.c_str(), err)) return false;
+        if (!basalt::oldgpu::find_top(s_.file + t->offset, m)) return err = t->name + ": its scales span more than the FP16 products hold", false;
+        for (Matrix* g : {p.group, &w.all}) {
+            if (g->n_out == 0) *g = m;
+            else g->n_out += m.n_out;
+        }
+        d += t->bytes;
+    }
+    return true;
 }
 
 bool Stage::load(std::string& err) {
@@ -99,19 +136,16 @@ bool Stage::load(std::string& err) {
         w.full = !g_.swa[static_cast<size_t>(i)], w.boundary = g_.boundary(i);
         if (w.full) {
             if (!f32(b + "attn_q_inp_norm.weight", E, w.norm[0], err) || !f32(b + "attn_k_inp_norm.weight", E, w.norm[1], err) ||
-                !f32(b + "attn_v_inp_norm.weight", E, w.norm[2], err) || !matrix(b + "attn_k_conv_proj.weight", kTaps * g_.n_head_kv, E, w.k_taps, err) ||
-                !matrix(b + "attn_v_conv_proj.weight", kTaps * g_.n_head_kv, E, w.v_taps, err))
+                !f32(b + "attn_v_inp_norm.weight", E, w.norm[2], err))
                 return false;
         } else {
             if (!f32(b + "attn_norm.weight", E, w.norm[0], err)) return false;
             w.norm[1] = w.norm[2] = w.norm[0];
         }
         if (i > 0 && !f32(b + "attn_res_query.weight", (w.full ? 3 : 1) * E, w.mix, err)) return false;
-        if (!matrix(b + "attn_q.weight", qd, E, w.q, err) || !matrix(b + "attn_k.weight", kv, E, w.k, err) || !matrix(b + "attn_v.weight", kv, E, w.v, err) ||
-            !matrix(b + "attn_gate.weight", qd, E, w.gate, err) || !matrix(b + "attn_rel.weight", heads * g_.rel, E, w.rel, err) ||
-            !matrix(b + "attn_sink.weight", heads, E, w.sink, err) || !matrix(b + "attn_output.weight", E, qd, w.out, err) ||
+        if (!projections(b, w, err) || !matrix(b + "attn_output.weight", E, qd, w.out, err) ||
             !f32(b + "attn_q_clip.weight", qd, w.q_clip, err) || !f32(b + "attn_rel_clip.weight", heads * g_.rel, w.rel_clip, err) ||
-            !f32(b + "attn_rel_bias.weight", static_cast<int64_t>(g_.rel) * g_.extent, w.rel_table, err) ||
+            !f32(b + "attn_rel_bias.weight", static_cast<int64_t>(g_.rel) * g_.extent, w.rel_table, err, g_.rel) ||
             !f32(b + "attn_k_conv.weight", kv * kTaps, w.k_conv, err) || !f32(b + "attn_v_conv.weight", kv * kTaps, w.v_conv, err) ||
             !f32(b + "attn_post_conv.weight", E * kTaps, w.out_conv, err) || !f32(b + "ffn_post_conv.weight", E * kTaps, w.ffn_conv, err) ||
             !f32(b + "ffn_res_query.weight", E, w.ffn_mix, err) || !f32(b + "ffn_norm.weight", E, w.ffn_norm, err) ||
@@ -145,42 +179,53 @@ bool Stage::buffers(std::string& err) {
     uint16_t* cells = nullptr;
     if (!take(state_, state_bytes_, "the conversation's state", err) || !take(cells, full * static_cast<size_t>(s_.context) * kv * 2, "the KV cache", err)) return false;
     kv_bytes_ = window * ring * kv * 4 + full * static_cast<uint64_t>(s_.context) * kv * 4;
-    if (!counting_) {
-        slots_.resize(g_.visits.size());
-        auto* c = reinterpret_cast<float*>(state_);
-        auto* w = reinterpret_cast<uint16_t*>(c + g_.visits.size() * conv);
-        for (const Visit& v : g_.visits) {
-            Slot& s = slots_[static_cast<size_t>(v.slot)];
-            s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
-            c += conv;
-            const bool swa = g_.swa[static_cast<size_t>(v.layer)];
-            uint16_t*& from = swa ? w : cells;
-            const size_t n = (swa ? ring : static_cast<size_t>(s_.context)) * kv;
-            s.k = from, s.v = from + n, from += 2 * n;
-            s.ring = swa ? static_cast<int>(ring) : 0;
-        }
+    slots_.resize(g_.visits.size());
+    auto* c = reinterpret_cast<float*>(state_);
+    auto* w = reinterpret_cast<uint16_t*>(c + g_.visits.size() * conv);
+    for (const Visit& v : g_.visits) {
+        Slot& s = slots_[static_cast<size_t>(v.slot)];
+        s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
+        c += conv;
+        const bool swa = g_.swa[static_cast<size_t>(v.layer)];
+        uint16_t*& from = swa ? w : cells;
+        const size_t n = (swa ? ring : static_cast<size_t>(s_.context)) * kv;
+        s.k = from, s.v = from + n, from += 2 * n;
+        s.ring = swa ? static_cast<int>(ring) : 0;
     }
     const char* what = "the chunk's buffers";
+    const size_t H = s_.helper >= 0 ? R : std::min(R, static_cast<size_t>(kFewRows));   // rows with experts off the card
     for (float*& r : rows_)
         if (!take(r, R * E, what, err)) return false;
     for (int i = 0; i < 4; ++i)
         if (!take(in_[i], P * E, what, err) || !take(msg_[i], P * E, what, err) || !take(ctl_[i], P * E, what, err)) return false;
+    const size_t heads = static_cast<size_t>(g_.n_head), taps = kTaps * static_cast<size_t>(g_.n_head_kv);
+    Projected &p = of_rows_, &o = of_row_;
+    if (!take(p.q, P * qd, what, err) || !take(p.gate, P * qd, what, err) || !take(p.rel, P * heads * g_.rel, what, err) || !take(p.sink, P * heads, what, err) || !take(p.k, P * kv, what, err) ||
+        !take(p.v, P * kv, what, err) || !take(p.k_taps, P * taps, what, err) || !take(p.v_taps, P * taps, what, err) || !take(o.q, 2 * (qd + kv + taps) + heads * (g_.rel + 1), what, err))
+        return false;
+    o.gate = o.q + qd, o.rel = o.gate + qd, o.sink = o.rel + heads * g_.rel, o.k = o.sink + heads, o.k_taps = o.k + kv;
     const int widest = static_cast<int>(std::max(E, qd));
-    counted_ += counting_ ? Dense::bytes(s_.chunk, widest, true) : 0;
     return take(ffn_in_, R * E, what, err) && take(ffn_out_, R * E, what, err) && take(logit_, R * g_.n_expert, what, err) && take(weights_, R * k, what, err) &&
-           take(ids_, R * k, what, err) && take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
-           take(q_, P * qd, what, err) && take(k_, P * kv, what, err) && take(v_, P * kv, what, err) && take(gate_, P * qd, what, err) &&
-           take(rel_, P * g_.n_head * g_.rel, what, err) && take(sink_, P * g_.n_head, what, err) && take(k_taps_, P * kTaps * g_.n_head_kv, what, err) &&
-           take(v_taps_, P * kTaps * g_.n_head_kv, what, err) && take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
+           take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
+           take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
            take(attend_work_, attend_work_floats(kAttendRows, g_.n_head), what, err) && take(logits_, static_cast<size_t>(g_.n_vocab), what, err) &&
-           (counting_ || dense_.open(s_.chunk, widest, true, err)) && take_host(emb_h_, R * E, err) && take_host(x_h_, R * E, err) &&
-           take_host(pairs_h_, R * k * E, err) && take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) && take_host(ids_h_, R * k, err) &&
+           dense_.open(s_.chunk, widest, true, err) && take_host(emb_h_, R * E, err) && take_host(x_h_, H * E, err) &&
+           take_host(pairs_h_, H * k * E, err) && take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) && take_host(ids_h_, R * k, err) &&
            take_host(off_h_, R * k, err);
 }
 
-RoutedExperts::Setup Stage::experts_setup() {
-    expert_model_ = std::make_unique<GatedExperts>(*s_.pack);
-    RoutedExperts::Setup e;
+bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
+    basalt::oldgpu::ExpertShape shape;
+    shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
+    for (int i = 0; i < g_.n_layers; ++i) {
+        const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
+        const uint64_t up = basalt::oldgpu::row_format(p.gu_type) ? prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd) : 0;
+        const uint64_t down = basalt::oldgpu::row_format(p.d_type) ? prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp) : 0;
+        if (up == 0 || down == 0 || p.blob_bytes != 2 * up + down)
+            return err = "layer " + std::to_string(i) + "'s experts have types " + std::to_string(p.gu_type) + " and " + std::to_string(p.d_type) + ", or another size than theirs", false;
+        shape.layers.push_back({p.gu_type, p.d_type, p.offset, p.blob_bytes, up, 2 * up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp)});
+    }
+    expert_model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{g_.gate_softcap, g_.up_softcap}, "inkling2");
     e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
@@ -192,16 +237,6 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.helper = s_.helper;
     e.stream = stream_;
     e.ranked = s_.ranked;
-    return e;
-}
-
-bool Stage::need(const Setup& s, Need& n, std::string& err) {
-    Stage t;
-    t.counting_ = true;
-    t.s_ = s, t.g_ = s.pack->geo;
-    if (!t.load(err) || !t.buffers(err)) return false;
-    const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_ + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
     return true;
 }
 
@@ -215,7 +250,8 @@ bool Stage::open(const Setup& s, std::string& err) {
     for (Layer& w : layers_)
         for (Matrix* m : {&w.q, &w.k, &w.v, &w.gate, &w.rel, &w.sink, &w.out, &w.k_taps, &w.v_taps})
             if (m->w != nullptr) dense_.load(*m);
-    return experts_.open(experts_setup(), err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+    RoutedExperts::Setup e;
+    return experts_setup(e, err) && experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
 bool Stage::reset(std::string& err) {
@@ -252,7 +288,8 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
             for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
     }
     if (!good(cudaMemcpyAsync(ffn_in_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
-    norm_rows(ffn_in_, embed_norm_, rows, E, g_.rms_eps, cur_, stream_);
+    const Norm n{ffn_in_, embed_norm_, cur_};
+    norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
     return true;
 }
 
@@ -264,91 +301,116 @@ Mix Stage::states(const float* query, int n_query, size_t at) const {
     return m;
 }
 
-void Stage::control(const Layer& w, int first, int n, const float* const* cur, float* const* out, int rows, size_t at) {
+Mix Stage::messages(const Layer& w, int first, int n, size_t at) const {
     Mix m;
     for (const float* b : bank_) m.state[m.n_state++] = b + at;
     m.query = w.messages + static_cast<size_t>(first) * g_.n_embd, m.n_query = n;
-    for (int j = 0; j < n; ++j) m.out[j] = msg_[j];
-    mix_rows(m, rows, g_.n_embd, kDepthEps, stream_);
-    Control c[kStreams];
-    for (int j = 0; j < n; ++j) c[j] = {cur[j], msg_[j], w.down[first + j], w.gain[first + j], w.forget[first + j], out[j]};
-    control_rows(c, n, rows, g_.n_embd, g_.gate_rank, kDepthEps, control_work_, stream_);
+    for (int j = 0; j < n; ++j) m.out[j] = msg_[first + j];
+    return m;
 }
 
-bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, std::string& err) {
+void Stage::control(const Layer& w, int first, int n, const float* const* cur, const float* const* norm, float* const* out, int rows, float* copy) {
+    Control c[kStreams];
+    Norm to[kStreams];
+    for (int j = 0; j < n; ++j) {
+        const int s = first + j;
+        c[j] = {cur[j], msg_[s], w.down[s], w.gain[s], w.forget[s], ctl_[s]};
+        to[j] = {ctl_[s], norm[j], out[j], copy};
+    }
+    control_rows(c, n, rows, g_.n_embd, g_.gate_rank, kDepthEps, control_work_, stream_);
+    norm_rows(to, n, rows, g_.n_embd, g_.rms_eps, stream_);
+}
+
+bool Stage::project(const Layer& w, const Visit& v, int rows, bool cores, std::string& err) {
+    const bool apart = w.full || v.pass > 0;
+    const float *xq = in_[0], *xk = in_[apart ? 1 : 0], *xv = in_[apart ? 2 : 0];
+    if (rows == 1) {
+        Projected& o = of_row_;
+        o.v = o.k + (w.full ? w.of_k.n_out : w.k.n_out), o.v_taps = o.v + w.v.n_out;
+        if (!apart) return dense_.run(stream_, w.all, xq, o.q, 1, false, err);
+        return dense_.run(stream_, w.of_q, xq, o.q, 1, false, err) && dense_.run(stream_, w.of_k, xk, o.k, 1, false, err) && dense_.run(stream_, w.of_v, xv, o.v, 1, false, err);
+    }
+    const Projected& o = of_rows_;
+    return dense_.run(stream_, w.q, xq, o.q, rows, cores, err) && dense_.run(stream_, w.gate, xq, o.gate, rows, cores, err, true) &&
+           dense_.run(stream_, w.rel, xq, o.rel, rows, cores, err, true) && dense_.run(stream_, w.sink, xq, o.sink, rows, cores, err, true) &&
+           dense_.run(stream_, w.k, xk, o.k, rows, cores, err, !apart) && (!w.full || dense_.run(stream_, w.k_taps, xk, o.k_taps, rows, cores, err, true)) &&
+           dense_.run(stream_, w.v, xv, o.v, rows, cores, err, !apart) && (!w.full || dense_.run(stream_, w.v_taps, xv, o.v_taps, rows, cores, err, true));
+}
+
+bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err) {
     const int E = g_.n_embd, heads = g_.n_head, kv = g_.n_head_kv, qd = heads * g_.head_dim;
     const Slot& slot = slots_[static_cast<size_t>(v.slot)];
     // the inputs of Q, K and V: one row over depth for all three, or in a full layer one each
     const float* x[3] = {cur_ + at, cur_ + at, cur_ + at};
     if (w.mix != nullptr) {
-        Mix m = states(w.mix, w.full ? 3 : 1, at);
-        for (int j = 0; j < m.n_query; ++j) m.out[j] = in_[j];
-        mix_rows(m, rows, E, kDepthEps, stream_);
+        Mix m[2] = {states(w.mix, w.full ? 3 : 1, at)};
+        for (int j = 0; j < m[0].n_query; ++j) {
+            m[0].out[j] = in_[j];
+            if (v.pass == 0) m[0].norm[j] = w.norm[j];
+        }
+        if (v.pass > 0) m[1] = messages(w, kQ, tail != nullptr ? kStreams : 3, at);
+        mix_rows(m, v.pass > 0 ? 2 : 1, rows, E, kDepthEps, g_.rms_eps, stream_);
         for (int j = 0; j < 3; ++j) x[j] = in_[w.full ? j : 0];
+        if (v.pass > 0) control(w, kQ, 3, x, w.norm, in_, rows);
+    } else {
+        const Norm n{x[0], w.norm[0], in_[0]};
+        norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
     }
-    if (v.pass > 0) {
-        control(w, kQ, 3, x, ctl_, rows, at);
-        for (int j = 0; j < 3; ++j) x[j] = ctl_[j];
-    }
-    const bool apart = w.full || v.pass > 0;
-    for (int j = 0; j < (apart ? 3 : 1); ++j) norm_rows(x[j], w.norm[j], rows, E, g_.rms_eps, in_[j], stream_);
-    const float *xq = in_[0], *xk = in_[apart ? 1 : 0], *xv = in_[apart ? 2 : 0];
-    if (!dense_.run(stream_, w.q, xq, q_, rows, cores, err) || !dense_.run(stream_, w.gate, xq, gate_, rows, cores, err, true) ||
-        !dense_.run(stream_, w.rel, xq, rel_, rows, cores, err, true) || !dense_.run(stream_, w.sink, xq, sink_, rows, cores, err, true) ||
-        !dense_.run(stream_, w.k, xk, k_, rows, cores, err, !apart) || (w.full && !dense_.run(stream_, w.k_taps, xk, k_taps_, rows, cores, err, true)) ||
-        !dense_.run(stream_, w.v, xv, v_, rows, cores, err, !apart) || (w.full && !dense_.run(stream_, w.v_taps, xv, v_taps_, rows, cores, err, true)))
-        return false;
+    if (!project(w, v, rows, cores, err)) return false;
+    const Projected& p = rows == 1 ? of_row_ : of_rows_;
     const float alpha = w.full ? g_.log_alpha : 0.0f, floor = w.full ? g_.log_floor : 0.0f;
-    clip_rows(q_, {w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, pos0, rows, q_, stream_);
-    clip_rows(rel_, {w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}, pos0, rows, rel_, stream_);
+    const Clip clips[2] = {{p.q, w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, {p.rel, w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}};
     Attend a;
     a.k = slot.k, a.v = slot.v, a.n_head = heads, a.kv_heads = kv, a.window = w.full ? 0 : g_.window, a.ring = slot.ring;
     KvStore s;
-    s.k = k_, s.v = v_, s.k_conv = w.k_conv, s.v_conv = w.v_conv, s.k_state = slot.k_conv, s.v_state = slot.v_conv;
-    if (w.full) s.k_taps = k_taps_, s.v_taps = v_taps_;
+    s.k = p.k, s.v = p.v, s.k_conv = w.k_conv, s.v_conv = w.v_conv, s.k_state = slot.k_conv, s.v_state = slot.v_conv;
+    if (w.full) s.k_taps = p.k_taps, s.v_taps = p.v_taps;
     s.limit = g_.qk_clip, s.eps = g_.rms_eps;
-    store_kv(s, a, pos0, rows, stream_);
-    const RelBias rel{rel_, w.rel_table, g_.rel, g_.extent};
+    store_kv(s, a, clips, pos0, rows, stream_);
+    const RelBias rel{p.rel, w.rel_table, g_.rel, g_.extent};
     for (int r = 0, n = 0; r < rows; r += n) {
         n = cores ? rows : std::min(kAttendRows, rows - r);
         const size_t h = static_cast<size_t>(r) * qd;
-        attend(a, q_ + h, {rel_ + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, sink_ + static_cast<size_t>(r) * heads, gate_ + h, pos0 + r, n,
+        attend(a, p.q + h, {p.rel + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, p.sink + static_cast<size_t>(r) * heads, p.gate + h, pos0 + r, n,
                heads_ + h, attend_work_, cores, stream_);
     }
     if (!dense_.run(stream_, w.out, heads_, mixed_, rows, cores, err)) return false;
-    conv_rows(mixed_, w.out_conv, slot.out_conv, rows, E, w.boundary, to + at, stream_);
+    const Conv c{mixed_, w.out_conv, slot.out_conv, w.boundary, to + at};
+    if (tail != nullptr) *tail = c;
+    else conv_rows(c, rows, E, stream_);
     return true;
 }
 
-bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::string& err) {
-    const size_t E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used), n = static_cast<size_t>(rows);
+bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Conv& tail, std::string& err) {
+    const size_t E = static_cast<size_t>(g_.n_embd);
+    const bool off_card = s_.helper >= 0 || rows <= kFewRows;   // a longer chunk's experts all run on the card
     for (int r = 0; r < rows; r += kPiece) {
         const int m = std::min(kPiece, rows - r);
         const size_t at = static_cast<size_t>(r) * E;
-        Mix d = states(w.ffn_mix, 1, at);
-        d.out[0] = in_[3];
-        mix_rows(d, m, g_.n_embd, kDepthEps, stream_);
-        const float* x = in_[3];
-        if (v.pass > 0) control(w, kFfn, 1, &x, &ctl_[3], m, at), x = ctl_[3];
-        norm_rows(x, w.ffn_norm, m, g_.n_embd, g_.rms_eps, ffn_in_ + at, stream_);
+        float *const to = ffn_in_ + at, *const copy = off_card ? x_h_ + at : nullptr;
+        Mix d[2] = {states(w.ffn_mix, 1, at)};
+        d[0].conv = tail;
+        d[0].out[0] = to;
+        if (v.pass == 0) d[0].norm[0] = w.ffn_norm, d[0].copy = copy;
+        const bool ask = v.pass > 0 && tail.x == nullptr;   // the attention left no message
+        if (ask) d[1] = messages(w, kFfn, 1, at);
+        mix_rows(d, ask ? 2 : 1, m, g_.n_embd, kDepthEps, g_.rms_eps, stream_);
+        if (v.pass > 0) control(w, kFfn, 1, &to, &w.ffn_norm, &to, m, copy);
     }
     f32_rows(w.router, ffn_in_, logit_, g_.n_embd, g_.n_expert, rows, stream_);
-    basalt::oldgpu::route(logit_, w.router_bias, rows, g_.n_expert, g_.n_used, g_.expert_scale, ids_, weights_, stream_);
+    basalt::oldgpu::route(logit_, w.router_bias, rows, g_.n_expert, g_.n_used, g_.expert_scale, ids_h_, weights_, stream_);
     cudaError_t e;
-    if (!good(cudaMemcpyAsync(ids_h_, ids_, n * k * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) ||
-        !good(cudaMemcpyAsync(x_h_, ffn_in_, n * E * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) ||
-        !good(cudaEventRecord(routed_ev_, stream_), "the routes", err))
-        return false;
+    // this waits for the last visit's sum, which read the host memory the experts write next
+    if (!good(cudaEventRecord(routed_ev_, stream_), "the routes", err)) return false;
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
     c.layer = v.layer, c.rows = rows, c.prompt = prompt;
     c.ids = ids_h_, c.x = ffn_in_, c.host_x = x_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
-    combine_rows(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
-    conv_rows(ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, rows, g_.n_embd, false, cur_, stream_);
-    // the CPU's results and the flags are read by the sum just queued, and the next visit writes them again
-    return good(cudaStreamSynchronize(stream_), "the experts' sum", err);
+    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
+    conv_rows({ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur_}, rows, g_.n_embd, stream_);
+    return true;
 }
 
 bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, std::string& err) try {
@@ -381,10 +443,11 @@ bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, 
         }
         if (prompt && !experts_.read_ahead(v.layer, rows, err)) return false;
         float* to = w.boundary ? fresh() : cur_;
+        Conv tail;
         for (int r = 0; r < rows; r += kPiece)
-            if (!attention(w, v, to, std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, cores, err)) return false;
+            if (!attention(w, v, to, std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, cores, rows <= kPiece ? &tail : nullptr, err)) return false;
         if (w.boundary) blocks_.push_back(std::exchange(cur_, to));
-        if (!moe(w, v, rows, prompt, cores, err)) return false;
+        if (!moe(w, v, rows, prompt, tail, err)) return false;
     }
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
@@ -396,10 +459,9 @@ bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, 
 bool Stage::logits(int row, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
     Mix m = states(output_mix_, 1, static_cast<size_t>(row) * g_.n_embd);
-    m.out[0] = in_[0];
-    mix_rows(m, 1, g_.n_embd, kDepthEps, stream_);
-    norm_rows(in_[0], output_norm_, 1, g_.n_embd, g_.rms_eps, in_[1], stream_);
-    if (!dense_.run(stream_, head_, in_[1], logits_, 1, false, err)) return false;
+    m.out[0] = in_[0], m.norm[0] = output_norm_;
+    mix_rows(&m, 1, 1, g_.n_embd, kDepthEps, g_.rms_eps, stream_);
+    if (!dense_.run(stream_, head_, in_[0], logits_, 1, false, err)) return false;
     if (g_.logit_softcap > 0.0f) softcap(logits_, g_.logit_softcap, g_.n_vocab, stream_);
     if (!good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(g_.n_vocab) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err))

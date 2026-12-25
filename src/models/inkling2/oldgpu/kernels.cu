@@ -5,6 +5,7 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -47,10 +48,17 @@ __global__ void softcap_kernel(float* x, float cap, int64_t n) {
 // ---- norms and clips -------------------------------------------------------------------------------------------------
 
 constexpr int NORM_THREADS = 256;
-__global__ void __launch_bounds__(NORM_THREADS) norm_kernel(const float* x, const float* __restrict__ w, float* y, int n, float eps) {
+struct NormArgs {
+    Norm c[4];
+    int n;
+    float eps;
+};
+__global__ void __launch_bounds__(NORM_THREADS) norm_kernel(NormArgs a) {
     __shared__ float part[NORM_THREADS / WARP];
-    const float* xr = x + (size_t) blockIdx.x * n;
-    float* yr = y + (size_t) blockIdx.x * n;
+    const Norm& c = a.c[blockIdx.y];
+    const int n = a.n;
+    const float* xr = c.x + (size_t) blockIdx.x * n;
+    float* yr = c.y + (size_t) blockIdx.x * n;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < n; i += NORM_THREADS) ss += xr[i] * xr[i];
     ss = warp_sum(ss);
@@ -59,17 +67,20 @@ __global__ void __launch_bounds__(NORM_THREADS) norm_kernel(const float* x, cons
     ss = 0.0f;
 #pragma unroll
     for (int k = 0; k < NORM_THREADS / WARP; ++k) ss += part[k];
-    const float s = 1.0f / sqrtf(ss / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += NORM_THREADS) yr[i] = xr[i] * s * w[i];
+    const float s = 1.0f / sqrtf(ss / (float) n + a.eps);
+    float* const copy = c.copy ? c.copy + (size_t) blockIdx.x * n : nullptr;
+    for (int i = threadIdx.x; i < n; i += NORM_THREADS) {
+        const float y = xr[i] * s * c.w[i];
+        yr[i] = y;
+        if (copy) copy[i] = y;
+    }
 }
 
-// a warp a head of a row
-__global__ void clip_kernel(const float* x, Clip c, long long pos, int groups, float* y) {
-    const int gi = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP, lane = threadIdx.x % WARP;
-    if (gi >= groups) return;
-    const float* xr = x + (size_t) gi * c.dim;
-    float* yr = y + (size_t) gi * c.dim;
-    const float* sr = c.scale + (size_t) (gi % c.heads) * c.dim;
+// a warp a head
+__device__ __forceinline__ void clip_head(const Clip& c, long long pos, int row, int head) {
+    const int lane = threadIdx.x % WARP;
+    float* xr = c.x + ((size_t) row * c.heads + head) * c.dim;
+    const float* sr = c.scale + (size_t) head * c.dim;
     float v[4], ss = 0.0f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -79,11 +90,11 @@ __global__ void clip_kernel(const float* x, Clip c, long long pos, int groups, f
     }
     const float norm = sqrtf(warp_sum(ss)) + 1e-6f, f = fminf(c.limit / norm, 1.0f);
     float tau = 1.0f;
-    if (c.floor > 0.0f) tau = logf(fmaxf(((float) (pos + gi / c.heads) + 1.0f) * (1.0f / c.floor), 1.0f)) * c.alpha + 1.0f;
+    if (c.floor > 0.0f) tau = logf(fmaxf(((float) (pos + row) + 1.0f) * (1.0f / c.floor), 1.0f)) * c.alpha + 1.0f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int i = lane + k * WARP;
-        if (i < c.dim) yr[i] = v[k] * f * tau;
+        if (i < c.dim) xr[i] = v[k] * f * tau;
     }
 }
 
@@ -137,11 +148,20 @@ struct KvArgs {
     uint16_t* scales[2];
     long long pos;
     int kv_heads, ring, rows;
+    Clip clip[2];
 };
-// A block a key/value head of a row (z), of the keys (y 0) or of the values (y 1); a thread a value.
+constexpr int CLIP_HEADS = kHeadDim / WARP;   // of a block
+// A block a key/value head of a row (y), first the keys', then the values', a thread a value; behind them the clips'.
 __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
     __shared__ float part[kHeadDim / WARP];
-    const int g = blockIdx.x, which = blockIdx.y, row = blockIdx.z, d = threadIdx.x, lane = d % WARP;
+    const int g = blockIdx.x % a.kv_heads, which = blockIdx.x / a.kv_heads, row = blockIdx.y, d = threadIdx.x, lane = d % WARP;
+    if (which > 1) {
+        int head = (blockIdx.x - 2 * a.kv_heads) * CLIP_HEADS + d / WARP, k = 0;
+        const int first = (a.clip[0].heads + CLIP_HEADS - 1) / CLIP_HEADS * CLIP_HEADS;
+        if (head >= first) head -= first, k = 1;
+        if (head < a.clip[k].heads) clip_head(a.clip[k], a.pos, row, head);
+        return;
+    }
     const int n = a.kv_heads * kHeadDim, c = g * kHeadDim + d;
     const float* x = which ? a.s.v : a.s.k;
     const float* taps = which ? a.s.v_taps : a.s.k_taps;
@@ -169,13 +189,38 @@ __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
 // ---- the depth mix ---------------------------------------------------------------------------------------------------
 
 constexpr int MIX_THREADS = 768;   // a thread holds four values of every state
-// A block a row: every state's sum of squares and its products with the queries at once, the softmaxes, the outputs.
+struct MixArgs {
+    Mix m[2];
+    int rows, n;
+    float eps, norm_eps;
+};
+// The convolution's outputs of a thread's four channels at `row`, stored too.
+__device__ __forceinline__ float4 conv_four(const Conv& c, int rows, int n, int row, int i4) {
+    const float scale = 1.0f / sqrtf(5.0f);
+    float y[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int ch = i4 + k;
+        float* st = c.state + (size_t) ch * 3;
+        const float s0 = past(c.x, st, row - 3, n, ch), s1 = past(c.x, st, row - 2, n, ch), s2 = past(c.x, st, row - 1, n, ch), v = c.x[(size_t) row * n + ch];
+        float* o = c.out + (size_t) row * n + ch;
+        y[k] = conv_one(s0, s1, s2, v, c.w + 4 * (size_t) ch, nullptr, scale);
+        if (!c.fresh) y[k] = __fadd_rn(*o, y[k]);
+        *o = y[k];
+        if (rows == 1) st[0] = s1, st[1] = s2, st[2] = v;
+    }
+    return make_float4(y[0], y[1], y[2], y[3]);
+}
+// A block a row (x) of a mix (y): every state's sum of squares and its products with the queries at once, the softmaxes, the
+// outputs, their norms. NS: the most states of a mix.
 template <int NS>
-__global__ void __launch_bounds__(MIX_THREADS) mix_kernel(Mix m, int n, float eps) {
+__global__ void __launch_bounds__(MIX_THREADS) mix_kernel(MixArgs a) {
     constexpr int SUMS = NS * 5;
     __shared__ float part[MIX_THREADS / WARP][SUMS], tot[SUMS], wts[4][NS];
+    const Mix& m = a.m[blockIdx.y];
+    const int n = a.n;
     const size_t at = (size_t) blockIdx.x * n;
-    const int i = threadIdx.x, lane = i % WARP, nq = m.n_query;
+    const int i = threadIdx.x, lane = i % WARP, nq = m.n_query, ns = m.n_state;
     const bool own = 4 * i < n;
     float4 xs[NS];
     float acc[SUMS];
@@ -187,7 +232,8 @@ __global__ void __launch_bounds__(MIX_THREADS) mix_kernel(Mix m, int n, float ep
         for (int q = 0; q < 4; ++q) qv[q] = q < nq ? ld4(m.query + (size_t) q * n, 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
         for (int k = 0; k < NS; ++k) {
-            xs[k] = ld4(m.state[k] + at, 4 * i);
+            if (k >= ns) break;
+            xs[k] = m.conv.x && k == ns - 1 ? conv_four(m.conv, a.rows, n, blockIdx.x, 4 * i) : ld4(m.state[k] + at, 4 * i);
             acc[k * 5] = dot4(xs[k], xs[k]);
 #pragma unroll
             for (int q = 0; q < 4; ++q) acc[k * 5 + 1 + q] = dot4(xs[k], qv[q]);
@@ -209,25 +255,55 @@ __global__ void __launch_bounds__(MIX_THREADS) mix_kernel(Mix m, int n, float ep
         float sc[NS], inv[NS], mx = -INFINITY, sum = 0.0f;
 #pragma unroll
         for (int k = 0; k < NS; ++k) {
-            inv[k] = 1.0f / sqrtf(tot[k * 5] / (float) n + eps);
+            if (k >= ns) break;
+            inv[k] = 1.0f / sqrtf(tot[k * 5] / (float) n + a.eps);
             sc[k] = tot[k * 5 + 1 + i] * inv[k] / sqrtf((float) n);
             mx = fmaxf(mx, sc[k]);
         }
 #pragma unroll
-        for (int k = 0; k < NS; ++k) sum += (sc[k] = expf(sc[k] - mx));
-#pragma unroll
-        for (int k = 0; k < NS; ++k) wts[i][k] = sc[k] / sum * inv[k];
-    }
-    __syncthreads();
-    if (!own) return;
-    for (int q = 0; q < nq; ++q) {
-        float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int k = 0; k < NS; ++k) {
+            if (k >= ns) break;
+            sum += (sc[k] = expf(sc[k] - mx));
+        }
 #pragma unroll
         for (int k = 0; k < NS; ++k) {
-            const float w = wts[q][k];
-            y.x += w * xs[k].x, y.y += w * xs[k].y, y.z += w * xs[k].z, y.w += w * xs[k].w;
+            if (k >= ns) break;
+            wts[i][k] = sc[k] / sum * inv[k];
         }
-        *reinterpret_cast<float4*>(m.out[q] + at + 4 * i) = y;
+    }
+    __syncthreads();
+    float4 y[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        y[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q >= nq || !own) continue;
+#pragma unroll
+        for (int k = 0; k < NS; ++k) {
+            if (k >= ns) break;
+            const float w = wts[q][k];
+            y[q].x += w * xs[k].x, y[q].y += w * xs[k].y, y[q].z += w * xs[k].z, y[q].w += w * xs[k].w;
+        }
+    }
+    if (m.norm[0]) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float v = warp_sum(dot4(y[q], y[q]));
+            if (lane == 0) part[i / WARP][q] = v;
+        }
+        __syncthreads();
+    }
+    if (!own) return;
+    for (int q = 0; q < nq; ++q) {
+        float4 o = y[q];
+        if (m.norm[q]) {
+            float ss = 0.0f;
+            for (int w = 0; w < (int) blockDim.x / WARP; ++w) ss += part[w][q];
+            const float s = 1.0f / sqrtf(ss / (float) n + a.norm_eps);
+            const float4 w = ld4(m.norm[q], 4 * i);
+            o = make_float4(o.x * s * w.x, o.y * s * w.y, o.z * s * w.z, o.w * s * w.w);
+        }
+        *reinterpret_cast<float4*>(m.out[q] + at + 4 * i) = o;
+        if (q == 0 && m.copy) *reinterpret_cast<float4*>(m.copy + at + 4 * i) = o;
     }
 }
 
@@ -334,42 +410,53 @@ void softcap(float* x, float cap, int64_t n, cudaStream_t st) {
     softcap_kernel<<<blocks(n, 256), 256, 0, st>>>(x, cap, n);
     check("softcap");
 }
-void norm_rows(const float* x, const float* w, int rows, int n, float eps, float* y, cudaStream_t st) {
-    norm_kernel<<<rows, NORM_THREADS, 0, st>>>(x, w, y, n, eps);
+void norm_rows(const Norm* c, int count, int rows, int n, float eps, cudaStream_t st) {
+    if (count < 1 || count > 4) throw std::runtime_error("inkling2 norm: one to four at once");
+    NormArgs a{};
+    for (int k = 0; k < count; ++k) a.c[k] = c[k];
+    a.n = n, a.eps = eps;
+    norm_kernel<<<dim3(rows, count), NORM_THREADS, 0, st>>>(a);
     check("norm");
 }
-void clip_rows(const float* x, const Clip& c, int64_t pos, int rows, float* y, cudaStream_t st) {
-    if (c.dim > 4 * WARP || c.scale == nullptr) throw std::runtime_error("inkling2 clip: not the model's shape");
-    clip_kernel<<<blocks(static_cast<int64_t>(rows) * c.heads, 8), 8 * WARP, 0, st>>>(x, c, pos, rows * c.heads, y);
-    check("clip");
-}
-void store_kv(const KvStore& s, const Attend& to, int64_t pos, int rows, cudaStream_t st) {
+void store_kv(const KvStore& s, const Attend& to, const Clip (&clips)[2], int64_t pos, int rows, cudaStream_t st) {
     KvArgs a{};
     a.s = s, a.pos = pos, a.kv_heads = to.kv_heads, a.ring = to.ring, a.rows = rows;
     a.cache[0] = const_cast<uint16_t*>(to.k), a.cache[1] = const_cast<uint16_t*>(to.v);
     a.codes[0] = const_cast<int8_t*>(to.kq.codes), a.codes[1] = const_cast<int8_t*>(to.vq.codes);
     a.scales[0] = const_cast<uint16_t*>(to.kq.scales), a.scales[1] = const_cast<uint16_t*>(to.vq.scales);
-    kv_kernel<<<dim3(to.kv_heads, 2, rows), kHeadDim, 0, st>>>(a);
+    unsigned heads = 2 * static_cast<unsigned>(to.kv_heads);
+    for (int k = 0; k < 2; ++k) {
+        if (clips[k].dim > kHeadDim) throw std::runtime_error("inkling2 clip: a wider head than a key's");
+        a.clip[k] = clips[k];
+        heads += blocks(clips[k].heads, CLIP_HEADS);
+    }
+    kv_kernel<<<dim3(heads, rows), kHeadDim, 0, st>>>(a);
     conv_state(s.k, s.k_state, rows, to.kv_heads * kHeadDim, st);
     conv_state(s.v, s.v_state, rows, to.kv_heads * kHeadDim, st);
     check("keys and values");
 }
-void conv_rows(const float* x, const float* w, float* state, int rows, int n, bool fresh, float* out, cudaStream_t st) {
-    conv_kernel<<<dim3(blocks(n, 256), rows), 256, 0, st>>>(x, w, state, rows, n, fresh, 1.0f / sqrtf(5.0f), out);
-    conv_state(x, state, rows, n, st);
+void conv_rows(const Conv& c, int rows, int n, cudaStream_t st) {
+    conv_kernel<<<dim3(blocks(n, 256), rows), 256, 0, st>>>(c.x, c.w, c.state, rows, n, c.fresh, 1.0f / sqrtf(5.0f), c.out);
+    conv_state(c.x, c.state, rows, n, st);
     check("convolution");
 }
-void mix_rows(const Mix& m, int rows, int n, float eps, cudaStream_t st) {
+void mix_rows(const Mix* m, int count, int rows, int n, float eps, float norm_eps, cudaStream_t st) {
     const int threads = (n / 4 + WARP - 1) / WARP * WARP;
-    if (n % 4 != 0 || threads > MIX_THREADS || threads < 5 * kMaxStates || m.n_query > 4) throw std::runtime_error("inkling2 mix: not the model's shape");
-    switch (m.n_state) {
-        case 1: mix_kernel<1><<<rows, threads, 0, st>>>(m, n, eps); break;
-        case 2: mix_kernel<2><<<rows, threads, 0, st>>>(m, n, eps); break;
-        case 3: mix_kernel<3><<<rows, threads, 0, st>>>(m, n, eps); break;
-        case 4: mix_kernel<4><<<rows, threads, 0, st>>>(m, n, eps); break;
-        case 5: mix_kernel<5><<<rows, threads, 0, st>>>(m, n, eps); break;
-        default: throw std::runtime_error("inkling2 mix: more states than the model has");
+    if (n % 4 != 0 || threads > MIX_THREADS || threads < 5 * kMaxStates || count < 1 || count > 2) throw std::runtime_error("inkling2 mix: not the model's shape");
+    MixArgs a{};
+    int most = 0;
+    for (int k = 0; k < count; ++k) {
+        if (m[k].n_query > 4 || m[k].n_state < 1 || m[k].n_state > kMaxStates) throw std::runtime_error("inkling2 mix: more queries or states than it takes");
+        a.m[k] = m[k], most = std::max(most, m[k].n_state);
     }
+    a.rows = rows, a.n = n, a.eps = eps, a.norm_eps = norm_eps;
+    const dim3 g(rows, count);
+    if (most <= 2) mix_kernel<2><<<g, threads, 0, st>>>(a);
+    else if (most == 3) mix_kernel<3><<<g, threads, 0, st>>>(a);
+    else if (most == 4) mix_kernel<4><<<g, threads, 0, st>>>(a);
+    else mix_kernel<kMaxStates><<<g, threads, 0, st>>>(a);
+    for (int k = 0; k < count; ++k)
+        if (m[k].conv.x) conv_state(m[k].conv.x, m[k].conv.state, rows, n, st);
     check("mix");
 }
 void control_rows(const Control* c, int count, int rows, int n, int rank, float eps, float* work, cudaStream_t st) {

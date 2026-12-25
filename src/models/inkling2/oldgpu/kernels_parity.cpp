@@ -20,6 +20,7 @@ using namespace basalt::models::inkling2::oldgpu;
 
 constexpr int kEmbd = 2304, kHeads = 24, kKv = 8, kRel = 16, kExtent = 1024, kRank = 64, kKvRow = kKv * kHeadDim;
 constexpr float kEps = 1e-6f, kClip = 22.627417f;
+const Clip kNoClips[2] = {};
 
 int failures = 0;
 void good(cudaError_t e) {
@@ -42,6 +43,15 @@ struct Dev {
     }
 };
 using Floats = std::vector<float>;
+/// Mapped host memory, for the kernels' copies.
+struct Mapped {
+    float* p = nullptr;
+    size_t n;
+    explicit Mapped(size_t count) : n(count) { good(cudaMallocHost(reinterpret_cast<void**>(&p), n * sizeof(float))); }
+    Mapped(const Mapped&) = delete;
+    ~Mapped() { cudaFreeHost(p); }
+    Floats host() const { return good(cudaDeviceSynchronize()), Floats(p, p + n); }
+};
 
 std::mt19937 rng(11);
 Floats normal(size_t n, float s = 1.0f, float mean = 0.0f) {
@@ -90,10 +100,15 @@ double rms(const float* x, int n) { return std::sqrt(norm_of(x, n) / n + kEps); 
 void test_rows() {
     const int rows = 5;
     const Floats x = normal(rows * kEmbd, 3.0f), w = normal(kEmbd, 0.3f, 1.0f), m = normal(kEmbd * 128, 0.05f);
-    Dev<float> dx(x), dw(w), dm(m), y(rows * kEmbd), y1(rows * kEmbd), p(rows * 128), p1(rows * 128);
-    norm_rows(dx.p, dw.p, rows, kEmbd, kEps, y.p, nullptr);
+    Dev<float> dx(x), dw(w), dm(m), y(rows * kEmbd), y1(rows * kEmbd), y2(rows * kEmbd), p(rows * 128), p1(rows * 128);
+    Mapped copy(rows * kEmbd);
+    const auto norm = [&](float* to, int r, int n) {   // two at once
+        const Norm c[2] = {{dx.p + r * kEmbd, dw.p, to + r * kEmbd}, {dx.p + r * kEmbd, dw.p, y2.p + r * kEmbd, copy.p + r * kEmbd}};
+        norm_rows(c, 2, n, kEmbd, kEps, nullptr);
+    };
+    norm(y.p, 0, rows);
     f32_rows(dm.p, dx.p, p.p, kEmbd, 128, rows, nullptr);
-    for (int r = 0; r < rows; ++r) norm_rows(dx.p + r * kEmbd, dw.p, 1, kEmbd, kEps, y1.p + r * kEmbd, nullptr), f32_rows(dm.p, dx.p + r * kEmbd, p1.p + r * 128, kEmbd, 128, 1, nullptr);
+    for (int r = 0; r < rows; ++r) norm(y1.p, r, 1), f32_rows(dm.p, dx.p + r * kEmbd, p1.p + r * 128, kEmbd, 128, 1, nullptr);
     std::vector<double> ry(rows * kEmbd), rp(rows * 128, 0.0);
     for (int r = 0; r < rows; ++r) {
         const float* xr = &x[r * kEmbd];
@@ -101,7 +116,7 @@ void test_rows() {
         for (int o = 0; o < 128; ++o)
             for (int i = 0; i < kEmbd; ++i) rp[r * 128 + o] += static_cast<double>(m[o * kEmbd + i]) * xr[i];
     }
-    check("norm", y.host(), ry, 5e-6), same("norm", y.host(), y1.host());
+    check("norm", y.host(), ry, 5e-6), same("norm", y.host(), y1.host()), same("norm, the second", y.host(), y2.host()), same("norm, the copy", y.host(), copy.host());
     check("router product", p.host(), rp, 5e-5), same("router product", p.host(), p1.host());
 
     Floats l = normal(4096, 40.0f);
@@ -112,31 +127,6 @@ void test_rows() {
     std::vector<double> rl, ra;
     for (size_t i = 0; i < l.size(); ++i) rl.push_back(30.0 * std::tanh(l[i] / 30.0)), ra.push_back(before[i] / (1.0 + std::exp(-static_cast<double>(l[i]))));
     check("softcap", dl.host(), rl, 1e-5), check("gate", a.host(), ra, 1e-6);
-}
-
-void test_clip(int dim, float limit, float alpha, float floor, int64_t pos) {
-    const int rows = 6, n = kHeads * dim;
-    Floats x = normal(rows * n);
-    for (int r = 0; r < rows; ++r)   // some within the limit, some past it
-        for (int i = 0; i < n; ++i) x[r * n + i] *= (r % 2 ? 3.0f : 0.2f) * limit / std::sqrt(static_cast<float>(dim));
-    const Floats s = normal(n, 0.3f, 1.0f);
-    Dev<float> y(x), y1(x), ds(s);
-    const Clip c{ds.p, dim, kHeads, limit, alpha, floor};
-    clip_rows(y.p, c, pos, rows, y.p, nullptr);
-    for (int r = 0; r < rows; ++r) clip_rows(y1.p + r * n, c, pos + r, 1, y1.p + r * n, nullptr);
-    std::vector<double> ref(rows * n);
-    for (int r = 0; r < rows; ++r)
-        for (int h = 0; h < kHeads; ++h) {
-            double ss = 0;
-            for (int i = 0; i < dim; ++i) {
-                const double v = static_cast<double>(x[r * n + h * dim + i]) * s[h * dim + i];
-                ref[r * n + h * dim + i] = v, ss += v * v;
-            }
-            const double tau = floor > 0 ? 1.0 + static_cast<double>(alpha) * std::log(std::max(1.0, (pos + r + 1.0) / floor)) : 1.0;
-            for (int i = 0; i < dim; ++i) ref[r * n + h * dim + i] *= std::min(1.0, limit / (std::sqrt(ss) + 1e-6)) * tau;
-        }
-    const std::string what = "clip of " + std::to_string(dim) + (floor > 0 ? " with tau, position " + std::to_string(pos) : "");
-    check(what, y.host(), ref, 2e-5 * limit), same(what, y.host(), y1.host());
 }
 
 /// The convolution of one row, moving `state` [n][3].
@@ -161,8 +151,8 @@ void test_conv(bool fresh) {
     const Floats x = normal(rows * kEmbd), w = normal(kEmbd * 4, 0.4f), st = normal(kEmbd * 3), o = normal(rows * kEmbd);
     Dev<float> dx(x), dw(w), s(st), s1(st), y(o), y1(o);
     int at = 0;
-    for (const int n : calls) conv_rows(dx.p + at * kEmbd, dw.p, s.p, n, kEmbd, fresh, y.p + at * kEmbd, nullptr), at += n;
-    for (int r = 0; r < rows; ++r) conv_rows(dx.p + r * kEmbd, dw.p, s1.p, 1, kEmbd, fresh, y1.p + r * kEmbd, nullptr);
+    for (const int n : calls) conv_rows({dx.p + at * kEmbd, dw.p, s.p, fresh, y.p + at * kEmbd}, n, kEmbd, nullptr), at += n;
+    for (int r = 0; r < rows; ++r) conv_rows({dx.p + r * kEmbd, dw.p, s1.p, fresh, y1.p + r * kEmbd}, 1, kEmbd, nullptr);
     std::vector<double> state(st.begin(), st.end()), ref(rows * kEmbd);
     for (int r = 0; r < rows; ++r) {
         host_conv(&x[r * kEmbd], w, nullptr, 1, state, kEmbd, &ref[r * kEmbd]);
@@ -201,6 +191,46 @@ struct Cache {
     }
 };
 
+/// Both clips of a call that stores zeros.
+void test_clips(float alpha, float floor, int64_t pos) {
+    const int rows = 6, dims[2] = {kHeadDim, kRel};
+    const float limits[2] = {kClip, 8.0f};
+    Cache c(64, 64, 64, false);
+    const Floats none(rows * kKvRow, 0.0f), w(kKvRow * 4, 0.0f), st(kKvRow * 3, 0.0f);
+    Dev<float> zero(none), dw(w), s1(st), s2(st);
+    std::vector<Floats> x, scale;
+    std::vector<std::unique_ptr<Dev<float>>> y, y1, ds;
+    for (int k = 0; k < 2; ++k) {
+        const int n = kHeads * dims[k];
+        x.push_back(normal(rows * n)), scale.push_back(normal(n, 0.3f, 1.0f));
+        for (int r = 0; r < rows; ++r)   // some within the limit, some past it
+            for (int i = 0; i < n; ++i) x[k][r * n + i] *= (r % 2 ? 3.0f : 0.2f) * limits[k] / std::sqrt(static_cast<float>(dims[k]));
+        y.push_back(std::make_unique<Dev<float>>(x[k])), y1.push_back(std::make_unique<Dev<float>>(x[k])), ds.push_back(std::make_unique<Dev<float>>(scale[k]));
+    }
+    const auto run = [&](const std::vector<std::unique_ptr<Dev<float>>>& to, int r, int n) {
+        const Clip clips[2] = {{to[0]->p + r * kHeads * dims[0], ds[0]->p, dims[0], kHeads, limits[0], alpha, floor}, {to[1]->p + r * kHeads * dims[1], ds[1]->p, dims[1], kHeads, limits[1], alpha, floor}};
+        store_kv({zero.p, zero.p, dw.p, dw.p, nullptr, nullptr, s1.p, s2.p, kClip, kEps}, c.a, clips, pos + r, n, nullptr);
+    };
+    run(y, 0, rows);
+    for (int r = 0; r < rows; ++r) run(y1, r, 1);
+    for (int k = 0; k < 2; ++k) {
+        const int dim = dims[k], n = kHeads * dim;
+        std::vector<double> ref(rows * n);
+        for (int r = 0; r < rows; ++r)
+            for (int h = 0; h < kHeads; ++h) {
+                double ss = 0;
+                for (int i = 0; i < dim; ++i) {
+                    const double v = static_cast<double>(x[k][r * n + h * dim + i]) * scale[k][h * dim + i];
+                    ref[r * n + h * dim + i] = v, ss += v * v;
+                }
+                const double tau = floor > 0 ? 1.0 + static_cast<double>(alpha) * std::log(std::max(1.0, (pos + r + 1.0) / floor)) : 1.0;
+                for (int i = 0; i < dim; ++i) ref[r * n + h * dim + i] *= std::min(1.0, limits[k] / (std::sqrt(ss) + 1e-6)) * tau;
+            }
+        const std::string what = "clip of " + std::to_string(dim) + (floor > 0 ? " with tau, position " + std::to_string(pos) : "");
+        check(what, y[k]->host(), ref, 2e-5 * limits[k]), same(what, y[k]->host(), y1[k]->host());
+    }
+}
+
 void test_store(bool taps, bool q8) {
     const std::vector<int> calls = {1, 9, 1, 30};
     const int rows = 41, ring = 64;
@@ -214,7 +244,7 @@ void test_store(bool taps, bool q8) {
         s.k = dk.p + at * kKvRow, s.v = dv.p + at * kKvRow, s.k_conv = dkw.p, s.v_conv = dvw.p, s.k_state = kst, s.v_state = vst;
         if (taps) s.k_taps = dkt.p + at * kKv * 4, s.v_taps = dvt.p + at * kKv * 4;
         s.limit = kClip, s.eps = kEps;
-        store_kv(s, to.a, pos + at, n, nullptr);
+        store_kv(s, to.a, kNoClips, pos + at, n, nullptr);
     };
     int at = 0;
     for (const int n : calls) store(c, ks.p, vs.p, at, n), at += n;
@@ -248,34 +278,37 @@ void test_store(bool taps, bool q8) {
     check(what + ": keys", gk, rk, q8 ? 1.01 : 8e-3), check(what + ": values", gv, rv, q8 ? 1.01 : 4e-3), same(what, both, both1);
 }
 
-void test_mix(int n_state, int n_query) {
+/// A mix, and beside it in the call one of two of its states for a query; `normed`: with norms, and its last state made by a
+/// convolution, added to what lies there.
+void test_mix(int n_state, int n_query, bool normed) {
     const int rows = 5;
+    const size_t n = static_cast<size_t>(rows) * kEmbd;
     std::vector<Floats> s;
-    std::vector<std::unique_ptr<Dev<float>>> ds, out, out1;
-    const Floats q = normal(n_query * kEmbd);
-    Dev<float> dq(q);
-    Mix m;
-    m.n_state = n_state, m.n_query = n_query, m.query = dq.p;
-    for (int k = 0; k < n_state; ++k) {
-        s.push_back(normal(rows * kEmbd, 0.5f + static_cast<float>(k), 0.1f * static_cast<float>(k)));
-        ds.push_back(std::make_unique<Dev<float>>(s.back()));
-        m.state[k] = ds.back()->p;
-    }
-    for (int j = 0; j < n_query; ++j) out.push_back(std::make_unique<Dev<float>>(rows * kEmbd)), out1.push_back(std::make_unique<Dev<float>>(rows * kEmbd)), m.out[j] = out.back()->p;
-    mix_rows(m, rows, kEmbd, kEps, nullptr);
-    for (int r = 0; r < rows; ++r) {
-        Mix o = m;
-        for (int k = 0; k < n_state; ++k) o.state[k] += r * kEmbd;
-        for (int j = 0; j < n_query; ++j) o.out[j] = out1[static_cast<size_t>(j)]->p + r * kEmbd;
-        mix_rows(o, 1, kEmbd, kEps, nullptr);
-    }
-    std::vector<double> ref;
-    for (int j = 0; j < n_query; ++j)
+    std::vector<std::unique_ptr<Dev<float>>> ds;
+    const Floats q = normal(n_query * kEmbd), w = normal(n_query * kEmbd, 0.3f, 1.0f), cx = normal(n), cw = normal(kEmbd * 4, 0.4f), cst = normal(kEmbd * 3);
+    Dev<float> dq(q), dw(w), dcx(cx), dcw(cw), st(cst), st1(cst), out(n_query * n), out1(n_query * n), other(n), other1(n);
+    for (int k = 0; k < n_state; ++k) s.push_back(normal(n, 0.5f + static_cast<float>(k), 0.1f * static_cast<float>(k))), ds.push_back(std::make_unique<Dev<float>>(s.back()));
+    Dev<float> last(s.back()), last1(s.back());
+    Mapped copy(n);   // of the first query's
+    const auto run = [&](Dev<float>& last_at, Dev<float>& state, Dev<float>& to, Dev<float>& beside, int r, int m) {
+        Mix c[2];
+        c[0].n_state = n_state, c[0].n_query = n_query, c[0].query = dq.p;
+        for (int k = 0; k < n_state; ++k) c[0].state[k] = ds[k]->p + r * kEmbd;
+        for (int j = 0; j < n_query; ++j) c[0].out[j] = to.p + j * n + r * kEmbd, c[0].norm[j] = normed ? dw.p + j * kEmbd : nullptr;
+        if (normed) c[0].state[n_state - 1] = last_at.p + r * kEmbd, c[0].conv = {dcx.p + r * kEmbd, dcw.p, state.p, false, last_at.p + r * kEmbd};
+        c[0].copy = copy.p + r * kEmbd;
+        c[1].n_state = std::min(n_state, 2), c[1].query = dq.p, c[1].out[0] = beside.p + r * kEmbd;
+        for (int k = 0; k < c[1].n_state; ++k) c[1].state[k] = ds[k]->p + r * kEmbd;
+        mix_rows(c, 2, m, kEmbd, kEps, kEps, nullptr);
+    };
+    run(last, st, out, other, 0, rows);
+    for (int r = 0; r < rows; ++r) run(last1, st1, out1, other1, r, 1);
+    const auto mixed = [&](int states, int j, std::vector<double>& ref) {
         for (int r = 0; r < rows; ++r) {
-            std::vector<double> e, inv;
-            double sum = 0;
-            for (int k = 0; k < n_state; ++k) {
-                const float* x = &s[static_cast<size_t>(k)][r * kEmbd];
+            std::vector<double> e, inv, y(kEmbd, 0.0);
+            double sum = 0, ss = 0;
+            for (int k = 0; k < states; ++k) {
+                const float* x = &s[k][r * kEmbd];
                 double d = 0;
                 for (int i = 0; i < kEmbd; ++i) d += static_cast<double>(x[i]) * q[j * kEmbd + i];
                 inv.push_back(1.0 / rms(x, kEmbd));
@@ -283,15 +316,27 @@ void test_mix(int n_state, int n_query) {
                 sum += e.back();
             }
             for (int i = 0; i < kEmbd; ++i) {
-                double y = 0;
-                for (int k = 0; k < n_state; ++k) y += e[static_cast<size_t>(k)] / sum * inv[static_cast<size_t>(k)] * s[static_cast<size_t>(k)][r * kEmbd + i];
-                ref.push_back(y);
+                for (int k = 0; k < states; ++k) y[i] += e[k] / sum * inv[k] * s[k][r * kEmbd + i];
+                ss += y[i] * y[i];
             }
+            for (int i = 0; i < kEmbd; ++i) ref.push_back(normed && ref.size() < n_query * n ? y[i] / std::sqrt(ss / kEmbd + kEps) * w[j * kEmbd + i] : y[i]);
         }
-    std::vector<Floats> got, alone;
-    for (int j = 0; j < n_query; ++j) got.push_back(out[static_cast<size_t>(j)]->host()), alone.push_back(out1[static_cast<size_t>(j)]->host());
-    const std::string what = "depth mix of " + std::to_string(n_state) + " for " + std::to_string(n_query);
-    check(what, join(got), ref, 2e-5), same(what, join(got), join(alone));
+    };
+    std::vector<double> side, ref;
+    if (!normed) mixed(std::min(n_state, 2), 0, side);
+    if (normed) {
+        std::vector<double> state(cst.begin(), cst.end()), y(kEmbd);
+        for (int r = 0; r < rows; ++r) {
+            host_conv(&cx[r * kEmbd], cw, nullptr, 1, state, kEmbd, y.data());
+            for (int i = 0; i < kEmbd; ++i) s.back()[r * kEmbd + i] += static_cast<float>(y[i]);
+        }
+    }
+    for (int j = 0; j < n_query; ++j) mixed(n_state, j, ref);
+    const std::string what = "depth mix of " + std::to_string(n_state) + " for " + std::to_string(n_query) + (normed ? ", convolution and norms" : "");
+    check(what, out.host(), ref, 2e-5), same(what, join({out.host(), other.host(), last.host(), st.host()}), join({out1.host(), other1.host(), last1.host(), st1.host()}));
+    Floats first = out.host();
+    first.resize(n), same(what + ", the copy", first, copy.host());
+    if (!normed) check(what + ", the one beside it", other.host(), side, 2e-5);
 }
 
 void test_control(int count) {
@@ -340,7 +385,7 @@ void test_attend(int64_t pos, int rows, int window, bool q8) {
     {
         const Floats k = normal(static_cast<size_t>(filled) * kKvRow, 1.2f), v = normal(k.size()), id(kKvRow * 4, 0.0f), none(kKvRow * 3, 0.0f);
         Dev<float> dk(k), dv(v), w(id), s1(none), s2(none);
-        store_kv({dk.p, dv.p, w.p, w.p, nullptr, nullptr, s1.p, s2.p, kClip, kEps}, c.a, first, filled, nullptr);
+        store_kv({dk.p, dv.p, w.p, w.p, nullptr, nullptr, s1.p, s2.p, kClip, kEps}, c.a, kNoClips, first, filled, nullptr);
         good(cudaDeviceSynchronize());
     }
     const Floats hk = c.read(false), hv = c.read(true);
@@ -407,13 +452,14 @@ int main() {
         good(cudaGetDeviceProperties(&p, d));
         std::printf("%s\n", p.name);
         test_rows();
-        test_clip(kHeadDim, kClip, 0.0f, 0.0f, 0);
-        for (const int64_t pos : {8188, 100000}) test_clip(kHeadDim, kClip, 0.1f, 8192.0f, pos), test_clip(kRel, 8.0f, 0.1f, 8192.0f, pos);
+        test_clips(0.0f, 0.0f, 0), test_clips(0.1f, 8192.0f, 8188), test_clips(0.1f, 8192.0f, 100000);
         for (const bool fresh : {true, false}) test_conv(fresh);
         for (const bool taps : {false, true})
             for (const bool q8 : {false, true}) test_store(taps, q8);
-        for (int n = 1; n <= 5; ++n) test_mix(n, 1);
-        test_mix(2, 3), test_mix(4, 3), test_mix(2, 4);
+        for (const bool normed : {false, true}) {
+            for (int n = 1; n <= kMaxStates; ++n) test_mix(n, 1, normed);
+            test_mix(2, 3, normed), test_mix(4, 3, normed), test_mix(2, 4, normed);
+        }
         for (const int n : {1, 3}) test_control(n);
         for (const bool q8 : {false, true}) {
             test_attend(0, 5, 0, q8), test_attend(0, 5, 1024, q8), test_attend(1020, 9, 1024, q8), test_attend(1500, 40, 1024, q8), test_attend(5000, 9, 0, q8);

@@ -13,7 +13,7 @@ namespace basalt::models::inkling2::oldgpu {
 constexpr int kHeadDim = 128;
 constexpr int kPerGroup = 3;      ///< query heads that share a key/value head
 constexpr int kTaps = 4;          ///< of a short convolution
-constexpr int kMaxStates = 8;     ///< a depth mix takes at most
+constexpr int kMaxStates = 5;     ///< of a depth mix
 
 /// A cached row's INT8 codes and one FP16 scale for 32 of them.
 struct Kvq8 {
@@ -45,17 +45,21 @@ void attend(const Attend& c, const float* q, const RelBias& rel, const float* si
 void gate_rows(float* x, const float* gate, int64_t n, cudaStream_t st);
 
 /// y = x / rms(x) * w over rows of n values.
-void norm_rows(const float* x, const float* w, int rows, int n, float eps, float* y, cudaStream_t st);
+struct Norm {
+    const float *x = nullptr, *w = nullptr;
+    float *y = nullptr, *copy = nullptr;                 ///< copy, where set: y in mapped host memory too
+};
+/// Up to four at once.
+void norm_rows(const Norm* c, int count, int rows, int n, float eps, cudaStream_t st);
 
-/// y = v * min(1, limit / (|v| + 1e-6)) * tau(position), v = x * scale, over heads of `dim` values. tau is 1 with floor 0,
-/// else 1 + alpha * log(max(1, (p + 1) / floor)).
+/// In place: x = v * min(1, limit / (|v| + 1e-6)) * tau(position), v = x * scale, over heads of `dim` values, at most 128.
+/// tau is 1 with floor 0, else 1 + alpha * log(max(1, (p + 1) / floor)).
 struct Clip {
-    const float* scale = nullptr;
+    float* x = nullptr;                                  ///< [rows][heads][dim]
+    const float* scale = nullptr;                        ///< [heads][dim]
     int dim = 0, heads = 0;
     float limit = 0.f, alpha = 0.f, floor = 0.f;
 };
-void clip_rows(const float* x, const Clip& c, int64_t pos, int rows, float* y, cudaStream_t st);
-
 /// The keys (clipped to `limit`) and the values (rms 1) of rows from position `pos`, after their short convolutions, into
 /// the cache. taps [rows][kv_heads][4]: input-dependent taps, or null. state: the last three inputs of a channel.
 struct KvStore {
@@ -65,20 +69,32 @@ struct KvStore {
     float *k_state = nullptr, *v_state = nullptr;        ///< [channels][3], moved past the rows
     float limit = 0.f, eps = 0.f;
 };
-void store_kv(const KvStore& s, const Attend& to, int64_t pos, int rows, cudaStream_t st);
+/// With them two clips, of the queries and of the relative bias's projections.
+void store_kv(const KvStore& s, const Attend& to, const Clip (&clips)[2], int64_t pos, int rows, cudaStream_t st);
 
 /// The short convolution of rows x [rows][n] with its residual; added to `out`, or written there (`fresh`).
-void conv_rows(const float* x, const float* w, float* state, int rows, int n, bool fresh, float* out, cudaStream_t st);
+struct Conv {
+    const float *x = nullptr, *w = nullptr;
+    float* state = nullptr;                              ///< [n][3], moved past the rows
+    bool fresh = false;
+    float* out = nullptr;
+};
+void conv_rows(const Conv& c, int rows, int n, cudaStream_t st);
 
-/// out[q] = sum_k softmax_k(s_k . query[q] / sqrt(n)) s_k over the states scaled to rms 1. n a multiple of 4, at most 3072.
+/// out[q] = sum_k softmax_k(s_k . query[q] / sqrt(n)) s_k over the states scaled to rms 1, and where norm[q] is set
+/// out[q] / rms(out[q]) * norm[q]. n a multiple of 4, at most 3072.
 struct Mix {
     const float* state[kMaxStates] = {};
     int n_state = 0;
     const float* query = nullptr;                        ///< [n_query][n]
     int n_query = 1;
     float* out[4] = {};
+    const float* norm[4] = {};
+    float* copy = nullptr;                               ///< where set: out[0] in mapped host memory too
+    Conv conv;                                           ///< x set: done first, its output is the last state
 };
-void mix_rows(const Mix& m, int rows, int n, float eps, cudaStream_t st);
+/// Up to two at once; neither reads what the other writes. eps: of the states' scales; norm_eps: of the outputs'.
+void mix_rows(const Mix* m, int count, int rows, int n, float eps, float norm_eps, cudaStream_t st);
 
 /// A looped layer's controller: r = down [rms(cur), rms(msg)], out = (1 - tanh(forget r)) cur + tanh(gain r) msg.
 struct Control {
