@@ -1,10 +1,10 @@
 // include/basalt/core/cuda_cc.hpp - the compute capability this build's kernels are compiled for.
 //
-// Upstream (INFERRUM_PROFILE=upstream): one compute capability, 12.0 (discrete Blackwell) or 12.1 (the integrated
+// Upstream (TEGEL_PROFILE=upstream): one compute capability, 12.0 (discrete Blackwell) or 12.1 (the integrated
 // Blackwell GPU of a system-on-chip). The build sets BASALT_CUDA_CC (cmake/target_arch.cmake) from
 // CMAKE_CUDA_ARCHITECTURES; every "is this card ours" check reads these names, so no file spells the number.
 //
-// Inferrum old-GPU profiles (BASALT_INFERRUM_OLDGPU, legacy = sm_60/61/70/72/75/80/86, modern = sm_75/80/86): there is
+// Tegel old-GPU profiles (BASALT_TEGEL_OLDGPU, legacy = sm_60/61/70/72/75/80/86, modern = sm_75/80/86): there is
 // no single compute capability. kCudaCC is 0 (never falls back to 120) and cuda_cc_is_ours() is a per-device check
 // against the profile's compiled target set. The authoritative capability mapping (cuda_arch_of/apply_cuda_arch_caps
 // and runtime device probing) lives in basalt/backend/cuda/{arch,probe}.hpp.
@@ -14,14 +14,14 @@
 
 namespace basalt::core {
 
-// INFERRUM-BEGIN: old-GPU multi-arch profiles and per-device capability checks (T2)
-#if defined(BASALT_INFERRUM_OLDGPU)
+// TEGEL-BEGIN: old-GPU multi-arch profiles and per-device capability checks (T2)
+#if defined(BASALT_TEGEL_OLDGPU)
 
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
 inline constexpr const char* kCudaCCProfileName = "legacy";
 inline constexpr const char* kCudaCCArchNames = "sm_60/61/70/72/75/80/86";
 inline constexpr const char* kCudaCCArchDotted = "6.0/6.1/7.0/7.2/7.5/8.0/8.6";
-#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
 inline constexpr const char* kCudaCCProfileName = "modern";
 inline constexpr const char* kCudaCCArchNames = "sm_75/80/86";
 inline constexpr const char* kCudaCCArchDotted = "7.5/8.0/8.6";
@@ -39,12 +39,12 @@ inline constexpr int kCudaCCMinor = 0;
 /// Whether this old-GPU profile compiles kernels for a card of compute capability major.minor.
 inline constexpr bool cuda_cc_is_ours(int major, int minor) {
     const int cc = major * 10 + minor;
-#if defined(BASALT_INFERRUM_PROFILE_LEGACY)
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
     switch (cc) {
         case 60: case 61: case 70: case 72: case 75: case 80: case 86: return true;
         default: return false;
     }
-#elif defined(BASALT_INFERRUM_PROFILE_MODERN)
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
     switch (cc) {
         case 75: case 80: case 86: return true;
         default: return false;
@@ -93,11 +93,11 @@ inline std::string cuda_cc_unsupported_reason(int major, int minor) {
     const std::string tail = "; this " + cuda_cc_profile_name() + " build supports " + cuda_cc_name() +
                              " (Pascal through Ampere only)";
     switch (cc) {
-        case 89: return sm + " (Ada) is not an Inferrum target" + tail;
-        case 90: return sm + " (Hopper) is not an Inferrum target" + tail;
-        case 100: return sm + " (Blackwell datacenter) is not an Inferrum target" + tail;
+        case 89: return sm + " (Ada) is not a Tegel target" + tail;
+        case 90: return sm + " (Hopper) is not a Tegel target" + tail;
+        case 100: return sm + " (Blackwell datacenter) is not a Tegel target" + tail;
         case 120:
-        case 121: return sm + " (Blackwell) is not supported by Inferrum old-GPU builds" + tail;
+        case 121: return sm + " (Blackwell) is not supported by Tegel old-GPU builds" + tail;
         case 60:
         case 61:
         case 70:
@@ -193,6 +193,6 @@ inline std::string cuda_cc_unsupported_reason(int major, int minor) {
 }
 
 #endif
-// INFERRUM-END
+// TEGEL-END
 
 }  // namespace basalt::core

@@ -87,9 +87,9 @@ int main() {
             if (c.slot_of(i / E, i % E) != ExpertHeat::kNone) cold = std::min(cold, c.heat(i / E, i % E));
         const bool resident = c.slot_of(l, E - 1) != ExpertHeat::kNone;
         const double mine = c.heat(l, E - 1);
-        check((c.take(l, E - 1, l) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
+        check((c.take(l, E - 1, {l}) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
               "the coldest of the layers so far gives way");
-        for (int e = 0; e < E - 1; ++e) (void) c.take(l, e, l);
+        for (int e = 0; e < E - 1; ++e) (void) c.take(l, e, {l});
         for (int i = (l + 1) * E; i < L * E; ++i)
             check(c.slot_of(i / E, i % E) == later[static_cast<size_t>(i - (l + 1) * E)], "a later layer keeps its places");
     }
@@ -99,8 +99,51 @@ int main() {
     f.use(0, 2, f.use_weight(0));
     f.use(0, 0, 9 * f.use_weight(0));
     f.use(0, 1, 2 * f.use_weight(0));
-    check(f.take(0, 0, 0, 1) == ExpertHeat::kNone, "an expert still to run keeps its place");
-    check(f.take(0, 0, 0, 2) == 0, "one that has run gives it up");
+    check(f.take(0, 0, {0, 1}) == ExpertHeat::kNone, "an expert still to run keeps its place");
+    check(f.take(0, 0, {0, 2}) == 0, "one that has run gives it up");
+    // places lent and given back: the experts there are gone, the rest stay, and misses take the empty places first
+    ExpertHeat g;
+    g.open(1, 6, 4, {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}});
+    for (int e = 0; e < 6; ++e) g.use(0, e, g.use_weight(0) * (1 + e % 5));
+    g.lend(2);
+    check(g.slot_of(0, 1) == 1 && g.slot_of(0, 2) == ExpertHeat::kNone, "lent places hold no expert");
+    check(g.take(0, 4) == 0 && g.slot_of(0, 0) == ExpertHeat::kNone, "the places left go on changing hands");
+    check(g.take(0, 0) == ExpertHeat::kNone, "a lent place is not given out");
+    g.reclaim();
+    check(g.take(0, 0) == 2 && g.take(0, 2) == 3 && g.slot_of(0, 1) == 1, "misses take the places given back, however cold");
+    check(g.take(0, 5) == ExpertHeat::kNone, "then a place changes hands by heat again");
+    // two cards' places: an expert asks for one card's, and that card's coldest gives way
+    ExpertHeat t;
+    t.open(L, E, S, ranked, {}, basalt::core::ExpertHeat::kHalfLife, S / 3);
+    for (int i = 0; i < 4 * L * E; ++i) {
+        const int l = i % L, e = (i * 7 + i / L) % E, card = i % 2;
+        t.use(l, e, t.use_weight(0) * (1 + i % 5));
+        double cold = 1e300;
+        for (int k = 0; k < L * E; ++k)
+            if (const int32_t s = t.slot_of(k / E, k % E); s != ExpertHeat::kNone && (s >= S / 3) == (card == 1)) cold = std::min(cold, t.heat(k / E, k % E));
+        const bool resident = t.slot_of(l, e) != ExpertHeat::kNone;
+        const double mine = t.heat(l, e);
+        const int32_t got = t.take(l, e, {L}, card == 1 ? ExpertHeat::Card::Second : ExpertHeat::Card::First);
+        check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the card's coldest gives way");
+        check(got == ExpertHeat::kNone || (got >= S / 3) == (card == 1), "the place is the card's");
+    }
+    // lending with two cards: the second's places leave and return, each card's experts ask for its own, and one still to
+    // run stays put on either
+    ExpertHeat u;
+    using Card = ExpertHeat::Card;
+    u.open(2, 4, 4, {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 3}}, {}, ExpertHeat::kHalfLife, 2);
+    u.lend(2);
+    check(u.slot_of(0, 0) == 0 && u.slot_of(1, 0) == 1 && u.slot_of(0, 1) == ExpertHeat::kNone, "the second card's places are lent");
+    check(u.taken(1) && !u.taken(2) && !u.taken(3), "a lent place holds no expert");
+    u.use(0, 3, 9 * u.use_weight(0));
+    check(u.take(0, 3, {}, Card::Second) == ExpertHeat::kNone, "a card without places takes no expert");
+    u.reclaim();
+    check(u.take(1, 3, {}, Card::First) == ExpertHeat::kNone, "the first card's coldest does not give way to a cold one");
+    check(u.take(1, 3, {}, Card::Second) >= 2 && u.take(0, 3, {}, Card::Second) >= 2, "the second card's empty places fill");
+    u.use(1, 2, 99 * u.use_weight(0));
+    check(u.take(1, 2, {1, 2}, Card::Second) >= 2 && u.slot_of(1, 3) >= 2 && u.slot_of(0, 3) == ExpertHeat::kNone, "a colder expert still to run stays");
+    u.use(1, 1, 999 * u.use_weight(0));
+    check(u.take(1, 1, {0}, Card::First) == 0 && u.slot_of(1, 0) == 1, "only the layers that have run give way");
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

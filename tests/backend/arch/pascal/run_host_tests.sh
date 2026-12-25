@@ -25,7 +25,7 @@ cc_default="/home/shogo/opt/gcc-13-local/bin/gcc-13"
 cuda_compiler="${cuda_root}/bin/nvcc"
 config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}"
          -DCMAKE_C_COMPILER="${cc_default}" -DCMAKE_CXX_COMPILER="${cxx_default}"
-         -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DINFERRUM_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
+         -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
          -DBUILD_TESTING=ON )
 
 cxx="${CXX:-${cxx_default}}"

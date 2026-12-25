@@ -3,7 +3,7 @@
 //
 // The reference donor for old-card gating is 2TimesMeta/basalt-sm86-port (MIT) patch sections 4-5 (stub the
 // sm120a-only FP4/FP8/MXFP8 targets and make the Blackwell/Ada-only *_supported helpers return false so generic
-// fallbacks run), carried into the Inferrum Ampere backend's capabilities.cpp (T4, fork-owned). Pascal has even less
+// fallbacks run), carried into the Tegel Ampere backend's capabilities.cpp (T4, fork-owned). Pascal has even less
 // hardware than Ampere:
 //   * no tensor cores at all (no Q8/I8 mma.sync; no FP16/HMMA; no TF32),
 //   * no `__dp4a` on sm_60; sm_61 has dp4a only,

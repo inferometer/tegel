@@ -15,8 +15,8 @@
 //      fallback on both cards (SupportLevel::Native Q8_0/I8 on sm_70/sm_72). Volta has no INT8 tensor-core IMMA
 //      (that is Turing sm_75+), so dp4a is the only int8 dot instruction here.
 //
-// Attribution: structure adapted from the Inferrum Ampere backend's kernels/gemm_kernels.cu (T4, fork-owned) and
-// the Inferrum Pascal backend's kernels/gemm_kernels.cu (T7, fork-owned), whose generic warp-dot path follows the
+// Attribution: structure adapted from the Tegel Ampere backend's kernels/gemm_kernels.cu (T4, fork-owned) and
+// the Tegel Pascal backend's kernels/gemm_kernels.cu (T7, fork-owned), whose generic warp-dot path follows the
 // Basalt/ggml block decoders and 2TimesMeta/basalt-sm86-port's sm86 fallback concepts (MIT). The sm86
 // `mma.sync.aligned.m16n8k32` branch is removed and replaced by the dp4a warp path described above; the dp4a
 // instruction is the sm_61+ `__dp4a` intrinsic (also used by chris83-dev/lapilli-v100's `volta_compat.cuh` dp4a

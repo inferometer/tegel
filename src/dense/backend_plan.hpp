@@ -1,4 +1,4 @@
-// src/dense/backend_plan.hpp - shared dense stack adapter onto the T0 backend stage boundary (Inferrum T5).
+// src/dense/backend_plan.hpp - shared dense stack adapter onto the T0 backend stage boundary (Tegel T5).
 //
 // Header-only, CUDA-free host code: converts the dense stack's Geometry/Weights into T0 stage plans (AttentionPlan,
 // MixerPlan, FfnPlan, HeadPlan, SamplePlan, MoE/CPU-expert bridge) resolved through the selected device's codec
@@ -42,7 +42,7 @@ namespace basalt::dense::backend_detail {
 /// remove this bit contract; recorded in the T5 report.
 inline constexpr uint32_t kWeightFlagDeviceResident = 1u << 16;
 
-/// Environment switch: INFERRUM_DENSE_BACKEND=off|0 disables the migrated path; =force|on|1 requires it (fails the
+/// Environment switch: TEGEL_DENSE_BACKEND=off|0 disables the migrated path; =force|on|1 requires it (fails the
 /// start with the refusal reason instead of falling back); default "auto" selects it when the plan builds cleanly.
 /// force NEVER permits the generic T4 mixer for upstream-convention GDN: a qwen35 GDN model requires a registered
 /// extension declaring the model's conventions in both force and auto mode (Options::backend_allow_generic_mixer is
@@ -59,7 +59,7 @@ inline BackendMode backend_mode_from_env(const char* value) {
     return BackendMode::Auto;
 }
 
-inline BackendMode backend_mode_from_env() { return backend_mode_from_env(std::getenv("INFERRUM_DENSE_BACKEND")); }
+inline BackendMode backend_mode_from_env() { return backend_mode_from_env(std::getenv("TEGEL_DENSE_BACKEND")); }
 
 /// Static compatibility result (no device/weights): reasons marked hard make the migrated path unavailable.
 struct Compatibility {
@@ -529,7 +529,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
 
     // Extension lookup happens once (host call, before capture).  GDN dispatch is all-or-nothing at plan level:
     // an absent extension, a partial step/chunk pair or mismatched declared conventions is a hard refusal in every
-    // mode including INFERRUM_DENSE_BACKEND=force.  The generic T4 mixer is never a silent fallback for qwen35 GDN
+    // mode including TEGEL_DENSE_BACKEND=force.  The generic T4 mixer is never a silent fallback for qwen35 GDN
     // (its gate/scale formula and conv-first state layout differ from upstream, and generic prepare_mixer ignores
     // kMixerFlagGdn* convention flags).
     out.ext = backend::extension_for<dense::backend_ext::Ops>(dev, o.arch.c_str(), dense::backend_ext::kVersion);
@@ -544,7 +544,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
                           " (needs gdn_step/gdn_chunk with conventions: " + required_text +
                           "); generic T4 MixerOps does not match qwen35 GDN conventions (softplus*exp(a_log), "
                           "sigmoid closing gate, conv-first state) and is never used as a fallback, including under "
-                          "INFERRUM_DENSE_BACKEND=force. Run with the extension or the upstream dense kernels");
+                          "TEGEL_DENSE_BACKEND=force. Run with the extension or the upstream dense kernels");
         }
         const bool have_step = out.ext->gdn_step != nullptr;
         const bool have_chunk = out.ext->gdn_chunk != nullptr;

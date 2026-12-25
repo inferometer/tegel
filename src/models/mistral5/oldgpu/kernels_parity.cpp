@@ -2,6 +2,8 @@
 // every visible card, and each row alone against the same row in a batch.
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
+#include "oldgpu/dense.hpp"
+#include "oldgpu/rows.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 #include "models/mistral5/oldgpu/prompt_experts.hpp"
 
@@ -20,6 +22,7 @@ namespace {
 using namespace basalt::models::mistral5;
 namespace mx = basalt::backend::mx;
 namespace bb = basalt::backend;
+using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::matrix_bytes, basalt::oldgpu::kQ8;
 
 int failures = 0;
 void expect(bool ok, const std::string& what) {
@@ -76,6 +79,59 @@ std::string num(double v) {
 }
 bool same(const std::vector<float>& a, size_t at, const std::vector<float>& b, size_t bt, size_t n) {
     return std::memcmp(a.data() + at, b.data() + bt, n * sizeof(float)) == 0;
+}
+
+/// The Q8_0 products against FP64: a few rows in FP32, many on int8 cores with 16-bit activations.
+void q8_products() {
+    std::string err;
+    for (const auto& [n_out, n_in] : {std::pair{200, 3072}, std::pair{3072, 1536}, std::pair{768, 3072}}) {
+        const int rows = 131;
+        std::vector<uint8_t> w(matrix_bytes(kQ8, n_out, n_in));
+        std::vector<double> wd(static_cast<size_t>(n_out) * n_in);
+        for (size_t b = 0; b * mx::kQ8Bytes < w.size(); ++b) {
+            const float s = std::ldexp(1.0f + static_cast<float>(rng() % 1024) / 1024.0f, -12 + static_cast<int>(rng() % 5));
+            const uint16_t h = static_cast<uint16_t>((static_cast<int>(std::ilogb(s)) + 15) << 10 | static_cast<int>(std::lround((s / std::exp2(std::ilogb(s)) - 1.0f) * 1024.0f)));
+            std::memcpy(w.data() + b * mx::kQ8Bytes, &h, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t c = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+                w[b * mx::kQ8Bytes + 2 + i] = static_cast<uint8_t>(c);
+                wd[b * 32 + i] = static_cast<double>(s) * c;
+            }
+        }
+        const std::vector<float> x = normal(static_cast<size_t>(rows) * n_in);
+        std::vector<double> want(static_cast<size_t>(rows) * n_out);
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < n_out; ++o) {
+                double a = 0;
+                for (int i = 0; i < n_in; ++i) a += wd[static_cast<size_t>(o) * n_in + i] * x[static_cast<size_t>(r) * n_in + i];
+                want[static_cast<size_t>(r) * n_out + o] = a;
+            }
+        Dev<uint8_t> dw(w);
+        Dev<float> dx(x), out(want.size()), one(static_cast<size_t>(n_out));
+        Matrix m;
+        m.type = kQ8, m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
+        Dense d;
+        expect(d.open(rows, n_in, true, err), "the dense products' buffers " + err);
+        d.load(m);
+        const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
+        for (const bool cores : {false, true}) {
+            const std::string what = std::string(cores ? "q8 batch" : "q8 rows");
+            expect(d.run(nullptr, m, dx.p, out.p, rows, cores, err), what + err);
+            const std::vector<float> got = out.host();
+            const double e = row_error(got, want, n_out);
+            expect(e < (cores && m.int8 ? 1e-4 : 2e-6), what + shape + " error " + num(e));
+            bool alone = true;
+            for (const int r : {0, 17, 130}) {
+                alone &= d.run(nullptr, m, dx.p + static_cast<size_t>(r) * n_in, one.p, 1, cores, err);
+                alone &= same(one.host(), 0, got, static_cast<size_t>(r) * n_out, n_out);
+            }
+            expect(alone, what + ": a row alone has the same bits");
+        }
+        const std::vector<float> first = out.host();
+        d.run(nullptr, m, dx.p, out.p, rows, true, err);
+        d.run(nullptr, m, dx.p, out.p, rows, true, err, true);
+        expect(same(out.host(), 0, first, 0, first.size()), "q8 batch: the last run's codes serve the same rows");
+    }
 }
 
 void dense_products() {
@@ -142,12 +198,20 @@ void dense_products() {
                 want[static_cast<size_t>(r) * n_out + o] = a;
             }
         Dev<uint16_t> dbw(bw);
-        mx::bf16_rows(nullptr, dbw.p, n_out, n_in, dx.p, out.p, rows, err);
+        mx::Bf16 bm{dbw.p, n_out, n_in, 0};
+        mx::bf16_top(bw.data(), bm);
+        mx::bf16_rows(nullptr, bm, dx.p, out.p, rows, err);
         const std::vector<float> bb = out.host();
         e = row_error(bb, want, n_out);
         expect(err.empty() && e < 2e-6, "bf16 rows" + shape + " error " + num(e));
-        mx::bf16_rows(nullptr, dbw.p, n_out, n_in, dx.p + 5 * n_in, one.p, 1, err);
+        mx::bf16_rows(nullptr, bm, dx.p + 5 * n_in, one.p, 1, err);
         expect(same(one.host(), 0, bb, static_cast<size_t>(5) * n_out, n_out), "bf16 rows: a row alone has the same bits");
+        mx::bf16_batch(nullptr, bm, dx.p, out.p, rows, scratch.p, err);
+        const std::vector<float> bt = out.host();
+        e = row_error(bt, want, n_out);
+        expect(err.empty() && e < 5e-4, "bf16 batch" + shape + " error " + num(e));
+        mx::bf16_batch(nullptr, bm, dx.p + static_cast<size_t>(130) * n_in, one.p, 1, scratch.p, err);
+        expect(same(one.host(), 0, bt, static_cast<size_t>(130) * n_out, n_out), "bf16 batch: a row alone has the same bits");
     }
 }
 
@@ -204,9 +268,18 @@ void routed_experts() {
     std::vector<oldgpu::PromptExperts::Work> work;
     for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});
     oldgpu::PromptExperts pe;
-    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, err);
+    const bool ran = pe.open(g, rows, rows, err) && pe.run(nullptr, work, dx.p, h.p, out.p, false, err);
     const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
     expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
+
+    // as a helper returns them: packed, then each row to its pair's place
+    std::vector<int32_t> order;
+    for (const std::vector<int32_t>& p : pairs) order.insert(order.end(), p.begin(), p.end());
+    Dev<int32_t> dorder(order);
+    Dev<float> tight(static_cast<size_t>(rows) * n_in), back(static_cast<size_t>(rows) * n_in);
+    const bool again = pe.run(nullptr, work, dx.p, h.p, tight.p, true, err);
+    basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
+    expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed results moved back have the same bits");
 }
 
 void sparse_attention() {
@@ -221,7 +294,7 @@ void sparse_attention() {
     Dev<uint8_t> cidx(static_cast<size_t>(n) * kIdxRowBytes);
     const oldgpu::Cache c{ckv.p, cidx.p};
     oldgpu::kv_store(dkv.p, dkv.p + dim, 2 * dim, 0, n, c, nullptr);
-    oldgpu::idx_prepare(any.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, n, 0, 0.0f, c, any.p, anyw.p, nullptr);
+    oldgpu::idx_prepare(any.p, dkw.p, 144, dkw.p + kIdxDim, 144, dkn.p, dkb.p, 1e-6f, 0, n, 0, 0.0f, c, any.p, anyw.p, nullptr);
 
     // the queries: rows at the last positions, one early
     std::vector<int32_t> pos(rows);
@@ -230,9 +303,9 @@ void sparse_attention() {
     Dev<int32_t> dpos(pos), sel(static_cast<size_t>(rows) * top_k);
     Dev<float> qf(static_cast<size_t>(rows) * H * kIdxDim), qw(static_cast<size_t>(rows) * H);
     Dev<uint8_t> spare(static_cast<size_t>(rows) * kIdxRowBytes);
-    oldgpu::idx_prepare(diq.p, dkw.p, 144, dkn.p, dkb.p, 1e-6f, 0, rows, H, 0.05f, {nullptr, spare.p}, qf.p, qw.p, nullptr);
+    oldgpu::idx_prepare(diq.p, dkw.p, 144, dkw.p + kIdxDim, 144, dkn.p, dkb.p, 1e-6f, 0, rows, H, 0.05f, {nullptr, spare.p}, qf.p, qw.p, nullptr);
     Dev<float> scores(static_cast<size_t>(rows) * n);
-    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, scores.p, n, nullptr);
+    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, scores.p, n, false, nullptr);
 
     // host: the release's rounding of keys and queries
     const auto round8 = [](const double* v, double* out) {
@@ -281,7 +354,7 @@ void sparse_attention() {
     expect(masked, "indexer scores: keys past the row are out");
     expect(worst < 2e-3 * top, "indexer scores error " + num(worst / top));
     Dev<float> alone(n);
-    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, nullptr);
+    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, false, nullptr);
     double diff = 0;
     const std::vector<float> one = alone.host();
     for (int i = 0; i <= pos[5]; ++i) diff = std::max<double>(diff, std::fabs(one[i] - got[5 * static_cast<size_t>(n) + i]));
@@ -302,10 +375,33 @@ void sparse_attention() {
     }
     expect(chosen, "the indexer's top keys");
 
+    Dev<float> cores(static_cast<size_t>(rows) * n);
+    Dev<int32_t> sel2(static_cast<size_t>(rows) * top_k);
+    oldgpu::idx_scores(qf.p, qw.p, dpos.p, rows, n, c, cores.p, n, true, nullptr);
+    const std::vector<float> fast = cores.host();
+    double off = 0;
+    bool out_too = true;
+    for (size_t i = 0; i < fast.size(); ++i) {
+        if (got[i] == -INFINITY || fast[i] == -INFINITY) out_too &= got[i] == fast[i];
+        else off = std::max<double>(off, std::fabs(fast[i] - got[i]));
+    }
+    expect(out_too && off < 1e-6 * top, "a prompt's indexer scores against the FP32 ones: " + num(off / top));
+    idx_topk(cores.p, n, dpos.p, rows, top_k, n, sel2.p, top_scr.p, nullptr);
+    const std::vector<int32_t> picked2 = sel2.host();
+    size_t others = 0;
+    for (int r = 0; r < rows; ++r) {
+        if (pos[r] < top_k) continue;
+        const auto a = picked.begin() + static_cast<size_t>(r) * top_k, b = picked2.begin() + static_cast<size_t>(r) * top_k;
+        for (int i = 0; i < top_k; ++i) others += !std::binary_search(a, a + top_k, b[i]);
+    }
+    expect(others == 0, "a prompt's top keys: " + std::to_string(others) + " others");
+    oldgpu::idx_scores(qf.p + 5 * H * kIdxDim, qw.p + 5 * H, dpos.p + 5, 1, n, c, alone.p, n, true, nullptr);
+    expect(same(alone.host(), 0, fast, 5 * static_cast<size_t>(n), n), "a prompt's indexer scores: a row alone has the same bits");
+
     Dev<uint8_t> scr(oldgpu::attend_scratch_bytes(rows, top_k));
     Dev<float> out(static_cast<size_t>(rows) * heads * dim), out1(static_cast<size_t>(heads) * dim);
     const float scale = 0.0625f;
-    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, nullptr);
+    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, false, nullptr);
     std::vector<double> att(out.n);
     for (int r = 0; r < rows; ++r) {
         const int nk = std::min(pos[r] + 1, top_k);
@@ -328,8 +424,44 @@ void sparse_attention() {
     const std::vector<float> batch = out.host();
     const double e = row_error(batch, att, dim);
     expect(e < 2e-3, "attention error " + num(e));   // the FP16 cache rows
-    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, nullptr);
+    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, false, nullptr);
     expect(same(out1.host(), 0, batch, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "attention: a row alone has the same bits");
+    oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, true, nullptr);
+    const std::vector<float> prompt = out.host();
+    const double p = row_error(prompt, std::vector<double>(batch.begin(), batch.end()), dim);
+    expect(p < 1e-5, "a prompt's attention against the FP32 one: " + num(p));
+    oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, true, nullptr);
+    expect(same(out1.host(), 0, prompt, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "a prompt's attention: a row alone has the same bits");
+}
+
+/// The prompt's recurrence against gdp_scan, both in FP32, and against itself in two calls.
+void recurrence() {
+    GdpShape g;
+    g.heads = 6, g.n = 3;
+    const int rows = 300, cut = 171, ld = g.heads * (1 + g.n), width = g.out_cols();
+    std::vector<float> conv = normal(static_cast<size_t>(rows) * g.conv_cols()), ab = normal(static_cast<size_t>(rows) * ld);
+    const std::vector<float> state = normal(static_cast<size_t>(g.heads) * kGdpV * kGdpK, 0.1f);
+    for (int r = 0; r < rows; ++r) {
+        float* row = &conv[static_cast<size_t>(r) * g.conv_cols()];
+        for (int i = 0; i < g.heads * (1 + g.n); ++i) {   // q and k have unit length
+            double q = 0;
+            for (int c = 0; c < kGdpK; ++c) q += row[i * kGdpK + c] * row[i * kGdpK + c];
+            for (int c = 0; c < kGdpK; ++c) row[i * kGdpK + c] /= static_cast<float>(std::sqrt(q));
+        }
+        for (int i = 0; i < ld; ++i) {
+            float& x = ab[static_cast<size_t>(r) * ld + i];
+            x = i < g.heads ? 1.0f - 0.05f * std::fabs(x) : 2.0f / (1.0f + std::exp(-x));
+        }
+    }
+    Dev<float> dc(conv), da(ab), s0(state), s1(state), s2(state), o0(static_cast<size_t>(rows) * width), o1(o0.n), o2(o0.n);
+    gdp_scan(dc.p, da.p, ld, s0.p, s0.p, rows, g, o0.p, nullptr);
+    oldgpu::prompt_scan(dc.p, da.p, ld, s1.p, rows, g, o1.p, nullptr);
+    oldgpu::prompt_scan(dc.p, da.p, ld, s2.p, cut, g, o2.p, nullptr);
+    oldgpu::prompt_scan(dc.p + static_cast<size_t>(cut) * g.conv_cols(), da.p + static_cast<size_t>(cut) * ld, ld, s2.p, rows - cut, g, o2.p + static_cast<size_t>(cut) * width, nullptr);
+    const std::vector<float> a = o0.host(), b = o1.host(), sa = s0.host(), sb = s1.host();
+    const double e = row_error(b, std::vector<double>(a.begin(), a.end()), width), es = row_error(sb, std::vector<double>(sa.begin(), sa.end()), kGdpK);
+    expect(e < 1e-5 && es < 1e-5, "a prompt's recurrence against the FP32 scan: " + num(e) + ", state " + num(es));
+    expect(same(o2.host(), 0, b, 0, b.size()) && same(s2.host(), 0, sb, 0, sb.size()), "a prompt's recurrence in two calls has the same bits");
 }
 
 void expert_sum() {
@@ -413,9 +545,11 @@ int main() {
         cudaSetDevice(d);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         dense_products();
+        q8_products();
         routed_experts();
         sparse_attention();
-        expert_sum();
+        recurrence();
+    expert_sum();
         router_and_layernorm();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));

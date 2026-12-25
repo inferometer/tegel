@@ -839,7 +839,7 @@ def gpu_text(value) -> str:
     return str(value).strip()
 
 
-GPU_MODES = ("peer", "split", "tensor", "pool")
+GPU_MODES = ("peer", "split", "tensor", "auto", "pool")
 
 
 def check_gpu(value, mode=None, share=None) -> None:
@@ -856,7 +856,7 @@ def check_gpu(value, mode=None, share=None) -> None:
                              "or all; see docs/configuration/gpus.md")
         cards = len(items)
     if mode_text and mode_text not in GPU_MODES:
-        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split, tensor or pool; see docs/configuration/gpus.md')
+        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split, tensor, auto or pool; see docs/configuration/gpus.md')
     shown = text or "0"
     if cards is not None and cards > 1 and not mode_text:
         raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")

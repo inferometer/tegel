@@ -38,8 +38,8 @@ struct StepArgs {
     StreamRead read[2];
 };
 
-#if !defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles have no thread-block clusters; stream_step uses step_rows_kernel there
+#if !defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles have no thread-block clusters; stream_step uses step_rows_kernel there
 // Row blockIdx.y, its slice blockIdx.x of width / kSplit values (thread t its values t + kThreads k).
 template <int Width>
 __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
@@ -146,8 +146,8 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
     step<Width>(a, blockIdx.y, blockIdx.x);
 }
 
-#endif  // !BASALT_INFERRUM_OLDGPU
-// INFERRUM-END
+#endif  // !BASALT_TEGEL_OLDGPU
+// TEGEL-END
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
 template <bool MX>
@@ -281,12 +281,12 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     if (!gdp && n_reads == 1 && reads[0].out_mx)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else if (gdp || rows >= kStepRowsFrom
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
              || true
 #endif
     )   // a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-#if !defined(BASALT_INFERRUM_OLDGPU)
+#if !defined(BASALT_TEGEL_OLDGPU)
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
         bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);

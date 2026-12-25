@@ -1,11 +1,11 @@
 {
-  // Inferrum canonical dev container (C1). Public/private repo is mounted at /workspaces/inferrum;
+  // Tegel canonical dev container (C1). Public/private repo is mounted at /workspaces/tegel;
   // the host CUDA toolkits are mounted read-only and overlaid with pristine headers by the
   // postCreateCommand script (see docs/oldgpu/TOOLCHAIN.md).
-  "name": "inferrum",
+  "name": "tegel",
   "build": { "dockerfile": "Dockerfile" },
-  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/inferrum,type=bind",
-  "workspaceFolder": "/workspaces/inferrum",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/tegel,type=bind",
+  "workspaceFolder": "/workspaces/tegel",
   "remoteUser": "vscode",
   "mounts": [
     // Host CUDA 12.9 (legacy profile: sm_60/61/70/72/75/80/86) and CUDA 13.0 (modern profile: sm_75/80/86).

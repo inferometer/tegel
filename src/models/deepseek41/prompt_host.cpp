@@ -50,13 +50,13 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 #if CUDART_VERSION >= 13000
     const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
 #else
-    // INFERRUM-BEGIN: CUDA 12.9 batch API (non-const sources, trailing failIdx before the stream)
+    // TEGEL-BEGIN: CUDA 12.9 batch API (non-const sources, trailing failIdx before the stream)
     std::vector<void*> src_mut(count);
     for (size_t i = 0; i < count; ++i) src_mut[i] = const_cast<void*>(src[i]);
     size_t failed = 0;
     const cudaError_t submitted =
         cudaMemcpyBatchAsync(dst.data(), src_mut.data(), bytes.data(), count, &attr, &first, 1, &failed, st);
-    // INFERRUM-END
+    // TEGEL-END
 #endif
     // Drain even on a failed submission before the caller can reuse the shared pinned rows.
     const cudaError_t completed = cudaStreamSynchronize(st);

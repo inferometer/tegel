@@ -39,7 +39,7 @@ inline std::string linear_type_error(const std::string& base, uint32_t type, int
     if (type == kTypeQ8_0 && cols % 32 != 0)
         return "qwen35: " + base + ".weight: Q8_0 rows of " + std::to_string(cols) +
                " values must be whole 32-value blocks";
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     if (const int be = lowbit_block_values(type); be > 0) {
         if (cols % be != 0)
             return "qwen35: " + base + ".weight: " + ggml_type_name(type) + " rows of " + std::to_string(cols) +
@@ -145,8 +145,8 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
                                                                                 : (il + 1) % interval != 0;
         o.kinds.push_back(recurrent ? dense::Mixer::Gdn : dense::Mixer::Attention);
     }
-#if defined(BASALT_INFERRUM_OLDGPU)
-    // INFERRUM: the upstream GDN prompt/window kernels are old-GPU refusing stubs; their capability
+#if defined(BASALT_TEGEL_OLDGPU)
+    // TEGEL: the upstream GDN prompt/window kernels are old-GPU refusing stubs; their capability
     // check is deferred to make_model after backend device selection (T5).
     if (err.empty()) err = o.check(true);
 #else

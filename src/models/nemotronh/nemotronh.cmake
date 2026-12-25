@@ -10,12 +10,12 @@ target_include_directories(model_nemotronh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
 target_link_libraries(model_nemotronh PUBLIC model tokenizer core ${_gpu_runtime_target})
 # The session calls the T0 backend stage ops, so the model carries the compiled old-GPU backend libraries (or the
 # common backend library in upstream builds). Keep the glue CUDA kernels at the full profile arch set.
-set_target_properties(model_nemotronh PROPERTIES INFERRUM_KEEP_PROFILE_ARCHS TRUE)
-if(BASALT_INFERRUM_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
+set_target_properties(model_nemotronh PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
+if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_nemotronh PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
-if(BASALT_INFERRUM_OLDGPU)
-  inferrum_link_backends(model_nemotronh)
+if(BASALT_TEGEL_OLDGPU)
+  tegel_link_backends(model_nemotronh)
 endif()
 # model (ModelAdapter::start) uses core::Loader while core's static library is ordered ahead of model in executables;
 # a rescan link group keeps the two host libraries resolving each other in static links.
@@ -27,9 +27,9 @@ if(BUILD_TESTING)
   target_link_libraries(nemotronh_test PRIVATE model_nemotronh model tokenizer artifact model_file platform warnings
     ${_gpu_runtime_target})
   target_compile_definitions(nemotronh_test PRIVATE
-    BASALT_NEMOTRONH_BACKEND_TEST=$<BOOL:${BASALT_INFERRUM_OLDGPU}>)
-  if(BASALT_INFERRUM_OLDGPU)
-    inferrum_link_backends(nemotronh_test)
+    BASALT_NEMOTRONH_BACKEND_TEST=$<BOOL:${BASALT_TEGEL_OLDGPU}>)
+  if(BASALT_TEGEL_OLDGPU)
+    tegel_link_backends(nemotronh_test)
   else()
     target_link_libraries(nemotronh_test PRIVATE basalt_backend_common)
   endif()

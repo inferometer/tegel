@@ -3,9 +3,9 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
-// INFERRUM-BEGIN: backend stage-op plan storage (T5)
+// TEGEL-BEGIN: backend stage-op plan storage (T5)
 #include "backend_plan.hpp"
-// INFERRUM-END
+// TEGEL-END
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -31,9 +31,9 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
-// INFERRUM-BEGIN: layer-split prompt chunk helper (T2)
+// TEGEL-BEGIN: layer-split prompt chunk helper (T2)
 inline int prompt_chunk_rows(const Options& o) { return o.prompt_chunk > 0 ? o.prompt_chunk : kChunk; }
-// INFERRUM-END
+// TEGEL-END
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
@@ -94,9 +94,9 @@ struct WindowScratch {
     float *y = nullptr, *hl = nullptr;           // the GDN output rows; the drafter's head rows
     int32_t *iota = nullptr, *bounds = nullptr;  // the products' row map and the window's rows
     int32_t* pos0 = nullptr;                     // the window's first cell (device), read by its attention
-    // INFERRUM-BEGIN: T5 backend mixer scratch region (T4 layout: qkv, z, gate, beta, o_work; 256-byte aligned)
+    // TEGEL-BEGIN: T5 backend mixer scratch region (T4 layout: qkv, z, gate, beta, o_work; 256-byte aligned)
     float* mixer_scratch = nullptr;              ///< contiguous T4 mixer scratch for the backend stage path (windows)
-    // INFERRUM-END
+    // TEGEL-END
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
@@ -237,10 +237,10 @@ public:
     int split_dev = -1;
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
-    // INFERRUM-BEGIN: backend stage-op plans (T5); null = upstream dense path
+    // TEGEL-BEGIN: backend stage-op plans (T5); null = upstream dense path
     std::unique_ptr<backend_detail::ModelPlans> backend;
     bool backend_active() const { return backend != nullptr; }
-    // INFERRUM-END
+    // TEGEL-END
     ~Model();
     bool ensure_chunk(std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).

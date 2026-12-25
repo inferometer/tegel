@@ -1,6 +1,6 @@
 # Pascal backend (`cuda-pascal`, sm_60 / sm_61)
 
-Fork-owned Inferrum backend for NVIDIA Pascal GPUs (compute capability 6.0 and 6.1; primary target **sm_61 GTX 1080**
+Fork-owned Tegel backend for NVIDIA Pascal GPUs (compute capability 6.0 and 6.1; primary target **sm_61 GTX 1080**
 on the testbench). sm_62, Volta/Turing/Ampere (their own backend families) and Ada sm_89 / Blackwell sm_120/121
 (unsupported targets, D1/D3) are refused by `supports_device`.
 
@@ -209,7 +209,7 @@ basalt::backend::arch::pascal::register_extension_table(kMyModelExt, 1);
 ## Donor attribution / licenses
 
 All borrowed code is MIT and adapted in place with attribution in file headers:
-- Basalt/Inferrum upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
+- Basalt/Tegel upstream (`include/basalt/artifact/dequant.hpp`) scalar decoder semantics and
   `include/basalt/models/qwen4exp/kernels/gdn.hpp` GDN equations/state layout.
 - llama.cpp / ggml (`3cf03257f2`, MIT, Copyright 2023-2026 The ggml authors) block layouts via
   `src/kernels/cpu/ggml/ggml_quants.c` (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_*`).
@@ -217,15 +217,15 @@ All borrowed code is MIT and adapted in place with attribution in file headers:
   (`pas_cvt.cuh`), sm120a-only target stubbing/`*_supported` gating concepts (`capabilities.cpp`), non-cluster
   GDN/attention fallback concepts.
 - `dunkman/Basalt-Ampere` commit `ccb4bc08f` (MIT): matching Ampere conversion guards on its sm86 branch (copied
-  through the Inferrum Ampere T4 backend and reduced to software-only paths here).
-- Inferrum T4 Ampere backend (`src/backend/arch/ampere/**`, fork-owned): generic warp-dot/attention/router/MoE/GDN/
+  through the Tegel Ampere T4 backend and reduced to software-only paths here).
+- Tegel T4 Ampere backend (`src/backend/arch/ampere/**`, fork-owned): generic warp-dot/attention/router/MoE/GDN/
   sampler/quant kernel structure and scalar quant math reused as the starting pattern for Pascal; the sm86
   `mma.sync.aligned.m16n8k32` path is replaced by the dp4a warp GEMV/GEMM described above.
 - `dr3murr/basalt` branch `pascal-tier` (`src/kernels/pascal/peer_experts_sm60.cu`, `PASCAL.md`, MIT; AI-written
   per its README) and `chris83-dev/lapilli-v100` (`volta_compat.cuh`, MIT, V100 port): reviewed for sm_60/sm_61
   hardware facts (no dp4a on sm_60, `__dp4a` on sm_61+, Pascal no tensor cores/no cp.async/`__nanosleep`, embedded
   legacy cubin strategy). No donor code is copied verbatim; the embedded-cubin/driver-API strategy is **not** used
-  because Inferrum's legacy build compiles sm_60/61 fatbins directly with CUDA 12.9 (D8/D9).
+  because Tegel's legacy build compiles sm_60/61 fatbins directly with CUDA 12.9 (D8/D9).
 
 ## Compromises / shortcuts / known gaps (severity + cleanup plan)
 
