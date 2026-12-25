@@ -694,8 +694,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             left_open = parser.call_open + parser.buf if parser.scall is None else ""
         if parser_done:
             last_evs = deferred_evs
-        elif (finish == "length" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
-            last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
+        elif (finish != "stop" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
+            last_evs = cut(parser.finish(capped=True))  # a call the cap or a cancel cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
         last_evs = last_evs + hold.end()

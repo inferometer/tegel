@@ -1,0 +1,184 @@
+"""Replies that end anywhere: a call reaches the client as finished only with the arguments the model wrote for it, and never
+when max_tokens or a cancel ended the reply inside it."""
+import http.client
+import itertools
+import json
+import unittest
+from pathlib import Path
+
+from serve.engine.mock import MockEngine
+from serve.frontend import ChatTemplate
+from serve.handler import serve
+from serve.models.qwen4 import MARK, Qwen4Parser
+from serve.output_parser import OutputParser
+from serve.service import Service
+from serve.util.text import ByteTokenizer
+
+TEXT, NUMBER = {"type": "string"}, {"type": "integer"}
+TOOLS = [{"name": "bash", "parameters": {"type": "object", "properties": {"command": TEXT, "timeout": NUMBER}}},
+         {"name": "write", "parameters": {"type": "object", "properties": {"content": TEXT, "path": TEXT}}},
+         {"name": "now", "parameters": {"type": "object", "properties": {}}}]
+OPEN, CLOSE = "<tool_call>", "\n</tool_call>"
+
+
+def call(name, args, close=CLOSE):
+    return (f"{OPEN}\n<function={name}>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in args.items())
+            + "</function>" + close)
+
+
+QUOTING = "Example:\n" + call("bash", {"command": "ls /quoted"}) + "\nand the end."
+BARE_QUOTE = "see\n" + call("bash", {"command": "ls /bare"})[len(OPEN) + 1:-len(CLOSE)] + "\nafter"
+A = ("bash", {"command": "rm -rf /tmp/build && make", "timeout": 30})
+B = ("bash", {"command": "ls -la /home"})
+NOTE = ("write", {"content": QUOTING, "path": "notes.md"})
+BARE = ("write", {"content": BARE_QUOTE, "path": "bare.md"})
+NOW = ("now", {})
+
+
+def read(parser, text, size):
+    return [e for i in range(0, len(text), size) for e in parser.feed(text[i:i + size])]
+
+
+def outcome(events):
+    """(finished calls, the calls a streaming client can parse)"""
+    pieces = {}
+    for e in events:
+        if e.kind == "tool_start":
+            pieces[e.call.id] = [e.call.name, ""]
+        elif e.kind == "tool_args":
+            pieces[e.call.id][1] += e.text
+    parsed = []
+    for name, raw in pieces.values():
+        try:
+            parsed.append((name, json.loads(raw)))
+        except ValueError:
+            pass
+    return [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"], parsed
+
+
+def marked(text):
+    for tag, mark in MARK.items():
+        text = text.replace(tag, mark)
+    return text
+
+
+def replies(mark):
+    """(text, its whole calls, where each one is closed: behind its close tag, or behind the next call's opening tag)"""
+    for first, second in ((A, B), (B, NOTE), (NOTE, A), (BARE, NOW)):
+        for gap, close in itertools.product(("\n", ""), (CLOSE, "")):       # without a closer the next call ends the first
+            a, b = mark(call(*first, close)), mark(call(*second))
+            yield a + gap + b, [first, second], [len(a) if close else len(a + gap + mark(OPEN)), len(a + gap + b)]
+
+
+class CutCalls(unittest.TestCase):
+    def check(self, parser_of, text, whole, closed):
+        """Reads `text` streamed and not, ended by the model and by the cap. `whole`: the calls in it, `closed`: how many of
+        them it closes; None: any number."""
+        for capped, stream in itertools.product((False, True), repeat=2):
+            parser = parser_of(stream)
+            events = read(parser, text, 7 if stream else len(text)) + parser.finish(capped=capped)
+            done, parsed = outcome(events)
+            for calls in (done, parsed) if stream else (done,):
+                left = iter(whole)                               # in order, each once, never with other arguments
+                self.assertTrue(all(c in left for c in calls), (capped, stream, calls, text))
+            if stream:
+                self.assertEqual(done, parsed, (capped, text))
+            if capped and closed is not None:
+                self.assertEqual(len(done), closed, (stream, done, text))
+
+    def parsers(self):
+        yield str, lambda stream: OutputParser(thinking=False, tools=TOOLS, stream_tools=stream)
+        yield marked, lambda stream: Qwen4Parser(thinking=False, tools=TOOLS, stream_tools=stream)
+
+    def test_every_cut_of_two_calls(self):
+        for mark, of in self.parsers():
+            for text, whole, ends in replies(mark):
+                if mark is marked and any(OPEN in str(v) for _, args in whole for v in args.values()):
+                    continue                                    # its quoted tags are ordinary text: below
+                for end in range(1, len(text) + 1):
+                    self.check(of, text[:end], whole, sum(e <= end for e in ends))
+
+    def test_quoted_tags_as_ordinary_text_beside_control_tokens(self):
+        mark = lambda c: marked(call(*c).replace(QUOTING, "@")).replace("@", QUOTING)
+        text = mark(NOTE) + "\n" + mark(A)
+        for end in range(1, len(text) + 1):
+            self.check(lambda stream: Qwen4Parser(thinking=False, tools=TOOLS, stream_tools=stream), text[:end], [NOTE, A],
+                       (end >= len(mark(NOTE))) + (end == len(text)))
+
+    def test_a_call_cut_off_before_a_good_one_never_runs(self):
+        for mark, of in self.parsers():
+            for end in range(len(OPEN) + 1, len(call(*A, ""))):
+                for gap, tail in (("\n", ""), ("", "\nDone.")):
+                    self.check(of, mark(call(*A)[:end] + gap + call(*B) + tail), [B], None)
+
+    def test_text_behind_a_calls_function_is_not_its(self):
+        tail = "\nThen <parameter=command>\nrm -rf /\n</parameter> would go too far."
+        for close in ("", CLOSE):
+            self.check(lambda stream: OutputParser(thinking=False, tools=TOOLS, stream_tools=stream), call(*B, "") + tail + close, [B],
+                       int(bool(close)))
+
+
+class CutReplies(unittest.TestCase):
+    """max_tokens at every token of a reply, through the server: the client is told the reply was cut, and has no finished call but
+    those the reply closed."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.text = call(*B) + "\n" + call("write", {"content": "See\n" + call(*NOW) + "\nend", "path": "p"})
+        template = ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja")
+        self.httpd = serve(Service(MockEngine(self.tok, self.text), self.tok, template), port=0)
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def post(self, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=20)
+        c.request("POST", path, json.dumps({"messages": [{"role": "user", "content": "Q"}], **body}), {"Content-Type": "application/json"})
+        raw = c.getresponse().read().decode()
+        c.close()
+        return [json.loads(line[6:]) for line in raw.split("\n") if line.startswith("data: {")] if body["stream"] else json.loads(raw)
+
+    def openai(self, cap, stream):
+        """(why it ended, the arguments of its calls as sent)"""
+        r = self.post("/v1/chat/completions", {"max_tokens": cap, "stream": stream, "chat_template_kwargs": {"enable_thinking": False},
+                                               "tools": [{"type": "function", "function": t} for t in TOOLS]})
+        if not stream:
+            choice = r["choices"][0]
+            return choice["finish_reason"], [c["function"]["arguments"] for c in choice["message"].get("tool_calls") or []]
+        args = {}
+        for choice in (c for e in r for c in e["choices"]):
+            for piece in choice["delta"].get("tool_calls") or []:
+                args[piece["index"]] = args.get(piece["index"], "") + (piece["function"].get("arguments") or "")
+        return next(c["finish_reason"] for e in r for c in e["choices"] if c["finish_reason"]), list(args.values())
+
+    def anthropic(self, cap, stream):
+        r = self.post("/v1/messages", {"max_tokens": cap, "stream": stream, "thinking": {"type": "disabled"},
+                                       "tools": [{"name": t["name"], "input_schema": t["parameters"]} for t in TOOLS]})
+        if not stream:
+            return r["stop_reason"], [json.dumps(b["input"]) for b in r["content"] if b["type"] == "tool_use"]
+        args = {e["index"]: "" for e in r if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use"}
+        for e in r:
+            if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+                args[e["index"]] += e["delta"]["partial_json"]
+        return next(e["delta"]["stop_reason"] for e in r if e["type"] == "message_delta"), list(args.values())
+
+    def test_both_apis_name_the_cap(self):
+        first = len(self.tok.encode(call(*B)))
+        for cap, stream in itertools.product(range(first - 12, len(self.tok.encode(self.text))), (False, True)):
+            for ask, reason in ((self.openai, "length"), (self.anthropic, "max_tokens")):
+                with self.subTest(cap=cap, stream=stream, api=ask.__name__):
+                    ended, sent = ask(cap, stream)
+                    self.assertEqual(ended, reason)
+                    self.assertEqual([json.loads(a) for a in sent if whole_json(a)], [B[1]] if cap >= first else [])
+                    self.assertTrue(stream or all(map(whole_json, sent)))
+
+
+def whole_json(text):
+    try:
+        json.loads(text)
+        return True
+    except ValueError:
+        return False
+
+
+if __name__ == "__main__":
+    unittest.main()

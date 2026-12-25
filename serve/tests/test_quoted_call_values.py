@@ -225,7 +225,7 @@ class QuotedCallValues(unittest.TestCase):
         class ReferenceOutputParser(OutputParser):
             """Pre-optimization reference using flat _buf and direct call_end/param_end on every feed()."""
 
-            def _scan(self, final: bool = False):
+            def _scan(self, final: bool = False, closed: bool = False):
                 out = []
 
                 def args(s):
@@ -265,6 +265,8 @@ class QuotedCallValues(unittest.TestCase):
                             else:
                                 self.ss = "raw"
                         elif stripped.startswith("</function>"):
+                            if not (final or closed):
+                                return out
                             args("}")
                             self.sp += len("</function>")
                             self.ss = "done"
