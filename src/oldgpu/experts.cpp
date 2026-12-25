@@ -22,8 +22,8 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 
 }  // namespace
 
-RoutedExperts::~RoutedExperts() {
-    sides_.clear();
+void RoutedExperts::close() {
+    sides_.clear();   // waits for their work
     drop_ram();
 }
 
