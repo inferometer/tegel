@@ -9,6 +9,7 @@
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "oldgpu/expert_side.hpp"
+#include "oldgpu/miss_share.hpp"
 #include "oldgpu/ram_experts.hpp"
 
 #include <cuda_runtime.h>
@@ -33,6 +34,7 @@ public:
         const char* log = "basalt";
         int max_rows = 0;
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
+        double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
         int device = 0;
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
@@ -53,8 +55,8 @@ public:
     bool hold(std::string& err);
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
-    /// used more than residents start on their way into the tier. A prompt waits for them.
-    bool begin(bool prompt, std::string& err);
+    /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).
+    bool begin(bool prompt, bool rounded, std::string& err);
     /// Before a layer runs a second time in one forward: waits for the experts that took places or went back to RAM since.
     bool settle(std::string& err) { return !moved_ || settle_arrivals(err); }
     /// After its layers.
@@ -68,6 +70,7 @@ public:
     struct Call {
         int layer = 0, rows = 0;
         bool prompt = false;
+        bool rounded = false;              ///< from the model: rows of a prompt over 64 tokens, however few are in this call; all their experts run on the cards
         const int32_t* ids = nullptr;      ///< [rows][n_used]
         const float* x = nullptr;          ///< [rows][n_latent] on the card
         const float* host_x = nullptr;     ///< the same rows
@@ -88,7 +91,7 @@ public:
     const std::vector<std::unique_ptr<ExpertSide>>& sides() const { return sides_; }
     /// Of the experts hold() read into RAM, copies of residents included, and of those that are neither there nor on a card.
     uint64_t held_bytes() const { return held_bytes_; }
-    uint64_t in_file_bytes() const { return in_file_bytes_; }
+    uint64_t in_file_bytes() const;
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 
@@ -100,30 +103,48 @@ private:
     bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }
     uint8_t* on_card(int32_t slot) const { ExpertSide& s = side_of(slot); return s.card.place(slot - s.first); }
     /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
-    std::vector<std::vector<Group>> deal(std::vector<Group> coming) const;
+    std::vector<std::vector<Group>> deal(std::vector<Group> coming, int layer, int rows) const;
+    /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
+    /// while the CPU computes the others.
+    std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
+    /// Whether an expert reaches side `i` within a layer's other work. Then an expert in RAM gets a place of its card while
+    /// decoding as a layer sends it there (stay), otherwise by begin()'s uploads, as every expert in the file does.
+    bool quick(size_t i) const { return !share_.empty() && share_[i].link_us().front() <= kLayerUs; }
+    /// What else a chunk's layer brings over a side's link, in experts: the helper's rows, or its results on the main card.
+    /// Those of a short chunk come through host memory, and are few.
+    double beside_uploads(size_t side, int layer, int rows) const {
+        if (rows <= kSharedRows) return 0.0;
+        return (side == 0 ? static_cast<double>(landed_) : static_cast<double>(rows)) * s_.model->shape().n_in * 4 / static_cast<double>(size(layer).bytes);
+    }
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
     bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
     std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
+    /// Waits for the copies of stay().
     bool settle_arrivals(std::string& err);
+    /// Puts the cards' experts into the form that the coming products read.
+    bool turn(bool ram_form, std::string& err);
+    /// Takes note of begin()'s uploads that have landed; `wait`: of all of them.
+    bool land(bool wait, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert); }
     const ExpertLayer& layout(int layer) const { return s_.model->shape().layers[static_cast<size_t>(layer)]; }
-    core::ExpertCard::Size size(int layer) const { return {layout(layer).bytes, layout(layer).tail}; }
-    size_t bytes_of(size_t key) const { return layout(static_cast<int>(key / static_cast<size_t>(n_expert_))).bytes; }
+    core::ExpertSize size(int layer) const { return {layout(layer).bytes, layout(layer).tail, s_.model->ram_form(layer)}; }
+    core::ExpertSize size_of(size_t key) const { return size(static_cast<int>(key / static_cast<size_t>(n_expert_))); }
     const uint8_t* in_file(int layer, int expert) const { return s_.blobs + layout(layer).file_at + static_cast<uint64_t>(expert) * layout(layer).bytes; }
     const uint8_t* blob(int layer, int expert) const { return blobs_[key(layer, expert)]; }
     RamPlaces::Expert named(size_t key) const { return {static_cast<int32_t>(key / static_cast<size_t>(n_expert_)), static_cast<int32_t>(key % static_cast<size_t>(n_expert_))}; }
     bool in_ram(size_t key) const { return ram_.find(named(key).first, named(key).second) != nullptr; }
     /// The expert's place in RAM is empty from now on.
     void leave_ram(size_t key);
-    /// Queues the copy of the expert in `slot` to its new place `to` in RAM before its successor overwrites it.
-    bool bring_back(int32_t slot, size_t expert, uint8_t* to, std::string& err);
-
+    /// Puts what RAM holds, just read from the file, into the experts' forms.
+    void to_ram_forms();
     static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
     /// Available memory that copies of residents leave: 9 GiB to stay free, and 2 for what a run takes after hold().
     static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
+    static constexpr uint8_t kByStream = 1, kByUpload = 2;   ///< arriving_
+    static constexpr double kLayerUs = 400.0;    ///< a layer's other work on a card while decoding
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
-    static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, by the rounded products if it has them
+    static constexpr int kSharedRows = 64;       ///< without longer chunks no prompt needs the rounded products
 
     core::ExpertCard::Source source(int layer, int expert) const { return {expert, blob(layer, expert), in_ram(key(layer, expert))}; }
 
@@ -131,20 +152,27 @@ private:
     int n_layers_ = 0, n_expert_ = 0, k_ = 0;
     core::ExpertHeat heat_;
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
+    std::vector<MissShare> share_;               ///< by side
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
+    size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer
     std::vector<int8_t> sent_;                   ///< by expert of the layer read ahead: the side it is on its way to, or -1
-    std::vector<int32_t> cpu_ids_;
+    std::vector<int32_t> ram_ids_, file_ids_;    ///< the CPU's pairs
     std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()
     int64_t lookups_ = 0, hits_ = 0;
 
     RamExperts ram_;
-    uint64_t held_bytes_ = 0, in_file_bytes_ = 0;
+    uint64_t held_bytes_ = 0;
     std::vector<const uint8_t*> blobs_;          ///< by expert: its bytes in host memory
-    std::vector<uint8_t> arriving_;              ///< by expert: its copy into RAM is queued
+    std::vector<uint8_t> arriving_;              ///< by expert: a copy into its RAM place is queued, an upload's `keep` (kByUpload) or another
     bool moved_ = false;                         ///< experts are on their way into places or RAM
     std::vector<size_t> owner_;                  ///< by slot
-    std::vector<std::pair<int32_t, size_t>> landing_;   ///< (slot, expert) uploads whose RAM place is still read
+    struct Landing {
+        int32_t slot;
+        size_t in, out;
+    };
+    static constexpr size_t kNobody = SIZE_MAX;
+    std::vector<Landing> landing_;               ///< uploads whose expert `in` is still read from its RAM place while `out`, if there is one, goes to another
 };
 
 }  // namespace basalt::oldgpu

@@ -2,6 +2,8 @@
 // a card and on the CPU. The tier decides where an expert runs; formats, activation and its cap are the product's.
 #pragma once
 
+#include "basalt/core/expert_form.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -44,6 +46,7 @@ public:
         const float* x = nullptr;                     ///< [rows][n_in]
         float* out = nullptr;                         ///< [n_in] a pair, unweighted: pair p in row p,
         bool packed = false;                          ///< or the i-th pair of the work in row i
+        bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact only)
     };
     virtual ~ExpertProduct() = default;
     /// A new layer: the work launched before has run, so host tables may be written again.
@@ -64,6 +67,10 @@ public:
     virtual bool rounds() const = 0;
     /// Device bytes make() takes.
     virtual uint64_t bytes(int most, int total, bool rounded) const = 0;
+    /// How the RAM tier holds a layer's experts, null for as in the file. The model keeps it.
+    virtual const core::ExpertForm* ram_form(int /*layer*/) const { return nullptr; }
+    /// Whether ExpertProduct::exact is faster with the experts in that form.
+    virtual bool ram_form_on_card() const { return false; }
     /// The current card's products, every kernel they need loaded. `most`: the pairs of a launch. `total`: the pairs
     /// between two begin() calls, over at most n_expert experts.
     virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const = 0;
@@ -75,6 +82,7 @@ public:
         const float* x = nullptr;                     ///< [rows][n_in]
         float* out = nullptr;                         ///< [rows * n_used][n_in], unweighted, only the named pairs'
         int rows = 0;
+        bool ram_form = false;                        ///< they lie as ram_form() says
     };
     virtual bool on_cpu(const Host& h, std::string& err) const = 0;
 

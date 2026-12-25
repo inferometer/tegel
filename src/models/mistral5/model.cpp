@@ -58,6 +58,7 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeMxfp4 = 39;
 constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
@@ -346,6 +347,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     desc_.n_expert_shared = 1;
     desc_.context_length = g.context_length;
     for (const ExpertLayer& e : pack_.experts) {
+        if (e.gu_type != kTypeMxfp4 || e.d_type != kTypeMxfp4) return fail("this card's runtime reads MXFP4 experts only; convert the GGUF with --compat-bf16");
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }

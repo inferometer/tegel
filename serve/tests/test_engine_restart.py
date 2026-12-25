@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -725,3 +726,56 @@ class MergeLines(unittest.TestCase):
         crlf = ST.Tokenizer(tokens, merge_lines(b"a b\r\n\xc4\xa0 a"), [1] * len(tokens))
         self.assertEqual(plain.ranks, {("a", "b"): 0})
         self.assertEqual(crlf.ranks, {("a", "b"): 0, ("\u0120", "a"): 1})
+
+
+FAKE_GOING_AWAY = '''import ctypes, os, pathlib, platform, sys, threading, time
+mark = pathlib.Path(sys.argv[sys.argv.index("--mark") + 1])
+print("READY 4096 stop", flush=True)
+for line in sys.stdin:
+    if line.startswith("QUIT"):
+        break
+    if line.startswith("GEN"):
+        print("T 111", flush=True)
+        print("T 107", flush=True)
+        print("DONE 2 5 1.0 1.0 length", flush=True)
+        if not mark.exists():       # the first engine ends after its answer; its last thread keeps the pid for a while
+            mark.touch()
+            threading.Thread(target=lambda: (time.sleep(2), os._exit(9))).start()
+            ctypes.CDLL(None).syscall({"x86_64": 60, "aarch64": 93}[platform.machine()], 0)
+'''
+
+
+@unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("x86_64", "aarch64"), "reads /proc")
+class GoingAway(unittest.TestCase):
+    def test_a_request_to_an_engine_that_ended_between_two_requests_is_answered(self):
+        """Its exit status is not there yet: the engine is restarted before the request is sent, not after it is lost."""
+        with tempfile.TemporaryDirectory() as d:
+            script, mark = Path(d) / "fake_engine.py", Path(d) / "ended"
+            script.write_text(FAKE_GOING_AWAY, encoding="utf-8")
+            real = subprocess.Popen
+            with mock.patch.object(subprocess, "Popen",
+                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                eng = ProcessEngine("basalt", ["--mark", str(mark)])
+                tok = ByteTokenizer()
+                svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+                httpd = serve(svc, port=0)
+                body = {"model": "basalt", "max_tokens": 2, "reasoning_effort": "none", "messages": [{"role": "user", "content": "hi"}]}
+                req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                             data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+                def ask():
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        return json.loads(r.read())["choices"][0]["message"]["content"]
+                try:
+                    self.assertEqual(ask(), "ok")
+                    first = eng.proc
+                    end = time.monotonic() + 1.5
+                    while Path(f"/proc/{first.pid}/statm").read_text()[:2] != "0 " and time.monotonic() < end:
+                        time.sleep(0.01)
+                    self.assertIsNone(first.poll(), "the first engine is gone already: this tests nothing")
+                    self.assertEqual(ask(), "ok")
+                    self.assertIsNot(eng.proc, first)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    eng.unload()
+
