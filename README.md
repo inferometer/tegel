@@ -23,24 +23,23 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 
 | Card | Model | Prompt tokens | Reading | Writing | Commit |
 |---|---|---|---|---|---|
-| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 781 | 38.7 | 69e201b09 |
-| the same | the same | 15,999 | 739 | 38.8 | 69e201b09 |
+| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 782 | 43.3 | b6c7248a1 |
+| the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
 
-Context 17,000, K/V in FP16. This pack holds the n-gram table in Q8_0 (21.8 GB); the file of the steps below brings it in IQ4_NL (11.5 GB).
-Everything else is the same. Runs with that file and on RTX cards follow.
+Context 17,000, K/V in FP16, the pack made by the steps below. The runs on RTX cards follow.
 
 ### From a clone to a chat
 
 You need:
 
-- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below, and its driver.
+- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below.
 - 32 GB of RAM for the pack of this example, and 70 GB of free disk (32 GB of downloads and the pack made from them).
 - CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card:
 
-| Card | CUDA toolkit | Compiler |
-|---|---|---|
-| RTX 20, RTX 30 | 13.0 or newer | GCC 13 or newer |
-| GTX 10 | 12.9 (CUDA 13 cannot compile for it) | GCC 13 or 14 |
+| Card | Driver | CUDA toolkit | Compiler |
+|---|---|---|---|
+| RTX 20, RTX 30 | 580 or newer | 13.0 or newer | GCC 13 or newer |
+| GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
 With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
 [patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
@@ -61,8 +60,8 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
     -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=61-real
 ```
 
-`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for
-RTX 30.
+`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
+30. A Tesla P100 takes `60-real` in place of `61-real`; it reads prompts slowly so far.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
