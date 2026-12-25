@@ -108,6 +108,29 @@ static void windows() {
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
 }
 
+/// A setting the session cannot draw with is named before the window, and the next request draws.
+static void refusals() {
+    Counting c;
+    const auto s = make_conversation_session(c, "none");
+    basalt::kernels::SamplerParams p;
+    p.think_temperature = 0.4f;
+    check(s->sampling_refusal(p).starts_with("thinking_temperature"), "a thinking temperature is refused by name");
+    p.think_temperature = -1.0f;
+    p.penalty_last_n = 64;
+    p.penalty_freq = p.penalty_present = 0.5f;
+    check(s->sampling_refusal(p).empty(), "the penalties are drawn with");
+    const int32_t token = 9, history[2] = {0, 1};
+    int32_t next = -1;
+    DecodeRequest d;
+    d.tokens = &token;
+    d.n_tokens = 1;
+    d.next_token = &next;
+    d.sampling = &p;
+    d.history = history;
+    d.history_len = 2;
+    check(s->decode_window(d).ok() && next >= 0, "the next request draws");
+}
+
 /// Finds the likeliest tokens itself, three more than asked for, and counts the rows of logits it hands out.
 class Listing final : public Counting {
 public:
@@ -390,6 +413,7 @@ static void refused_memory() {
 #endif
 
 int main() {
+    refusals();
     short_lists();
     Counting c;
     const auto s = make_conversation_session(c, "none");
