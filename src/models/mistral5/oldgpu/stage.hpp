@@ -56,8 +56,10 @@ public:
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
     bool drain(std::string& err);
-    /// The blocks over `rows` rows from position pos0, moving the state past them.
-    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
+    static constexpr int kFewRows = 64;        ///< a prompt of at most this many has the bits of single rows
+    /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
+    /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
+    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
     /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
 
@@ -71,7 +73,6 @@ public:
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once
     static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
-    static constexpr int kFewRows = 64;        ///< a prompt chunk of at most this many has the bits of single rows
 
     struct Port {
         const float *read = nullptr, *write = nullptr, *retain = nullptr;

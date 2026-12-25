@@ -116,7 +116,7 @@ struct Visit {
         cudaFree(x), cudaFree(out);
     }
     int layer = 0, rows = 0;
-    bool prompt = false;
+    bool prompt = false, rounded = false;
     int32_t* ids = host<int32_t>(kRows * kUsed);
     float *x_h = host<float>(kRows * kWidth), *out_h = host<float>(kRows * kUsed * kWidth);
     uint8_t* off = host<uint8_t>(kRows * kUsed);
@@ -178,20 +178,20 @@ public:
 
     /// A forward visits every layer twice, as a looped model does; `pick`: slot j's expert.
     template <class Pick>
-    bool forward(int rows, bool prompt, const Pick& pick) {
+    bool forward(int rows, bool prompt, bool rounded, const Pick& pick) {
         bool good = tier.begin(prompt, err);
         for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
             int64_t hits[2] = {};
             for (int pass = 0; good && pass < 2; ++pass) {
                 Visit& v = visits_[pass];
-                v.layer = l, v.rows = rows, v.prompt = prompt;
+                v.layer = l, v.rows = rows, v.prompt = prompt, v.rounded = rounded;
                 for (int r = 0; r < rows; ++r)
                     for (int j = 0; j < kUsed; ++j) v.ids[r * kUsed + j] = pass ? visits_[0].ids[r * kUsed + j] : pick(j);
                 for (int i = 0; i < rows * kWidth; ++i) v.x_h[i] = static_cast<float>(rng() % 1000);
                 cudaMemcpyAsync(v.x, v.x_h, static_cast<size_t>(rows) * kWidth * 4, cudaMemcpyHostToDevice, stream);
                 if (pass > 0) late = traffic != nullptr && traffic->on(), good = tier.settle(err);
                 RoutedExperts::Call c;
-                c.layer = l, c.rows = rows, c.prompt = prompt, c.ids = v.ids, c.x = v.x, c.host_x = v.x_h, c.out = v.out, c.host_out = v.out_h, c.off = v.off;
+                c.layer = l, c.rows = rows, c.prompt = prompt, c.rounded = rounded, c.ids = v.ids, c.x = v.x, c.host_x = v.x_h, c.out = v.out, c.host_out = v.out_h, c.off = v.off;
                 hits[pass] = -tier.hits();
                 good = good && (!prompt || tier.read_ahead(l, rows, err)) && tier.run(c, err) && cudaStreamSynchronize(stream) == cudaSuccess;
                 hits[pass] += tier.hits();
@@ -215,13 +215,12 @@ private:
     bool right(const Visit& v) {
         if (cudaMemcpy(got_.data(), v.out, static_cast<size_t>(v.rows) * kUsed * kWidth * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
         const ExpertLayer& l = model_.shape().layers[static_cast<size_t>(v.layer)];
-        const bool rounded = v.prompt && v.rows > 64;
         for (int p = 0; p < v.rows * kUsed; ++p) {
             const uint8_t* e = section_.data() + l.file_at + static_cast<size_t>(v.ids[p]) * l.bytes;
             float row[kWidth] = {};
             std::memcpy(row, e, kPart * 4), std::memcpy(row + kPart, e + l.bytes - kPart * 4, kPart * 4);
             std::memcpy(row + 2 * kPart, v.x_h + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
-            if (rounded) reinterpret_cast<uint8_t*>(row + kWidth)[-1] = 0x3f;
+            if (v.rounded) reinterpret_cast<uint8_t*>(row + kWidth)[-1] = 0x3f;
             if (std::memcmp(row, (v.off[p] ? v.out_h : got_.data()) + static_cast<size_t>(p) * kWidth, sizeof row) != 0) return false;
         }
         return true;
@@ -238,16 +237,19 @@ private:
 void moving(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t most_ram) {
     Bench b(0, helper, model, section, path, 27.0, most_ram);
     int step = 0;
-    const auto forward = [&](int rows, bool prompt) { return b.forward(rows, prompt, [&](int j) { return (step * 9 + j * 5 + static_cast<int>(b.rng() % 5)) % kExperts; }); };
+    const auto forward = [&](int rows, bool prompt, bool rounded = false) { return b.forward(rows, prompt, rounded, [&](int j) { return (step * 9 + j * 5 + static_cast<int>(b.rng() % 5)) % kExperts; }); };
     bool longer = true, shorter = true, single = true;
-    for (int i = 0; i < 6; ++i, ++step) longer &= forward(kRows, true);
+    for (int i = 0; i < 6; ++i, ++step) longer &= forward(kRows, true, true);
     check(longer, "long chunks " + b.err);
     for (int i = 0; i < 12; ++i, ++step) shorter &= forward(48, true);
-    check(shorter, "short chunks " + b.err);
+    check(shorter, "short prompts " + b.err);
+    bool ends = true;
+    for (int i = 0; i < 12; ++i, ++step) ends &= forward(i % 3 == 0 ? 1 : 5 * i, true, true);
+    check(ends, "the few last rows of a long prompt get its products, none the CPU's " + b.err);
     check(b.again > 0, "second visits read places that first ones gave away: " + std::to_string(b.again) + " pairs");
     for (int i = 0; i < 120; ++i) single &= forward(1, false), step += i % 10 == 0;
     check(single, "decoded rows " + b.err);
-    for (int i = 0; i < 3; ++i, ++step) longer &= forward(i % 2 ? 48 : kRows, true);
+    for (int i = 0; i < 3; ++i, ++step) longer &= forward(i % 2 ? 48 : kRows, true, i % 2 == 0);
     check(longer, "chunks after them " + b.err);
 }
 
@@ -256,7 +258,7 @@ void late_upload(const std::vector<uint8_t>& section, const std::string& path) {
     const Named model(1);
     const size_t blob = model.shape().layers[0].bytes;
     Bench b(0, -1, model, section, path, 8.5, 24 * blob);   // experts 0 .. 7 on the card, 20 more in RAM and room for 4
-    const auto row = [&](std::initializer_list<int> ids) { return b.forward(1, false, [&](int j) { return ids.begin()[j]; }); };
+    const auto row = [&](std::initializer_list<int> ids) { return b.forward(1, false, false, [&](int j) { return ids.begin()[j]; }); };
     bool ok = true;
     for (int i = 0; i < 6; ++i) ok &= row({1, 2, 3, 4}) && row({5, 6, 7, 1});   // 0 is the coldest
     Traffic traffic;

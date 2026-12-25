@@ -412,7 +412,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             continue;
         }
         if (!c.prompt) missed_.emplace_back(c.layer, g.expert);
-        (c.prompt && (c.rows > kSharedRows || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
+        (c.prompt && (c.rounded || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
     std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming)) : share(c.layer, missed);
     bool ram = false, file = false;
@@ -425,7 +425,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         }
     }
     ExpertSide::Rows rows;
-    rows.layer = c.layer, rows.rows = c.rows, rows.rounded = rounds_ && c.prompt && c.rows > kSharedRows;
+    rows.layer = c.layer, rows.rows = c.rows, rows.rounded = rounds_ && c.rounded;
     rows.x = c.x, rows.host_x = c.host_x, rows.out = c.out, rows.host_out = c.host_out;
     for (size_t i = sides_.size(); i-- > 0;) {   // the helper first: the main card still has the mixer
         ExpertSide& side = *sides_[i];

@@ -69,6 +69,7 @@ public:
     struct Call {
         int layer = 0, rows = 0;
         bool prompt = false;
+        bool rounded = false;              ///< from the model: rows of a prompt over 64 tokens, however few are in this call; all their experts run on the cards
         const int32_t* ids = nullptr;      ///< [rows][n_used]
         const float* x = nullptr;          ///< [rows][n_latent] on the card
         const float* host_x = nullptr;     ///< the same rows
@@ -136,7 +137,7 @@ private:
     static constexpr double kLayerUs = 400.0;    ///< a layer's other work on a card while decoding
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
-    static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, by the rounded products if it has them
+    static constexpr int kSharedRows = 64;       ///< without longer chunks no prompt needs the rounded products
 
     core::ExpertCard::Source source(int layer, int expert) const { return {expert, blob(layer, expert), place_[key(layer, expert)] >= 0}; }
 
