@@ -35,7 +35,10 @@ You need:
 
 - Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below, and its driver.
 - 32 GB of RAM for the pack of this example, and 70 GB of free disk (32 GB of downloads and the pack made from them).
-- CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card:
+- CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card. Ubuntu 24.04 brings CMake 3.28, which stops with
+  `Unrecognized "version" field`; `uv tool install cmake` gets a newer one ([uv](https://docs.astral.sh/uv/getting-started/installation/)).
+  NVIDIA has the toolkits [here](https://developer.nvidia.com/cuda-toolkit-archive); its packages `cuda-toolkit-13-0` and
+  `cuda-toolkit-12-9` install into `/usr/local`:
 
 | Card | CUDA toolkit | Compiler |
 |---|---|---|
@@ -45,7 +48,7 @@ You need:
 With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
 [patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
 
-**1. Build.** For RTX 20 and RTX 30, with `nvcc` on the `PATH`:
+**1. Build.** For RTX 20 and RTX 30, with the toolkit in `/usr/local/cuda` or its `nvcc` on the `PATH`:
 
 ```sh
 git clone -b oldgpu/main https://github.com/inferometer/tegel

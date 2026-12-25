@@ -27,7 +27,8 @@ CUDA 12.x + glibc C23 math header conflict.
 
 ## Configure commands
 
-From the checkout. Legacy (CUDA 12.9, g++-13):
+From the checkout, with the path of your own toolkit: NVIDIA's packages put them into `/usr/local/cuda-12.9` and `/usr/local/cuda-13.0`.
+These commands need CMake 3.24, so Ubuntu 24.04's own will do; the README's presets need 3.30. Legacy (CUDA 12.9, g++-13):
 
 ```sh
 cmake -S . -B build-legacy -G Ninja \
