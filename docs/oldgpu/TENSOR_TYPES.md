@@ -38,6 +38,21 @@ reason to use them yet.
 - Q5_K and Q6_K are fine for dense matrices, which always run on the card. As experts they are slow once they
   do not fit on it.
 
+## The shared kernels
+
+`src/oldgpu` and `src/prefill` hold the kernels that every model may use. A model still has to call them, so a type listed
+here is not yet a type that each model above runs.
+
+| Type | 1 to 64 rows, FP32 (`row_product`) | Long prompt chunks (`prefill::mmq`) |
+|---|---|---|
+| Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
+| Q3_K, Q4_K, Q5_K, Q6_K | yes | yes |
+| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
+| IQ2_XXS to IQ4_XS, IQ4_NL, Q2_0 | yes | yes |
+
+The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. `oldgpu_types_bench`
+prints the speed of each type on a card.
+
 ## What was run
 
 | Pack | Experts | Other quantized matrices |
