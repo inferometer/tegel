@@ -66,6 +66,15 @@ struct Q5_0Dec {
     }
 };
 
+struct Q5_1Dec {
+    static constexpr int kElems = 32, kBytes = 24;
+    using Block = ScaleMin;
+    static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int, Group& g) {
+        byte_floats(five_bit_codes(blk + 4), code_offset(0), g);
+        k.apply(g);
+    }
+};
+
 struct Q8_0Dec {
     static constexpr int kElems = 32, kBytes = 34;
     using Block = BlockScale;
@@ -81,6 +90,7 @@ bool cpu_expert_rows_classic(QuantFormat fmt, const RowJob& job) {
         case QuantFormat::Q4_0: return rows_impl<Q4_0Dec>(NoTables{}, job);
         case QuantFormat::Q4_1: return rows_impl<Q4_1Dec>(NoTables{}, job);
         case QuantFormat::Q5_0: return rows_impl<Q5_0Dec>(NoTables{}, job);
+        case QuantFormat::Q5_1: return rows_impl<Q5_1Dec>(NoTables{}, job);
         case QuantFormat::Q8_0: return rows_impl<Q8_0Dec>(NoTables{}, job);
         default: return false;
     }
