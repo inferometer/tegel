@@ -240,13 +240,16 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (!fit_chunk(stages, chunk, why, err_)) return fail(err_);
         if (!why.empty()) {
             const int64_t longest = longest_context(setups, context_, kLeastChunk);
-            return fail(why + (longest > 0 ? ": --max-context " + std::to_string(longest) + " is the most that fits" : ": no context fits") +
+            const int64_t quick = longest_context(setups, context_, chunk);
+            const std::string slow = quick > 0 && quick < longest ? " (above " + std::to_string(quick) + " long prompts are read in shorter chunks and take longer)" : "";
+            return fail(why + (longest > 0 ? ": --max-context " + std::to_string(longest) + " is the most that fits" + slow : ": no context fits") +
                         ", or free some of the card's memory" + (two ? "" : ", or add a card with --gpu 0,1"));
         }
         if (s.chunk < chunk) {
             const int64_t longest = longest_context(setups, context_, chunk);
-            const std::string better = longest > 0 ? ": --max-context " + std::to_string(longest) + " has room for them" : "";
-            basalt::log::warn("basalt mistral5", "the free VRAM has room for %d tokens of a prompt at a time, not %d, so a long prompt can take several times as long%s", s.chunk, chunk, better.c_str());
+            const std::string better = longest > 0 ? "; --max-context " + std::to_string(longest) + " gives up the longer context and keeps the speed" : "";
+            basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt can take several times as long%s",
+                              static_cast<long long>(context_), s.chunk, chunk, better.c_str());
         }
     }
     chunk_ = s.chunk;

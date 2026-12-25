@@ -14,6 +14,8 @@ a GTX 10 card.
 
 - **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 65,536 on two 8 GB cards. Longer
   ones need `split`, and `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
+  One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
+  ([MEMORY.md](../oldgpu/MEMORY.md)).
 - **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
 - **One request at a time,** text only, and no drafter: the pack holds none, so leave `spec` unset.
 
