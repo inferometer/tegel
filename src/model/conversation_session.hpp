@@ -47,7 +47,7 @@ public:
     virtual int64_t position() const = 0;
     /// Back to position 0 with empty state.
     virtual bool reset() = 0;
-    /// The most tokens one feed() takes.
+    /// The tokens one feed() takes of a long prompt.
     virtual int feed_rows() const = 0;
     /// How many of the `left` prompt tokens still to read the next feed() takes.
     virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }

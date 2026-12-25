@@ -229,7 +229,10 @@ Flow Runtime::dispatch() {
             got = r == 1 || try_next_line(line);
             while (!got && save_due() == 0.0) {
                 const BusyScope busy_scope("spill to disk");
-                if (spill_to_disk(false, 1) == 0) quiet_save.saved();
+                const Spilled s = spill_to_disk(false, 1, true);
+                if (s.stopped) quiet_save.stopped(now());
+                else if (s.written == 0 && s.refused) quiet_save.refused(now());
+                else if (s.written == 0) quiet_save.saved();
                 got = try_next_line(line);
             }
             if (got) break;
@@ -311,7 +314,7 @@ Flow Runtime::dispatch() {
                 const BusyScope busy_scope("spill to disk");
                 rt.ckd_finish();
                 rt.disk.flush();
-                for (size_t i = 0; rt.disk.enabled() && i <= rt.bs.size() && rt.spill_to_disk(false, 1) > 0; ++i)
+                for (size_t i = 0; rt.disk.enabled() && i <= rt.bs.size() && rt.spill_to_disk(false, 1).written > 0; ++i)
                     rt.disk.flush();
             }
             void model(bool down, std::string& err, std::string& reply) {

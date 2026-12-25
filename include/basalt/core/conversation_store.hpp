@@ -139,8 +139,10 @@ public:
     /// `error` when the conversation is not stored once this returns: not written (one larger than the budget is not
     /// begun, and one whose files do not fit it is not put in place, so it evicts nothing), or evicted by the budget
     /// at once.  `progress` is called while it waits for the writer thread, about once a second, and for every piece
-    /// it copies from `src`.
-    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {});
+    /// it copies from `src`.  The write ends at the next piece once `stop` is true; the files it finished stay for the next
+    /// one to find, until another write has succeeded.
+    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {},
+               const std::function<bool()>& stop = {});
     /// Whether a write() runs on the calling thread (its `progress` is running): a write() from there is refused at
     /// once, and a flush() from there would wait for that write's own end.
     bool writing_here() const;

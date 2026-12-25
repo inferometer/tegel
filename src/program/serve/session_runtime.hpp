@@ -97,7 +97,7 @@ public:
     // the solo session's and every idle slot's.
     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
     // session_park.cpp
-    size_t spill_to_disk(bool at_exit, size_t limit) override;
+    Spilled spill_to_disk(bool at_exit, size_t limit, bool yields = false) override;
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
@@ -116,12 +116,17 @@ public:
     }
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
+    /// False without the RAM for it too, with state_refused set: that costs the copy only.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    bool capture_image(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                       const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, basalt::core::ConversationSegmentPool* pool,
+                       bool reuse_restored);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
+                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr,
+                            const std::function<bool()>& stop = {});
     bool writes_beside(const basalt::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
@@ -131,11 +136,13 @@ public:
     /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
-    /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
+    /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).  `stop`: ends
+    /// the write once it is true.
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
+                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr,
+                        const std::function<bool()>& stop = {});
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;

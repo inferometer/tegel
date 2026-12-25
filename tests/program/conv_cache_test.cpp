@@ -74,21 +74,42 @@ int run_conv_cache_test() {
     }
     {
         const std::vector<int64_t> at = {100, 8000, 9000, 16000, 24000, 24100, 24200, 24300};
-        check(spaced_victim(at, at.size()) == 2, "spread along the conversation: the one whose neighbours are closest leaves");
-        check(spaced_victim(at, 2) == 1, "the anchor stays");
-        check(spaced_victim({5, 6, 7, 8, 9}, 5) == 1 && spaced_victim({5}, 1) == 0, "only the latest and the root: the oldest after the root");
+        const std::vector<uint64_t> used = {1, 2, 3, 4, 5, 6, 7, 8};
+        check(spaced_victim(at, used, at.size()) == 2, "spread along the conversation: the one whose neighbours are closest leaves");
+        check(spaced_victim(at, used, 2) == 1, "the anchor stays");
+        check(spaced_victim({5, 6, 7, 8, 9}, {9, 4, 3, 5, 6}, 5) == 2 && spaced_victim({5, 6, 7}, {1, 2, 3}, 3) == 1, "a short chain: the least recently used after the root");
+        check(spaced_victim({5, 6, 7, 8}, {9, 1, 2, 3}, 1) == 2 && spaced_victim({5, 6}, {1, 2}, 2) == 0 && spaced_victim({5, 6, 7}, {1, 2, 3}, 1) == 0,
+              "neither its anchor nor its newest leaves, the root before them");
+        for (size_t cap = 1; cap <= 5; ++cap) {
+            std::vector<int64_t> chain = {100};
+            std::vector<uint64_t> stamps = {1};
+            for (int64_t to = 1000; to <= 9000; to += 1000) {
+                chain.push_back(to);
+                stamps.push_back((uint64_t) to);
+                if (chain.size() <= cap) continue;
+                const auto v = (std::ptrdiff_t) spaced_victim(chain, stamps, chain.size());
+                chain.erase(chain.begin() + v);
+                stamps.erase(stamps.begin() + v);
+            }
+            check(chain.size() == cap && chain.back() == 9000 && (cap == 1 || chain.front() == 100), "a few checkpoints follow the chat");
+        }
         std::vector<int64_t> chain = {0};
         for (int64_t to = 500; to <= 120000; to += 500) {
             chain.push_back(to);
-            if (chain.size() > 24) chain.erase(chain.begin() + (std::ptrdiff_t) spaced_victim(chain, chain.size()));
+            if (chain.size() > 24) chain.erase(chain.begin() + (std::ptrdiff_t) spaced_victim(chain, std::vector<uint64_t>(chain.size()), chain.size()));
         }
-        const uint64_t gib = 1ull << 30, state = 64ull << 20;
+        const uint64_t gib = 1ull << 30, state = 64ull << 20, ids = 262144 * 4;   // a checkpoint's bytes, a context's tokens
         const auto big = share_ram(48 * gib, 64 * gib, state, 65536, gib), tight = share_ram(4 * gib, 32 * gib, state, 262144, 0);
         check(big.checkpoints == 12 && big.every == 8192 && big.parked == 8 * gib - 16 * state, "RAM to spare: a checkpoint every 8K tokens, an eighth of the machine in all");
-        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == 9 * state, "little left: a quarter of it, the checkpoints wider apart");
-        check(share_ram(4 * gib, 32 * gib, state, 262144, 2 * gib).parked == 2 * gib + 9 * state && share_ram(gib, 32 * gib, state, 262144, 2 * gib).parked == gib,
+        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == 9 * (state + ids), "little left: a quarter of it, the checkpoints wider apart");
+        check(share_ram(4 * gib, 32 * gib, state, 262144, 2 * gib).parked == 2 * gib + 9 * (state + ids) && share_ram(gib, 32 * gib, state, 262144, 2 * gib).parked == gib,
               "one conversation of a whole context fits where the RAM is there");
         check(share_ram(0, 32 * gib, state, 65536, gib).parked == 0, "none left: nothing is parked");
+        const auto many = share_ram(8 * gib, 32 * gib, state, 262144, gib, 40), one = share_ram(8 * gib, 32 * gib, state, 262144, gib, 1);
+        check(many.checkpoints == 40 && many.parked == gib + 41 * (state + ids), "the user's number of checkpoints fits with a whole conversation");
+        check(one.checkpoints == 1 && one.every == 393216 && share_ram(8 * gib, 32 * gib, state, 262144, gib, 0).checkpoints == 0, "one: at the turn's end");
+        using basalt::program::conv_cache::file_cache;
+        check(file_cache(40 * gib, 6 * gib) == 6 * gib && file_cache(12 * gib, 17 * gib) == 6 * gib, "weights read from their file keep half the free RAM at most");
         int64_t gap = 0;
         for (size_t i = 1; i < chain.size(); ++i) gap = std::max(gap, chain[i] - chain[i - 1]);
         check(chain.size() == 24 && chain.front() == 0 && chain[20] == 118500 && gap <= 2 * 120000 / 19, "a long chat's checkpoints stay spread");

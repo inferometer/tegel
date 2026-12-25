@@ -458,6 +458,19 @@ int run_prompt_parts_test() {
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
         check(turn_boundary(q, qn, header, kTurn, kReply, true) == -1, "the same turn again starts at its checkpoint and takes no other");
+        // a client that renders each reply anew (its thinking left out): the next turn resumes before the last reply's header
+        std::vector<int64_t> chat = q;
+        int64_t resume = header;
+        for (int t = 0; t < 3; ++t) {
+            chat.resize((size_t) resume);
+            turn(chat, kReply, 20 + t);
+            turn(chat, kUser, 30);
+            const int64_t next = (int64_t) chat.size();
+            turn(chat, kReply, 4);
+            check(turn_boundary(chat, (int64_t) chat.size(), resume, kTurn, kReply, true) == next,
+                  "a turn that resumes before a reply rendered anew takes its own checkpoint");
+            resume = next;
+        }
     }
     {
         using basalt::program::serve::idle_tail;
