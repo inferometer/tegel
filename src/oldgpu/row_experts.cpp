@@ -24,7 +24,7 @@ namespace {
 
 constexpr int kMxfp4 = static_cast<int>(backend::QuantFormat::MXFP4);
 
-constexpr int kBeside = 512;   ///< pairs of a layer the CPU computes beside the link
+constexpr int kBeside = 1024;   ///< pairs of a layer the CPU computes beside the link: a chunk of 600 rows has that many in experts of few rows
 
 /// Device bytes of a gated expert's values between the CPU's two products.
 size_t beside_hidden_bytes(const ExpertShape& s, size_t most) { return s.gated ? std::min(most, static_cast<size_t>(kBeside)) * static_cast<size_t>(s.n_ff) * 4 : 0; }
