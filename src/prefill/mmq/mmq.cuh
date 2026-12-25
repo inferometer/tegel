@@ -1135,26 +1135,29 @@ template <ggml_type type, bool fallback, int J>
 static void mul_mat_q_load_J(const size_t smpbo, bool pointer_weights, bool wide) {
     if constexpr (J <= 128) {
         if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type != GGML_TYPE_COUNT) {   // a tile size with a config
-            const int nbytes_shared = (int) mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(type, J, fallback), wide, smpbo);
-            if (nbytes_shared > 0 && (size_t) nbytes_shared <= smpbo) {
+            // the limit of each kernel by its own codes: a wide tile may hold fewer rows at once and need less
+            const auto nbytes_shared = [&](const bool w) { return mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(type, J, fallback), w, smpbo); };
+            if (nbytes_shared(false) <= smpbo) {
                 // Flat weights and per-expert pointers use distinct kernels but share the stream-k fixup.
                 ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false>);
-                mul_mat_q_raise_smem<type, J, fallback, false>(nbytes_shared);
-#if defined(BASALT_TEGEL_OLDGPU)
-                if (wide) {
-                    ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false, true>);
-                    mul_mat_q_raise_smem<type, J, fallback, false, true>(nbytes_shared);
-                }
-#else
-                GGML_UNUSED(wide);
-#endif
+                mul_mat_q_raise_smem<type, J, fallback, false>((int) nbytes_shared(false));
                 if (pointer_weights) {
                     ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, true>);
-                    mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
+                    mul_mat_q_raise_smem<type, J, fallback, true>((int) nbytes_shared(false));
                 }
                 if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
                     ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
             }
+#if defined(BASALT_TEGEL_OLDGPU)
+            if (wide && nbytes_shared(true) <= smpbo) {
+                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false, true>);
+                mul_mat_q_raise_smem<type, J, fallback, false, true>((int) nbytes_shared(true));
+                if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
+                    ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
+            }
+#else
+            GGML_UNUSED(wide);
+#endif
         }
         mul_mat_q_load_J<type, fallback, J + 8>(smpbo, pointer_weights, wide);
     }
