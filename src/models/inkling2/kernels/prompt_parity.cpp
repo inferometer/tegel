@@ -330,6 +330,7 @@ void test_dense() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 0, "the decode kernels this test compares with")) return 77;
     bool attn_only = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--attention-only") attn_only = true;

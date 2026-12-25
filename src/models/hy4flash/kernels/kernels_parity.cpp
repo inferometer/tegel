@@ -9,6 +9,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -557,7 +558,7 @@ int main() {
         peer_only = true;
         test_mmq_expert(12, "mmq experts Q4_K");
         test_mmq_expert(14, "mmq experts Q6_K");
-        test_prompt_vs_decode_nvfp4();
+        if (!basalt::test::card_below(8, 0, "the decode kernels' part of this test")) test_prompt_vs_decode_nvfp4();
         std::printf(failures ? "FAILED\n" : "all ok\n");
         return failures ? 1 : 0;
     }
