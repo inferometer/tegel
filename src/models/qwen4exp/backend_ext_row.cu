@@ -7,7 +7,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
-#include "oldgpu/row_tile.cuh"
+#include "models/qwen4exp/backend_ext_row_products.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,6 @@
 #include <string>
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
-namespace row = basalt::oldgpu::row;
 namespace {
 
 using backend::QuantFormat;
@@ -32,176 +31,16 @@ Result launch_check(const char* what) {
     return err(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// ---- products ---------------------------------------------------------------------------------------------------
+// ---- products: the kernels are in backend_ext_row_products.cuh ---------------------------------------------------
 
-constexpr int kProductThreads = 128;
-constexpr int kProductRows = kProductThreads / row::kRowThreads;   ///< rows of a block
-constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
-constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
-constexpr int kFewRowsNarrowLoads = 128;                            ///< the same where a narrow load costs as much as a wide one
-constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
-constexpr int kConvTaps = 4;
-
-template <int P>
-struct ProductsKernelArgs {
-    RowProduct p[P];
-    int end[P];      ///< one past each product's last block
-    bool lanes[P];   ///< by_lanes
-};
-
-template <bool Ahead, int V>
-__device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
-    const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
-    // One token's Q8_0 rows before sm_70: alone dot()'s tile is the faster form, among all the types of this kernel the slower.
-    if constexpr (row::kBeforeSm70 && V == 1) {
-        if (p.fmt == QuantFormat::Q8_0)
-            return p.as_bf16 ? row::dot_spans<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
-                             : row::dot_spans<QuantFormat::Q8_0, Ahead, false>(w, x, p.cols, s);
-    }
-    if (p.as_bf16)
-        return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
-                                          : row::dot<QuantFormat::Q6_K, Ahead, true>(w, x, p.cols, s);
-    switch (p.fmt) {
-#define Q4_FORMAT_CASE(F) \
-    case QuantFormat::F: return row::dot<QuantFormat::F, Ahead>(w, x, p.cols, s);
-        Q4_FORMAT_CASE(F32)
-        Q4_FORMAT_CASE(F16)
-        Q4_FORMAT_CASE(BF16)
-        Q4_FORMAT_CASE(Q8_0)
-        Q4_FORMAT_CASE(Q4_K)
-        Q4_FORMAT_CASE(Q5_K)
-        Q4_FORMAT_CASE(Q6_K)
-        Q4_FORMAT_CASE(IQ2_XXS)
-        Q4_FORMAT_CASE(IQ2_XS)
-        Q4_FORMAT_CASE(IQ2_S)
-        Q4_FORMAT_CASE(IQ3_XXS)
-        Q4_FORMAT_CASE(IQ3_S)
-        Q4_FORMAT_CASE(IQ4_NL)
-        Q4_FORMAT_CASE(IQ4_XS)
-        Q4_FORMAT_CASE(Q2_0)
-#undef Q4_FORMAT_CASE
-        default: break;
-    }
-}
+constexpr int kFewRows = 512, kLongRow = 2048;   ///< where one lane to a thread is faster
+constexpr int kFewRowsNarrowLoads = 128;       ///< the same where a narrow load costs as much as a wide one
+constexpr int kShortRow = 512;                 ///< up to here the weights are not read ahead
 
 bool by_lanes(const RowProduct& p, int few_rows) {
     using enum QuantFormat;
     return (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.rows <= few_rows && p.cols >= kLongRow &&
            (p.fmt == F32 || p.fmt == F16 || p.fmt == BF16 || p.fmt == Q8_0);
-}
-
-template <int V>
-__device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
-    const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
-    switch (p.fmt) {
-        case QuantFormat::F32: return row::dot_lanes<QuantFormat::F32>(w, x, p.cols, s);
-        case QuantFormat::F16: return row::dot_lanes<QuantFormat::F16>(w, x, p.cols, s);
-        case QuantFormat::BF16: return row::dot_lanes<QuantFormat::BF16>(w, x, p.cols, s);
-        default:
-            return p.as_bf16 ? row::dot_lanes<QuantFormat::Q8_0, true>(w, x, p.cols, s) : row::dot_lanes<QuantFormat::Q8_0>(w, x, p.cols, s);
-    }
-}
-
-/// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
-/// rows they join.
-template <int V, bool Ahead>
-__device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
-    const int tid = threadIdx.x;
-    if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
-        const int i = block * kProductThreads + tid;
-        if (i >= p.rows) return;
-#pragma unroll
-        for (int k = 0; k < V; ++k) {
-            const float v = p.x[k * p.x_stride + i];
-            p.out[k * p.out_stride + i] = p.post == RowPost::Copy ? v : math::silu(v) * p.aux[k * p.aux_stride + i];
-        }
-        return;
-    }
-    const float* x[V];
-#pragma unroll
-    for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k] * static_cast<int64_t>(p.x_stride);
-    float s[V];
-    if (lanes) {
-        const int r = block * kLaneRows + (tid >> 5);
-        product_dot_lanes(p, x, r < p.rows ? r : 0, s);
-        if (r >= p.rows || (tid & 31) != 0) return;
-#pragma unroll
-        for (int k = 0; k < V; ++k) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
-        return;
-    }
-    const int i = block * kProductRows + tid / row::kRowThreads;
-    int r = i;
-    if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
-    const bool live = i < p.rows;
-    product_dot<Ahead>(p, x, live ? r : 0, s);
-    const int lane = tid & 31;
-    const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
-    if (p.post == RowPost::GdnConv) {
-        if (!lead) return;
-        const float* w = p.aux + r * kConvTaps;
-        const float* h = p.state + r * (kConvTaps - 1);
-        float h0 = h[0], h1 = h[1], h2 = h[2];
-#pragma unroll
-        for (int k = 0; k < V; ++k) {
-            float sum = fmaf(h0, w[0], 0.0f);
-            sum = fmaf(h1, w[1], sum);
-            sum = fmaf(h2, w[2], sum);
-            sum = fmaf(s[k], w[3], sum);
-            h0 = h1, h1 = h2, h2 = s[k];
-            p.out[k * p.out_stride + r] = math::silu(sum);
-            if (p.raw != nullptr) p.raw[k * p.out_stride + r] = s[k];
-        }
-        float* to = (p.state_out != nullptr ? p.state_out : p.state) + r * (kConvTaps - 1);
-        to[0] = h0, to[1] = h1, to[2] = h2;
-        return;
-    }
-#pragma unroll
-    for (int k = 0; k < V; ++k) {
-        float* out = p.out + k * p.out_stride;
-        switch (p.post) {
-            case RowPost::Plain:
-                if (lead) out[r] = s[k];
-                break;
-            case RowPost::ScaledSilu:
-                if (lead) out[r] = math::silu(s[k] * p.scale);
-                break;
-            case RowPost::HcMix: {
-                const float v = lead ? p.aux[k * p.aux_stride + r] : 0.0f, g = math::sigmoid(s[k]);
-                float sum = 0.0f;
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    sum = fmaf(__shfl_down_sync(0xFFFFFFFFu, v, 8 * c), __shfl_down_sync(0xFFFFFFFFu, g, 8 * c), sum);
-                if (live && lane == 0) out[r] = sum * p.scale;
-                break;
-            }
-            default: break;
-        }
-    }
-}
-
-/// Products of up to V tokens each.
-template <int V, int P, bool Ahead>
-__global__ void row_products_kernel(ProductsKernelArgs<P> a) {
-    int k = 0;
-    while (static_cast<int>(blockIdx.x) >= a.end[k]) ++k;
-    const RowProduct& p = a.p[k];
-    const int block = static_cast<int>(blockIdx.x) - (k > 0 ? a.end[k - 1] : 0);
-    if constexpr (V >= 4)
-        if (p.tokens == 4) return run_product<4, Ahead>(p, block, a.lanes[k]);
-    if constexpr (V >= 3)
-        if (p.tokens == 3) return run_product<3, Ahead>(p, block, a.lanes[k]);
-    if constexpr (V >= 2)
-        if (p.tokens == 2) return run_product<2, Ahead>(p, block, a.lanes[k]);
-    run_product<1, Ahead>(p, block, a.lanes[k]);
-}
-
-template <int V, int P, bool Ahead>
-void launch_products(const RowProductsArgs& args, const int* end, const bool* lanes) {
-    ProductsKernelArgs<P> ka;
-    for (int i = 0; i < args.count; ++i) ka.p[i] = args.products[i], ka.end[i] = end[i], ka.lanes[i] = lanes[i];
-    static_assert(sizeof(ka) <= 4096, "a launch takes at most 4 KiB of arguments");
-    row_products_kernel<V, P, Ahead><<<static_cast<unsigned>(end[args.count - 1]), kProductThreads, 0,
-                                       static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
 }
 
 // ---- hyper-connections ------------------------------------------------------------------------------------------
@@ -477,9 +316,8 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         }
         end[i] = blocks;
     }
-    constexpr int kFew = 20;   // what one token's layer needs at most
     const auto launch = [&]<bool Ahead>() {
-        if (most == 1 && args.count <= kFew) launch_products<1, kFew, Ahead>(args, end, lanes);
+        if (most == 1 && args.count <= kFewProducts) launch_products<1, kFewProducts, Ahead>(args, end, lanes);
         else if (most <= 2) launch_products<2, kRowProducts, Ahead>(args, end, lanes);
         else launch_products<kRowTokens, kRowProducts, Ahead>(args, end, lanes);
     };

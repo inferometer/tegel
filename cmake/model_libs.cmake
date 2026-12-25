@@ -48,6 +48,12 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
+    src/models/qwen4exp/backend_ext_row_products_v1.cu
+    src/models/qwen4exp/backend_ext_row_products_v1_ahead.cu
+    src/models/qwen4exp/backend_ext_row_products_v2.cu
+    src/models/qwen4exp/backend_ext_row_products_v2_ahead.cu
+    src/models/qwen4exp/backend_ext_row_products_v4.cu
+    src/models/qwen4exp/backend_ext_row_products_v4_ahead.cu
     src/models/qwen4exp/backend_ext_qsa.cu
     src/models/qwen4exp/oldgpu_history.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
