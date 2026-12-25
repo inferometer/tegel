@@ -1,5 +1,5 @@
-// tests/backend/backend_cpu_expert_rows_test.cpp - the AVX2 rows of the K, classic, FP4/FP8 and IQ1 formats give the bits
-// of the scalar decoder in the 32-lane order, for any number of rows and tokens, and that decoder the values of the
+// tests/backend/backend_cpu_expert_rows_test.cpp - the AVX2 rows of the K, classic, FP4/FP8, IQ4 and IQ1 formats give the
+// bits of the scalar decoder in the 32-lane order, for any number of rows and tokens, and that decoder the values of the
 // independent one in include/basalt/artifact/dequant.hpp.  The engine applies the scales behind an NVFP4 expert.
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/cpu_expert_kernels.hpp"
@@ -29,7 +29,8 @@ constexpr Type kTypes[] = {
     {QuantFormat::Q5_1, basalt::dequantize_q5_1}, {QuantFormat::Q4_1, nullptr},
     {QuantFormat::Q3_K, basalt::dequantize_q3_K}, {QuantFormat::Q2_K, nullptr},
     {QuantFormat::NVFP4, basalt::dequantize_nvfp4}, {QuantFormat::MXFP8, basalt::dequantize_mxfp8},
-    {QuantFormat::IQ1_S, nullptr}, {QuantFormat::IQ1_M, nullptr},
+    {QuantFormat::IQ1_S, nullptr}, {QuantFormat::IQ1_M, nullptr}, {QuantFormat::MXFP4, basalt::dequantize_mxfp4},
+    {QuantFormat::IQ4_NL, basalt::dequantize_iq4_nl}, {QuantFormat::IQ4_XS, basalt::dequantize_iq4_xs},
 };
 
 int failures = 0;
@@ -50,7 +51,7 @@ void check_type(const Type& type, std::mt19937& rng) {
     const QuantFormat fmt = type.fmt;
     int elems = 0, bytes = 0;
     if (!detail::format_geometry(fmt, elems, bytes)) return fail(fmt, "has no geometry");
-    const int rows = 33, tokens = 5;
+    constexpr int rows = 33, tokens = 33;   // rows in kUnpacked's order take the tokens in several passes
     for (const int cols : {elems, 3 * elems, 2560}) {
         const int64_t rb = detail::format_row_bytes(fmt, cols);
         std::vector<uint8_t> w(static_cast<size_t>(rows * rb));
@@ -80,7 +81,7 @@ void check_type(const Type& type, std::mt19937& rng) {
         for (const float v : want)
             if (!std::isfinite(v)) return fail(fmt, "reference is not finite");
         for (const int n : {1, 2, rows})
-            for (int nt = 1; nt <= tokens; ++nt) {
+            for (const int nt : {1, 2, 3, 4, 5, 13, tokens}) {
                 const float* act[tokens];
                 float* out[tokens];
                 for (int t = 0; t < nt; ++t) {
@@ -93,6 +94,28 @@ void check_type(const Type& type, std::mt19937& rng) {
                     if (std::memcmp(out[t], want.data() + t * rows, static_cast<size_t>(n) * sizeof(float)) != 0)
                         return fail(fmt, "AVX2 rows differ from the scalar ones");
             }
+    }
+}
+
+/// Every scale byte with every code of MXFP4: a block with that code alone, so the row's sum is the weight.
+void check_mxfp4_scales() {
+    constexpr int codes = 16, rows = 256 * codes, cols = 32, bytes = 17;
+    std::vector<uint8_t> w(static_cast<size_t>(rows * bytes));
+    for (int r = 0; r < rows; ++r) {
+        uint8_t* blk = w.data() + r * bytes;
+        blk[0] = static_cast<uint8_t>(r / codes);
+        blk[1 + r % 16] = static_cast<uint8_t>(r / codes % 2 == 0 ? r % codes : (r % codes) << 4);
+    }
+    const std::vector<float> ones(static_cast<size_t>(cols), 1.0f);
+    std::vector<float> got(static_cast<size_t>(rows));
+    const float* act = ones.data();
+    float* out = got.data();
+    if (!common::cpu_expert_rows_avx2(QuantFormat::MXFP4, w.data(), bytes, cols, &act, 1, &out, rows))
+        return fail(QuantFormat::MXFP4, "has no AVX2 rows");
+    for (int r = 0; r < rows; ++r) {
+        const float want = detail::dot_row(QuantFormat::MXFP4, w.data() + r * bytes, cols, act);
+        if (std::memcmp(&want, &got[static_cast<size_t>(r)], sizeof want) != 0)
+            return fail(QuantFormat::MXFP4, "a scale and code differ from the scalar decoder's");
     }
 }
 
@@ -163,6 +186,7 @@ int main() {
     }
     std::mt19937 rng(7);
     for (const Type& type : kTypes) check_type(type, rng);
+    check_mxfp4_scales();
     check_scale_tail(rng);
     std::printf("%s backend_cpu_expert_rows_test: %zu formats, %d failure(s)\n", failures == 0 ? "PASS" : "FAIL",
                 std::size(kTypes), failures);
