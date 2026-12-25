@@ -11,14 +11,18 @@ because most of a token's work is there.
 | Model | Routed experts | Dense matrices | State |
 |---|---|---|---|
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
-| NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
+| NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Qwen3.8-27B (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ2, IQ3, IQ4 | decoded value by value: expect it to be slow |
 | Every other model | | | not brought up on old GPUs yet |
 
-NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) convert only with `--compat-bf16`, which rounds the
-experts again to MXFP4. The pack is then as large as a 4-bit one and no more accurate than its source, so there is no
-reason to use them yet.
+NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) keep them when converted without `--compat-bf16`; that
+flag rounds the experts again to MXFP4, for the runtime of newer cards, which reads nothing else.
+
+MXFP4 is the fastest expert type for NemoChonk when the experts do not all fit on the cards. About 84 % of an expert's
+hidden values are zero after its squared ReLU, so RAM holds the second matrix by columns and the CPU reads only the
+columns of the others. The IQ types store four or eight neighbours of a row as one code and cannot be laid out that way.
+They need less memory instead.
 
 ## Qwen4 and Qwen3.8-Flash-Next
 
@@ -75,7 +79,8 @@ MXFP4 is the exception in NemoChonk, where it has kernels of its own on the inte
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`.
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. With less than 64 GB of RAM, an
+  IQ3 build.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_formats.cuh`,
 `mmq::supported` (`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and

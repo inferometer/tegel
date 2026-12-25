@@ -1,5 +1,6 @@
 // tests/core/expert_card_test.cpp - an expert card's places and upload ring bring the bytes they were given (needs a GPU).
 #include "basalt/core/expert_card.hpp"
+#include "swapped_form.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -83,7 +84,7 @@ int main() {
     {
         ExpertCard::Part& p = c.take();
         std::vector<ExpertCard::Stay> stay;
-        for (int i = 0; i < 8; ++i) stay.push_back({(size_t) (7 - i), i * 3, i % 2 ? home + (size_t) i * kBlob : nullptr, kBlob});
+        for (int i = 0; i < 8; ++i) stay.push_back({(size_t) (7 - i), i * 3, i % 2 ? home + (size_t) i * kBlob : nullptr, {kBlob, 0}});
         ok &= c.wait(p, err) && c.done(p, stay, err);
         for (int r = 0; r < kParts; ++r) ok &= c.send({{0, pinned, true}}, {kBlob, 0}, err) && c.done(c.take(), err);
         ok &= c.settled(err);
@@ -119,7 +120,7 @@ int main() {
         ExpertCard::Part& p = two.take();
         std::fill(home, home + 2 * kBlob, uint8_t{7});
         ok &= two.wait(p, err) && p.size.bytes == kSmall && cudaStreamSynchronize(s) == cudaSuccess && starts(p.blob(0), 40, kSmall, kZeros) && starts(p.blob(1), 41, kSmall, kZeros);
-        ok &= two.done(p, {{0, 4, home, kBlob}, {1, 5, home + kBlob, kSmall}}, err) && two.settled(err);   // a large place and a small one
+        ok &= two.done(p, {{0, 4, home, {kBlob, 0}}, {1, 5, home + kBlob, {kSmall, kZeros}}}, err) && two.settled(err);   // a large place and a small one
         ok &= starts(two.place(4), 40, kSmall, kZeros) && starts(two.place(5), 41, kSmall, kZeros) && starts(two.place(6), 6, kBlob, 0);
         ok &= std::equal(home, home + kBlob, loose.begin() + (std::ptrdiff_t) (4 * kBlob)) &&
               std::equal(home + kBlob, home + kBlob + kSmall, loose.begin() + (std::ptrdiff_t) (5 * kBlob)) &&
@@ -127,6 +128,39 @@ int main() {
     }
     check(ok, "a part of small experts leaves nothing of the large ones before it, on the card or in host memory");
     two.close();
+
+    // RAM has a form of its own: a part's experts from there and from the file end up alike, those that leave go back in it
+    const SwappedHalves form(kBlob);
+    const ExpertCard::Size swapped{kBlob, 0, &form};
+    std::vector<uint8_t> none;
+    for (int e = 0; e < kExperts; ++e) form.from_file(pinned + (size_t) e * kBlob, none);
+    const auto in_ram = [&](const uint8_t* ram, int e) { return std::equal(ram, ram + kBlob, pinned + (size_t) e * kBlob); };
+    ExpertCard own;
+    std::vector<ExpertCard::Resident> first;
+    for (int e = 0; e < 20; ++e) first.push_back({loose.data() + (size_t) e * kBlob, swapped});
+    ok = own.open({device, s, kBlob, kParts, form.scratch_bytes()}, err) && own.fill(first, 1, kExperts, err);
+    for (int r = 0; r < kParts; ++r) {
+        std::vector<ExpertCard::Source> of;
+        for (int i = 0; i < ExpertCard::kPartExperts; ++i) {
+            const bool ram = r == 0 ? i % 5 != 2 : i > 2;   // runs of four, and a longer one
+            of.push_back({30 + r * 16 + i, (ram ? pinned : loose.data()) + (size_t) (30 + r * 16 + i) * kBlob, ram});
+        }
+        ok &= own.send(of, swapped, err);
+    }
+    for (int r = 0; r < kParts; ++r) {
+        ExpertCard::Part& p = own.take();
+        ok &= own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess;
+        for (size_t i = 0; i < p.experts.size(); ++i) ok &= same(p.blob(i), p.experts[i]);
+        ok &= own.done(p, {{3, 2 * r, home + (size_t) r * kBlob, swapped}, {9, 2 * r + 1, nullptr, swapped}}, err);
+    }
+    ok &= own.settled(err);
+    for (int r = 0; r < kParts; ++r) ok &= same(own.place(2 * r), 33 + 16 * r) && same(own.place(2 * r + 1), 39 + 16 * r) && in_ram(home + (size_t) r * kBlob, 2 * r);
+    check(ok, "a part's experts leave RAM's form, and an expert goes back in it");
+    own.uploads().start(7, own.place(7), pinned + 60 * kBlob, swapped, {home, swapped});
+    own.uploads().start(8, own.place(8), loose.data() + 61 * kBlob, {kBlob, 0});
+    ok = own.uploads().collect(true, err) && own.holds(7) && own.holds(8) && same(own.place(7), 60) && same(own.place(8), 61) && in_ram(home, 7);
+    check(ok, "and so do the uploads beside decoded tokens");
+    own.close();
     cudaFreeHost(home);
     cudaFree(room);
     cudaFreeHost(pinned);

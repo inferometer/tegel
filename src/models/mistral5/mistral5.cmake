@@ -22,7 +22,7 @@ target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 if(BASALT_TEGEL_OLDGPU)
-  target_sources(model_mistral5 PRIVATE src/models/mistral5/oldgpu/model.cpp src/models/mistral5/oldgpu/stage.cpp)
+  target_sources(model_mistral5 PRIVATE src/models/mistral5/oldgpu/model.cpp src/models/mistral5/oldgpu/stage.cpp src/models/mistral5/oldgpu/head_part.cpp)
 endif()
 
 if(BUILD_TESTING)

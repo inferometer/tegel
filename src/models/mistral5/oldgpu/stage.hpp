@@ -3,6 +3,7 @@
 // residual streams.
 #pragma once
 
+#include "models/mistral5/oldgpu/head_part.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
@@ -10,6 +11,7 @@
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
 
+#include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 
 #include <cuda_runtime.h>
@@ -20,7 +22,10 @@
 
 namespace basalt::models::mistral5::oldgpu {
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
-using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
+using basalt::oldgpu::find_top, basalt::oldgpu::has_columns, basalt::oldgpu::lay, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
+
+/// Every expert is as large as its two matrices' types say and lies inside the section.
+bool check_experts(const Pack& p, std::string& err);
 
 class Stage {
 public:
@@ -33,6 +38,8 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
+        int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
     ~Stage();
@@ -50,10 +57,12 @@ public:
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
     bool drain(std::string& err);
-    /// The blocks over `rows` rows from position pos0, moving the state past them.
-    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
-    /// The logits of row `row` of the last forward (the last stage).
-    bool logits(int row, float* host, std::string& err);
+    static constexpr int kFewRows = 64;        ///< a prompt of at most this many has the bits of single rows
+    /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
+    /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
+    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
+    bool logits(int row, HeadPart* rest, float* host, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
@@ -65,10 +74,14 @@ public:
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once
     static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
-    static constexpr int kFewRows = 64;        ///< a prompt chunk of at most this many has the bits of single rows
 
     struct Port {
         const float *read = nullptr, *write = nullptr, *retain = nullptr;
+    };
+    /// Matrices of any types whose outputs lie side by side.
+    struct Joined {
+        std::vector<Matrix> parts;
+        int n_out = 0;
     };
     struct Block {
         Kind kind = Kind::Gdp;
@@ -78,11 +91,13 @@ private:
         Port attn, ffn;
         Matrix up, down;           ///< the dense MLP, or the shared expert
         // DeltaProduct
-        Matrix gdp_in, gdp_out;
+        Joined gdp_in;
+        Matrix gdp_out;
         Matrix gdp_ab;
         const float *gdp_conv = nullptr, *gdp_a_log = nullptr, *gdp_dt_bias = nullptr, *gdp_norm = nullptr;
         // sparse attention
-        Matrix qkv, attn_out, idx_q;
+        Joined qkv;
+        Matrix attn_out, idx_q;
         Matrix idx_kw;                          ///< the keys, then the weights
         Matrix idx_k, idx_w;                   ///< or the two apart
         const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
@@ -95,16 +110,23 @@ private:
     bool take(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
     bool take_host(T*& p, size_t count, std::string& err);
-    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
+    /// The first `load` of the tensor's `bytes`, and `tail` zeros behind them.
+    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, uint64_t tail, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
+    /// `rows`: only the first ones of n_out.
+    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows = 0);
+    /// The matrix `name`, or its parts `name.0`, `name.1`, ... from the first row on.
+    bool joined(const std::string& name, int64_t n_out, int64_t n_in, Joined& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     /// The stage's setup in the experts' terms, once its blocks are known.
     RoutedExperts::Setup experts_setup();
     bool load(std::string& err);
     bool buffers(std::string& err);
 
+    /// The MLPs' second matrices by rows for the tensor cores, by columns for all other products.
+    bool lay_downs(bool cores, std::string& err);
     /// `cores`: see Dense::run.
+    bool product(const Joined& m, const float* x, float* out, int rows, bool cores, std::string& err);
     bool mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
@@ -114,9 +136,9 @@ private:
     Setup s_;
     Geometry g_;
     bool counting_ = false;              ///< take() counts and gives nothing (need)
-    uint64_t counted_ = 0;
+    backend::WeightMemory::Count counted_;
     cudaStream_t stream_ = nullptr;
-    cudaEvent_t routed_ev_ = nullptr;
+    cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
@@ -124,7 +146,8 @@ private:
     int64_t chunk_pos_ = 0;
     Matrix head_;
     Dense dense_;
-    bool q8_ = false;                    ///< a matrix is Q8_0
+    Dense::Room dense_room_;
+    uint8_t* spare_[2] = {};              ///< room for an MLP's second matrix and a shared expert's (lay_downs)
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     RoutedExperts experts_;
@@ -149,7 +172,7 @@ private:
     // host memory the card reads or writes
     float* emb_h_ = nullptr;
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
-    float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
+    float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
 };
 

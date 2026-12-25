@@ -155,7 +155,7 @@ public:
     const std::string& refused() const { return pin_.refused; }
 
     /// The expert's bytes here, or nullptr.
-    const uint8_t* find(int64_t layer, int64_t expert) const { return in_ram(places_.at(layer, expert)); }
+    uint8_t* find(int64_t layer, int64_t expert) const { return in_ram(places_.at(layer, expert)); }
     /// The expert's place is empty from now on: nothing reads it any more.
     void leave(int64_t layer, int64_t expert) { places_.leave(layer, expert); }
     /// A place for the expert, which the caller fills, or nullptr when no empty one is large enough.

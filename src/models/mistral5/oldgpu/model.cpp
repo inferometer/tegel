@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/mistral5/meta.hpp"
+#include "models/mistral5/oldgpu/attend_part.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -58,7 +59,7 @@ bool helper_fits(const Stage::Setup& s, std::string& why, std::string& err) {
     const uint64_t experts = static_cast<uint64_t>(s.pack->geo.n_expert) * s.pack->experts.front().blob_bytes;
     if (need.main + s.keep_free > main)
         why = "every layer on the main card takes " + gib(need.main + s.keep_free) + " with a context of " + std::to_string(s.context) + ", and " + gib(main) + " are free";
-    else if (need.helper + s.keep_free + experts > helper)
+    else if (need.helper + HeadPart::bytes(*s.pack) + s.keep_free + experts > helper)
         why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
     return true;
 }
@@ -102,10 +103,10 @@ float* SecondStage::buffer(std::string& err) {
     return streams_[queued_ % 2];
 }
 
-void SecondStage::queue(int rows, int64_t pos) {
+void SecondStage::queue(int rows, int64_t pos, bool cores) {
     {
         const std::lock_guard<std::mutex> lock(mu_);
-        jobs_[queued_ % 2] = {rows, pos};
+        jobs_[queued_ % 2] = {rows, pos, cores};
         ++queued_;
     }
     cv_.notify_all();
@@ -129,7 +130,7 @@ void SecondStage::work() {
         const bool skip = !failed_.empty();
         lock.unlock();
         std::string err;
-        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, err) && stage.drain(err));
+        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, j.cores, err) && stage.drain(err));
         lock.lock();
         if (!ok) failed_ = err;
         ++done_;
@@ -142,7 +143,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "mistral5: one slot only on this card"};
     if (req.vision) return {model::Status::NotImplemented, "mistral5: this card's runtime reads no images"};
-    if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
+    if (!open_pack(req.paths.front(), pack_, err_) || !check_experts(pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
     desc_.n_layers = static_cast<int64_t>(g.blocks.size());
@@ -168,6 +169,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
     const bool two = req.gpus.cards.size() > 1;
+    s.half_cores = std::all_of(req.gpus.cards.begin(), req.gpus.cards.end(), [](const model::GpuCards::Card& c) {
+        const core::OnDevice on(c.device);
+        return has_prompt_attend();
+    });
+    if (two) s.head_rows = HeadPart::first(g);
     bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
     if (helper) {
         if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
@@ -184,6 +190,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
         s.last = cut_blocks(g, share);
+    }
+    if (two) {   // before the experts take the rest of the cards
+        head_rest_ = std::make_unique<HeadPart>();
+        if (!head_rest_->open(pack_, map_.data(), helper ? s.helper : s.device, err_)) return fail(err_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
@@ -224,12 +234,13 @@ bool Model::reset() {
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
-    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, err_)) return false;
+    const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
+    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_)) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !s.give_streams(across, n, err_)) return false;
-        if (prompt) second_->queue(n, pos_);
-        else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, err_)) return false;
+        if (prompt) second_->queue(n, pos_, cores);
+        else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
     pos_ += n;
     last_rows_ = n;
@@ -239,7 +250,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
-    return stages_.back()->logits(row, out.data(), err_);
+    return stages_.back()->logits(row, head_rest_.get(), out.data(), err_);
 }
 
 void Model::running_state(core::RunningState& s) const {

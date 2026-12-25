@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/copy_crew.hpp"
+#include "basalt/core/expert_form.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_uploads.hpp"
 
@@ -23,17 +24,15 @@ public:
     static constexpr int kPartExperts = 16;
     static constexpr int kUploads = 4;           ///< experts on their way into places beside decoded tokens
 
-    /// An expert's bytes, and the zeros a card keeps after them for kernels that read on past the last row.
-    struct Size {
-        size_t bytes = 0, zeros = 0;
-    };
+    using Size = ExpertSize;
     struct Setup {
         int device = 0;
         cudaStream_t stream = nullptr;           ///< the owner's, on which the experts are read
         size_t blob_bytes = 0;                   ///< an expert's room: the largest one's bytes and zeros
         int parts = 0;
+        size_t scratch_bytes = 0;                ///< the most an expert's form needs
     };
-    /// An expert's bytes in host memory. `pinned`: the card's link can read them where they are.
+    /// An expert's bytes in host memory. `pinned`: in the RAM tier, in its form there, where the card's link can read them.
     struct Source {
         int32_t expert = 0;
         const uint8_t* from = nullptr;
@@ -94,7 +93,7 @@ public:
         size_t at = 0;                           ///< in the part
         int32_t place = 0;
         uint8_t* keep = nullptr;                 ///< page-locked
-        size_t keep_bytes = 0;                   ///< the leaving expert's
+        Size keep_size;                          ///< the leaving expert's
     };
     bool done(const Part& p, const std::vector<Stay>& stay, std::string& err);
     bool settled(std::string& err);
@@ -113,7 +112,7 @@ private:
     ExpertUploads uploads_;
     CopyCrew crew_;
     cudaStream_t copy_ = nullptr, stay_ = nullptr;
-    uint8_t* ring_mem_ = nullptr;
+    uint8_t *ring_mem_ = nullptr, *scratch_ = nullptr;   ///< scratch_: stay_'s
     std::vector<Part> ring_;
     HostPart host_[kHostParts];
     unsigned next_ = 0, next_host_ = 0;

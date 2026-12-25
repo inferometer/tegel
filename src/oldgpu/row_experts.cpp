@@ -6,6 +6,7 @@
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/down_by_column.hpp"
 
 #include <algorithm>
 #include <set>
@@ -172,6 +173,13 @@ private:
 
 }  // namespace
 
+RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who) : act_(act), who_(who) {
+    shape_ = std::move(shape);
+    const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
+    for (const ExpertLayer& l : shape_.layers)
+        forms_.push_back(!shape_.gated && l.down_type == kMxfp4 && down.has_columns() ? std::make_unique<DownByColumn>(down, l.down_at) : nullptr);
+}
+
 bool RowExperts::rounds() const {
     int device = 0, major = 0, minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
@@ -215,6 +223,7 @@ bool RowExperts::on_cpu(const Host& h, std::string& err) const {
     p.n_embd = shape_.n_in, p.n_ff = shape_.n_ff, p.n_expert = shape_.n_expert;
     p.gate_up_fmt = backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), p.down_fmt = backend::quant_format_from_type(static_cast<uint16_t>(l.down_type));
     p.blobs = h.blobs;
+    p.down_by_column = h.ram_form && ram_form(h.layer) != nullptr;
     p.scale_tail = p.gate_up_fmt == backend::QuantFormat::NVFP4 && p.down_fmt == backend::QuantFormat::NVFP4;
     p.gated = shape_.gated;
     if (shape_.gated) {

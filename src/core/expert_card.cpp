@@ -21,7 +21,8 @@ bool ExpertCard::open(const Setup& s, std::string& err) {
     s_ = s;
     if (!good(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
         !good(cudaStreamCreateWithFlags(&stay_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
-        !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), ring_bytes(s.parts, s.blob_bytes)), "the experts' upload buffer", err))
+        !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), ring_bytes(s.parts, s.blob_bytes)), "the experts' upload buffer", err) ||
+        (s.scratch_bytes > 0 && !good(cudaMalloc(reinterpret_cast<void**>(&scratch_), s.scratch_bytes), "the experts' upload buffer", err)))
         return false;
     ring_.resize(static_cast<size_t>(s.parts));
     for (size_t i = 0; i < ring_.size(); ++i) {
@@ -50,8 +51,8 @@ void ExpertCard::close() {
         if (p.read != nullptr) cudaEventDestroy(p.read);
     }
     ring_.clear();
-    if (ring_mem_ != nullptr) cudaFree(ring_mem_);
-    ring_mem_ = nullptr;
+    for (uint8_t** m : {&ring_mem_, &scratch_})
+        if (*m != nullptr) cudaFree(std::exchange(*m, nullptr));
     for (HostPart& h : host_) {
         cudaFreeHost(h.mem);
         if (h.copied != nullptr) cudaEventDestroy(h.copied);
@@ -82,7 +83,7 @@ bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64
             if (!cache_.fill_slot(static_cast<int32_t>(at + i), h.mem + static_cast<size_t>(i) * s_.blob_bytes, copy_, err, static_cast<int64_t>(of(i).size.bytes))) return false;
         if (!good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     }
-    return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err);
+    return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err, s_.scratch_bytes);
 }
 
 bool ExpertCard::time_link(double& speed, std::string& err) {
@@ -125,7 +126,15 @@ bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string
             return false;
     if (!pieces.empty() && !good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     ++ahead_;
-    return good(cudaEventRecord(p.copied, copy_), "an expert copy", err);
+    if (!good(cudaEventRecord(p.copied, copy_), "an expert copy", err)) return false;
+    if (size.form == nullptr) return true;
+    // beside the link and the owner's stream
+    if (!good(cudaStreamWaitEvent(stay_, p.copied, 0), "an expert copy", err)) return false;
+    for (size_t i = 0, n; i < experts.size(); i += std::max<size_t>(n, 1)) {
+        for (n = 0; i + n < experts.size() && n < ExpertForm::kBatch && experts[i + n].pinned;) ++n;
+        if (n > 0 && !good(size.form->to_card(stay_, p.dev + i * s_.blob_bytes, s_.blob_bytes, static_cast<int>(n), scratch_), "an expert's form", err)) return false;
+    }
+    return good(cudaEventRecord(p.copied, stay_), "an expert copy", err);
 }
 
 ExpertCard::Part& ExpertCard::take() {
@@ -138,8 +147,12 @@ bool ExpertCard::done(const Part& p, const std::vector<Stay>& stay, std::string&
     if (!done(p, err)) return false;
     if (stay.empty()) return true;
     if (!good(cudaStreamWaitEvent(stay_, p.read, 0), "an expert's place", err)) return false;
+    const auto back = [&](const Stay& e) {
+        return e.keep_size.form != nullptr ? e.keep_size.form->to_ram(stay_, place(e.place), e.keep, scratch_)
+                                           : cudaMemcpyAsync(e.keep, place(e.place), e.keep_size.bytes, cudaMemcpyDeviceToHost, stay_);
+    };
     for (const Stay& e : stay)
-        if ((e.keep != nullptr && !good(cudaMemcpyAsync(e.keep, place(e.place), e.keep_bytes, cudaMemcpyDeviceToHost, stay_), "an expert's way back", err)) ||
+        if ((e.keep != nullptr && !good(back(e), "an expert's way back", err)) ||
             !good(cudaMemcpyAsync(place(e.place), p.blob(e.at), p.size.bytes + p.size.zeros, cudaMemcpyDeviceToDevice, stay_), "an expert's place", err))
             return false;
     return good(cudaEventRecord(p.read, stay_), "an expert's place", err);
