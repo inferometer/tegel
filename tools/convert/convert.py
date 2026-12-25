@@ -115,12 +115,11 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
 
 From a Muse Glimmer 1.5 30B GGUF (tools/convert/arch/museglimmer.py)
   --gguf FILE        a GGUF with general.architecture `muse-glimmer` (e.g. GSQ-RCO IQ3_S; the text model only): every
-                     tensor keeps its type and bytes -- mixed K/IQ quantized projections and head stay in `gguf`,
-                     float norms and the BF16 token embedding also in `dense`/`dense.index` -- and the metadata is
-                     normalized to `museglimmer.*` with q_scale, output_multiplier, post_norm_epsilon, vocab_size and
-                     image/video token ids derived from the GGUF. --dry-run and --verify work. A DFlash GGUF (arch
-                     `dflash`, Q4_K/Q6_K/F32) and --mmproj/--drafter/--sections-from are refused: the DFlash drafter and
-                     vision tower are converted from Meta's NVFP4 release with --checkpoint [--drafter DIR]
+                     tensor keeps its type and bytes in `gguf`, and the metadata is normalized to `museglimmer.*` with
+                     q_scale, output_multiplier, post_norm_epsilon, vocab_size and image/video token ids derived from the
+                     GGUF. --dry-run and --verify work; --mmproj and --sections-from are refused
+  --drafter FILE     its DFlash 2 drafter's GGUF (general.architecture `dflash`), added as dflash.* tensors, every byte as
+                     stored; --verify takes the same --drafter FILE
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -343,6 +342,8 @@ def convert(a) -> None:
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
+        if getattr(a, "drafter", None):
+            arch.add_drafter(model, Path(a.drafter))
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
@@ -363,7 +364,7 @@ def convert(a) -> None:
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = S.Dense(model, a.compat_bf16, arch) if arch.dense_section else None
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = (S.Experts(model, arch.expert_layers(model), arch.expert_roles)
                        if any(n.endswith("_exps.weight") for n in model.where) else None)
@@ -406,8 +407,9 @@ def convert(a) -> None:
             if draft_dir:
                 import checkpoint_deepseek41 as D
                 draft_sources = D.write_dspark(job, dspark, kv, a.name, a.workers, source_record)
-            job.chunks("dense", dense.chunks())
-            job.bytes("dense.index", dense.index_text())
+            if arch.dense_section:
+                job.chunks("dense", dense.chunks())
+                job.bytes("dense.index", dense.index_text())
             if experts is not None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
@@ -523,7 +525,7 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
                                for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records if dense is not None else []},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
@@ -765,7 +767,8 @@ def main():
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
+                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with a Muse Glimmer --gguf: its "
+                    "DFlash 2 drafter's GGUF, added as dflash.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
@@ -902,7 +905,7 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, drafter=a.drafter)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -1034,9 +1037,7 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch == "dflash":
-        ap.error("a DFlash GGUF is Muse Glimmer 1.5's DFlash 2 drafter, not a standalone model pack: the engine's "
-                 "dflash.* loader reads Meta's NVFP4 assistant release (NVFP4_PLANES/BF16) attached with "
-                 "--checkpoint DIR --drafter DIR; the Q4_K/Q6_K/F32 GGUF drafter is not converted")
+        ap.error("a DFlash GGUF is a drafter, not a model: --gguf takes the Muse Glimmer GGUF, --drafter this one")
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

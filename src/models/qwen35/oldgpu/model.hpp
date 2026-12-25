@@ -27,6 +27,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    void reading(int64_t tokens) override { how_ = tokens > basalt::oldgpu::attention::kFewRows ? Stage::Rows::long_prompt : Stage::Rows::prompt; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !split() || behind_.settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
@@ -66,6 +67,7 @@ private:
     float* rows_h_ = nullptr;            ///< page-locked: a chunk's embeddings
     std::vector<float> few_h_;           ///< the drafter's
     int64_t pos_ = 0;
+    Stage::Rows how_ = Stage::Rows::prompt;   ///< the prompt being read, by its length alone
     int64_t fed_pos_ = 0;                ///< of the last feed()
     int fed_rows_ = 0;
     bool fed_prompt_ = false;

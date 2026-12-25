@@ -1,10 +1,11 @@
 // src/oldgpu/dense.cpp - see dense.hpp.
 #include "oldgpu/dense.hpp"
 
+#include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
-#include "oldgpu/dense_rows.hpp"
 #include "oldgpu/q8_columns.hpp"
+#include "oldgpu/row_product.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -38,13 +39,17 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in) {
         case kQ8: return static_cast<uint64_t>(n_out * mx::q8_row_bytes(n_in));
         case kBf16: return static_cast<uint64_t>(n_out * n_in) * 2;
         case kMxfp8: return static_cast<uint64_t>(n_out * mx::mxfp8_row_bytes(n_in));
-        default: return static_cast<uint64_t>(n_out) * rows_bytes(type, n_in);
+        default: {
+            const auto f = static_cast<backend::QuantFormat>(type);
+            if (n_in % 256 != 0 || !row_product_takes(f, n_in)) return 0;
+            return static_cast<uint64_t>(n_out * (n_in / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f));
+        }
     }
 }
 
 uint64_t matrix_tail(int type, int64_t n_in) { return !on_half(type) && mmq::built() && mmq::supported(type) ? mmq::read_past_bytes(type, n_in) : 0; }
 
-bool has_columns(const Matrix& m) { return m.type == kQ8 && m.tail == 0 && Q8Shape{m.n_out, m.n_in}.has_columns(); }
+bool has_columns(const Matrix& m) { return m.type == kQ8 && !m.on_cpu && m.tail == 0 && Q8Shape{m.n_out, m.n_in}.has_columns(); }
 
 bool lay(cudaStream_t s, Matrix& m, bool by_column, uint8_t*& spare, std::string& err) {
     if (m.by_column == by_column) return true;
@@ -123,6 +128,7 @@ bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int
     if (!same_x) coded_ = nullptr;
     if (ld_out == 0) ld_out = m.n_out;
     const int ld = static_cast<int>(ld_out);
+    cores = cores && (half_cores_ || !on_half(m.type));
     if (m.by_column) {
         if (cores && m.int8) return err = "a matrix by columns has no product on the tensor cores", false;
         cudaError_t e = cudaSuccess;
@@ -131,11 +137,11 @@ bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
-    if (!on_half(m.type) && !(cores && m.int8)) {
-        if (m.type == kQ8) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err, ld);
-        return rows_run(s, m, x, out, ld_out, rows, err);
+    if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
+        if (m.type == kQ8 && !m.on_cpu) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err, ld);
+        return row_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, x, out, ld_out, rows, err);
     }
-    if (!cores || (on_half(m.type) && !half_cores_)) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
+    if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);
     const bool held = layout >= 0 && coded_ == x && coded_as_ == layout;
     for (int r = 0; r < rows; r += kPiece) {

@@ -5,6 +5,7 @@
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "random_blocks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,16 +25,15 @@ namespace lowbit = basalt::backend::lowbit;
 struct Type {
     QuantFormat f;
     const char* name;
-    int scales[2];       ///< where a block keeps its FP16 scale and minimum (-1: none)
     double coarse;       ///< the error 8-bit activations may leave, over a row's largest value
 };
 using enum QuantFormat;
 const Type kTypes[] = {
-    {Q2_K, "Q2_K", {80, 82}, 3e-2},  {Q3_K, "Q3_K", {108, -1}, 2e-2}, {Q4_K, "Q4_K", {0, 2}, 2e-2},     {Q5_K, "Q5_K", {0, 2}, 2e-2},
-    {Q6_K, "Q6_K", {208, -1}, 2e-2}, {Q8_0, "Q8_0", {0, -1}, 1e-3},   {Q5_0, "Q5_0", {0, -1}, 2e-2},    {Q5_1, "Q5_1", {0, 2}, 2e-2},
-    {Q4_0, "Q4_0", {0, -1}, 2e-2},   {Q4_1, "Q4_1", {0, 2}, 2e-2},    {Q2_0, "Q2_0", {0, -1}, 2e-2},    {IQ2_XXS, "IQ2_XXS", {0, -1}, 2e-2},
-    {IQ2_XS, "IQ2_XS", {0, -1}, 2e-2}, {IQ2_S, "IQ2_S", {0, -1}, 2e-2}, {IQ3_XXS, "IQ3_XXS", {0, -1}, 2e-2}, {IQ3_S, "IQ3_S", {0, -1}, 2e-2},
-    {IQ4_NL, "IQ4_NL", {0, -1}, 2e-2}, {IQ4_XS, "IQ4_XS", {0, -1}, 2e-2},
+    {Q2_K, "Q2_K", 3e-2},    {Q3_K, "Q3_K", 2e-2},      {Q4_K, "Q4_K", 2e-2},       {Q5_K, "Q5_K", 2e-2},     {Q6_K, "Q6_K", 2e-2},
+    {Q8_0, "Q8_0", 1e-3},    {Q5_0, "Q5_0", 2e-2},      {Q5_1, "Q5_1", 2e-2},       {Q4_0, "Q4_0", 2e-2},     {Q4_1, "Q4_1", 2e-2},
+    {Q2_0, "Q2_0", 2e-2},    {IQ1_S, "IQ1_S", 2e-2},    {IQ1_M, "IQ1_M", 2e-2},     {IQ2_XXS, "IQ2_XXS", 2e-2}, {IQ2_XS, "IQ2_XS", 2e-2},
+    {IQ2_S, "IQ2_S", 2e-2},  {IQ3_XXS, "IQ3_XXS", 2e-2}, {IQ3_S, "IQ3_S", 2e-2},    {IQ4_NL, "IQ4_NL", 2e-2}, {IQ4_XS, "IQ4_XS", 2e-2},
+    {NVFP4, "NVFP4", 2e-2},  {MXFP4, "MXFP4", 2e-2},    {MXFP8, "MXFP8", 5e-3},
 };
 
 int failures = 0;
@@ -61,20 +61,9 @@ struct Dev {
 
 std::mt19937 rng(7);
 
-/// Random codes with scales a model could have.
 std::vector<uint8_t> weights(const Type& t, int n_out, int n_in) {
-    std::vector<uint8_t> w(matrix_bytes(static_cast<int>(t.f), n_out, n_in));
-    for (size_t i = 0; i + 4 <= w.size(); i += 4) {
-        const uint32_t v = rng();
-        std::memcpy(w.data() + i, &v, 4);
-    }
-    const size_t block = static_cast<size_t>(lowbit::block_bytes(t.f));
-    for (size_t b = 0; b < w.size(); b += block)
-        for (const int at : t.scales)
-            if (at >= 0) {
-                const uint16_t h = static_cast<uint16_t>(((3 + rng() % 4) << 10) | (rng() & 1023u) | (at == t.scales[0] ? 0u : (rng() & 1u) << 15));
-                std::memcpy(w.data() + b + at, &h, 2);
-            }
+    std::vector<uint8_t> w = oldgpu_test::random_rows(t.f, n_out, n_in, rng());
+    w.resize(matrix_bytes(static_cast<int>(t.f), n_out, n_in));
     return w;
 }
 
@@ -103,6 +92,7 @@ void parity(const Type& t, int n_in) {
     }
     Matrix m;
     m.type = static_cast<int>(t.f), m.n_out = n_out, m.n_in = n_in, m.tail = matrix_tail(m.type, n_in);
+    expect(basalt::oldgpu::find_top(w.data(), m), std::string(t.name) + "     the weights' range");
     w.resize(w.size() + m.tail, 0);
     Dev<uint8_t> dw(w);
     Dev<float> dx(x), out(want.size());
@@ -139,7 +129,7 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), few.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a row has the same bits among 1, 2, 3, 4, 64 and 67");
-    {   // the matrix as two, their outputs side by side
+    if (matrix_bytes(m.type, 1, 256) > 0) {   // the matrix as two, their outputs side by side
         Matrix half = m;
         half.n_out = n_out / 2;
         cudaMemset(out.p, 0, out.n * sizeof(float));
@@ -149,35 +139,54 @@ void parity(const Type& t, int n_in) {
         expect(ran && out.host() == few, std::string(t.name) + "     two halves side by side");
     }
     ran = d.run(nullptr, m, dx.p, out.p, rows, true, err);
-    e = error(out.host());
-    std::snprintf(line, sizeof line, "%-8s %d wide, chunk  error %.2g%s %s", t.name, n_in, e, m.int8 ? "" : " (FP32: no tiles)", err.c_str());
+    const std::vector<float> chunk = out.host();
+    e = error(chunk);
+    uint64_t sum = 0;   // for comparing cards of different machines
+    for (const float v : chunk) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        sum = (sum ^ bits) * 0x100000001B3ull;
+    }
+    std::snprintf(line, sizeof line, "%-8s %d wide, chunk  error %.2g%s, bits %016llx %s", t.name, n_in, e, m.int8 ? "" : " (FP32: no tiles)", static_cast<unsigned long long>(sum), err.c_str());
     expect(ran && e < t.coarse, line);
+    same = true;
+    for (const auto& [at, n] : {std::pair{0, 1}, {1, 40}, {41, 3}, {44, 23}}) {
+        same = same && d.run(nullptr, m, dx.p + static_cast<size_t>(at) * n_in, out.p, n, true, err);
+        same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
+    }
+    expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    if (m.type != basalt::oldgpu::kMxfp8) return;
+    Dense beside;   // a card without tensor cores takes part
+    room.half_cores = false;
+    ran = beside.open(room, err) && beside.run(nullptr, m, dx.p, out.p, rows, true, err);
+    expect(ran && out.host() == few, std::string(t.name) + "     a chunk without tensor cores has the bits of rows " + err);
 }
 
 /// MLPs in host memory: the CPU's rows against the card's, and their copies on the card in the order of three chunks.
 void host_mlps() {
     using basalt::oldgpu::HostMlps, basalt::oldgpu::Mlp;
-    constexpr int E = 512, F = 1024, rows = 3;
-    const auto type = [](QuantFormat f) { return *std::find_if(std::begin(kTypes), std::end(kTypes), [&](const Type& t) { return t.f == f; }); };
-    const Type types[][3] = {{type(IQ3_S), type(IQ4_XS), type(Q4_K)}, {type(Q3_K), type(IQ2_S), type(IQ3_XXS)}, {type(Q5_K), type(IQ2_XS), type(Q6_K)}};
+    constexpr int E = 512, F = 1024, rows = 3, n = std::size(kTypes);
     std::string err;
     Dense d;
     Dense::Room room;
     room.rows = rows;
     std::vector<std::vector<uint8_t>> kept;
-    std::vector<Mlp> mlps;
+    std::vector<Mlp> mlps;   // each type in each place
     HostMlps host;
     size_t place = 0;
     bool ok = true;
-    for (const auto& t : types) {
+    for (int i = 0; i < n; ++i) {
         Mlp m;
-        int i = 0;
+        int at = 0;
         for (Matrix* x : {&m.gate, &m.up, &m.down}) {
-            x->type = static_cast<int>(t[i].f), x->n_out = i == 2 ? E : F, x->n_in = i == 2 ? F : E;
-            kept.push_back(weights(t[i++], x->n_out, x->n_in));
+            const Type& t = kTypes[(i + at) % n];
+            x->type = static_cast<int>(t.f), x->n_out = at == 2 ? E : F, x->n_in = at == 2 ? F : E;
+            kept.push_back(weights(t, x->n_out, x->n_in));
             x->w = kept.back().data();
             room.need(x->type, x->n_in);
+            ++at;
         }
+        basalt::oldgpu::share_with_cpu(m);
         mlps.push_back(m);
         place = std::max(place, HostMlps::bytes(m));
         ok = ok && host.add(m, err);
@@ -185,18 +194,19 @@ void host_mlps() {
     ok = ok && d.open(room, err) && host.open(d, place, err);
     const std::vector<float> x = normal(static_cast<size_t>(rows) * E);
     Dev<float> dx(x), up(static_cast<size_t>(rows) * F), gate(static_cast<size_t>(rows) * F), out(x.size());
-    bool same = true;
-    for (int chunk = 0; chunk < 3 && ok; ++chunk)
-        for (int i = 0; i < 3 && ok; ++i) {
+    for (int chunk = 0; chunk < 2 && ok; ++chunk)
+        for (int i = 0; i < n && ok; ++i) {
             Mlp m;
             ok = host.on_card(i, nullptr, m, err) && d.run(nullptr, m.up, dx.p, up.p, rows, false, err) && d.run(nullptr, m.gate, dx.p, gate.p, rows, false, err);
             basalt::oldgpu::swiglu(gate.p, up.p, static_cast<int64_t>(rows) * F, nullptr);
             ok = ok && d.run(nullptr, m.down, up.p, out.p, rows, false, err) && host.used(i, nullptr, err);
             std::vector<float> y(x.size());
             ok = ok && host.run(i, x.data(), y.data(), rows, 0, err);
-            same = same && out.host() == y && std::isfinite(y[0]) && y[0] != 0.0f;
+            if (chunk == 0 || !ok)
+                expect(ok && out.host() == y && std::isfinite(y[0]) && y[0] != 0.0f, std::string("an MLP of ") + kTypes[i].name + ", " + kTypes[(i + 1) % n].name + " and " +
+                                                                                          kTypes[(i + 2) % n].name + ": the CPU's bits are the card's " + err);
+            else if (out.host() != y) expect(false, std::string("an MLP of ") + kTypes[i].name + " streamed again");
         }
-    expect(ok && same, "MLPs in host memory: the CPU's bits are the card's " + err);
 }
 
 /// One line a type: the weights' GB/s for 1, 2 and 4 rows, and a chunk's products in 1e12 multiplications a second.
@@ -207,6 +217,7 @@ void bench(const Type& t, bool chunks) {
     Dev<float> dx(normal(static_cast<size_t>(rows) * n_in)), out(static_cast<size_t>(rows) * n_out);
     Matrix m;
     m.type = static_cast<int>(t.f), m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
+    basalt::oldgpu::find_top(w.data(), m);
     Dense d;
     Dense::Room room;
     room.rows = rows;

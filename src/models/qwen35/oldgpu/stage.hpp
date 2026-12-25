@@ -47,6 +47,7 @@ public:
         int window = 1;                      ///< rows of a decoded window at most; over 1 the last stage drafts
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
+        bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
     };
     Stage() = default;
     ~Stage();
@@ -61,8 +62,10 @@ public:
     bool take(const float* host, int rows, std::string& err);
     bool give(float* host, int rows, std::string& err);
     bool drain(std::string& err);
+    /// How a prompt's rows are computed: as a window's, or, in a long prompt, rounded to 8 and 16 bits for the integer and tensor cores.
+    enum class Rows { window, prompt, long_prompt };
     /// The layers over `rows` rows from position pos0, moving the state past them.
-    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
+    bool forward(int rows, int64_t pos0, Rows how, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
@@ -75,7 +78,7 @@ public:
     bool logits(int row, bool prompt, float* host, std::string& err);
     /// The drafter's cell c holds the hidden row of position c joined with the token after it: `next` has the embeddings of the
     /// tokens after positions followed() .. followed() + rows - 1, each a row of the last forward or the one before it.
-    bool follow(const float* next, int rows, bool prompt, std::string& err);
+    bool follow(const float* next, int rows, Rows how, std::string& err);
     int64_t followed() const { return followed_; }
     /// The token expected after the last one followed or chained, with its chance.
     bool drafted(int32_t& id, float& chance, std::string& err);
@@ -119,6 +122,7 @@ private:
     bool mlp_weights(const std::string& p, Layer& l, bool card, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
+    size_t arena_need() const;
 
     // a piece's rows from normed_ to `out`; `cores`: see Dense::run
     bool recurrent(const Layer& l, float* out, int rows, bool window, bool cores, std::string& err);
@@ -133,10 +137,12 @@ private:
     bool last() const { return s_.last == s_.pack->geo.n_layers; }
 
     Setup s_;
-    bool counting_ = false;                  ///< room() counts and gives nothing (need)
-    uint64_t counted_ = 0;
+    bool counting_ = false;                  ///< room() counts and gives nothing
+    uint8_t* arena_ = nullptr;               ///< every weight and buffer room() gives
+    size_t arena_bytes_ = 0, used_ = 0;
+    uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
     cudaStream_t stream_ = nullptr;
-    std::vector<void*> owned_, owned_host_;
+    std::vector<void*> owned_host_;
     std::vector<Layer> layers_;
     int n_recurrent_ = 0, n_attention_ = 0;  ///< the drafter's layer among the latter
     basalt::oldgpu::gdn::Shape gdn_;

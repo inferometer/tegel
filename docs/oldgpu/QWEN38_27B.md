@@ -20,20 +20,23 @@ python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-Q3_K_XL.gguf --out Qwen3.
 ## Cards
 
 - **Two cards:** `--gpu 0,1 --gpu-mode split`. The first card holds the first layers and the second the rest with the output head and
-  the drafter. The cut leaves both cards the same free memory; `--gpu-share` sets it by hand. While the second card reads one
+  the drafter. The cut leaves both cards about the same free memory; `--gpu-share` sets it by hand. While the second card reads one
   chunk of a prompt, the first already works on the next.
 - **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU computes them; for a
-  prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512).
+  prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
 - The log line `card N: layers A to B, M of their MLPs in host memory` says what was chosen. No flag is needed.
 
 `--max-context` is 16,384 unless given. The KV cache is fp16 and takes 64 KiB a position over the 16 attention layers.
 
 ## Output
 
-- Generated tokens and prompt chunks of up to 64 tokens are computed in FP32. Their bits do not depend on the card, on where the layers
-  are cut, on how many MLPs the CPU has, or on drafting.
-- Longer prompt chunks round the activations to 8 bits for the integer tensor cores (byte dot products on GTX 10) and use FP16
-  tensor cores for attention. Turing and Ampere cards round alike there; GTX 10 computes that attention in FP32.
+The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
+conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
+
+- Up to 64 tokens, and every generated token, are computed in FP32. Their bits are the same on every card, wherever the layers are cut,
+  however many MLPs are in host memory, and with or without drafting.
+- More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
+  MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 card takes part, no card uses the FP16 cores.
 
 ## Drafting
 
