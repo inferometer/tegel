@@ -53,6 +53,12 @@ public:
     void begin();
     /// The groups' products, `blobs` naming each one's expert on this card.
     bool launch(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
+    /// The pairs of a layer whose experts the CPU may compute in host memory beside this card's work (ExpertProduct).
+    int beside_pairs(int layer) const { return product_->beside_pairs(layer); }
+    /// Starts them, before the layer's launches; `blobs`: each group's expert in host memory.
+    bool beside_begin(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
+    /// Computes them behind the layer's launches; adds the CPU's time and its waits for the card.
+    bool beside_end(double& cpu_us, double& steps_us, std::string& err);
     /// Holds `reader` until the results a helper launched since begin() are in host memory, or in Rows::out.
     bool returned(cudaStream_t reader, std::string& err);
 

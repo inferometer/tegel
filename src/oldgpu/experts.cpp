@@ -323,6 +323,27 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<G
     return of;
 }
 
+std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& coming, int layer) {
+    std::vector<Group> cpu;
+    const int most = sides_[0]->beside_pairs(layer);
+    if (most == 0 || coming.empty() || share_.empty() || s_.model->ram_form(layer) != nullptr) return cpu;
+    double rate = 0.0;   // experts a microsecond over every link
+    for (const MissShare& m : share_)
+        if (m.link()) rate += 1.0 / m.link_us()[static_cast<size_t>(layer)];
+    if (rate <= 0.0) return cpu;
+    // the CPU reads an expert where RAM holds it; one already on its way up stays with its card
+    const auto mine = std::stable_partition(coming.begin(), coming.end(), [&](const Group& g) { return !in_ram(key(layer, g.expert)) || sent_[static_cast<size_t>(g.expert)] >= 0; });
+    std::stable_sort(mine, coming.end(), [](const Group& a, const Group& b) { return a.pairs.size() > b.pairs.size(); });
+    std::vector<int32_t> rows;
+    for (auto g = mine; g != coming.end(); ++g) rows.push_back(static_cast<int32_t>(g->pairs.size()));
+    const int n = static_cast<int>(rows.size());
+    const int to_link = host_share_.to_link(rows.data(), n, size(layer).bytes, 1.0 / rate, static_cast<double>(mine - coming.begin()) / rate, most);
+    if (to_link == n) return host_share_.idle(), cpu;
+    cpu.assign(std::make_move_iterator(mine + to_link), std::make_move_iterator(coming.end()));
+    coming.erase(mine + to_link, coming.end());
+    return cpu;
+}
+
 std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::share(int layer, std::vector<Group>& missed) {
     std::vector<std::vector<Group>> of(sides_.size());
     // the hottest to the cards, where they may stay; an expert in the file would hold up the host
@@ -431,6 +452,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         if (const size_t k = key(c.layer, g.expert); c.rows < kAheadRows && !in_ram(k)) platform::advise_willneed(blobs_[k], size(c.layer).bytes);
         (c.prompt && (c.rounded || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
+    std::vector<Group> cpu = c.prompt && c.rounded && rounds_ ? beside(coming, c.layer) : std::vector<Group>{};
     std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming), c.layer, c.rows) : share(c.layer, missed);
     bool ram = false, file = false;
     const bool alike = s_.model->ram_form(c.layer) == nullptr;   // then one call computes both
@@ -446,6 +468,11 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         landed_ = 0;
         for (const std::vector<Group>* gs : {&here[1], &up[1]})
             for (const Group& g : *gs) landed_ += g.pairs.size();
+    }
+    if (!cpu.empty()) {   // behind the rows, before the layer's uploads
+        std::vector<const uint8_t*> in_host;
+        for (const Group& g : cpu) in_host.push_back(blob(c.layer, g.expert));
+        if (!sides_[0]->beside_begin(rows, cpu, in_host, err)) return false;
     }
     for (size_t i = sides_.size(); i-- > 0;) {   // the helper first: the main card still has the mixer
         ExpertSide& side = *sides_[i];
@@ -466,6 +493,13 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             m.cpu_took(c.layer, static_cast<int>(missed.size()), std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     h.ids = file_ids_.data(), h.ram_form = false;
     if (file && !alike && !s_.model->on_cpu(h, err)) return false;
+    if (!cpu.empty()) {
+        double cpu_us = 0.0, steps_us = 0.0;
+        int64_t pairs_cpu = 0;
+        for (const Group& g : cpu) pairs_cpu += std::ssize(g.pairs);
+        if (!sides_[0]->beside_end(cpu_us, steps_us, err)) return false;
+        host_share_.took(static_cast<int>(cpu.size()), pairs_cpu, size(c.layer).bytes, cpu_us, steps_us);
+    }
     return sides_.size() == 1 || sides_[1]->returned(s_.stream, err);
 }
 

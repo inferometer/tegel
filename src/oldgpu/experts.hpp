@@ -9,6 +9,7 @@
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "oldgpu/expert_side.hpp"
+#include "oldgpu/host_share.hpp"
 #include "oldgpu/miss_share.hpp"
 #include "oldgpu/ram_experts.hpp"
 
@@ -104,6 +105,9 @@ private:
     uint8_t* on_card(int32_t slot) const { ExpertSide& s = side_of(slot); return s.card.place(slot - s.first); }
     /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
     std::vector<std::vector<Group>> deal(std::vector<Group> coming, int layer, int rows) const;
+    /// Takes out of a long feed's experts off the cards those the CPU computes with the card's integers while the link
+    /// brings the others: the ones with the fewest rows, as many as end with the uploads by the last layers' times.
+    std::vector<Group> beside(std::vector<Group>& coming, int layer);
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
@@ -153,6 +157,7 @@ private:
     core::ExpertHeat heat_;
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
     std::vector<MissShare> share_;               ///< by side
+    HostShare host_share_;                       ///< of a long feed's experts off the cards
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
     size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer

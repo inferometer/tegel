@@ -152,6 +152,8 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     }
 }
 
+int beside_checks = 0;   // experts whose integer products the CPU repeated
+
 /// Experts of two types, a card's against the CPU's.
 void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11) {
     // blocks of 32: an odd number of them, so that every other row may begin half a word late
@@ -203,6 +205,19 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
         const std::vector<float> got = out.host();
         for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i]) - host[i], 2);
         rounded = "integer products' error " + std::to_string(std::sqrt(off / size));
+        if (product->beside_pairs(0) >= pairs) {   // the same experts in host memory, their products on the CPU
+            std::vector<ExpertProduct::Work> in_host;
+            for (int e = 0; e < 3; ++e) in_host.push_back({w.data() + e * stride, &of[e]});
+            Dev<float> beside(host.size());
+            ExpertProduct::Launch b;
+            b.work = &in_host, b.x = dx.p, b.out = beside.p;
+            double cpu_us = 0, steps_us = 0;
+            const bool ran_beside = product->beside_begin(nullptr, b, err) && product->beside_end(nullptr, cpu_us, steps_us, err);
+            const bool bits = ran_beside && std::memcmp(beside.host().data(), got.data(), got.size() * 4) == 0;
+            if (!bits) off = size;
+            rounded += bits ? ", the same bits with the CPU's products" : ", OTHER BITS with the CPU's products";
+            ++beside_checks;
+        }
     }
     check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
 }
@@ -242,7 +257,11 @@ int main() {
         refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
         experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
+        // the CPU's integer products beside the link: ungated, capped, and many rows an expert
+        experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}), experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});
+        experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, true, {4.0f, 25.0f}, 200), experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}, 200);
     }
+    std::printf("%d kinds of experts with the CPU's integer products\n", beside_checks);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
 }
