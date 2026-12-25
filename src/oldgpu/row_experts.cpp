@@ -91,10 +91,10 @@ public:
             }
             (len == 8 ? runs.n8 : len == 4 ? runs.n4 : len == 2 ? runs.n2 : runs.n1) = n;
         }
+        if (!fp4) return row_experts(s, s_, at, act_, items_h_ + first, items_d_ + first, runs, l.x, hidden_, l.out, err);
         const cudaError_t e = cudaMemcpyAsync(items_d_ + first, items_h_ + first, static_cast<size_t>(n_items_ - first) * sizeof(mx::Item), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
-        if (fp4) return mx::mxfp4_experts(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, l.out, err);
-        return row_experts(s, s_, at, act_, items_d_ + first, runs, l.x, hidden_, l.out, err);
+        return mx::mxfp4_experts(s, items_d_ + first, runs, s_.n_in, s_.n_ff, act_.up_softcap, l.x, hidden_, l.out, err);
     }
 
     bool rounded(cudaStream_t s, const Launch& l, std::string& err) override {
