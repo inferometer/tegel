@@ -39,7 +39,9 @@ public:
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
-    bool unbuffered() const { return direct_.bypasses_cache(); }
+    bool unbuffered() const { return direct_.bypasses_cache() && !cached_; }
+    /// Reads through the file cache from the next batch on: for a machine whose free RAM keeps what is read.
+    void through_cache(bool yes) { cached_ = yes; }
 
     /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.
     void start(const std::vector<Blob>& blobs);
@@ -62,6 +64,7 @@ private:
 
     platform::DirectFile direct_;
     int fd_ = -1;
+    bool cached_ = false;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;
     std::thread thread_;
