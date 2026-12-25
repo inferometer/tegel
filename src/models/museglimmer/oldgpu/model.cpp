@@ -61,7 +61,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
-    s.window = cut.draft ? std::clamp(req.spec, 1, kRows) : 1;
+    s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
         const size_t card = v.size();
@@ -151,7 +151,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
     for (const Stage::Setup& s : stages_of(cut, req)) {
-        chunk_ = s.chunk, window_ = s.window;
+        chunk_ = s.chunk, lookup_ = s.window, window_ = std::clamp(req.spec, 1, std::min(kRows, lookup_));
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
@@ -208,7 +208,7 @@ bool Model::settle() {
 
 // Every step only queues work, so the second card reads one chunk while the first reads the next.
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
-    if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > window_)) return err_ = "a feed outside the chunk or the context", false;
+    if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > lookup_)) return err_ = "a feed outside the chunk or the context", false;
     Stage &a = *stages_.front(), &b = *stages_.back();
     const bool cores = prompt && long_;
     const auto tap = [&](const Stage& s) {

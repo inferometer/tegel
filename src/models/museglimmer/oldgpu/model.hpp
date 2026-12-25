@@ -36,6 +36,7 @@ private:
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
     int window_rows() const override { return window_; }
+    int lookup_rows() const override { return lookup_; }
     bool keep(int64_t position) override;
     bool drafts() const override { return drafter_ != nullptr; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
@@ -61,6 +62,7 @@ private:
     bool have_head(int row);
 
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
+    static constexpr int kLookup = 32;                      ///< a window of copies: the widest the server's draft policy prices, exact rows as every window
 
     /// A chunk's rows between the cards: the residual, then the next layer's input.
     struct Crossing {
@@ -71,7 +73,7 @@ private:
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
-    int window_ = 1, chunk_ = 0;
+    int window_ = 1, lookup_ = 1, chunk_ = 0;      ///< a drafted window's rows, a copied one's, a prompt chunk's
     bool long_ = false;                           ///< the prompt tokens read together take the prompt arithmetic
     bool half_cores_ = false;                     ///< every card has FP16 tensor cores
     std::vector<std::unique_ptr<Stage>> stages_;

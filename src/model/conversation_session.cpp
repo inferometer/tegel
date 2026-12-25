@@ -90,8 +90,8 @@ public:
     bool prefill_row_logits() const override { return true; }
 
     Result decode_window(const DecodeRequest& r) override {
-        if (r.n_tokens < 1 || r.n_tokens > c_.window_rows())
-            return {Status::NotImplemented, "this runtime decodes up to " + std::to_string(c_.window_rows()) + " tokens at a time"};
+        if (r.n_tokens < 1 || r.n_tokens > c_.lookup_rows())
+            return {Status::NotImplemented, "this runtime decodes up to " + std::to_string(c_.lookup_rows()) + " tokens at a time"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
         if (!c_.feed(r.tokens, r.n_tokens, false)) return {Status::Error, c_.error()};
         window_from_ = r.pos;
@@ -145,6 +145,7 @@ public:
     }
 
     int max_window() const override { return c_.window_rows(); }
+    int max_lookup_window() const override { return c_.lookup_rows(); }
     bool copy_drafts() const override { return c_.window_rows() > 1; }
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {

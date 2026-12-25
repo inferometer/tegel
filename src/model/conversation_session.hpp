@@ -75,6 +75,9 @@ public:
     virtual bool shortlist(int row, int n, float temperature, ShortList& out) { (void) row; (void) n; (void) temperature; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
+    /// The same for a feed() whose tokens are copies of the conversation, which need no drafter: at least window_rows(). A runtime
+    /// whose further rows cost little takes more of them, and the server weighs each window's length by the times it measures.
+    virtual int lookup_rows() const { return window_rows(); }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
     virtual bool keep(int64_t position) { return position == this->position(); }
     /// Whether draft() has a drafter behind it.
