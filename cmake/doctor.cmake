@@ -22,9 +22,11 @@ if(BUILD_TESTING)
   set_tests_properties(doctor_missing_model_test PROPERTIES WILL_FAIL ON)
   basalt_cpu_test(NAME doctor_missing_model_line_test COMMAND basalt doctor --model ${CMAKE_BINARY_DIR}/no-such.basalt)
   set_tests_properties(doctor_missing_model_line_test PROPERTIES PASS_REGULAR_EXPRESSION
-    "basalt doctor: error: model: file not found: [^\n]*no-such\\.basalt \\(--model\\): give the path of an existing \\.basalt model file"
-    # an interpreter without the server's packages (-DBASALT_PYTHON_ENV=OFF and none of its own) cannot read the settings
-    SKIP_REGULAR_EXPRESSION "basalt doctor: error: the Python environment of [^\n]* (lacks|has) ")
+    "basalt doctor: error: model: file not found: [^\n]*no-such\\.basalt \\(--model\\): give the path of an existing \\.basalt model file")
+  if(NOT BASALT_PYTHON_ENV)   # an interpreter without the server's packages cannot read the settings
+    set_tests_properties(doctor_missing_model_line_test PROPERTIES
+      SKIP_REGULAR_EXPRESSION "basalt doctor: error: the Python environment of [^\n]* lacks ")
+  endif()
 
   # A source build finds the cuBLAS of the toolkit it was built with through its RUNPATH (cmake/cublas.cmake): the
   # program carries the folder, and doctor loads cuBLAS from it with LD_LIBRARY_PATH unset and the loader's cache off
