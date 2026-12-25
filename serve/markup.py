@@ -299,6 +299,23 @@ class ToolMarkupHold:
             self._push_content(text, out)
         return out
 
+    def push_call(self, evs: list) -> list:
+        """push() for what the parser gives back of a call the reply left open: its text is that call, so it is held whole
+        wherever on its line the call began, and text held before it goes out (the reply went on past it)."""
+        out = []
+        for ev in evs:
+            if ev.kind == "content" and ev.text:
+                out += self.release()
+                self.held, self.text = [ev], ev.text
+                self.closed = CALL_END in ev.text or FUNC_END in ev.text
+            else:
+                out += self.push([ev])
+        return out
+
+    def settle(self) -> list:
+        """The reply is over: a held `<tool_call>` that markup never followed is a word of its text."""
+        return self.release() if self._probing else []
+
     def split(self, at: int) -> list:
         """Release the held text up to `at` (the answer's own prose before the markup that is no call) and keep the rest
         held, for the retry that writes the reply's end again."""

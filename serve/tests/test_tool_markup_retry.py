@@ -139,7 +139,7 @@ class Hold(unittest.TestCase):
 
 
 class Retry(unittest.TestCase):
-    def run_reply(self, scripts, max_tokens=2000, tools=None, stream_tools=True):
+    def run_reply(self, scripts, max_tokens=2000, tools=None, stream_tools=True, sampling=None):
         class Rec(MockEngine):
             def __init__(self, tok, sc):
                 super().__init__(tok, sc, max_context=200000)
@@ -153,7 +153,8 @@ class Retry(unittest.TestCase):
         engine = Rec(tok, scripts)
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         evs, done = [], None
-        for kind, x in svc.run(tok.encode("hi"), False, tools if tools is not None else TOOLS, max_tokens, {},
+        for kind, x in svc.run(tok.encode("hi"), False, tools if tools is not None else TOOLS, max_tokens,
+                               dict(sampling or {}),
                                threading.Event(), stream_tools=stream_tools):
             if kind == "event":
                 evs.append(x)
@@ -184,6 +185,30 @@ class Retry(unittest.TestCase):
         self.assertIn(done["tool_markup_retry"]["reason"], ("fence", "unreadable"))
         self.assertLess(done["tool_markup_retry"]["chars"], len(CALL) + 40)
         self.assertTrue(text.rstrip().endswith("second part of the answer."))   # the dead block is gone
+
+    def test_a_reply_that_ends_with_the_tag_as_a_word_is_whole(self):
+        for tail, stream in itertools.product(("", "\n", " "), (False, True)):
+            with self.subTest(tail=tail, stream=stream):
+                reply = "Qwen opens a tool call with <tool_call>" + tail
+                engine, text, calls, done, _ = self.run_reply([reply, "RETRY TEXT"], stream_tools=stream)
+                self.assertEqual((len(engine.prompts), text.rstrip(), calls), (1, reply.rstrip(), []))
+                self.assertNotIn("tool_markup_retry", done)
+
+    def test_a_call_left_open_after_prose_leaves_no_markup(self):
+        for lead, body in itertools.product(("Let me look.\n\n", "Let me look.\n", "Let me look. "),
+                                            ("ls", "ls\n</parameter>\n</function>")):
+            with self.subTest(lead=lead, body=body):
+                reply = lead + "<tool_call>\n<function=bash>\n<parameter=command>\n" + body
+                engine, text, calls, done, _ = self.run_reply([reply, CALL], stream_tools=False)
+                self.assertEqual((len(engine.prompts), text.rstrip(), calls), (2, "Let me look.", ["bash"]))
+                self.assertEqual(done["tool_markup_retry"]["chars"], len(reply) - len(lead))
+
+    def test_a_stop_string_that_begins_like_the_closer_leaks_nothing(self):
+        for stop in ("</tool_call>X", "\n\nHuman:"):
+            with self.subTest(stop=stop):
+                engine, text, calls, done, _ = self.run_reply(["x\n```\n" + CALL, "RETRY TEXT"], sampling={"stop": [stop]})
+                self.assertEqual((len(engine.prompts), text), (2, "x\n```\nRETRY TEXT"))
+                self.assertEqual(done["tool_markup_retry"]["chars"], len(CALL))
 
     def test_an_ordinary_call_is_untouched(self):
         engine, text, calls, done, _ = self.run_reply([CALL])
