@@ -1,7 +1,7 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 # TEGEL-BEGIN: old-GPU profiles: the block-scaled MXFP8 target stub (its functions refuse loudly)
 if(BASALT_TEGEL_OLDGPU)
-  set(_museglimmer_stq_mxfp8_src src/oldgpu/stubs/museglimmer_stq_mxfp8_stub.cu)
+  set(_museglimmer_stq_mxfp8_src src/models/museglimmer/oldgpu/stq_mxfp8_stub.cu)
 else()
   set(_museglimmer_stq_mxfp8_src src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
 endif()

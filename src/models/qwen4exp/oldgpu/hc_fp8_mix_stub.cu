@@ -1,10 +1,10 @@
-// src/oldgpu/stubs/qwen4exp_hc_fp8_mix_stub.cu - old-GPU profile replacement for hc_fp8_mix.cu.
+// src/models/qwen4exp/oldgpu/hc_fp8_mix_stub.cu - old-GPU profile replacement for hc_fp8_mix.cu.
 //
 // The 2048-wide hyper-connection FP8 mix chain needs the block-scaled FP8 MMA (mxf8f6f4) and TMA, both sm_90/sm_120a
 // only; ptxas rejects it on Pascal through Ampere. hc_fp8_mix_has() returns false so callers use the BF16/int8
 // hyper-connection paths; hc_fp8_mix_read() returns false instead of launching.
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
-#include "../../models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
+#include "../kernels/hc_fp8_mix_internal.hpp"
 
 #include <cstdint>
 
