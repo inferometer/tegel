@@ -166,7 +166,7 @@ void test_whole_rows() {
     p.top_k = 20;
     check(basalt::model::short_list_len(p, d, 100) == 21, "top_k and one more");
     d.history = history, d.history_len = 4, p.penalty_last_n = 4, p.penalty_present = 1.0f;
-    check(basalt::model::short_list_len(p, d, 100) == 24, "and one for every penalised token");
+    check(basalt::model::short_list_len(p, d, 100) == 23, "and one for each penalised token, counted once");
     p.penalty_present = -1.0f;
     check(basalt::model::short_list_len(p, d, 100) == 0, "a penalty that raises tokens takes the row");
     p.penalty_present = 1.0f, p.top_k = 0;
