@@ -33,14 +33,14 @@ Everything else is the same. Runs with that file and on RTX cards follow.
 
 You need:
 
-- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below, and its driver.
+- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below.
 - 32 GB of RAM for the pack of this example, and 70 GB of free disk (32 GB of downloads and the pack made from them).
 - CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card:
 
-| Card | CUDA toolkit | Compiler |
-|---|---|---|
-| RTX 20, RTX 30 | 13.0 or newer | GCC 13 or newer |
-| GTX 10, Tesla P100 | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
+| Card | Driver | CUDA toolkit | Compiler |
+|---|---|---|---|
+| RTX 20, RTX 30 | 580 or newer | 13.0 or newer | GCC 13 or newer |
+| GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
 With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
 [patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
@@ -62,7 +62,7 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
 ```
 
 `61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
-30. A Tesla P100 takes `60-real` in place of `61-real`.
+30. A Tesla P100 takes `60-real` in place of `61-real`; it reads prompts slowly so far.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
