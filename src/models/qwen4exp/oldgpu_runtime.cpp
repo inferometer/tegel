@@ -549,7 +549,7 @@ private:
     void use_buffers(const ChunkBuffers& b);
     bool ready_buffers(int rows);
     uint8_t* d_own_ = nullptr;
-    uint64_t borrowed_ = 0;   // bytes of the tier's last places
+    int lent_rows_ = 0;   // rows the borrowed buffers are laid out for, 0: a chunk's own are in use
     float* d_R_ = nullptr;
     float* d_mixed_ = nullptr;
     float* d_block_out_ = nullptr;
@@ -1912,24 +1912,24 @@ void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
 /// Buffers for a chunk of `rows` rows; the chunk before is done.  Places given back stay empty until an expert misses.
 bool OldGpuQwen4Runtime::ready_buffers(int rows) {
     if (rows <= piece_rows_) {
-        if (borrowed_ == 0) return true;
-        borrowed_ = 0;
+        if (lent_rows_ == 0) return true;
+        lent_rows_ = 0;
         use_buffers(chunk_buffers(d_own_, piece_rows_, kOwnParts));
         heat_.reclaim();
         return true;
     }
-    const uint64_t need = chunk_buffers(nullptr, rows, kStreamParts).bytes;
-    if (need <= borrowed_) return true;
+    if (rows <= lent_rows_) return true;
     if (!uploads_.collect(true, err_)) return false;
+    const int64_t need = static_cast<int64_t>(chunk_buffers(nullptr, rows, kStreamParts).bytes);
     int64_t from = tier_.slots();
-    while (from > 0 && static_cast<uint64_t>(tier_.bytes() - tier_.bytes_of(from)) < need) --from;
-    borrowed_ = static_cast<uint64_t>(tier_.bytes() - tier_.bytes_of(from));
-    if (borrowed_ < need) {
+    while (from > 0 && tier_.bytes() - tier_.bytes_of(from) < need) --from;
+    if (tier_.bytes() - tier_.bytes_of(from) < need) {
         err_ = "internal: a chunk larger than the expert tier";
         return false;
     }
     heat_.lend(from);
     use_buffers(chunk_buffers(tier_.device_slot(static_cast<int32_t>(from)), rows, kStreamParts));
+    lent_rows_ = rows;
     return true;
 }
 
