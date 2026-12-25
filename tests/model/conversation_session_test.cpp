@@ -226,6 +226,22 @@ static void short_lists() {
         p.greedy = true;
         same("and greedy with penalties");
     }
+    // a bias lifts a token from outside the list, beside penalties, for the requests that bring one
+    constexpr int32_t kLifted = 7;
+    std::vector<float> lift(Listing::kVocab, 0.0f);
+    lift[kLifted] = 100.0f;
+    for (const bool greedy : {false, true}) {
+        p = {};
+        p.greedy = greedy, p.top_k = 3, p.seed = 5, p.penalty_last_n = 5, p.penalty_present = 1.5f;
+        s->running_restored(0, nullptr);
+        d.pos = 0, d.row_tokens = picks[0];
+        d.history = history.data(), d.history_len = 6;
+        check(s->slot_logit_bias() && s->set_logit_bias(lift.data()).ok() && s->decode_window(d).ok() &&
+                  std::count(picks[0], picks[0] + 4, kLifted) == 4, "a bias lifts a token that no list holds");
+        s->running_restored(0, nullptr);
+        check(s->set_logit_bias(nullptr).ok() && s->decode_window(d).ok() && std::count(picks[0], picks[0] + 4, kLifted) == 0,
+              "the next request draws without it");
+    }
     const std::vector<float> bias(Listing::kVocab, 0.0f);
     c.finds = true;
     s->running_restored(0, nullptr);

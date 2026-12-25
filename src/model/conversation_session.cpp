@@ -97,6 +97,7 @@ public:
         return host_sampler_refusal(p);
     }
 
+    bool slot_logit_bias() const override { return true; }   // bias_ is this session's own
     Result set_logit_bias(const float* bias) override {
         if (bias == nullptr) bias_.clear();
         else bias_.assign(bias, bias + c_.vocab());
