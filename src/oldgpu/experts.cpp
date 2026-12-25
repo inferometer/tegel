@@ -28,7 +28,7 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 void RoutedExperts::close() {
     sides_.clear();   // waits for their work
     ram_.close();
-    slots_ = n_layers_ = 0, held_bytes_ = in_file_bytes_ = 0;
+    slots_ = n_layers_ = 0, held_bytes_ = 0;
     owner_.clear(), landing_.clear(), missed_.clear(), blobs_.clear(), arriving_.clear(), share_.clear();
     moved_ = false;
     heat_ = {};
@@ -160,18 +160,21 @@ bool RoutedExperts::hold(std::string& err) {
         r.room += std::min({residents, (room - want) / 2, hm.available - want - kFreeBesideCopies});
     if (!ram_.open(r, err)) return false;
     to_ram_forms();
-    held_bytes_ = in_file_bytes_ = 0;
-    for (size_t i = 0; i < s_.ranked.size(); ++i) {
-        const auto [layer, e] = s_.ranked[i];
-        const uint8_t* at = ram_.find(layer, e);
-        if (at != nullptr) blobs_[key(layer, e)] = at, held_bytes_ += layout(layer).bytes;
-        else if (static_cast<int64_t>(i) >= slots_) in_file_bytes_ += layout(layer).bytes;
-    }
-    if (in_file_bytes_ > 0)
+    held_bytes_ = 0;
+    for (const auto& [layer, e] : s_.ranked)
+        if (const uint8_t* at = ram_.find(layer, e)) blobs_[key(layer, e)] = at, held_bytes_ += layout(layer).bytes;
+    if (const uint64_t rest = in_file_bytes(); rest > 0)
         basalt::log::warn(s_.log, "RAM holds %.1f GiB of the experts off the card, and %.1f GiB are read from the SSD when a token needs them (%s): more free RAM or a second card makes it faster",
-                          static_cast<double>(held_bytes_) / 0x1p30, static_cast<double>(in_file_bytes_) / 0x1p30,
+                          static_cast<double>(held_bytes_) / 0x1p30, static_cast<double>(rest) / 0x1p30,
                           ram_.refused().empty() ? "it has no room for more" : ("the driver locks no more of it: " + ram_.refused()).c_str());
     return true;
+}
+
+uint64_t RoutedExperts::in_file_bytes() const {
+    uint64_t n = 0;
+    for (size_t k = 0; k < blobs_.size(); ++k)
+        if (!in_ram(k) && heat_.slot_of(named(k).first, named(k).second) == core::ExpertHeat::kNone) n += size_of(k).bytes;
+    return n;
 }
 
 void RoutedExperts::leave_ram(size_t key) {
@@ -235,15 +238,18 @@ bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
         if (!(first || second) || full(0) || full(1)) continue;
         const core::ExpertHeat::Card card = first == second ? core::ExpertHeat::Card::Any : second ? core::ExpertHeat::Card::Second : core::ExpertHeat::Card::First;
         if (arriving_[in] != 0) continue;
-        const int32_t slot = heat_.take(layer, e, {}, card);
+        const int32_t slot = heat_.place_for(layer, e, {}, card);
         if (slot == core::ExpertHeat::kNone) continue;
-        const size_t out = std::exchange(owner_[static_cast<size_t>(slot)], in);
+        const size_t out = owner_[static_cast<size_t>(slot)];
         uint8_t* keep = nullptr;
         // an expert whose own upload has yet to land is not in the place, and is still where that upload reads it
-        if (!in_ram(out) && in_ram(in) && holds(slot) && (keep = ram_.enter(named(out).first, named(out).second)) != nullptr) {
+        if (!in_ram(out) && in_ram(in) && holds(slot)) {
+            if ((keep = ram_.enter(named(out).first, named(out).second)) == nullptr) continue;   // it would be left to the file for good
             blobs_[out] = keep, arriving_[out] = kByUpload;
             landing_.push_back({slot, in, out});
         }
+        heat_.take(layer, e, {}, card);
+        owner_[static_cast<size_t>(slot)] = in;
         ExpertSide& side = side_of(slot);
         const core::OnDevice on(side.device());
         side.card.uploads().start(slot - side.first, on_card(slot), blob(layer, e), size(layer), in_ram(in), {keep, size_of(out)});
@@ -367,16 +373,17 @@ std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int la
     std::vector<ExpertCard::Stay> v;
     for (size_t i = 0; i < g.size(); ++i) {
         const core::ExpertHeat::Card on = side.helper() ? core::ExpertHeat::Card::Second : core::ExpertHeat::Card::First;
-        // not into a place with an upload on its way
-        if (const int32_t to = heat_.place_for(layer, g[i].expert, {layer}, on); to == core::ExpertHeat::kNone || !holds(to)) continue;
-        const int32_t slot = heat_.take(layer, g[i].expert, {layer}, on);
-        const size_t in = key(layer, g[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
+        const int32_t slot = heat_.place_for(layer, g[i].expert, {layer}, on);
+        if (slot == core::ExpertHeat::kNone || !holds(slot)) continue;   // not into a place with an upload on its way
+        const size_t in = key(layer, g[i].expert), out = owner_[static_cast<size_t>(slot)];
         ExpertCard::Stay e{at[i], slot - side.first, nullptr, size_of(out)};
-        if (!in_ram(out) && in_ram(in)) {   // into the place its successor's upload has read, or an idle one
-            if (e.keep = ram_.hand_over(named(in), named(out)); e.keep != nullptr) blobs_[in] = in_file(layer, g[i].expert);
-            else if (e.keep = ram_.enter(named(out).first, named(out).second); e.keep != nullptr) leave_ram(in);
-            if (e.keep != nullptr) blobs_[out] = e.keep, arriving_[out] = kByStream;
+        if (!in_ram(out) && in_ram(in)) {   // into the place its successor's upload has read; a smaller one leaves it to the file for good
+            if ((e.keep = ram_.hand_over(named(in), named(out))) == nullptr) continue;
+            blobs_[in] = in_file(layer, g[i].expert);
+            blobs_[out] = e.keep, arriving_[out] = kByStream;
         }
+        heat_.take(layer, g[i].expert, {layer}, on);
+        owner_[static_cast<size_t>(slot)] = in;
         v.push_back(e);
     }
     moved_ |= !v.empty();

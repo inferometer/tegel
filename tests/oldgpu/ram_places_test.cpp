@@ -48,12 +48,20 @@ int main() {
     check(p.hand_over({0, 0}, {2, 1}) == place && p.at(2, 1) == place && p.at(0, 0) == RamPlaces::kNowhere, "one large enough is");
     check(p.hand_over({0, 0}, {2, 2}) == RamPlaces::kNowhere, "who has none hands none over");
 
-    // sizes far apart have spares of their own
+    // each size has spares of its own, however near another is
     const std::vector<uint64_t> apart = {512, 1024, 500};
-    check(RamPlaces::spare_bytes(apart, 2) == 2 * (1024 + 512) && p.open(apart, n_expert, order, 1 << 20, 2) == 4 * (512 + 1024 + 500) + 3072 && p.empty() == 4 && p.spares() == 4,
-          "two spares for each class");
+    check(RamPlaces::spare_bytes(apart, 2) == 2 * (1024 + 512 + 500) && p.open(apart, n_expert, order, 1 << 20, 2) == 6 * (512 + 1024 + 500) && p.empty() == 6 && p.spares() == 6,
+          "two spares for each size");
     p.leave(0, 3);
-    check(p.enter(0, 3) != RamPlaces::kNowhere && p.room_of(0, 3) == 512 && p.empty() == 4, "a small one takes a small spare");
+    check(p.enter(0, 3) != RamPlaces::kNowhere && p.room_of(0, 3) == 512 && p.empty() == 6, "a small one takes a small spare");
+    // as many change places as there are spares, again and again: each finds one, whatever the others' size
+    bool found = true;
+    for (int r = 0; r < 12; ++r) {
+        const int a = r % 2 ? 0 : 2, i = r / 2 % 2;
+        p.leave(a, i), p.leave(a, i + 2);
+        found &= p.enter(a, i) != RamPlaces::kNowhere && p.enter(a, i + 2) != RamPlaces::kNowhere && p.room_of(a, i) == apart[static_cast<size_t>(a)];
+    }
+    check(found && p.empty() == 6, "places of near sizes do not run out");
 
     // room for all: everyone, in one run as in the file
     check(p.open(bytes, n_expert, order, 6656, 0) == 6656 && p.started().size() == order.size() && p.empty() == 0, "room for all holds all");

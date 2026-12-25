@@ -46,13 +46,15 @@ NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. 
 
 - the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q2_0), each side of an expert in
   a type of its own, and MXFP4 where the activation is capped;
-- prompt chunks over 64 rows on the integer products, generation in FP32 with the CPU's bits.
+- prompts over 64 tokens on the integer products, generation in FP32 with the CPU's bits.
 
 A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
 values small. These types need the sum of every 32 inputs, and the integer kernels hold that sum in FP16, which ends at 65504.
 
 Experts off the cards lie in page-locked RAM, each in a place of its own size. RAM that is left keeps copies of experts on the
 cards: at most half of it, and none that leaves less than 11 GiB available. What RAM cannot hold is read from the file.
+In a pack with experts of several sizes each size keeps the number of card places it starts with: a hot expert replaces one of
+its own size only.
 
 ## What was run
 
