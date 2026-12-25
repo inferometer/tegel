@@ -1,0 +1,103 @@
+// src/models/qwen4exp/oldgpu_prompt_rows.cpp - see oldgpu_prompt_rows.hpp.
+#include "models/qwen4exp/oldgpu_prompt_rows.hpp"
+
+#include "oldgpu/parts.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+namespace basalt::models::qwen4exp::oldgpu {
+
+using basalt::oldgpu::in_parts;
+using basalt::oldgpu::on_thread;
+using kernels::PLE_N_HEADS;
+
+void PromptRows::open(const kernels::PleConsts& c, Ask ask, Read read) {
+    consts_ = c;
+    ask_ = std::move(ask);
+    read_ = std::move(read);
+}
+
+void PromptRows::Chunk::set(int64_t at, int32_t before2, int32_t before1, const int32_t* t, int count) {
+    pos = at;
+    tokens.resize(static_cast<size_t>(count) + 2);
+    tokens[0] = before2;
+    tokens[1] = before1;
+    std::copy_n(t, count, tokens.begin() + 2);
+    asked = false;
+}
+
+void PromptRows::name_rows(Chunk& c) const {
+    c.rows.resize(static_cast<size_t>(c.n()) * PLE_N_HEADS);
+    for (size_t i = 0; i < static_cast<size_t>(c.n()); ++i)
+        kernels::ngram_rows(&c.tokens[i + 2], &c.tokens[i], 1, consts_, &c.rows[i * PLE_N_HEADS]);
+}
+
+/// Asks for the rows of `c`, over a few threads or on this one, until stop().
+void PromptRows::ask_rows(Chunk& c, bool parts) {
+    constexpr int kAtATime = 16;       // tokens
+    constexpr double kInRamUs = 1.0;   // a row that lies in RAM is asked for in less
+    const auto some = [&](int from, int to, std::string&) {
+        for (int at = from; at < to && !stop_.load(std::memory_order_relaxed); at += kAtATime)
+            ask_(&c.rows[static_cast<size_t>(at) * PLE_N_HEADS], static_cast<size_t>(std::min(kAtATime, to - at)) * PLE_N_HEADS);
+        return true;
+    };
+    std::string none;
+    const auto t0 = std::chrono::steady_clock::now();
+    (void) (parts ? in_parts(c.n(), none, some) : some(0, c.n(), none));
+    from_drive_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() > kInRamUs * static_cast<double>(c.rows.size());
+    c.asked = true;
+}
+
+void PromptRows::stop() {
+    stop_ = true;
+    if (reading_.joinable()) reading_.join();
+    if (asking_.joinable()) asking_.join();
+    stop_ = false;
+    next_.pos = -1;
+}
+
+void PromptRows::coming(std::span<const int32_t> tokens) {
+    stop();
+    coming_ = tokens;
+}
+
+void PromptRows::name(const std::vector<int32_t>& seq, int64_t pos, int n) {
+    const size_t p = static_cast<size_t>(pos);
+    now_.set(pos, p >= 2 ? seq[p - 2] : -1, p >= 1 ? seq[p - 1] : -1, seq.data() + p, n);
+    name_rows(now_);
+    ask_(now_.rows.data(), now_.rows.size());
+}
+
+void PromptRows::begin(const std::vector<int32_t>& seq, int64_t pos, int n) {
+    const size_t p = static_cast<size_t>(pos);
+    now_.set(pos, p >= 2 ? seq[p - 2] : -1, p >= 1 ? seq[p - 1] : -1, seq.data() + p, n);
+    coming_ = coming_.subspan(std::min(static_cast<size_t>(n), coming_.size()));
+    on_thread(reading_, [this] {
+        if (asking_.joinable()) asking_.join();
+        if (next_.pos == now_.pos && next_.tokens == now_.tokens) std::swap(now_, next_);
+        else name_rows(now_);
+        next_.pos = -1;
+        if (!now_.asked) ask_rows(now_, true);
+        read_ok_ = read(read_err_);
+    });
+}
+
+bool PromptRows::land(std::string& err) {
+    if (reading_.joinable()) reading_.join();
+    if (!read_ok_) err = read_err_;
+    return read_ok_;
+}
+
+void PromptRows::ahead(int n) {
+    if (n <= 0 || !from_drive_) return;
+    const std::vector<int32_t>& t = now_.tokens;
+    next_.set(now_.pos + now_.n(), t[t.size() - 2], t.back(), coming_.data(), n);
+    on_thread(asking_, [this] {
+        name_rows(next_);
+        ask_rows(next_, false);
+    });
+}
+
+}  // namespace basalt::models::qwen4exp::oldgpu

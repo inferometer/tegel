@@ -22,7 +22,11 @@ The GGUF has 13.1 GB and the pack 15.2 GB, so 28.3 GB of disk while both are the
 `--preserve-dense-quants` keeps every projection in the type the GGUF has, except IQ1_S and IQ1_M. Those are decoded and stored as
 Q8_0, so the pack gets much larger than the GGUF. A GGUF with Q2_0 tensors does not convert yet. `--compat-bf16` rounds the token
 embedding and the 48-row a and b projections to BF16. The MTP layer comes along when the GGUF has it, and it drafts. Which types run
-fast: [tensor types](TENSOR_TYPES.md). The NVFP4 packs of the [model's page](../models/qwen38-27b.md) do not load here.
+fast: [tensor types](TENSOR_TYPES.md).
+
+The NVFP4 pack of the [model's page](../models/qwen38-27b.md) (21 GB) loads as it is, without a conversion. It has been tried on
+one RTX 2070 SUPER only, with 57 of its 64 MLPs in host memory, where it read and continued a text of 640 tokens. Its speed has not been
+measured.
 
 ## Cards
 

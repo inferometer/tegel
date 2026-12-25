@@ -36,4 +36,8 @@ ProductsKernel<kRowProducts> row_products_fn_v4_ahead();
 ProductsKernel<kFewProducts> row_products_fn_v1_rare();
 ProductsKernel<kRowProducts> row_products_fn_v4_rare();
 
+/// Before sm_70, for one token: long Q8_0 rows by lanes, and the Q6_K rows of an output matrix.
+ProductsKernel<kFewProducts> row_products_fn_lanes_q8();
+ProductsKernel<kFewProducts> row_products_fn_long_q6();
+
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda
