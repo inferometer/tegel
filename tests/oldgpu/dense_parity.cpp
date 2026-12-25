@@ -1,5 +1,6 @@
 // tests/oldgpu/dense_parity.cpp - the dense products of every weight type against the scalar decoder and an FP64 sum, on every
 // visible card, and each row alone against the same row among others. `--bench`: their speed on a large matrix instead.
+// `--halves`: a layer's shapes against half their output rows.
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "oldgpu/blocks.hpp"
@@ -155,6 +156,16 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    if (matrix_bytes(m.type, 1, 256) > 0) {   // a chunk's products as two matrices, on two cards later
+        Matrix half = m;
+        half.n_out = n_out / 2;
+        d.load(half);
+        cudaMemset(out.p, 0, out.n * sizeof(float));
+        ran = half.int8 == m.int8 && d.run(nullptr, half, dx.p, out.p, rows, true, err, false, n_out);
+        half.w += matrix_bytes(m.type, n_out / 2, n_in);
+        ran = ran && d.run(nullptr, half, dx.p, out.p + n_out / 2, rows, true, err, true, n_out);
+        expect(ran && out.host() == chunk, std::string(t.name) + "     a chunk's two halves side by side");
+    }
     if (m.type != basalt::oldgpu::kMxfp8) return;
     Dense beside;   // a card without tensor cores takes part
     room.half_cores = false;
@@ -245,21 +256,65 @@ void bench(const Type& t, bool chunks) {
     cudaEventDestroy(a), cudaEventDestroy(b);
 }
 
+/// A matrix of a layer's shape against its first half, which is one card's share when two cards divide the output rows:
+/// microseconds for 1 and 4 rows, and for a chunk.
+void halves(const Type& t, int n_out, int n_in) {
+    constexpr int rows = 512;
+    const std::vector<uint8_t> w = weights(t, n_out, n_in);
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(normal(static_cast<size_t>(rows) * n_in)), out(static_cast<size_t>(rows) * n_out);
+    Matrix m;
+    m.type = static_cast<int>(t.f), m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
+    Dense d;
+    Dense::Room room;
+    room.rows = rows, room.half_cores = true;
+    room.need(m.type, n_in);
+    std::string err;
+    if (!d.open(room, err)) return expect(false, err);
+    Matrix half = m;
+    half.n_out = n_out / 2;
+    d.load(m), d.load(half);
+    cudaEvent_t a, b;
+    cudaEventCreate(&a), cudaEventCreate(&b);
+    const auto us = [&](const Matrix& x, int n, bool cores, int times) {
+        float best = 0;
+        for (int rep = 0; rep < 5; ++rep) {   // the fastest of five batches: another user of the card slows some
+            cudaEventRecord(a);
+            for (int i = 0; i < times; ++i) d.run(nullptr, x, dx.p, out.p, n, cores, err, false, n_out);
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            if (rep == 0 || ms < best) best = ms;
+        }
+        return 1e3 * best / static_cast<float>(times);
+    };
+    us(m, 1, false, 4);
+    std::printf("  %-6s %5d x %5d %6.1f MB  whole, half in us: 1 row %6.1f %6.1f  4 rows %6.1f %6.1f  chunk of %d %7.0f %7.0f\n", t.name, n_out, n_in,
+                static_cast<double>(w.size()) / 1e6, us(m, 1, false, 40), us(half, 1, false, 40), us(m, 4, false, 30), us(half, 4, false, 30), rows,
+                us(m, rows, true, 3), us(half, rows, true, 3));
+    std::fflush(stdout);
+    cudaEventDestroy(a), cudaEventDestroy(b);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
     const bool timed = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const bool divided = argc > 1 && std::strcmp(argv[1], "--halves") == 0;
     for (int c = 0; c < cards; ++c) {
         cudaSetDevice(c);
         cudaDeviceProp p;
         cudaGetDeviceProperties(&p, c);
         std::printf("%s\n", p.name);
-        if (!timed) host_mlps();
+        if (!timed && !divided) host_mlps();
         for (const Type& t : kTypes) {
-            if (timed && argc > 2 && std::strstr(argv[2], t.name) == nullptr) continue;
+            if ((timed || divided) && argc > 2 && std::strstr(argv[2], t.name) == nullptr) continue;
             if (timed) bench(t, true);
+            else if (divided)
+                for (const auto& [n_out, n_in] : {std::pair{17408, 5120}, {5120, 17408}, {5120, 5120}, {6144, 5120}}) halves(t, n_out, n_in);
             else
                 for (const int n_in : {1536, 1408})   // whole tiles, and half a one at the end
                     if (matrix_bytes(static_cast<int>(t.f), 1, n_in) > 0) parity(t, n_in);
