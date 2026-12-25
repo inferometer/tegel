@@ -341,12 +341,14 @@ bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     const core::OnDevice on(s.device);
-    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
+    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
+    // The count leaves out what the driver rounds each of the tier's allocations up to.
+    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
     size_t room = 0, all = 0;
     Need n;
     s_.lends = s.chunk > kPiece;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
-    s_.lends = s_.lends && n.main + n.later + s.keep_free <= room;
+    s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err))
         return false;
