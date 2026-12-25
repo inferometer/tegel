@@ -275,19 +275,16 @@ __device__ __forceinline__ int sum_lane(int i) { return (i >> 3 & 1) << 1 | (i >
 /// and holds its keys while the block's rows pass: the rows of a chunk read a long context's keys once for kScoreRows.
 template <int R>
 __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
-    const int64_t row0 = static_cast<int64_t>(blockIdx.y) * R;
+    const int row0 = static_cast<int>(blockIdx.y) * R, rows = static_cast<int>(a.rows);
     const int64_t first = blockIdx.x * kScoreTile + (threadIdx.x >> 5);
-    int64_t top = -1, last = -1;   // the last block a row scores, and the last pooled key a row reads
+    int deepest = -1;   // the unfinished block of the row with the most cells
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        const int32_t* st = a.steps + min(row0 + r, a.rows - 1) * kQsaStepCount;
-        const int64_t n_kv = st[kQsaStepNKv];
-        const int64_t n_bid = st[kQsaStepNBid];
-        if ((n_bid < 0) | (n_kv <= 0)) continue;   // both reads leave together
-        top = max(top, min(n_bid, a.max_blocks - 1));
-        last = max(last, min(n_bid, a.max_blocks) - 1);
+        const int32_t* st = a.steps + (r == 0 ? row0 : min(row0 + r, rows - 1)) * kQsaStepCount;   // the first row exists
+        if ((st[kQsaStepNBid] >= 0) & (st[kQsaStepNKv] > 0)) deepest = max(deepest, st[kQsaStepNBid]);
     }
-    if (first > top) return;
+    if (first > min(static_cast<int64_t>(deepest), a.max_blocks - 1)) return;   // most blocks of a short context end here
+    const int64_t last = min(static_cast<int64_t>(deepest), a.max_blocks) - 1;   // the last pooled key a row reads
     const int lane = threadIdx.x & 31, D = static_cast<int>(a.idx_dim), H = static_cast<int>(a.idx_heads);
     const int mine = lane & (kIndexKeys - 1);   // the key whose score the lane collects
     int from_lane[kIndexHeads];
@@ -300,9 +297,10 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
     for (int u = 0; u < kIndexSteps; ++u) dead[u] = lane + 32 * u < D ? a.dead[lane + 32 * u] : 0.0f;
 #pragma unroll
     for (int k = 0; k < kIndexKeys; ++k) {
-        const float* from = a.pooled + max(min(first + 8 * k, last), int64_t{0}) * a.pooled_stride;
+        const bool tail = R == 1 && first + 8 * k == deepest;   // a row alone has its dead key from the start
+        const float* from = tail ? a.dead : a.pooled + max(min(first + 8 * k, last), int64_t{0}) * a.pooled_stride;
 #pragma unroll
-        for (int u = 0; u < kIndexSteps; ++u) key[k][u] = last >= 0 && lane + 32 * u < D ? from[lane + 32 * u] : 0.0f;
+        for (int u = 0; u < kIndexSteps; ++u) key[k][u] = (tail || last >= 0) && lane + 32 * u < D ? from[lane + 32 * u] : 0.0f;
     }
     for (int64_t row = row0; row < row0 + R && row < a.rows; ++row) {
         const int32_t* st = a.steps + row * kQsaStepCount;
@@ -313,7 +311,7 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
         if (first > bmax) continue;
         // the row's unfinished block has the dead key: it takes that key's place while the row passes
         const int64_t tail = n_bid - first;
-        const bool swap = tail >= 0 && tail < 8 * kIndexKeys && tail % 8 == 0;
+        const bool swap = R > 1 && tail >= 0 && tail < 8 * kIndexKeys && tail % 8 == 0;
         const auto dead_in = [&] {
 #pragma unroll
             for (int k = 0; k < kIndexKeys; ++k)
