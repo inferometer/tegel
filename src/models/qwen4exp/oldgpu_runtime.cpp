@@ -2234,7 +2234,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
                 return false;
         }
         if (!sync_stream("expert tier fill")) return false;
-        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_)) return false;
+        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_, experts_ram_.data() != nullptr)) return false;
     }
     while (chunk_rows_ > piece_rows_ && chunk_buffers(nullptr, chunk_rows_, kStreamParts).bytes > static_cast<uint64_t>(tier_.valid() ? tier_.bytes() : 0))
         chunk_rows_ = (chunk_rows_ - 1) / kPieceRows * kPieceRows;

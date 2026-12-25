@@ -1,7 +1,7 @@
 // include/basalt/core/expert_uploads.hpp - copies experts into a tier's places beside the token path.
 //
-// A thread moves each blob from pageable memory into a pinned buffer and queues its copy on a stream of its own, so the
-// caller never waits for the bus. A place holds its expert only once the copy has landed; until then its expert runs
+// A thread queues each blob's copy on a stream of its own, a pageable one through a pinned buffer, so the caller never
+// waits for the bus. A place holds its expert only once the copy has landed; until then its expert runs
 // where it did before.
 #pragma once
 
@@ -25,12 +25,14 @@ public:
     ExpertUploads(const ExpertUploads&) = delete;
     ExpertUploads& operator=(const ExpertUploads&) = delete;
 
-    /// `depth` copies of at most `blob_bytes` under way at once, into a tier of `places` on `device`.
-    bool open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err);
+    /// `depth` copies of at most `blob_bytes` under way at once, into a tier of `places` on `device`.  `pinned`: the blobs
+    /// lie in page-locked memory, so they go from there; others pass through a page-locked buffer.
+    bool open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err, bool pinned = false);
     void close();
 
     /// The copies that can start now.
     int room() const { return static_cast<int>(free_.size()); }
+    int under_way() const { return static_cast<int>(started_.size()); }
     /// Starts a copy into `place` at `dst`, which no device work reads any more. Needs room(). Copies land in the order
     /// they started, so a place taken again before its copy landed ends up with the later expert.  `zeros` more bytes are
     /// cleared behind the blob, where a larger expert may have been.
@@ -42,7 +44,7 @@ public:
 
 private:
     struct Copy {
-        int buffer = 0;
+        int buffer = 0;     // and event
         int32_t place = 0;
         uint8_t* dst = nullptr;
         const uint8_t* blob = nullptr;
@@ -52,7 +54,7 @@ private:
 
     int device_ = 0;
     size_t blob_ = 0;
-    uint8_t* pinned_ = nullptr;
+    uint8_t* staging_ = nullptr;          // null: the blobs are page-locked themselves
     cudaStream_t stream_ = nullptr;
     std::vector<cudaEvent_t> done_;       // by buffer
     std::vector<int> free_;               // buffers, the caller's

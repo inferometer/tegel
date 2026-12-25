@@ -5,13 +5,13 @@
 
 namespace basalt::core {
 
-bool ExpertUploads::open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err) {
+bool ExpertUploads::open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err, bool pinned) {
     close();
     device_ = device;
     blob_ = (blob_bytes + 255) / 256 * 256;
     void* p = nullptr;
-    cudaError_t e = cudaMallocHost(&p, blob_ * static_cast<size_t>(depth));
-    pinned_ = static_cast<uint8_t*>(p);
+    cudaError_t e = pinned ? cudaSuccess : cudaMallocHost(&p, blob_ * static_cast<size_t>(depth));
+    staging_ = static_cast<uint8_t*>(p);
     if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
     done_.assign(static_cast<size_t>(depth), nullptr);
     for (cudaEvent_t& d : done_)
@@ -43,8 +43,8 @@ void ExpertUploads::close() {
     }
     for (cudaEvent_t d : done_)
         if (d != nullptr) (void) cudaEventDestroy(d);
-    if (pinned_ != nullptr) (void) cudaFreeHost(pinned_);
-    pinned_ = nullptr;
+    if (staging_ != nullptr) (void) cudaFreeHost(staging_);
+    staging_ = nullptr;
     done_.clear();
     free_.clear();
     waiting_.clear();
@@ -104,10 +104,14 @@ void ExpertUploads::run() {
             c = todo_.front();
             todo_.pop_front();
         }
-        uint8_t* staged = pinned_ + static_cast<size_t>(c.buffer) * blob_;
-        std::memcpy(staged, c.blob, c.bytes);
-        std::memset(staged + c.bytes, 0, c.zeros);
-        if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, staged, c.bytes + c.zeros, cudaMemcpyHostToDevice, stream_);
+        const uint8_t* from = c.blob;
+        if (staging_ != nullptr) {
+            uint8_t* staged = staging_ + static_cast<size_t>(c.buffer) * blob_;
+            std::memcpy(staged, c.blob, c.bytes);
+            from = staged;
+        }
+        if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, from, c.bytes, cudaMemcpyHostToDevice, stream_);
+        if (e == cudaSuccess && c.zeros > 0) e = cudaMemsetAsync(c.dst + c.bytes, 0, c.zeros, stream_);
         if (e == cudaSuccess) e = cudaEventRecord(done_[static_cast<size_t>(c.buffer)], stream_);
         {
             const std::lock_guard<std::mutex> lock(mu_);
