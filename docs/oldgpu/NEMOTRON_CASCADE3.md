@@ -60,3 +60,9 @@ bits at 2,561, 4,100 and 4,637 tokens.
 
 The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
 RTX 3070.
+
+## Known limit
+
+On one RTX 3070, new prompts of several thousand tokens read 11 to 16 % slower than at ef487d22c: 8,000 tokens took 2.4 to 2.5 s instead of
+2.1 s, and 14,000 took 4.7 s instead of 4.2 s. In long chunks the CPU's share of the experts makes the card wait. A turn of 300 new tokens
+gains from the same share: 0.48 s instead of 0.89 s.
