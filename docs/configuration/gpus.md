@@ -152,7 +152,8 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 An old-GPU build runs Qwen3.8-Flash-Next and Qwen4-35B-A3B on one card or split over two, of any two architectures it covers.
 Without `gpu-share` a short test of both cards and their links at the start decides: the cut is where the slower card needs the
 least time for a long prompt, as long as neither card then holds much less of its experts than with an even cut. The start prints
-the cut and what it found. With `gpu-share`, the share is of the layers.
+the cut and what it found. The test's times vary a little, so the cut can differ by a layer from one start to the next; the output
+does not (Qwen4-35B-A3B: the same token hashes at cuts 20, 24 and 25). With `gpu-share`, the share is of the layers.
 
 An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
 and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`
