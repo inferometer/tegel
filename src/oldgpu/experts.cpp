@@ -326,7 +326,7 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<G
 std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& coming, int layer) {
     std::vector<Group> cpu;
     const int most = sides_[0]->beside_pairs(layer);
-    if (most == 0 || coming.empty() || share_.empty() || s_.model->ram_form(layer) != nullptr) return cpu;
+    if (most == 0 || coming.empty() || share_.empty()) return cpu;
     double rate = 0.0;   // experts a microsecond over every link
     for (const MissShare& m : share_)
         if (m.link()) rate += 1.0 / m.link_us()[static_cast<size_t>(layer)];

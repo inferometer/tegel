@@ -153,16 +153,17 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
 }
 
 int beside_checks = 0;   // experts whose integer products the CPU repeated
+int ram_form_checks = 0;   // of them, those the CPU also read in the RAM tier's form
 
-/// Experts of two types, a card's against the CPU's.
-void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11) {
+/// Experts of two types, a card's against the CPU's. `n_ff` > 0: that hidden width, for a matrix that can lie by columns.
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11, int n_ff = 0) {
     // blocks of 32: an odd number of them, so that every other row may begin half a word late
     const auto cols = [](QuantFormat f, int odd, int narrow, int wide) {
         const int block = backend::lowbit::block_elems(f);
         return block <= 32 ? odd : block <= 64 ? narrow : wide;
     };
     ExpertShape s;
-    s.n_in = cols(up, 1120, 576, 768), s.n_ff = cols(down, 1056, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
+    s.n_in = cols(up, 1120, 576, 768), s.n_ff = n_ff > 0 ? n_ff : cols(down, 1056, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
     const auto matrix = [](QuantFormat f, int rows, int n) { return static_cast<size_t>(rows) * (n / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f); };
     ExpertLayer l;
     l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
@@ -217,6 +218,17 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
             if (!bits) off = size;
             rounded += bits ? ", the same bits with the CPU's products" : ", OTHER BITS with the CPU's products";
             ++beside_checks;
+            if (const core::ExpertForm* form = model.ram_form(0)) {   // and as the RAM tier holds them
+                std::vector<uint8_t> in_ram = w, room;
+                for (int e = 0; e < 3; ++e) form->from_file(&in_ram[e * stride], room), in_host[static_cast<size_t>(e)].blob = &in_ram[e * stride];
+                Dev<float> again(host.size());
+                b.out = again.p, b.ram_form = true;
+                const bool ran_again = product->beside_begin(nullptr, b, err) && product->beside_end(nullptr, cpu_us, steps_us, err);
+                const bool as_well = ran_again && std::memcmp(again.host().data(), got.data(), got.size() * 4) == 0;
+                if (!as_well) off = size;
+                rounded += as_well ? ", and in RAM's form" : ", OTHER BITS in RAM's form";
+                ++ram_form_checks;
+            }
         }
     }
     check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
@@ -260,8 +272,10 @@ int main() {
         // the CPU's integer products beside the link: ungated, capped, and many rows an expert
         experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}), experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, true, {4.0f, 25.0f}, 200), experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}, 200);
+        // NemoChonk's kind: MXFP4 after a squared ReLU, whose down matrix RAM holds by columns
+        experts(QuantFormat::MXFP4, QuantFormat::MXFP4, false, {0.0f, 16.0f}, 11, 1024), experts(QuantFormat::MXFP4, QuantFormat::MXFP4, false, {0.0f, 16.0f}, 200, 1280);
     }
-    std::printf("%d kinds of experts with the CPU's integer products\n", beside_checks);
+    std::printf("%d kinds of experts with the CPU's integer products, %d of them in RAM's form too\n", beside_checks, ram_form_checks);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
 }

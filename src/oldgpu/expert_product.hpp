@@ -46,7 +46,7 @@ public:
         const float* x = nullptr;                     ///< [rows][n_in]
         float* out = nullptr;                         ///< [n_in] a pair, unweighted: pair p in row p,
         bool packed = false;                          ///< or the i-th pair of the work in row i
-        bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact only)
+        bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact and beside)
     };
     virtual ~ExpertProduct() = default;
     /// A new layer: the work launched before has run, so host tables may be written again.
@@ -56,7 +56,7 @@ public:
     /// A long chunk's, faster and with other rounding; only where ExpertModel::rounds().
     virtual bool rounded(cudaStream_t s, const Launch& l, std::string& err) = 0;
 
-    /// rounded() for experts that lie in host memory as the file has them: the CPU computes their products with the
+    /// rounded() for experts that lie in host memory, as the file has them or in RAM's form: the CPU computes their products with the
     /// card's integers while the card and its link do other work, and the card only rounds. The same bits as rounded().
     /// The pairs of a layer it takes at most; 0: none, as for a type the CPU has no such product for.
     virtual int beside_pairs(int /*layer*/) const { return 0; }

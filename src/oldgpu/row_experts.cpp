@@ -180,7 +180,7 @@ public:
             b_work_.push_back({w.blob, n, static_cast<int>(w.pairs->size())});
             for (const int32_t p : *w.pairs) b_from_[n] = p / s_.n_used, b_pair_[n] = p, ++n;
         }
-        b_layer_ = l.layer, b_total_ = n, b_to_ = l.out;
+        b_layer_ = l.layer, b_total_ = n, b_to_ = l.out, b_columns_ = l.ram_form;
         if (!good(cudaEventRecord(ready_, s), err) || !good(cudaStreamWaitEvent(own_, ready_, 0), err)) return false;
         mmq::quantize(l.x, b_from_, b_xq_, at.up_type, s_.n_in, s_.n_in, n, own_);
         return true;
@@ -209,7 +209,8 @@ public:
                     rows[static_cast<size_t>(r)] = static_cast<const uint8_t*>(b_xq_) + static_cast<int64_t>(w.from + r) * host::kBlockBytes;
                     to[static_cast<size_t>(r)] = down ? b_out_ + static_cast<int64_t>(w.from + r) * s_.n_in : b_prod_ + static_cast<int64_t>(w.from + r) * up_rows();
                 }
-                if (down) (void) host::products(fmt, w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
+                if (down && b_columns_) (void) host::products_mxfp4_columns(w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
+                else if (down) (void) host::products(fmt, w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
                 else (void) host::products(fmt, w.blob + (s_.gated ? 0 : at.up_at), up_rows(), s_.n_in, rows.data(), stride, w.count, to.data());
             });
             cpu_us += since(t0);
@@ -287,6 +288,7 @@ private:
     float *b_prod_ = nullptr, *b_out_ = nullptr, *b_hidden_ = nullptr;   ///< the first products, the second, and a gated expert's values between
     std::vector<Held> b_work_;
     int b_layer_ = 0, b_total_ = 0;
+    bool b_columns_ = false;      ///< they lie in RAM's form: the down matrix by columns
     float* b_to_ = nullptr;
 };
 

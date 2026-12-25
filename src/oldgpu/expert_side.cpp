@@ -117,6 +117,7 @@ bool ExpertSide::beside_begin(const Rows& r, const std::vector<Group>& g, const 
     for (size_t i = 0; i < g.size(); ++i) work.push_back({blobs[i], &g[i].pairs});
     ExpertProduct::Launch l;
     l.layer = r.layer, l.work = &work, l.x = r.x, l.out = r.out;
+    l.ram_form = s_.model->ram_form(r.layer) != nullptr;   // as RAM holds them
     return product_->beside_begin(s_.stream, l, err);
 }
 
