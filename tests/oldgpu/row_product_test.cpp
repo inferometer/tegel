@@ -24,7 +24,9 @@ namespace cpu = basalt::backend::common::cpu_detail;
 struct Dev {
     void* p = nullptr;
     explicit Dev(size_t n, const void* from = nullptr) {
-        if (cudaMalloc(&p, n) != cudaSuccess || (from != nullptr && cudaMemcpy(p, from, n, cudaMemcpyHostToDevice) != cudaSuccess)) std::printf("no device memory\n"), std::exit(1);
+        cudaError_t e = cudaMalloc(&p, n);
+        if (e == cudaSuccess && from != nullptr) e = cudaMemcpy(p, from, n, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) std::printf("%s\n", cudaGetErrorString(e)), std::exit(1);
     }
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
@@ -71,10 +73,11 @@ bool check(QuantFormat f, int n_out, int n_in) {
             std::vector<float> got(ld * static_cast<size_t>(rows));
             std::string err;
             cudaMemset(dy.p, 0xff, ld * kRows * 4);
-            if (!basalt::oldgpu::row_product(nullptr, f, static_cast<const uint8_t*>(dw.p), n_out, n_in, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * n_in,
-                                             static_cast<float*>(dy.p), static_cast<int64_t>(ld), rows, err) ||
-                cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                std::printf("%s: %s\n", quant_format_name(f), err.c_str());
+            const bool ran = basalt::oldgpu::row_product(nullptr, f, static_cast<const uint8_t*>(dw.p), n_out, n_in, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * n_in,
+                                                         static_cast<float*>(dy.p), static_cast<int64_t>(ld), rows, err);
+            const cudaError_t e = cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost);
+            if (!ran || e != cudaSuccess) {
+                std::printf("%s: %s\n", quant_format_name(f), ran ? cudaGetErrorString(e) : err.c_str());
                 return false;
             }
             for (size_t i = 0; i < got.size(); ++i, ++values) {

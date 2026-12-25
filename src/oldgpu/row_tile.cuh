@@ -20,45 +20,38 @@ ROW_FN void add(const S& s, int g, const float4 (&xk)[V][H], int h, float (&a)[V
     }
 }
 
-/// The groups of activations held at once: fewer with more activation rows, for the registers.
-template <int V> constexpr int kHeld = V == 1 ? 8 : V == 2 ? 2 : 1;
-
-/// a[m][k] += the span's elements of weight row m times x[k], in lane order.
-template <typename S, int G, int M, int V>
-ROW_FN void accumulate_tile(const S (&s)[M], const float* const (&x)[V], int at, int t, float (&a)[M][V][4]) {
-    constexpr int kStep = kHeld<V> < G ? kHeld<V> : G;
+/// Groups `from` to from + H - 1 of the span's activations that thread t holds, four each.
+template <int H, int V>
+ROW_FN void load_x(const float* const (&x)[V], int at, int from, int t, float4 (&xk)[V][H]) {
 #pragma unroll
-    for (int from = 0; from < G; from += kStep) {
-        float4 xk[V][kStep];
+    for (int k = 0; k < V; ++k)
 #pragma unroll
-        for (int k = 0; k < V; ++k)
+        for (int g = 0; g < H; ++g) xk[k][g] = cached(reinterpret_cast<const float4*>(x[k] + at) + 8 * (from + g) + t);
+}
+/// a[m][k] += groups `from` to from + H - 1 of weight row m times xk[k], in lane order.
+template <int H, typename S, int M, int V>
+ROW_FN void add_groups(const S (&s)[M], const float4 (&xk)[V][H], int from, float (&a)[M][V][4]) {
 #pragma unroll
-            for (int g = 0; g < kStep; ++g) xk[k][g] = reinterpret_cast<const float4*>(x[k] + at)[8 * (from + g) + t];
+    for (int g = 0; g < H; ++g)
 #pragma unroll
-        for (int g = 0; g < kStep; ++g)
-#pragma unroll
-            for (int m = 0; m < M; ++m) add(s[m], from + g, xk, g, a[m]);
-    }
+        for (int m = 0; m < M; ++m) add(s[m], from + g, xk, g, a[m]);
 }
 
-/// a += the spans of G groups from value `at` to `to`, whose bytes begin at p in each weight row; returns the bytes read.
-template <QuantFormat F, int G, int M, int V>
-ROW_FN int64_t sum_spans(const uint8_t* const (&w)[M], int64_t p, const float* const (&x)[V], int at, int to, int t, float (&a)[M][V][4]) {
-    using S = Span<F, G>;
-    const int64_t from = p;
-    for (; at < to; at += 32 * G, p += S::kBytes) {
-        S s[M];
-#pragma unroll
-        for (int m = 0; m < M; ++m) s[m].read(w[m] + p, t);
-        accumulate_tile<S, G>(s, x, at, t, a);
-    }
-    return p - from;
+/// The loads of a span, and what its `read` does after them.
+template <typename S>
+ROW_FN void load_span(S& s, const uint8_t* p, int t) {
+    if constexpr (requires { s.load(p, t); }) s.load(p, t);
+    else s.read(p, t);
+}
+template <typename S>
+ROW_FN void share_span(S& s, int t) {
+    if constexpr (requires { s.share(t); }) s.share(t);
 }
 
 /// sum[m][k] = w[m] . x[k], on thread 0 of each group of eight; cols as dot()'s.
 template <QuantFormat F, int M, int V>
 ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], int cols, float (&sum)[M][V]) {
-    const int t = threadIdx.x & (kRowThreads - 1), whole = cols - cols % kSpan;
+    const int t = threadIdx.x & (kRowThreads - 1), spans = cols / kSpan;
     float a[M][V][4];
 #pragma unroll
     for (int m = 0; m < M; ++m)
@@ -66,8 +59,44 @@ ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], i
         for (int k = 0; k < V; ++k)
 #pragma unroll
             for (int i = 0; i < 4; ++i) a[m][k][i] = 0.0f;
-    const int64_t p = sum_spans<F, kSpan / 32>(w, 0, x, 0, whole, t, a);
-    if constexpr (kBlockElems<F> < kSpan) sum_spans<F, (kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32)>(w, p, x, whole, cols, t, a);
+    using S = Span<F, kSpan / 32>;
+    // The loads for a turn are issued at the end of the one before.  In its own turn the compiler puts each load just before
+    // its use, to save registers, and the thread waits for every load in turn instead of once for all.
+    constexpr int kGroups = kSpan / 32, kHeld = V <= 2 ? kGroups : kGroups / 2;
+    S s[M];
+    float4 xk[V][kHeld];
+    const auto load = [&](int span) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) load_span(s[m], w[m] + static_cast<int64_t>(span) * S::kBytes, t);
+        load_x<kHeld>(x, span * kSpan, 0, t, xk);
+    };
+    const auto add_span = [&](int span) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) share_span(s[m], t);
+        add_groups<kHeld>(s, xk, 0, a);
+        if constexpr (kHeld < kGroups) {
+            load_x<kHeld>(x, span * kSpan, kHeld, t, xk);
+            add_groups<kHeld>(s, xk, kHeld, a);
+        }
+    };
+    if (spans > 0) {
+        load(0);
+        for (int span = 0; span + 1 < spans; ++span) add_span(span), load(span + 1);
+        add_span(spans - 1);
+    }
+    if constexpr (kBlockElems<F> < kSpan) {
+        constexpr int G = kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32;
+        using T = Span<F, G>;
+        int64_t p = static_cast<int64_t>(spans) * S::kBytes;
+        for (int at = spans * kSpan; at < cols; at += 32 * G, p += T::kBytes) {
+            T one[M];
+            float4 xg[V][G];
+#pragma unroll
+            for (int m = 0; m < M; ++m) one[m].read(w[m] + p, t);
+            load_x<G>(x, at, 0, t, xg);
+            add_groups<G>(one, xg, 0, a);
+        }
+    }
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll
