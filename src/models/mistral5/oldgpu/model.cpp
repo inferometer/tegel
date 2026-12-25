@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/model.cpp - see model.hpp.
 #include "models/mistral5/oldgpu/model.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -170,10 +171,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
     const bool two = req.gpus.cards.size() > 1;
-    s.half_cores = std::all_of(req.gpus.cards.begin(), req.gpus.cards.end(), [](const model::GpuCards::Card& c) {
-        const core::OnDevice on(c.device);
-        return has_prompt_attend();
-    });
+    std::vector<int> devices{s.device};
+    for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
+    s.half_cores = core::devices_tensor_cores(devices);
     if (two) s.head_rows = HeadPart::first(g);
     bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
     if (helper) {
@@ -195,6 +195,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (two) {   // before the experts take the rest of the cards
         head_rest_ = std::make_unique<HeadPart>();
         if (!head_rest_->open(pack_, map_.data(), helper ? s.helper : s.device, err_)) return fail(err_);
+    }
+    if (req.hold_checkpoints) {
+        const core::OnDevice on(s.device);
+        req.hold_checkpoints(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float), context_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
@@ -227,13 +231,26 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = 0;
+    pos_ = last_rows_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
+    last_rows_ = 0;
+    if (!advance(tokens, n, prompt)) {
+        // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
+        std::string dropped;
+        if (second_) (void) second_->settle(dropped);
+        return false;
+    }
+    pos_ += n;
+    last_rows_ = n;
+    return true;
+}
+
+bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
     const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
@@ -244,8 +261,6 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (prompt) second_->queue(n, pos_, cores);
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
-    pos_ += n;
-    last_rows_ = n;
     return true;
 }
 

@@ -24,10 +24,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#error "the MMQ kernels need int8 dot products: compute capability 6.1 or newer"
-#endif
+#include "basalt/kernels/dp4a.hpp"
 
 #define WARP_SIZE 32
 #define MATRIX_ROW_PADDING 512  // last row of quant. matrices is a multiple of this to avoid out-of-bounds memory accesses
@@ -50,7 +47,7 @@
     } while (0)
 
 int ggml_cuda_get_device();
-// Loads kernel `symbol` into the current context now (the driver's cuFuncLoad).
+// Loads kernel `symbol` into the current context now, where the driver has cuFuncLoad.
 void ggml_cuda_func_load(const void * symbol);
 
 #define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes)                                                       \
@@ -73,7 +70,7 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 }
 
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
-    return __dp4a(a, b, c);
+    return DP4A(a, b, c);
 }
 
 // Programmatic dependent launch: a kernel waits for its predecessor, or signals that the next may start.
@@ -226,12 +223,16 @@ struct ggml_cuda_device_info {
         int    nsm;        // number of streaming multiprocessors
         size_t smpbo;      // max. shared memory per block (with opt-in)
         int    warp_size;
+        int    cc;         // compute capability, 75 for 7.5
     };
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
 };
 
 const ggml_cuda_device_info & ggml_cuda_info();
+
+// Whether the current device takes the tiles of mmq_dots: an sm_75 one without tensor cores.
+bool ggml_cuda_takes_dots();
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;

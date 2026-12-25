@@ -1,8 +1,7 @@
 // src/models/qwen4exp/backend_ext_math.cuh - host/device scalar math shared by the Qwen4 extension host reference
 // (backend_ext_host.cpp) and its portable CUDA kernels (backend_ext_kernels.cu).
 //
-// Supported weight formats for matrix ops: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K and the low-bit GGUF row
-// blocks QFN packs use (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0).  The K-quant decoders below
+// Supported weight formats for matrix ops: linear_format_supported() (backend_ext.hpp).  The K-quant decoders below
 // are transcribed from ggml (llama.cpp 3cf03257f219, MIT) via the fork's exact scalar codec
 // (src/backend/common/codec/reference.cpp); the low-bit blocks reuse backend/common/lowbit_decode.hpp, the same
 // shared decoders the old-GPU codec stages and host tests verify against that reference.  Unsupported formats are
@@ -231,39 +230,20 @@ Q4_HD inline void rope_neox_pair(float a, float b, float c, float s, float& oa, 
     ob = a * s + b * c;
 }
 
-/// True for the matrix formats this extension's decoder supports.
-Q4_HD inline bool format_supported(QuantFormat fmt) {
-    switch (fmt) {
-        case QuantFormat::F32:
-        case QuantFormat::F16:
-        case QuantFormat::BF16:
-        case QuantFormat::Q8_0:
-        case QuantFormat::Q4_K:
-        case QuantFormat::Q5_K:
-        case QuantFormat::Q6_K:
-        case QuantFormat::IQ2_XXS:
-        case QuantFormat::IQ2_XS:
-        case QuantFormat::IQ2_S:
-        case QuantFormat::IQ3_XXS:
-        case QuantFormat::IQ3_S:
-        case QuantFormat::IQ4_NL:
-        case QuantFormat::IQ4_XS:
-        case QuantFormat::Q2_0:
-            return true;
-        default:
-            return false;
-    }
-}
-
-/// Elements and bytes per block, or 0 for unsupported formats / element formats (elems=1 for element formats).
+/// Elements and bytes per block, or 0 for formats that linear_format_supported() does not name / element formats (elems=1 for element formats).
 Q4_HD inline constexpr int64_t block_elems(QuantFormat fmt) {
     switch (fmt) {
         case QuantFormat::F32:
         case QuantFormat::F16:
         case QuantFormat::BF16: return 1;
         case QuantFormat::Q8_0:
+        case QuantFormat::Q4_0:
+        case QuantFormat::Q4_1:
+        case QuantFormat::Q5_0:
+        case QuantFormat::Q5_1:
         case QuantFormat::IQ4_NL: return 32;
         case QuantFormat::Q2_0: return 64;
+        case QuantFormat::Q3_K:
         case QuantFormat::Q4_K:
         case QuantFormat::Q5_K:
         case QuantFormat::Q6_K:
@@ -283,8 +263,13 @@ Q4_HD inline constexpr int64_t block_bytes(QuantFormat fmt) {
         case QuantFormat::F16:
         case QuantFormat::BF16: return 2;
         case QuantFormat::Q8_0: return 34;
-        case QuantFormat::IQ4_NL: return 18;
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::Q4_0:
         case QuantFormat::Q2_0: return 18;
+        case QuantFormat::Q4_1: return 20;
+        case QuantFormat::Q5_0: return 22;
+        case QuantFormat::Q5_1: return 24;
+        case QuantFormat::Q3_K: return 110;
         case QuantFormat::Q4_K: return 144;
         case QuantFormat::Q5_K: return 176;
         case QuantFormat::Q6_K: return 210;
@@ -398,6 +383,11 @@ Q4_HD inline float load_elem(const uint8_t* row, QuantFormat fmt, int64_t k) {
             const int is = static_cast<int>(pos / 16) + static_cast<int>(qgroup) * 2;
             return d * static_cast<float>(sc[is]) * static_cast<float>(q);
         }
+        case QuantFormat::Q3_K:
+        case QuantFormat::Q4_0:
+        case QuantFormat::Q4_1:
+        case QuantFormat::Q5_0:
+        case QuantFormat::Q5_1:
         case QuantFormat::IQ2_XXS:
         case QuantFormat::IQ2_XS:
         case QuantFormat::IQ2_S:

@@ -77,6 +77,13 @@ bool decode_blocks(QuantFormat fmt, const uint8_t* src, int64_t blocks, int elem
         BASALT_ROW_FORMAT(IQ3_XXS)
         BASALT_ROW_FORMAT(IQ3_S)
         BASALT_ROW_FORMAT(Q2_0)
+        BASALT_ROW_FORMAT(Q2_K)
+        BASALT_ROW_FORMAT(Q3_K)
+        BASALT_ROW_FORMAT(Q4_0)
+        BASALT_ROW_FORMAT(Q4_1)
+        BASALT_ROW_FORMAT(Q5_0)
+        BASALT_ROW_FORMAT(Q5_1)
+        BASALT_ROW_FORMAT(MXFP4)
 #undef BASALT_ROW_FORMAT
         default: return false;
     }

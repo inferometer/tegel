@@ -12,6 +12,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -551,6 +552,7 @@ int main(int argc, char** argv) {
         std::printf("ds41_peer_parity: one card, nothing to compare\n");
         return 0;
     }
+    if (basalt::test::card_below(0, 8, 0, "the experts' kernels") || basalt::test::card_below(1, 8, 0, "the experts' kernels")) return 77;
     float* h_x = nullptr;
     float* h_rows = nullptr;
     // three rows: the main card's activation, another, and the first again (a window's rows)

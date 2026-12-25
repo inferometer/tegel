@@ -12,6 +12,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
+#include "oldgpu/load_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -87,7 +88,7 @@ Result linear_op(backend::Device&, const LinearPlan& plan, const LinearArgs& arg
     return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear");
 }
 
-// ---- rms_norm / add_rows / rope -------------------------------------------------------------------------------
+// ---- rms_norm / add_rows --------------------------------------------------------------------------------------
 
 __global__ void rms_norm_kernel(const float* x, const float* gamma, float* out, int64_t cols, float eps) {
     const int64_t r = blockIdx.x;
@@ -132,40 +133,6 @@ Result add_rows_op(backend::Device&, const AddRowsArgs& args) {
     add_rows_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(args.src, args.acc,
                                                                                              args.count);
     return launch_check("add_rows");
-}
-
-__global__ void rope_kernel(float* x, const int32_t* pos, const float* cos_tab, const float* sin_tab, int head_dim,
-                            int n_rot, int64_t total_pairs) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total_pairs) return;
-    const int half = n_rot / 2;
-    const int64_t r = i / half;
-    const int pair = static_cast<int>(i - r * half);
-    const int p = pos[r];
-    float* row = x + r * head_dim;
-    const float a = row[pair];
-    const float b = row[pair + half];
-    const float c = cos_tab[static_cast<int64_t>(p) * half + pair];
-    const float s = sin_tab[static_cast<int64_t>(p) * half + pair];
-    row[pair] = a * c - b * s;
-    row[pair + half] = a * s + b * c;
-}
-
-Result rope_op(backend::Device&, const RopeArgs& args) {
-    if (args.rows < 0) return err("rope: negative rows");
-    if (args.head_dim <= 0) return err("rope: head_dim must be positive");
-    if (args.n_rot <= 0 || (args.n_rot & 1) != 0 || args.n_rot > args.head_dim)
-        return err("rope: n_rot must be positive, even and <= head_dim");
-    if (args.rows == 0) return {};
-    if (args.x == nullptr || args.pos_dev == nullptr || args.cos_tab == nullptr || args.sin_tab == nullptr)
-        return err("rope: null x/pos/cos/sin");
-    const int64_t total = static_cast<int64_t>(args.rows) * (args.n_rot / 2);
-    Result e;
-    unsigned blocks = 0;
-    if (!grid_blocks(total, kThreads, blocks, e, "rope")) return e;
-    rope_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(
-        args.x, args.pos_dev, args.cos_tab, args.sin_tab, args.head_dim, args.n_rot, total);
-    return launch_check("rope");
 }
 
 // ---- hyper-connections ----------------------------------------------------------------------------------------
@@ -554,42 +521,58 @@ struct PleKernelArgs {
     int64_t rows, hc, n_embd, D, conv_kernel, dilation, hist_count;
 };
 
-/// y = (rms scale of x * x) * gamma for one stream of a row, over a block.
+/// y = (rms scale of x * x) * gamma for one stream of a row, over a block.  A thread reads kAhead elements at once.
 __device__ void ple_norm(const float* x, const float* gamma, float* y, int64_t N) {
+    constexpr int kAhead = 8;
+    const auto each = [&](auto&& step) {
+        for (int64_t d0 = threadIdx.x; d0 < N; d0 += kAhead * kThreads) step(d0);
+    };
+    const auto read = [&](float (&v)[kAhead], const float* from, int64_t d0) {
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) v[u] = d0 + u * kThreads < N ? from[d0 + u * kThreads] : 0.0f;
+    };
     float part = 0.0f;
-    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) part += x[d] * x[d];
+    each([&](int64_t d0) {
+        float v[kAhead];
+        read(v, x, d0);
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) part += v[u] * v[u];
+    });
     const float scale = math::rsqrt_f32(block_sum_256(part) / static_cast<float>(N) + 1e-6f);
-    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) y[d] = (scale * x[d]) * gamma[d];
+    each([&](int64_t d0) {
+        float v[kAhead], g[kAhead];
+        read(v, x, d0), read(g, gamma, d0);
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u)
+            if (d0 + u * kThreads < N) y[d0 + u * kThreads] = (scale * v[u]) * g[u];
+    });
     __syncthreads();
 }
 
-/// A block a row: the gated values and their norm, the convolution's input.
+/// A block a row and stream: the gated values and their norm, the convolution's input.
 __global__ void ple_gate_kernel(PleKernelArgs a) {
     const int tid = threadIdx.x;
-    const int64_t t = blockIdx.x, N = a.n_embd;
+    const int64_t t = blockIdx.y, N = a.n_embd, at = blockIdx.x * N;
     float* key = a.gated + t * a.D;
     float* query = a.normalized + t * a.D;
     const float* value = a.value_rows + t * N;
     const float inv_sqrt_n = math::rsqrt_f32(static_cast<float>(N));
     __shared__ float s_gate;
-    for (int64_t c = 0; c < a.hc; ++c) {
-        const int64_t at = c * N;
-        ple_norm(key + at, a.norm_key + at, key + at, N);
-        ple_norm(a.R + t * a.D + at, a.norm_query + at, query + at, N);
-        // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
-        float part = 0.0f;
-        for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[at + d], query[at + d], part);
-        const float sum = block_sum_256(part);
-        if (tid == 0) {
-            const float s = sum * inv_sqrt_n;
-            const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
-            s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
-        }
-        __syncthreads();
-        for (int64_t d = tid; d < N; d += blockDim.x) key[at + d] = value[d] * s_gate;
-        __syncthreads();
-        ple_norm(key + at, a.norm_conv + at, query + at, N);
+    ple_norm(key + at, a.norm_key + at, key + at, N);
+    ple_norm(a.R + t * a.D + at, a.norm_query + at, query + at, N);
+    // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
+    float part = 0.0f;
+    for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[at + d], query[at + d], part);
+    const float sum = block_sum_256(part);
+    if (tid == 0) {
+        const float s = sum * inv_sqrt_n;
+        const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
+        s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
     }
+    __syncthreads();
+    for (int64_t d = tid; d < N; d += blockDim.x) key[at + d] = value[d] * s_gate;
+    __syncthreads();
+    ple_norm(key + at, a.norm_conv + at, query + at, N);
 }
 
 /// A block a row and kThreads channels: the convolution over the rows before, from the history where there are none.
@@ -651,7 +634,7 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
                      args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
                      D,      K,              dilation,          hist_count};
     const unsigned lanes = static_cast<unsigned>((D + kThreads - 1) / kThreads);
-    ple_gate_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(ka);
+    ple_gate_kernel<<<dim3(static_cast<unsigned>(HC), static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
     ple_conv_kernel<<<dim3(lanes, static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
     ple_history_kernel<<<lanes, kThreads, 0, stream>>>(ka);
     return launch_check("ple_block");
@@ -713,16 +696,7 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     return launch_check("shared_expert_gated");
 }
 
-// ---- routed experts resident on the card ------------------------------------------------------------------------
-
-/// h[i][j] = silu(gu[i][j]) * gu[i][ff + j].
-__global__ void expert_act_kernel(const float* gu, float* h, int64_t ff, int64_t total) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const int64_t item = i / ff, j = i - item * ff;
-    const float* g = gu + item * 2 * ff;
-    h[i] = backend::expert_math::silu(g[j]) * g[ff + j];
-}
+// ---- the sums of the routed experts ------------------------------------------------------------------------------
 
 __global__ void routed_sum_kernel(RoutedSumArgs a, int64_t total) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -736,30 +710,6 @@ __global__ void routed_sum_kernel(RoutedSumArgs a, int64_t total) {
         sum = fmaf(a.weights[at], v, sum);
     }
     a.out[i] = sum;
-}
-
-Result routed_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const RoutedExpertsArgs& args) {
-    if (args.n_items == 0) return {};
-    if (args.n_items < 0 || plan.n_embd <= 0 || plan.n_ff <= 0) return err("routed_experts: invalid geometry");
-    if (args.x == nullptr || args.items == nullptr || args.out == nullptr) return err("routed_experts: null x/items/out");
-    if (!math::format_supported(plan.gate_up_fmt) || !math::format_supported(plan.down_fmt))
-        return refused("routed_experts: unsupported expert format");
-    const int64_t n = args.n_items, F = plan.n_ff, N = plan.n_embd;
-    const uint64_t need = routed_experts_scratch_bytes(n, F);
-    if (args.scratch.data == nullptr || args.scratch.bytes < need)
-        return err("routed_experts: scratch too small/absent (needs " + std::to_string(need) + " bytes)");
-    cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    float* gu = static_cast<float*>(args.scratch.data);
-    float* h = gu + n * 2 * F;
-    unsigned blocks = 0;
-    Result e;
-    if (!grid_blocks(n * F, kThreads, blocks, e, "routed_experts")) return e;
-    const cuda::ItemMatrix mg{plan.gate_up_fmt, 0, 2 * F, N};
-    const cuda::ItemMatrix md{plan.down_fmt, 2 * F * math::row_bytes(plan.gate_up_fmt, N), N, F};
-    if (Result r = cuda::gemm_items(stream, mg, args.items, n, args.in_runs, args.x, true, gu, "routed gate/up"); !r.ok()) return r;
-    expert_act_kernel<<<blocks, kThreads, 0, stream>>>(gu, h, F, n * F);
-    if (Result r = launch_check("routed_experts"); !r.ok()) return r;
-    return cuda::gemm_items(stream, md, args.items, n, args.in_runs, h, false, args.out, "routed down");
 }
 
 Result routed_sum_op(backend::Device&, const RoutedSumArgs& args) {
@@ -818,12 +768,13 @@ namespace cuda {
 namespace {
 const Ops& portable_ops() {
     static const Ops ops{
-        &linear_op,    &rms_norm_op,     &add_rows_op,    &rope_op,
+        &linear_op,    &rms_norm_op,     &add_rows_op,
         &hc_read_op,   &hc_write_op,     &gdn_step_op,    &gdn_chunk_op,
         &qsa_index_append_op, &qsa_select_op, &qsa_decode_attn_op, &qsa_prompt_attn_op,
-        &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
+        &ple_block_op, &shared_expert_gated_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
         &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op, &routed_add_op,
+        &norm_rope_op, &row_hc_read_op,
     };
     return ops;
 }
@@ -834,6 +785,13 @@ Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t byte
 }
 
 const Ops& phase1_ops() { return portable_ops(); }
+
+void load_block_kernels() {
+    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
+                         gdn_qk_norm_kernel, gdn_recurrence_kernel<kGdnState>, gdn_close_kernel, fetch_table_kernel, ple_gate_kernel,
+                         ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel);
+}
+
 }  // namespace cuda
 
 }  // namespace basalt::models::qwen4exp::backend_ext

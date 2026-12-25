@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/backend/types.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
 
 #include <string>
@@ -20,9 +21,9 @@ struct MatView {
 
 inline bool make_mat_view(const void* data, backend::QuantFormat fmt, int64_t rows, int64_t cols, int64_t row_bytes_in,
                           MatView& out, std::string& why, const char* what) {
-    if (!math::format_supported(fmt)) {
+    if (!linear_format_supported(fmt)) {
         why = std::string("qwen4exp extension: ") + what + " weight format " + backend::quant_format_name(fmt) +
-              " is not supported (supported: " + "F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K)";
+              " is not supported (supported: " + linear_supported_formats() + ")";
         return false;
     }
     if (data == nullptr) {

@@ -9,17 +9,19 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
+#include <tuple>
 
 namespace basalt::oldgpu {
 
-/// A layer's cells below `positions`: where each of its caches starts on `device`, two at most, and the bytes of a row.
+/// A layer's cells below `positions`: where each of its caches starts on `device`, and the bytes of a row.
 struct CacheRows {
     void* at = nullptr;
     size_t row_bytes = 0;
 };
-inline model::ConversationCells cells_of(int device, int64_t positions, int64_t heads, int64_t head_dim, std::initializer_list<CacheRows> caches) {
+template <size_t N>
+model::ConversationCells cells_of(int device, int64_t positions, int64_t heads, int64_t head_dim, const CacheRows (&caches)[N]) {
     model::ConversationCells c;
+    static_assert(N <= std::tuple_size_v<decltype(c.parts)>, "a layer's cells have no more parts");
     c.device = device;
     c.shape.cells = positions, c.shape.page_size = 1, c.shape.heads = heads, c.shape.head_dim = head_dim;
     size_t i = 0;

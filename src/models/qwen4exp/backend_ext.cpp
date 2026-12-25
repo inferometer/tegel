@@ -43,35 +43,26 @@ const Ops& empty_ops() {
 
 bool linear_format_supported(backend::QuantFormat fmt) {
     switch (fmt) {
-        case backend::QuantFormat::F32:
-        case backend::QuantFormat::F16:
-        case backend::QuantFormat::BF16:
-        case backend::QuantFormat::Q8_0:
-        case backend::QuantFormat::Q4_K:
-        case backend::QuantFormat::Q5_K:
-        case backend::QuantFormat::Q6_K:
-        case backend::QuantFormat::IQ2_XXS:
-        case backend::QuantFormat::IQ2_XS:
-        case backend::QuantFormat::IQ2_S:
-        case backend::QuantFormat::IQ3_XXS:
-        case backend::QuantFormat::IQ3_S:
-        case backend::QuantFormat::IQ4_NL:
-        case backend::QuantFormat::IQ4_XS:
-        case backend::QuantFormat::Q2_0:
-            return true;
-        default:
-            return false;
+#define KNOWN(F) case backend::QuantFormat::F:
+        QWEN4_DENSE_FORMATS(KNOWN)
+        QWEN4_RARE_DENSE_FORMATS(KNOWN)
+#undef KNOWN
+        return true;
+        default: return false;
     }
 }
 
-const char* linear_supported_formats() { return "F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_0"; }
+const char* linear_supported_formats() {
+#define NAME(F) "/" #F
+    return &(QWEN4_DENSE_FORMATS(NAME) QWEN4_RARE_DENSE_FORMATS(NAME))[1];
+#undef NAME
+}
 
 const char* op_name(OpBit bit) {
     switch (bit) {
         case OpBit::Linear: return "linear";
         case OpBit::RmsNorm: return "rms_norm";
         case OpBit::AddRows: return "add_rows";
-        case OpBit::Rope: return "rope";
         case OpBit::HcRead: return "hc_read";
         case OpBit::HcWrite: return "hc_write";
         case OpBit::GdnStep: return "gdn_step";
@@ -82,7 +73,6 @@ const char* op_name(OpBit bit) {
         case OpBit::QsaPromptAttn: return "qsa_prompt_attn";
         case OpBit::PleBlock: return "ple_block";
         case OpBit::SharedExpertGated: return "shared_expert_gated";
-        case OpBit::RoutedExperts: return "routed_experts";
         case OpBit::RoutedSum: return "routed_sum";
         case OpBit::RowProducts: return "row_products";
         case OpBit::RowHcOpen: return "row_hc_open";
@@ -91,6 +81,8 @@ const char* op_name(OpBit bit) {
         case OpBit::RowHistoryKeep: return "row_history_keep";
         case OpBit::RowBest: return "row_best";
         case OpBit::RoutedAdd: return "routed_add";
+        case OpBit::NormRope: return "norm_rope";
+        case OpBit::RowHcRead: return "row_hc_read";
     }
     return nullptr;
 }
@@ -117,7 +109,6 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->linear != nullptr) mask |= op_bit(OpBit::Linear);
     if (ops->rms_norm != nullptr) mask |= op_bit(OpBit::RmsNorm);
     if (ops->add_rows != nullptr) mask |= op_bit(OpBit::AddRows);
-    if (ops->rope != nullptr) mask |= op_bit(OpBit::Rope);
     if (ops->hc_read != nullptr) mask |= op_bit(OpBit::HcRead);
     if (ops->hc_write != nullptr) mask |= op_bit(OpBit::HcWrite);
     if (ops->gdn_step != nullptr) mask |= op_bit(OpBit::GdnStep);
@@ -128,7 +119,6 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->qsa_prompt_attn != nullptr) mask |= op_bit(OpBit::QsaPromptAttn);
     if (ops->ple_block != nullptr) mask |= op_bit(OpBit::PleBlock);
     if (ops->shared_expert_gated != nullptr) mask |= op_bit(OpBit::SharedExpertGated);
-    if (ops->routed_experts != nullptr) mask |= op_bit(OpBit::RoutedExperts);
     if (ops->routed_sum != nullptr) mask |= op_bit(OpBit::RoutedSum);
     if (ops->row_products != nullptr) mask |= op_bit(OpBit::RowProducts);
     if (ops->row_hc_open != nullptr) mask |= op_bit(OpBit::RowHcOpen);
@@ -137,13 +127,15 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->row_history_keep != nullptr) mask |= op_bit(OpBit::RowHistoryKeep);
     if (ops->row_best != nullptr) mask |= op_bit(OpBit::RowBest);
     if (ops->routed_add != nullptr) mask |= op_bit(OpBit::RoutedAdd);
+    if (ops->norm_rope != nullptr) mask |= op_bit(OpBit::NormRope);
+    if (ops->row_hc_read != nullptr) mask |= op_bit(OpBit::RowHcRead);
     return mask;
 }
 
 uint32_t required_ops(const Geometry& geometry) {
     uint32_t mask = kAllOps;
     if (!geometry.has_ple) mask &= ~op_bit(OpBit::PleBlock);
-    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedSum) |
                                              op_bit(OpBit::RoutedAdd));
     return mask;
 }

@@ -1,10 +1,12 @@
 // src/oldgpu/row_experts.hpp - routed experts whose matrices are rows of any type, a type for each side of a layer: in FP32
-// with the CPU experts' bits, and for a long prompt chunk on the integer products, each product's input rounded to 8 bits.
+// with the CPU experts' bits, and for a long prompt chunk on the integer products, each product's input rounded to 8 bits,
+// or for MXFP8 on the FP16 tensor cores, rounded to FP16.
 #pragma once
 
 #include "backend/common/mx_gemm.hpp"
 #include "oldgpu/down_by_column.hpp"
 #include "oldgpu/expert_product.hpp"
+#include "oldgpu/row_types.hpp"
 
 namespace basalt::oldgpu {
 
@@ -16,8 +18,9 @@ struct ExpertActivation {
 
 class RowExperts final : public ExpertModel {
 public:
-    /// `who` begins the messages.
-    RowExperts(ExpertShape shape, ExpertActivation act, const char* who);
+    /// `who` begins the messages. `half_cores`: every card of the run has FP16 tensor cores (core::devices_tensor_cores), which MXFP8's
+    /// rounded products need.
+    RowExperts(ExpertShape shape, ExpertActivation act, const char* who, bool half_cores);
     bool rounds() const override;
     uint64_t bytes(int most, int total, bool rounded) const override;
     std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, uint8_t* at, std::string& err) const override;
@@ -30,11 +33,12 @@ private:
     bool by_column_ = false;                     ///< the cards have a product for every layer's
     ExpertActivation act_;
     const char* who_;
+    bool half_cores_;
 };
 
 constexpr int kItemsInLaunch = 64;   ///< items that travel in a launch's arguments
-/// Whether row_experts reads rows of this ggml type.
-bool row_format(int type);
+/// Bytes behind an expert's down rows: NVFP4 experts have their scales {gate, up, down, 0} there, in FP32.
+size_t scale_tail(int up_type, int down_type);
 /// One layer's experts in FP32: h[i] = the activation of items[i].blob's gate and up rows times x[items[i].row], then
 /// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats. Up to kItemsInLaunch items
 /// travel with the launches; more are copied to `on_card`, from page-locked memory that stays as it is until then.

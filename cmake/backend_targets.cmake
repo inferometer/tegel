@@ -104,7 +104,7 @@ target_include_directories(basalt_backend_common PRIVATE
   "${BASALT_BACKEND_ROOT}/src"
   ${_gpu_include_directories}
 )
-target_link_libraries(basalt_backend_common PUBLIC warnings platform Threads::Threads ${_gpu_runtime_target})
+target_link_libraries(basalt_backend_common PUBLIC warnings platform core kernels_cpu Threads::Threads ${_gpu_runtime_target})
 # Shared CPU expert AVX2 kernels live in common code but must be compiled with the AVX2/FMA/F16C ISA flags; the
 # runtime probe in cpu_expert_engine.cpp guards every call. Older/minimal host test builds can still compile the
 # engine (the scalar fallback remains) if _isa_avx2_flags is unavailable.

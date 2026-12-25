@@ -14,7 +14,8 @@
 
 namespace basalt::oldgpu {
 
-/// `Stage` has open(Setup, err), take_rows(host, rows, err), forward(rows, pos, prompt, err) and drain(err).
+/// `Stage` has open(Setup, err), take_rows(host, rows, err), forward(rows, pos, how, err), whose
+/// `how` is a Stage::Rows, and drain(err).
 template <class Stage>
 class SecondStage {
 public:
@@ -48,10 +49,10 @@ public:
         return rows_[queued_ % 2];
     }
     /// Runs the rows in the last buffer() behind the caller.
-    void queue(int rows, int64_t pos) {
+    void queue(int rows, int64_t pos, typename Stage::Rows how) {
         {
             const std::lock_guard<std::mutex> lock(mu_);
-            jobs_[queued_ % 2] = {rows, pos};
+            jobs_[queued_ % 2] = {rows, pos, how};
             ++queued_;
         }
         cv_.notify_all();
@@ -71,6 +72,7 @@ private:
     struct Job {
         int rows = 0;
         int64_t pos = 0;
+        typename Stage::Rows how{};
     };
     void work() {
         std::unique_lock<std::mutex> lock(mu_);
@@ -82,7 +84,7 @@ private:
             const bool skip = !failed_.empty();
             lock.unlock();
             std::string err;
-            const bool ok = skip || (stage.take_rows(in, j.rows, err) && stage.forward(j.rows, j.pos, true, err) && stage.drain(err));
+            const bool ok = skip || (stage.take_rows(in, j.rows, err) && stage.forward(j.rows, j.pos, j.how, err) && stage.drain(err));
             lock.lock();
             if (!ok) failed_ = err;
             ++done_;

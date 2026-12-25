@@ -350,6 +350,17 @@ class Dense:
             more = f"\n... and {len(problems) - 8} more" if len(problems) > 8 else ""
             raise ConvertError("\n".join(problems[:8]) + more)
 
+    def planned_bytes(self) -> int:
+        """The pool's size, from the tensors' shapes and forms alone."""
+        total = 0
+        for name, t, _, native in self.todo:
+            if native:
+                continue
+            form = self.arch.form_of(name) or t.type_name
+            wide = form == "F32" or (form == "F16" and t.type_name == "F32")   # F32 stays, the loader narrows it
+            total += (math.prod(int(d) for d in t.shape) * (4 if wide else 2) + ALIGN - 1) // ALIGN * ALIGN
+        return total
+
     def chunks(self):
         at = 0
         for name, t, p, native in self.todo:
