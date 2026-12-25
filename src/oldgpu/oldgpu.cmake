@@ -1,0 +1,14 @@
+# src/oldgpu/oldgpu.cmake - what the models share on cards without FP8 tensor cores.
+add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/dense_rows.cpp src/oldgpu/dense_rows_k.cu src/oldgpu/dense_rows_iq.cu
+  src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu)
+target_include_directories(tegel_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(tegel_oldgpu PUBLIC basalt_backend_common mmq core platform ${_gpu_runtime_target})
+set_target_properties(tegel_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+if(BUILD_TESTING)
+  foreach(t dense_parity hybrid_parity)
+    add_executable(oldgpu_${t} tests/oldgpu/${t}.cpp)
+    target_link_libraries(oldgpu_${t} PRIVATE tegel_oldgpu)
+    basalt_gpu_test(NAME oldgpu_${t} COMMAND oldgpu_${t})
+    set_tests_properties(oldgpu_${t} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endforeach()
+endif()

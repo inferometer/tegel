@@ -1,0 +1,255 @@
+// tests/oldgpu/hybrid_parity.cpp - the gated delta net, the attention and the joining kernels of src/oldgpu against FP64, on every
+// visible card, and the bits of rows that come in one call or in several.
+#include "oldgpu/attend.hpp"
+#include "oldgpu/blocks.hpp"
+#include "oldgpu/gdn.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+namespace gdn = basalt::oldgpu::gdn;
+namespace attention = basalt::oldgpu::attention;
+using Floats = std::vector<float>;
+using Doubles = std::vector<double>;
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (!ok) ++failures;
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+}
+
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n;
+    explicit Dev(size_t count) : n(count) {
+        if (cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)) != cudaSuccess) std::printf("out of device memory\n"), std::exit(1);
+        cudaMemset(p, 0, n * sizeof(T));
+    }
+    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice); }
+    Dev(const Dev&) = delete;
+    ~Dev() { cudaFree(p); }
+    std::vector<T> host() const {
+        std::vector<T> v(n);
+        cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        return v;
+    }
+};
+
+std::mt19937 rng(11);
+Floats normal(size_t n, float mean = 0.0f, float spread = 1.0f) {
+    std::normal_distribution<float> d(mean, spread);
+    Floats v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+}
+
+void expect_near(const Floats& got, const Doubles& want, double bound, const std::string& what) {
+    double top = 0, worst = 0;
+    for (const double w : want) top = std::max(top, std::fabs(w));
+    for (size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::isfinite(got[i]) ? std::fabs(got[i] - want[i]) : INFINITY);
+    char line[160];
+    std::snprintf(line, sizeof line, "%s: error %.2g of the largest value", what.c_str(), worst / top);
+    expect(got.size() == want.size() && worst <= bound * top, line);
+}
+
+double silu(double x) { return x / (1 + std::exp(-x)); }
+double sigmoid(double x) { return 1 / (1 + std::exp(-x)); }
+
+void recurrent() {
+    gdn::Shape s{2, 6, 1e-6f};
+    const int rows = 21, C = s.channels(), V = s.width(), HK = s.k_heads, HV = s.v_heads, D = gdn::kDim;
+    const auto at = [](int r, int width, int i) { return static_cast<size_t>(r) * static_cast<size_t>(width) + static_cast<size_t>(i); };
+    const Floats raw = normal(at(rows, C, 0)), z = normal(at(rows, V, 0)), ab = normal(at(rows, 2 * HV, 0)), before = normal(s.history_floats());
+    const Floats taps = normal(at(C, 4, 0), 0.2f, 0.5f), dt = normal(HV, -3.0f), norm = normal(D, 1.0f, 0.1f);
+    Floats a = normal(HV, -4.0f), state = normal(s.state_floats(), 0.0f, 0.1f);
+    // the reference
+    Doubles S(state.begin(), state.end()), y(at(rows, V, 0));
+    const auto value = [&](int r, int c) { return static_cast<double>(r < 0 ? before[at(3 + r, C, c)] : raw[at(r, C, c)]); };
+    for (int r = 0; r < rows; ++r) {
+        Doubles h(static_cast<size_t>(C));
+        for (int c = 0; c < C; ++c) {
+            double sum = 0;
+            for (int i = 0; i < 4; ++i) sum += value(r - 3 + i, c) * taps[at(c, 4, i)];
+            h[static_cast<size_t>(c)] = silu(sum);
+        }
+        for (int k = 0; k < 2 * HK; ++k) {
+            double sum = 0;
+            for (int i = 0; i < D; ++i) sum += h[at(k, D, i)] * h[at(k, D, i)];
+            for (int i = 0; i < D; ++i) h[at(k, D, i)] /= std::sqrt(sum + s.eps);
+        }
+        for (int v = 0; v < HV; ++v) {
+            const double *q = &h[at(v % HK, D, 0)], *k = &h[at(HK + v % HK, D, 0)], *val = &h[at(2 * HK + v, D, 0)];
+            const double decay = std::exp(std::log1p(std::exp(static_cast<double>(ab[at(r, 2 * HV, v)]) + dt[static_cast<size_t>(v)])) * a[static_cast<size_t>(v)]);
+            const double beta = sigmoid(ab[at(r, 2 * HV, HV + v)]);
+            double square = 0;
+            for (int j = 0; j < D; ++j) {
+                double sk = 0, o = 0;
+                for (int i = 0; i < D; ++i) sk += S[(static_cast<size_t>(i) * HV + v) * D + j] * k[i];
+                const double delta = (val[j] - decay * sk) * beta;
+                for (int i = 0; i < D; ++i) {
+                    double& e = S[(static_cast<size_t>(i) * HV + v) * D + j];
+                    e = decay * e + k[i] * delta;
+                    o += e * q[i];
+                }
+                y[at(r, V, v * D + j)] = o / std::sqrt(static_cast<double>(D));
+                square += y[at(r, V, v * D + j)] * y[at(r, V, v * D + j)];
+            }
+            for (int j = 0; j < D; ++j) y[at(r, V, v * D + j)] *= norm[static_cast<size_t>(j)] * silu(z[at(r, V, v * D + j)]) / std::sqrt(square / D + s.eps);
+        }
+    }
+    Dev<float> d_raw(raw), d_z(z), d_ab(ab), d_taps(taps), d_dt(dt), d_a(a), d_norm(norm), d_before(before), d_state(state);
+    const gdn::Weights w{d_taps.p, d_dt.p, d_a.p, d_norm.p};
+    Dev<float> h(raw.size()), o(y.size()), after(state.size()), last(before.size());
+    /// The rows in calls of the sizes in `calls`.
+    const auto run = [&](const std::vector<int>& calls) {
+        const float *from = d_before.p, *S0 = d_state.p;
+        int r = 0;
+        for (const int n : calls) {
+            gdn::inputs(s, w, d_raw.p + at(r, C, 0), from, n, h.p + at(r, C, 0), nullptr);
+            gdn::history(s, d_raw.p + at(r, C, 0), from, n, last.p, nullptr);
+            gdn::scan(s, w, h.p + at(r, C, 0), d_ab.p + at(r, 2 * HV, 0), S0, after.p, n, o.p + at(r, V, 0), nullptr);
+            gdn::close(s, w, d_z.p + at(r, V, 0), n, o.p + at(r, V, 0), nullptr);
+            from = last.p, S0 = after.p, r += n;
+        }
+    };
+    run({rows});
+    const Floats y1 = o.host(), s1 = after.host(), l1 = last.host();
+    expect_near(y1, y, 3e-5, "gated delta net");
+    expect_near(s1, S, 3e-5, "gated delta net, the state after");
+    expect(std::memcmp(l1.data(), raw.data() + at(rows - 3, C, 0), l1.size() * 4) == 0, "gated delta net, the history after");
+    run({1, 2, 9, 1, 4, 3, 1});
+    expect(o.host() == y1 && after.host() == s1 && last.host() == l1, "gated delta net: the same bits in calls of 1, 2, 9, 1, 4, 3 and 1 rows");
+    gdn::scan(s, w, h.p, d_ab.p, d_state.p, after.p, rows, nullptr, nullptr);
+    expect(after.host() == s1, "gated delta net: the same state without the output");
+}
+
+void attend(int rows, int64_t pos0) {
+    constexpr int D = attention::kDim, heads = 6, kv = 2, per = heads / kv;
+    const int64_t cells = pos0 + rows + 5;
+    const auto n = [](int64_t v) { return static_cast<size_t>(v); };
+    std::vector<float> turn(n(cells) * 64);
+    for (int64_t p = 0; p < cells; ++p)
+        for (int i = 0; i < 32; ++i) {
+            const double angle = static_cast<double>(p) * std::pow(1e7, -i / 32.0);
+            turn[n(p * 64 + 2 * i)] = static_cast<float>(std::cos(angle)), turn[n(p * 64 + 2 * i + 1)] = static_cast<float>(std::sin(angle));
+        }
+    const int64_t all = pos0 + rows;
+    const Floats k = normal(n(all * kv * D)), v = normal(n(all * kv * D)), qg = normal(n(static_cast<int64_t>(rows) * heads * 2 * D)), qn = normal(D, 1.0f, 0.2f), kn = normal(D, 1.0f, 0.2f);
+    const auto turned = [&](const float* x, const Floats& norm, int64_t pos) {
+        Doubles y(D);
+        double sum = 0;
+        for (int i = 0; i < D; ++i) sum += static_cast<double>(x[i]) * x[i];
+        for (int i = 0; i < D; ++i) y[n(i)] = x[i] / std::sqrt(sum / D + 1e-6) * norm[n(i)];
+        for (int i = 0; i < 32; ++i) {
+            const double c = turn[n(pos * 64 + 2 * i)], s = turn[n(pos * 64 + 2 * i + 1)], a = y[n(i)], b = y[n(i + 32)];
+            y[n(i)] = a * c - b * s, y[n(i + 32)] = a * s + b * c;
+        }
+        return y;
+    };
+    std::vector<Doubles> keys;
+    for (int64_t i = 0; i < all * kv; ++i) {
+        keys.push_back(turned(&k[n(i * D)], kn, i / kv));
+        for (double& x : keys.back()) x = __half2float(__float2half_rn(static_cast<float>(x)));
+    }
+    Doubles want(n(static_cast<int64_t>(rows) * heads * D));
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < heads; ++h) {
+            const int64_t i = static_cast<int64_t>(r) * heads + h;
+            const Doubles q = turned(&qg[n(i * 2 * D)], qn, pos0 + r);
+            Doubles score(n(pos0 + r + 1));
+            double top = -INFINITY, sum = 0;
+            for (size_t c = 0; c < score.size(); ++c) {
+                for (int d = 0; d < D; ++d) score[c] += q[n(d)] * keys[c * kv + n(h / per)][n(d)];
+                top = std::max(top, score[c] /= 16);
+            }
+            for (double& x : score) sum += x = std::exp(x - top);
+            for (size_t c = 0; c < score.size(); ++c)
+                for (int d = 0; d < D; ++d) want[n(i * D + d)] += score[c] / sum * __half2float(__float2half_rn(v[(c * kv + n(h / per)) * D + n(d)]));
+            for (int d = 0; d < D; ++d) want[n(i * D + d)] *= sigmoid(qg[n((2 * i + 1) * D + d)]);
+        }
+    Dev<float> d_turn(turn), d_k(k), d_v(v), d_qg(qg), d_qn(qn), d_kn(kn), q(want.size()), out(want.size());
+    Dev<uint16_t> ck(attention::Cache::values(kv, cells)), cv(attention::Cache::values(kv, cells));
+    attention::Shape s;
+    s.heads = heads, s.kv_heads = kv, s.eps = 1e-6f, s.turn = d_turn.p, s.rot = 64;
+    const attention::Cache c{ck.p, cv.p, cells};
+    Dev<uint8_t> scratch(attention::scratch_bytes(s, cells));
+    attention::store(s, c, d_k.p, d_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
+    const auto run = [&](int from, int count, bool cores) {
+        const size_t i = n(static_cast<int64_t>(from) * heads * D);
+        attention::queries(s, d_qg.p + 2 * i, d_qn.p, pos0 + from, count, q.p + i, nullptr);
+        attention::attend(s, c, q.p + i, d_qg.p + 2 * i, pos0 + from, count, cores, scratch.p, out.p + i, nullptr);
+    };
+    const std::string name = "attention, " + std::to_string(rows) + " rows from position " + std::to_string(pos0);
+    run(0, rows, false);
+    const Floats few = out.host();
+    expect_near(few, want, 1e-5, name);
+    for (int r = 0, w = 1; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), false);
+    expect(out.host() == few, name + ": the same bits in calls of 1 to 5 rows");
+    if (rows <= attention::kFewRows) return;
+    run(0, rows, true);
+    expect_near(out.host(), want, 2e-3, name + ", a prompt's");
+}
+
+void joins() {
+    constexpr int rows = 3, n = 1024, vocab = 5000;
+    const auto at = [](int r, int i) { return static_cast<size_t>(r) * n + static_cast<size_t>(i); };
+    const Floats x = normal(at(rows, 0)), u = normal(at(rows, 0)), w = normal(n);
+    Doubles sum(x.size()), norm(x.size());
+    for (int r = 0; r < rows; ++r) {
+        double square = 0;
+        for (int i = 0; i < n; ++i) sum[at(r, i)] = static_cast<double>(x[at(r, i)]) + u[at(r, i)], square += sum[at(r, i)] * sum[at(r, i)];
+        for (int i = 0; i < n; ++i) norm[at(r, i)] = sum[at(r, i)] / std::sqrt(square / n + 1e-6) * w[static_cast<size_t>(i)];
+    }
+    Dev<float> dx(x), du(u), dw(w), out(x.size());
+    basalt::oldgpu::add_norm(dx.p, du.p, dw.p, rows, n, 1e-6f, out.p, nullptr);
+    expect_near(dx.host(), sum, 1e-6, "add_norm, the sum");
+    expect_near(out.host(), norm, 1e-6, "add_norm");
+    Floats l = normal(static_cast<size_t>(rows) * vocab);
+    l[4321] = l[1234] = 9.0f, l[vocab + 4999] = 8.0f, l[2 * vocab] = 7.0f;
+    Dev<float> dl(l), chance(rows);
+    Dev<int32_t> best(rows);
+    basalt::oldgpu::likeliest(dl.p, rows, vocab, best.p, chance.p, nullptr);
+    expect(best.host() == std::vector<int32_t>({1234, 4999, 0}), "likeliest");
+    Doubles logs;
+    for (int r = 0; r < rows; ++r) {
+        double s = 0;
+        const float* row = l.data() + static_cast<size_t>(r) * vocab;
+        for (int i = 0; i < vocab; ++i) s += std::exp(static_cast<double>(row[i]));
+        logs.push_back(*std::max_element(row, row + vocab) - std::log(s));
+    }
+    expect_near(chance.host(), logs, 1e-5, "likeliest, the chance");
+}
+
+}  // namespace
+
+int main() try {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
+    for (int c = 0; c < cards; ++c) {
+        cudaSetDevice(c);
+        cudaDeviceProp p;
+        cudaGetDeviceProperties(&p, c);
+        std::printf("%s\n", p.name);
+        joins();
+        recurrent();
+        attend(7, 0);
+        attend(3, 700);
+        attend(70, 0);
+        attend(131, 317);
+    }
+    if (failures) std::printf("%d failed\n", failures);
+    return failures ? 1 : 0;
+} catch (const std::exception& e) {
+    return std::printf("FAIL %s\n", e.what()), 1;
+}
