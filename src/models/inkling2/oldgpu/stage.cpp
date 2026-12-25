@@ -246,6 +246,11 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
+    const auto cores = [](int device) {
+        const core::OnDevice there(device);
+        return has_cores();
+    };
+    chunk_way_ = cores(s.device) && (s.helper < 0 || cores(s.helper)) ? Way::Cores : Way::Chunk;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
@@ -333,7 +338,7 @@ void Stage::control(const Layer& w, int first, int n, const float* const* cur, c
 bool Stage::project(const Layer& w, const Visit& v, int rows, bool cores, std::string& err) {
     const bool apart = w.full || v.pass > 0;
     const float *xq = in_[0], *xk = in_[apart ? 1 : 0], *xv = in_[apart ? 2 : 0];
-    if (rows == 1) {
+    if (rows == 1 && !cores) {
         Projected& o = of_row_;
         o.v = o.k + (w.full ? w.of_k.n_out : w.k.n_out), o.v_taps = o.v + w.v.n_out;
         if (!apart) return dense_.run(stream_, w.all, xq, o.q, 1, false, err);
@@ -366,7 +371,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
     }
     if (!project(w, v, rows, cores, err)) return false;
-    const Projected& p = rows == 1 ? of_row_ : of_rows_;
+    const Projected& p = rows == 1 && !cores ? of_row_ : of_rows_;
     const float alpha = w.full ? g_.log_alpha : 0.0f, floor = w.full ? g_.log_floor : 0.0f;
     const Clip clips[2] = {{p.q, w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, {p.rel, w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}};
     Attend a;
@@ -381,7 +386,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         n = cores ? rows : std::min(kAttendRows, rows - r);
         const size_t h = static_cast<size_t>(r) * qd;
         attend(a, p.q + h, {p.rel + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, p.sink + static_cast<size_t>(r) * heads, p.gate + h, pos0 + r, n,
-               heads_ + h, attend_work_, cores, stream_);
+               heads_ + h, attend_work_, cores ? chunk_way_ : Way::Rows, stream_);
     }
     if (!dense_.run(stream_, w.out, heads_, mixed_, rows, cores, err)) return false;
     const Conv c{mixed_, w.out_conv, slot.out_conv, w.boundary, to + at};

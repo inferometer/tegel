@@ -38,9 +38,16 @@ struct Attend {
 size_t attend_work_floats(int rows, int n_head);
 /// out [rows][n_head][128]: softmax(q . k / sqrt(128) + bias) v, with one more logit `sinks` [rows][n_head] that weighs no
 /// value, times sigmoid(gate). The rows are at positions pos .. and their keys are in the cache.
-/// `prompt`: on the FP16 tensor cores of a card that has them, else in larger blocks; other rounding than a decoded row's.
+/// Each way rounds otherwise, so a feed keeps to one, on every card of a run.
+enum class Way {
+    Rows,     ///< decoded rows, up to the scratch's
+    Chunk,    ///< a prompt's
+    Cores,    ///< a prompt's on FP16 tensor cores
+};
 void attend(const Attend& c, const float* q, const RelBias& rel, const float* sinks, const float* gate, int64_t pos, int rows,
-            float* out, float* work, bool prompt, cudaStream_t st);
+            float* out, float* work, Way way, cudaStream_t st);
+/// Whether the current card has the cores for Way::Cores.
+bool has_cores();
 /// x *= sigmoid(gate), n values.
 void gate_rows(float* x, const float* gate, int64_t n, cudaStream_t st);
 

@@ -693,25 +693,22 @@ void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-bool has_cores() {
-    static const int arch = [] {
-        int dev = 0, major = 0, minor = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        return major * 10 + minor;
-    }();
-    return arch >= 75;
-}
-
 }  // namespace
+
+bool has_cores() {
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    return major * 10 + minor >= 75;
+}
 
 size_t attend_work_floats(int rows, int n_head) {
     return static_cast<size_t>(rows) * static_cast<size_t>(n_head) * (AT_SPLITS + 2) * (AT_DIM + 2);
 }
 
 void attend(const Attend& c, const float* q, const RelBias& rel, const float* sinks, const float* gate, int64_t pos, int rows,
-            float* out, float* work, bool prompt, cudaStream_t st) {
+            float* out, float* work, Way way, cudaStream_t st) {
     if (rows <= 0) return;
     if (c.n_head != c.kv_heads * AT_PER || rel.n_rel != 16) throw std::invalid_argument("inkling2 attend: not the model's shape");
     AttnArgs a{};
@@ -719,7 +716,7 @@ void attend(const Attend& c, const float* q, const RelBias& rel, const float* si
     a.rel = rel, a.sinks = sinks, a.pos = pos, a.rows = rows, a.n_head = c.n_head, a.kv_heads = c.kv_heads;
     a.window = c.window, a.ring = c.ring, a.scale = 1.0f / sqrtf(static_cast<float>(AT_DIM)), a.out = out, a.gate = gate, a.work = work;
     const bool q8 = c.kq.codes != nullptr;
-    if (!prompt) {
+    if (way == Way::Rows) {
         a.nslot = 1;
         for (int t = 0; t < rows; ++t) a.nslot = std::max(a.nslot, splits_at(pos + t, c.window).nslot);
         const dim3 g(static_cast<unsigned>(a.nslot), static_cast<unsigned>(c.kv_heads), static_cast<unsigned>(rows));
@@ -729,7 +726,7 @@ void attend(const Attend& c, const float* q, const RelBias& rel, const float* si
         if (a.nslot > 1) attn_join_kernel<<<rows * c.n_head, AT_DIM, 0, st>>>(a);
         return check("inkling2 attend");
     }
-    if (has_cores()) {
+    if (way == Way::Cores) {
         const dim3 g(static_cast<unsigned>((rows + MMA_TOKENS - 1) / MMA_TOKENS), static_cast<unsigned>(c.kv_heads));
         if (q8) attn_mma_kernel<true><<<g, MMA_WARPS * WARP, 0, st>>>(a);
         else attn_mma_kernel<false><<<g, MMA_WARPS * WARP, 0, st>>>(a);
