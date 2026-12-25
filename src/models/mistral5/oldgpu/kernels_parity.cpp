@@ -2,10 +2,10 @@
 // every visible card, and each row alone against the same row in a batch.
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
-#include "oldgpu/dense.hpp"
-#include "oldgpu/rows.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
-#include "models/mistral5/oldgpu/expert_products.hpp"
+#include "oldgpu/dense.hpp"
+#include "oldgpu/row_experts.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -256,10 +256,10 @@ void routed_experts() {
     expect(bits, "card and host experts have the same bits");
 
     // as the tier runs them: several experts a launch, their pairs in any order
-    Geometry g;
-    g.n_latent = n_in, g.n_ff_exp = n_ff, g.n_used = 1, g.n_expert = experts, g.clamp = 16.0f;
-    const ExpertLayer layer{39, 39, 0, blob};
-    const oldgpu::Mxfp4Experts model(g, &layer, 1);
+    basalt::oldgpu::ExpertShape shape;
+    shape.n_in = n_in, shape.n_ff = n_ff, shape.n_used = 1, shape.n_expert = experts;
+    shape.layers.push_back({39, 39, 0, blob, 0, static_cast<size_t>(n_ff) * mx::mxfp4_row_bytes(n_in), 0});
+    const basalt::oldgpu::RowExperts model(shape, {0.0f, 16.0f}, "parity");
     std::vector<std::vector<int32_t>> pairs(experts);
     for (int r = rows - 1; r >= 0; --r) {
         ids[static_cast<size_t>(r)] = r < 9 ? 2 : r % 2;

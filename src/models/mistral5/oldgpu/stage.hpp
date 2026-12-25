@@ -3,11 +3,12 @@
 // residual streams.
 #pragma once
 
+#include "models/mistral5/oldgpu/kernels.hpp"
+#include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
 #include "oldgpu/routing.hpp"
-#include "models/mistral5/oldgpu/expert_products.hpp"
-#include "models/mistral5/oldgpu/kernels.hpp"
+#include "oldgpu/row_experts.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 
@@ -125,7 +126,7 @@ private:
     Dense dense_;
     bool q8_ = false;                    ///< a matrix is Q8_0
     const float *readout_ = nullptr, *output_norm_ = nullptr;
-    std::unique_ptr<Mxfp4Experts> expert_model_;
+    std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     RoutedExperts experts_;
 
     // the conversation

@@ -2,8 +2,6 @@
 // a card and on the CPU. The tier decides where an expert runs; formats, activation and its cap are the product's.
 #pragma once
 
-#include "basalt/backend/types.hpp"
-
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -85,9 +83,6 @@ public:
     virtual bool on_cpu(const Host& h, std::string& err) const = 0;
 
 protected:
-    /// on_cpu by the shared CPU experts, which run `activation` with the plan's cap.
-    bool run_cpu(const Host& h, backend::ActivationKind activation, float cap, const char* who, std::string& err) const;
-
     ExpertShape shape_;
 };
 

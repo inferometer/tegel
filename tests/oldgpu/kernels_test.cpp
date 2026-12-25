@@ -1,5 +1,8 @@
 // tests/oldgpu/kernels_test.cpp - the kernels the models share against host references, on every visible card.
+#include "backend/common/lowbit_geometry.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/routing.hpp"
+#include "oldgpu/row_experts.hpp"
 
 #include <cuda_runtime.h>
 
@@ -7,12 +10,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace {
+using namespace basalt;
 using namespace basalt::oldgpu;
 
 int failures = 0;
@@ -94,6 +99,75 @@ void pairs_sum() {
     cudaFreeHost(host);
 }
 
+using backend::QuantFormat;
+constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  QuantFormat::Q5_K,   QuantFormat::Q6_K,
+                                  QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
+                                  QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0};
+
+/// Rows of random codes with scales of about 0.001: the integer products keep a sum of 32 inputs in FP16.
+void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
+    const int bytes = backend::lowbit::block_bytes(f);
+    const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K;
+    const int at = f == QuantFormat::Q6_K ? 208 : 0;
+    for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
+        for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
+        for (int i = 0; i <= (two ? 1 : 0); ++i) {
+            const auto scale = static_cast<uint16_t>(0x1400 + rng() % 0x400);
+            std::memcpy(to + at + 2 * i, &scale, 2);
+        }
+    }
+}
+
+/// Experts of two types, a card's against the CPU's.
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act) {
+    const auto cols = [](QuantFormat f, int narrow, int wide) { return backend::lowbit::block_elems(f) <= 64 ? narrow : wide; };
+    ExpertShape s;
+    s.n_in = cols(up, 576, 768), s.n_ff = cols(down, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
+    const auto matrix = [](QuantFormat f, int rows, int n) { return static_cast<size_t>(rows) * (n / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f); };
+    ExpertLayer l;
+    l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
+    const size_t one = matrix(up, s.n_ff, s.n_in);
+    l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + matrix(down, s.n_in, s.n_ff);
+    l.tail = prefill::mmq::read_past_bytes(l.down_type, s.n_ff);
+    s.layers = {l};
+    const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
+    std::vector<uint8_t> w(stride * 3);
+    for (int e = 0; e < 3; ++e) random_rows(up, &w[e * stride], s.n_ff * (gated ? 2 : 1), s.n_in), random_rows(down, &w[e * stride + l.down_at], s.n_in, s.n_ff);
+    const int rows = 11, pairs = rows * s.n_used;   // runs of every length
+    std::vector<int32_t> ids(pairs);
+    std::vector<std::vector<int32_t>> of(3);
+    for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * s.n_in, 1.5f);
+    std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
+    const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
+
+    const RowExperts model(s, act, "test");
+    std::string err;
+    ExpertModel::Host h;
+    h.base = w.data(), h.stride = stride, h.count = 3, h.place = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = rows;
+    const bool ran = model.on_cpu(h, err);
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(x), out(host.size());
+    const bool rounds = model.rounds();
+    const auto product = model.make(pairs, 2 * pairs, rounds, err);
+    if (!ran || !product) return check(false, name + ": " + err);
+    std::vector<ExpertProduct::Work> work;
+    for (int e = 0; e < 3; ++e) work.push_back({dw.p + e * stride, &of[e]});
+    ExpertProduct::Launch run;
+    run.work = &work, run.x = dx.p, run.out = out.p;
+    product->begin();
+    const bool same = product->exact(nullptr, run, err) && std::memcmp(out.host().data(), host.data(), host.size() * 4) == 0;
+    double size = 0, off = 0;
+    for (const float v : host) size += static_cast<double>(v) * v;
+    std::string rounded = "no integer products";
+    if (rounds && product->rounded(nullptr, run, err)) {
+        const std::vector<float> got = out.host();
+        for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i]) - host[i], 2);
+        rounded = "integer products' error " + std::to_string(std::sqrt(off / size));
+    }
+    check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
+}
+
 }  // namespace
 
 int main() {
@@ -106,6 +180,9 @@ int main() {
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         router(512, 10), router(128, 6);
         pairs_sum();
+        for (const QuantFormat f : kTypes) experts(f, f, true, {}), experts(f, QuantFormat::Q8_0, false, {});
+        experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
+        experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
