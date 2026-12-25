@@ -22,6 +22,10 @@ BF16 and takes more VRAM. More about the types: [tensor types](TENSOR_TYPES.md).
 
 - **One card:** everything lies on it but the token embedding and the experts that do not fit, which stay in RAM. While tokens
   are generated the CPU computes those; for a prompt of more than 64 tokens they are copied to the card chunk by chunk (4,096 tokens).
+  In a chunk of fewer than 512 tokens the CPU computes the experts that few rows use, with the card's integer products and the
+  same bits, while the others are copied: on a GTX 1080 (PCIe 3.0 x8, Ryzen 5 2600) a cold prompt of 99 to 399 tokens was read
+  19 to 23 % sooner (1,528 to 1,175 ms at 99 tokens, 2,798 to 2,277 ms at 399; commit 8dc8f5ae7 against 9a91f20fa, two runs each),
+  one of 699 or 1,999 tokens as before. Not measured on other cards.
 - **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 
