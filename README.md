@@ -28,7 +28,11 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
 | the same | the same | 1,911 | 982 | 55.4 | 9e15374ac |
-| Tesla P100 16 GB (300 W, PCIe 3.0 x16), 2x Xeon Gold 6134 | the same | 2,047 | 446 | 56.9 | 2ee63efab |
+| the same | the same | 59,999 | 543 | 45.1 | d7e754749 |
+| the same | Qwen3.8-27B UD-Q3_K_XL | 1,983 | 299 | 5.2 | d7e754749 |
+| the same | Nemotron Cascade 3 Q4_0, experts Q8_0 | 1,988 | 1,039 | 48.5 | d7e754749 |
+| the same | Inkling 2 Mini IQ4_NL | 1,984 | 363 | 28.3 | d7e754749 |
+| Tesla P100 16 GB (300 W, PCIe 3.0 x16), 2x Xeon Gold 6134 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 446 | 56.9 | 2ee63efab |
 | the same | the same | 15,999 | 469 | 54.6 | 2ee63efab |
 | GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 627 | 49.7 | b1aa53c65 |
 | the same | the same | 15,999 | 625 | 49.7 | b1aa53c65 |
@@ -50,6 +54,14 @@ K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 16
 Tesla P100 in one with 7.7, the RTX 2080 Ti in one with 34.5; the latter wrote a whole answer of 460 tokens and 600 tokens of a longer one. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM. Its prompts are the first after a start,
 which also loads code onto the cards, and single reads came out 17 to 24 % slower than the others: the RTX 3070 read at 441 and at
 553 tok/s.
+
+The GTX 1080 Ti ran in a container with 5.76 CPUs. Its prompt of 59,999 tokens had a context of 65,536; 543 is one run, the writing the mean
+of two, and a third run wrote at 31.7 for a reason not found. The other three models ran through the server with a context of 8,192, the
+first prompt right after the start and a short chat. Qwen3.8-27B drafted; the CPU computed 25 of its 64 MLPs.
+
+Qwen4 looks up parts of its n-gram table for every token, and a text the PC has not read before takes them from the drive. From a SATA SSD
+the GTX 1080 Ti read such a text at 587 tok/s with 2,047 tokens, 580 with 15,999 and 454 with 59,999 (d7e754749); its rows
+in the table are for texts whose parts were in RAM.
 
 The rows with 1,911 prompt tokens: through the server with a context of 32,768, 600 tokens written; on the GTX 1080 Ti the mean of four
 runs. In the PC with the RTX 3070 and the RTX 2070 SUPER, other programs used 1 to 2.3 of the 12 CPU threads during these runs.

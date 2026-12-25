@@ -68,6 +68,14 @@ The two cards take turns on a generated token, and nearly all of it is reading t
 A larger context leaves less of the cards for the layers, 64 KiB a position, so a cut set by hand for one context can be wrong for another:
 with the same `41,23` and a context of 16,384, 6 MLPs of the RTX 3070 went to host memory while the RTX 2070 SUPER had 1.2 GiB free.
 
+**One 11 GB card leaves 20 to 25 MLPs to the CPU.** On a GTX 1080 Ti (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container) with a
+context of 8,192, commit d7e754749, through the server, prompts of 1,983 tokens read cold and 128 tokens written, two runs each:
+
+| | MLPs in host memory | reading, tok/s | writing, tok/s |
+| --- | --- | --- | --- |
+| with drafting, 64 of 79 and 62 of 73 drafts accepted | 25 of 64 | 289 and 309 | 5.1 and 5.4 |
+| `--spec 0` | 20 of 64 | 314 and 313 | 4.6 and 4.5 |
+
 **One 8 GB card is slow with this pack.** On an RTX 2070 SUPER alone with a context of 16,384, 59 of the 64 MLPs were in host memory, and the
 CPU computes those for every token. The server wrote about 1 tok/s, with drafting, 64 tokens after a prompt of 1,381. Other work kept the
 CPU (Ryzen 5 3600XT) busy meanwhile; a timing on an idle PC is still to come. Two cards, or a smaller quant that leaves fewer MLPs in host
