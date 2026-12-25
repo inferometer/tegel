@@ -23,18 +23,25 @@ struct HistoryCard {
 /// need falls off steeply with the share that is held.
 inline double lacking(const HistoryCard& c, double held) { return 0.75 * c.used * std::exp(-7.0 * std::clamp(held / c.experts, 0.0, 1.0)); }
 
-/// Whether the K/V goes to RAM: when a card cannot hold it, or when the experts gained save more time than the history costs
-/// even if every picked block has to be fetched, with a quarter to spare, since both are estimates.
-inline bool history_belongs_in_ram(const std::vector<HistoryCard>& cards) {
+/// The two sides of the choice, in seconds a token.
+struct HistoryChoice {
+    bool fits = true;   ///< every card can hold its K/V
+    double saved = 0;   ///< by the experts gained when it goes to RAM
+    double spent = 0;   ///< there, if every picked block has to be fetched
+    /// The K/V goes to RAM: with a quarter of the time to spare, since both sides are estimates.
+    bool ram() const { return !fits || saved > 1.25 * spent; }
+};
+
+inline HistoryChoice weigh_history(const std::vector<HistoryCard>& cards) {
     constexpr double kCpu = 21e9;       // bytes of lacking experts that the CPU computes in a second
     constexpr double kLinkUse = 0.83;   // of the link's rate, what copies reach
-    double saved = 0, spent = 0;
+    HistoryChoice h;
     for (const HistoryCard& c : cards) {
-        if (c.kv > c.room) return true;
-        saved += (lacking(c, c.room - c.kv) - lacking(c, c.room - c.kept)) / kCpu;
-        spent += c.link > 0 ? c.picked / (kLinkUse * c.link) : INFINITY;
+        h.fits = h.fits && c.kv <= c.room;
+        h.saved += (lacking(c, c.room - c.kv) - lacking(c, c.room - c.kept)) / kCpu;
+        h.spent += c.picked <= 0 ? 0 : c.link > 0 ? c.picked / (kLinkUse * c.link) : INFINITY;
     }
-    return saved > 1.25 * spent;
+    return h;
 }
 
 }  // namespace basalt::models::qwen4exp::oldgpu

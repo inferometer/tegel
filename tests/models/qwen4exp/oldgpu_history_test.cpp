@@ -185,6 +185,7 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
 /// Where the K/V of 128K tokens goes: `places` experts are on the card with the K/V in VRAM.
 void placements() {
     using oldgpu::HistoryCard;
+    const auto belongs = [](const std::vector<HistoryCard>& cards) { return oldgpu::weigh_history(cards).ram(); };
     constexpr double kGib = 1073741824.0, kFast = 15.75e9, kSlow = 7.88e9;
     const auto card = [](double places, double share, double link, double experts, double uses, double blob, double token) {
         HistoryCard c;
@@ -194,13 +195,13 @@ void placements() {
     };
     const auto small = [&](double places, double share, double link) { return card(places, share, link, 10240, 320, 1703936, 20480); };
     const auto large = [&](double places, double share, double link) { return card(places, share, link, 24576, 480, 1.78e6, 24576); };
-    check(oldgpu::history_belongs_in_ram({small(1001, 1, kFast)}), "one card with few experts: RAM");
-    for (const double places : {1001, 800, 600}) check(!oldgpu::history_belongs_in_ram({small(places, 1, kSlow)}), "the same behind a slow link: VRAM");
-    check(!oldgpu::history_belongs_in_ram({small(2900, 0.5, kFast), small(2600, 0.5, kSlow)}), "two cards with half the experts: VRAM");
-    check(!oldgpu::history_belongs_in_ram({large(1700, 0.5, kFast), large(1470, 0.5, kSlow)}), "a large model on two cards: VRAM");
+    check(belongs({small(1001, 1, kFast)}), "one card with few experts: RAM");
+    for (const double places : {1001, 800, 600}) check(!belongs({small(places, 1, kSlow)}), "the same behind a slow link: VRAM");
+    check(!belongs({small(2900, 0.5, kFast), small(2600, 0.5, kSlow)}), "two cards with half the experts: VRAM");
+    check(!belongs({large(1700, 0.5, kFast), large(1470, 0.5, kSlow)}), "a large model on two cards: VRAM");
     HistoryCard full = large(0, 1, kSlow);
     full.room -= 0.1 * kGib;
-    check(oldgpu::history_belongs_in_ram({full}), "a card that cannot hold it: RAM");
+    check(belongs({full}), "a card that cannot hold it: RAM");
 }
 
 }  // namespace

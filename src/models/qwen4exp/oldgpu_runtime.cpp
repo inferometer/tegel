@@ -1807,7 +1807,7 @@ uint64_t OldGpuQwen4Runtime::kv_bytes(int64_t cells) const {
     return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, cells);
 }
 
-/// What history_belongs_in_ram() weighs for this card, before anything is loaded; false when its memory cannot be read.
+/// What weigh_history() needs of this card, before anything is loaded; false when its memory cannot be read.
 bool OldGpuQwen4Runtime::history_card(int64_t kept, HistoryCard& c) const {
     constexpr double kBuffers = 1073741824.0;   // about what the chunks' buffers take
     const core::OnDevice on(dev_index_);
@@ -1844,7 +1844,12 @@ bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
         std::vector<HistoryCard> weighed(cards.size());
         for (size_t i = 0; i < cards.size(); ++i)
             if (!cards[i]->history_card(cells, weighed[i])) return true;
-        if (!history_belongs_in_ram(weighed)) return true;
+        const HistoryChoice h = weigh_history(weighed);
+        const char* const to = h.ram() ? "RAM" : "VRAM";
+        if (!h.fits) basalt::log::info("basalt generate", "K/V of %lld tokens to RAM: VRAM does not hold it", static_cast<long long>(o_.max_context));
+        else basalt::log::info("basalt generate", "K/V of %lld tokens to %s: in RAM it saves about %.1f ms a token and costs up to %.1f (--kv-resident sets it)",
+                               static_cast<long long>(o_.max_context), to, 1e3 * h.saved, 1e3 * h.spent);
+        if (!h.ram()) return true;
     }
     uint64_t ram = 0;
     for (const OldGpuQwen4Runtime* r : cards) ram += r->kv_bytes(o_.max_context);
