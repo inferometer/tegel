@@ -27,10 +27,10 @@ public:
     bool open(const Pack& p, const uint8_t* file, int device, std::string& err);
     /// Queues this part of the logits of the normed row `x`, once `ready` has passed on the card that writes x.
     bool start(const float* x, cudaEvent_t ready, std::string& err);
-    /// Queues their copy into `logits`, a whole row's, or the list of the `n` highest. This, x and logits are portable
-    /// page-locked memory.
+    /// Queues their copy into `logits`, a whole row's, or the list of the `n` highest, with a `temperature` above 0
+    /// its sum too. This, x and logits are portable page-locked memory.
     bool give(float* logits, std::string& err);
-    bool list(int n, std::string& err);
+    bool list(int n, float temperature, std::string& err);
     bool wait(std::string& err);
     /// Joins the list to the first rows' in `out`; false when it was cut short.
     bool add_listed(int n, model::ShortList& out) const { return basalt::oldgpu::add_listed(list_.host, n, static_cast<int32_t>(first_), out); }

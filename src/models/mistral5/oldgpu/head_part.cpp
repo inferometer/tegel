@@ -75,9 +75,9 @@ bool HeadPart::give(float* logits, std::string& err) {
     return good(cudaMemcpyAsync(logits + first_, out_, static_cast<size_t>(m_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), err);
 }
 
-bool HeadPart::list(int n, std::string& err) {
+bool HeadPart::list(int n, float temperature, std::string& err) {
     const core::OnDevice on(device_);
-    return good(list_.queue(out_, m_.n_out, n, stream_), err);
+    return good(list_.queue(out_, m_.n_out, n, temperature, stream_), err);
 }
 
 bool HeadPart::wait(std::string& err) {

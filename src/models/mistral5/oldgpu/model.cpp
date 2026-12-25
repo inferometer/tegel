@@ -253,9 +253,9 @@ bool Model::logits(int row, std::vector<float>& out) {
     return stages_.back()->logits(row, head_rest_.get(), out.data(), err_);
 }
 
-bool Model::shortlist(int row, int n, model::ShortList& out) {
+bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
-    return stages_.back()->shortlist(row, head_rest_.get(), n, out, err_);
+    return stages_.back()->shortlist(row, head_rest_.get(), n, temperature, out, err_);
 }
 
 void Model::running_state(core::RunningState& s) const {

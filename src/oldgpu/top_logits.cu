@@ -54,32 +54,43 @@ __global__ void threshold_kernel(const float* most, int groups, int n, int room,
         __syncthreads();
         if (all >= n) least = tried;
     }
-    if (threadIdx.x == 0) list[blockIdx.x * room] = {__uint_as_float((least >> 31) != 0 ? least & 0x7fffffffu : ~least), 0};
+    if (threadIdx.x == 0) {
+        list[blockIdx.x * room] = {__uint_as_float((least >> 31) != 0 ? least & 0x7fffffffu : ~least), 0};
+        list[blockIdx.x * room + 1] = {0.0f, 0};
+    }
 }
 
-__global__ void collect_kernel(const float* x, int cols, int room, TopLogit* list) {
+/// The values from the threshold on, and with a temperature the sum of all weights.
+__global__ void collect_kernel(const float* x, int cols, int room, float temperature, TopLogit* list) {
     const int per_row = blocks_of(cols), row = blockIdx.x / per_row, at = blockIdx.x % per_row;
     const float* from = x + static_cast<int64_t>(row) * cols;
     TopLogit* head = list + row * room;
     const float least = head->value;
+    const double scale = temperature > 0.0f ? 1.0 / static_cast<double>(temperature) : 0.0;
+    double sum = 0.0;
     for (int k = 0; k < kShare; ++k) {
         const int i = at * kStretch + k * kThreads + static_cast<int>(threadIdx.x);
         if (i >= cols) break;
         const float v = from[i];
+        if (scale > 0.0) sum += exp((static_cast<double>(v) - static_cast<double>(least)) * scale);
         if (!(v >= least)) continue;
-        const int to = 1 + atomicAdd(&head->index, 1);
+        const int to = kTopHead + atomicAdd(&head->index, 1);
         if (to < room) head[to] = {v, i};
+    }
+    if (scale > 0.0) {
+        for (int off = 16; off > 0; off /= 2) sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+        if ((threadIdx.x & 31) == 0) atomicAdd(reinterpret_cast<double*>(head + 1), sum);
     }
 }
 
 }  // namespace
 
-cudaError_t top_logits(const float* x, int rows, int cols, int n, TopLogit* list, float* scratch, cudaStream_t stream) {
+cudaError_t top_logits(const float* x, int rows, int cols, int n, float temperature, TopLogit* list, float* scratch, cudaStream_t stream) {
     if (rows < 1 || cols < 1 || cols > kTopCols || n < 1 || n > kMostTop) return cudaErrorInvalidValue;
     const int blocks = blocks_of(cols), room = top_room(n);
     group_max_kernel<<<rows * blocks, kThreads, 0, stream>>>(x, cols, scratch);
     threshold_kernel<<<rows, kThreads, 0, stream>>>(scratch, blocks * kGroups, n, room, list);
-    collect_kernel<<<rows * blocks, kThreads, 0, stream>>>(x, cols, room, list);
+    collect_kernel<<<rows * blocks, kThreads, 0, stream>>>(x, cols, room, temperature, list);
     return cudaGetLastError();
 }
 
