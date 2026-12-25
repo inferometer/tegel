@@ -366,6 +366,65 @@ int main() {
             }
         }
 
+        // buffers in the caller's memory, the groups prepared one by one before the routing, every fifth expert without a row;
+        // twice in different memory of different size: the same bits as the share above
+        {
+            basalt::prefill::PeerShare::Dims d;
+            d.n_embd = N;
+            d.n_ff = FF;
+            d.group_bytes = g.stride * 4;
+            d.act_bytes = mmq::q8_bytes(T, N);
+            d.max_tokens = T;
+            d.max_rows = (int64_t) T * K;
+            d.n_expert = E;
+            d.launch_experts = 4;
+            d.launch_rows = 1024;
+            d.stage_bufs = 7;
+            d.lent = d.inputs_by_kernel = true;
+            basalt::prefill::PeerShare share;
+            std::string err;
+            if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            if (std::string none; share.lend(nullptr, 0, none) || none.empty()) ++fail;
+            std::vector<basalt::prefill::PeerShare::Expert> some = ex;
+            for (int e = 0; e < E; ++e) {
+                some[(size_t) e].group = e % 4 == 0;
+                if (e % 5 == 4) some[(size_t) e].n = 0;
+            }
+            for (const int bufs : {7, 3}) {
+                basalt::prefill::PeerShare::Dims fits = d;
+                fits.stage_bufs = bufs;
+                const uint64_t bytes = basalt::prefill::PeerShare::peer_bytes(fits) + 512;
+                void* lent = nullptr;
+                {
+                    const basalt::core::OnDevice od(1);
+                    ck(cudaMalloc(&lent, bytes), "lent memory");
+                    cudaMemset(lent, 0x7f, bytes);
+                }
+                if (!share.lend(lent, bytes, err)) throw std::runtime_error(err);
+                if (share.stage_capacity() != 4 * bufs) ++fail;
+                int groups = 0;
+                for (; share.prepare_group(L, {some.begin() + 4 * groups, some.begin() + 4 * groups + 4}); ++groups) {}
+                if (groups != bufs || share.preparing() > groups) ++fail;
+                cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
+                if (!share.run(L, dx, T, some, ddst, st, err)) throw std::runtime_error(err);
+                if (!share.join(st, err) || !share.settle(err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "lent share");
+                {
+                    const basalt::core::OnDevice od(1);
+                    cudaFree(lent);
+                }
+                std::vector<float> block((size_t) T * K * N);
+                cudaMemcpy(block.data(), ddst, block.size() * 4, cudaMemcpyDeviceToHost);
+                size_t r = 0;
+                int64_t same = 0, n = 0;
+                for (int e = 0; e < E; ++e)
+                    for (int i = 0; i < some[(size_t) e].n; ++i, ++n)
+                        same += std::memcmp(first.data() + (size_t) rt.pairs[(size_t) e][(size_t) i] * N, block.data() + N * r++, (size_t) N * 4) == 0;
+                std::printf("peer share in lent memory, %d groups prepared one by one: %lld/%lld rows bitwise\n", groups, (long long) same, (long long) n);
+                if (same != n) ++fail;
+            }
+        }
+
         // peer-side FP32 weighted-sum reduction + zero-copy peer-resident experts against weighted sum of `first`
         {
             std::vector<float> rw((size_t) T * K);
