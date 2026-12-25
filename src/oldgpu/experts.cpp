@@ -327,7 +327,7 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<G
     return of;
 }
 
-std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& coming, int layer) {
+std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& coming, int layer, int chunk_rows) {
     std::vector<Group> cpu;
     ahead_ = -1;
     const int most = sides_[0]->beside_pairs(layer);
@@ -337,13 +337,14 @@ std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& comi
         if (m.link()) rate += 1.0 / m.link_us()[static_cast<size_t>(layer)];
     if (rate <= 0.0) return cpu;
     const uint64_t bytes = size(layer).bytes;
+    HostShare& share = host_share(chunk_rows);
     {   // the links' part of the layer had nothing been sent ahead: the next layer's read_ahead
         std::vector<int32_t> rows;
         for (const Group& g : coming)
             if (in_ram(key(layer, g.expert))) rows.push_back(static_cast<int32_t>(g.pairs.size()));
         std::sort(rows.begin(), rows.end(), std::greater<>());
         const int n = static_cast<int>(rows.size());
-        ahead_ = host_share_.to_link(rows.data(), n, bytes, 1.0 / rate, static_cast<double>(std::ssize(coming) - n) / rate, most);
+        ahead_ = share.to_link(rows.data(), n, bytes, 1.0 / rate, static_cast<double>(std::ssize(coming) - n) / rate, most);
     }
     // the CPU reads an expert where RAM holds it; one already on its way up stays with its card
     const auto mine = std::stable_partition(coming.begin(), coming.end(), [&](const Group& g) { return !in_ram(key(layer, g.expert)) || sent_[static_cast<size_t>(g.expert)] >= 0; });
@@ -351,8 +352,8 @@ std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& comi
     std::vector<int32_t> rows;
     for (auto g = mine; g != coming.end(); ++g) rows.push_back(static_cast<int32_t>(g->pairs.size()));
     const int n = static_cast<int>(rows.size());
-    const int to_link = host_share_.to_link(rows.data(), n, bytes, 1.0 / rate, static_cast<double>(mine - coming.begin()) / rate, most);
-    if (to_link == n) return host_share_.idle(), cpu;
+    const int to_link = share.to_link(rows.data(), n, bytes, 1.0 / rate, static_cast<double>(mine - coming.begin()) / rate, most);
+    if (to_link == n) return share.idle(), cpu;
     cpu.assign(std::make_move_iterator(mine + to_link), std::make_move_iterator(coming.end()));
     coming.erase(mine + to_link, coming.end());
     return cpu;
@@ -467,7 +468,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         (c.prompt && (c.rounded || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
     ahead_rows_ = -1;
-    std::vector<Group> cpu = c.prompt && c.rounded && rounds_ ? beside(coming, c.layer) : std::vector<Group>{};
+    std::vector<Group> cpu = c.prompt && c.rounded && rounds_ ? beside(coming, c.layer, c.rows) : std::vector<Group>{};
     if (ahead_ >= 0) ahead_rows_ = c.rows;
     std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming), c.layer, c.rows) : share(c.layer, missed);
     bool ram = false, file = false;
@@ -514,7 +515,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         int64_t pairs_cpu = 0;
         for (const Group& g : cpu) pairs_cpu += std::ssize(g.pairs);
         if (!sides_[0]->beside_end(cpu_us, steps_us, err)) return false;
-        host_share_.took(static_cast<int>(cpu.size()), pairs_cpu, size(c.layer).bytes, cpu_us, steps_us);
+        host_share(c.rows).took(static_cast<int>(cpu.size()), pairs_cpu, size(c.layer).bytes, cpu_us, steps_us);
     }
     return sides_.size() == 1 || sides_[1]->returned(s_.stream, err);
 }

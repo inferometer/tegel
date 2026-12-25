@@ -107,7 +107,7 @@ private:
     std::vector<std::vector<Group>> deal(std::vector<Group> coming, int layer, int rows) const;
     /// Takes out of a long feed's experts off the cards those the CPU computes with the card's integers while the link
     /// brings the others: the ones with the fewest rows, as many as end with the uploads by the last layers' times.
-    std::vector<Group> beside(std::vector<Group>& coming, int layer);
+    std::vector<Group> beside(std::vector<Group>& coming, int layer, int chunk_rows);
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
@@ -157,7 +157,10 @@ private:
     core::ExpertHeat heat_;
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
     std::vector<MissShare> share_;               ///< by side
-    HostShare host_share_;                       ///< of a long feed's experts off the cards
+    /// Of a long feed's experts off the cards. The CPU waits for the card's steps behind the chunk's own kernels, which
+    /// are as long as the chunk has rows: a short turn does not go by the waits of a long chunk, nor the other way.
+    HostShare& host_share(int chunk_rows) { return host_share_[chunk_rows < kAheadRows ? 0 : 1]; }
+    HostShare host_share_[2];
     int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
