@@ -167,7 +167,25 @@ equivalence holds.
 On the GPUs the old-GPU runtime serves, the draft layer is a pack of its own:
 `convert.py --gguf QWEN4.gguf --mtp-only --compat-bf16 --draft-vocab IDS --out MTP.basalt` writes it from a GGUF that holds the
 next-n block, and `--mtp MTP.basalt` loads it. Windows hold up to 4 tokens, the draft head adds the context's own tokens to its
-list, and the output is that of plain decode.
+list, and the output is that of plain decode. A server can also draft without the pack: where the reply repeats text of the
+conversation (an edited file, a quoted function), the tokens that followed the earlier occurrence fill the window, at no cost
+in VRAM. This lookup is off by default and starts with `--suffix-draft 3` (or `--spec 4`). The engine times its windows and
+stops taking those that cost more than their tokens are worth. Under `--reproducible`, which cannot time a window, a server
+without the draft layer keeps plain decode.
+
+Measured on one RTX 2080 Ti (11 GB, 300 W, PCIe 3.0 x16, Xeon E5-2686 v4) with UD-IQ4_XS at commit 4072bccb4,
+`--max-context 32768`, lookup against `--suffix-draft 0`, four server starts each:
+
+| Request | Prompt | New tokens | Plain tok/s | Lookup tok/s |
+|---|---|---|---|---|
+| A module written out again with one name changed | 1,897 | 900 | 66.3 | 119.8 |
+| A module written out again with docstrings added | 1,672 | 900 | 60.7 | 118.0 |
+| The first one sampled (temperature 0.8, seed 7) | 1,897 | 400 | 61.8 | 121.4 |
+
+The text was the same with and without lookup in every start, sampled too. Four texts that repeat nothing (three stories and
+an essay, 600 new tokens each, seven starts a side) took 0.25 % longer with lookup; the starts differ among themselves by
+about 1 %, so a loss of up to 1 % is not excluded. The other cards of this runtime (GTX 10, RTX 30, two cards) have no such
+run yet, which is why lookup is not the default.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
 configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's

@@ -356,6 +356,17 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     return c;
 }
 
+std::string check_before_sm80(const GpuChoice& c, const std::string& model, const std::vector<std::string>& others, const std::vector<GpuCard>& visible) {
+    for (const int k : c.cards) {
+        if (k < 0 || (size_t) k >= visible.size() || visible[(size_t) k].cc_major == 0 || visible[(size_t) k].cc_major >= 8) continue;
+        std::string runs;
+        for (const std::string& o : others) runs += (runs.empty() ? "" : ", ") + o;
+        return model + " does not run on " + gpu_label(visible, k) + ": this build has its kernels only for RTX 30 cards (sm_86) and the A100 (sm_80)" +
+               (runs.empty() ? "" : "; on GTX 10, GTX 16 and RTX 20 cards it runs " + runs);
+    }
+    return {};
+}
+
 std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, const std::vector<GpuCard>& visible) {
     if (c.mode == GpuMode::One) return {};
     const char* name = gpu_mode_name(c.mode);

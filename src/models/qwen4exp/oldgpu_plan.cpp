@@ -6,8 +6,8 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/quant.hpp"
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "oldgpu/fit.hpp"
+#include "oldgpu/row_types.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -153,20 +153,24 @@ uint64_t ExpertsLayoutSummary::expert_count() const {
     return static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(n_expert);
 }
 
-bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err) {
+bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first) {
     out = ExpertsLayoutSummary{};
     err.clear();
     std::istringstream in(text);
     std::string raw;
     bool header = false;
-    uint64_t header_total = 0;
-    int64_t expected_layer = 0;
+    uint64_t header_total = 0, version = 0, next_offset = 0;
+    int64_t expected_layer = first;
     while (std::getline(in, raw)) {
         const std::string line = trim(raw);
         if (line.empty()) continue;
         if (line[0] == '#') {
-            if (line.find("experts v5") != std::string::npos) {
+            if (header_number(line, "experts v", version)) {
                 header = true;
+                if (version < 5 || version > 8) {
+                    err = "experts.layout version " + std::to_string(version) + " is not supported (5 to 8 are)";
+                    return false;
+                }
                 uint64_t n_expert = 0;
                 if (!header_number(line, "n_expert", n_expert) || n_expert == 0 || n_expert > 65536) {
                     err = "experts.layout header has no valid n_expert";
@@ -182,12 +186,21 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
             err = "experts.layout has a layer line before the '# experts v5' header";
             return false;
         }
+        const auto type_name = [](int64_t type) { return std::string(backend::quant_format_name(backend::quant_format_from_type(static_cast<uint16_t>(type)))); };
         std::istringstream ls(line);
-        int64_t layer = 0;
-        int64_t gu = 0, down = 0;
+        int64_t layer = 0, gu = 0, down = 0;
+        if (version == 8 && line[0] == 'e') {
+            err = "experts.layout: the experts of layer " + std::to_string(expected_layer - 1) + " have types of their own, which is not supported";
+            return false;
+        }
         uint64_t offset = 0, blob = 0;
         if (!(ls >> layer >> gu >> down >> offset >> blob)) {
             err = "experts.layout line is malformed: " + line;
+            return false;
+        }
+        int64_t up = gu;
+        if (version >= 7 && !(ls >> up)) {
+            err = "experts.layout line lacks the up rows' type: " + line;
             return false;
         }
         std::string extra;
@@ -200,7 +213,7 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
                   std::to_string(expected_layer) + ")";
             return false;
         }
-        if (gu < 0 || gu > 65535 || down < 0 || down > 65535) {
+        if (gu < 0 || gu > 65535 || down < 0 || down > 65535 || up < 0 || up > 65535) {
             err = "experts.layout layer " + std::to_string(layer) + " has an out-of-range ggml type id";
             return false;
         }
@@ -211,28 +224,32 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
                   std::to_string(gu) + "/" + std::to_string(down);
             return false;
         }
+        if (up != gu) {
+            err = "experts.layout: the gate rows of layer " + std::to_string(layer) + " are in " + type_name(gu) + " and its up rows in " + type_name(up) +
+                  "; gate and up rows of different types are not supported";
+            return false;
+        }
+        if (offset != next_offset || (blob != 0 && static_cast<uint64_t>(out.n_expert) > (UINT64_MAX - offset) / blob)) {
+            err = "experts.layout layer " + std::to_string(layer) + " offset " + std::to_string(offset) + " disagrees with the layers before it (" +
+                  std::to_string(next_offset) + ") or its bytes overflow";
+            return false;
+        }
         out.gate_up_fmt.push_back(gu_fmt);
         out.down_fmt.push_back(d_fmt);
         out.blob_bytes.push_back(blob);
+        out.offsets.push_back(offset);
+        next_offset = offset + blob * static_cast<uint64_t>(out.n_expert);
         ++expected_layer;
     }
     if (!header || out.gate_up_fmt.empty()) {
         err = "experts.layout has no layer entries";
         return false;
     }
-    out.n_layers = expected_layer;
-    uint64_t total = 0;
-    for (uint64_t b : out.blob_bytes) {
-        if (out.n_expert > 0 && b > UINT64_MAX / static_cast<uint64_t>(out.n_expert)) {
-            err = "experts.layout byte total overflows";
-            return false;
-        }
-        total += b * static_cast<uint64_t>(out.n_expert);
-    }
-    out.total_bytes = total;
-    if (header_total != 0 && header_total != total) {
+    out.n_layers = expected_layer - first;
+    out.total_bytes = next_offset;
+    if (header_total != 0 && header_total != out.total_bytes) {
         err = "experts.layout header total " + std::to_string(header_total) + " disagrees with the layer sum " +
-              std::to_string(total);
+              std::to_string(out.total_bytes);
         return false;
     }
     return true;
@@ -281,40 +298,6 @@ uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& option
     return g.qsa_interval > 0 ? static_cast<uint64_t>(g.n_layers / g.qsa_interval * options.context) * cell_bytes(g, options.kv == "int8") : 0;
 }
 
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, const HistoryRam& ram, HistoryPlace* place) {
-    const backend_ext::Geometry& g = pack.geo;
-    const int64_t kept = std::max(options.kv_resident, shape::kHistoryCells);
-    if (kept >= options.context || cards.empty() || g.qsa_interval <= 0) return 0;
-    const uint64_t all = history_bytes(g, options);
-    if (options.kv_resident > 0) return all;   // or the start fails
-    if (options.context <= 2 * kept) return 0;
-    const int64_t shares = options.split ? static_cast<int64_t>(cards.size()) : 1, layers = g.n_layers / shares;
-    const bool int8 = options.kv == "int8";
-    const uint64_t blob = pack.largest_expert_bytes();
-    const auto kv = [&](int64_t cells) { return static_cast<double>(static_cast<uint64_t>(layers / g.qsa_interval * cells) * cell_bytes(g, int8)); };
-    // what plan_oldgpu() counts beside the K/V, so that what it would refuse does not fit here either
-    const double run = static_cast<double>(run_bytes(g, layers, options.context, int8, options.copies_state, blob, kept).total()) - kv(kept);
-    std::vector<HistoryCard> weighed;
-    for (size_t i = 0; i < static_cast<size_t>(shares); ++i) {
-        const bool last = i + 1 == static_cast<size_t>(shares);
-        HistoryCard c;
-        c.room = static_cast<double>(cards[i].free_bytes) - static_cast<double>(options.vram_reserve_bytes + (last ? options.drafter_bytes : 0)) -
-                 static_cast<double>(pack.dense_load_bytes()) / static_cast<double>(shares) - run;
-        c.kv = kv(options.context), c.kept = kv(kept), c.picked = kv(std::min<int64_t>(options.context, g.idx_top_k + g.idx_block - 1));
-        c.experts = static_cast<double>(pack.experts_bytes) / static_cast<double>(shares);
-        c.used = c.experts * static_cast<double>(g.n_expert_used) / static_cast<double>(std::max<int64_t>(g.n_expert, 1));
-        c.link = cards[i].link_bytes;
-        weighed.push_back(c);
-    }
-    HistoryPlace p = choose_history(weighed, ram, options.context, kept, options.history_moves);
-    if (const HistoryCard& c = weighed.front(); !options.split && c.kv > c.room) {
-        p.needs_ram = true;
-        p.most = longest_context(g, layers, int8, options.copies_state, blob, static_cast<uint64_t>(std::max(0.0, c.room + run)));
-    }
-    if (place != nullptr) *place = p;
-    return p.in_ram ? all : 0;
-}
-
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
 // that go to the file is this power of the file's share of the experts, times what code, which uses the most, gives.
 uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share) {
@@ -348,21 +331,15 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                     "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 path (start without a "
                     "drafter; drafter ops are a later phase)");
     }
-    if (pack.has_drafter_pack && !options.allow_drafter_pack) {
-        add_refusal(global_refusals,
-                    "pack carries an MTP/DFlash2/DMTP drafter section, which old-GPU Qwen4 v1 cannot run; convert a "
-                    "pack without the drafter sections or wait for the drafter phase");
-    }
-    if (pack.has_hc_fp8_section) {
-        add_refusal(global_refusals,
-                    "pack carries Blackwell hc_fp8 hyper-connection rows (meta.hc_fp8); old-GPU Qwen4 v1 needs the "
-                    "BF16 hyper-connection matrices of a compat-bf16 pack");
-    }
     if (pack.geo.has_ple && !pack.has_ple_table) {
         add_refusal(global_refusals,
                     "geometry declares PLE layers but the pack has no per_layer_token_embd n-gram table");
     }
     if (cards.empty()) add_refusal(global_refusals, "no target GPU was provided");
+    // The experts' types are row_experts' to judge, not the codec's.
+    for (size_t l = 0; l < pack.experts_layout.gate_up_fmt.size(); ++l)
+        if (const std::string why = basalt::oldgpu::experts_refused(static_cast<int>(pack.experts_layout.gate_up_fmt[l]), static_cast<int>(pack.experts_layout.down_fmt[l]), true); !why.empty())
+            add_refusal(global_refusals, "experts: " + why);
 
     // ---- KV format --------------------------------------------------------------------------------------------
     std::optional<backend::KvFormat> kv_format = backend::kv_format_from_name(options.kv);
@@ -448,12 +425,6 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
             for (QuantFormat f : pack.gguf_formats) {
                 check_format(survey, f, TensorRole::Dense, "gguf dense projections (gguf_formats)", card);
             }
-            for (int64_t l = 0; l < pack.experts_layout.n_layers; ++l) {
-                check_format(survey, pack.experts_layout.gate_up_fmt[static_cast<size_t>(l)], TensorRole::ExpertGateUp,
-                             "routed expert gate/up (experts.layout)", card);
-                check_format(survey, pack.experts_layout.down_fmt[static_cast<size_t>(l)], TensorRole::ExpertDown,
-                             "routed expert down (experts.layout)", card);
-            }
             // KV format advertised by the backend codec.
             if (kv_format && (*kv_format == backend::KvFormat::F16 || *kv_format == backend::KvFormat::INT8)) {
                 const backend::KvFormatCaps kv_caps = backend::device_kv_format_caps(*survey.device);
@@ -538,8 +509,12 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     plan.status = plan.supported ? backend::Status::Ok : backend::Status::Refused;
 
     // ---- diagnostic text --------------------------------------------------------------------------------------
+    std::string first;   // the server's terminal shows a failed start's first line alone
+    for (const CardPlan& c : plan.cards)
+        if (first.empty() && !c.refusals.empty()) first = "card " + c.label + ": " + c.refusals.front();
+    if (first.empty() && !global_refusals.empty()) first = global_refusals.front();
     std::ostringstream out;
-    out << "old-GPU Qwen4 plan: " << (plan.supported ? "supported" : "REFUSED") << "\n";
+    out << "old-GPU Qwen4 plan: " << (plan.supported ? "supported" : "REFUSED: " + first) << "\n";
     out << "  pack: qwen4exp " << pack.geo.n_layers << " layers, n_embd " << pack.geo.n_embd << ", ";
     if (pack.geo.has_experts()) {
         out << pack.geo.n_expert << " experts top-" << pack.geo.n_expert_used << ", ff " << pack.geo.n_ff

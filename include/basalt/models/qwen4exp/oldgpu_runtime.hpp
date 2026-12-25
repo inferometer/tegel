@@ -2,7 +2,7 @@
 //
 // The model-owned old-GPU forward loop lives behind this entry point: it loads the pack's dense/native weights through
 // the backend codec, keeps routed expert blobs host-backed through OpTable::cpu (CpuExpertOps), gathers the PLE
-// n-gram table from the mapped pack on the host, and drives the Qwen4 extension ops (linear/rms_norm/add_rows/rope/
+// n-gram table from the mapped pack on the host, and drives the Qwen4 extension ops (linear/rms_norm/add_rows/norm_rope/
 // hc/gdn/qsa/ple/shared_expert_gated) plus host router/sampling for one single-slot text session.
 #pragma once
 
@@ -28,8 +28,6 @@ struct Ops;
 
 namespace oldgpu {
 
-struct HistoryPlace;   // oldgpu_history_rule.hpp
-struct HistoryRam;
 
 struct Card {
     backend::Device* device = nullptr;
@@ -48,14 +46,11 @@ struct RamRoom {
 };
 /// `all`: the bytes of all experts; when they fit, conversations get what they leave. `history`: a K/V that will take RAM before them and has not yet.
 RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_t all, uint64_t history = 0);
-/// The RAM that choose_history() weighs, as it is now: for a K/V of `kv` bytes beside experts of `all`.
-HistoryRam history_ram(const Options& o, const core::ModelGeometry& gm, uint64_t all, uint64_t kv);
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).
-/// `history`: the plan's choice for a long context's K/V.
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, const std::vector<Card>& cards, const HistoryPlace& history);
+                       float model_eps, const std::vector<Card>& cards);
 
 }  // namespace oldgpu
 }  // namespace basalt::models::qwen4exp

@@ -260,6 +260,20 @@ int main() {
         CHECK_STR(cards(pick("", v)), "0");
         CHECK(!pick("", v).warning.empty());
     }
+    // A model with kernels for sm_80 and sm_86 alone: the first older card is named, with the models that run on it.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 3070", 8, 6, 448, 8), card(1, "RTX 2070 SUPER", 7, 5, 448, 8), GpuCard{}};
+        const auto on = [&](std::vector<int> chosen, const std::vector<std::string>& others) {
+            GpuChoice c;
+            c.cards = std::move(chosen);
+            return check_before_sm80(c, "Qwen3.6-35B-A3B", others, v);
+        };
+        const std::string why = "Qwen3.6-35B-A3B does not run on GPU 1 (RTX 2070 SUPER): this build has its kernels only for RTX 30 cards (sm_86) and the A100 (sm_80)";
+        CHECK_STR(on({0}, {}), "");
+        CHECK_STR(on({1}, {}), why);
+        CHECK_STR(on({0, 1}, {"Qwen3.8-27B", "Inkling-2-Mini"}), why + "; on GTX 10, GTX 16 and RTX 20 cards it runs Qwen3.8-27B, Inkling-2-Mini");
+        CHECK_STR(on({2}, {}), "");   // a card nothing is known of
+    }
 #if defined(BASALT_TEGEL_OLDGPU)
     // Older cards of several capabilities: any mix in peer and split, one family in tensor.
     {

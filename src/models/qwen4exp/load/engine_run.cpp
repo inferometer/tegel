@@ -25,7 +25,6 @@
 #include "models/qwen4exp/meta.hpp"
 // TEGEL-BEGIN: old-GPU Qwen4 capability/format/memory gate (model-owned extension planner)
 #if defined(BASALT_TEGEL_OLDGPU)
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "basalt/backend/cuda/probe.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/ext.hpp"
@@ -160,7 +159,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 const basalt::core::ModelFile::Section* sec = model_file.find(name);
                 return sec != nullptr ? sec->bytes : 0;
             };
-            survey.dense_bytes = section_bytes("dense");
+            // int8 rows become Q8_0 as they are loaded, and FP8 rows BF16
+            survey.dense_bytes = section_bytes("dense") + (section_bytes("dense_i8") + section_bytes("head_i8")) / 32 * 34 + 2 * section_bytes("hc_fp8");
             survey.gguf_bytes = section_bytes("gguf");
             survey.experts_bytes = section_bytes("experts");
             survey.hc8_bytes = section_bytes("hc8");
@@ -168,9 +168,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             survey.has_dense_section = !srcs.dense.empty();
             survey.has_hc8_section = !srcs.hc8.empty();
             survey.has_vision_pack = !srcs.vision.empty();
-            survey.has_drafter_pack = !srcs.mtp_dense.empty() || !srcs.mtp_dense_index.empty() ||
-                                      !srcs.mtp_experts.empty() || !srcs.dflash2.empty() || !srcs.dmtp.empty();
-            survey.has_hc_fp8_section = model_file.meta().get("hc_fp8") != nullptr;
+            if (!srcs.mtp_dense.empty() || !srcs.dflash2.empty() || !srcs.dmtp.empty())
+                basalt::log::info("basalt generate", "this card's runtime does not draft with the pack's own drafter sections");
+            if (section_bytes("head_i8") > 0) survey.head_fmt = QF::Q8_0;
             survey.hc_fmt = QF::BF16;
             survey.router_fmt = QF::BF16;
             survey.norm_fmt = QF::F32;
@@ -304,11 +304,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.vram_reserve_bytes = reserve_mib << 20;
             popts.context = o.max_context;
             popts.kv_resident = o.kv_resident;
-            popts.history_moves = shape_of(gm) != kFlashShape;
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
-            oldgpu::HistoryPlace history;
-            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::history_ram(o, gm, survey.experts_bytes, oldgpu::history_bytes(survey.geo, popts)), &history);
+            if (o.kv_resident > 0 && o.kv_resident < o.max_context) popts.history_ram_bytes = oldgpu::history_bytes(survey.geo, popts);
             popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes);
             popts.ram_known = ram.known;
@@ -317,7 +315,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.conversation_ram_bytes = ram.conversations;
             const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
             if (!plan.supported) {
-                if (history.warn) basalt::log::warn("basalt generate", "%s", history.note.c_str());
                 basalt::log::error("basalt generate", "%s", plan.reason.c_str());
                 return 2;
             }
@@ -347,7 +344,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 uint64_t bytes = 0;
                 if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) o.expert_profile = prof;
             }
-            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards, history);
+            return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards);
         }
 #endif
         // TEGEL-END

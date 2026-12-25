@@ -30,12 +30,17 @@ bool prompt_covers(const detail::MatView& w, int64_t rows);
 backend::Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
                                const detail::MatView* before);
 
-/// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for.
-bool prompt_experts_cover(const RoutedExpertsPlan& plan);
+/// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for. MXFP8 rows need the FP16
+/// tensor cores: `half_cores` where every card of the run has them (core::devices_tensor_cores()).
+bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);
 
 /// Copies a small table (4-byte words) from page-locked memory with a kernel: a copy on `stream` would queue in the
 /// card's one host-to-device engine behind the experts on their way for the next layer.
 backend::Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes);
+
+/// Loads what a prompt chunk launches of backend_ext_kernels.cu, and of backend_ext_qsa.cu and backend_ext_qsa_select.cu for these K/V.
+void load_block_kernels();
+void load_qsa_kernels(QsaKvMode mode);
 
 backend::Result prompt_products_op(backend::Device& device, const PromptProductsArgs& args);
 backend::Result prompt_experts_op(backend::Device& device, const RoutedExpertsPlan& plan, const PromptExpertsArgs& args);

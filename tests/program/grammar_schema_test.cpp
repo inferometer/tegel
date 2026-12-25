@@ -966,6 +966,7 @@ int run_grammar_schema_test() {
     test_array_nested();
     test_ref();
     test_tools();
+    test_after_calls();
     test_ernie55_tool_form();
     test_message_per_call_form();
     test_answer_header_form();

@@ -7,13 +7,12 @@
 //   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
 //     header/lines/order/unknown-type/total-mismatch refusals;
 //   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
-//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter/hc_fp8 requests, dense-card fit
+//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter requests, dense-card fit
 //     and host-RAM overrun;
 //   * plan_oldgpu success with a complete fake extension: dense pack and MoE pack, single card and mixed sm86/sm75
 //     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/oldgpu_plan.hpp"
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "oldgpu/fit.hpp"
 
 #include "basalt/backend/device.hpp"
@@ -69,7 +68,6 @@ DeviceCaps caps(int major, int minor) {
 Result stub_linear(Device&, const LinearPlan&, const LinearArgs&) { return {}; }
 Result stub_rms(Device&, const RmsNormArgs&) { return {}; }
 Result stub_add(Device&, const AddRowsArgs&) { return {}; }
-Result stub_rope(Device&, const RopeArgs&) { return {}; }
 Result stub_hc_read(Device&, const HcPlan&, const HcReadArgs&) { return {}; }
 Result stub_hc_write(Device&, const HcWriteArgs&) { return {}; }
 Result stub_gdn_step(Device&, const GdnPlan&, const GdnArgs&) { return {}; }
@@ -81,7 +79,6 @@ Result stub_qprompt(Device&, const QsaAttnPlan&, const QsaAttnArgs&) { return {}
 Result stub_ple(Device&, const PlePlan&, const PleArgs&) { return {}; }
 Result stub_shared(Device&, const SharedExpertGatedPlan&, const SharedExpertGatedArgs&) { return {}; }
 
-backend::Result stub_routed(backend::Device&, const RoutedExpertsPlan&, const RoutedExpertsArgs&) { return {}; }
 backend::Result stub_routed_sum(backend::Device&, const RoutedSumArgs&) { return {}; }
 backend::Result stub_row_products(backend::Device&, const RowProductsArgs&) { return {}; }
 backend::Result stub_row_hc_open(backend::Device&, const RowHcOpenArgs*, int) { return {}; }
@@ -90,13 +87,14 @@ backend::Result stub_row_gdn_keep(backend::Device&, const RowGdnKeepArgs&) { ret
 backend::Result stub_row_history_keep(backend::Device&, const RowHistoryKeepArgs&) { return {}; }
 backend::Result stub_row_best(backend::Device&, const RowBestArgs&) { return {}; }
 backend::Result stub_routed_add(backend::Device&, const RoutedAddArgs&) { return {}; }
+backend::Result stub_row_hc_read(backend::Device&, const RowHcReadArgs&) { return {}; }
+backend::Result stub_norm_rope(backend::Device&, const NormRopeArgs&) { return {}; }
 
 Ops full_ops() {
     Ops o;
     o.linear = &stub_linear;
     o.rms_norm = &stub_rms;
     o.add_rows = &stub_add;
-    o.rope = &stub_rope;
     o.hc_read = &stub_hc_read;
     o.hc_write = &stub_hc_write;
     o.gdn_step = &stub_gdn_step;
@@ -107,7 +105,6 @@ Ops full_ops() {
     o.qsa_prompt_attn = &stub_qprompt;
     o.ple_block = &stub_ple;
     o.shared_expert_gated = &stub_shared;
-    o.routed_experts = &stub_routed;
     o.routed_sum = &stub_routed_sum;
     o.row_products = &stub_row_products;
     o.row_hc_open = &stub_row_hc_open;
@@ -116,6 +113,8 @@ Ops full_ops() {
     o.row_history_keep = &stub_row_history_keep;
     o.row_best = &stub_row_best;
     o.routed_add = &stub_routed_add;
+    o.norm_rope = &stub_norm_rope;
+    o.row_hc_read = &stub_row_hc_read;
     return o;
 }
 
@@ -320,15 +319,15 @@ void test_abi_metadata() {
     check(required_ops(no_ple) == (kAllOps & ~op_bit(OpBit::PleBlock)), "no-PLE geometry drops ple_block");
     const Geometry dense = dense_pack().geo;
     check(required_ops(dense) == (kAllOps & ~(op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
-                                           op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+                                           op_bit(OpBit::RoutedSum) |
                                            op_bit(OpBit::RoutedAdd))),
           "dense geometry requires linear+QSA+GDN+hc glue but no ple/shared expert");
 
     check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
     Ops partial = full_ops();
     partial.qsa_select = nullptr;
-    partial.rope = nullptr;
-    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
+    partial.norm_rope = nullptr;
+    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::NormRope))),
           "implemented_ops derives from non-null pointers");
 
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -423,6 +422,21 @@ void test_experts_layout_parser() {
     check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes\n0 23 12 0 1703936\n", bad, err) &&
               contains(err, "no valid n_expert"),
           "missing n_expert refused");
+    ExpertsLayoutSummary scaled;
+    check(parse_experts_layout("# experts v6: layer gu_type d_type offset blob_bytes (n_expert 256, total 452988928)\n0 40 40 0 1769488\n", scaled, err) &&
+              scaled.gate_up_fmt[0] == QuantFormat::NVFP4 && scaled.expert_count() == 256,
+          "parse a v6 layout with NVFP4 blobs");
+    const std::string v7 = "# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 4, total 1200)\n0 23 12 0 100 23\n";
+    check(parse_experts_layout(v7 + "1 8 12 400 200 8\n", scaled, err) && scaled.n_layers == 2 && scaled.offsets[1] == 400, "parse a v7 layout whose layers have one type for gate and up");
+    check(!parse_experts_layout(v7 + "1 22 42 400 200 16\n", bad, err) &&
+              contains(err, "the gate rows of layer 1 are in IQ2_S and its up rows in IQ2_XXS; gate and up rows of different types are not supported"),
+          "gate and up rows of two types refused by their names");
+    check(!parse_experts_layout("# experts v8: layer gu_type d_type offset blob_bytes up_type (n_expert 4, total 400)\n0 23 12 0 100 23\ne 0 0 23 12 23 100\n", bad, err) &&
+              contains(err, "the experts of layer 0 have types of their own"),
+          "a layer with experts of several types refused");
+    check(!parse_experts_layout("# experts v9: (n_expert 4)\n", bad, err) && contains(err, "version 9 is not supported"), "a newer layout refused by its version");
+    check(!parse_experts_layout("# experts v5: (n_expert 4)\n0 23 12 0 100\n1 8 12 300 200\n", bad, err) && contains(err, "disagrees with the layers before it"), "a gap between layers refused");
+    check(parse_experts_layout("# experts v5: (n_expert 4)\n40 23 12 0 100\n", scaled, err, 40) && scaled.n_layers == 1, "the layout of a draft layer begins at its own number");
     ExpertsLayoutSummary nonuniform;
     const std::string mixed = "# experts v5: layer gu_type d_type offset blob_bytes (n_expert 4, total 0)\n"
                               "0 23 12 0 100\n1 8 12 400 200\n";
@@ -430,6 +444,9 @@ void test_experts_layout_parser() {
               nonuniform.total_bytes == 1200,
           "non-uniform layer formats parsed and reported non-uniform");
 }
+
+/// All a server's terminal shows of a plan that refuses.
+std::string first_line(const OldGpuPlan& p) { return p.reason.substr(0, p.reason.find('\n')); }
 
 void test_planner_refusals() {
     const PackSurvey pack = local_a3b_pack();
@@ -445,9 +462,11 @@ void test_planner_refusals() {
         check(contains(p.reason, "REFUSED"), "refusal reason banner");
         check(contains(p.reason, "no qwen4exp backend extension v1 registered on this device"),
               "no extension diagnostic");
-        for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
+        check(contains(first_line(p), "REFUSED: card ") && contains(first_line(p), "no qwen4exp backend extension v1"),
+              "the first line names the card's refusal");
+        for (const char* name : {"linear", "rms_norm", "add_rows", "norm_rope", "hc_read", "hc_write", "gdn_step",
                                  "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
-                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_experts", "routed_sum"}) {
+                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_sum"}) {
             check(contains(p.reason, name), (std::string("missing op named: ") + name).c_str());
         }
         check(p.expert_count == 10240 && p.expert_blob_bytes == 1703936, "pack survey expert count/blob");
@@ -503,14 +522,30 @@ void test_planner_refusals() {
         }
     }
 
-    // 4. Format refusals: unsupported expert format, Repack-only format, and KV not advertised.
+    // 4. Format refusals: unsupported head format, Repack-only format, and KV not advertised. The experts' are not the codec's.
     {
         g_none_fmt = QuantFormat::IQ4_XS;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
         g_none_fmt = QuantFormat::Unknown;
-        check(!p.supported && contains(p.reason, "weight format IQ4_XS for routed expert gate/up") &&
+        check(p.supported, "an expert format the codec does not know is no refusal");
+    }
+    {
+        PackSurvey odd = pack;
+        odd.experts_layout.down_fmt.back() = QuantFormat::TQ1_0;
+        const OldGpuPlan p = plan_oldgpu(odd, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "REFUSED") && contains(p.reason, "experts: down rows in TQ1_0 are not supported"), "an expert type without a product refused by its side");
+        odd.experts_layout.gate_up_fmt.back() = odd.experts_layout.down_fmt.back() = QuantFormat::TQ2_0;
+        check(contains(plan_oldgpu(odd, {survey_for(*f.dev, &g_ops, free8)}, text_options()).reason, "gate and up rows in TQ2_0 with down rows in TQ2_0 are not supported"), "both sides named");
+        odd.experts_layout.gate_up_fmt.back() = QuantFormat::NVFP4, odd.experts_layout.down_fmt.back() = QuantFormat::Q8_0;
+        check(contains(plan_oldgpu(odd, {survey_for(*f.dev, &g_ops, free8)}, text_options()).reason, "gate and up rows in NVFP4 with down rows in Q8_0 are not supported"), "NVFP4 beside another type refused");
+    }
+    {
+        g_none_fmt = QuantFormat::Q6_K;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        g_none_fmt = QuantFormat::Unknown;
+        check(!p.supported && contains(p.reason, "weight format Q6_K for output head") &&
                   contains(p.reason, "unsupported by this backend"),
-              "unsupported IQ4_XS expert format refused with role");
+              "unsupported Q6_K head format refused with role");
     }
     {
         g_repack_fmt = QuantFormat::BF16;
@@ -535,32 +570,19 @@ void test_planner_refusals() {
         }
     }
 
-    // 5. Request-level refusals: vision, drafter, drafter pack, hc_fp8 pack, dense OOM, host RAM overrun.
+    // 5. Request-level refusals: vision, drafter, dense OOM, host RAM overrun.
     {
         PlanOptions o = text_options();
         o.vision_requested = true;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
         check(!p.supported && contains(p.reason, "vision/image input is not implemented"), "vision request refused");
+        check(contains(first_line(p), "REFUSED: vision/image input"), "the first line names the request's refusal");
     }
     {
         PlanOptions o = text_options();
         o.drafter_requested = true;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
         check(!p.supported && contains(p.reason, "MTP/DFlash2/DMTP drafters are not implemented"), "drafter request refused");
-    }
-    {
-        PackSurvey with_drafter = pack;
-        with_drafter.has_drafter_pack = true;
-        const OldGpuPlan p = plan_oldgpu(with_drafter, {survey_for(*f.dev, &g_ops, free8)}, text_options());
-        check(!p.supported && contains(p.reason, "pack carries an MTP/DFlash2/DMTP drafter section"),
-              "drafter pack refused");
-    }
-    {
-        PackSurvey hcfp8 = pack;
-        hcfp8.has_hc_fp8_section = true;
-        const OldGpuPlan p = plan_oldgpu(hcfp8, {survey_for(*f.dev, &g_ops, free8)}, text_options());
-        check(!p.supported && contains(p.reason, "Blackwell hc_fp8 hyper-connection rows"),
-              "hc_fp8 pack refused");
     }
     {
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, 2 * kGiB)}, text_options());
@@ -725,7 +747,6 @@ void test_small_machines() {
     // a long context's K/V in RAM: counted once, there
     PlanOptions o = text_options();
     o.context = 131072;
-    o.history_moves = true;
     const auto card = [&](uint64_t free) {
         DeviceSurvey d = survey_for(*f.dev, ext, free);
         d.link_bytes = 12e9;
@@ -733,63 +754,6 @@ void test_small_machines() {
     };
     const uint64_t kv = history_bytes(pack.geo, o);
     check(kv == 131072ull * 20480, "the K/V of 128K tokens");
-    const auto host = [&](double room, uint64_t of) {
-        HistoryRam r;
-        r.kv = static_cast<double>(of), r.room = room, r.experts = static_cast<double>(pack.experts_bytes);
-        r.alone = room, r.beside = std::max(0.0, room - r.kv);
-        return r;
-    };
-    HistoryPlace p;
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(20.0 * kGiB, kv), &p) == kv && p.needs_ram, "a K/V that the card cannot hold goes to RAM");
-    const DeviceSurvey tight = card(6 * kGiB + 512 * kMiB);
-    check(history_in_ram(pack, {tight}, o, host(20.0 * kGiB, kv), &p) == kv && p.needs_ram && p.most > 2 * shape::kHistoryCells && p.most < o.context, "a card just too small for it");
-    PlanOptions most = o;
-    most.context = p.most;
-    const bool holds = plan_oldgpu(pack, {tight}, most).supported;
-    most.context += 1024;
-    check(holds && !plan_oldgpu(pack, {tight}, most).supported, "holds the context it names and no longer one");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(2.0 * kGiB, kv), &p) == 0 && p.warn, "not when RAM has no room for it");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(static_cast<double>(UINT64_MAX), kv)) == kv, "RAM that cannot be read counts as enough");
-
-    // one that fits goes to RAM where a token takes less time and RAM still has room for every expert off the card
-    DeviceSurvey good = card(8 * kGiB);
-    good.link_bytes = 15.75e9;
-    check(history_in_ram(pack, {good}, o, host(40.0 * kGiB, kv), &p) == kv && !p.needs_ram && contains(p.note, "to RAM: in RAM it saves") && !contains(p.note, "SSD"), "with RAM for all: there");
-    check(history_in_ram(pack, {good}, o, host(static_cast<double>(pack.experts_bytes), kv), &p) == kv, "the experts on the card need no room in RAM");
-    check(history_in_ram(pack, {good}, o, host(8.0 * kGiB, kv), &p) == 0 && !p.warn && contains(p.note, "more of the experts to the SSD"), "with little RAM: on the card");
-    uint64_t least = 0;   // the threshold: the experts off the card and the K/V, no more
-    for (uint64_t mib = 8 * 1024; mib <= 24 * 1024 && least == 0; mib += 64)
-        if (history_in_ram(pack, {good}, o, host(static_cast<double>(mib * kMiB), kv)) == kv) least = mib * kMiB;
-    PlanOptions there_o = o;
-    there_o.history_ram_bytes = kv;
-    const uint64_t off = plan_oldgpu(pack, {good}, there_o).expert_bytes_host;
-    check(least >= off + kv - 64 * kMiB && least <= off + kv + 128 * kMiB, "from the RAM on that holds both");
-    DeviceSurvey slow = good;
-    slow.link_bytes = 4e9;
-    check(history_in_ram(pack, {slow}, o, host(40.0 * kGiB, kv), &p) == 0 && contains(p.note, "to VRAM"), "behind a slow link: on the card");
-
-    // what the rule leaves on the card the plan accepts, a draft layer beside it or not
-    int refused = 0, on_card = 0;
-    for (const uint64_t drafter : {uint64_t{0}, uint64_t{627068249}})
-        for (const bool int8 : {false, true})
-            for (uint64_t mib = 5120; mib <= 11264; mib += 128)
-                for (int64_t context = 45056; context <= 1048576; context += context < 262144 ? 1024 : 8192) {
-                    PlanOptions c = o;
-                    c.context = context, c.drafter_bytes = drafter, c.copies_state = drafter > 0, c.kv = int8 ? "int8" : "fp16";
-                    DeviceSurvey d = card(mib * kMiB);
-                    d.link_bytes = 3e9;
-                    c.history_ram_bytes = history_in_ram(pack, {d}, c, host(static_cast<double>(UINT64_MAX), history_bytes(pack.geo, c)));
-                    if (c.history_ram_bytes > 0) continue;
-                    ++on_card;
-                    refused += plan_oldgpu(pack, {d}, c).supported ? 0 : 1;
-                }
-    check(on_card > 1000 && refused == 0, "the plan refuses none that the rule leaves on the card");
-
-    PlanOptions given = o;
-    given.kv_resident = 40960;
-    check(history_in_ram(pack, {card(7 * kGiB)}, given, host(0, kv)) == kv, "--kv-resident says so");
-    given.kv_resident = 0, given.history_moves = false;
-    check(history_in_ram(pack, {card(4 * kGiB)}, given, host(20.0 * kGiB, kv)) == 0, "a model it is untested for keeps its K/V on the card");
     const OldGpuPlan here = plan_oldgpu(pack, {card(7 * kGiB)}, o);
     o.history_ram_bytes = kv;
     const OldGpuPlan there = plan_oldgpu(pack, {card(7 * kGiB)}, o);

@@ -3,6 +3,33 @@
 Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
 quality: [precision](../precision/qwen38-flash-next.md).
 
+## On GTX 10, RTX 20 and RTX 30 cards
+
+An old-GPU build ([Tegel](../../README.md)) runs a pack made from a GGUF, here ISTA-DASLab's GSQ-RCO files in IQ3_XXS. In the
+toolkit's folder, after the build of the README:
+
+```sh
+uv tool run --from huggingface-hub hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include "IQ3_XXS/*" --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --compat-bf16 --no-vision --out models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS.basalt
+```
+
+The download is 76 GB in two files and the pack 78 GB, so 154 GB of disk while both are there. The pack does not need the GGUFs. Its
+experts take 40 GiB, and those the cards do not hold must fit in the free RAM. The [speeds](../../README.md#speed) were measured
+with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `model`.
+
+- **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
+- **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
+- **One request at a time** (`max-running` 1), and text only: `vision` is refused.
+- **No draft layer.** None has been run with this model on these cards, and a pack that carries a drafter, as Basalt's own
+  do, is refused. A server can draft by lookup in the conversation instead: off by default, `--suffix-draft 3` or `--spec 4`
+  turns it on ([Qwen4's page](qwen4-35b-a3b.md) describes it). No run on these cards has measured it with this model, neither
+  that the text stays that of plain decode nor the speed. Outside a server, `spec` above 1 stops the start with
+  `--spec needs a drafter`.
+- **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
+
+The rest of this page describes Blackwell cards.
+
 ## Pack
 
 Packs on [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), all named `Qwen3.8-FN-` plus:
@@ -66,7 +93,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Drafting
 
-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
+On when the pack has the MTP drafter (GTX 10, RTX 20 and RTX 30 cards: [above](#on-gtx-10-rtx-20-and-rtx-30-cards)). `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.

@@ -30,8 +30,8 @@
 namespace basalt::models::qwen4exp::oldgpu {
 
 /// Parsed `experts.layout` section (v5: `# experts v5: layer gu_type d_type offset blob_bytes (n_expert N, total B)`
-/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  Supports the layout
-/// the Qwen4 converter writes; unknown/older formats are refused with the offending line.
+/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  In v6 an NVFP4 blob ends
+/// in its scales; v7 adds the type of the up rows, v8 lines for experts of one layer with types of their own.
 struct ExpertsLayoutSummary {
     int64_t n_layers = 0;
     int64_t n_expert = 0;
@@ -39,6 +39,7 @@ struct ExpertsLayoutSummary {
     std::vector<backend::QuantFormat> gate_up_fmt;
     std::vector<backend::QuantFormat> down_fmt;
     std::vector<uint64_t> blob_bytes;
+    std::vector<uint64_t> offsets;   ///< of each layer in the section, each at the end of the one before
 
     /// True when every layer has the same expert formats and blob size (the local UD-IQ4_XS pack: IQ4_XS / Q4_K,
     /// 1,703,936 B).
@@ -47,9 +48,9 @@ struct ExpertsLayoutSummary {
     uint64_t expert_count() const;
 };
 
-/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not 0..n-1,
-/// types are unknown, or the totals disagree.
-bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err);
+/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not `first`, `first` + 1
+/// and so on, types are unknown, the totals disagree, or the experts of one layer or their gate and up rows differ in type.
+bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first = 0);
 
 /// Format roles and byte census of a Qwen4 pack needed by the old-GPU planner.  Populated from a `.basalt`
 /// pack's meta/sections by the loader gate; synthetic values are used by host tests.
@@ -82,9 +83,7 @@ struct PackSurvey {
     bool has_ple_table = false;
     bool has_dense_section = true;
     bool has_vision_pack = false;
-    bool has_drafter_pack = false;   ///< pack carries MTP/DFlash2/DMTP sections
     bool has_hc8_section = false;
-    bool has_hc_fp8_section = false; ///< pack carries Blackwell hc_fp8 rows (not supported by old-GPU v1)
 
     /// Bytes of active dense weights (dense section + the gguf tensors read in their own form) the cards load.
     uint64_t dense_load_bytes() const;
@@ -103,8 +102,6 @@ struct DeviceSurvey {
     double link_bytes = 0;              ///< a second from the host; 0: not known
 };
 
-struct HistoryPlace;   // oldgpu_history_rule.hpp
-struct HistoryRam;
 
 struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
@@ -112,13 +109,11 @@ struct PlanOptions {
     bool split = false;               ///< the layers are divided over the cards, and the dense weights with them
     bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
-    bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
     int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
-    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: history_in_ram() decides
-    bool history_moves = false;       ///< it may do so for this model
-    uint64_t history_ram_bytes = 0;   ///< what it said the K/V takes there
+    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: the runtime decides
+    uint64_t history_ram_bytes = 0;   ///< what the K/V takes there
     bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
     bool ram_known = false;
@@ -153,9 +148,6 @@ int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int
 
 /// The bytes of the K/V of `options.context` tokens.
 uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options);
-/// The RAM that a long context's K/V takes, by --kv-resident or choose_history(); 0: it stays on the cards. On one card the runtime
-/// does as this says; two are taken for equal, and it asks again when it has cut the layers. `place`: the choice, when there was one.
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, const HistoryRam& ram, HistoryPlace* place = nullptr);
 
 /// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
 /// on a card nor in RAM.

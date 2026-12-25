@@ -90,10 +90,14 @@ That is the pack for the main backend. For an old-GPU build leave `--compat-bf16
 values for the dense matrices (why: below); both backends' packs hold the same experts:
 
 ```sh
-python3 tools/convert/convert.py \
-  --gguf NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --out NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-q8dense-mistral5.basalt
+uv tool run --from huggingface-hub hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --include "UD-Q4_K_XL/*" --local-dir models
+.venv/bin/python tools/convert/convert.py \
+  --gguf models/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --out models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-q8dense-mistral5.basalt
 ```
+
+The download is 53 GB in two files and the pack as large again, so 107 GB of disk while both are there. `.venv/bin/python` is the
+Python that the build makes. It has numpy, which the converter needs.
 
 `--gguf` shard 1 finds its `-00002-of-00002` neighbour by name; `--dry-run` prints the section plan without writing;
 `--name` overrides `general.name` plus the quant tag from the file name. The arch rule is registered for
@@ -153,7 +157,7 @@ returned `OK` (exit 0).
 Verify a GGUF-built pack against its source with:
 
 ```sh
-python3 tools/convert/convert.py --verify PACK.basalt \
+.venv/bin/python tools/convert/convert.py --verify PACK.basalt \
   --gguf NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
 ```
 
@@ -171,5 +175,5 @@ What an old-GPU build needs, measured with the Q8_0 pack (49.66 GiB on disk) on 
 
 - **RAM:** the experts are 44.6 GiB, and those not in VRAM are held in page-locked RAM: 37 to 38 GiB there. 64 GB of RAM
   is the size to have. With less free, the rest of the experts are read from the pack while it runs, which is slower, and
-  the start warns how many.
+  the start warns how many. One 11 GB card held all 44.6 GiB in RAM, and with the server loaded 48 of 62 GiB were in use.
 - **VRAM:** `peer` ran contexts of 32,768 and 65,536 on 8 GB cards; 135,168 and 262,144 need `split` there.

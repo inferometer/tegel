@@ -148,7 +148,7 @@ class ThinkingTemperatureKeys(unittest.TestCase):
             tag = dialect.reasoning_close.strip()
             with self.subTest(dialect=dialect.name, tag=tag):
                 class DialectTok(ByteTokenizer):
-                    SPECIALS = [tag]
+                    SPECIALS = list(dict.fromkeys((tag, *dialect.marked_controls)))
 
                 tok = DialectTok()
                 want_id = tok.encode(tag, parse_special=True)[-1]

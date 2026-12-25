@@ -43,6 +43,7 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return !own() && o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
+    bool before_sm80() const override { return own(); }
     // peer: one prompt stage; split: up to 8 cards
     program::GpuModes gpu_modes() const override { return own() ? program::GpuModes{0, 2, 0} : program::GpuModes{2, 8, 0}; }
 

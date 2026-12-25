@@ -22,6 +22,7 @@ Needs numpy.
 from __future__ import annotations
 
 import json
+import math
 import multiprocessing
 import pathlib
 import re
@@ -437,6 +438,15 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         tokenizer.extract_metadata(kv, tmp_dir)
         tok_files = sorted(p for p in (tmp_dir / "tokenizer").iterdir() if p.is_file())
 
+        from convert_job import SMALL_SECTIONS_BYTES, check_room
+        width = {"F32": 4, "BF16": 2}
+        size = sum(n_expert * (nvfp4_blob if mode in ("quant", "nvfp4") else gu_eb + dn_eb) for _, _, _, _, gu_eb, dn_eb, mode in layer_types)
+        for _, _, ti, _, form in gguf_items:
+            values = math.prod(int(d) for d in ti.shape)
+            size += values * width[form] if form in width else values // int(ti.shape[0]) * _row_bytes(form, int(ti.shape[0]))
+        if mmproj or (base and "vision/mmproj" in base.sections):
+            size += mmproj.stat().st_size if mmproj else base.section("vision/mmproj")[1]
+        check_room(out, size + SMALL_SECTIONS_BYTES)
         partial, mw = S.stage_pack(out)
         try:
             job = Job(mw)

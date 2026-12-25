@@ -5,7 +5,10 @@
 // read once for the warp's rows.  The lane order, the reduction order and each weight's rounding are those of
 // backend/common/expert_math.hpp, so neither grouping reaches the result.  Plain sm_60+ CUDA.
 #include "models/qwen4exp/backend_ext_gemm.hpp"
+#include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "oldgpu/row_product.hpp"
+#include "oldgpu/load_kernels.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -414,24 +417,6 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 }
 
-/// J neighbouring items share a blob.
-template <QuantFormat F, int J>
-__global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64_t row_bytes, int cols, int64_t out_rows,
-                                  const float* x, bool by_row, float* out) {
-    constexpr int M = kRowsPerWarp<J>;
-    const int64_t o = (static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5)) * M;
-    if (o >= out_rows) return;
-    const int64_t i = static_cast<int64_t>(blockIdx.y) * J;
-    const float* xt[J];
-    float* ot[J];
-#pragma unroll
-    for (int j = 0; j < J; ++j) {
-        xt[j] = x + (by_row ? items[i + j].row : i + j) * cols;
-        ot[j] = out + (i + j) * out_rows;
-    }
-    warp_dot<F, false, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
-}
-
 /// Whether gemm_tile_kernel is the faster one here.  On sm_75 it is slower for most shapes.
 bool tiles_are_faster() {
     int device = 0, major = 0;
@@ -483,49 +468,13 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
     return backend::error(std::string("qwen4exp extension: ") + what + ": " + cudaGetErrorString(e));
 }
 
-template <QuantFormat F, int J>
-void launch_runs(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t from, int64_t n, const float* x,
-                 bool by_row, float* out) {
-    if (n <= 0) return;
-    gemm_items_kernel<F, J><<<dim3(row_blocks<J>(m.rows), static_cast<unsigned>(n / J)), kThreads, 0, s>>>(
-        items + from, m.offset, math::row_bytes(F, m.cols), static_cast<int>(m.cols), m.rows,
-        by_row ? x : x + from * m.cols, by_row, out + from * m.rows);
-}
-
-template <QuantFormat F>
-Result launch_items(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t n, const int (&in_runs)[3],
-                    const float* x, bool by_row, float* out, const char* what) {
-    const int64_t a = in_runs[0], b = a + in_runs[1], c = b + in_runs[2];
-    launch_runs<F, 8>(s, m, items, 0, a, x, by_row, out);
-    launch_runs<F, 4>(s, m, items, a, b - a, x, by_row, out);
-    launch_runs<F, 2>(s, m, items, b, c - b, x, by_row, out);
-    launch_runs<F, 1>(s, m, items, c, n - c, x, by_row, out);
-    const cudaError_t e = cudaGetLastError();
-    if (e == cudaSuccess) return {};
-    return backend::error(std::string("qwen4exp extension: ") + what + ": " + cudaGetErrorString(e));
-}
-
 /// run.operator()<F>() for the format, or a refusal.
 template <typename Run>
 Result for_format(QuantFormat fmt, const char* what, Run run) {
     switch (fmt) {
 #define Q4_FORMAT_CASE(F) \
     case QuantFormat::F: return run.template operator()<QuantFormat::F>();
-        Q4_FORMAT_CASE(F32)
-        Q4_FORMAT_CASE(F16)
-        Q4_FORMAT_CASE(BF16)
-        Q4_FORMAT_CASE(Q8_0)
-        Q4_FORMAT_CASE(Q4_K)
-        Q4_FORMAT_CASE(Q5_K)
-        Q4_FORMAT_CASE(Q6_K)
-        Q4_FORMAT_CASE(IQ2_XXS)
-        Q4_FORMAT_CASE(IQ2_XS)
-        Q4_FORMAT_CASE(IQ2_S)
-        Q4_FORMAT_CASE(IQ3_XXS)
-        Q4_FORMAT_CASE(IQ3_S)
-        Q4_FORMAT_CASE(IQ4_NL)
-        Q4_FORMAT_CASE(IQ4_XS)
-        Q4_FORMAT_CASE(Q2_0)
+        QWEN4_DENSE_FORMATS(Q4_FORMAT_CASE)
 #undef Q4_FORMAT_CASE
         default: return backend::error(std::string("qwen4exp extension: ") + what + ": unsupported weight format");
     }
@@ -546,6 +495,15 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
         return bad("weight rows are not aligned");
     if (prompt_covers(w, rows)) return prompt_product(s, w, x, out, rows, before);
     if (w.as_bf16 && !rounds_to_bf16(w.fmt)) return bad("the weights have no BF16 form");
+    if (rare_dense_format(w.fmt)) {   // the same bits by the kernels every model shares
+        constexpr int64_t kMost = 64;
+        std::string why;
+        for (int64_t t = 0; t < rows; t += kMost)
+            if (!oldgpu::row_product(s, w.fmt, w.data, static_cast<int>(w.rows), static_cast<int>(w.cols), x + t * w.cols, out + t * w.rows, w.rows,
+                                     static_cast<int>(std::min(kMost, rows - t)), why))
+                return bad(why.c_str());
+        return {};
+    }
     return for_format(w.fmt, what, [&]<QuantFormat F>() {
         if constexpr (rounds_to_bf16(F))
             if (w.as_bf16) return launch<F, true>(s, w, x, out, rows, what);
@@ -553,16 +511,14 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
     });
 }
 
-Result gemm_items(cudaStream_t s, const ItemMatrix& m, const ExpertItem* items, int64_t n, const int (&in_runs)[3],
-                  const float* x, bool by_row, float* out, const char* what) {
-    if (n <= 0) return {};
-    if (in_runs[0] % 8 != 0 || in_runs[1] % 4 != 0 || in_runs[2] % 2 != 0 || in_runs[0] < 0 || in_runs[1] < 0 ||
-        in_runs[2] < 0 || static_cast<int64_t>(in_runs[0]) + in_runs[1] + in_runs[2] > n)
-        return backend::error(std::string("qwen4exp extension: ") + what + ": invalid runs");
-    if (n > 65535 || m.rows <= 0 || m.cols <= 0 || m.cols % math::block_elems(m.fmt) != 0 || m.offset % 4 != 0)
-        return backend::error(std::string("qwen4exp extension: ") + what + ": invalid item matrix");
-    return for_format(m.fmt, what,
-                      [&]<QuantFormat F>() { return launch_items<F>(s, m, items, n, in_runs, x, by_row, out, what); });
+void load_gemm(QuantFormat fmt) {
+    (void) for_format(fmt, "gemm", []<QuantFormat F>() -> Result {
+        if constexpr (F == QuantFormat::BF16)
+            if (tiles_are_faster()) oldgpu::load_kernels(gemm_tile_kernel);
+        if constexpr (Lane<F>::kSpan == 32) oldgpu::load_kernels(gemm_wide_kernel<F, false>);
+        oldgpu::load_kernels(gemm_kernel<F, false, kGroup>, gemm_kernel<F, false, 1>);
+        return {};
+    });
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

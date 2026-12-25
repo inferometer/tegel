@@ -3,19 +3,29 @@
 For Qwen4-35B-A3B and Qwen3.8-Flash-Next. The attention cache (K/V) of these models takes 20.5 and 24.6 KB of VRAM a token with
 `--kv fp16`: 2.5 and 3.0 GiB at 128K (calculated for Flash-Next). On an 8 GB card that is most of the room the experts have.
 
+**In VRAM the K/V grows with the chat.** At the start it has memory for 2,048 tokens, and the experts have the rest. As the chat grows,
+the experts' last places give way, 2,048 tokens at a time. So a large `--max-context` takes no experts from a short chat. When a
+short chat follows a long one, the experts get the room back after 64 generated tokens. The memory stays with the engine all the time, so
+another program cannot take it from a running chat. The start line `the K/V grows with the chat` gives the sizes and the experts that stay
+at the full context. With the layers on two cards the whole K/V is taken at the start.
+
+Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-context 131072`, fp16: a chat starts with 5,043 of 10,240
+experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of
+49.6.
+
+A GTX 1080 (8 GB, PCIe 3.0 x8) with the same context starts with 3,188 experts instead of 1,441. With 2,047 prompt tokens and 256
+generated, two runs each, 5d60ae043 reads 771 tokens a second and writes 48.0; 09262db76 read 718 and wrote 41.3. Part of that comes from
+faster kernels: with a context of 17,000 the two write 48.2 and 45.6.
+
 The engine can keep the whole K/V in page-locked RAM instead. The card then holds the block index (1.3 and 1.5 KB a token) and, for
 every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and 0.5 GiB together. A token's attention reads at most
 2,051 cells of a layer, which the index picks. The card fetches those it lacks before the attention runs. The arithmetic is the same,
 so the output has the same bits as with the K/V in VRAM.
 
-- **By itself** the engine does this for a `--max-context` above 40,960 when the card cannot hold the K/V, or when both of these hold:
-  - The experts that fit in its place save at least a quarter more time than fetching blocks can cost. That is so for one card with
-    few experts on a fast link, and not for two cards that hold half the experts, or a card on a slow link.
-  - RAM has room for the K/V and every expert that is not on the card. With 16 GB of RAM it has not: the K/V stays in VRAM, since
-    in RAM it would leave more experts to the SSD.
-
-  The start log gives the estimate and the choice. When neither a single card nor RAM can hold the K/V, the start ends and
-  says what to change. Flash-Next never moves it by itself: there it is untested.
+- **By itself** the engine does this for a `--max-context` above 40,960 when the card cannot hold the K/V, or when the experts that fit
+  in its place save more time than fetching blocks can cost. That is so for one card with few experts on a fast link. Two cards
+  that hold half the experts, or a card on a slow link, keep the K/V in VRAM. So does a PC without enough free RAM. The start log
+  gives the estimate and the choice. Flash-Next never does it by itself: there it is untested.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
 - **`--kv int8`** halves the RAM and the traffic, and changes the output.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.
@@ -25,7 +35,7 @@ so the output has the same bits as with the K/V in VRAM.
 ## Measured
 
 Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 tokens that goes on with a pasted file of 8,612 tokens and
-128 generated ones. Every row has the same text.
+128 generated ones. Every row has the same text. One run for each number, commit f6930cf88.
 
 | Card | K/V | Experts in VRAM | Reading the file | Generation |
 | --- | --- | --- | --- | --- |
@@ -35,4 +45,4 @@ Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 toke
 | | VRAM, its default | 1,121 | 11.9 s | 41.7 tok/s |
 
 On the 2070 SUPER the RAM pays after about 400 generated tokens for a file of this size, so there it is worth the flag for long
-answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way.
+answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way (commit 40819e557).

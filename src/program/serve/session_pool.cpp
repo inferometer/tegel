@@ -1,6 +1,7 @@
 // src/program/serve/session_pool.cpp - the session server over a KV pool: a conversation's cells leaving VRAM and coming
 // back, the yields, and the memory replies.
 #include "session_runtime.hpp"
+#include "basalt/core/ram_load.hpp"
 
 namespace basalt::program::serve {
 
@@ -30,6 +31,21 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
         ++fi;
     }
     return session().running_restored(pos, from.data());
+}
+
+void hold_checkpoints(const CommonOptions& o, uint64_t state, int64_t context) {
+    basalt::platform::HostMemory ram;
+    if (state == 0 || !basalt::platform::host_available_memory(ram)) return;
+    const auto share = basalt::program::conv_cache::share_ram(basalt::core::kPostPlanHostBytes,
+                                                              ram.capacity(basalt::platform::total_physical_memory()).available, state,
+                                                              context, 0, o.prompt_cache_given ? o.prompt_cache : -1);
+    const size_t n = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, state, share.checkpoints, 0);
+    if (n == 0) return;   // reserve_checkpoints() has the words for it
+    if (!basalt::core::CheckpointBytes::allocator_type::reserve(state, n + 1, &basalt::core::kCheckpointPin))
+        basalt::log::warn("basalt serve", "no RAM for %zu checkpoints of %.1f MiB before the experts", n, (double) state / 1048576.0);
+    else
+        basalt::log::info("basalt serve", "%.0f MiB of RAM set aside before the experts: %zu checkpoints of %.1f MiB and one for a save",
+                          (double) state * (double) (n + 1) / 1048576.0, n, (double) state / 1048576.0);
 }
 
 /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
@@ -71,8 +87,8 @@ bool SessionRuntime::reserve_checkpoints() {
     }
     size_t pinned = 0;
     if (pool < 2) {
-        basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
-                           "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
+        basalt::log::warn("basalt serve", "checkpoint pool off, so edits in a long chat will be read from the start: %llu MiB of host RAM free, "
+                           "%.1f MiB per checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom",
                            (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
                            (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib);
@@ -91,9 +107,13 @@ bool SessionRuntime::reserve_checkpoints() {
                               "per slot can fill the pool and force later turns to reread context",
                               check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
-    if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
-    basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
-    if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
+    basalt::core::RunningState rs;   // each card of a split model keeps a spare of its own part
+    const bool split = session().running_state(0, false, rs).ok() && !rs.peer_regions.empty();
+    size_t later_bytes = split ? basalt::core::RunningState::sum(rs.peer_regions) : 0;
+    for (const basalt::core::RunningState::LaterCard& later : rs.further) later_bytes += basalt::core::RunningState::sum(later.regions);
+    if (std::string e; !ckd.reserve(bytes - std::min(bytes, later_bytes), e))
+        basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
+    if (split) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
         if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))

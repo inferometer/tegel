@@ -434,7 +434,7 @@ def _plan_one(model, src_name, target_name, dst_type, geo, compat, problems, use
     elif dst_type == "BF16":
         if src_type == "F32":
             method = "f32_bf16"
-        elif src_type in QUANT_TYPES:
+        elif src_type == "F16" or src_type in QUANT_TYPES:
             method = "dequant_bf16"
             if not compat:
                 problems.append(f"{src_name} is {src_type}, the engine reads BF16; use --compat-bf16")
@@ -583,7 +583,8 @@ def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=Fa
     # globals
     add_main("token_embd.weight", "token_embd.weight", "BF16")
     add_main("output_norm.weight", "output_norm.weight", "F32")
-    add_main("output.weight", "output.weight", "Q8_0")
+    # a small model's head is its token embedding
+    add_main("output.weight" if "output.weight" in main.where else "token_embd.weight", "output.weight", "Q8_0")
 
     H, FF = geo["H"], geo["FF"]
     for l in range(main_n):
@@ -820,7 +821,7 @@ def _check_args(a):
 
 def build(a, paths, out, dry):
     import convert
-    from convert_job import DryWriter, Job, die, fingerprint, source_record
+    from convert_job import SMALL_SECTIONS_BYTES, DryWriter, Job, check_room, die, fingerprint, source_record
     from model_file import Stream, TENSOR_ALIGN
     import model_sections as S
 
@@ -858,6 +859,9 @@ def build(a, paths, out, dry):
     elif no_vision:
         mmproj = None
 
+    if not dry:
+        vision = sum(len(data) if data is not None else size for _, data, _, _, size in vision_sections)
+        check_room(out, sum(ft.size for ft in plan.tensors) + vision + SMALL_SECTIONS_BYTES)
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     err = None

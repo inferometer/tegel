@@ -4,8 +4,8 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/vram_reserve.hpp"
 #include "models/inkling2/meta.hpp"
+#include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -15,6 +15,7 @@ namespace basalt::models::inkling2::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
+constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (layer, expert), the profile's order first, then the core's: its layers run several times a token.
@@ -63,7 +64,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.gpus.cards.size() > 1) s.helper = req.gpus.cards[1].device;
     s.context = context_;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
-    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kInkling2Reserve.mib)) << 20;
+    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
     stage_ = std::make_unique<Stage>();
@@ -111,21 +112,13 @@ void Model::running_state(core::RunningState& s) const {
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     std::vector<model::ConversationCells> all;
-    for (const Stage::Cells& s : stage_->full_cells()) {
-        model::ConversationCells& c = all.emplace_back();
-        c.device = stage_->device();
-        c.shape.cells = positions, c.shape.page_size = 1;
-        c.shape.heads = pack_.geo.n_head_kv, c.shape.head_dim = pack_.geo.head_dim;
-        const size_t bytes = static_cast<size_t>(positions) * stage_->cell_bytes();
-        c.parts[0] = {reinterpret_cast<uint8_t*>(s.k), bytes}, c.parts[1] = {reinterpret_cast<uint8_t*>(s.v), bytes};
-    }
+    for (const Stage::Cells& s : stage_->full_cells())
+        all.push_back(basalt::oldgpu::cells_of(stage_->device(), positions, pack_.geo.n_head_kv, pack_.geo.head_dim, {{s.k, stage_->cell_bytes()}, {s.v, stage_->cell_bytes()}}));
     return all;
 }
 
 bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
-    const core::OnDevice on(device);
-    return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stage_->stream()) == cudaSuccess &&
-           cudaStreamSynchronize(stage_->stream()) == cudaSuccess;
+    return basalt::oldgpu::copy_cells(device, stage_->stream(), to, from, bytes, to_host);
 }
 
 std::vector<model::ModelSession::CardExperts> Model::card_experts() const {

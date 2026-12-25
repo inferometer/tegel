@@ -106,6 +106,8 @@ int run_conv_cache_test() {
         check(share_ram(4 * gib, 32 * gib, state, 262144, 2 * gib).parked == 2 * gib + 9 * (state + ids) && share_ram(gib, 32 * gib, state, 262144, 2 * gib).parked == gib,
               "one conversation of a whole context fits where the RAM is there");
         check(share_ram(0, 32 * gib, state, 65536, gib).parked == 0, "none left: nothing is parked");
+        check(share_ram(0, 32 * gib, state, 65536, gib).checkpoints == 4 && share_ram(0, 32 * gib, state, 65536, gib, -1, 9).checkpoints == 9 &&
+              share_ram(48 * gib, 64 * gib, state, 65536, gib, -1, 9).checkpoints == big.checkpoints, "those the load locked count when none is left");
         const auto many = share_ram(8 * gib, 32 * gib, state, 262144, gib, 40), one = share_ram(8 * gib, 32 * gib, state, 262144, gib, 1);
         check(many.checkpoints == 40 && many.parked == gib + 41 * (state + ids), "the user's number of checkpoints fits with a whole conversation");
         check(one.checkpoints == 1 && one.every == 393216 && share_ram(8 * gib, 32 * gib, state, 262144, gib, 0).checkpoints == 0, "one: at the turn's end");

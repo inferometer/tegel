@@ -58,7 +58,7 @@ class ServiceFinish:
                 st["decoded"] = (st.get("decoded") or 0) + int(run_last.get("generated") or 0)
                 st["passes"] = (st.get("passes") or 0) + 1
 
-    def _settle_request(self, st, par, path, *, ids, n, finish, cancel, before, reused0, prompt_ms0,
+    def _settle_request(self, st, par, path, *, ids, n, finish, cancel, before, reused0, read0,
                         arrived, admitted, kv_refused, cut_thinking, raw_ids):
         """Settle status and history under the fifo, before the next request sets its own; the request's timings (None
         when no DONE line arrived). `cut_thinking`: the cap ended the reply inside the thinking; `raw_ids`: the
@@ -73,7 +73,7 @@ class ServiceFinish:
                     last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
                 timings = self._finish_request(
                     st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
-                    reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                    reused0=reused0, read0=read0, arrived=arrived,
                     admitted=admitted, kv_refused=kv_refused,
                 )
                 if cut_thinking:
@@ -95,15 +95,14 @@ class ServiceFinish:
                     self.status.pop("tool", None)
         return timings
 
-    def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
+    def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, read0,
                         arrived: float, admitted: float | None = None, kv_refused: str | None = None):
         """Settle a finished request before the next one sets its status. Call with status_lock held. `admitted`: when
         the engine began reading its prompt (None: it never did); `kv_refused`: "admit" or "grow" when the KV pool had
         no room for it. An "admit" refusal never read its prompt, so it has no queue time."""
         if reused0 is not None and last.get("reused") is not None:
-            last["reused"] = reused0
-            if prompt_ms0 is not None:
-                last["prompt_ms"] = prompt_ms0
+            # a reply of several passes: the last one read only what the server put in between, not the prompt
+            last.update(read0, reused=reused0)
         started = st.get("started", time.time())
         hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
         # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
