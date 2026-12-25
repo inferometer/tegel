@@ -132,8 +132,8 @@ uv tool run --from huggingface-hub hf download unsloth/Qwen4-35B-A3B-GGUF --incl
 
 The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
 
-The example leaves out the model's draft layer, so on one card it drafts only where the reply repeats text of the conversation, and on
-two cards not at all. On old cards that layer is a [pack of its own](docs/models/qwen4-35b-a3b.md#drafting).
+The example leaves out the model's draft layer, so it drafts only where the reply repeats text of the conversation. On old
+cards that layer is a [pack of its own](docs/models/qwen4-35b-a3b.md#drafting).
 
 The page of each other model in the first table has its own download and convert commands.
 
