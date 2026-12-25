@@ -18,6 +18,7 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/ops.hpp"
 #include "basalt/backend/plan.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "backend/fake_backend.hpp"
 #if defined(BASALT_TEGEL_OLDGPU)
 #include "backend/arch/ampere/ext_ampere.hpp"
@@ -565,13 +566,6 @@ void test_planner_refusals() {
               "dense weights exceeding VRAM refused");
     }
     {
-        PlanOptions o = text_options();
-        o.host_ram_bytes = 4 * kGiB;
-        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
-        check(!p.supported && contains(p.reason, "host RAM requirement") && contains(p.reason, "exceeds"),
-              "host RAM overrun refused");
-    }
-    {
         PackSurvey no_ple_table = pack;
         no_ple_table.has_ple_table = false;
         no_ple_table.ple_table_bytes = 0;
@@ -614,7 +608,6 @@ void test_planner_success_and_memory_math() {
               "VRAM/host expert slot split");
         check(p.expert_bytes_host == (10240 - expected_slots) * 1703936ull, "host expert spill bytes");
         check(p.ple_table_bytes_host == 21760487424ull, "PLE table host bytes");
-        check(p.host_bytes_required == p.expert_bytes_host, "host requirement is expert spill only (PLE lazy mapped)");
         check(contains(p.cards[0].label, "sm_86") && contains(p.cards[0].label, "cuda-ampere"),
               "card label names sm86/ampere");
     }
@@ -651,16 +644,54 @@ void test_planner_success_and_memory_math() {
         check(kv8.supported, "int8 KV accepted");
     }
 
-    // Standard host RAM (60 GiB 3070 box) fits; 45 GiB 1080 box fits the host-tier requirement too.
-    {
+}
+
+/// What each PC does with the model: `available` RAM and `free` VRAM as a desktop leaves them.
+void test_small_machines() {
+    const PackSurvey pack = local_a3b_pack();
+    FakeDevice f;
+    check(f.init(8, 6, true), "fake card of a small machine");
+    if (!f.dev) return;
+    const Ops* ext = extension_for<Ops>(*f.dev, "qwen4exp", kVersion);
+    const auto machine = [&](const char* name, uint64_t available, uint64_t free, int64_t context) {
+        platform::HostMemory m;
+        m.available = m.pinnable = m.host_available = m.host_pinnable = available;
+        m.cgroup_limit = m.cgroup_available = m.cgroup_free = ~0ull;
         PlanOptions o = text_options();
-        o.host_ram_bytes = 45 * kGiB;
-        const OldGpuPlan p45 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
-        check(p45.supported && p45.host_ram_fits && contains(p45.reason, "fits"), "45 GiB host RAM fits host tier");
-        o.host_ram_bytes = 8 * kGiB;
-        const OldGpuPlan p32 = plan_oldgpu(pack, {survey_for(*f.dev, ext, free8)}, o);
-        check(!p32.supported && !p32.host_ram_fits && contains(p32.reason, "DOES NOT FIT"), "8 GiB host RAM refused");
-    }
+        o.vram_reserve_bytes = 300 * kMiB;
+        o.context = context;
+        o.copies_state = o.ram_known = true;
+        o.host_ram_bytes = core::ram_tier_room(m, core::plan_reserve(platform::kDefaultRamReserveBytes), true);
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, ext, free)}, o);
+        std::printf("%s: context %lld: %llu experts on the card, %llu in RAM, %llu in the file\n", name, static_cast<long long>(context),
+                    static_cast<unsigned long long>(p.expert_slots_vram), static_cast<unsigned long long>(p.expert_slots_ram),
+                    static_cast<unsigned long long>(p.expert_slots_host - p.expert_slots_ram));
+        return p;
+    };
+    const OldGpuPlan small = machine("16 GB / 8 GB", 13 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
+    check(small.supported, "16 GB of RAM start");
+    check(small.expert_slots_ram > 5000 && small.expert_slots_ram < small.expert_slots_host && contains(small.reason, "read from the SSD"),
+          "RAM holds a part, and the plan says where the rest is read from");
+    const OldGpuPlan usual = machine("32 GB / 8 GB", 28 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
+    check(usual.supported && usual.expert_slots_ram == usual.expert_slots_host && !contains(usual.reason, "read from the SSD"), "32 GB hold every expert");
+    const OldGpuPlan narrow = machine("32 GB / 6 GB", 28 * kGiB, 5 * kGiB + 500 * kMiB, 32768);
+    check(narrow.supported && narrow.expert_slots_vram > 500 && narrow.expert_slots_vram < usual.expert_slots_vram, "6 GB of VRAM hold fewer");
+    const OldGpuPlan none = machine("4 GB free / 8 GB", 4 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
+    check(none.supported && none.expert_slots_ram == 0, "without room in RAM all are read from the file");
+
+    // the context
+    const RunBytes run = run_bytes(pack.geo, pack.geo.n_layers, 32768, false, true, pack.expert_blob_bytes);
+    check(run.conversation > 700 * kMiB && run.conversation < 900 * kMiB, "a conversation of 32768 tokens: 640 MiB of KV cache and what goes with it");
+    const OldGpuPlan over = machine("32 GB / 6 GB", 28 * kGiB, 5 * kGiB + 500 * kMiB, 1 << 20);
+    check(!over.supported && contains(over.reason, "a context of 1048576 tokens takes") && contains(over.reason, "is the most with --kv fp16"),
+          "a context that does not fit is refused with the longest that does");
+    const uint64_t room = 5 * kGiB + 200 * kMiB - pack.dense_load_bytes();
+    const int64_t fp16 = longest_context(pack.geo, pack.geo.n_layers, false, true, pack.expert_blob_bytes, room);
+    const int64_t int8 = longest_context(pack.geo, pack.geo.n_layers, true, true, pack.expert_blob_bytes, room);
+    check(fp16 > 32768 && int8 > fp16 && run_bytes(pack.geo, pack.geo.n_layers, fp16, false, true, pack.expert_blob_bytes).total() <= room &&
+              run_bytes(pack.geo, pack.geo.n_layers, fp16 + 1024, false, true, pack.expert_blob_bytes).total() > room,
+          "the longest context is the longest");
+    std::printf("6 GB: --max-context up to %lld with fp16, %lld with int8\n", static_cast<long long>(fp16), static_cast<long long>(int8));
 }
 
 void test_dense_pack_plan() {
@@ -706,6 +737,7 @@ int main() {
     test_experts_layout_parser();
     test_planner_refusals();
     test_planner_success_and_memory_math();
+    test_small_machines();
     test_dense_pack_plan();
     test_required_ops_without_ple_geometry();
     if (fails == 0) {

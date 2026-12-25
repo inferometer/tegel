@@ -109,13 +109,29 @@ struct PlanOptions {
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
     bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
-    uint64_t host_ram_bytes = 0;      ///< optional known host RAM (0: not checked)
+    int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
+    bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
+    uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
+    bool ram_known = false;
+    uint64_t host_ram_bytes = 0;      ///< page-locked RAM the experts may take, if known
 };
+
+/// Device bytes of a run beside the weights and the experts.
+struct RunBytes {
+    uint64_t conversation = 0;        ///< the KV cache, its index and the recurrent states: with the context
+    uint64_t buffers = 0;             ///< of a chunk
+    uint64_t total() const { return conversation + buffers; }
+};
+/// For `layers` of the model's layers on one card. `expert_bytes`: the largest expert's.
+RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes);
+/// The longest context whose run fits `room` bytes, a multiple of 1024 tokens, at most the model's; 0: none does.
+int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room);
 
 struct CardPlan {
     std::string label;                ///< "NVIDIA GeForce RTX 3070 (sm_86)"
     uint64_t vram_budget_bytes = 0;   ///< memory budget after reserve
     uint64_t dense_required_bytes = 0;///< dense load placed on this card (the main card's, or an even share of a split)
+    RunBytes run;
     uint64_t expert_slots = 0;        ///< expert blobs this card's remaining VRAM holds
     uint64_t expert_bytes_in_vram = 0;
     std::vector<std::string> refusals;
@@ -129,12 +145,11 @@ struct OldGpuPlan {
     uint64_t expert_count = 0;
     uint64_t expert_blob_bytes = 0;
     uint64_t expert_slots_vram = 0;
-    uint64_t expert_slots_host = 0;
+    uint64_t expert_slots_host = 0;   ///< off the cards
+    uint64_t expert_slots_ram = 0;    ///< of those, held in RAM; the others are read from the file
     uint64_t expert_bytes_vram = 0;
     uint64_t expert_bytes_host = 0;
     uint64_t ple_table_bytes_host = 0;
-    uint64_t host_bytes_required = 0; ///< mapped expert spill bytes (PLE table is lazy page-cache and not counted)
-    bool host_ram_fits = true;        ///< false only when PlanOptions::host_ram_bytes > 0 and exceeded
 };
 
 /// Plans/validates one Qwen4 pack against one or more target cards.  Pure host function: calls only the backend

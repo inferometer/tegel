@@ -32,6 +32,7 @@
 #include "basalt/models/qwen4exp/oldgpu_plan.hpp"
 #include "basalt/models/qwen4exp/oldgpu_runtime.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/core/ram_load.hpp"
 #include <algorithm>
 #include <memory>
 #include <set>
@@ -130,6 +131,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             survey.geo.n_ff = gm.n_ff;
             survey.geo.shared_ff = gm.shared_ff > 0 ? gm.shared_ff : gm.n_ff;
             survey.geo.n_vocab = n_vocab;
+            if (const basalt::core::Json* kv = model_file.meta().get("gguf_kv"))
+                if (const basalt::core::Json* longest = kv->get("qwen4exp.context_length")) survey.geo.context_length = longest->i64();
             survey.geo.ssm_state_size = gm.ssm_state_size;
             survey.geo.ssm_k_heads = gm.ssm_k_heads;
             survey.geo.ssm_v_heads = gm.ssm_v_heads;
@@ -283,19 +286,30 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.vision_requested = o.vision;
             popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
             // the runtime captures no graphs and allocates everything before its expert tier, so the least reserve is enough
-            const int default_reserve = basalt::models::kQwen4expSmallCardReserveMib;
+            const int default_reserve = basalt::models::old_gpu_reserve_mib(basalt::models::kQwen4expSmallCardReserveMib, basalt::platform::gpu_memory_pages());
             const uint64_t reserve_mib = static_cast<uint64_t>(
                 std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_given ? 0 : default_reserve));
             popts.vram_reserve_bytes = reserve_mib << 20;
-            bool ram_known = false;
-            const uint64_t ram_budget = basalt::platform::ram_budget(&ram_known);
-            popts.host_ram_bytes = ram_known ? ram_budget : 0;
+            popts.context = o.max_context;
+            if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
+            popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
+            basalt::platform::HostMemory hm;
+            popts.ram_known = basalt::platform::host_available_memory(hm);
+            if (popts.ram_known) popts.host_ram_bytes = basalt::core::ram_tier_room(hm, basalt::core::plan_reserve(basalt::platform::ram_reserve()), true);
             const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
             if (!plan.supported) {
                 basalt::log::error("basalt generate", "%s", plan.reason.c_str());
                 return 2;
             }
             basalt::log::info("basalt generate", "%s", plan.reason.c_str());
+            if (o.ple_io_given && o.ple_io == "ram")
+                basalt::log::warn("basalt generate", "--ple-io ram does nothing on this card: the n-gram table's rows are read from the file, and free RAM keeps those used last");
+            for (const auto& card : o.gpus.cards) {
+                int display = 0;
+                if (!o.vram_reserve_given && cudaDeviceGetAttribute(&display, cudaDevAttrKernelExecTimeout, card.device) == cudaSuccess && display != 0)
+                    basalt::log::info("basalt generate", "the desktop uses CUDA%d too and has %llu MiB to grow: --vram-reserve-mib leaves it more", card.device,
+                                      static_cast<unsigned long long>(reserve_mib));
+            }
             std::vector<oldgpu::Card> run_cards;
             for (const oldgpu::DeviceSurvey& ds : card_surveys) run_cards.push_back({ds.device, ds.extension});
             if (run_cards.empty() || std::any_of(run_cards.begin(), run_cards.end(), [](const oldgpu::Card& c) {
