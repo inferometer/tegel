@@ -91,9 +91,13 @@ bool SessionRuntime::reserve_checkpoints() {
                               "per slot can fill the pool and force later turns to reread context",
                               check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
-    if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
-    basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
-    if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
+    basalt::core::RunningState rs;   // each card of a split model keeps a spare of its own part
+    const bool split = session().running_state(0, false, rs).ok() && !rs.peer_regions.empty();
+    size_t later_bytes = split ? basalt::core::RunningState::sum(rs.peer_regions) : 0;
+    for (const basalt::core::RunningState::LaterCard& later : rs.further) later_bytes += basalt::core::RunningState::sum(later.regions);
+    if (std::string e; !ckd.reserve(bytes - std::min(bytes, later_bytes), e))
+        basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
+    if (split) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
         if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))

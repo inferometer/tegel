@@ -2,6 +2,7 @@
 // of the last stage, whose head it scores with. The candidates' walk runs on the host, with the selector's codebooks there.
 #pragma once
 
+#include "models/museglimmer/oldgpu/codebook.hpp"
 #include "models/museglimmer/oldgpu/stage.hpp"
 
 namespace basalt::models::museglimmer::oldgpu {
@@ -55,7 +56,7 @@ private:
     Matrix fc_[kTaps], select_;
     Dense dense_;
     const float *hidden_norm_ = nullptr, *norm_ = nullptr;
-    const TensorRef *pred_ = nullptr, *succ_ = nullptr;
+    Codebook pred_, succ_;
     RopeTab rope_;
     // a chunk's rows
     float *sum_ = nullptr, *tmp_ = nullptr, *k_ = nullptr, *v_ = nullptr;

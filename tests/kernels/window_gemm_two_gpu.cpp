@@ -4,6 +4,7 @@
 // the second card's own SM count are reported (they may round differently).  Exit 77 without two GPUs.
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -141,6 +142,7 @@ int main() {
         std::printf("two GPUs needed; skipped\n");
         return 77;
     }
+    if (basalt::test::card_below(0, 9, 0, "the window products") || basalt::test::card_below(1, 9, 0, "the window products")) return 77;
     int sms[2] = {};
     for (int d = 0; d < 2; ++d) cudaDeviceGetAttribute(&sms[d], cudaDevAttrMultiProcessorCount, d);
     std::printf("CUDA0 %d SMs, CUDA1 %d SMs\n", sms[0], sms[1]);

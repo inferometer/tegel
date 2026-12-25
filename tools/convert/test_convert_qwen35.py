@@ -160,8 +160,9 @@ def add_meta(g, block_count, nextn, extra=None, license="apache-2.0", name="Qwen
 
 
 def write_gguf(path, kind="q8", embedded_mtp=True, drop=(), extra_tensor=None, bad_shape=None,
-               recurrent=None, seed=7, only_mtp=False):
-    """A tiny qwen35 GGUF. `kind`: q8 (engine forms copied) or lossy (BF16/F32 linears, Q8_0 a/b and embedding)."""
+               recurrent=None, seed=7, only_mtp=False, gdn_ab=None):
+    """A tiny qwen35 GGUF. `kind`: q8 (engine forms copied) or lossy (BF16/F32 linears, Q8_0 a/b and embedding). `gdn_ab`: F16
+    for the type of ssm_alpha and ssm_beta in Unsloth's UD files."""
     rng = np.random.default_rng(seed)
     g = GGUFWriter()
     blocks = N_MAIN + (1 if embedded_mtp else 0)
@@ -185,7 +186,9 @@ def write_gguf(path, kind="q8", embedded_mtp=True, drop=(), extra_tensor=None, b
                                  ".attn_q_norm.weight", ".attn_k_norm.weight",
                                  "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight")))
         is_bf16_small = name == "token_embd.weight" or name.endswith(("ssm_alpha.weight", "ssm_beta.weight"))
-        if kind == "q8":
+        if gdn_ab == "F16" and name.endswith(("ssm_alpha.weight", "ssm_beta.weight")):
+            add(name, shape, "F16", x.astype("<f2").tobytes())
+        elif kind == "q8":
             if is_bf16_small:
                 add(name, shape, "BF16", bf16_round(x).tobytes())
             elif is_f32:
@@ -448,6 +451,23 @@ class Qwen35Test(unittest.TestCase):
         # a Q8_0 projection source still copies (same-type path)
         self.assertIn("Q4_K", Q35.PRESERVE_DENSE_TYPES)
         self.assertEqual(Q35._final_size("Q4_K", 256 * 3, "x"), 3 * 144)
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
+
+    def test_head_is_the_embedding_and_f16_ab(self):
+        # Qwen3.5-4B as Unsloth's UD files hold it: no output.weight, a and b in F16
+        gguf, raw = self.gguf("small.gguf", kind="preserve", embedded_mtp=False, drop=("output.weight",), gdn_ab="F16")
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf, preserve_dense_quants=True))
+        self.assertIn("--compat-bf16", str(cm.exception))
+        convert.convert(self.args(gguf, preserve_dense_quants=True, compat_bf16=True))
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        out = self.raw_tensors(m, meta)
+        self.assertEqual(meta["tensors"]["output.weight"]["type"], "Q8_0")
+        self.assertEqual(out["output.weight"], raw["token_embd.weight"])
+        self.assertEqual(meta["tensors"]["token_embd.weight"]["type"], "BF16")
+        for n in ("blk.0.ssm_alpha.weight", "blk.0.ssm_beta.weight"):
+            self.assertEqual(out[n], bf16_round(np.frombuffer(raw[n], "<f2").astype(np.float32)).tobytes(), n)
         self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
 
     def test_separate_mtp_gguf_and_ignored_duplicates(self):

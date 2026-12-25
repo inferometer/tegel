@@ -296,8 +296,8 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
         self.assertEqual(tens["blk.1.ffn_down.weight"]["type"], "Q4_K")
 
     # ------------------------------------------------------------------ the drafter
-    def drafter(self, path, *, patch=None, drop=(), shapes=None):
-        """A DFlash 2 GGUF of one layer for the tiny model: 2 heads, 1 KV head, two target layers."""
+    def drafter(self, path, *, patch=None, drop=(), shapes=None, types=None):
+        """A DFlash 2 GGUF of one layer for the tiny model: 2 heads, 1 KV head, two target layers. Matrices are Q4_K but for `types`."""
         rng = np.random.default_rng(11)
         kv = {"general.architecture": ("dflash", "string"), "tokenizer.ggml.tokens": (list(TOKENS), "array:string"),
               "tokenizer.ggml.mask_token_id": (261, "u32"), "dflash.target_layers": ([1, 2], "array:i32"),
@@ -326,8 +326,8 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
         for name, shape in tensors.items():
             if name in drop:
                 continue
-            ty = "Q4_K" if len(shape) == 2 else "F32"
-            data = rng.bytes(block_bytes(shape, ty) if ty == "Q4_K" else 4 * math.prod(shape))
+            ty = (types or {}).get(name, "Q4_K") if len(shape) == 2 else "F32"
+            data = rng.bytes(block_bytes(shape, ty) if len(shape) == 2 else 4 * math.prod(shape))
             g.add_raw(name, shape, ty, data)
             held[name] = (shape, ty, data)
         g.write(path)
@@ -361,6 +361,20 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
             self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=2, drafter=str(drafter)))
             self.assertFalse(verify_pack.verify(str(out), str(gguf), workers=2))
 
+    def test_drafter_with_bf16_selector_and_convolutions(self):
+        gguf, _ = self.gguf(self.t / "tiny.gguf")
+        wide = [k for k in MG.DRAFTER_TENSORS if k.startswith("selector")] + ["blk.0.attn_conv_proj.weight", "blk.0.ffn_conv_proj.weight"]
+        for ty in ("BF16", "Q8_0"):
+            drafter, held = self.drafter(self.t / f"dflash-{ty}.gguf", types=dict.fromkeys(wide, ty))
+            out = self.t / f"out-{ty}.basalt"
+            convert.convert(self.args(gguf, out, drafter=str(drafter)))
+            m = ModelFile(str(out))
+            tens, gg = json.loads(m.read("meta"))["tensors"], m.read("gguf")
+            for name, to in (("selector_predecessor.weight", "dflash.selector.pred"), ("blk.0.ffn_conv_proj.weight", "dflash.blk.0.ffn_conv.weight")):
+                t = tens[to]
+                self.assertEqual(t["type"], ty)
+                self.assertEqual(gg[t["offset"]:t["offset"] + t["bytes"]], held[name][2])
+
     def test_refuses_a_drafter_that_does_not_fit(self):
         gguf, _ = self.gguf(self.t / "tiny.gguf")
         for needle, kw in (
@@ -373,6 +387,7 @@ class MuseGlimmerGGUFTest(unittest.TestCase):
             ("mask_token_id", dict(patch={"tokenizer.ggml.mask_token_id": (None, "u32")})),
             ("blk.0.attn_k.weight", dict(drop=("blk.0.attn_k.weight",))),
             ("fc.weight", dict(shapes={"fc.weight": [H, H]})),
+            ("selector_successor.weight is F8_E4M3_RAW", dict(types={"selector_successor.weight": "F8_E4M3_RAW"})),
         ):
             drafter, _ = self.drafter(self.t / "bad-dflash.gguf", **kw)
             with self.assertRaises(SystemExit) as cm:
