@@ -34,6 +34,8 @@ size_t lay_out(M& m, F f) {
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+constexpr double kSlow = 2.5;   ///< the CPU's time for an MLP's few rows over a copy's from which the link takes them all
+
 /// `to` follows `seen` by a quarter; the first one sets it.
 void follow(double& to, double seen) { to = to == 0 ? seen : to + (seen - to) / 4; }
 
@@ -152,6 +154,9 @@ bool HostMlps::few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::str
     }
     walk_at_ = i;
     card = false;
+    // While the CPU computes one MLP the link fills both places at most, so a CPU that needs kSlow copies' time has no
+    // part in so many rows: one MLP shows it, and no walk is spent on it.
+    if (Trial& t = trial_[rows]; t.way != kLink && pace_[rows].cpu > kSlow * link_byte_) t = Trial{kLink, kLink, {}, 0, 0};
     const Way way = trial_[rows].way;
     if (way == kCpu) return true;
     if (way == kLink) return card = true, on_card(i, s, m, err);
@@ -175,7 +180,8 @@ void HostMlps::walked(int rows, double s) {
     Trial& t = trial_[rows];
     if (t.left == 0) {
         if (++t.settled < kEvery) return;
-        t = Trial{kCpu, t.best};   // the trial again, every way timed anew
+        t = Trial{kCpu, t.best};   // the trial again, every way timed anew: the CPU by one MLP where it was too slow
+        if (pace_[rows].cpu > kSlow * link_byte_) pace_[rows].cpu = 0;
         return;
     }
     if (t.left < kWalks) t.least[t.way] = t.least[t.way] == 0 ? s : std::min(t.least[t.way], s);
