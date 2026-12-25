@@ -40,8 +40,8 @@ free RAM, started without the expert profile that an installed Tegel loads by it
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
 
 Not in the table: on rented cards, before this version, the same Qwen4 pack with the same context ran on a Tesla P100, which read
-2,047 tokens at 191 to 219 tok/s and wrote at 57, and on a GTX 1660 SUPER (6 GB), at 162 and about 38. Faster prompt code for the P100
-is done and comes with a later version.
+2,047 tokens at 191 to 219 tok/s and wrote at 57, and on a GTX 1660 SUPER (6 GB), at 162 and about 38
+(6ee00e193). Faster prompt code for the P100 is done and comes with a later version.
 
 ### From a clone to a chat
 
@@ -50,7 +50,7 @@ You need:
 - Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below. Windows is not supported for these cards, and WSL2 has not been
   tried with them.
 - 32 GB of RAM for the pack of this example. With 24 GB (21.5 GiB free) it wrote about 12 % slower, and with 16 GB (14 GiB free) the
-  start was refused, both with an 8 GB card imitated on a larger one.
+  start was refused, both with an 8 GB card imitated on a larger one (6ee00e193).
 - 70 GB of free disk: 32 GB of downloads and the pack made from them.
 - Ninja, Git, and CMake 3.30 or newer. Ubuntu 24.04 has CMake 3.28, which stops at the presets with `Unrecognized "version" field`.
   With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, `uv tool install cmake` gets a current one.
