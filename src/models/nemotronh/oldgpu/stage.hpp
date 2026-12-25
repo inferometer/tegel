@@ -24,6 +24,8 @@ using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExper
 class Stage {
 public:
     static constexpr int kFewRows = 64;    ///< a prompt of at most this many has the bits of single rows
+    /// Decoded rows, or those of a prompt of up to kFewRows tokens or of more, whichever part of it they are.
+    enum class Rows { decoded, prompt, long_prompt };
     struct Setup {
         const Pack* pack = nullptr;
         const uint8_t* file = nullptr;     ///< the pack in host memory
@@ -49,7 +51,7 @@ public:
     /// Waits for the queued work.
     bool drain(std::string& err);
     /// The layers over `rows` rows from position pos0, moving the state past them.
-    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
+    bool forward(int rows, int64_t pos0, Rows how, std::string& err);
     /// The logits of row `row` of the last forward (the last stage).
     bool logits(int row, float* host, std::string& err);
 
@@ -58,6 +60,9 @@ public:
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    int attention_layers() const { return n_attn_; }
+    /// The first cell of the stage's `i`-th attention layer; a position takes kv_row_values() FP16 values.
+    uint16_t* cells(int i) const { return kv_ + static_cast<size_t>(i) * static_cast<size_t>(s_.context) * kv_row_values(g_.n_head_kv); }
     const RoutedExperts& experts() const { return experts_; }
 
 private:
@@ -90,7 +95,7 @@ private:
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
-    bool moe(const Layer& l, int rows, bool prompt, bool cores, std::string& err);
+    bool moe(const Layer& l, int rows, Rows how, std::string& err);
 
     Setup s_;
     Geometry g_;

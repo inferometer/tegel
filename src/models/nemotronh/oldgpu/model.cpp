@@ -3,6 +3,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/nemotronh/meta.hpp"
@@ -103,12 +104,13 @@ bool Model::reset() {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, prompt, err_)) return false;
+    const Stage::Rows how = prompt ? how_ : Stage::Rows::decoded;
+    if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, how, err_)) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !first_->give_rows(across, n, err_)) return false;
-        if (prompt) second_->queue(n, pos_);
-        else if (!second_->settle(err_) || !second_->stage.take_rows(across, n, err_) || !second_->stage.forward(n, pos_, false, err_)) return false;
+        if (prompt) second_->queue(n, pos_, how);
+        else if (!second_->settle(err_) || !second_->stage.take_rows(across, n, err_) || !second_->stage.forward(n, pos_, how, err_)) return false;
     }
     pos_ += n;
     last_rows_ = n;
@@ -147,6 +149,28 @@ std::vector<model::ModelSession::CardKv> Model::card_kv() const {
     std::vector<model::ModelSession::CardKv> v;
     for (const Stage* s : stages_) v.push_back({s->device(), s->kv_bytes()});
     return v;
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    for (const Stage* s : stages_)
+        for (int i = 0; i < s->attention_layers(); ++i) {
+            model::ConversationCells& c = all.emplace_back();
+            c.device = s->device();
+            // a position's keys and values lie together
+            c.shape.cells = positions, c.shape.page_size = 1, c.shape.heads = pack_.geo.n_head_kv, c.shape.head_dim = 2 * kAttnDim;
+            c.parts[0] = {reinterpret_cast<uint8_t*>(s->cells(i)), static_cast<size_t>(positions) * kv_row_values(pack_.geo.n_head_kv) * 2};
+        }
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    const core::OnDevice on(device);
+    for (const Stage* s : stages_)
+        if (s->device() == device)
+            return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, s->stream()) == cudaSuccess &&
+                   cudaStreamSynchronize(s->stream()) == cudaSuccess;
+    return false;
 }
 
 model::WeightPlaces Model::weight_places() const {
