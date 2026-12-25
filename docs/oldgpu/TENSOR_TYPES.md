@@ -68,11 +68,7 @@ Packs for newer cards hold some matrices in forms of their own. They become bloc
 | FP8 rows with a BF16 scale each (`hc_fp8` of Qwen4) | BF16 | each weight is rounded to BF16 |
 
 The kernels and the conversions are tested. The public NVFP4 packs of Qwen3.8-27B, Qwen4 and Muse Glimmer have
-<<<<<<< HEAD
-been tried with short texts; no other such pack has been run yet. What the roundings change was measured with Qwen4, over 250 positions
-=======
 been tried with short texts; no other pack with these forms has been run yet. What the roundings change was measured with Qwen4, over 250 positions
->>>>>>> oldgpu/types-docs9
 of a 1,000-token text, against a run with each int8 and FP8 row's exact values: mean KL 0.009, median 0.002, at most 0.40, and the same
 likeliest token at 243. UD-IQ4_XS, another quantization of the model, is 0.13 away from that run.
 
@@ -141,11 +137,7 @@ decoder.
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
 | NVFP4 | fast | fast | refused | yes, short texts |
-<<<<<<< HEAD
-| MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | not run |
-=======
 | MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | yes, 1,000 tokens |
->>>>>>> oldgpu/types-docs9
 
 - "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
   type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
