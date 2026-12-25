@@ -10,7 +10,8 @@ tools/convert/convert.py.
   gguf                all other tensors in Basalt's inkling2 names:
                         attention projections -> Q8_0 (passthrough if Q8_0, else ggml reference rounding of the
                                                  BF16/F16 values or of the dequantized K-quant/IQ4_XS values)
-                        token_embd, output    -> BF16 (dequantized if quantized; trimmed to vocab_size_unpadded)
+                        token_embd, output    -> BF16 (dequantized if quantized; trimmed to vocab_size_unpadded);
+                                                 Q8_0 stays so without --compat-bf16, for the old-GPU backend only
                         loop_*_ctrl_*         -> BF16 (rounded from F32/F16 if needed)
                         norms, convs, clips, router, bias, queries -> F32
   vision/mmproj       copied from --mmproj or --sections-from if supplied
@@ -280,8 +281,7 @@ def _target_form(dst_name: str, src_type: str, compat_bf16: bool = False) -> str
     """Target tensor format inside the pack's `gguf` section."""
     if dst_name in ("token_embd.weight", "output.weight"):
         if src_type == "Q8_0" and not compat_bf16:
-            raise S.ConvertError(f"{dst_name} is Q8_0; inkling2 requires BF16/F16/F32 embeddings/head "
-                                 f"(pass --compat-bf16 to dequantize a Q8_0 head and embedding to BF16)")
+            return "Q8_0"
         if src_type not in FLOAT_TYPES and src_type not in DEQUANT_TYPES:
             raise S.ConvertError(f"{dst_name} is {src_type}; inkling2 GGUF conversion supports BF16/F16/F32 or "
                                  f"{'/'.join(sorted(DEQUANT_TYPES))} embeddings/head (rounded to BF16)")
@@ -516,7 +516,8 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                     # Trim padded vocab rows (GGUF shape is [cols, rows])
                     cols = shape[0]
                     keep_bytes = unpadded_vocab * _row_bytes(ti.type_name, cols)
-                    data = _read_bf16_bytes(pstr, foff, keep_bytes, ti.type_name)
+                    data = (bytes(H.pread(pstr, foff, keep_bytes)) if form == "Q8_0" else
+                            _read_bf16_bytes(pstr, foff, keep_bytes, ti.type_name))
                     shape[1] = unpadded_vocab
                 elif form == "Q8_0":
                     if ti.type_name == "Q8_0":

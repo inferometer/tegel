@@ -342,17 +342,23 @@ class Inkling2GgufTest(unittest.TestCase):
             MIXED_EXPERTS[:] = saved
 
     @needs_regex
-    def test_q8_0_head_needs_compat_bf16(self):
-        """unsloth's UD GGUFs store the head and embedding as Q8_0: refused by default, dequantized with the flag."""
+    def test_q8_0_head(self):
+        """unsloth's UD GGUFs store the head and embedding as Q8_0: kept as stored, or dequantized with --compat-bf16."""
         with tempfile.TemporaryDirectory() as d:
             td = pathlib.Path(d)
             src, out = td / "tiny-head-q8.gguf", td / "tiny-head-q8.basalt"
             _write_synthetic_inkling2_gguf(src, "BF16", head="Q8_0")
             r = self._run_convert(src, out)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("--compat-bf16", r.stderr + r.stdout)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            m = ModelFile(out)
+            meta, g = json.loads(m.read("meta")), GGUFFile(src)
+            for name in ("token_embd.weight", "output.weight"):
+                t, st = meta["tensors"][name], next(t for t in g.tensors if t.name == name)
+                self.assertEqual((t["type"], t["shape"]), ("Q8_0", [64, 12]))   # trimmed to vocab_size_unpadded
+                self.assertEqual(m.read("gguf")[t["offset"]:t["offset"] + t["bytes"]],
+                                 src.read_bytes()[g.data_start + st.offset:][:t["bytes"]])
 
-            r = self._run_convert(src, out, "--compat-bf16")
+            r = self._run_convert(src, out, "--compat-bf16", "--force")
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             m = ModelFile(out)
             meta = json.loads(m.read("meta"))
