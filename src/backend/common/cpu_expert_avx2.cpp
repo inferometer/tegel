@@ -68,7 +68,6 @@ constexpr NibbleFloats kIq4Nl({-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 
 
 // The low-bit decoders look their weights up.  Where indices are split over a block, the block first turns them all into the
 // byte offsets of table rows, 16 bits each, with vector operations, and a group takes them out two at a time.
-inline __m256i load32(const uint8_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); }
 inline void store32(uint16_t* p, __m256i v) { _mm256_store_si256(reinterpret_cast<__m256i*>(p), v); }
 
 /// N of them, taken out of N / 2 loads.
@@ -344,7 +343,8 @@ bool cpu_expert_rows_avx2(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, 
         case QuantFormat::IQ2_S: return rows_impl<IQ2_SDec>(tables(), job);
         case QuantFormat::IQ3_XXS: return rows_impl<IQ3_XXSDec>(tables(), job);
         case QuantFormat::IQ3_S: return rows_impl<IQ3_SDec>(tables(), job);
-        default: return cpu_expert_rows_classic(fmt, job) || cpu_expert_rows_kq(fmt, job);
+        default: return cpu_expert_rows_classic(fmt, job) || cpu_expert_rows_kq(fmt, job) ||
+                        cpu_expert_rows_fp(fmt, job) || cpu_expert_rows_iq1(fmt, job);
     }
 }
 

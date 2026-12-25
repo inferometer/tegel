@@ -3,7 +3,9 @@
 #include "swapped_form.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 using basalt::core::ExpertCard;
@@ -31,7 +33,9 @@ int main() {
     check(c.open({device, s, kBlob, kParts}, err), "open");
     std::vector<ExpertCard::Resident> from;
     for (int e = 0; e < 40; ++e) from.push_back({loose.data() + (size_t) (39 - e) * kBlob, {kBlob, 0}});
+    cudaLaunchHostFunc(s, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr);   // fill() may leave nothing behind it
     check(c.fill(from, 1, kExperts, err) && c.places() == 40, "fill");
+    cudaStreamSynchronize(s);
     std::vector<uint8_t> back(kBlob);
     const auto same = [&](const uint8_t* dev, int e) {
         return cudaMemcpy(back.data(), dev, kBlob, cudaMemcpyDeviceToHost) == cudaSuccess && std::equal(back.begin(), back.end(), loose.begin() + (std::ptrdiff_t) ((size_t) e * kBlob));

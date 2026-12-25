@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -279,6 +280,7 @@ struct RunCtx {
     int64_t gu_row_bytes = 0;
     int64_t up_matrix_bytes = 0;
     int64_t down_row_bytes = 0;
+    int64_t down_matrix_bytes = 0;
     int64_t gu_stride = 0;
     int64_t gate_stride = 0;
     int64_t up_stride = 0;
@@ -324,6 +326,11 @@ inline bool slot_selected(const CpuExpertArgs& args, int global_row, int k, int 
     if (count > 0 && (id < start || id >= start + count)) return false;
     weight = args.weights != nullptr ? args.weights[at] : 1.0f;
     return weight != 0.0f;
+}
+
+inline const uint8_t* down_matrix(const RunCtx& ctx, int64_t e) {
+    return ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + (ctx.gated ? 2 : 1) * ctx.up_matrix_bytes
+                                      : ctx.down_blob + e * ctx.down_stride;
 }
 
 void run_up_task(const RunCtx& ctx, const RowTask& task) {
@@ -406,6 +413,12 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     out_ptrs.data(), len);
     }
+    float scale[3] = {1.0f, 1.0f, 1.0f};   // of gate, up and down
+    if (ctx.plan->scale_tail) {
+        std::memcpy(scale, down_matrix(ctx, e) + ctx.down_matrix_bytes, sizeof scale);
+        for (int j = 0; j < count * len; ++j) gate_buf[static_cast<size_t>(j)] *= scale[0];
+        for (int j = 0; j < count * len; ++j) up_buf[static_cast<size_t>(j)] *= scale[1];
+    }
     for (int t = 0; t < count; ++t) {
         const int slot = slots[t];
         float* dst = ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) +
@@ -422,6 +435,8 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         } else {
             for (int j = 0; j < len; ++j) dst[j] = cpu_detail::activation_gated(ctx.activation, g[j], u[j]);
         }
+        if (ctx.plan->scale_tail)
+            for (int j = 0; j < len; ++j) dst[j] *= scale[2];
     }
 }
 
@@ -445,8 +460,7 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
         out_ptrs[static_cast<size_t>(t)] =
             ctx.delta + static_cast<size_t>(slot) * static_cast<size_t>(n_embd) + static_cast<size_t>(task.r0);
     }
-    const uint8_t* down = ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + (ctx.gated ? 2 : 1) * ctx.up_matrix_bytes
-                                                     : ctx.down_blob + e * ctx.down_stride;
+    const uint8_t* down = down_matrix(ctx, e);
     if (ctx.plan->down_by_column) {
         expert_rows_by_column(down, n_embd, n_ff, act_ptrs.data(), count, out_ptrs.data(), task.r0, len);
         return;
@@ -515,6 +529,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         return refuse("soft caps need a gated SwiGLU and both caps");
     if (plan->down_by_column && (plan->down_fmt != QuantFormat::MXFP4 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
         return refuse("down weights by column need MXFP4 and multiples of 32");
+    if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");
     const int64_t gu_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gu_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
@@ -530,6 +545,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     const int64_t gate_stride = plan->gate_expert_stride > 0 ? plan->gate_expert_stride : up_matrix_bytes;
     const int64_t up_stride = plan->up_expert_stride > 0 ? plan->up_expert_stride : up_matrix_bytes;
     const int64_t down_stride = plan->down_expert_stride > 0 ? plan->down_expert_stride : down_expert_bytes;
+    if (plan->scale_tail && plan->blobs == nullptr && down_stride < down_expert_bytes + 16)
+        return fail("the experts' stride leaves no place for their scales");
 
     int n_threads = args.n_threads > 0 ? args.n_threads : default_threads();
     if (n_threads < 1) n_threads = 1;
@@ -576,6 +593,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     ctx.gu_row_bytes = gu_row_bytes;
     ctx.up_matrix_bytes = up_matrix_bytes;
     ctx.down_row_bytes = down_row_bytes;
+    ctx.down_matrix_bytes = down_expert_bytes;
     ctx.gu_stride = gu_stride;
     ctx.gate_stride = gate_stride;
     ctx.up_stride = up_stride;

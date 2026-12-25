@@ -70,7 +70,7 @@ bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64
     if (n == 0) return true;
     std::vector<int64_t> places;
     for (const Resident& e : from) places.push_back(static_cast<int64_t>(e.size.bytes + e.size.zeros));
-    if (!cache_.open_sized(places, n_layers, n_expert, err, s_.stream)) return false;   // zeroed
+    if (!cache_.open_sized(places, n_layers, n_expert, err, copy_)) return false;   // zeroed before what follows on that stream
     for (int64_t at = 0; at < n; at += kPartExperts) {
         HostPart& h = host_[next_host_++ % kHostParts];
         const int64_t m = std::min<int64_t>(kPartExperts, n - at);

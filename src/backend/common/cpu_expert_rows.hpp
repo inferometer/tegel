@@ -33,6 +33,8 @@ struct RowJob {
 /// blocks.
 bool cpu_expert_rows_classic(QuantFormat fmt, const RowJob& job);
 bool cpu_expert_rows_kq(QuantFormat fmt, const RowJob& job);
+bool cpu_expert_rows_fp(QuantFormat fmt, const RowJob& job);
+bool cpu_expert_rows_iq1(QuantFormat fmt, const RowJob& job);
 
 namespace {
 
@@ -86,19 +88,26 @@ struct NibbleFloats {
     }
 };
 
-/// The floats of 32 nibble codes, one per byte in the order the unpacks below undo: four elements at a time,
+/// 16 table bytes in both lanes.
+inline __m256i byte_table(const uint8_t* p) {
+    return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(p)));
+}
+
+/// Floats from their upper two bytes, one element per byte in the order the unpacks undo: four elements at a time,
 /// 0 8 16 24 in the low lane and 4 12 20 28 in the high one.
-inline void nibble_floats(__m256i codes, const NibbleFloats& t, Group& g) {
-    const auto table = [](const uint8_t* p) {
-        return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(p)));
-    };
-    const __m256i b2 = _mm256_shuffle_epi8(table(t.b2), codes), b3 = _mm256_shuffle_epi8(table(t.b3), codes);
+inline void upper_bytes_floats(__m256i b2, __m256i b3, Group& g) {
     const __m256i lo = _mm256_unpacklo_epi8(b2, b3), hi = _mm256_unpackhi_epi8(b2, b3), zero = _mm256_setzero_si256();
     g.v[0] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, lo));
     g.v[1] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, lo));
     g.v[2] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, hi));
     g.v[3] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, hi));
 }
+
+/// The floats of 32 nibble codes in that order; b2 and b3 are the halves of a NibbleFloats table.
+inline void unpack_floats(__m256i codes, const uint8_t* b2, const uint8_t* b3, Group& g) {
+    upper_bytes_floats(_mm256_shuffle_epi8(byte_table(b2), codes), _mm256_shuffle_epi8(byte_table(b3), codes), g);
+}
+inline void nibble_floats(__m256i codes, const NibbleFloats& t, Group& g) { unpack_floats(codes, t.b2, t.b3, g); }
 
 /// The codes of 16 bytes that hold elements 0..15 in their low nibbles and 16..31 in their high ones.
 inline __m256i nibble_codes(const uint8_t* q) {
@@ -108,23 +117,29 @@ inline __m256i nibble_codes(const uint8_t* q) {
     return _mm256_and_si256(_mm256_blend_epi32(b, _mm256_srli_epi16(b, 4), 0xCC), _mm256_set1_epi8(0x0F));
 }
 
+/// The floats of 32 byte codes less an integer, in nibble_floats' order.  A code in the low bits of the float 2^23 adds
+/// itself to it; `offset` is 2^23 plus the integer.
+inline void byte_floats(__m256i codes, __m256 offset, Group& g) {
+    const __m256i zero = _mm256_setzero_si256(), top = _mm256_set1_epi16(0x4B00);
+    const __m256i lo = _mm256_unpacklo_epi8(codes, zero), hi = _mm256_unpackhi_epi8(codes, zero);
+    g.v[0] = _mm256_sub_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(lo, top)), offset);
+    g.v[1] = _mm256_sub_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(lo, top)), offset);
+    g.v[2] = _mm256_sub_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(hi, top)), offset);
+    g.v[3] = _mm256_sub_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(hi, top)), offset);
+}
+inline __m256 code_offset(int bias) { return _mm256_set1_ps(8388608.0f + static_cast<float>(bias)); }
+
+inline __m256i load32(const uint8_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); }
+
+/// 32 bytes in element order, put in the order byte_floats and nibble_floats read.
+inline __m256i spread_bytes(const uint8_t* q) {
+    return _mm256_permutevar8x32_epi32(load32(q), _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+}
+
 /// The low nibbles of 16 bytes, then the high ones: 32 codes in element order.
 inline __m256i split_nibbles(const uint8_t* q) {
     const __m128i b = load16(q), low = _mm_set1_epi8(0x0F);
     return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b, low)), _mm_and_si128(_mm_srli_epi16(b, 4), low), 1);
-}
-
-/// The floats of 32 nibble codes in kUnpacked's order; b2 and b3 are the halves of a NibbleFloats table.
-inline void unpack_floats(__m256i codes, const uint8_t* b2, const uint8_t* b3, Group& g) {
-    const auto look_up = [&](const uint8_t* p) {
-        return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(p))), codes);
-    };
-    const __m256i third = look_up(b2), fourth = look_up(b3), zero = _mm256_setzero_si256();
-    const __m256i lo = _mm256_unpacklo_epi8(third, fourth), hi = _mm256_unpackhi_epi8(third, fourth);
-    g.v[0] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, lo));
-    g.v[1] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, lo));
-    g.v[2] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, hi));
-    g.v[3] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, hi));
 }
 
 inline void scale_group(__m256 scale, Group& g) {
@@ -132,6 +147,14 @@ inline void scale_group(__m256 scale, Group& g) {
     g.v[1] = _mm256_mul_ps(scale, g.v[1]);
     g.v[2] = _mm256_mul_ps(scale, g.v[2]);
     g.v[3] = _mm256_mul_ps(scale, g.v[3]);
+}
+
+/// The same with a scale for each half of the group.
+inline void scale_halves(__m256 first, __m256 second, Group& g) {
+    g.v[0] = _mm256_mul_ps(first, g.v[0]);
+    g.v[1] = _mm256_mul_ps(first, g.v[1]);
+    g.v[2] = _mm256_mul_ps(second, g.v[2]);
+    g.v[3] = _mm256_mul_ps(second, g.v[3]);
 }
 
 inline uint32_t u32(const uint8_t* p) {
@@ -168,8 +191,9 @@ constexpr HalfSteps half_steps(float unit) {
 /// A block's fp16 scale in every lane.
 struct BlockScale {
     __m256 d;
+    explicit BlockScale(uint16_t half) : d(_mm256_set1_ps(half_to_f32(half))) {}
     template <typename Tab>
-    BlockScale(const Tab&, const uint8_t* blk) : d(_mm256_set1_ps(half_to_f32(u16(blk)))) {}
+    BlockScale(const Tab&, const uint8_t* blk) : BlockScale(u16(blk)) {}
     __m256 step(const HalfSteps& steps, uint32_t k) const { return _mm256_mul_ps(_mm256_broadcast_ss(&steps.v[k]), d); }
 };
 

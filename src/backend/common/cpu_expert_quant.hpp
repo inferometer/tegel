@@ -5,8 +5,8 @@
 // The decoder formulas follow the canonical scalar oracle include/basalt/artifact/dequant.hpp (MIT, Basalt) and the
 // ggml reference dequantizers in src/kernels/cpu/ggml/ggml_quants.c (MIT, llama.cpp commit 3cf03257f2, Copyright
 // (c) 2023-2026 The ggml authors). They mirror the per-arch quant_math.hpp format support exactly so behavior does
-// not change with the backend family; the SIMD kernels in cpu_expert_avx2.cpp address the quant types named in
-// the task (Q4_0, Q8_0, Q4_K, IQ4_XS) and every other supported format stays on this scalar path.
+// not change with the backend family.  The AVX2 rows (cpu_expert_avx2.cpp, cpu_expert_rows_*.cpp) give the same bits; the
+// formats without one, and rows that are not whole blocks, stay on this scalar path.
 #pragma once
 
 #include "basalt/backend/types.hpp"
@@ -141,6 +141,8 @@ inline bool format_geometry(QuantFormat fmt, int& elems, int& bytes) {
         case QuantFormat::Q8_K: elems = 256; bytes = 292; return true;
         case QuantFormat::IQ4_NL: elems = 32; bytes = 18; return true;
         case QuantFormat::IQ4_XS: elems = 256; bytes = 136; return true;
+        case QuantFormat::IQ1_S: elems = 256; bytes = 50; return true;
+        case QuantFormat::IQ1_M: elems = 256; bytes = 56; return true;
         case QuantFormat::IQ2_XXS: elems = 256; bytes = 66; return true;
         case QuantFormat::IQ2_XS: elems = 256; bytes = 74; return true;
         case QuantFormat::IQ2_S: elems = 256; bytes = 82; return true;
@@ -392,6 +394,8 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
             const uint8_t code = (within < 16) ? (b & 0x0F) : (b >> 4);
             return d * static_cast<float>(ls - 32) * iq4nl_value(code);
         }
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
         case QuantFormat::IQ2_XXS:
         case QuantFormat::IQ2_XS:
         case QuantFormat::IQ2_S:

@@ -345,6 +345,64 @@ __global__ void gemm_wide_kernel(const uint8_t* w, int64_t row_bytes, int cols, 
         }
 }
 
+/// BF16 weights again, for cards whose cached reads are slow against their arithmetic: a block reads kTileRows weight rows
+/// and kTileTokens tokens once into shared memory, kTileCols elements at a time and one step ahead, and a warp takes 8 of
+/// the rows by 16 of the tokens.  Elements k and k + 32, a lane's next two, lie side by side.
+constexpr int kTileRows = 32, kTileTokens = 32, kTileCols = 64;
+
+__device__ __forceinline__ void put_pairs(float4* at, const float4& a, const float4& b) {
+    at[0] = make_float4(a.x, b.x, a.y, b.y);
+    at[1] = make_float4(a.z, b.z, a.w, b.w);
+}
+__device__ __forceinline__ float4 bf16x4(const uint2& u) {
+    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16),
+                       __uint_as_float(u.y & 0xffff0000u));
+}
+
+__global__ void __launch_bounds__(kThreads, 1)
+    gemm_tile_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64_t out_rows, const float* x, float* out) {
+    constexpr int M = 8, J = 16;
+    __shared__ float4 xs[kTileTokens][kTileCols / 4], ws[kTileRows][kTileCols / 4];
+    const int line = threadIdx.x >> 3, q = threadIdx.x & 7, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int m0 = (warp >> 1) * M, j0 = (warp & 1) * J;
+    const int64_t o = static_cast<int64_t>(blockIdx.x) * kTileRows, t = static_cast<int64_t>(blockIdx.y) * kTileTokens;
+    const float4* xg = reinterpret_cast<const float4*>(x + (t + line) * cols) + q;
+    const uint2* wg = reinterpret_cast<const uint2*>(w + (o + line) * row_bytes) + q;
+    float acc[M][J];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int j = 0; j < J; ++j) acc[m][j] = 0.0f;
+    float4 xa = xg[0], xb = xg[8];
+    uint2 wa = wg[0], wb = wg[8];
+    for (int left = cols; left > 0; left -= kTileCols) {
+        put_pairs(xs[line] + 2 * q, xa, xb);
+        put_pairs(ws[line] + 2 * q, bf16x4(wa), bf16x4(wb));
+        __syncthreads();
+        if (left > kTileCols) {
+            xg += kTileCols / 4, wg += kTileCols / 4;
+            xa = xg[0], xb = xg[8], wa = wg[0], wb = wg[8];
+        }
+        float2 v[M], xk[J];
+#pragma unroll
+        for (int m = 0; m < M; ++m) v[m] = reinterpret_cast<const float2*>(ws[m0 + m])[lane];
+#pragma unroll
+        for (int j = 0; j < J; ++j) xk[j] = reinterpret_cast<const float2*>(xs[j0 + j])[lane];
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int j = 0; j < J; ++j) acc[m][j] = fmaf(v[m].y, xk[j].y, fmaf(v[m].x, xk[j].x, acc[m][j]));
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const float a = lane_sum(acc[m][j]);
+            if (lane == 0) out[(t + j0 + j) * out_rows + o + m0 + m] = a;
+        }
+}
+
 /// J neighbouring items share a blob.
 template <QuantFormat F, int J>
 __global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64_t row_bytes, int cols, int64_t out_rows,
@@ -363,6 +421,13 @@ __global__ void gemm_items_kernel(const ExpertItem* items, int64_t offset, int64
     warp_dot<F, false, J, M>(items[i].blob + offset, row_bytes, cols, o, out_rows, xt, ot);
 }
 
+/// Before sm_70 gemm_tile_kernel takes a third of gemm_wide_kernel's time; on newer cards it is not timed yet.
+bool tiles_are_faster() {
+    int device = 0, major = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major < 7;
+}
+
 template <int J>
 unsigned row_blocks(int64_t out_rows) {
     constexpr int64_t n = kWarps * kRowsPerWarp<J>;
@@ -374,6 +439,15 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
     constexpr int64_t kMaxY = 65535;
     const int cols = static_cast<int>(w.cols);
     int64_t t = 0;
+    if constexpr (F == QuantFormat::BF16) {
+        const int64_t groups = std::min(rows / kTileTokens, kMaxY);
+        if (groups > 0 && w.rows % kTileRows == 0 && cols % kTileCols == 0 && tiles_are_faster() &&
+            (reinterpret_cast<uintptr_t>(x) | (reinterpret_cast<uintptr_t>(w.data) | static_cast<uintptr_t>(w.row_bytes)) << 1) % 16 == 0) {
+            gemm_tile_kernel<<<dim3(static_cast<unsigned>(w.rows / kTileRows), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
+                w.data, w.row_bytes, cols, w.rows, x, out);
+            t = groups * kTileTokens;
+        }
+    }
     if constexpr (Lane<F>::kSpan == 32) {
         while (rows - t >= kWideTokens) {
             const int64_t groups = std::min((rows - t) / kWideTokens, kMaxY);
