@@ -49,3 +49,27 @@ Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 toke
 
 On the 2070 SUPER the RAM pays after about 400 generated tokens for a file of this size, so there it is worth the flag for long
 answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way (commit 40819e557).
+
+## A short turn on a long chat
+
+A turn of 65 to about 2,500 new tokens is read as one chunk, and most of its time used to be the link: every routed expert that
+is not on the card was uploaded whole (1.7 MB with Qwen4 IQ4_XS), though a turn of 134 tokens uses most of them for one or two
+rows. Now the CPU computes those experts with the card's own integers while the link brings the others, divided by the times
+measured in the layers before. The outputs have the same bits wherever an expert is computed, and the expert tier admits what it
+admitted before: an expert that enters the tier behind its upload still goes by the link. Covered types: IQ4_XS and Q4_K.
+A chunk in which a second card helps is left to that card.
+
+Qwen4-35B-A3B IQ4_XS on an RTX 3070 (PCIe 4.0 x8) with a Ryzen 5 3600XT, 3,048 tokens of chat kept, 64 tokens written after each
+turn, time from the request to the first and to the 25th written token, the PC otherwise idle, two runs each, commit 632bc045f
+against b79ed9a39:
+
+| New tokens | First token before | now | Token 25 before | now |
+| --- | --- | --- | --- | --- |
+| 134 | 460 and 457 ms | 271 and 272 | 760 and 751 ms | 565 and 566 |
+| 204 | 517 and 506 | 313 and 313 | 816 and 804 | 611 and 612 |
+| 404 | 660 and 650 | 437 and 437 | 971 and 961 | 748 and 757 |
+| 704 | 755 and 744 | 562 and 564 | 1,057 and 1,040 | 858 and 861 |
+
+With the layers on that card and an RTX 2070 SUPER the first token of the same turns came 9 to 36 ms earlier (271 to 262 ms at
+134 new tokens, 518 to 483 at 704). A turn of 64 tokens or fewer is computed in FP32 and is not changed by this.
+`--diag-host-experts 0` turns the CPU's part off for a comparison.

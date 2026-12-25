@@ -38,6 +38,12 @@ bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);
 /// card's one host-to-device engine behind the experts on their way for the next layer.
 backend::Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes);
 
+/// The two steps of prompt_experts_op that stay on the card when the CPU computes an expert's products with the card's
+/// integers (oldgpu/prompt_host): rows `rows[0..n)` of x rounded for the gate and up products into `xq`, and gate and up
+/// ([n][2 n_ff]) through the activation, rounded for the down product into `xq`.  `xq`, `rows` and `gate_up` may be
+/// page-locked memory.  Pure enqueues on `stream`.
+backend::Result prompt_round(cudaStream_t stream, const RoutedExpertsPlan& plan, const float* x, const int32_t* rows, int64_t n, void* xq);
+backend::Result prompt_swiglu_round(cudaStream_t stream, const RoutedExpertsPlan& plan, const float* gate_up, int64_t n, void* xq);
 /// Loads what a prompt chunk launches of backend_ext_kernels.cu, and of backend_ext_qsa.cu and backend_ext_qsa_select.cu for these K/V.
 void load_block_kernels();
 void load_qsa_kernels(QsaKvMode mode);

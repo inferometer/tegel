@@ -245,4 +245,17 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     return {};
 }
 
+Result prompt_round(cudaStream_t stream, const RoutedExpertsPlan& plan, const float* x, const int32_t* rows, int64_t n, void* xq) {
+    if (!prompt_experts_cover(plan, false)) return backend::refused("qwen4exp extension: prompt_round: not covered on this card");
+    mmq::quantize(x, rows, xq, static_cast<int>(plan.gate_up_fmt), plan.n_embd, plan.n_embd, n, stream);
+    return {};
+}
+
+Result prompt_swiglu_round(cudaStream_t stream, const RoutedExpertsPlan& plan, const float* gate_up, int64_t n, void* xq) {
+    if (!prompt_experts_cover(plan, false) || basalt::oldgpu::scale_tail(static_cast<int>(plan.gate_up_fmt), static_cast<int>(plan.down_fmt)) != 0)
+        return backend::refused("qwen4exp extension: prompt_swiglu_round: not covered on this card");
+    mmq::swiglu_clamped_quantize(gate_up, nullptr, xq, static_cast<int>(plan.down_fmt), n, plan.n_ff, 0.0f, stream, nullptr, true);
+    return {};
+}
+
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda
