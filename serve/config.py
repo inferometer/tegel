@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -203,6 +204,15 @@ def config_dir(path: str) -> Path:
     return Path(os.path.abspath(path)).parent
 
 
+def shell_path(path: Path) -> str:
+    """`path` as one word of a printed command, in quotes when it holds a character the system's shell may act on: sh, or
+    cmd and PowerShell, which both take double quotes. Not covered on Windows, as no one form is literal in both: cmd
+    expands %NAME% inside double quotes, and PowerShell acts on $, a backtick and curly double quotes there."""
+    if os.name != "nt":
+        return shlex.quote(str(path))
+    return f'"{path}"' if re.search(r"[\s&()^;,'{}|<>*?#~\u2018-\u201b]", str(path)) else str(path)
+
+
 def read_config(path: str) -> dict:
     """The file's object, of this format and version; ValueError for anything else."""
     try:
@@ -222,7 +232,8 @@ def read_config(path: str) -> dict:
         old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
         raise ValueError(f"Tegel requires v{CONFIG_VERSION} config, please upgrade: "
-                         f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
+                         f"python3 {shell_path(ROOT / 'tools/migrations/config_v1_to_v2.py')} {shell_path(old)} "
+                         f"-o {shell_path(new)}")
     extra = set(raw) - {"version", "server", "engine", "models"}
     if extra:
         raise ValueError(f"unexpected key {sorted(extra)[0]!r}")
