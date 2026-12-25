@@ -115,7 +115,13 @@ void limits() {
         while (produced < limit.of(total)) {
             const int a = std::min(below(5), total - (int) produced - 1);
             const int32_t* picks = reply.data() + produced;
-            limit.read(picks, 0, a, produced);
+            // a guard draws row `cut` again: an end id behind it is dropped with its row and lifts nothing
+            const int cut = below(a + 1);
+            std::vector<int32_t> dropped(picks, picks + a + 1);
+            for (int i = cut + 1; i <= a; ++i) dropped[(size_t) i] = limit.end;
+            const OpenLimit kept = limit.seen(dropped.data(), 0, cut, produced);
+            CHECK(kept.tokens == limit.seen(picks, 0, cut, produced).tokens);
+            limit = limit.seen(picks, 0, a, produced);
             produced += reply_rows(picks, 0, a, produced, limit.of(total), kEos, false).emit;
         }
         CHECK(produced == (closed ? total : std::min(n, total)));

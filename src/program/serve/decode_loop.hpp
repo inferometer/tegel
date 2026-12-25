@@ -149,8 +149,8 @@ Flow Request::decode_loop(B& b) {
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
-        req_limit.read(outv.data(), e0, a, produced_n);
-        max_new = req_limit.of(whole);
+        const auto limit_seen = [&](int last) { max_new = req_limit.seen(outv.data(), e0, last, produced_n).of(whole); };
+        limit_seen(a);
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
             const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
@@ -162,6 +162,7 @@ Flow Request::decode_loop(B& b) {
                 std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
                 return Flow::error;
             }
+            limit_seen(a);
         }
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
             std::shared_ptr<const std::vector<float>> g_sb;
@@ -216,6 +217,7 @@ Flow Request::decode_loop(B& b) {
                 }
                 outv[(size_t) miss] = gtok;
                 emit_a = a = miss;
+                limit_seen(a);
                 ++grammar_resamples;
                 const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
                 if (!cont_ok || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
@@ -224,9 +226,12 @@ Flow Request::decode_loop(B& b) {
                 a = miss + 1;
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 emit_a = a;
+                limit_seen(a);
                 scan_from = miss + 1;
             }
         }
+        req_limit = req_limit.seen(outv.data(), e0, emit_a, produced_n);   // the picks are final
+        max_new = req_limit.of(whole);
         if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit
             constexpr int S = basalt::kernels::kLogprobStride;
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);

@@ -46,12 +46,15 @@ struct OpenLimit {
     int32_t end = -1, start = -1;
 
     int64_t of(int64_t max_new) const { return tokens > 0 ? std::min(max_new, tokens) : max_new; }
-    /// Rows e0..a of a window hold picks, `produced` were sent before it. Only a pick inside the limit lifts it, so
-    /// the reply's end does not depend on the drafts.
-    void read(const int32_t* picks, int e0, int a, int64_t produced) {
-        if (produced == 0 && start >= 0 && e0 <= a && picks[e0] != start) tokens = 0;
-        for (int i = e0; i <= a && produced + (i - e0) < tokens; ++i)
-            if (picks[i] == end) tokens = 0;
+    /// The limit once rows e0..a of a window, `produced` picks sent before it, are the reply's. Only a pick inside the
+    /// limit lifts it, so the reply's end does not depend on the drafts. A guard can still draw a pick again and drop
+    /// the rows behind it: until then this is only the limit if the picks stay.
+    OpenLimit seen(const int32_t* picks, int e0, int a, int64_t produced) const {
+        OpenLimit r = *this;
+        if (produced == 0 && start >= 0 && e0 <= a && picks[e0] != start) r.tokens = 0;
+        for (int i = e0; i <= a && produced + (i - e0) < r.tokens; ++i)
+            if (picks[i] == end) r.tokens = 0;
+        return r;
     }
 };
 

@@ -179,8 +179,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
-    sl.limit.read(out_.data(), 0, a, sl.produced);
-    const int64_t max_new = sl.limit.of(sl.max_new);
+    int64_t max_new = 0;
+    const auto limit_seen = [&](int last) { max_new = sl.limit.seen(out_.data(), 0, last, sl.produced).of(sl.max_new); };
+    limit_seen(a);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {
         const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, max_new - sl.produced),
@@ -194,6 +195,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                     return r.ok();
                 }))
             return failed(why.empty() ? "the script filter draw failed" : why);
+        limit_seen(a);
     }
     if (sl.guard != nullptr && sl.guard->on()) {
         std::shared_ptr<const std::vector<float>> g_sb;
@@ -255,6 +257,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             }
             out_[(size_t) miss] = y;
             emit_a = a = miss;
+            limit_seen(a);
             ++sl.grammar_resamples;
             // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
             // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
@@ -265,9 +268,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             a = miss + 1;
             while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
             emit_a = a;
+            limit_seen(a);
             scan_from = miss + 1;
         }
     }
+    sl.limit = sl.limit.seen(out_.data(), 0, emit_a, sl.produced);   // the picks are final
+    max_new = sl.limit.of(sl.max_new);
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
