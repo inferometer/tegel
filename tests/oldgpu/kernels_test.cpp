@@ -1,4 +1,5 @@
 // tests/oldgpu/kernels_test.cpp - the kernels the models share against host references, on every visible card.
+#include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/routing.hpp"
@@ -104,7 +105,7 @@ constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  Quan
                                   QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
                                   QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0};
 
-/// Rows of random codes with scales of about 0.001: the integer products keep a sum of 32 inputs in FP16.
+/// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int bytes = backend::lowbit::block_bytes(f);
     const bool two = f == QuantFormat::Q4_K || f == QuantFormat::Q5_K;
@@ -112,7 +113,7 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
         for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
         for (int i = 0; i <= (two ? 1 : 0); ++i) {
-            const auto scale = static_cast<uint16_t>(0x1400 + rng() % 0x400);
+            const auto scale = static_cast<uint16_t>(0x2000 + rng() % 0x400);
             std::memcpy(to + at + 2 * i, &scale, 2);
         }
     }
@@ -144,7 +145,8 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act)
     const RowExperts model(s, act, "test");
     std::string err;
     ExpertModel::Host h;
-    h.base = w.data(), h.stride = stride, h.count = 3, h.place = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = rows;
+    const uint8_t* const blobs[] = {w.data(), w.data() + stride, w.data() + 2 * stride};
+    h.blobs = blobs, h.ids = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = rows;
     const bool ran = model.on_cpu(h, err);
     Dev<uint8_t> dw(w);
     Dev<float> dx(x), out(host.size());
@@ -168,6 +170,20 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act)
     check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
 }
 
+/// What has no product is refused when the tier opens, not in a run.
+void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n_ff, bool gated, ExpertActivation act) {
+    ExpertShape s;
+    s.n_in = n_in, s.n_ff = n_ff, s.n_expert = 1, s.n_used = 1, s.gated = gated;
+    ExpertLayer l;
+    l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
+    const auto rows = [](QuantFormat f, int n, int cols) { return static_cast<size_t>(n * backend::common::cpu_detail::format_row_bytes(f, cols)); };
+    const size_t one = rows(up, n_ff, n_in);
+    l.up_at = gated ? one : 0, l.down_at = l.up_at + one, l.bytes = l.down_at + rows(down, n_in, n_ff);
+    s.layers = {l};
+    std::string err;
+    check(RowExperts(s, act, "test").make(1, 1, false, err) == nullptr && !err.empty(), std::string(what) + " refused: " + err);
+}
+
 }  // namespace
 
 int main() {
@@ -182,7 +198,10 @@ int main() {
         pairs_sum();
         for (const QuantFormat f : kTypes) experts(f, f, true, {}), experts(f, QuantFormat::Q8_0, false, {});
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
-        experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});
+        experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f}), experts(QuantFormat::Q4_K, QuantFormat::Q4_K, false, {0.0f, 16.0f});
+        refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});
+        refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
+        refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
