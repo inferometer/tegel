@@ -50,7 +50,8 @@ def model_parts(mf: ModelFile, meta: dict) -> dict:
     draft = ("mtp.", "dspark.", *(f"blk.{n}." for n in (layers if isinstance(layers, list) else ())))
     sizes = collections.Counter()
     for name, tensor in (meta.get("tensors") or {}).items():
-        part = "engram" if name == TABLE else "draft" if name.startswith(draft) else "trunk"
+        part = ("engram" if name == TABLE else "draft" if name.startswith(draft) else
+                "vision" if name.startswith(("v.", "mm.")) else "trunk")
         sizes[part] += tensor["bytes"]
     for part, section in (("experts", "experts"), ("draft", "mtp/experts"), ("vision", "vision/mmproj")):
         if section in mf.sections:
@@ -63,7 +64,15 @@ def model_parts(mf: ModelFile, meta: dict) -> dict:
 
 
 def about_model(mf: ModelFile, meta: dict) -> dict:
-    """The model's fields from its pack. The quant is the label in the pack's or the file's name."""
+    """The model's fields from its pack, only the file's own where a record in it is not as expected: the model loads."""
+    try:
+        return pack_facts(mf, meta)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return {"file_name": os.path.basename(mf.path), "file_bytes": mf.total_bytes}
+
+
+def pack_facts(mf: ModelFile, meta: dict) -> dict:
+    """The quant is the label in the pack's or the file's name."""
     kv = meta.get("gguf_kv") or {}
     arch = kv.get("general.architecture") or meta.get("arch")
     out = {"name": kv.get("general.name"), "architecture": arch, "quantizer": kv.get("general.quantized_by"),
@@ -81,7 +90,9 @@ def about_model(mf: ModelFile, meta: dict) -> dict:
     if files := [(os.path.basename(f["path"]), f["size"]) for f in meta.get("sources") or []]:
         # the first file and its other shards; a projector's or a drafter's file has a name of its own
         size = sum(n for name, n in files if SHARD.sub("", name) == SHARD.sub("", files[0][0]))
-        out["source"] = {"file_name": files[0][0], "weight_bytes": size - parts.get("engram", {}).get("bytes", 0)}
+        out["source"] = {"file_name": files[0][0]}
+        if (size := size - parts.get("engram", {}).get("bytes", 0)) > 0:
+            out["source"]["weight_bytes"] = size
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -96,7 +107,7 @@ def draft_file(path: str) -> tuple[int, dict]:
 
 
 def placed(parts: dict, info: dict) -> dict:
-    """`parts` with where the engine said it keeps them. The n-gram table is read from its file, row by row."""
+    """`parts` with where the engine said it keeps them. Tables of embeddings are read from the file, row by row."""
     parts = {name: dict(part) for name, part in parts.items()}
     if "experts_vram_bytes" not in info:
         return parts
@@ -105,21 +116,35 @@ def placed(parts: dict, info: dict) -> dict:
                                  for to, of in (("vram", "vram"), ("ram", "ram"), ("disk", "file"))})
     if "trunk" in parts:
         host = info["trunk_host_bytes"]
-        parts["trunk"].update(vram_bytes=parts["trunk"]["bytes"] - host, ram_bytes=host, disk_bytes=0)
+        parts["trunk"].update(vram_bytes=parts["trunk"]["bytes"] - host, ram_bytes=0, disk_bytes=host)
     if "engram" in parts:
-        parts["engram"].update(vram_bytes=0, disk_bytes=parts["engram"]["bytes"])
+        parts["engram"].update(vram_bytes=0, ram_bytes=0, disk_bytes=parts["engram"]["bytes"])
     return parts
 
 
-def devices(info: dict) -> list[dict]:
-    """Every NVIDIA card of the machine, and whether the engine runs on it."""
-    used = {norm_bus(bus) for bus in str(info.get("gpus") or "").split(",")} - {""}
-    out, i = [], 0
-    while (card := gpu_reader(i)).ok():
-        out.append({"vendor": "nvidia", "name": card.name(), "vram_mb": (card.read().get("mem_total") or 0) >> 20 or None,
-                    "used": norm_bus(card.bus_id()) in used if used else None})
-        i += 1
-    return [{k: v for k, v in card.items() if v is not None} for card in out]
+@functools.lru_cache(maxsize=1)
+def cards() -> tuple[tuple[str, dict], ...]:
+    """The PCI address and the facts of every NVIDIA card of the machine."""
+    out = []
+    while (card := gpu_reader(len(out))).ok():
+        facts = {"vendor": "nvidia", "name": card.name(), "vram_mb": (card.read().get("mem_total") or 0) >> 20}
+        out.append((norm_bus(card.bus_id()), {k: v for k, v in facts.items() if v}))
+    return tuple(out)
+
+
+def devices(infos: list[dict]) -> list[dict]:
+    """Every card, and whether one of the running engines uses it."""
+    used = {norm_bus(bus) for info in infos for bus in str(info.get("gpus") or "").split(",")} - {""}
+    return [{**facts, **({"used": bus in used} if used else {})} for bus, facts in cards()]
+
+
+def drafting(info: dict, parts: dict, drafter: str | None) -> dict:
+    """What the engine drafts with; nothing while no engine has said so."""
+    if "spec" not in info:
+        return {}
+    if info["spec"] > 1 and (drafter or "draft" in parts):
+        return {"spec_decoding": True, **({"spec_method": "mtp"} if drafter else {})}
+    return {"spec_decoding": True, "spec_method": "lookup"} if info.get("lookup") else {"spec_decoding": False}
 
 
 def settings(args: list[str], info: dict) -> dict:
@@ -130,16 +155,21 @@ def settings(args: list[str], info: dict) -> dict:
     return out
 
 
-def document(svc, build: dict, slots: int, max_request_bytes: int) -> dict:
+def running(engine) -> dict:
+    """The facts an engine stated at its start, while they hold: not asleep, not unloaded, not ended."""
+    if getattr(engine, "asleep", False) or (hasattr(engine, "alive") and not engine.alive()):
+        return {}
+    return dict(getattr(engine, "info", None) or {})
+
+
+def document(svc, replicas, build: dict, max_request_bytes: int) -> dict:
     args = (getattr(svc.engine, "spawn", None) or (None, []))[1]
-    info = dict(getattr(svc.engine, "info", None) or {})
-    drafter = flag_value(args, "--mtp")
-    engine = {"name": "tegel", "backend": "cuda", "source_url": "https://github.com/inferometer/tegel",
-              **{k: build[k] for k in ("version", "commit") if build.get(k)}, "spec_decoding": bool(drafter)}
+    info = running(svc.engine)
+    slots = sum(r.slot_stats()["total"] for r in replicas)
+    context = svc.engine.max_context or getattr(svc.engine, "known_ctx", 0)
     model = {"served_ids": [svc.model], "format": "other", **svc.about}
     parts = placed(model.get("parts") or {}, info)
-    if drafter:
-        engine["spec_method"] = "mtp"
+    if drafter := flag_value(args, "--mtp"):
         size, part = draft_file(drafter)
         if "file_bytes" in model:
             model["file_bytes"] += size
@@ -147,10 +177,16 @@ def document(svc, build: dict, slots: int, max_request_bytes: int) -> dict:
             parts["draft"] = part
     if parts:
         model["parts"] = parts
-    runtime = {"context_size": svc.engine.max_context, "slots": slots, "devices": devices(info),
-               "settings": settings(args, info)}
-    if kv := info.get("kv") or flag_value(args, "--kv"):
-        runtime["kv_cache_type"] = kv
+    engine = {"name": "tegel", "backend": "cuda", "source_url": "https://github.com/inferometer/tegel",
+              **{k: build[k] for k in ("version", "commit") if build.get(k)}, **drafting(info, parts, drafter)}
+    runtime = {"slots": slots, "settings": settings(args, info)}
+    limits = {"max_concurrency": slots, "max_request_bytes": max_request_bytes}
+    if context:
+        runtime["context_size"] = limits["max_context"] = context
+    if found := devices([running(r.engine) for r in replicas]):
+        runtime["devices"] = found
+    if "kv" in info:
+        runtime["kv_cache_type"] = info["kv"]
     return {"schema": "inferometer.benchinfo", "version": "1.1.0", "engine": engine, "model": model, "runtime": runtime,
             "capabilities": {"openai": True, "chat": True, "completions": True, "streaming": True, "tokenize": True,
                              "logprobs": {"prompt": False, "completion": True, "top_k": MAX_TOP, "semantics": "raw"},
@@ -159,6 +195,4 @@ def document(svc, build: dict, slots: int, max_request_bytes: int) -> dict:
             # no request can turn the prompt cache off, so a client that wants a cold read starts its prompt with a nonce
             "cache": {"prompt_cache": flag_value(args, "--prompt-cache") != "0", "prefix_cache": "server",
                       "cache_control": "none", "cache_buster": "nonce"},
-            "api": API,
-            "limits": {"max_context": svc.engine.max_context, "max_concurrency": slots,
-                       "max_request_bytes": max_request_bytes}}
+            "api": API, "limits": limits}
