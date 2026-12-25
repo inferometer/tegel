@@ -548,6 +548,7 @@ private:
     ChunkBuffers chunk_buffers(uint8_t* at, int64_t rows, int parts) const;
     void use_buffers(const ChunkBuffers& b);
     bool ready_buffers(int rows);
+    bool drain();
     uint8_t* d_own_ = nullptr;
     int lent_rows_ = 0;   // rows the borrowed buffers are laid out for, 0: a chunk's own are in use
     float* d_R_ = nullptr;
@@ -786,13 +787,13 @@ void OldGpuQwen4Runtime::cleanup() {
     if (prompt_products_) (void) ext_.prompt_products(device_, {});
     prompt_products_ = false;
     if (stream_ != nullptr) {
+        (void) drain();
         for (cudaEvent_t* e : {&chunk_sent_, &routed_at_, &head_sent_}) {
             if (*e != nullptr) (void) cudaEventDestroy(*e);
             *e = nullptr;
         }
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
-        (void) cudaStreamSynchronize(stream_);
         if (routed_ready_ != nullptr) (void) cudaEventDestroy(routed_ready_);
         routed_ready_ = nullptr;
         for (int h = 0; h < kStreamParts; ++h) {
@@ -1909,17 +1910,26 @@ void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
     d_stream_buf_ = b.stream, stream_parts_ = b.parts;
 }
 
-/// Buffers for a chunk of `rows` rows; the chunk before is done.  Places given back stay empty until an expert misses.
+/// Waits for everything on its way on the card: the last chunk may have read ahead for experts no row used, or have failed.
+bool OldGpuQwen4Runtime::drain() {
+    cudaError_t e = up_stream_ != nullptr ? cudaStreamSynchronize(up_stream_) : cudaSuccess;
+    if (e == cudaSuccess) e = cudaStreamSynchronize(stream_);
+    if (e != cudaSuccess) err_ = std::string("work on the card: ") + cuda_text(e);
+    return e == cudaSuccess;
+}
+
+/// Buffers for a chunk of `rows` rows.  Places given back stay empty until an expert misses.
 bool OldGpuQwen4Runtime::ready_buffers(int rows) {
     if (rows <= piece_rows_) {
         if (lent_rows_ == 0) return true;
+        if (!drain()) return false;
         lent_rows_ = 0;
         use_buffers(chunk_buffers(d_own_, piece_rows_, kOwnParts));
         heat_.reclaim();
         return true;
     }
     if (rows <= lent_rows_) return true;
-    if (!uploads_.collect(true, err_)) return false;
+    if (!drain() || !uploads_.collect(true, err_)) return false;
     const int64_t need = static_cast<int64_t>(chunk_buffers(nullptr, rows, kStreamParts).bytes);
     int64_t from = tier_.slots();
     while (from > 0 && tier_.bytes() - tier_.bytes_of(from) < need) --from;
