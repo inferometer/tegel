@@ -498,13 +498,13 @@ void test_shared() {
 
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
 /// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
-void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt) {
+void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt, bool fp32 = false) {
     const int64_t PS = 256, pages = 9, cap = 2051;
     const int widths[] = {3, 256, 257, 1500, 2051};
     ext::cuda::prompt_arithmetic(prompt);
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
-        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows);
+        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows) + (fp32 ? " FP32" : "");
         const size_t n = static_cast<size_t>(pages * KV * PS * D);
         std::vector<int32_t> table(static_cast<size_t>(pages));
         for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 4 + 1) % pages);
@@ -542,6 +542,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt)
         plan.shape.head_dim = D;
         plan.shape.page_size = PS;
         plan.kv_mode = mode;
+        plan.fp32 = fp32;
         std::vector<float> want(nq), want_g(nq);
         ext::QsaAttnArgs h;
         h.q = q.data();
@@ -1524,6 +1525,7 @@ int main(int argc, char** argv) {
     test_qsa_attention(16, 2, 256, 75, true);
     test_qsa_attention(24, 2, 256, 129, true);
     test_qsa_attention(24, 2, 256, 3, true);
+    test_qsa_attention(16, 2, 256, 75, true, true);
     test_qsa_select();
     test_prompt_products();
     test_row_products();
