@@ -1,6 +1,7 @@
 // tests/backend/backend_cpu_expert_rows_test.cpp - the AVX2 rows of the K, classic, FP4/FP8, IQ4 and IQ1 formats give the
 // bits of the scalar decoder in the 32-lane order, for any number of rows and tokens, and that decoder the values of the
-// independent one in include/basalt/artifact/dequant.hpp.  The engine applies the scales behind an NVFP4 expert.
+// independent one in include/basalt/artifact/dequant.hpp.  No packed type falls back to the scalar rows for its width.
+// The engine applies the scales behind an NVFP4 expert.
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
@@ -52,7 +53,7 @@ void check_type(const Type& type, std::mt19937& rng) {
     int elems = 0, bytes = 0;
     if (!detail::format_geometry(fmt, elems, bytes)) return fail(fmt, "has no geometry");
     constexpr int rows = 33, tokens = 33;   // rows in kUnpacked's order take the tokens in several passes
-    for (const int cols : {elems, 3 * elems, 2560, 19968}) {   // the last: Muse Glimmer's hidden width
+    for (const int cols : {elems, 3 * elems, 2560, 19968, 32768}) {   // 19,968: Muse Glimmer's hidden width
         const int64_t rb = detail::format_row_bytes(fmt, cols);
         if (!common::cpu_rows_fast(fmt, cols)) return fail(fmt, "is called slow");
         std::vector<uint8_t> w(static_cast<size_t>(rows * rb));
@@ -95,6 +96,31 @@ void check_type(const Type& type, std::mt19937& rng) {
                     if (std::memcmp(out[t], want.data() + t * rows, static_cast<size_t>(n) * sizeof(float)) != 0)
                         return fail(fmt, "AVX2 rows differ from the scalar ones");
             }
+    }
+}
+
+/// Every packed type has AVX2 rows for every width up to 32,768, for a lone token and for a pair.
+void check_widths() {
+    constexpr int widest = 32768;
+    const std::vector<uint8_t> w(static_cast<size_t>(widest) * 2);
+    const std::vector<float> x(static_cast<size_t>(widest), 1.0f);
+    const float* act[2] = {x.data(), x.data()};
+    float y[2];
+    float* out[2] = {y, y + 1};
+    for (int id = 0; id < 256; ++id) {
+        const QuantFormat fmt = static_cast<QuantFormat>(id);
+        int elems = 0, bytes = 0;
+        if (!detail::format_geometry(fmt, elems, bytes) || detail::format_is_element(fmt)) continue;
+        if (fmt == QuantFormat::Q8_1 || fmt == QuantFormat::Q8_K) continue;   // no weights are stored in these
+        for (int cols = elems; cols <= widest; cols += elems) {
+            const auto taken = [&](int nt) {
+                return common::cpu_expert_rows_avx2(fmt, w.data(), detail::format_row_bytes(fmt, cols), cols, act, nt, out, 1);
+            };
+            if (taken(1) && taken(2)) continue;
+            std::printf("%d columns: ", cols);
+            fail(fmt, "takes the scalar rows");
+            break;
+        }
     }
 }
 
@@ -187,6 +213,7 @@ int main() {
     }
     std::mt19937 rng(7);
     for (const Type& type : kTypes) check_type(type, rng);
+    check_widths();
     check_mxfp4_scales();
     check_scale_tail(rng);
     std::printf("%s backend_cpu_expert_rows_test: %zu formats, %d failure(s)\n", failures == 0 ? "PASS" : "FAIL",
