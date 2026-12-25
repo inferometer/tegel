@@ -4861,7 +4861,11 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     if (!place_history(next.get())) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
-    ram_whole_ = ram_for_experts(o_, gm_, all).experts >= all;
+    const RamRoom ram = ram_for_experts(o_, gm_, all);
+    ram_whole_ = ram.experts >= all;
+    if (ram.known)
+        basalt::log::info("basalt generate", "RAM has room for %.2f GiB of the %.2f GiB of experts: %s", static_cast<double>(ram.experts) / 1073741824.0,
+                          static_cast<double>(all) / 1073741824.0, ram_whole_ ? "all are held there" : "those that no card has come first");
     if (next != nullptr) {
         next->ram_whole_ = ram_whole_;
         if (!next->load_plans()) return fail(1, next->err_);
