@@ -22,9 +22,10 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
 - **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
 - **One request at a time** (`max-running` 1), and text only: `vision` is refused.
 - **No draft layer.** None has been run with this model on these cards, and a pack that carries a drafter, as Basalt's own
-  do, is refused. A server can draft by lookup in the conversation instead ([Qwen4's page](qwen4-35b-a3b.md#drafting)
-  describes it): off by default, `--suffix-draft 3` or `--spec 4` turns it on. Outside a server, `spec` above 1 stops the start
-  with `--spec needs a drafter`.
+  do, is refused. A server drafts by lookup in the conversation instead ([Qwen4's page](qwen4-35b-a3b.md#drafting) describes
+  it): on by default on two cards, where it was measured, and on one card only with `--suffix-draft 3` or `--spec 4`, since
+  no run has measured it there. `--suffix-draft 0` or `--spec 1` gives plain decode. Outside a server, `spec` above 1 stops
+  the start with `--spec needs a drafter`.
 - **Lookup, measured** on RTX 3070 + RTX 2070 SUPER (220 W and 215 W, `"gpu-mode": "split"`) with GSQ-RCO-IQ3_XXS at v0.10.0
   (commit 5988a11ac), `--max-context 32768`, against `--suffix-draft 0`, two server starts of each in turn: a module written
   out again with one name changed (prompt 1,886, 256 new tokens) 41.0 and 40.7 tok/s plain, 64.4 and 65.2 with lookup, 190
