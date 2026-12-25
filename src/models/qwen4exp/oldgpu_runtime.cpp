@@ -371,6 +371,9 @@ private:
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
     static constexpr int kItemsPerSum = 5 * kItemsPerCall;   // whose outputs join the rows' sums at once
     bool one_sum(int64_t rows) const { return rows * gm_.n_expert_used <= kItemsPerSum; }
+    /// A chunk whose outputs fill several sums runs its experts in ascending order, none before the routes are known: its buffer
+    /// holds all a layer may lack, so that the link works through the layer's other stages.
+    int stream_parts(int64_t rows) const { return one_sum(rows) || experts_ram_.data() == nullptr ? kStreamParts : kMostParts; }
     static constexpr int kReadAheadRows = 128;   // a chunk this long uses at least half of a layer's hottest experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
@@ -2073,7 +2076,7 @@ bool OldGpuQwen4Runtime::ready_buffers(int rows, int64_t pos0) {
     if (rows <= piece_rows_) return end_loan();
     if (rows <= lent_rows_) return true;
     if (!drain() || !uploads_.collect(true, err_)) return false;
-    const int64_t need = static_cast<int64_t>(chunk_buffers(nullptr, rows, kStreamParts).bytes);
+    const int64_t need = static_cast<int64_t>(chunk_buffers(nullptr, rows, stream_parts(rows)).bytes);
     int64_t from = places_;
     while (from > 0 && tier_.bytes_of(places_) - tier_.bytes_of(from) < need) --from;
     if (tier_.bytes_of(places_) - tier_.bytes_of(from) < need) {
@@ -2081,7 +2084,7 @@ bool OldGpuQwen4Runtime::ready_buffers(int rows, int64_t pos0) {
         return false;
     }
     heat_.lend(from);
-    use_buffers(chunk_buffers(tier_.device_slot(static_cast<int32_t>(from)), rows, kStreamParts));
+    use_buffers(chunk_buffers(tier_.device_slot(static_cast<int32_t>(from)), rows, stream_parts(rows)));
     lent_rows_ = rows;
     return true;
 }
@@ -2425,7 +2428,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     }
     places_ = tier_.valid() ? places_in(tier_.mapped_bytes()) : 0;
     const int64_t least = tier_.valid() ? tier_.bytes_of(places_in(tier_.mapped_bytes() - static_cast<int64_t>(later))) : 0;   // at the full context
-    while (chunk_rows_ > piece_rows_ && static_cast<int64_t>(chunk_buffers(nullptr, chunk_rows_, kStreamParts).bytes) > least)
+    while (chunk_rows_ > piece_rows_ && static_cast<int64_t>(chunk_buffers(nullptr, chunk_rows_, stream_parts(chunk_rows_)).bytes) > least)
         chunk_rows_ = (chunk_rows_ - 1) / kPieceRows * kPieceRows;
     int slow = 0;
     for (int64_t l = lo_; l < hi_; ++l) {
