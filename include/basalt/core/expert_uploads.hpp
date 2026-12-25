@@ -5,6 +5,8 @@
 // where it did before.
 #pragma once
 
+#include "basalt/core/expert_form.hpp"
+
 #include <cuda_runtime.h>
 
 #include <condition_variable>
@@ -18,6 +20,12 @@
 
 namespace basalt::core {
 
+/// The expert a copy replaces: page-locked memory it goes to first, there once the copy has landed (null: it goes nowhere).
+struct LeavingExpert {
+    uint8_t* keep = nullptr;
+    ExpertSize size;
+};
+
 class ExpertUploads {
 public:
     ExpertUploads() = default;
@@ -25,17 +33,17 @@ public:
     ExpertUploads(const ExpertUploads&) = delete;
     ExpertUploads& operator=(const ExpertUploads&) = delete;
 
-    /// `depth` copies of at most `blob_bytes` under way at once, into a tier of `places` on `device`.
-    bool open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err);
+    /// `depth` copies of at most `blob_bytes` under way at once, into a tier of `places` on `device`. `scratch_bytes`: the
+    /// most an expert's form needs on the card.
+    bool open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err, size_t scratch_bytes = 0);
     void close();
 
     /// The copies that can start now.
     int room() const { return static_cast<int>(free_.size()); }
     /// Starts a copy into `place` at `dst`, which no device work reads any more. Needs room(). Copies land in the order
-    /// they started, so a place taken again before its copy landed ends up with the later expert.  `zeros` more bytes are
-    /// cleared behind the blob, where a larger expert may have been.  `keep`: page-locked memory the first `keep_bytes` at
-    /// `dst` go to before; they are there once the copy has landed.
-    void start(int32_t place, uint8_t* dst, const uint8_t* blob, size_t bytes, size_t zeros = 0, uint8_t* keep = nullptr, size_t keep_bytes = 0);
+    /// they started, so a place taken again before its copy landed ends up with the later expert.  The size's zeros are
+    /// written behind the blob, where a larger expert may have been.  A form means that `blob` lies in it.
+    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving = {});
     /// Whether `place` holds what was last started into it.
     bool holds(int32_t place) const { return waiting_.empty() || waiting_[static_cast<size_t>(place)] == 0; }
     /// Takes note of the copies that have landed; `wait`: of all of them. False with `err` when a copy failed.
@@ -47,15 +55,14 @@ private:
         int32_t place = 0;
         uint8_t* dst = nullptr;
         const uint8_t* blob = nullptr;
-        size_t bytes = 0, zeros = 0;
-        uint8_t* keep = nullptr;
-        size_t keep_bytes = 0;
+        ExpertSize size;
+        LeavingExpert leaving;
     };
     void run();
 
     int device_ = 0;
     size_t blob_ = 0;
-    uint8_t* pinned_ = nullptr;
+    uint8_t *pinned_ = nullptr, *scratch_ = nullptr;
     cudaStream_t stream_ = nullptr;
     std::vector<cudaEvent_t> done_;       // by buffer
     std::vector<int> free_;               // buffers, the caller's

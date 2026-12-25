@@ -63,6 +63,13 @@ private:
     static int most_pairs(const Setup& s) { return std::min(std::max(4096, s.max_rows), s.max_rows * s.model->shape().n_used); }
     /// An expert's room in the upload ring, one stride for every layer.
     static size_t room(const Setup& s) { return (s.model->shape().largest(true) + 255) / 256 * 256; }
+    /// Scratch memory of the experts' forms in RAM: the ring's, and as much for the uploads beside it.
+    static size_t scratch(const Setup& s) {
+        size_t n = 0;
+        for (size_t l = 0; l < s.model->shape().layers.size(); ++l)
+            if (const core::ExpertForm* f = s.model->ram_form(static_cast<int>(l))) n = std::max(n, f->scratch_bytes());
+        return n;
+    }
 
     Setup s_;
     int n_in_ = 0;

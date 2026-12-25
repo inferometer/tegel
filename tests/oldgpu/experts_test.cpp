@@ -1,5 +1,6 @@
 // tests/oldgpu/experts_test.cpp - the tier of routed experts gives every pair the bytes of its own expert and row, wherever
 // the expert is: on a card, on its way there, in RAM or in the file, for layers of several sizes (needs a GPU).
+#include "../core/swapped_form.hpp"
 #include "oldgpu/experts.hpp"
 
 #include <algorithm>
@@ -24,16 +25,19 @@ void check(bool ok, const std::string& what) {
 /// the expert.
 class Named final : public ExpertModel {
 public:
-    explicit Named(size_t layers) {
+    /// `form`: RAM holds the experts in a form of its own.
+    explicit Named(size_t layers, bool form = false) {
         shape_.n_in = kWidth, shape_.n_ff = 64, shape_.n_expert = kExperts, shape_.n_used = kUsed;
         for (const auto& [bytes, tail] : {std::pair<size_t, size_t>{1u << 20, 72}, {655396, 0}, {1200004, 256}}) {
             if (shape_.layers.size() == layers) break;
             shape_.layers.push_back({0, 0, section_, bytes, 0, bytes / 2, tail});
+            forms_.push_back(form ? std::make_unique<SwappedHalves>(bytes) : nullptr);
             section_ += kExperts * bytes;
         }
     }
     uint64_t section() const { return section_; }
     bool rounds() const override { return true; }
+    const basalt::core::ExpertForm* ram_form(int layer) const override { return forms_[static_cast<size_t>(layer)].get(); }
     uint64_t bytes(int, int, bool) const override { return 0; }
     std::unique_ptr<ExpertProduct> make(int, int, bool, std::string&) const override { return std::make_unique<Product>(shape_); }
     bool on_cpu(const Host& h, std::string&) const override {
@@ -42,7 +46,8 @@ public:
             if (h.place[p] < 0) continue;
             const uint8_t* e = h.base + static_cast<size_t>(h.place[p]) * h.stride;
             float* out = h.out + static_cast<size_t>(p) * kWidth;
-            std::memcpy(out, e, kPart * 4), std::memcpy(out + kPart, e + l.bytes - kPart * 4, kPart * 4);
+            const size_t turn = h.ram_form && ram_form(h.layer) != nullptr ? l.bytes / 2 : 0;
+            std::memcpy(out, e + turn, kPart * 4), std::memcpy(out + kPart, e + (turn > 0 ? turn : l.bytes) - kPart * 4, kPart * 4);
             std::memcpy(out + 2 * kPart, h.x + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
             std::fill_n(out + 3 * kPart, kPart, 0.0f);
         }
@@ -81,6 +86,7 @@ private:
         const ExpertShape& s_;
     };
     uint64_t section_ = 0;
+    std::vector<std::unique_ptr<basalt::core::ExpertForm>> forms_;
 };
 
 template <class T>
@@ -268,6 +274,10 @@ int main() {
     moving(-1, model, section, path.string(), 30u << 20);
     late_upload(section, path.string());
     if (cards > 1) std::printf("with a helper\n"), moving(1, model, section, path.string(), UINT64_MAX);
+    std::printf("a form in RAM\n");
+    const Named formed(3, true);
+    moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);
+    moving(-1, formed, section, path.string(), 30u << 20);
     std::filesystem::remove(path);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;

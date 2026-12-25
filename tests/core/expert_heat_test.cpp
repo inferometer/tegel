@@ -50,9 +50,9 @@ int main() {
         check(places.size() == S && *places.begin() == 0 && *places.rbegin() == S - 1, "every place has one owner");
         const bool resident = h.slot_of(l, e) != ExpertHeat::kNone;
         const double mine = h.heat(l, e);
-        const bool earns = h.earns(l, e);
+        const int32_t next = h.place_for(l, e);
         const int32_t got = h.take(l, e);
-        check(earns == (got != ExpertHeat::kNone), "an expert earns the place that it then takes");
+        check(got == next, "an expert is told the place that it then takes");
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the coldest gives way by the margin");
     }
 
@@ -106,9 +106,9 @@ int main() {
             if (const int32_t s = t.slot_of(k / E, k % E); s != ExpertHeat::kNone && (s >= S / 3) == (card == 1)) cold = std::min(cold, t.heat(k / E, k % E));
         const bool resident = t.slot_of(l, e) != ExpertHeat::kNone;
         const double mine = t.heat(l, e);
-        const bool earns = t.earns(l, e, L, card);
+        const int32_t next = t.place_for(l, e, L, card);
         const int32_t got = t.take(l, e, L, card);
-        check(earns == (got != ExpertHeat::kNone), "and earns it before");
+        check(got == next, "and it is told before");
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the card's coldest gives way");
         check(got == ExpertHeat::kNone || (got >= S / 3) == (card == 1), "the place is the card's");
     }

@@ -82,9 +82,10 @@ public:
         places_of(static_cast<size_t>(s)).push({heat_[k], s});
         return s;
     }
-    /// Whether take() would give it a place.
-    bool earns(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(), int card = kNone) {
-        return coldest(layer, expert, last_layer, card) != nullptr;
+    /// The place take() would give it.
+    int32_t place_for(int64_t layer, int64_t expert, int64_t last_layer = std::numeric_limits<int64_t>::max(), int card = kNone) {
+        Places* from = coldest(layer, expert, last_layer, card);
+        return from == nullptr ? kNone : from->top().second;
     }
 
 private:

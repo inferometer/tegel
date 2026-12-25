@@ -105,8 +105,8 @@ private:
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
-    /// Whether an expert reaches side `i` within a layer's other work. Then the places of its card change hands while decoding
-    /// by the experts a layer sends it (stay), otherwise by begin()'s uploads: never by both, which could cross.
+    /// Whether an expert reaches side `i` within a layer's other work. Then an expert in RAM gets a place of its card while
+    /// decoding as a layer sends it there (stay), otherwise by begin()'s uploads, as every expert in the file does.
     bool quick(size_t i) const { return !share_.empty() && share_[i].link_us().front() <= kLayerUs; }
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
     bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
@@ -117,8 +117,8 @@ private:
     bool land(bool wait, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert); }
     const ExpertLayer& layout(int layer) const { return s_.model->shape().layers[static_cast<size_t>(layer)]; }
-    core::ExpertCard::Size size(int layer) const { return {layout(layer).bytes, layout(layer).tail}; }
-    size_t bytes_of(size_t key) const { return layout(static_cast<int>(key / static_cast<size_t>(n_expert_))).bytes; }
+    core::ExpertSize size(int layer) const { return {layout(layer).bytes, layout(layer).tail, s_.model->ram_form(layer)}; }
+    core::ExpertSize size_of(size_t key) const { return size(static_cast<int>(key / static_cast<size_t>(n_expert_))); }
     uint8_t* place(int32_t p) const { return ram_.data() + static_cast<size_t>(p) * place_bytes_; }
     const uint8_t* in_file(int layer, int expert) const { return s_.blobs + layout(layer).file_at + static_cast<uint64_t>(expert) * layout(layer).bytes; }
     const uint8_t* blob(int layer, int expert) const {
@@ -126,6 +126,8 @@ private:
         return p >= 0 ? place(p) : in_file(layer, expert);
     }
     void drop_ram();
+    /// Puts the first `n` RAM places, just read from the file, into their experts' forms.
+    void to_ram_forms(const std::vector<std::pair<int32_t, int32_t>>& held);
     static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
     /// Available memory that copies of residents leave: 9 GiB to stay free, and 2 for what a run takes after hold().
     static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
