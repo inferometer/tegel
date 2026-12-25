@@ -302,7 +302,7 @@ bool Stage::moe(const Layer& l, int rows, bool prompt, bool cores, std::string& 
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
-    c.layer = l.state, c.rows = rows, c.prompt = prompt;
+    c.layer = l.state, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = h_, c.host_x = h_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, routed_, stream_);
@@ -312,10 +312,10 @@ bool Stage::moe(const Layer& l, int rows, bool prompt, bool cores, std::string& 
 bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    if (!drain(err) || !experts_.begin(prompt, err)) return false;
+    const bool cores = prompt && rows > kFewRows;
+    if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     const int64_t values = static_cast<int64_t>(rows) * g_.n_embd;
-    const bool cores = prompt && rows > kFewRows;
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
     for (const Layer& l : layers_) {
