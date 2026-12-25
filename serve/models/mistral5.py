@@ -343,7 +343,11 @@ class Mistral5Parser:
             return False
         # a call: its name up to [ARGS], then the arguments up to the next call
         if not self.name_done:
-            at = buf.find(self._separator)
+            at, again = buf.find(self._separator), buf.find(self._opener)
+            if 0 <= again and (at < 0 or again < at):      # cut off in its name, and the next call opens
+                self._emit(out, "content", CALL + buf[:again])
+                self.buf = buf[again + len(self._opener):]
+                return True
             if at < 0:
                 return False
             self.call = ToolCall(_unmark(buf[:at].strip()), {})

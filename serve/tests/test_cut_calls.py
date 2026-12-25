@@ -9,6 +9,7 @@ from pathlib import Path
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.models.mistral5 import _ARGS, _CALL, Mistral5Parser
 from serve.models.qwen4 import MARK, Qwen4Parser
 from serve.output_parser import OutputParser
 from serve.service import Service
@@ -116,6 +117,16 @@ class CutCalls(unittest.TestCase):
         for close in ("", CLOSE):
             self.check(lambda stream: OutputParser(thinking=False, tools=TOOLS, stream_tools=stream), call(*B, "") + tail + close, [B],
                        int(bool(close)))
+
+    def test_every_cut_of_mistral_calls(self):
+        of = lambda stream: Mistral5Parser(thinking=False, tools=TOOLS, stream_tools=stream, marked=True)
+        one = lambda c: _CALL + c[0] + _ARGS + json.dumps(c[1])
+        for first, second in ((A, B), (B, NOTE), (NOTE, NOW), (NOW, A)):
+            text = one(first) + one(second)
+            for end in range(1, len(text) + 1):
+                self.check(of, text[:end], [first, second], (end >= len(one(first))) + (end == len(text)))
+            for end in range(1, len(one(first))):               # the first cut off, then a good one
+                self.check(of, one(first)[:end] + one(second), [second], None)
 
 
 class CutReplies(unittest.TestCase):
