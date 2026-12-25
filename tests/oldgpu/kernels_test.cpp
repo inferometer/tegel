@@ -105,7 +105,8 @@ constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  Quan
                                   QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
                                   QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0,
                                   QuantFormat::Q2_K,    QuantFormat::Q3_K,   QuantFormat::Q4_0,   QuantFormat::Q4_1,
-                                  QuantFormat::Q5_0,    QuantFormat::Q5_1};
+                                  QuantFormat::Q5_0,    QuantFormat::Q5_1,   QuantFormat::IQ1_S,  QuantFormat::IQ1_M,
+                                  QuantFormat::MXFP4};
 
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
@@ -114,8 +115,16 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int at = f == QuantFormat::Q6_K ? 208 : f == QuantFormat::Q3_K ? 108 : f == QuantFormat::Q2_K ? 80 : 0;
     for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
         for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
+        if (f == QuantFormat::MXFP4) {   // a power of two
+            to[0] = static_cast<uint8_t>(116 + rng() % 6);
+            continue;
+        }
         for (int i = 0; i <= (two ? 1 : 0); ++i) {
             const auto scale = static_cast<uint16_t>(0x2000 + rng() % 0x400);
+            if (f == QuantFormat::IQ1_M) {   // its nibbles lie at the top of the last four words
+                for (int n = 0; n < 4; ++n) to[49 + 2 * n] = static_cast<uint8_t>((to[49 + 2 * n] & 15) | ((scale >> (4 * n)) & 15) << 4);
+                continue;
+            }
             std::memcpy(to + at + 2 * i, &scale, 2);
         }
     }
