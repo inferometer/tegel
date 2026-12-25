@@ -799,6 +799,83 @@ void test_engine_has_the_oracle_bits() {
     }
 }
 
+// A down matrix by column gives the bits of the same one by row, with both kernels, wherever the zeros are; so do experts
+// named by their addresses.
+void test_down_by_column() {
+    const int n_embd = 160, n_ff = 416, n_expert = 3, top_k = 2, rows = 3;
+    std::vector<uint8_t> up = make_weights(QuantFormat::MXFP4, n_expert * n_ff, n_embd);
+    std::vector<uint8_t> down = make_weights(QuantFormat::MXFP4, n_expert * n_embd, n_ff);
+    for (int b = 0; b < 8; ++b) down[static_cast<size_t>(b) * 17] = static_cast<uint8_t>(b & 1);   // the two smallest scales
+    const size_t ub = up.size() / n_expert, db = down.size() / n_expert;
+    const expert_math::ByColumn at{n_embd, n_ff};
+    std::vector<uint8_t> turned(down.size()), whole(n_expert * (ub + db));
+    std::vector<const uint8_t*> blobs;
+    for (int e = 0; e < n_expert; ++e) {
+        const uint8_t* from = down.data() + e * db;
+        uint8_t* to = turned.data() + e * db;
+        for (int r = 0; r < n_embd; ++r)
+            for (int c = 0; c < n_ff; ++c) {
+                const uint8_t* blk = from + (r * (n_ff / 32) + c / 32) * 17;
+                const int code = blk[1 + c % 16] >> (c % 32 < 16 ? 0 : 4) & 15;
+                to[at.scale(r, c)] = blk[0];
+                to[at.code(r, c)] = static_cast<uint8_t>(to[at.code(r, c)] | code << at.shift(r));
+            }
+        blobs.push_back(whole.data() + e * (ub + db));
+        std::memcpy(whole.data() + e * (ub + db), up.data() + e * ub, ub);
+        std::memcpy(whole.data() + e * (ub + db) + ub, to, db);
+    }
+    std::vector<float> x(static_cast<size_t>(rows * n_embd));
+    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 9000.0f;
+    const int32_t ids[rows * top_k] = {2, 0, 1, -1, 0, 2};
+    CpuExpertPlan p;
+    p.n_embd = n_embd, p.n_ff = n_ff, p.n_expert = n_expert, p.gated = false;
+    p.gate_up_fmt = p.down_fmt = QuantFormat::MXFP4;
+    p.flags = static_cast<uint32_t>(ActivationKind::ReLU2);
+    p.relu2_cap = 16.0f;
+    std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f);
+    const auto same = [&](const char* what) {
+        for (const int threads : {1, 0}) {
+            std::vector<float> got(want.size(), 7.0f);
+            CpuExpertArgs a;
+            a.plan = &p, a.x = x.data(), a.slot_out = got.data(), a.rows = rows, a.ids = ids, a.top_k = top_k, a.n_threads = threads;
+            check(common::run_cpu_expert(a, "test").ok(), "down by column run ok");
+            if (want[0] == 7.0f) want = got;
+            check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0, what);
+        }
+    };
+    p.up_weights = up.data();
+    p.down_weights = down.data();
+    same("down by row with any thread count");
+    p.down_weights = turned.data();
+    p.down_by_column = true;
+    same("down by column has the bits of down by row");
+    p.up_weights = p.down_weights = nullptr;
+    p.blobs = blobs.data();
+    same("ungated experts named by address");
+
+    std::vector<float> h(static_cast<size_t>(n_ff));
+    for (float& f : h) f = rng32() % 4 == 0 ? static_cast<float>(rng32() % 1000) / 100.0f : 0.0f;
+    const float* act = h.data();
+    std::vector<float> got(static_cast<size_t>(n_embd));
+    float* out = got.data() + 32;
+    for (int r = 32; r < n_embd; ++r) {
+        const float by_row = common::cpu_detail::dot_row(QuantFormat::MXFP4, down.data() + r * (n_ff / 32) * 17, n_ff, act);
+        got[static_cast<size_t>(r)] = common::cpu_detail::dot_by_column(turned.data(), at, r, act);
+        check(std::memcmp(&by_row, &got[static_cast<size_t>(r)], sizeof by_row) == 0, "scalar by column has the bits of by row");
+    }
+#if defined(__GNUC__) && (defined(__x86_64__))
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
+        const std::vector<float> scalar = got;
+        check(common::cpu_expert_rows_by_column_avx2(turned.data(), n_embd, n_ff, &act, 1, &out, 32, n_embd - 32), "by column runs");
+        check(std::memcmp(got.data(), scalar.data(), got.size() * sizeof(float)) == 0, "the AVX2 kernel has the scalar's bits");
+    }
+#endif
+    p.down_fmt = QuantFormat::IQ4_NL;
+    CpuExpertArgs a;
+    a.plan = &p, a.x = x.data(), a.slot_out = want.data(), a.rows = rows, a.ids = ids, a.top_k = top_k;
+    check(common::run_cpu_expert(a, "test").status == Status::Refused, "only MXFP4 lies by column");
+}
+
 // slot_out holds each slot's own output: their weighted sum is `out`, and a skipped slot is left alone.
 void test_slot_outputs() {
     const int n_embd = 256, n_ff = 256, rows = 3, top_k = 2;
@@ -868,6 +945,7 @@ void test_slot_outputs() {
 int main() {
     test_avx2_rows_have_the_oracle_bits();
     test_engine_has_the_oracle_bits();
+    test_down_by_column();
     test_slot_outputs();
     test_q4_0_ungated_relu2();
     test_gated_formats();

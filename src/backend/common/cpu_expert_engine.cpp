@@ -255,6 +255,13 @@ void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols,
     }
 }
 
+void expert_rows_by_column(const uint8_t* m, int n_rows, int cols, const float* const* act, int nt, float* const* out,
+                           int r0, int rows) {
+    if (cpu_expert_avx2_available() && cpu_expert_rows_by_column_avx2(m, n_rows, cols, act, nt, out, r0, rows)) return;
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < rows; ++r) out[t][r] = cpu_detail::dot_by_column(m, {n_rows, cols}, r0 + r, act[t]);
+}
+
 // ---- grouped execution ------------------------------------------------------------------------------------------
 
 struct RunCtx {
@@ -349,7 +356,7 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
             out_ptrs[static_cast<size_t>(t)] =
                 ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) + static_cast<size_t>(task.r0);
         }
-        const uint8_t* up = ctx.up_blob + e * ctx.up_stride +
+        const uint8_t* up = (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.up_blob + e * ctx.up_stride) +
                             static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count, out_ptrs.data(),
                     len);
@@ -438,10 +445,14 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
         out_ptrs[static_cast<size_t>(t)] =
             ctx.delta + static_cast<size_t>(slot) * static_cast<size_t>(n_embd) + static_cast<size_t>(task.r0);
     }
-    const uint8_t* down = (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + 2 * ctx.up_matrix_bytes
-                                                      : ctx.down_blob + e * ctx.down_stride) +
-                          static_cast<int64_t>(task.r0) * ctx.down_row_bytes;
-    expert_rows(ctx.plan->down_fmt, down, ctx.down_row_bytes, n_ff, act_ptrs.data(), count, out_ptrs.data(), len);
+    const uint8_t* down = ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + (ctx.gated ? 2 : 1) * ctx.up_matrix_bytes
+                                                     : ctx.down_blob + e * ctx.down_stride;
+    if (ctx.plan->down_by_column) {
+        expert_rows_by_column(down, n_embd, n_ff, act_ptrs.data(), count, out_ptrs.data(), task.r0, len);
+        return;
+    }
+    expert_rows(ctx.plan->down_fmt, down + static_cast<int64_t>(task.r0) * ctx.down_row_bytes, ctx.down_row_bytes, n_ff,
+                act_ptrs.data(), count, out_ptrs.data(), len);
 }
 
 void run_task(const RunCtx& ctx, const RowTask& task) {
@@ -480,10 +491,10 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
             return fail("gated plan needs gate_up_weights or gate_weights+up_weights");
         }
     } else {
-        if (plan->up_weights == nullptr) {
+        if (plan->blobs == nullptr && plan->up_weights == nullptr) {
             return fail("ungated plan needs up_weights (gate_up_weights is not used)");
         }
-        if (one_blob || plan->gate_weights != nullptr) {
+        if (plan->gate_up_weights != nullptr || plan->gate_weights != nullptr) {
             return fail("ungated plan must not carry gate/gate_up weights");
         }
     }
@@ -502,6 +513,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (capped && (!gated || !(plan->gate_softcap > 0.0f) || !(plan->up_softcap > 0.0f) ||
                    (activation != ActivationKind::SwiGLU && activation != ActivationKind::SiLU)))
         return refuse("soft caps need a gated SwiGLU and both caps");
+    if (plan->down_by_column && (plan->down_fmt != QuantFormat::MXFP4 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
+        return refuse("down weights by column need MXFP4 and multiples of 32");
     const int64_t gu_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gu_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
@@ -535,7 +548,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         }
     }
 
-    constexpr int kRowChunk = 64;
+    // By column, 128 rows are one cache line of every column.
+    const int up_chunk = 64, down_chunk = plan->down_by_column ? 128 : 64;
     thread_local std::vector<std::pair<int32_t, int>> picks;   // expert and slot of every assignment
     thread_local std::vector<int32_t> used;
     thread_local std::vector<int32_t> place;   // of an expert in `used`; -1 for every other one, and for all between calls
@@ -620,11 +634,10 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         // Every up/gate task is claimed before the first down task, so a down task waits only for tasks already running.
         tasks.clear();
         for (const bool down : {false, true}) {
-            const int rows = down ? n_embd : n_ff;
+            const int rows = down ? n_embd : n_ff, chunk = down ? down_chunk : up_chunk;
             for (int e = 0; e < n_used; ++e) {
-                if (!down) up_left[static_cast<size_t>(e)].store((rows + kRowChunk - 1) / kRowChunk);
-                for (int r0 = 0; r0 < rows; r0 += kRowChunk)
-                    tasks.push_back({down, e, r0, std::min(r0 + kRowChunk, rows)});
+                if (!down) up_left[static_cast<size_t>(e)].store((rows + chunk - 1) / chunk);
+                for (int r0 = 0; r0 < rows; r0 += chunk) tasks.push_back({down, e, r0, std::min(r0 + chunk, rows)});
             }
         }
         const RowTask* list = tasks.data();

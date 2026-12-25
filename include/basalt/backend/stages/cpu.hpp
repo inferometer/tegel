@@ -36,10 +36,13 @@ struct CpuExpertPlan {
     int64_t gate_expert_stride = 0;
     int64_t up_expert_stride = 0;
     int64_t down_expert_stride = 0;
-    /// Fused gated experts that do not lie one stride apart: optional [n_expert], where each one's gate, up and down rows
-    /// start, one after another. The weights and strides above are not read then.
+    /// Experts that do not lie one stride apart: optional [n_expert], where each one's gate (gated only), up and down
+    /// matrices start, one after another. The weights and strides above are not read then.
     const uint8_t* const* blobs = nullptr;
     bool gated = true;
+    /// Every expert's down matrix lies by column (expert_math::ByColumn): hidden values of zero then cost nothing.
+    /// MXFP4 only, n_embd and n_ff multiples of 32.
+    bool down_by_column = false;
     uint32_t flags = 0;
     float relu2_cap = 0.0f;   ///< ungated ReLU2: max(cap tanh(x / cap), 0)^2 (0: no cap)
     float gate_softcap = 0.0f, up_softcap = 0.0f;   ///< gated SwiGLU: a cap tanh(x / cap) of the gate's factor and of up (0: none)

@@ -77,9 +77,9 @@ struct Group {
 /// Sixteen small integers as the upper two bytes of their floats; the lower two are zero up to 8 significant bits.
 struct NibbleFloats {
     alignas(16) uint8_t b2[16], b3[16];
-    constexpr NibbleFloats(const int (&v)[16]) : b2{}, b3{} {
+    constexpr NibbleFloats(const int (&v)[16], float unit = 1.0f) : b2{}, b3{} {
         for (int i = 0; i < 16; ++i) {
-            const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(v[i]));
+            const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(v[i]) * unit);
             b2[i] = static_cast<uint8_t>(u >> 16);
             b3[i] = static_cast<uint8_t>(u >> 24);
         }

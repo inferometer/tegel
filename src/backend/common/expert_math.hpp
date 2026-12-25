@@ -106,4 +106,17 @@ EXPERT_HD inline float swiglu_softcapped(float g, float u, float gate_cap, float
     return softcap(g, gate_cap) / one_plus_exp_neg(g) * softcap(u, up_cap);
 }
 
+/// Where an MXFP4 matrix stored by column has its bytes, as many as by row; rows and cols are multiples of 32.  The
+/// scale bytes come first, a run of all rows for each 32 columns.  Then every lane has its columns one after another,
+/// l, l + 32, ...: a column's codes, 16 bytes for 32 rows, the first 16 rows in the low nibbles.
+struct ByColumn {
+    int rows = 0, cols = 0;
+    EXPERT_HD int64_t scale(int r, int c) const { return static_cast<int64_t>(c / 32) * rows + r; }
+    EXPERT_HD int64_t code(int r, int c) const {
+        const int64_t blocks = cols / 32;
+        return blocks * rows + (c % 32 * blocks + c / 32) * (rows / 2) + r / 32 * 16 + r % 16;
+    }
+    EXPERT_HD static int shift(int r) { return (r & 16) >> 2; }   ///< of the nibble in its byte
+};
+
 }  // namespace basalt::backend::expert_math
