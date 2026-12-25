@@ -3,7 +3,6 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/backend/types.hpp"
-#include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 
@@ -200,7 +199,7 @@ bool Stage::buffers(std::string& err) {
         top_scratch_ = a, attend_scratch_ = b;
     }
     if (head_.w && (!take(logits_, static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err))) return false;
-    if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
+    if (s_.first == 0 && !take_host(emb_h_, R * matrix_bytes(kBf16, 1, g_.n_embd), err)) return false;
     if (!take_host(pos_h_, R, err) || !take_host(ids_h_, R * k, err) || !take_host(lat_h_, R * L, err) || !take_host(pairs_h_, R * k * L, err) ||
         !take_host(off_h_, R * k, err))
         return false;
@@ -279,16 +278,11 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err)) return false;   // the last chunk may still read emb_h_
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
-        float* to = emb_h_ + static_cast<size_t>(r) * E;
-        if (t->type == kQ8)
-            for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
-        else
-            for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
+        std::memcpy(emb_h_ + static_cast<size_t>(r) * row, s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row, row);
     }
     // no block has written its update yet
-    if (!good(cudaMemcpyAsync(upd_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
-    replicate_streams(upd_, rows, E, streams_, stream_);
+    if (!good(cudaMemcpyAsync(upd_, emb_h_, static_cast<size_t>(rows) * row, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
+    embed_coded(reinterpret_cast<const uint8_t*>(upd_), t->type == kQ8, rows, E, streams_, stream_);
     return true;
 }
 

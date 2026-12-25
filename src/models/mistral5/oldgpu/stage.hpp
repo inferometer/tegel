@@ -147,7 +147,7 @@ private:
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
     float* logits_ = nullptr;
     // host memory the card reads or writes
-    float* emb_h_ = nullptr;
+    uint8_t* emb_h_ = nullptr;           ///< as the pack stores them
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
     float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
     uint8_t* off_h_ = nullptr;

@@ -7,6 +7,8 @@
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/rows.hpp"
 
+#include "basalt/artifact/dequant.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -509,6 +511,33 @@ void expert_sum() {
     cudaFreeHost(host);
 }
 
+void token_rows() {
+    const int rows = 3, width = 3072;
+    for (const bool q8 : {true, false}) {
+        std::vector<uint8_t> coded(static_cast<size_t>(rows) * (q8 ? width / 32 * 34 : width * 2));
+        for (uint8_t& b : coded) b = static_cast<uint8_t>(rng());
+        std::vector<float> want(static_cast<size_t>(rows) * width);
+        if (q8)
+            for (size_t b = 0; b < want.size() / 32; ++b) {
+                coded[b * 34 + 1] &= 0xbf;   // a finite scale
+                basalt::dequantize_q8_0(&coded[b * 34], &want[b * 32]);
+            }
+        else
+            for (size_t i = 0; i < want.size(); ++i) {
+                coded[i * 2 + 1] &= 0xbf;
+                want[i] = basalt::bf16_to_fp32(basalt::read_u16(&coded[i * 2]));
+            }
+        Dev<uint8_t> d(coded);
+        Dev<float> out(want.size() * kStreams);
+        oldgpu::embed_coded(d.p, q8, rows, width, out.p, nullptr);
+        const std::vector<float> got = out.host();
+        bool equal = true;
+        for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
+            for (size_t s = 0; s < static_cast<size_t>(kStreams); ++s) equal &= same(got, (r * kStreams + s) * width, want, r * width, width);
+        expect(equal, std::string("token rows in ") + (q8 ? "Q8_0" : "BF16") + " have the host's bits in every stream");
+    }
+}
+
 void layernorm_rows() {
     const int rows = 6, width = 3072;
     const std::vector<float> x = normal(static_cast<size_t>(rows) * width, 3.0f), a = normal(width), b = normal(width);
@@ -541,7 +570,8 @@ int main() {
         routed_experts();
         sparse_attention();
         recurrence();
-    expert_sum();
+        expert_sum();
+        token_rows();
         layernorm_rows();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));
