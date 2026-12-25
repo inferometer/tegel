@@ -44,16 +44,18 @@ struct RowList {
     }
 };
 
-/// Puts a row's list, on the host now, behind the tokens in `out`; its first value is token `from`'s, after all of them.
-/// False when it was cut short.
+/// Joins a row's list, on the host now, to those in `out` of the shares before; its first value is token `from`'s.  False
+/// when it was cut short.
 inline bool add_listed(const TopLogit* list, int n, int32_t from, model::ShortList& out) {
     if (list->index >= top_room(n)) return false;
     std::vector<TopLogit> all(list + 1, list + 1 + list->index);
     std::sort(all.begin(), all.end(), [](const TopLogit& a, const TopLogit& b) { return a.index < b.index; });
+    model::ShortList share;
     for (const TopLogit& t : all) {
-        out.ids.push_back(from + t.index);
-        out.logits.push_back(t.value);
+        share.ids.push_back(from + t.index);
+        share.logits.push_back(t.value);
     }
+    model::join_share(out, share);
     return true;
 }
 

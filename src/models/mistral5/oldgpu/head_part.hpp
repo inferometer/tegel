@@ -32,7 +32,7 @@ public:
     bool give(float* logits, std::string& err);
     bool list(int n, std::string& err);
     bool wait(std::string& err);
-    /// Puts the list behind the tokens in `out`; false when it was cut short.
+    /// Joins the list to the first rows' in `out`; false when it was cut short.
     bool add_listed(int n, model::ShortList& out) const { return basalt::oldgpu::add_listed(list_.host, n, static_cast<int32_t>(first_), out); }
     int rows() const { return m_.n_out; }
 
