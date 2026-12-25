@@ -39,9 +39,9 @@ free RAM, started without the expert profile that an installed Tegel loads by it
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
 
-Not in the table: on rented cards, before this version, the same Qwen4 pack with the same context ran on a Tesla P100, which read
-2,047 tokens at 191 to 219 tok/s and wrote at 57, and on a GTX 1660 SUPER (6 GB), at 162 and about 38
-(6ee00e193). Faster prompt code for the P100 is done and comes with a later version.
+Not in the table: on rented cards the same Qwen4 pack with the same context read 2,047 tokens at 191 tok/s on a Tesla P100, and at
+162 on a GTX 1660 SUPER (6 GB), which wrote at about 38 (6ee00e193). Faster prompt code for both cards is written, but not in this
+version yet.
 
 ### From a clone to a chat
 
