@@ -202,13 +202,24 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
 - UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
 - UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the
-  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there, since the small
-  file gains little speed. GTX 1660 SUPER, context 17,000, prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
+  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the
+  small file gains little speed. With 16 GB take UD-IQ1_S: UD-IQ4_XS does not start there. GTX 1660 SUPER, context 17,000,
+  prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
 
   | Pack | Size | Experts on the card | Experts in RAM | Reading, tok/s | Writing, tok/s |
   |---|---|---|---|---|---|
   | UD-IQ4_XS | 32.6 GB | 1,592 of 10,240 | 13.2 GiB | 627, 625 | 49.7, 49.7 |
   | UD-IQ1_S | 22.0 GB | 4,073 of 10,240 | 3.4 GiB | 590, 581 | 58.2, 57.3 |
+
+  UD-IQ1_S through the server with less and less free RAM, context 8,192, K/V in int8, two prompts of 5,511 tokens, 256 written, the file
+  not in RAM before the start, on two NVMe drives as one. The text was the same in every row. A slower drive will hurt more with 8 GiB.
+
+  | Free RAM | Experts the card lacks | Reading, tok/s | Writing, tok/s | Read from the drive |
+  |---|---|---|---|---|
+  | 60 GiB | in RAM | 572, 588 | 53.6, 53.9 | 9 GiB |
+  | 14 GiB | in RAM | 575, 592 | 53.9, 53.9 | 9 GiB |
+  | 10 GiB | in the mapped file | 557, 583 | 51.9, 51.8 | 9 GiB |
+  | 8 GiB | in the mapped file | 215, 425 | 48.2, 47.9 | 77 GiB |
 
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`
   ([download and commands](../model-file/mistral5.md#gguf-conversion-nemochonk)). An IQ3 build only when the RAM is too small for
