@@ -39,14 +39,14 @@ GTX 16 cards (TU116 and TU117) count as sm_75 like RTX 20 but have no tensor cor
 right bits, only many times slower. So Tegel reads long prompts on them by the arithmetic of a GTX 10, with byte dot products and
 FP32 attention, and says so in the log ("CUDA0 has no tensor cores"). Measured on a GTX 1660 SUPER (6 GB, 130 W):
 
-| | With the code of RTX 20 (6ee00e193) | As a GTX 10 (ebe81a749) |
+| | With the code of RTX 20 (6ee00e193) | As a GTX 10 (b1aa53c65) |
 |---|---|---|
 | 512 rows times an IQ4_XS matrix of 4096 x 4096, 8-bit activations | 8.2 ms | 2.0 ms |
-| Qwen4-35B-A3B UD-IQ4_XS, reading 2,047 tokens | 163 tok/s | 624 tok/s |
-| the same, reading 15,999 tokens | 156 tok/s | 624 tok/s |
+| Qwen4-35B-A3B UD-IQ4_XS, reading 2,047 tokens | 163 tok/s | 627 tok/s |
+| the same, reading 15,999 tokens | 156 tok/s | 625 tok/s |
 
 `oldgpu_types_bench` gives the first row; an RTX 2070 takes 0.72 ms there. The others are means of two cold runs with a context of
-17,000 and K/V in FP16, programs with sha256 5260317a318d and a98fe4fe3ce4.
+17,000 and K/V in FP16, programs with sha256 5260317a318d and 733a5614b2b8.
 
 | Type | A few rows | Prompt chunks |
 |---|---|---|
@@ -201,8 +201,15 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
 - UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
-- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is
-  probably also the least accurate; that has not been measured, and its speed not either.
+- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the
+  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there, since the small
+  file gains little speed. GTX 1660 SUPER, context 17,000, prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
+
+  | Pack | Size | Experts on the card | Experts in RAM | Reading, tok/s | Writing, tok/s |
+  |---|---|---|---|---|---|
+  | UD-IQ4_XS | 32.6 GB | 1,592 of 10,240 | 13.2 GiB | 627, 625 | 49.7, 49.7 |
+  | UD-IQ1_S | 22.0 GB | 4,073 of 10,240 | 3.4 GiB | 590, 581 | 58.2, 57.3 |
+
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`
   ([download and commands](../model-file/mistral5.md#gguf-conversion-nemochonk)). An IQ3 build only when the RAM is too small for
   that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is expected

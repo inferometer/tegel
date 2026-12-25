@@ -27,9 +27,11 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
-| GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 624 | 49.6 | ebe81a749 |
-| the same | the same | 15,999 | 624 | 51.0 | ebe81a749 |
-| RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | the same | 2,047 | 1,234 | 53.8 | 6ee00e193 |
+| GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 627 | 49.7 | b1aa53c65 |
+| the same | the same | 15,999 | 625 | 49.7 | b1aa53c65 |
+| the same | Qwen4-35B-A3B UD-IQ1_S | 2,047 | 590 | 58.2 | b1aa53c65 |
+| the same | the same | 15,999 | 581 | 57.3 | b1aa53c65 |
+| RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 1,234 | 53.8 | 6ee00e193 |
 | the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
 | Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
 | the same | the same | 15,999 | 2,166 | 72.5 | 6ee00e193 |
