@@ -5,8 +5,11 @@
 
 #include "models/mistral5/oldgpu/head_part.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
+#include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/routing.hpp"
+#include "oldgpu/row_experts.hpp"
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
@@ -19,7 +22,7 @@
 
 namespace basalt::models::mistral5::oldgpu {
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
-using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
+using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
 
 class Stage {
 public:
@@ -110,8 +113,8 @@ private:
     /// The matrix `name`, or its parts `name.0`, `name.1`, ... from the first row on.
     bool joined(const std::string& name, int64_t n_out, int64_t n_in, Joined& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
-    /// The stage's setup in the experts' terms.
-    RoutedExperts::Setup experts_setup() const;
+    /// The stage's setup in the experts' terms, once its blocks are known.
+    RoutedExperts::Setup experts_setup();
     bool load(std::string& err);
     bool buffers(std::string& err);
 
@@ -138,6 +141,7 @@ private:
     Dense dense_;
     Dense::Room dense_room_;
     const float *readout_ = nullptr, *output_norm_ = nullptr;
+    std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     RoutedExperts experts_;
 
     // the conversation

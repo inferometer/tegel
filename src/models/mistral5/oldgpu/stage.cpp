@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/stage.cpp - see stage.hpp.
 #include "models/mistral5/oldgpu/stage.hpp"
 
+#include "basalt/backend/types.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
@@ -22,11 +23,25 @@ bool good(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+/// `n` of the pack's MoE layers.
+basalt::oldgpu::ExpertShape expert_shape(const Geometry& g, const ExpertLayer* layers, int n) {
+    basalt::oldgpu::ExpertShape s;
+    s.n_in = g.n_latent, s.n_ff = g.n_ff_exp, s.n_expert = g.n_expert, s.n_used = g.n_used;
+    for (int i = 0; i < n; ++i) {
+        int elems = 1, bytes = 0;
+        backend::quant_block_geometry(backend::quant_format_from_type(static_cast<uint16_t>(layers[i].gu_type)), elems, bytes);
+        const size_t down_at = static_cast<size_t>(g.n_ff_exp) * static_cast<size_t>(g.n_latent / elems * bytes);
+        s.layers.push_back({layers[i].gu_type, layers[i].d_type, layers[i].offset, static_cast<size_t>(layers[i].blob_bytes), 0, down_at, 0});
+    }
+    return s;
+}
+
 }  // namespace
 
 Stage::~Stage() {
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
+    experts_.close();   // its cards' queued work reads and writes the memory below
     cudaStreamSynchronize(stream_);
     for (void* p : owned_) backend::WeightMemory::instance().free(p);
     for (void* p : owned_host_) cudaFreeHost(p);
@@ -209,13 +224,16 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
-RoutedExperts::Setup Stage::experts_setup() const {
+RoutedExperts::Setup Stage::experts_setup() {
     RoutedExperts::Setup e;
-    e.geo = &g_;
+    if (n_moe_ > 0)
+        expert_model_ = std::make_unique<basalt::oldgpu::RowExperts>(expert_shape(g_, &s_.pack->experts[static_cast<size_t>(first_moe_)], n_moe_),
+                                                                     basalt::oldgpu::ExpertActivation{0.0f, g_.clamp}, "mistral5");
+    e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
-    e.layers = n_moe_ > 0 ? &s_.pack->experts[static_cast<size_t>(first_moe_)] : nullptr;
-    e.n_layers = n_moe_;
+    e.all_layers = n_moe_ == g_.n_moe;
+    e.log = "basalt mistral5";
     e.max_rows = s_.chunk;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
