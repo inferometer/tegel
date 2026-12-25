@@ -239,7 +239,8 @@ public:
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
     /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
-    bool lookup_drafts() const { return o_.serve && o_.suffix_draft > 0; }
+    /// Not under --reproducible, whose policy cannot measure what a row costs here and would take every such window.
+    bool lookup_drafts() const { return o_.serve && o_.suffix_draft > 0 && !o_.reproducible; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;

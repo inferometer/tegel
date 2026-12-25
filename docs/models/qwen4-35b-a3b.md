@@ -169,8 +169,10 @@ On the GPUs the old-GPU runtime serves, the draft layer is a pack of its own:
 next-n block, and `--mtp MTP.basalt` loads it. Windows hold up to 4 tokens, the draft head adds the context's own tokens to its
 list, and the output is that of plain decode. A server also drafts without the pack: where the reply repeats text of the
 conversation (an edited file, a quoted function), the tokens that followed the earlier occurrence fill the window, at no cost
-in VRAM. The engine measures what a window costs on the machine and takes one only where it pays; `--suffix-draft 0` or
-`--spec 1` turns it off.
+in VRAM. This lookup is tried by default: the engine times its windows and stops taking those that cost more than their
+tokens are worth, which costs some speed at first where the CPU computes many experts. No card run has measured it yet;
+`--suffix-draft 0` or `--spec 1` is the way back to plain decode, and `--reproducible`, which cannot time a window, keeps
+plain decode without the draft layer.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
 configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's
