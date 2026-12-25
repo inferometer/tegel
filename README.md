@@ -1,7 +1,7 @@
 # Tegel
 
-Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, RTX 20 and RTX 30 (Pascal, Turing
-and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB: the card holds
+Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, GTX 16, RTX 20 and RTX 30 (Pascal,
+Turing and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB: the card holds
 the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU computes with them. A
 second card can take part of the work. The branch is `oldgpu/main`.
 
@@ -10,7 +10,7 @@ and its requirements are for Blackwell cards and do not apply here.
 
 | | Runs on old cards |
 |---|---|
-| Tuned | Qwen4-35B-A3B, Qwen3.8-Flash-Next, NemoChonk Nano (`mistral5`) |
+| Tuned | Qwen4-35B-A3B, [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards), [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`; run on an RTX 3070 with an RTX 2070 SUPER, not yet on a GTX 10) |
 | Runs, less tuned | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md), [Inkling 2 Mini](docs/oldgpu/INKLING2.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [Nemotron Cascade 3](docs/models/nemotron-cascade3.md); each page says what has been tested |
 | Not yet | the other models, images and video |
 
@@ -27,29 +27,48 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
+| RTX 3060 12 GB (120 W, PCIe 3.0 x16), 2x Xeon E5-2673 v4 | the same | 2,047 | 1,234 | 53.8 | 6ee00e193 |
+| the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
+| Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
+| the same | the same | 15,999 | 2,166 | 72.5 | 6ee00e193 |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
 
 K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of
 free RAM, started without the expert profile that an installed Tegel loads by itself.
 
+The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
+
+Not in the table: on rented cards, before this version, the same Qwen4 pack with the same context ran on a Tesla P100, which read
+2,047 tokens at 191 to 219 tok/s and wrote at 57, and on a GTX 1660 SUPER (6 GB), at 162 and about 38. Faster prompt code for the P100
+is done and comes with a later version.
+
 ### From a clone to a chat
 
 You need:
 
-- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below.
-- 32 GB of RAM for the pack of this example, and 70 GB of free disk (32 GB of downloads and the pack made from them).
-- CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card:
+- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below. Windows is not supported for these cards, and WSL2 has not been
+  tried with them.
+- 32 GB of RAM for the pack of this example. With 24 GB (21.5 GiB free) it wrote about 12 % slower, and with 16 GB (14 GiB free) the
+  start was refused, both with an 8 GB card imitated on a larger one.
+- 70 GB of free disk: 32 GB of downloads and the pack made from them.
+- Ninja, Git, and CMake 3.30 or newer. Ubuntu 24.04 has CMake 3.28, which stops at the presets with `Unrecognized "version" field`.
+  With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, `uv tool install cmake` gets a current one.
+- The toolkit and compiler of your card:
 
 | Card | Driver | CUDA toolkit | Compiler |
 |---|---|---|---|
-| RTX 20, RTX 30 | 580 or newer | 13.0 or newer | GCC 13 or newer |
+| RTX 20, RTX 30, GTX 16 | 580 or newer | 13.0 or newer | GCC 13 or newer |
 | GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
-With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
-[patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
+GTX 16 cards build like RTX 20, not like GTX 10. They have no tensor cores, so they read prompts slowly
+([tensor types](docs/oldgpu/TENSOR_TYPES.md#kernels-any-model-can-call)). Of all cards with less than 8 GB, only the GTX 1660 SUPER
+above has run a model so far.
 
-**1. Build.** For RTX 20 and RTX 30, with `nvcc` on the `PATH`:
+On Ubuntu 25.04 and newer (glibc 2.41 on), one header of CUDA 12.9 and 13.0 needs a small patch before the build:
+[the command](docs/oldgpu/TOOLCHAIN.md#7-the-cuda-header-patch-for-glibc-241-or-newer). Ubuntu 24.04 does not need it.
+
+**1. Build.** For RTX 20, RTX 30 and GTX 16, with `nvcc` on the `PATH`:
 
 ```sh
 git clone -b oldgpu/main https://github.com/inferometer/tegel
@@ -66,7 +85,7 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
 ```
 
 `61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
-30. A Tesla P100 takes `60-real` in place of `61-real`; it reads prompts slowly so far.
+30. A Tesla P100 takes `60-real` in place of `61-real`.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
@@ -82,6 +101,11 @@ uv tool run --from huggingface-hub hf download unsloth/Qwen4-35B-A3B-GGUF --incl
 
 The converter warns that your own packs are slower than Basalt's official ones. That is about Blackwell cards; old cards cannot run
 those. The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
+
+The example leaves out the model's draft layer, so it writes without drafting. On old cards that layer is a
+[pack of its own](docs/models/qwen4-35b-a3b.md#drafting).
+
+The page of each other model in the first table has its own download and convert commands.
 
 **3. Start the server.** Save this as `basalt_config.json`:
 
