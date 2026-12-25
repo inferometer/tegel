@@ -28,6 +28,9 @@ using LockProgress = std::function<void(uint64_t done)>;
 /// locked in chunks (a prefix stays locked when a later chunk is refused) and `progress` hears each one finish.
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
 
+/// Why lock_resident would be refused `bytes` more, or empty: asked of the OS without touching a page.
+std::string lock_refusal(uint64_t bytes);
+
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 

@@ -244,7 +244,8 @@ and the audio daemons faulting beside it. Parked K/V is now page-locked for as l
 whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
 locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
 pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
-total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+total beside the bytes it parked. Most Linux desktops allow 8 MiB; the server then says so once at its start. `memlock` in
+/etc/security/limits.conf raises the limit, for a service `LimitMEMLOCK=infinity`. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more; what stops hurting is the switch.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
