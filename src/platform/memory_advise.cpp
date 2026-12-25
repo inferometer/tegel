@@ -3,6 +3,9 @@
 // allocations, the page size.
 #include "memory_internal.hpp"
 
+#include <fstream>
+#include <string>
+
 namespace basalt::platform {
 
 #if defined(_WIN32)
@@ -65,6 +68,9 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     // view of the same file gets the prefetch from the overload above.
     (void) fd; (void) offset; (void) bytes;
 }
+
+void advise_random(const void*, uint64_t) {}
+uint64_t drive_read_bytes() { return 0; }
 #else
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
@@ -89,6 +95,21 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || !read_ahead_enabled()) return;
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
         (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
+}
+
+void advise_random(const void* p, uint64_t bytes) {
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, from = ((uintptr_t) p + pg - 1) & ~(pg - 1), to = ((uintptr_t) p + bytes) & ~(pg - 1);
+    if (p != nullptr && from < to) (void) madvise((void*) from, (size_t) (to - from), MADV_RANDOM);
+}
+
+uint64_t drive_read_bytes() {
+    std::ifstream io("/proc/self/io");
+    std::string name;
+    uint64_t v = 0;
+    while (io >> name >> v)
+        if (name == "read_bytes:") return v;
+    return 0;
 }
 #endif
 

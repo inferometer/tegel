@@ -228,7 +228,9 @@ public:
     int feed_rows() const override { return static_cast<int>(long_feed() ? long_rows_ : usual_rows_); }
     int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens, read_from_ = -1; }
-    void coming(std::span<const int32_t> tokens) override { prompt_rows_.coming(tokens); }
+    void coming(std::span<const int32_t> tokens) override;
+    int64_t coming_tokens_ = 0;      // of the prompt being read, and what the drives had given before it
+    uint64_t drive_before_ = 0;
     bool hold(int64_t positions) override;
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
@@ -1466,6 +1468,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_base_ = mt.data;
         has_ple_ = true;
         if (!readable("PLE table", mt)) return false;
+        platform::advise_random(ple_table_base_, static_cast<uint64_t>(ple_table_rows_ * ple_table_row_bytes_));   // a row not asked for in time costs its own page
     } else if (has_ple_weights) {
         err_ = "pack has blk.1.ple_key.weight but no per_layer_token_embd.weight PLE table";
         return false;
@@ -2670,6 +2673,17 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
                           static_cast<double>(kv_.backing()) / 1073741824.0, static_cast<double>(later + kv_.backing()) / 1073741824.0,
                           static_cast<long long>(o_.max_context), static_cast<long long>(places_in(tier_.mapped_bytes() - static_cast<int64_t>(later))));
     return true;
+}
+
+void OldGpuQwen4Runtime::coming(std::span<const int32_t> tokens) {
+    const int64_t read = coming_tokens_ - prompt_rows_.left();
+    prompt_rows_.coming(tokens);
+    const uint64_t drive = has_ple_ ? platform::drive_read_bytes() : 0, got = drive - drive_before_;
+    if (read > 0 && got >= 1 << 20)
+        basalt::log::info("basalt generate", "%lld prompt tokens: %.1f MB read from the drive, %.2f of a page for every n-gram row", static_cast<long long>(read),
+                          static_cast<double>(got) / 1e6, static_cast<double>(got) / static_cast<double>(read * basalt::kernels::PLE_N_HEADS * 4096));
+    coming_tokens_ = static_cast<int64_t>(tokens.size());
+    drive_before_ = drive;
 }
 
 void OldGpuQwen4Runtime::ask_ple_rows(const uint32_t* ids, size_t n) const {

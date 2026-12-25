@@ -512,6 +512,12 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
     return room >= read_bytes;
 }
 
+/// Tells the OS that the pages wholly inside [p, p + bytes) of a mapped file view are touched here and there: a fault then
+/// reads its own page and nothing around it.  Ranges asked for by `advise_willneed` are read as before.  Nothing on Windows.
+void advise_random(const void* p, uint64_t bytes);
+/// The bytes this process has had read from drives so far, 0 where the system does not say.
+uint64_t drive_read_bytes();
+
 /// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
 bool read_ahead_enabled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.
