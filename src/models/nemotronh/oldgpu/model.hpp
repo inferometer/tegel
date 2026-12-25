@@ -8,6 +8,7 @@
 #include "models/nemotronh/oldgpu/stage.hpp"
 #include "oldgpu/second_stage.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,8 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    /// Never leaves a long prompt a last chunk of so few rows that it would be computed as single rows are.
+    int next_rows(int64_t left) const override { return static_cast<int>(left <= chunk_ ? left : std::min<int64_t>(chunk_, left - Stage::kFewRows - 1)); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;

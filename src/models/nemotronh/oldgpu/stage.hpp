@@ -23,6 +23,7 @@ using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExper
 
 class Stage {
 public:
+    static constexpr int kFewRows = 64;    ///< a prompt of at most this many has the bits of single rows
     struct Setup {
         const Pack* pack = nullptr;
         const uint8_t* file = nullptr;     ///< the pack in host memory
@@ -31,6 +32,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        bool cores = false;                ///< every card of the run has tensor cores, so long prompts may use them
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
     ~Stage();
@@ -59,7 +61,6 @@ public:
 
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or the shared expert takes at once
-    static constexpr int kFewRows = 64;            ///< a prompt chunk of at most this many has the bits of single rows
 
     struct Layer {
         char kind = 0;                             ///< M, * or E
@@ -83,7 +84,7 @@ private:
     bool buffers(std::string& err);
     bool open_experts(std::string& err);
 
-    /// `cores`: see Dense::run.
+    /// `cores`: the products of a long prompt, whose sums round otherwise than a row's; see Dense::run.
     bool mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);

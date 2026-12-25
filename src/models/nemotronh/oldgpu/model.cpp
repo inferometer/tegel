@@ -59,6 +59,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err_)) return fail(err_);
     const bool split = req.gpus.cards.size() > 1;
+    s.cores = has_tensor_cores(s.device) && (!split || has_tensor_cores(req.gpus.cards[1].device));
     if (split) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);

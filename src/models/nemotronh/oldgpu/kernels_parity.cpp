@@ -160,7 +160,7 @@ void mamba() {
     as_first_card("mamba: the state", whole.state);
 }
 
-void attention() {
+void attention(int device) {
     std::mt19937 rng(12);
     const int kv_heads = 2, heads = kv_heads * kGroupHeads, rows = 75;
     const int64_t pos0 = 470, keys = pos0 + rows;
@@ -197,7 +197,7 @@ void attention() {
     }
     expect(alone, "attention: the same bits row by row");
     as_first_card("attention", all);
-    if (!has_tensor_cores()) return;
+    if (!has_tensor_cores(device)) return;
     attend_prompt(dq.p, kv_heads, pos0, rows, kv.p, out.p, nullptr);
     const Floats many = out.host();
     below(row_error(many, want, qw), 4e-3, "attention: on the tensor cores");
@@ -260,7 +260,7 @@ int main() try {
         cudaSetDevice(d);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         mamba();
-        attention();
+        attention(d);
         glue();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));
