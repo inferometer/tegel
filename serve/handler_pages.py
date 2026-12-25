@@ -60,9 +60,8 @@ def page_routes(router, shared):
 
         def _benchinfo(self):
             svc = router.shown()
-            slots = sum(r.slot_stats()["total"] for r in router.replicas_for(svc))
-            self._json(200, benchinfo.document(svc, router.build() or {}, slots, shared.max_payload),
-                       {"Cache-Control": "no-store"})
+            doc = benchinfo.document(svc, router.replicas_for(svc), router.build() or {}, shared.max_payload)
+            self._json(200, doc, {"Cache-Control": "no-store"})
 
         def _control_body(self) -> bool:
             """Read the unused body before replying so the client sees no TCP reset."""

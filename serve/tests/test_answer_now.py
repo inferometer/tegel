@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.benchinfo import about_model, model_parts  # noqa: E402
+from serve.benchinfo import about_model, cards, model_parts  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process_lines import info_facts  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -283,10 +283,14 @@ class AnswerNowServer(unittest.TestCase):
         code, _, doc = self.request("/benchinfo")
         self.assertEqual((code, doc["schema"], doc["runtime"]["context_size"]),
                          (200, "inferometer.benchinfo", self.engine.max_context))
-        self.assertIs(doc["engine"]["spec_decoding"], False)
-        self.engine.spawn = ("basalt", ["--model", "/a/m.basalt", "--mtp", "/a/d.basalt"], None, None, None)
-        _, _, doc = self.request("/benchinfo")
-        self.assertEqual((doc["engine"]["spec_decoding"], doc["engine"]["spec_method"]), (True, "mtp"))
+        self.assertNotIn("spec_decoding", doc["engine"])              # the engine has not said
+        for facts, args, want in (("spec=2 lookup=0", [], (False, None)), ("spec=2 lookup=3", [], (True, "lookup")),
+                                  ("spec=2 lookup=3", ["--mtp", "/a/d.basalt"], (True, "mtp"))):
+            self.engine.info = info_facts("INFO " + facts)
+            self.engine.spawn = ("basalt", ["--model", "/a/m.basalt", "--kv", "fp4", *args], None, None, None)
+            _, _, doc = self.request("/benchinfo")
+            self.assertEqual((doc["engine"]["spec_decoding"], doc["engine"].get("spec_method")), want)
+        self.assertNotIn("kv_cache_type", doc["runtime"])             # the flag, not what the engine runs with
         self.assertNotIn("/a/", str(doc))
         self.assertEqual(doc["cache"]["cache_buster"], "nonce")
         self.assertTrue(doc["cache"]["prompt_cache"])
@@ -323,12 +327,18 @@ class AnswerNowServer(unittest.TestCase):
         self.engine.spawn = ("basalt", ["--model", "/a/m", "--prompt-cache", "0", "--vram-reserve-mib", "300"], None, None, None)
         self.engine.info = info_facts("INFO kv=int8 chunk=4096 spec=2 gpus=00000000:01:00.0 experts_vram_bytes=300 "
                                       "experts_ram_bytes=1000 experts_file_bytes=0 trunk_host_bytes=50")
+        cards.cache_clear()
+        self.addCleanup(cards.cache_clear)
         with mock.patch("serve.benchinfo.gpu_reader", Card):
             _, _, doc = self.request("/benchinfo")
+            self.engine.asleep = True
+            _, _, asleep = self.request("/benchinfo")
+        self.assertEqual(asleep["model"]["parts"], model["parts"])
+        self.assertNotIn("used", asleep["runtime"]["devices"][1])
         parts = doc["model"]["parts"]
         self.assertEqual(parts["experts"], {"bytes": 1000, "quant": "IQ4_XS", "vram_bytes": 300, "ram_bytes": 1000, "disk_bytes": 0})
-        self.assertEqual(parts["trunk"], {"bytes": 200, "vram_bytes": 150, "ram_bytes": 50, "disk_bytes": 0})
-        self.assertEqual(parts["engram"], {"bytes": 5000, "vram_bytes": 0, "disk_bytes": 5000})
+        self.assertEqual(parts["trunk"], {"bytes": 200, "vram_bytes": 150, "ram_bytes": 0, "disk_bytes": 50})
+        self.assertEqual(parts["engram"], {"bytes": 5000, "vram_bytes": 0, "ram_bytes": 0, "disk_bytes": 5000})
         self.assertEqual(doc["runtime"]["devices"], [{"vendor": "nvidia", "name": "Card 0", "vram_mb": 8192, "used": False},
                                                      {"vendor": "nvidia", "name": "Card 1", "vram_mb": 8192, "used": True}])
         self.assertEqual(doc["runtime"]["settings"], {"kv": "int8", "chunk": 4096, "spec": 2, "vram-reserve-mib": 300,
@@ -351,8 +361,11 @@ class AnswerNowServer(unittest.TestCase):
         meta = {"mtp": {"layers": [4]}, "tensors": {"blk.4.a": {"bytes": 30}, "blk.40.a": {"bytes": 7}}}
         self.assertEqual(model_parts(mf, meta), {"draft": {"bytes": 530, "quant": "Q5_K"}, "trunk": {"bytes": 7}})
         # a pack that says how many layers the drafter has, under names of its own
-        meta = {"mtp": {"layers": 1}, "tensors": {"mtp.fc.weight": {"bytes": 5}, "dspark.a": {"bytes": 6}, "blk.1.a": {"bytes": 7}}}
-        self.assertEqual(model_parts(pack("/a/m", {}), meta), {"draft": {"bytes": 11}, "trunk": {"bytes": 7}})
+        meta = {"mtp": {"layers": 1}, "tensors": {"mtp.fc.weight": {"bytes": 5}, "dspark.a": {"bytes": 6}, "blk.1.a": {"bytes": 7},
+                                                  "v.patch_embd.weight": {"bytes": 3}}}
+        self.assertEqual(model_parts(pack("/a/m", {}), meta), {"draft": {"bytes": 11}, "vision": {"bytes": 3}, "trunk": {"bytes": 7}})
+        # a record that is not as expected costs the description, not the start
+        self.assertEqual(about_model(pack("/a/m"), {"tensors": {"a": 5}}), {"file_name": "m", "file_bytes": 7000})
 
     def test_capabilities_in_props(self):
         """/props names Basalt and what it offers in one added key; llama.cpp's own fields stay as they were."""
