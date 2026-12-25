@@ -266,39 +266,46 @@ inline void all_rows(const Tab& tab, const RowJob& j) {
             dot_row<Dec, 1>(tab, row(r), j.cols, j.act + (j.nt - 1), j.out + (j.nt - 1), r);
 }
 
-/// The rows with activations put in kUnpacked's order, as many tokens at a time as `Floats` hold.
-template <int Floats, typename Dec, typename Tab>
-void unpacked_rows(const Tab& tab, const RowJob& j) {
-    constexpr int kTokens = 32;
-    alignas(64) float x[Floats];
-    const int fit = Floats / j.cols, most = fit < 2 ? 1 : fit < kTokens ? fit & ~1 : kTokens;   // even: pairs share a row
-    for (int from = 0; from < j.nt; from += most) {
-        const float* act[kTokens];
-        const int nt = j.nt - from < most ? j.nt - from : most;
-        for (int t = 0; t < nt; ++t) {
-            float* o = x + static_cast<size_t>(t) * static_cast<size_t>(j.cols);
-            act[t] = o;
-            for (const float *i = j.act[from + t], *end = i + j.cols; i != end; i += 32, o += 32)
-                for (int m = 0; m < 4; ++m)
-                    _mm256_store_ps(o + 8 * m, _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(i + 4 * m)),
-                                                                    _mm_loadu_ps(i + 4 * m + 16), 1));
-        }
-        all_rows<Dec>(tab, {j.w, j.row_bytes, j.cols, act, nt, j.out + from, j.rows});
+/// Room for n floats at a cache line, the thread's own and kept for its next call; null when there is none.
+inline float* reorder_room(size_t n) {
+    struct Room {
+        void* p = nullptr;
+        size_t n = 0;
+        ~Room() { _mm_free(p); }
+    };
+    static thread_local Room room;
+    if (room.n < n) {
+        _mm_free(room.p);
+        room.p = _mm_malloc(n * sizeof(float), 64);
+        room.n = room.p == nullptr ? 0 : n;
     }
+    return static_cast<float*>(room.p);
 }
 
 template <typename Dec, typename Tab>
 bool rows_impl(const Tab& tab, const RowJob& j) {
-    constexpr int kFloats = 16384, kWidest = 32768;
     if (j.cols % Dec::kElems != 0) return false;
     if constexpr (!kUnpackedOrder<Dec>) {
         all_rows<Dec>(tab, j);
-    } else if (j.cols <= (j.nt > 1 ? kFloats / 2 : kFloats)) {
-        unpacked_rows<kFloats, Dec>(tab, j);
-    } else if (j.cols <= kWidest) {
-        unpacked_rows<2 * kWidest, Dec>(tab, j);
     } else {
-        return false;
+        // Activations are reordered for an even number of tokens at a time, so that pairs share a decoded row.
+        constexpr int kFloats = 16384, kTokens = 32;
+        const int fit = kFloats / j.cols & ~1, most = fit < 2 ? 2 : fit < kTokens ? fit : kTokens;
+        float* x = reorder_room(static_cast<size_t>(most) * static_cast<size_t>(j.cols));
+        if (x == nullptr) return false;
+        for (int from = 0; from < j.nt; from += most) {
+            const float* act[kTokens];
+            const int nt = j.nt - from < most ? j.nt - from : most;
+            for (int t = 0; t < nt; ++t) {
+                float* o = x + static_cast<size_t>(t) * static_cast<size_t>(j.cols);
+                act[t] = o;
+                for (const float *i = j.act[from + t], *end = i + j.cols; i != end; i += 32, o += 32)
+                    for (int m = 0; m < 4; ++m)
+                        _mm256_store_ps(o + 8 * m, _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(i + 4 * m)),
+                                                                        _mm_loadu_ps(i + 4 * m + 16), 1));
+            }
+            all_rows<Dec>(tab, {j.w, j.row_bytes, j.cols, act, nt, j.out + from, j.rows});
+        }
     }
     return true;
 }

@@ -36,6 +36,8 @@ constexpr Type kTypes[] = {
     {QuantFormat::IQ2_S, nullptr}, {QuantFormat::IQ3_XXS, nullptr}, {QuantFormat::IQ3_S, nullptr},
 };
 
+constexpr int kWidest = 40960;   // columns tried; the rows have no limit
+
 int failures = 0;
 void fail(QuantFormat fmt, const char* what) {
     std::printf("FAIL: %s %s\n", quant_format_name(fmt), what);
@@ -54,8 +56,9 @@ void check_type(const Type& type, std::mt19937& rng) {
     const QuantFormat fmt = type.fmt;
     int elems = 0, bytes = 0;
     if (!detail::format_geometry(fmt, elems, bytes)) return fail(fmt, "has no geometry");
-    constexpr int rows = 33, tokens = 33;   // rows in kUnpacked's order take the tokens in several passes
-    for (const int cols : {elems, 3 * elems, 2560, 19968, 32768}) {   // 19,968: Muse Glimmer's hidden width
+    constexpr int many = 33;   // rows in kUnpacked's order take the tokens in several passes
+    for (const int cols : {elems, 3 * elems, 2560, 19968, kWidest}) {   // 19,968: Muse Glimmer's hidden width
+        const int rows = cols > 2560 ? 3 : many, tokens = cols > 2560 ? 5 : many;
         const int64_t rb = detail::format_row_bytes(fmt, cols);
         if (!common::cpu_rows_fast(fmt, cols)) return fail(fmt, "is called slow");
         std::vector<uint8_t> w(static_cast<size_t>(rows * rb));
@@ -86,8 +89,9 @@ void check_type(const Type& type, std::mt19937& rng) {
             if (!std::isfinite(v)) return fail(fmt, "reference is not finite");
         for (const int n : {1, 2, rows})
             for (const int nt : {1, 2, 3, 4, 5, 13, tokens}) {
-                const float* act[tokens];
-                float* out[tokens];
+                if (nt > tokens) continue;
+                const float* act[many];
+                float* out[many];
                 for (int t = 0; t < nt; ++t) {
                     act[t] = x.data() + t * cols;
                     out[t] = got.data() + t * rows;
@@ -101,11 +105,10 @@ void check_type(const Type& type, std::mt19937& rng) {
     }
 }
 
-/// Every packed type has AVX2 rows for every width up to 32,768, for a lone token and for a pair.
+/// Every packed type has AVX2 rows for every width, for a lone token and for a pair.
 void check_widths() {
-    constexpr int widest = 32768;
-    const std::vector<uint8_t> w(static_cast<size_t>(widest) * 2);
-    const std::vector<float> x(static_cast<size_t>(widest), 1.0f);
+    const std::vector<uint8_t> w(static_cast<size_t>(kWidest) * 2);
+    const std::vector<float> x(static_cast<size_t>(kWidest), 1.0f);
     const float* act[2] = {x.data(), x.data()};
     float y[2];
     float* out[2] = {y, y + 1};
@@ -114,7 +117,7 @@ void check_widths() {
         int elems = 0, bytes = 0;
         if (!detail::format_geometry(fmt, elems, bytes) || detail::format_is_element(fmt)) continue;
         if (fmt == QuantFormat::Q8_1 || fmt == QuantFormat::Q8_K) continue;   // no weights are stored in these
-        for (int cols = elems; cols <= widest; cols += elems) {
+        for (int cols = elems; cols <= kWidest; cols += elems) {
             const auto taken = [&](int nt) {
                 return common::cpu_expert_rows_avx2(fmt, w.data(), detail::format_row_bytes(fmt, cols), cols, act, nt, out, 1);
             };
