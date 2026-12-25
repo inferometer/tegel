@@ -11,7 +11,7 @@ namespace basalt::models::qwen4exp::backend_ext::cuda {
 /// only for old-GPU profiles (TEGEL_KEEP_PROFILE_ARCHS TRUE).
 const Ops& phase1_ops();
 
-// QSA op entry points implemented in backend_ext_qsa.cu.
+// QSA op entry points implemented in backend_ext_qsa.cu and backend_ext_qsa_select.cu.
 backend::Result qsa_index_append_op(backend::Device& device, const QsaIndexPlan& plan, const QsaIndexArgs& args);
 backend::Result qsa_select_op(backend::Device& device, const QsaSelectPlan& plan, const QsaSelectArgs& args);
 backend::Result qsa_decode_attn_op(backend::Device& device, const QsaAttnPlan& plan, const QsaAttnArgs& args);
