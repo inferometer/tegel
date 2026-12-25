@@ -241,7 +241,7 @@ add_library(fp8_tma STATIC ${_fp8_tma_src})
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT BASALT_TEGEL_OLDGPU)   # its own kernels are FP8 MMA and TMA
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
   # --bench for us a call, --tiers for tile schedules through the same launcher
   add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)

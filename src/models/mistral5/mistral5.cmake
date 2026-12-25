@@ -28,12 +28,14 @@ if(BASALT_TEGEL_OLDGPU)
 endif()
 
 if(BUILD_TESTING)
+  if(NOT BASALT_TEGEL_OLDGPU)   # FP8 indexer, TMA prompt scan and block-scaled MMA; mistral5_oldgpu_parity has the counterparts
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+  endif()
   add_executable(mistral5_sdsa_parity src/models/mistral5/kernels/sdsa_parity.cpp)
   target_include_directories(mistral5_sdsa_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_sdsa_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
