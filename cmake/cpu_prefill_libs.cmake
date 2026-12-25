@@ -184,6 +184,9 @@ target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
 if(BASALT_TEGEL_OLDGPU)
   set(_mmq_archs ${CMAKE_CUDA_ARCHITECTURES})
   list(FILTER _mmq_archs EXCLUDE REGEX "^60(-|$)")
+  if(NOT _mmq_archs)
+    set(_mmq_archs 61-real)   # a build for sm_60 alone: the target needs an architecture, and nothing there launches it
+  endif()
   set_target_properties(mmq PROPERTIES CUDA_ARCHITECTURES "${_mmq_archs}" TEGEL_KEEP_PROFILE_ARCHS TRUE)
 endif()
 # TEGEL-END
