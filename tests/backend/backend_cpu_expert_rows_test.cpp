@@ -22,8 +22,8 @@ struct Type {
     void (*dequantize)(const uint8_t*, float*);   ///< null: no independent decoder
 };
 constexpr Type kTypes[] = {
-    {QuantFormat::Q4_K, basalt::dequantize_q4_K}, {QuantFormat::Q4_0, basalt::dequantize_q4_0},
-    {QuantFormat::Q8_0, basalt::dequantize_q8_0},
+    {QuantFormat::Q4_K, basalt::dequantize_q4_K}, {QuantFormat::Q5_K, basalt::dequantize_q5_K},
+    {QuantFormat::Q4_0, basalt::dequantize_q4_0}, {QuantFormat::Q8_0, basalt::dequantize_q8_0},
 };
 
 int failures = 0;

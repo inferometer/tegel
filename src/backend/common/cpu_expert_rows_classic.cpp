@@ -1,4 +1,4 @@
-// src/backend/common/cpu_expert_rows_classic.cpp - AVX2 rows of the types with blocks of 32 weights: Q4_0 and Q8_0.
+// src/backend/common/cpu_expert_rows_classic.cpp - AVX2 rows of the types with blocks of 32 weights.
 #if defined(__x86_64__) || defined(_M_X64)
 #include "backend/common/cpu_expert_rows.hpp"
 
