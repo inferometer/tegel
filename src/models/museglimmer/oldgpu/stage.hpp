@@ -93,7 +93,7 @@ public:
         bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
     };
     ~Stage();
-    /// Device bytes open() takes.
+    /// Device bytes open() takes, and the server for its copy of the rings.
     static bool need(const Setup& s, uint64_t& bytes, std::string& err);
     bool open(const Setup& s, std::string& err);
 
