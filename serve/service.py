@@ -590,7 +590,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         prompt = ids + raw_ids[:call_start] + extra
                                     else:
                                         prompt = prompt + seg + extra
+                                    gap = parser.call_gap if unclosed and hold.sent else ""
                                     parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
+                                    if gap:                         # the prose before the call goes on: a text keeps the
+                                        parser.buf = gap            # newlines between them, a call drops them again
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     if not rewrite:    # the markup note already closed the thinking block
                                         closed_early, force, budget = True, None, None

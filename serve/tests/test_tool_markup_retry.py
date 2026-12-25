@@ -213,6 +213,14 @@ class Retry(unittest.TestCase):
                 self.assertEqual((len(engine.prompts), text.rstrip(), calls), (2, "Let me look.", ["bash"]))
                 self.assertEqual(done["tool_markup_retry"]["chars"], len(opened))
 
+    def test_a_retry_in_plain_text_keeps_the_line_break(self):
+        opened = "<tool_call>\n<function=bash>\n<parameter=command>\nls"
+        for lead, stop in itertools.product(("Let me look.\n\n", "Let me look.\n", "Let me look. ", ""), ({}, {"stop": ["\n\nHuman:"]})):
+            for retry, want in (("RETRY TEXT", lead + "RETRY TEXT"), (CALL, lead.rstrip("\n"))):
+                with self.subTest(lead=lead, stop=stop, retry=retry[:5]):
+                    engine, text, calls, done, _ = self.run_reply([lead + opened, retry], stream_tools=False, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text), (2, want))
+
     def test_a_call_left_open_after_a_good_one_leaves_no_markup(self):
         for lead, stream, stop in itertools.product(("", "x\n\n"), (False, True), ({}, {"stop": ["ZZZ"]})):
             for opened in ("<tool_call>", "<tool_call>\n", "<tool_call>\n<function=bash>\n<parameter=command>\nls"):
