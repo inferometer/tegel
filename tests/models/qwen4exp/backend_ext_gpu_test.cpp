@@ -10,9 +10,11 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
+#include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "ple_gate_reference.hpp"
 
 #include <cuda_runtime.h>
 
@@ -138,6 +140,13 @@ void compare(const std::string& what, const std::vector<float>& got, const std::
     const double rel = worst / std::max(rms, 1e-30);
     std::printf("  %-34s max_abs %.3e  max_abs/rms %.3e  (rms %.3e)\n", what.c_str(), worst, rel, rms);
     check(rel <= tol && mx > 0.0, what + " matches the host reference");
+}
+
+void bits(const std::string& what, const std::vector<float>& got, const std::vector<float>& want) {
+    bool finite = true;
+    for (const float v : want) finite = finite && std::isfinite(v);
+    check(finite && got.size() == want.size() && std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
+          what + " has the reference's bits");
 }
 
 void same(const std::string& what, const std::vector<float>& a, const std::vector<float>& b) {
@@ -433,8 +442,9 @@ void test_gdn() {
     free_all();
 }
 
-void test_ple() {
-    const int rows = 10, hc = 4, N = 512, D = hc * N, K = 4, dil = 3, H = (K - 1) * dil;
+/// Against the host, a row alone and in pieces, and the gate against its plain loop.
+void test_ple(int N) {
+    const int rows = 10, hc = 4, D = hc * N, K = 4, dil = 3, H = (K - 1) * dil;
     const auto key = mat(QuantFormat::Q8_0, D, N), val = mat(QuantFormat::Q8_0, N, N), conv = mat(QuantFormat::F32, D, K, 0.3f);
     const std::vector<float> nk = randn(D), nq = randn(D), nc = randn(D), emb = randn(static_cast<size_t>(rows * N)),
                              R = randn(static_cast<size_t>(rows * D)), h0 = randn(static_cast<size_t>(D * H), 0.1f);
@@ -466,7 +476,18 @@ void test_ple() {
         a.stream = bstream();
         run(ops->ple_block(*device, p, a), "ple_block");
     };
+    const size_t RD = R.size(), RN = emb.size();
+    float *gated = dev_zero<float>(RD), *value = dev_zero<float>(RN), *normalized = dev_zero<float>(RD);
+    ext::LinearArgs la;
+    la.x = de, la.rows = rows, la.stream = bstream(), la.out = gated;
+    run(ops->linear(*device, {key->d, N, D}, la), "ple key");
+    la.out = value;
+    run(ops->linear(*device, {val->d, N, N}, la), "ple value");
+    ext::ple_gate_reference({gated, value, p.norm_key, p.norm_query, p.norm_conv, dR, normalized, hc, N}, rows, stream);
     call(0, rows);
+    const std::string width = " " + std::to_string(N);   // the op leaves both in its scratch
+    bits("ple gated values" + width, fetch(reinterpret_cast<const float*>(scr), RD), fetch(gated, RD));
+    bits("ple convolution input" + width, fetch(reinterpret_cast<const float*>(scr) + RD + RN, RD), fetch(normalized, RD));
     const auto gR = fetch(dR, R.size()), gh = fetch(dh, h0.size());
     compare("ple R", gR, hR, 1e-4);
     compare("ple history", gh, hh, 1e-4);
@@ -518,13 +539,6 @@ void test_shared() {
         same("shared", fetch(dy, want.size()), got);
         free_all();
     }
-}
-
-void bits(const std::string& what, const std::vector<float>& got, const std::vector<float>& want) {
-    bool finite = true;
-    for (const float v : want) finite = finite && std::isfinite(v);
-    check(finite && got.size() == want.size() && std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
-          what + " has the batched op's bits");
 }
 
 /// Three sets of heads in one launch against rms_norm and rope: a set in place, a query beside its gate, a narrow set.
@@ -1227,8 +1241,9 @@ void test_row_products() {
 /// The read as one launch against its steps, for the two released shapes and one that takes the steps: with and without inject,
 /// after a mixer and after experts, and over again, as the launch leaves its counts for the next.
 void test_row_hc_read() {
-    const struct { QuantFormat down, up; int N, LR; bool as_bf16; } shapes[] = {
-        {QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true}, {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false}, {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 256, true}};
+    const struct { QuantFormat down, up; int N, LR; bool as_bf16, released; } shapes[] = {
+        {QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true, true}, {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false, true},
+        {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 256, true, false}};
     for (const auto& h : shapes) {
         const int hc = 4, D = hc * h.N;
         const auto down = mat(h.down, h.LR, D), up = mat(h.up, D, h.LR), inj = mat(h.down, hc, D);
@@ -1262,6 +1277,8 @@ void test_row_hc_read() {
                         products(inject ? std::vector<ext::RowProduct>{a.down, a.inject} : std::vector<ext::RowProduct>{a.down});
                         products({a.up});
                     } else {
+                        const bool one = T == 1 && h.released && device->caps().cc_major >= 7;
+                        check(ext::cuda::row_hc_read_in_one(*device, a) == one, std::string("row hc read ") + backend::quant_format_name(h.up) + (one ? " is" : " is not") + " one launch");
                         run(ops->row_hc_read(*device, a), "row_hc_read");
                     }
                     got[way][0] = fetch(r, TD), got[way][1] = fetch(io, TH), got[way][2] = fetch(mixed, TN);
@@ -1662,7 +1679,7 @@ int main(int argc, char** argv) {
     test_hc();
     test_hc_as_bf16();
     test_gdn();
-    test_ple();
+    for (const int N : {512, 2048, 2560}) test_ple(N);
     test_shared();
     test_routed_experts();
     test_norm_rope();

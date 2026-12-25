@@ -2780,7 +2780,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         aa.ids = d_ids_;
         aa.steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
         aa.cap = cap_;
-        aa.cells = h_steps_[(r0 + rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepWidth];   // the last row has the most
+        aa.cells = h_steps_[(r0 + rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepWidth];   // covers every row: positions rise, so the last selects the most
         aa.attn = d_attn_;
         aa.attn_gated = d_attn_gated_;
         aa.rows = rows;
