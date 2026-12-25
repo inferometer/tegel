@@ -46,9 +46,9 @@ public:
     uint64_t card_bytes() const { return card_bytes_; }
 
     /// Puts the blocks that the rows from `from` on select (ids [rows][cap], ascending; steps as the attention takes them) on
-    /// the card, for as many rows as have room: [from, to), all of them or a multiple of eight. Waits for the stream when
-    /// they might not all fit, else only queues work.
-    bool fetch(int layer, const int32_t* ids, const int32_t* steps, int from, int rows, int& to, std::string& err);
+    /// the card, for as many rows as have room: [from, to), all of them or a multiple of eight. `cells`: the context with
+    /// these rows. Waits for the stream when the blocks might not all fit, else only queues work.
+    bool fetch(int layer, const int32_t* ids, const int32_t* steps, int64_t cells, int from, int rows, int& to, std::string& err);
     /// The history was written over: the card's blocks no longer hold it.
     bool forget(std::string& err);
     /// Blocks fetched since the last call; waits for the stream.

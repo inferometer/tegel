@@ -694,7 +694,9 @@ private:
     // A long context's K/V lies in RAM, and the card keeps the blocks attended to lately
     static constexpr int64_t kHistoryCells = 20480;   // of a layer on the card, unless --kv-resident says
     History history_;
-    bool history_in_ram(int64_t& cells);
+    bool history_in_ram(int64_t& cells) const;
+    /// This card's K/V over the whole context.
+    uint64_t context_kv_bytes() const;
     int generate();
 
     // ---- helpers -----------------------------------------------------------------------------------------------
@@ -1775,16 +1777,21 @@ bool OldGpuQwen4Runtime::setup_layers() {
     return true;
 }
 
+uint64_t OldGpuQwen4Runtime::context_kv_bytes() const {
+    const int64_t layers = hi_ / gm_.qsa_interval - lo_ / gm_.qsa_interval;   // the last of every interval attends
+    return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, o_.max_context);
+}
+
 /// Whether the K/V goes to RAM, and the cells of a layer the card then keeps: as --kv-resident says; without it when the
-/// context is long and the VRAM saved holds experts that would not be on the card.
-bool OldGpuQwen4Runtime::history_in_ram(int64_t& cells) {
+/// context is long and its K/V takes VRAM from experts.
+bool OldGpuQwen4Runtime::history_in_ram(int64_t& cells) const {
     cells = o_.kv_resident > 0 ? o_.kv_resident : kHistoryCells;
     cells = (cells + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize;
     if (o_.kv_resident > 0) return cells < o_.max_context;
     if (o_.max_context <= 2 * cells) return false;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
-    uint64_t want = History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, o_.max_context) * static_cast<uint64_t>(n_qsa_);
+    uint64_t want = context_kv_bytes();
     for (int64_t l = lo_; l < hi_; ++l) want += expert_place(l) * static_cast<uint64_t>(gm_.n_expert);
     return want > free_b;
 }
@@ -2193,7 +2200,9 @@ bool OldGpuQwen4Runtime::hold_experts() {
     };
     platform::HostMemory hm;
     const uint64_t bytes = to - from;
-    if (!platform::host_available_memory(hm) || core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) < bytes)
+    int64_t cells = 0;
+    const uint64_t history = history_in_ram(cells) ? context_kv_bytes() : 0;   // comes later, but has no other place
+    if (!platform::host_available_memory(hm) || core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) < bytes + history)
         return in_file("not enough free RAM to hold them");
     if (!experts_ram_.allocate(bytes, true, true, false)) return in_file("their RAM was refused");
     experts_ram_from_ = from;
@@ -2731,7 +2740,8 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, bo
         const int32_t* steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
         backend_ext::QsaAttnArgs aa;
         if (history_.on()) {
-            if (!history_.fetch(L.qsa_slot, d_ids_, steps, from, rows, to, err_)) return false;
+            const int64_t cells = h_steps_[(r0 + rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepNKv];
+            if (!history_.fetch(L.qsa_slot, d_ids_, steps, cells, from, rows, to, err_)) return false;
             aa.history = history_.history(L.qsa_slot);
         }
         aa.q = d_qcur_ + from * n_head * hd;

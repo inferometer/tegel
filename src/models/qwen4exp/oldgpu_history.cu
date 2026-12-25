@@ -219,14 +219,14 @@ bool History::forget(std::string& err) {
     return true;
 }
 
-bool History::fetch(int layer, const int32_t* ids, const int32_t* steps, int from, int rows, int& to, std::string& err) {
+bool History::fetch(int layer, const int32_t* ids, const int32_t* steps, int64_t cells, int from, int rows, int& to, std::string& err) {
     Layer& l = layers_[static_cast<size_t>(layer)];
     const int page = static_cast<int>(s_.qsa.page_size), cap = static_cast<int>(s_.cap), left = rows - from;
     const int64_t a_row = blocks_a_row(s_.qsa, s_.cap);
     const unsigned across = static_cast<unsigned>((cap + kThreads - 1) / kThreads);
     ids += static_cast<int64_t>(from) * cap;
     steps += static_cast<int64_t>(from) * kQsaStepCount;
-    int64_t wanted = std::min<int64_t>(left * a_row, blocks_);
+    int64_t wanted = std::min<int64_t>(left * a_row, cells / page + 1);
     to = rows;
     if (wanted > s_.places) {
         const int groups = (left + kTogether - 1) / kTogether;

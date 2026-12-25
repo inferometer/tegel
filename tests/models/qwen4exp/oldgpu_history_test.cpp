@@ -136,7 +136,7 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
         };
         attend(whole, 0, rows, 0);
         for (int from = 0, to = rows; from < rows; from = to, to = rows) {
-            if (!history.fetch(layer, ids, steps, from, rows, to, err)) return check(false, name + ": " + err);
+            if (!history.fetch(layer, ids, steps, pos + rows, from, rows, to, err)) return check(false, name + ": " + err);
             attend(history.card(layer), from, to, 1);
             ++cut;
         }
@@ -172,7 +172,7 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
             if (cold) check(history.forget(err), name + ": forget");
             cu(cudaStreamSynchronize(stream), "bench");
             const auto t0 = std::chrono::steady_clock::now();
-            check(history.fetch(0, ids, steps, 0, 1, to, err), name + ": fetch");
+            check(history.fetch(0, ids, steps, 21001, 0, 1, to, err), name + ": fetch");
             cu(cudaStreamSynchronize(stream), "bench");
             us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 30;
         }
