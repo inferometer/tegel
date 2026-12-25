@@ -8,6 +8,7 @@
 #endif
 // TEGEL-END
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
@@ -63,6 +64,33 @@ int plan_sms(int ordinal) {
         g_plan_sms[dev].store(v, std::memory_order_relaxed);
     }
     return v;
+}
+
+bool device_tensor_cores(int ordinal) {
+    if (ordinal < 0 && cudaGetDevice(&ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    enum { Unread, Without, With };
+    static std::atomic<int> cards[64];
+    std::atomic<int>& card = cards[ordinal & 63];
+    int have = card.load(std::memory_order_relaxed);
+    if (have == Unread) {
+        int major = 0, minor = 0, sms = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ordinal) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ordinal) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        constexpr int kMostWithout = 24;
+        const int cc = 10 * major + minor;
+        const bool turing_without = cc == 75 && sms <= kMostWithout;
+        have = cc >= 75 && !turing_without ? With : Without;
+        if (card.exchange(have) == Unread && turing_without)
+            log::info("basalt", "CUDA%d has no tensor cores: it reads prompts as a GTX 10 card does, with byte dot products and FP32 attention", ordinal);
+    }
+    return have == With;
 }
 
 int device_count() {
