@@ -39,6 +39,7 @@ struct CpuExpertPlan {
     bool gated = true;
     uint32_t flags = 0;
     float relu2_cap = 0.0f;   ///< ungated ReLU2: max(cap tanh(x / cap), 0)^2 (0: no cap)
+    float gate_softcap = 0.0f, up_softcap = 0.0f;   ///< gated SwiGLU: a cap tanh(x / cap) of the gate's factor and of up (0: none)
 };
 
 struct CpuExpertArgs {

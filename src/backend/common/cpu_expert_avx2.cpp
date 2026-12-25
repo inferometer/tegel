@@ -465,23 +465,32 @@ inline void exp_parts(__m256 y, __m256& slope, __m256& r, __m256& scale) {
     scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23));
 }
 
-inline __m256 silu_ps(__m256 x) {
+inline __m256 one_plus_exp_neg_ps(__m256 x) {
     using namespace expert_math;
     __m256 y = _mm256_xor_ps(x, _mm256_set1_ps(-0.0f)), slope, r, scale;
     y = _mm256_min_ps(_mm256_max_ps(y, _mm256_set1_ps(kExpLo)), _mm256_set1_ps(kExpHi));
     exp_parts(y, slope, r, scale);
     const __m256 one = _mm256_set1_ps(1.0f);
-    return _mm256_div_ps(x, _mm256_fmadd_ps(_mm256_fmadd_ps(slope, r, one), scale, one));
+    return _mm256_fmadd_ps(_mm256_fmadd_ps(slope, r, one), scale, one);
 }
+inline __m256 silu_ps(__m256 x) { return _mm256_div_ps(x, one_plus_exp_neg_ps(x)); }
 
-inline __m256 relu2_capped_ps(__m256 x, __m256 cap) {
-    const __m256 on = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GT_OQ);
+/// x >= 0.
+inline __m256 softcap_positive_ps(__m256 x, __m256 cap) {
     __m256 y = _mm256_mul_ps(_mm256_set1_ps(2.0f), _mm256_div_ps(x, cap)), slope, r, scale;
-    y = _mm256_min_ps(_mm256_and_ps(y, on), _mm256_set1_ps(expert_math::kTanhHi));
+    y = _mm256_min_ps(y, _mm256_set1_ps(expert_math::kTanhHi));
     exp_parts(y, slope, r, scale);
     const __m256 m = _mm256_fmadd_ps(_mm256_mul_ps(slope, r), scale, _mm256_sub_ps(scale, _mm256_set1_ps(1.0f)));
-    const __m256 v = _mm256_mul_ps(cap, _mm256_div_ps(m, _mm256_add_ps(m, _mm256_set1_ps(2.0f))));
+    return _mm256_mul_ps(cap, _mm256_div_ps(m, _mm256_add_ps(m, _mm256_set1_ps(2.0f))));
+}
+inline __m256 relu2_capped_ps(__m256 x, __m256 cap) {
+    const __m256 on = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GT_OQ);
+    const __m256 v = softcap_positive_ps(_mm256_and_ps(x, on), cap);
     return _mm256_and_ps(_mm256_mul_ps(v, v), on);
+}
+inline __m256 softcap_ps(__m256 x, __m256 cap) {
+    const __m256 minus = _mm256_and_ps(_mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ), _mm256_set1_ps(-0.0f));
+    return _mm256_xor_ps(softcap_positive_ps(_mm256_xor_ps(x, minus), cap), minus);
 }
 
 }  // namespace
@@ -517,6 +526,20 @@ void cpu_expert_swiglu_avx2(const float* g, const float* u, float* out, int n) {
     std::memcpy(out + i, a, static_cast<size_t>(n - i) * sizeof(float));
 }
 
+void cpu_expert_swiglu_softcapped_avx2(const float* g, const float* u, float* out, float gate_cap, float up_cap, int n) {
+    const __m256 gc = _mm256_set1_ps(gate_cap), uc = _mm256_set1_ps(up_cap);
+    const auto act = [&](__m256 a, __m256 b) { return _mm256_mul_ps(_mm256_div_ps(softcap_ps(a, gc), one_plus_exp_neg_ps(a)), softcap_ps(b, uc)); };
+    int i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(out + i, act(_mm256_loadu_ps(g + i), _mm256_loadu_ps(u + i)));
+    if (i == n) return;
+    const size_t rest = static_cast<size_t>(n - i) * sizeof(float);
+    alignas(32) float a[8] = {}, b[8] = {};
+    std::memcpy(a, g + i, rest);
+    std::memcpy(b, u + i, rest);
+    _mm256_store_ps(a, act(_mm256_load_ps(a), _mm256_load_ps(b)));
+    std::memcpy(out + i, a, rest);
+}
+
 void cpu_expert_relu2_capped_avx2(float* x, float cap, int n) {
     const __m256 c = _mm256_set1_ps(cap);
     int i = 0;
@@ -538,6 +561,7 @@ bool cpu_expert_rows_avx2(QuantFormat, const uint8_t*, int64_t, int, const float
     return false;
 }
 void cpu_expert_swiglu_avx2(const float*, const float*, float*, int) {}
+void cpu_expert_swiglu_softcapped_avx2(const float*, const float*, float*, float, float, int) {}
 void cpu_expert_relu2_capped_avx2(float*, float, int) {}
 
 }  // namespace basalt::backend::common
