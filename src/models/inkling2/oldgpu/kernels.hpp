@@ -15,21 +15,15 @@ constexpr int kPerGroup = 3;      ///< query heads that share a key/value head
 constexpr int kTaps = 4;          ///< of a short convolution
 constexpr int kMaxStates = 5;     ///< of a depth mix
 
-/// A cached row's INT8 codes and one FP16 scale for 32 of them.
-struct Kvq8 {
-    const int8_t* codes = nullptr;
-    const uint16_t* scales = nullptr;
-};
 /// The relative bias: r [rows][n_head][n_rel] over the learned table [extent][n_rel]; none at a distance of extent or more.
 struct RelBias {
     const float* r = nullptr;
     const float* table = nullptr;
     int n_rel = 16, extent = 1024;
 };
-/// One layer application's cache: FP16 keys and values [cells][kv_heads][128], or INT8 (kq, vq).
+/// One layer application's cache: FP16 keys and values [cells][kv_heads][128].
 struct Attend {
     const uint16_t *k = nullptr, *v = nullptr;
-    Kvq8 kq, vq;
     int n_head = 0, kv_heads = 0;
     int window = 0;               ///< positions a row attends, its own among them; 0: every one
     int ring = 0;                 ///< cells, position p in p % ring; 0: position p in cell p

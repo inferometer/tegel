@@ -50,6 +50,9 @@ public:
     bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err,
                 int part = 0, int parts = 1);
     bool find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts = 1);
+    /// The keys' and values' cells of a layer, `cap` of `width` values each, all zero: attend_chunk multiplies the cells after
+    /// the last row by zero too, which an Inf left in fresh memory would not survive.
+    bool cells(SegKv& kv, int64_t cap, size_t width, std::string& err);
     uint64_t counted() const { return counted_; }
     bool counting = false;
     int device = 0;
@@ -71,7 +74,8 @@ class Stage {
 public:
     /// Rows of a chunk that go through a layer's products at once.
     static constexpr int kPiece = Dense::kPiece;
-    /// Up to this many rows a row has the bits it has alone.
+    /// A prompt read of more tokens than this takes the prompt arithmetic, in all its forwards; every other row has the bits
+    /// it has alone.
     static constexpr int kFewRows = 64;
     /// Called when layer l has ended: its residual rows on the stage's card and stream.
     using Tap = std::function<bool(int l, const float* x, int rows, std::string& err)>;
@@ -86,20 +90,21 @@ public:
         int window = 1;                    ///< rows whose logits stay: a decode window's
         int hosted = 0;                    ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                   ///< for those (0: as many as the CPU has cores)
+        bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
     };
     ~Stage();
     /// Device bytes open() takes.
     static bool need(const Setup& s, uint64_t& bytes, std::string& err);
     bool open(const Setup& s, std::string& err);
 
-    /// The rows' residual: the tokens' embeddings, normed, or as the stage before left it (`from` in host memory, once
-    /// `after` has happened).
+    /// The rows' residual and their first layer's input: the tokens' embeddings, normed, or as the stage before left both
+    /// (`from` in host memory, once `after` has happened): one kernel makes a layer's input wherever the cards' cut is.
     bool embed(const int32_t* tokens, int rows, std::string& err);
     bool take(const float* from, int rows, cudaEvent_t after, std::string& err);
-    /// The residual to host memory; `done` marks its end.
+    /// The residual and the next layer's input to host memory, 2 * rows * n_embd values; `done` marks their end.
     bool give(float* to, int rows, cudaEvent_t done, std::string& err);
-    /// The layers over `rows` rows from position pos0.
-    bool forward(int rows, int64_t pos0, bool prompt, const Tap& tap, std::string& err);
+    /// The layers over `rows` rows from position pos0; `cores`: in the prompt arithmetic.
+    bool forward(int rows, int64_t pos0, bool cores, const Tap& tap, std::string& err);
     /// The logits of rows [row, row + n) of the last forward, at most `window`, and their best tokens (the last stage).
     bool head(int row, int n, std::string& err);
     /// The likeliest token of row i of the last head(), the lowest among equals; the row's logits.
@@ -143,7 +148,7 @@ private:
     size_t host_place_ = 0;
     float* host_rows_ = nullptr;           ///< a window's rows on their way to the CPU and back
     Matrix head_;
-    const float* output_norm_ = nullptr;
+    const float* next_norm_ = nullptr;     ///< of what follows the stage's layers: the next stage's first, or the head
     Dense dense_;
     RopeTab rope_;
     uint64_t kv_bytes_ = 0;

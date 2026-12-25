@@ -227,14 +227,12 @@ void free_state(SessionState& st) {
 
 Session::~Session() {
     if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
-    // TEGEL-BEGIN: release the backend sampler scratch (T5)
-    if (be_sample_scratch_) cudaFree(be_sample_scratch_);
-    // TEGEL-END
     st_.peer.reset();
     free_state(st_);
     if (done_) cudaEventDestroy(done_);
     if (d_hist_) cudaFree(d_hist_);
     if (h_picks_) cudaFreeHost(h_picks_);
+    if (h_logits_) cudaFreeHost(h_logits_);
 }
 
 bool Session::init(std::string& err) {
@@ -248,7 +246,9 @@ bool Session::init(std::string& err) {
     });
     if (!init_state(m_, st_, err)) return false;
     if (m_.split && !split_session(m_, st_, err)) return false;
-    if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+        (m_.backend_active() &&
+         cudaHostAlloc((void**) &h_logits_, (size_t) g_.n_vocab * sizeof(float), cudaHostAllocPortable) != cudaSuccess)) {
         err = "out of page-locked memory";
         return false;
     }

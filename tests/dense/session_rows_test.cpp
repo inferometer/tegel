@@ -1,5 +1,6 @@
-// tests/dense/session_rows_test.cpp - the rows a dense session offers for a prompt's tail are rows its windows take: on the
-// old-GPU backend path one, so the server never folds a tail there. Host only: no window runs.
+// tests/dense/session_rows_test.cpp - what a dense session tells the server before a request runs: the rows it offers for a
+// prompt's tail (on the old-GPU backend path one, so no tail is folded there) and the sampler fields it cannot draw with.
+// Host only: no window runs.
 #include "dense/backend_plan.hpp"
 #include "dense/session_internal.hpp"
 #include "program/serve/prompt_window.hpp"
@@ -35,10 +36,16 @@ int main() {
     window.tokens = tokens;
     window.n_tokens = 2;
     check(!session.decode_window(window).ok(), "the backend path: a window of two rows is refused");
+    kernels::SamplerParams sampling;
+    sampling.penalty_freq = sampling.penalty_present = 0.5f;
+    check(session.sampling_refusal(sampling).empty(), "the backend path: penalties are drawn with");
+    sampling.think_temperature = 0.4f;
+    check(session.sampling_refusal(sampling).starts_with("thinking_temperature"), "the backend path: a thinking temperature is refused by name");
 
     dense::Model upstream;
     dense::Session folding(upstream);
     check(folds(folding, 2) && folds(folding, folding.first_window_rows()) && !folds(folding, folding.first_window_rows() + 1),
           "the other path: a tail that fits the window is folded");
+    check(folding.sampling_refusal(sampling).empty(), "the other path: every sampler field is drawn with");
     return failures == 0 ? 0 : 1;
 }

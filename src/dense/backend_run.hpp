@@ -1,4 +1,4 @@
-// src/dense/backend_run.hpp - runtime dispatch of the dense stack's decode window / prompt chunk / head / sample
+// src/dense/backend_run.hpp - runtime dispatch of the dense stack's decode window / prompt chunk / head
 // through the T0 backend stage ops prepared in backend_plan.hpp (Tegel T5).
 //
 // The migrated path runs the dense stack's residual stream in FP32 (upstream uses BF16 residual rows in decode

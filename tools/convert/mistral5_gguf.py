@@ -20,12 +20,11 @@ llama.cpp's NemoChonk converter baked several release transformations into the G
     (`gdp_in`, `gdp_ab`, `attn_qkv`, `idx_kw`, ...); projections become MXFP8 (type 46, own smallest power-of-two
     scale per 32 values), routers/latents/decay/beta/idx keys/embedding become BF16, norms and transforms F32.
   * routed experts: MXFP4 (ggml type 39) bytes are copied bit-exact into `[up | down]` blobs in `experts` with an
-    `experts.layout` v6 line per MoE layer.  A non-MXFP4 expert type in a UD quant is re-encoded from its dequantized
-    rows to MXFP4 only with `--compat-bf16`; without it the conversion refuses and names the tensor and type, never
-    relabels bytes.
+    `experts.layout` v6 line per MoE layer.  Other expert types keep their bytes too, under their own type ids; with
+    `--compat-bf16` they are re-encoded from their dequantized rows to MXFP4.
 
-Every GGUF type conversion that rounds (dense quantized -> MXFP8/BF16/F32, float -> MXFP8, non-MXFP4 experts) needs
-`--compat-bf16`, recorded in `meta.conversions`.  Exact copies/widenings (F32->F32, BF16->F32, F16->F32,
+Without `--compat-bf16` a quantized matrix keeps its bytes (the old-GPU backend multiplies every type).  With it the
+pack takes the main backend's forms, and every conversion that rounds is recorded in `meta.conversions`.  Exact copies/widenings (F32->F32, BF16->F32, F16->F32,
 BF16->BF16, or F32->BF16 when every low 16 bits are zero) need no flag.  Unsupported tensors, MTP/next-n blocks,
 vision tensors and a separate `--mmproj` are refused explicitly; the local Unsloth GGUFs carry no MTP or vision.
 
@@ -47,13 +46,14 @@ import quant_codecs as QC
 ARCH = "mistral5"
 SOURCE_ARCHES = ("nemochonk", "mistral5")
 PREFIXES = ("nemochonk.", "mistral5.")
-PACK_TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "MXFP8": 46}
 FLOAT_TYPES = frozenset({"F32", "F16", "BF16"})
 MXFP4_ID, MXFP8_ID, BF16_ID, F32_ID = 39, 46, 30, 0
 STREAMS = 3
 # ggufq dequantizers available for dense tensors and re-encoded experts
 QUANT_DEQUANT = frozenset({"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
                            "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS"})
+PACK_TYPE_ID = {"F32": F32_ID, "BF16": BF16_ID, "MXFP8": MXFP8_ID, "MXFP4": MXFP4_ID,
+                **{t: ggufq.GGMLQuantizationType[t].value for t in QUANT_DEQUANT}}
 READABLE_TYPES = FLOAT_TYPES | QUANT_DEQUANT | frozenset({"MXFP8"})
 GGUF_BLOCK = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22),
               "Q5_1": (32, 24), "Q8_0": (32, 34), "Q2_K": (256, 84), "Q3_K": (256, 110), "Q4_K": (256, 144),

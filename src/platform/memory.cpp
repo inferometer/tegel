@@ -194,6 +194,25 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
 #endif
 }
 
+std::string lock_refusal(uint64_t bytes) {
+#if defined(_WIN32)
+    (void) bytes;   // no fixed limit: lock_resident raises the working-set minimum as it goes
+    return {};
+#else
+    struct rlimit rl {};
+    if (bytes == 0 || getrlimit(RLIMIT_MEMLOCK, &rl) != 0 || rl.rlim_max == RLIM_INFINITY) return {};
+    if (rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        (void) setrlimit(RLIMIT_MEMLOCK, &rl);
+    }
+    void* const p = mmap(nullptr, (size_t) bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return {};
+    const bool refused = mlock2(p, (size_t) bytes, MLOCK_ONFAULT) != 0 && (errno == ENOMEM || errno == EPERM);   // a privileged process has no limit
+    munmap(p, (size_t) bytes);
+    return refused ? "the locked-memory limit is " + std::to_string((unsigned long long) (rl.rlim_max >> 20)) + " MiB" : std::string();
+#endif
+}
+
 void unlock_resident(void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
 #if defined(_WIN32)

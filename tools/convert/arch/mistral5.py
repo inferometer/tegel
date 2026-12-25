@@ -225,6 +225,13 @@ def build_pack_kv(geo: Geometry, plan: Plan, name: str, source_kv: dict) -> dict
     return out
 
 
+def _expert_format(plan: Plan) -> str:
+    own = {t for e in plan.expert_layers for t in (e["up"], e["down"])}
+    if own == {"MXFP4"}:
+        return "MXFP4"
+    return "MXFP4 (re-encoded from source quant types)" if plan.compat else "the source's types, by layer in experts.layout"
+
+
 def _meta(model: S.SourceModel, geo: Geometry, plan: Plan, kv_pack: dict, name: str, compat: bool,
           sources: list[dict], tensor_entries: dict, arch: Mistral5) -> dict:
     return {
@@ -240,9 +247,7 @@ def _meta(model: S.SourceModel, geo: Geometry, plan: Plan, kv_pack: dict, name: 
                         "experts": list(plan.expert_records)},
         "geometry": _meta_geometry(geo, plan),
         "license": arch.license(kv_pack),
-        "experts": {"format": "MXFP4" if all(e["up"] == "MXFP4" and e["down"] == "MXFP4" for e in plan.expert_layers)
-                    else "MXFP4 (re-encoded from source quant types)",
-                    "blob_order": ["up", "down"], "gu_type": MXFP4_ID, "d_type": MXFP4_ID,
+        "experts": {"format": _expert_format(plan), "blob_order": ["up", "down"],
                     "n_expert": geo.n_expert, "layers": geo.n_moe,
                     "source_types": list(plan.expert_layers)},
         "mtp": None,
