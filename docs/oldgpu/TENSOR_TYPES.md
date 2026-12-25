@@ -10,7 +10,7 @@ because most of a token's work is there.
 
 | Model | Routed experts | Dense matrices | State |
 |---|---|---|---|
-| Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types under "Experts" in [their own table](#qwen4-and-qwen38-flash-next) | those under "Dense matrices" there: fewer | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
@@ -99,16 +99,22 @@ decoder.
 
 ## Qwen4 and Qwen3.8-Flash-Next
 
-| Type | Prompt chunks over 64 rows, card | Generation, card | Experts on the CPU (AVX2) |
-|---|---|---|---|
-| IQ4_XS, IQ4_NL, Q4_K | fast | fast | fast |
-| IQ3_S, IQ3_XXS | fast | fast | fast |
-| IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast |
-| Q8_0 | fast | fast | fast |
-| Q5_K, Q6_K | fast | fast | fast |
-| Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | not supported | not supported | fast |
-| NVFP4, MXFP4, MXFP8, IQ1_S, IQ1_M | not supported | not supported | fast |
+| Type | Experts, on the card | Experts, on the CPU (AVX2) | Dense matrices | Run with a model |
+|---|---|---|---|---|
+| IQ4_XS, IQ4_NL, Q4_K | fast | fast | fast | yes |
+| IQ3_S, IQ3_XXS | fast | fast | fast | yes |
+| IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast | yes |
+| Q5_K | fast | fast | fast | yes |
+| Q6_K, Q8_0 | fast | fast | fast | dense only |
+| Q3_K | fast | fast | refused | yes, in answers up to 64 tokens |
+| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, in answers up to 64 tokens |
+| Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 | fast | fast | refused | not run |
+| F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
+| IQ1_S, IQ1_M | refused | | refused | |
+| NVFP4, MXFP8 | refused | | refused | |
 
+- "Refused" means that the program stops at the start and names the type. Every type that loads runs with messages of any
+  length: the kernel tests compute each expert type on the card and compare it with the CPU.
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
@@ -140,6 +146,7 @@ its own size only.
 | Pack | Experts | Other quantized matrices |
 |---|---|---|
 | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS, Q4_K, a few Q5_K | Q8_0, Q6_K, Q5_K, BF16 |
+| Qwen4-35B-A3B GSQ-RCO-Q3_K, one question of 36 tokens on an RTX 2070 SUPER | Q3_K, Q2_K, a few Q2_0 and Q5_K | Q8_0, Q4_K, BF16 |
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
 | NemoChonk GSQ-RCO-IQ3_S | IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS | Q8_0, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, BF16 |
