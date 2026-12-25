@@ -38,6 +38,9 @@ size_t q8_bytes(int64_t rows, int64_t cols);
 /// The quantized blocks of one row of `cols` values; a buffer of R rows holds block k of row r at block k R + r.
 int64_t q8_blocks(int64_t cols);
 
+/// Which form of activations a type's products read: rows quantized for one type serve every type of the same form.
+int activation_layout(int ggml_type);
+
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
 /// ids is null); `x` has `ld` floats per row.  With `xq_low` the codes have 16 bits, 256 times
 /// finer: xq takes their high halves and xq_low, as large, the low ones, for Product::xq_low (not for Q2_K and MXFP8).
