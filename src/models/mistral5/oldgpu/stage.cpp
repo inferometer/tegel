@@ -311,8 +311,10 @@ bool Stage::open(const Setup& s, std::string& err) {
         return false;
     for (cudaEvent_t* e : {&routed_ev_, &normed_ev_, &piece_[0].ready, &piece_[0].scanned, &piece_[1].ready, &piece_[1].scanned})
         if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
-    if (!load(err) || !core::Loader().run(plan_, err) || !buffers(err)) return false;
+    if (!load(err)) return false;
+    if (core::Loader loader; !loader.run(plan_, err)) return false;
     plan_ = {};
+    if (!buffers(err)) return false;
     for (Block& b : blocks_) {
         for (Joined* j : {&b.gdp_in, &b.qkv})
             for (Matrix& m : j->parts) dense_.load(m);

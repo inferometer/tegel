@@ -7,7 +7,9 @@
 #include "basalt/core/ram_load.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -58,6 +60,8 @@ public:
     }
 
     static constexpr uint64_t kNowhere = ~uint64_t{0};
+    /// Every place's start, the empty ones' too.
+    const std::vector<uint64_t>& starts() const { return at_; }
     /// The experts open() chose, in the order of the file.
     const std::vector<Expert>& started() const { return held_; }
     /// Where (layer, expert) starts, or kNowhere.
@@ -142,8 +146,8 @@ public:
     RamExperts(const RamExperts&) = delete;
     RamExperts& operator=(const RamExperts&) = delete;
 
-    /// Reads the experts into their places while the driver page-locks them. One that refuses a part costs a second reading,
-    /// of the experts that fit what it gave; the others stay in the file. False with `err` when a read fails.
+    /// Reads the experts into their places while the driver page-locks them. If it refuses a part, the reading stops, and the
+    /// experts that fit what it gave are read anew; the others stay in the file. False with `err` when a read fails.
     bool open(const Setup& s, std::string& err);
     void close();
     uint64_t bytes() const { return bytes_; }
@@ -163,7 +167,8 @@ public:
     uint64_t room_of(int64_t layer, int64_t expert) const { return places_.room_of(layer, expert); }
 
 private:
-    bool read(const Setup& s, std::string& err) const;
+    /// Reads who has a place. `begun` and `stop`: LoadPlan::watch.
+    bool read(const Setup& s, std::string& err, std::function<void()> begun = {}, const std::atomic<bool>* stop = nullptr) const;
     uint8_t* in_ram(uint64_t at) const { return at == RamPlaces::kNowhere ? nullptr : ram_.data() + at; }
 
     RamPlaces places_;

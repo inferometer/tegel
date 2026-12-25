@@ -5,7 +5,11 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <exception>
+#include <mutex>
+#include <semaphore>
 #include <thread>
+#include <utility>
 
 namespace basalt::oldgpu {
 
@@ -20,38 +24,60 @@ bool RamExperts::open(const Setup& s, std::string& err) {
     }
     bool placed = false;
     if (!ram_.allocation_pinned()) {
-        constexpr uint64_t kSlice = uint64_t{1} << 30;
-        std::vector<uint64_t> cuts;
-        for (uint64_t at = 0; at < want; at += kSlice) cuts.push_back(at);
-        cuts.push_back(core::ram_padded(want));
-        {
-            // the driver locks on one thread, for about as long as the drive reads the same bytes: both at once, except where it
-            // is likely to refuse a part
-            std::jthread reader;
-            const bool beside = !platform::kBoundHostRegistration && platform::host_os_name() != "WSL2";
-            if (beside) reader = std::jthread([&] { placed = read(s, err); });
-            pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false);
-            if (beside && (reader.join(), !placed)) return false;
+        const uint64_t all = core::ram_padded(want);
+        // CUDA copies nothing that crosses from one locked slice into the next, so each starts with an expert
+        const auto lock = [&](bool by_slice) {
+            constexpr uint64_t kSlice = uint64_t{256} << 20;
+            const std::vector<uint64_t> cuts = core::ram_pin_slices(places_.starts(), core::ram_padded(want), platform::system_page_size(), kSlice);
+            pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false, nullptr, by_slice);
+            return pin_.registered_bytes >= want;
+        };
+        bool locked = false;
+        // the driver locks on one thread, for about as long as the drive reads the same bytes: both at once, except where it is
+        // likely to refuse a part
+        if (platform::kBoundHostRegistration || platform::host_os_name() == "WSL2") {
+            locked = lock(false);
+        } else {
+            std::atomic<bool> stop{false};
+            std::binary_semaphore begun{0};
+            std::once_flag once;
+            const auto go = [&] { std::call_once(once, [&] { begun.release(); }); };
+            std::jthread reader([&] {
+                try {
+                    placed = read(s, err, go, &stop);
+                } catch (const std::exception& e) {
+                    err = std::string("reading the experts: ") + e.what();
+                }
+                go();
+            });
+            begun.acquire();   // the reader has mapped its buffers: each would have to wait for a slice
+            locked = lock(true);
+            stop = !locked;
+            reader.join();
+            if (locked && !placed) return false;
+            if (!locked) placed = false, err.clear();
         }
-        if (pin_.registered_bytes < want) {
-            placed = false;
+        for (std::string why; !locked; pin_.refused = why) {
+            why = pin_.refused;
             want = s.whole ? 0 : places_.open(s.bytes, s.n_expert, s.order, pin_.registered_bytes, s.spares);
-        }
-        if (want == 0) {
-            const std::string why = pin_.refused;
-            close();
-            pin_.refused = why;
-            return true;
+            if (want == 0) {
+                close();
+                pin_.refused = why;
+                return true;
+            }
+            core::unpin_ram(ram_.data(), pin_);   // the experts moved, and the slices with them
+            locked = lock(false);
         }
         // the refused attempt may have backed the rest with memory, which the file's cache needs now
-        if (const uint64_t rest = cuts.back() - pin_.registered_bytes; rest > 0) platform::drop_mapped_view(ram_.data() + pin_.registered_bytes, rest, 0, rest);
+        if (const uint64_t rest = all - core::ram_padded(want); rest > 0) platform::drop_mapped_view(ram_.data() + core::ram_padded(want), rest, 0, rest);
     }
     bytes_ = want;
     return placed || read(s, err);
 }
 
-bool RamExperts::read(const Setup& s, std::string& err) const {
+bool RamExperts::read(const Setup& s, std::string& err, std::function<void()> begun, const std::atomic<bool>* stop) const {
     core::LoadPlan plan;
+    plan.watch(std::move(begun), stop);
     const int file = plan.file(s.file.path);
     for (const auto& [layer, expert] : places_.started()) {
         core::LoadItem item;

@@ -35,8 +35,10 @@ struct RamPin {
 };
 
 /// `register_bytes` 0 skips the driver.  `device`: receives the mapped alias, a range with none counting as refused.
+/// `by_slice`: the slices of `bounds` without a try of the whole range, a call that keeps every other thread from
+/// mapping memory until it is done.
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
+               const uint8_t** device = nullptr, bool by_slice = false);
 void unpin_ram(void* base, const RamPin& pin);
 
 /// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.

@@ -103,6 +103,10 @@ int main() {
         for (int i = 0; i < 3; ++i) roundtrip(host + i * chunk, chunk, cards);
         unpin_ram(host, sliced);
         ck(cudaGetLastError());
+        const RamPin apart = pin_ram(host, 2 * chunk, 0, {0, chunk, 2 * chunk}, false, nullptr, true);
+        require(apart.sliced && apart.slices == 2 && apart.registered_bytes == 2 * chunk && apart.refused.empty(), "slices without a try of the whole");
+        unpin_ram(host, apart);
+        ck(cudaGetLastError());
         ck(cudaHostUnregister(host + 2 * chunk));  // remains owned by the fixture
         ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
         ck(cudaHostUnregister(host));             // every range taken by pin_ram was released

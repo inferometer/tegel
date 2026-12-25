@@ -631,6 +631,24 @@ void page_cache_policy() {
 
 using namespace loader_test;
 
+/// A run says when it reads, and one that is stopped ends with a reason.
+static void watched(const TestFile& f) {
+    for (const bool ends : {false, true}) {
+        std::vector<uint8_t> out(f.bytes.size());
+        LoadPlan plan;
+        LoadItem it;
+        it.file = plan.file(f.path), it.bytes = out.size(), it.host = out.data();
+        plan.add(it);
+        std::atomic<bool> stop{false};
+        int begun = 0;
+        plan.watch([&] { ++begun, stop = ends; }, &stop);
+        Loader loader(1);   // the calling thread reads, after `begun`
+        std::string err;
+        check(loader.run(plan, err) == !ends && begun == 1 && err.empty() == !ends, "a watched run");
+        check(ends || out == f.bytes, "its bytes");
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // FAIL lines survive a crash with stdout on a pipe
     TestFile f((size_t) 40 << 20 | 777);
@@ -648,6 +666,7 @@ int main() {
     adjacent_device_allocations();
     memory_sources(f);
     steps(f);
+    watched(f);
     descriptor(f);
     page_cache_policy();
     device(f);

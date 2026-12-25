@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -91,6 +92,11 @@ public:
     void to_host(const void* dev_base, uint64_t bytes, uint8_t* host);
     /// Runs `step` once every file read of the plan has landed, before its copies from memory; a false fails the run.
     void after_reads(std::function<bool(std::string&)> step);
+    /// Runs `begun` once the run has all the buffers and threads it needs and its file reads start. A run whose `stop` turns
+    /// true takes no more of the plan and fails.
+    void watch(std::function<void()> begun, const std::atomic<bool>* stop) { begun_ = std::move(begun), stop_ = stop; }
+    void begin_reads() const { if (begun_) begun_(); }
+    bool stopped() const { return stop_ != nullptr && stop_->load(); }
     const std::vector<File>& files() const { return files_; }
     const std::vector<LoadItem>& items() const { return items_; }
     const std::vector<std::function<bool(std::string&)>>& steps() const { return steps_; }
@@ -111,6 +117,8 @@ private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
     std::vector<std::function<bool(std::string&)>> steps_;
+    std::function<void()> begun_;
+    const std::atomic<bool>* stop_ = nullptr;
 };
 
 class Loader {

@@ -633,6 +633,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                           "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
                           (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
                           (double) plan_host_bytes / 1073741824.0);
+    } else if (plan_file_bytes >= kPageCacheMinBytes) {
+        basalt::log::info("basalt loader", "reading %.1f GiB around the OS page cache (%.1f GiB available)",
+                          (double) plan_file_bytes / 1073741824.0, (double) avail_bytes / 1073741824.0);
     }
     for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
@@ -810,6 +813,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         for (;;) {
             const size_t ti = take(wi, tasks, next);
             if (ti >= tasks.size() || failed.load()) break;
+            if (plan.stopped()) { fail("the load was stopped"); break; }
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
             if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
@@ -894,6 +898,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         const int n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
         std::vector<std::thread> pool;
         for (int i = 1; i < n; ++i) pool.emplace_back(work, i, std::cref(tasks), std::ref(next));
+        if (&tasks == &rounds[0]) plan.begin_reads();
         work(0, tasks, next);
         for (auto& t : pool) t.join();
     }
