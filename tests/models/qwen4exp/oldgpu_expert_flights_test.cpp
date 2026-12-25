@@ -38,6 +38,7 @@ int main() {
             check(f.send(l, e, card + static_cast<size_t>(f.next()) * kPlace, ram + e * kBytes, kBytes, kZeros) == cudaSuccess, "send");
         }
         check(f.busy_us() > 0.0, "the link has work after a send");
+        check(f.sent_for(l) == kEach && f.sent_for(l + 1) == 0, "a layer's flights are counted");
         // what the next layer gets early stays known when this one is done
         if (l + 1 < kLayers) check(f.find(l + 1, 0) == nullptr, "nothing is known that was not sent");
         for (int k = 0; k < kEach; ++k) {
@@ -59,6 +60,7 @@ int main() {
     }
     check(f.send(kLayers, 0, card, ram, kBytes, 0) == cudaSuccess && f.send(kLayers, 1, card + kPlace, ram, kBytes, 0) == cudaSuccess, "send");
     f.drop(kLayers, 0);
+    check(f.send(kLayers, 2, card + 2 * kPlace, ram, kBytes, 0, 1e6) == cudaSuccess && f.busy_us() > 5e5, "what the link does for others comes first");
     check(f.find(kLayers, 0) == nullptr && f.find(kLayers, 1) != nullptr, "only the dropped one is gone");
     check(f.settle() == cudaSuccess, "settle");
     check(cudaStreamQuery(up) == cudaSuccess && f.find(kLayers, 1) == nullptr, "nothing is under way once settled");

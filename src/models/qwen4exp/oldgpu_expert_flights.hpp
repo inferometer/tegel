@@ -46,13 +46,14 @@ public:
 
     /// The event slot the next send takes, which also names a free place of a buffer of kMost.
     int next() const { return static_cast<int>(sends_ % kMost); }
-    /// `zeros` bytes are cleared behind the expert.  `to` has no reader left on the card.
-    cudaError_t send(int64_t layer, int32_t expert, uint8_t* to, const uint8_t* from, size_t bytes, size_t zeros) {
+    /// `zeros` bytes are cleared behind the expert.  `to` has no reader left on the card.  `others_us`: what the link has to do
+    /// for others first.
+    cudaError_t send(int64_t layer, int32_t expert, uint8_t* to, const uint8_t* from, size_t bytes, size_t zeros, double others_us = 0.0) {
         cudaError_t e = cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream_);
         if (e == cudaSuccess && zeros > 0) e = cudaMemsetAsync(to + bytes, 0, zeros, stream_);
         if (e == cudaSuccess) e = cudaEventRecord(landed_[static_cast<size_t>(next())], stream_);
-        free_at_ = std::max(free_at_, Clock::now()) + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::micro>(
-                                                          link_us_[static_cast<size_t>(layer)]));
+        const auto after = [](double us) { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::micro>(us)); };
+        free_at_ = std::max(free_at_, Clock::now() + after(others_us)) + after(link_us_[static_cast<size_t>(layer)]);
         flights_.push_back({layer, expert, to, next(), free_at_});
         ++sends_;
         return e;
@@ -62,6 +63,9 @@ public:
         for (const Flight& f : flights_)
             if (f.layer == layer && f.expert == expert) return &f;
         return nullptr;
+    }
+    int sent_for(int64_t layer) const {
+        return static_cast<int>(std::count_if(flights_.begin(), flights_.end(), [&](const Flight& f) { return f.layer == layer; }));
     }
     bool landed(const Flight& f) const { return cudaEventQuery(landed_[static_cast<size_t>(f.event)]) == cudaSuccess; }
     double rest_us(const Flight& f) const { return landed(f) ? 0.0 : until(f.due); }
