@@ -95,6 +95,8 @@ enum class OpBit : uint32_t {
     RowHistoryKeep = 1u << 20,
     RowBest = 1u << 21,
     RoutedAdd = 1u << 22,
+    NormRope = 1u << 23,
+    RowHcRead = 1u << 24,
 };
 
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
@@ -106,7 +108,8 @@ inline constexpr uint32_t kAllOps =
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
     op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
-    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd);
+    op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd) |
+    op_bit(OpBit::NormRope) | op_bit(OpBit::RowHcRead);
 
 /// Names used in planner diagnostics ("linear", "hc_read", ...), in OpBit declaration order.  Null for an
 /// unknown bit/mask; `op_mask_names` renders a comma-separated list.
@@ -218,6 +221,26 @@ struct RopeArgs {
     int rows = 0;
     int head_dim = 0;
     int n_rot = 0;
+    backend::Stream stream;
+};
+
+/// rms_norm and then rope of up to three sets of vectors in one launch, with the bits of the two ops.
+struct NormRopeSet {
+    const float* x = nullptr;       ///< vector i at i * stride
+    int64_t stride = 0;             ///< in floats
+    const float* gamma = nullptr;   ///< [cols]
+    const int32_t* pos = nullptr;   ///< [count] device positions
+    float* out = nullptr;           ///< [count][cols]; may be x when stride is cols
+    int count = 0;
+    int cols = 0;                   ///< at most 256
+};
+struct NormRopeArgs {
+    NormRopeSet sets[3];
+    int n_sets = 0;
+    const float* cos_tab = nullptr;   ///< as RopeArgs
+    const float* sin_tab = nullptr;
+    int n_rot = 0;
+    float eps = 0.0f;
     backend::Stream stream;
 };
 
@@ -548,10 +571,13 @@ struct QsaAttnPlan {
 /// no host readback, no allocation, no synchronization.
 inline constexpr int64_t kQsaAttnTile = 256;  ///< selected cells one tile of the attention reads
 
-/// Scratch bytes QsaAttnArgs::scratch needs: every tile's maximum, weight sum and weighted value.
+/// Floats of a tile's record: the scores of its cells, which its weighted values, maximum and weight sum replace.
+inline constexpr int64_t qsa_attn_record(int64_t head_dim) { return (head_dim > kQsaAttnTile ? head_dim : kQsaAttnTile) + 2; }
+
+/// Scratch bytes QsaAttnArgs::scratch needs: every tile's record.
 inline constexpr uint64_t qsa_attn_scratch_bytes(int64_t rows, const QsaShape& s, int64_t cap) {
     const int64_t tiles = (cap + kQsaAttnTile - 1) / kQsaAttnTile;
-    return (static_cast<uint64_t>(rows * s.n_head * tiles * (s.head_dim + 2)) * 4ull + 255ull) & ~255ull;
+    return (static_cast<uint64_t>(rows * s.n_head * tiles * qsa_attn_record(s.head_dim)) * 4ull + 255ull) & ~255ull;
 }
 
 struct QsaAttnArgs {
@@ -563,6 +589,7 @@ struct QsaAttnArgs {
     const int32_t* ids = nullptr;       ///< device [rows][cap]
     const int32_t* steps = nullptr;     ///< device [rows][kQsaStepCount]
     int64_t cap = 0;
+    int64_t cells = 0;                  ///< the most cells a row of steps selects, as the host knows it (0: cap)
     float* attn = nullptr;              ///< device [rows][n_head][head_dim] FP32 raw attention output
     float* attn_gated = nullptr;        ///< optional device same shape, gated output
     int rows = 0;
@@ -827,6 +854,16 @@ struct RowHcOpenArgs {
     backend::Stream stream;
 };
 
+/// A hyper-connection read: row_hc_open, then the products down and inject over its xn, then the product up over down's out.
+/// The shapes of the released models take one launch for one token; a device has these on one stream.
+struct RowHcReadArgs {
+    const RowHcOpenArgs* open = nullptr;   ///< host [tokens], with xn
+    int tokens = 1;
+    RowProduct down;     ///< RowPost::ScaledSilu
+    RowProduct inject;   ///< RowPost::Plain, or no rows
+    RowProduct up;       ///< RowPost::HcMix
+};
+
 /// The GDN step between its input and output projections: head norms of q and k, the recurrence, the closing norm and gate.
 struct RowGdnArgs {
     const float* h = nullptr;       ///< [tokens][conv_channels], after the convolution
@@ -930,6 +967,8 @@ struct Ops {
     backend::Result (*row_history_keep)(backend::Device& device, const RowHistoryKeepArgs& args) = nullptr;
     backend::Result (*row_best)(backend::Device& device, const RowBestArgs& args) = nullptr;
     backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
+    backend::Result (*norm_rope)(backend::Device& device, const NormRopeArgs& args) = nullptr;
+    backend::Result (*row_hc_read)(backend::Device& device, const RowHcReadArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).

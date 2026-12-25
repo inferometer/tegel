@@ -554,42 +554,58 @@ struct PleKernelArgs {
     int64_t rows, hc, n_embd, D, conv_kernel, dilation, hist_count;
 };
 
-/// y = (rms scale of x * x) * gamma for one stream of a row, over a block.
+/// y = (rms scale of x * x) * gamma for one stream of a row, over a block.  A thread reads kAhead elements at once.
 __device__ void ple_norm(const float* x, const float* gamma, float* y, int64_t N) {
+    constexpr int kAhead = 8;
+    const auto each = [&](auto&& step) {
+        for (int64_t d0 = threadIdx.x; d0 < N; d0 += kAhead * kThreads) step(d0);
+    };
+    const auto read = [&](float (&v)[kAhead], const float* from, int64_t d0) {
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) v[u] = d0 + u * kThreads < N ? from[d0 + u * kThreads] : 0.0f;
+    };
     float part = 0.0f;
-    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) part += x[d] * x[d];
+    each([&](int64_t d0) {
+        float v[kAhead];
+        read(v, x, d0);
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) part += v[u] * v[u];
+    });
     const float scale = math::rsqrt_f32(block_sum_256(part) / static_cast<float>(N) + 1e-6f);
-    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) y[d] = (scale * x[d]) * gamma[d];
+    each([&](int64_t d0) {
+        float v[kAhead], g[kAhead];
+        read(v, x, d0), read(g, gamma, d0);
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u)
+            if (d0 + u * kThreads < N) y[d0 + u * kThreads] = (scale * v[u]) * g[u];
+    });
     __syncthreads();
 }
 
-/// A block a row: the gated values and their norm, the convolution's input.
+/// A block a row and stream: the gated values and their norm, the convolution's input.
 __global__ void ple_gate_kernel(PleKernelArgs a) {
     const int tid = threadIdx.x;
-    const int64_t t = blockIdx.x, N = a.n_embd;
+    const int64_t t = blockIdx.y, N = a.n_embd, at = blockIdx.x * N;
     float* key = a.gated + t * a.D;
     float* query = a.normalized + t * a.D;
     const float* value = a.value_rows + t * N;
     const float inv_sqrt_n = math::rsqrt_f32(static_cast<float>(N));
     __shared__ float s_gate;
-    for (int64_t c = 0; c < a.hc; ++c) {
-        const int64_t at = c * N;
-        ple_norm(key + at, a.norm_key + at, key + at, N);
-        ple_norm(a.R + t * a.D + at, a.norm_query + at, query + at, N);
-        // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
-        float part = 0.0f;
-        for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[at + d], query[at + d], part);
-        const float sum = block_sum_256(part);
-        if (tid == 0) {
-            const float s = sum * inv_sqrt_n;
-            const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
-            s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
-        }
-        __syncthreads();
-        for (int64_t d = tid; d < N; d += blockDim.x) key[at + d] = value[d] * s_gate;
-        __syncthreads();
-        ple_norm(key + at, a.norm_conv + at, query + at, N);
+    ple_norm(key + at, a.norm_key + at, key + at, N);
+    ple_norm(a.R + t * a.D + at, a.norm_query + at, query + at, N);
+    // gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), s = (key . query) / sqrt(N).
+    float part = 0.0f;
+    for (int64_t d = tid; d < N; d += blockDim.x) part = fmaf(key[at + d], query[at + d], part);
+    const float sum = block_sum_256(part);
+    if (tid == 0) {
+        const float s = sum * inv_sqrt_n;
+        const float mag = math::sqrt_f32(fabsf(s) > 1e-6f ? fabsf(s) : 1e-6f);
+        s_gate = math::sigmoid((s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f)) * mag);
     }
+    __syncthreads();
+    for (int64_t d = tid; d < N; d += blockDim.x) key[at + d] = value[d] * s_gate;
+    __syncthreads();
+    ple_norm(key + at, a.norm_conv + at, query + at, N);
 }
 
 /// A block a row and kThreads channels: the convolution over the rows before, from the history where there are none.
@@ -651,7 +667,7 @@ Result ple_block_op(backend::Device&, const PlePlan& plan, const PleArgs& args) 
                      args.R, args.hist_rows, value_rows + rows * N, rows,      HC,              N,
                      D,      K,              dilation,          hist_count};
     const unsigned lanes = static_cast<unsigned>((D + kThreads - 1) / kThreads);
-    ple_gate_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(ka);
+    ple_gate_kernel<<<dim3(static_cast<unsigned>(HC), static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
     ple_conv_kernel<<<dim3(lanes, static_cast<unsigned>(rows)), kThreads, 0, stream>>>(ka);
     ple_history_kernel<<<lanes, kThreads, 0, stream>>>(ka);
     return launch_check("ple_block");
@@ -824,6 +840,7 @@ const Ops& portable_ops() {
         &ple_block_op, &shared_expert_gated_op, &routed_experts_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
         &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op, &routed_add_op,
+        &norm_rope_op, &row_hc_read_op,
     };
     return ops;
 }
