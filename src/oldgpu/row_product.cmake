@@ -8,7 +8,7 @@ set_target_properties(tegel_rows PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_RU
 if(BUILD_TESTING)
   add_executable(oldgpu_row_product_test tests/oldgpu/row_product_test.cpp)
   target_link_libraries(oldgpu_row_product_test PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
-  basalt_gpu_test(NAME oldgpu_row_product_test COMMAND oldgpu_row_product_test)
+  basalt_gpu_test(MUST_RUN NAME oldgpu_row_product_test COMMAND oldgpu_row_product_test)
   set_tests_properties(oldgpu_row_product_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # a line of speeds a type; not a test
   add_executable(oldgpu_types_bench EXCLUDE_FROM_ALL tests/oldgpu/types_bench.cu)

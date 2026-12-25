@@ -549,6 +549,7 @@ void test_read_ahead() {
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(6, 1, "the prompt products")) return 77;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     cudaDeviceProp prop{};
