@@ -361,6 +361,14 @@ def merge_lines(raw: bytes) -> list[str]:
     return text.split("\n") if text else []
 
 
+def missing_controls(files: dict, dialect) -> list[str]:
+    """The tags the dialect's reply parser reads by id that are no control tokens in the pack's tokenizer (GGUF token type 3)."""
+    if not dialect.marked_controls:
+        return []
+    vocab, types = json.loads(files["vocab.json"]), json.loads(files["token_type.json"])
+    return [t for t in dialect.marked_controls if t not in vocab or types[vocab[t]] != 3]
+
+
 def tokenizer_of(files: dict):
     """The tokenizer the files describe: the byte one for none."""
     if "vocab.json" not in files:
@@ -449,6 +457,12 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)
+    # the model's exported template, else the bundled one
+    template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
+        (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
+    if not a.mock_engine and (missing := missing_controls(files, dialect)):     # said before the weights load, not by each reply
+        raise ModelError(f"the tokenizer has no control token {', '.join(missing)}, which this model's replies are read by")
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
     if not a.mock_engine:
@@ -513,10 +527,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
-    # the model's exported template, else the bundled one
-    template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
-        (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
-    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
         print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),

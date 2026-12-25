@@ -38,7 +38,7 @@ bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);
 /// card's one host-to-device engine behind the experts on their way for the next layer.
 backend::Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes);
 
-/// Loads what a prompt chunk launches of backend_ext_kernels.cu, and of backend_ext_qsa.cu for these K/V.
+/// Loads what a prompt chunk launches of backend_ext_kernels.cu, and of backend_ext_qsa.cu and backend_ext_qsa_select.cu for these K/V.
 void load_block_kernels();
 void load_qsa_kernels(QsaKvMode mode);
 

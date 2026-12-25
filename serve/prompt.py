@@ -34,21 +34,24 @@ def log_shortening(asked: int, cap: int, n: int, ctx: int) -> None:
           f"context ({ctx})", flush=True)
 
 
+TOO_LONG = "Shorten the conversation, or start the server with a larger --max-context (\"max-context\" in a config file)"
+
+
 def room_error(n: int, ctx: int) -> ContextOverflow:
     return ContextOverflow("request exceeds the context window: "
                       f"prompt ({n} tokens) leaves no room to answer in the context "
-                      f"({ctx}); requests are never truncated", prompt=n, context=ctx)
+                      f"({ctx}); requests are never truncated. {TOO_LONG}", prompt=n, context=ctx)
 
 
 def overflow_error(n: int, max_new: int, ctx: int) -> ContextOverflow:
     room = ctx - CTX_SLACK - n
+    # a prompt that fills the context by itself: no max_tokens would do
+    advice = TOO_LONG if room < 1 else (
+        f"Send a smaller max_tokens (at most {room} here), or start the server with --fit-max-tokens (or set "
+        "\"fit-max-tokens\": true in the \"engine\" section or a model entry of the --config file) to shorten it to the room left")
     return ContextOverflow("request exceeds the context window: "
                       f"prompt ({n} tokens) + max tokens ({max_new}) exceeds the context "
-                      f"({ctx}); requests are never truncated. Send a smaller "
-                      f"max_tokens (at most {max(0, room)} here), or start the server with "
-                      "--fit-max-tokens (or set \"fit-max-tokens\": true in the \"engine\" section or a "
-                      "model entry of the --config file) to shorten it to the room left",
-                      prompt=n, context=ctx, max_new=max_new)
+                      f"({ctx}); requests are never truncated. {advice}", prompt=n, context=ctx, max_new=max_new)
 
 
 def kv_room_error(message: str) -> KvRoomRefused:
