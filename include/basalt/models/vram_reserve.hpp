@@ -35,6 +35,10 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;
 
+/// The reserve on an old GPU, whose runtimes allocate everything before their expert tier: a model's own `least`, or what a
+/// driver that pages device memory needs to keep a full card from paging.
+constexpr int old_gpu_reserve_mib(int least, bool pages) { return pages && least < kQwen4expReserve.mib ? kQwen4expReserve.mib : least; }
+
 inline constexpr VramReserveDefault kHy4flashReserve = {
     "hy4flash", 1536, 512,
     "the 41-layer graph capture, `dfly` and the `mmq` prefill scratch on one card; on a layer split each card runs half "

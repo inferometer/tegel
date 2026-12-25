@@ -33,7 +33,7 @@ public:
         int helper = -1;                   ///< a card that computes routed experts for this one
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
-        uint64_t keep_free = 0;            ///< beside the server's own copy of the conversation's state, which a checkpoint leaves by
+        uint64_t keep_free = 0;
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
     };
     ~Stage();

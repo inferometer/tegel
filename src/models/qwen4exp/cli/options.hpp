@@ -33,6 +33,10 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode);
 
 // The verifier width when prompt lookup gives the MTP its own cap.
 std::optional<int> lookup_window(const CommonOptions& o);
+// An old-GPU server without the draft layer: whether lookup in the conversation fills its windows. Only when asked for
+// (--suffix-draft N, or --spec above 1): no card this runtime serves has a measured gain that makes it the default. Not
+// under --reproducible, whose policy cannot measure what a row costs and would take every such window.
+bool oldgpu_lookup_windows(const CommonOptions& o);
 
 // Normalize the draft window options; returns whether serving uses one-token windows.
 bool normalize_speculation_options(Options& o);

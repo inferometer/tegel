@@ -36,6 +36,10 @@ if(BASALT_TEGEL_OLDGPU)
     target_include_directories(oldgpu_ram_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(oldgpu_ram_experts_test PRIVATE warnings)
     basalt_cpu_test(NAME oldgpu_ram_experts_test COMMAND oldgpu_ram_experts_test)
+    add_executable(oldgpu_file_stream_test tests/oldgpu/file_stream_test.cpp)
+    target_include_directories(oldgpu_file_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_file_stream_test PRIVATE core ${_gpu_runtime_target})
+    basalt_cpu_test(NAME oldgpu_file_stream_test COMMAND oldgpu_file_stream_test)
   endif()
 endif()
 # TEGEL-END
@@ -55,9 +59,11 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_row_products_v4_ahead.cu
     src/models/qwen4exp/backend_ext_row_products_v1_rare.cu
     src/models/qwen4exp/backend_ext_row_products_v4_rare.cu
+    src/models/qwen4exp/backend_ext_row_products_of.cu
     src/models/qwen4exp/backend_ext_row.cu
     src/models/qwen4exp/backend_ext_hc_read.cu
     src/models/qwen4exp/backend_ext_qsa.cu
+    src/models/qwen4exp/backend_ext_qsa_select.cu
     src/models/qwen4exp/oldgpu_history.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -76,6 +82,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/oldgpu_session.cpp
   src/models/qwen4exp/host_routing.cpp
   src/models/qwen4exp/host_rows.cpp
+  src/models/qwen4exp/oldgpu_prompt_rows.cpp
   # TEGEL-END
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
@@ -255,6 +262,13 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_host_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_host_rows_test PRIVATE basalt_backend_common warnings)
   basalt_cpu_test(NAME qwen4exp_host_rows_test COMMAND qwen4exp_host_rows_test)
+  # which n-gram rows a prompt's chunks ask for, and when (host only)
+  add_executable(qwen4exp_oldgpu_prompt_rows_test tests/models/qwen4exp/oldgpu_prompt_rows_test.cpp src/models/qwen4exp/oldgpu_prompt_rows.cpp)
+  target_include_directories(qwen4exp_oldgpu_prompt_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_oldgpu_prompt_rows_test PRIVATE model_qwen4exp_kernels kernels kernels_cpu core ${_gpu_runtime_target})
+  basalt_embed_manifest(qwen4exp_oldgpu_prompt_rows_test)
+  basalt_cpu_test(NAME qwen4exp_oldgpu_prompt_rows_test COMMAND qwen4exp_oldgpu_prompt_rows_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp

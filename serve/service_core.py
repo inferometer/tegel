@@ -278,7 +278,8 @@ class ServiceCore:
     def stop_ids(self) -> set:
         """The token ids that end a reply."""
         if self._stop_ids is None:
-            self._stop_ids = {t for s in self.dialect.stop_texts for t in self.tok.encode(s, parse_special=True)}
+            ids = (self.tok.encode(s, parse_special=True) for s in self.dialect.stop_texts)
+            self._stop_ids = {i[0] for i in ids if len(i) == 1}     # a text that is no token here ends nothing
         return self._stop_ids
 
     @stop_ids.setter
