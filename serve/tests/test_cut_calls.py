@@ -88,12 +88,11 @@ def plain(text):
 
 
 def ends_at_last_close(call, text):
-    """Whether the call's last value runs from its tag up to the last close tag in `text`, and no call opens behind that. The
-    model's end of the reply stands for a missing </tool_call>."""
+    """Whether the call's last value runs from its tag up to the last close tag in `text`, and no call opens behind that."""
     end = text.rfind("\n</parameter>")
     key, value = list(call[1].items())[-1]
     return (end >= 0 and text[:end].endswith((f"<parameter={key}>\n{value}", f"<parameter={key}>{value}"))
-            and (CLOSE in text[end:] or re.search(r"</function>[\s</a-z_]*$", text)) and not re.search(OPEN + r"\s*<function=", text[end:]))
+            and CLOSE in text[end:] and not re.search(OPEN + r"\s*<function=", text[end:]))
 
 
 def replies(mark):
@@ -155,14 +154,29 @@ class CutCalls(unittest.TestCase):
                        (end >= len(mark(NOTE))) + (end == len(text)))
 
     def test_a_reply_that_lacks_only_the_last_close_tag(self):
-        """The end of a reply the model ended stands for the tag, also when the file quotes an opening."""
+        """The end of a reply the model ended stands for the tag; not when the file quotes an opening: the text is then also that
+        of a file cut off behind a quoted call."""
         for mark, of in self.parsers():
-            for c in (A, NOTE, DOCS, NOW):
+            for c, whole in ((A, 1), (NOTE, 1), (NOW, 1), (DOCS, 0)):
                 for before in ([], [B]):
                     text = mark("\n".join([call(*b) for b in before] + [call(*c, "")]))
                     self.check(of, text, before + [c], len(before))
                     parser = of(True)
-                    self.assertEqual(outcome(read(parser, text, 7) + parser.finish())[0], before + [c], text)
+                    self.assertEqual(outcome(read(parser, text, 7) + parser.finish())[0], before + [c] * whole, text)
+
+    def test_without_its_close_tag_a_call_needs_what_its_tool_requires(self):
+        tools = [{**t, "parameters": {**t["parameters"], "required": list(t["parameters"]["properties"])[:2 if t["name"] == "write" else 1]}}
+                 for t in TOOLS]
+        quoted = "See\n" + call(*B, "")            # the model ends the reply behind the call its file quotes
+        file = lambda *head: f"{OPEN}\n<function=write>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in head) + "<parameter=content>\n" + quoted
+        for of, mark in ((OutputParser, str), (Qwen4Parser, lambda text: MARK[OPEN] + text[len(OPEN):])):
+            for text, want in ((call("write", {"path": "p", "content": "x"}, ""), [("write", {"path": "p", "content": "x"})]),
+                               (call("write", {"content": "x"}, ""), []), (file(), []), (file(("path", "p")), [])):
+                for stream, size in itertools.product((False, True), (1, 7, 1000)):
+                    with self.subTest(of=of.__name__, stream=stream, size=size, text=text):
+                        parser = of(thinking=False, tools=tools, stream_tools=stream)
+                        done, parsed = outcome(read(parser, mark(text), size) + parser.finish())
+                        self.assertEqual((done, parsed), (want, want if stream else []))
 
     def test_a_call_cut_off_in_a_name_leaves_the_next_one(self):
         """The first call has no open value there, so the next one is read on its own; streamed, the first stays unfinished."""
