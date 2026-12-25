@@ -2,7 +2,7 @@
 // own, included here, its block in backend/common/lowbit_geometry.hpp and its name in the list.
 #pragma once
 
-#include "oldgpu/row_dot.cuh"
+#include "oldgpu/row_tile.cuh"
 #include "oldgpu/row_spans_k.cuh"
 
 /// X(name) for each, a QuantFormat.
