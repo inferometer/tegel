@@ -45,7 +45,8 @@ public:
             const int n = c_.next_rows(r.n_tokens - at);
             const int64_t end = r.pos + at + n;
             // one copy at a time: a position reached while the last one leaves waits for the next chunk
-            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0 && (at + n) % c_.checkpoint_rows() == 0;
+            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0 && (at + n) % c_.checkpoint_rows() == 0 &&
+                              !(c_.sets_aside() && better_next(r, keep, at + n));
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
             if (here && c_.sets_aside()) c_.aside();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
@@ -67,6 +68,18 @@ public:
         }
         if (!c_.settle()) return {Status::Error, c_.error()};
         return hand_aside() ? Result{} : Result{Status::Error, kNotTaken};
+    }
+
+    /// Whether the chunk after the one that ends at `at` should have the copy, which only every second end can: when a position is
+    /// wanted there too and the ends left are odd in number. So the last end inside the read has one, and a chat edited near its
+    /// end reads less again.
+    bool better_next(const PrefillRequest& r, std::vector<int64_t>::const_iterator keep, int at) const {
+        const int64_t end = r.pos + at, next = end + c_.next_rows(r.n_tokens - at);
+        keep = std::upper_bound(keep, r.keep.end(), end);
+        if (keep == r.keep.end() || *keep > next) return false;
+        int ends = 0;
+        for (int left = r.n_tokens - at; (left -= c_.next_rows(left)) > 0;) ++ends;
+        return ends % 2 == 1;
     }
 
     bool checkpoints_in_read() const override { return true; }
