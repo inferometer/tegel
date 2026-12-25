@@ -15,7 +15,7 @@ void check(int got, int want, const char* what) {
 int main() {
     using basalt::core::CutLayer, basalt::core::CutCard;
     const auto cut = [](const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int least) {
-        return basalt::core::layer_cut(layers, first, second, least, static_cast<int>(layers.size()));
+        return basalt::core::layer_cut(layers, first, second, least, static_cast<int>(layers.size())).first;
     };
     const std::vector<CutLayer> moe(40, {1.0, 10.0}), dense(40, {1.0, 0.0});
     check(cut(moe, {160.0}, {160.0}, 1), 20, "unknown speeds, equal rooms");
@@ -31,6 +31,8 @@ int main() {
     check(cut(moe, {160.0, 1.35, 1e9}, {160.0, 1.0, 1e9}, 1), 23, "quick links leave it to the speeds");
     check(cut(dense, {100.0, 3.0}, {100.0, 1.0}, 1), 30, "a dense model goes by speed");
     check(cut(dense, {25.0, 3.0}, {100.0, 1.0}, 1), 25, "a dense model goes by speed as far as it fits");
+    check(basalt::core::layer_cut(moe, {160.0, 9.0, 10.0}, {160.0, 9.0, 7.0}, 1, 40).uploads, 1, "slow links set the pace");
+    check(basalt::core::layer_cut(moe, {160.0, 1.35, 1e9}, {160.0, 1.0, 1e9}, 1, 40).uploads, 0, "the cards' work sets the pace");
     if (failed == 0) std::printf("layer_cut_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

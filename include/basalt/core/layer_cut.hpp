@@ -17,15 +17,21 @@ struct CutCard {
     double link = 0.0;      ///< bytes a second from the host; 0 where it is not known or nothing is uploaded
 };
 
+struct LayerCut {
+    int first = 0;          ///< the second card's first layer
+    bool uploads = false;   ///< a chunk's experts take longer to arrive than to run, so longer chunks would pay
+};
+
 /// The least part of the experts a card gives up for speed: a cut that costs more of them slows down decoding.
 inline constexpr double kCutKeeps = 0.75;
 
-/// The second card's first layer, one of `from` to `to` - 1.  The cards work on a prompt's chunks at the same time, so the
+/// Where to cut, between layers `from` and `to` - 1.  The cards work on a prompt's chunks at the same time, so the
 /// slower one sets the pace: the cut where it takes the least time, computing or uploading, among those that leave both
 /// cards room for nearly the share of their experts the most even cut gives them.  Without both speeds it is that one.
-inline int layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to) {
+inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to) {
     struct Part {
-        double share, time;
+        double share, computing, uploading;
+        double time() const { return std::max(computing, uploading); }
     };
     const int n = static_cast<int>(layers.size());
     const auto part = [&](int a, int b, const CutCard& card) {
@@ -36,21 +42,21 @@ inline int layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, 
         }
         constexpr double kAll = std::numeric_limits<double>::infinity();
         return Part{experts > 0.0 ? room / experts : room < 0.0 ? -kAll : kAll,
-                    std::max((b - a) / card.speed, card.link > 0.0 ? (experts - std::max(room, 0.0)) / card.link : 0.0)};
+                    (b - a) / card.speed, card.link > 0.0 ? (experts - std::max(room, 0.0)) / card.link : 0.0};
     };
     const auto both = [&](int cut) {
         const Part a = part(0, cut, first), b = part(cut, n, second);
-        return Part{std::min(a.share, b.share), std::max(a.time, b.time)};
+        return Part{std::min(a.share, b.share), std::max(a.computing, b.computing), std::max(a.uploading, b.uploading)};
     };
     int best = from;
     for (int cut = from + 1; cut < to; ++cut)
         if (both(cut).share > both(best).share) best = cut;
     const double even = both(best).share;
-    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return best;
+    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best, false};
     const double enough = even >= 1.0 ? 1.0 : kCutKeeps * even;
     for (int cut = from; cut < to; ++cut)
-        if (const Part p = both(cut); p.share >= enough && p.time < both(best).time) best = cut;
-    return best;
+        if (const Part p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
+    return {best, both(best).uploading > both(best).computing};
 }
 
 }  // namespace basalt::core

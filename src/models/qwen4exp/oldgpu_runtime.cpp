@@ -309,7 +309,7 @@ private:
     bool behind_ok_ = true;
     bool start();
     void count_dense(std::vector<double>& layers, double& head) const;
-    int64_t split_layer(core::CutCard here, core::CutCard there) const;
+    core::LayerCut split_layer(core::CutCard here, core::CutCard there) const;
     bool run_stage(int rows, int64_t pos0, bool prompt);
     bool hand_over(int rows, int64_t pos0, bool prompt, bool aside);
     bool take_over(int rows, int64_t pos0, bool prompt);
@@ -438,6 +438,7 @@ private:
     // have a piece more.
     static constexpr int64_t kChunkRows = 8192;
     static constexpr int64_t kSplitChunkRows = 2048;
+    static constexpr int64_t kSplitUploadRows = 4096;   // where the experts' way to the cards sets the pace
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
     static constexpr int kCpuRows = backend_ext::kFewRows;           // feeds up to this may leave experts to the CPU
     int64_t reading_ = 0;      // tokens the feeds read together
@@ -445,6 +446,7 @@ private:
     bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
     int64_t chunk_rows_ = 1;   // the most a chunk may hold
     int64_t usual_rows_ = 1;   // what one takes of a longer prompt
+    int64_t split_rows_ = kSplitChunkRows;   // the same on two cards
     int64_t piece_rows_ = 1;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
@@ -2023,7 +2025,7 @@ bool OldGpuQwen4Runtime::ready_buffers(int rows) {
 
 bool OldGpuQwen4Runtime::allocate_runtime() {
     const bool split = lo_ > 0 || hi_ < gm_.n_layers;
-    chunk_rows_ = std::min((split ? kSplitChunkRows : kChunkRows) + kPieceRows, std::max<int64_t>(1, o_.max_context));
+    chunk_rows_ = std::min((split ? split_rows_ : kChunkRows) + kPieceRows, std::max<int64_t>(1, o_.max_context));
     piece_rows_ = std::min(kPieceRows, chunk_rows_);
     cap_ = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
     max_blocks_ = static_cast<int64_t>(o_.max_context / gm_.idx_block) + 2;
@@ -4447,7 +4449,7 @@ void OldGpuQwen4Runtime::count_dense(std::vector<double>& layers, double& head) 
 }
 
 /// Where a split cuts the layers: gpu-share's part of them, or where core::layer_cut() puts it.
-int64_t OldGpuQwen4Runtime::split_layer(core::CutCard here, core::CutCard there) const {
+core::LayerCut OldGpuQwen4Runtime::split_layer(core::CutCard here, core::CutCard there) const {
     int64_t from = gm_.ple_layer + 1, to = gm_.n_layers;   // the n-gram rows are gathered on the first card
     const model::GpuCards& g = o_.gpus;
     if (g.diag_cut > 0 || !g.given.empty()) {
@@ -4493,8 +4495,16 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const int64_t head_rows = split_head(*next, head_here, head_there);
         const core::CutCard first{static_cast<double>(here), layer_speed(product_speed(), head_here), link_speed()};
         const core::CutCard second{static_cast<double>(there), next->layer_speed(next->product_speed(), head_there), next->link_speed()};
-        constexpr double kRows = static_cast<double>(kSplitChunkRows);
-        hi_ = next->lo_ = split_layer({first.room, first.speed / kRows, first.link}, {second.room, second.speed / kRows, second.link});
+        const auto cut = [&](int64_t rows) {
+            const double r = static_cast<double>(rows);
+            return split_layer({first.room, first.speed / r, first.link}, {second.room, second.speed / r, second.link});
+        };
+        core::LayerCut at = cut(kSplitChunkRows);
+        if (at.uploads) {
+            split_rows_ = next->split_rows_ = kSplitUploadRows;
+            at = cut(kSplitUploadRows);
+        }
+        hi_ = next->lo_ = at.first;
         basalt::log::info("basalt generate", "layers below %lld on CUDA%d, the others on CUDA%d (a layer and prompt token takes %.1f and %.1f us, links %.1f and %.1f GB/s)", static_cast<long long>(hi_), dev_index_, next->dev_index_,
                           1.0 / first.speed, 1.0 / second.speed, 1e-3 * first.link, 1e-3 * second.link);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
@@ -4507,7 +4517,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
-        usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);
+        usual_rows_ = std::min(split_rows_, chunk_rows_);
         if (!next->allocate_host_tables()) return fail(1, next->err_);
     }
     if (!allocate_host_tables()) return fail(1, err_);
