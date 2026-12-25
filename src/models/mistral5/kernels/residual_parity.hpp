@@ -10,7 +10,7 @@
 
 namespace basalt::models::mistral5::kernel_test {
 
-inline void test_residual(void (*expect)(bool, const char*)) {
+inline void test_residual(void (*expect)(bool, const char*), bool fp8) {   // fp8: the card has the FP8 products
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
     auto st = seeded_uniform((size_t) R * kStreams * W, -2, 2, 1), lg = seeded_uniform(kStreams, -2, 2, 2), w = seeded_uniform(W, 0.5f, 1.5f, 3);
@@ -102,6 +102,7 @@ inline void test_residual(void (*expect)(bool, const char*)) {
         expect(host(sa, sb.size()) == host(sc, sb.size()) && host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
                    host(oa2, (size_t) RB * WB) == host(ob2, (size_t) RB * WB) && host(qa, qn) == host(qb2, qn),
                "stream_step: a chunk's rows (a block a row) are bitwise the cluster kernel's");
+        if (fp8) {   // the direct MXFP8 reads
         namespace mx = basalt::prefill::mxfp8;
         const size_t mb = mx::act_bytes(RB, WB);
         expect(mb <= qn, "room for MXFP8 planes");
@@ -134,6 +135,7 @@ inline void test_residual(void (*expect)(bool, const char*)) {
             }
         }
         cudaFree(bf);
+        }
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);
