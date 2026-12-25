@@ -285,31 +285,38 @@ __global__ void __launch_bounds__(kThreads) weights_mma_kernel(const uint8_t* __
     }
 }
 
-/// A block of W warps multiplies up to 16 W rows by 8 W outputs of one matrix. A scale belongs to 32 values, so the cores'
-/// sum of a step takes its scale before it joins the row's.
+/// A block of W warps multiplies up to 16 W rows by kTileOut outputs of one matrix. A scale belongs to 32 values, so the
+/// cores' sum of a step takes its scale before it joins the row's.
 template <int W>
 struct PartTile {
     alignas(16) uint16_t x[16 * W][kLd];
-    alignas(16) uint16_t w[8 * W][kLd];
-    float scale[8 * W];
+    alignas(16) uint16_t w[kTileOut][kLd];
+    float scale[kTileOut];
 };
 template <int W>
 __global__ void __launch_bounds__(32 * W) mxfp8_parts_kernel(const Part* __restrict__ parts, int n_out, int n_in, const uint16_t* __restrict__ x,
                                                            const int32_t* __restrict__ dst, float* __restrict__ out, int ld_out) {
+    constexpr int kGroups = kTileOut / 8, U = kGroups / W;   // quarters of weight rows a thread copies
     __shared__ PartTile<W> tile[2];
     const Part p = parts[blockIdx.y];
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31, o0 = blockIdx.x * 8 * W;
-    const int xrow = t >> 1, wrow = t >> 2, quarter = t & 3;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31, o0 = blockIdx.x * kTileOut;
+    const int xrow = t >> 1, quarter = t & 3;
     const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<size_t>(p.first + min(xrow, p.rows - 1)) * n_in) + 2 * (t & 1);
-    const uint8_t* wp = p.w + min(o0 + wrow, n_out - 1) * Fp8Weights::row_bytes(n_in);
+    const uint8_t* wp[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) wp[u] = p.w + min(o0 + (t >> 2) + 8 * W * u, n_out - 1) * Fp8Weights::row_bytes(n_in);
     const int steps = n_in / kStep;
 
     uint4 xa, xb;
-    Fp8Weights wk;
-    const auto load = [&](int k) { xa = xp[4 * k], xb = xp[4 * k + 1], wk.load(wp, k, quarter); };
-    float acc[W][4];
+    Fp8Weights wk[U];
+    const auto load = [&](int k) {
+        xa = xp[4 * k], xb = xp[4 * k + 1];
 #pragma unroll
-    for (int j = 0; j < W; ++j)
+        for (int u = 0; u < U; ++u) wk[u].load(wp[u], k, quarter);
+    };
+    float acc[kGroups][4];
+#pragma unroll
+    for (int j = 0; j < kGroups; ++j)
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
     load(0);
@@ -317,8 +324,12 @@ __global__ void __launch_bounds__(32 * W) mxfp8_parts_kernel(const Part* __restr
         PartTile<W>& cur = tile[k & 1];
         uint4* xs = reinterpret_cast<uint4*>(cur.x[xrow]) + 2 * (t & 1);
         xs[0] = xa, xs[1] = xb;
-        wk.store(reinterpret_cast<__half2*>(cur.w[wrow]) + 4 * quarter);
-        if (quarter == 0) cur.scale[wrow] = ue8m0(wk.s) * 256.0f;   // 2^Fp8Weights::kShift
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int row = (t >> 2) + 8 * W * u;
+            wk[u].store(reinterpret_cast<__half2*>(cur.w[row]) + 4 * quarter);
+            if (quarter == 0) cur.scale[row] = ue8m0(wk[u].s) * 256.0f;   // 2^Fp8Weights::kShift
+        }
         if (k + 1 < steps) load(k + 1);
         __syncthreads();
         uint32_t a0[4], a1[4];
@@ -327,7 +338,7 @@ __global__ void __launch_bounds__(32 * W) mxfp8_parts_kernel(const Part* __restr
         ldsm4(a0, ar);
         ldsm4(a1, ar + 16);
 #pragma unroll
-        for (int j = 0; j < W; ++j) {
+        for (int j = 0; j < kGroups; ++j) {
             uint32_t b[4];
             float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             ldsm4(b, cur.w[8 * j + g] + 8 * m);
@@ -345,7 +356,7 @@ __global__ void __launch_bounds__(32 * W) mxfp8_parts_kernel(const Part* __restr
         if (r >= p.rows) continue;
         float* to = out + static_cast<size_t>(dst[p.first + r]) * ld_out + o0;
 #pragma unroll
-        for (int j = 0; j < W; ++j) {
+        for (int j = 0; j < kGroups; ++j) {
             const int at = 8 * j + c;
             if (o0 + at < n_out) to[at] = acc[j][2 * h];
             if (o0 + at + 1 < n_out) to[at + 1] = acc[j][2 * h + 1];
@@ -614,7 +625,7 @@ template <int W>
 void launch_parts(cudaStream_t s, const Part* parts, int n, int n_out, int n_in, const uint16_t* x, const int32_t* dst, float* out, int ld_out) {
     constexpr int kMostGrid = 65535;
     for (int at = 0; at < n; at += kMostGrid)
-        mxfp8_parts_kernel<W><<<dim3((n_out + 8 * W - 1) / (8 * W), std::min(n - at, kMostGrid)), 32 * W, 0, s>>>(parts + at, n_out, n_in, x, dst, out, ld_out);
+        mxfp8_parts_kernel<W><<<dim3((n_out + kTileOut - 1) / kTileOut, std::min(n - at, kMostGrid)), 32 * W, 0, s>>>(parts + at, n_out, n_in, x, dst, out, ld_out);
 }
 
 }  // namespace
