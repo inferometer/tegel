@@ -57,13 +57,8 @@ some `E` layers and have no expert tensors.)
 | `experts` | `gated = false`, `activation = relu2`, `roles = [up, down]`, blobs `[up | down]`, shared expert `shared_count = 1`, `shared_intermediate = 3712`, also ungated `relu2`. |
 | `activation` | `mamba_gate = silu`, `mamba_conv = silu`, `moe = relu2`, `shared_expert = relu2`. |
 
-Engine status in this tree: `src/models/nemotronh/` now provides the adapter, pack/tensor validation, T0 stage plans
-and an old-GPU backend stage-op session (Mamba-2 `MixerKind::Mamba` with no dt clamp, NoPE `RopeDesc.rot_dim = 0`,
-ungated ReLU² MoE/shared plans with host-backed Q4_0 expert views, selection-only router bias, pixtral/tekken tokenizer
-and serve dialect). The remaining runtime gaps are documented in `docs/models/nemotron-cascade3.md`: the default CPU
-expert fallback (no tuned ExpertTier/AVX path), no GPU parity measurement yet, fp16 KV only, one card/slot, no quantized
-KV/checkpoints/graphs, and no dense `-`/latent/vision path. The rule itself (metadata/tensor/experts layout) stayed
-converter-only.
+The runtime that reads these packs, and which tensor types it takes: [Nemotron Cascade 3](../models/nemotron-cascade3.md). It has no
+dense MLP (`-`), latent-expert or vision path.
 
 ## License and notices
 

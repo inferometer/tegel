@@ -208,7 +208,7 @@ bool Stage::buffers(std::string& err) {
         !take(p.v, P * kv, what, err) || !take(p.k_taps, P * taps, what, err) || !take(p.v_taps, P * taps, what, err) || !take(o.q, 2 * (qd + kv + taps) + heads * (g_.rel + 1), what, err))
         return false;
     o.gate = o.q + qd, o.rel = o.gate + qd, o.sink = o.rel + heads * g_.rel, o.k = o.sink + heads, o.k_taps = o.k + kv;
-    dense_room_.rows = s_.chunk;
+    dense_room_.rows = s_.chunk, dense_room_.half_cores = chunk_way_ == Way::Cores;
     return take(ffn_in_, R * E, what, err) && take(ffn_out_, R * E, what, err) && take(logit_, R * g_.n_expert, what, err) && take(weights_, R * k, what, err) &&
            take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
            take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
@@ -398,7 +398,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
 
 bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
-    const bool off_card = s_.helper >= 0 || rows <= kFewRows;   // a longer chunk's experts all run on the card
+    const bool off_card = s_.helper >= 0 || !cores;   // a long read's experts all run on the card
     for (int r = 0; r < rows; r += kPiece) {
         const int m = std::min(kPiece, rows - r);
         const size_t at = static_cast<size_t>(r) * E;

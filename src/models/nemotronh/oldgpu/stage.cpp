@@ -31,6 +31,7 @@ std::string Stage::refusal(const Geometry& g) {
     if (g.dense_layers() > 0) return "this card's runtime has no dense MLP layers";
     if (g.latent > 0) return "this card's runtime has no latent experts";
     if (g.n_shared != 1) return "this card's runtime takes one shared expert";
+    if (!g.expert_norm) return "this card's runtime divides the experts' weights by their sum";
     if (g.ssm_conv != kTaps || g.ssm_state != kState || g.ssm_head_dim() != kHeadDim || g.ssm_group_size() != kNormGroup)
         return "this card's runtime has no Mamba-2 scan of these sizes";
     if (g.head_dim != kAttnDim || g.n_head != g.n_head_kv * kGroupHeads) return "this card's runtime has no attention of these sizes";
@@ -72,7 +73,8 @@ bool Stage::take_host(T*& p, size_t count, std::string& err) {
 const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, uint64_t tail, std::string& err) {
     const TensorRef* t = s_.pack->find(name);
     if (t == nullptr || t->type != type || t->bytes != bytes) {
-        err = t == nullptr ? "the pack lacks " + name : name + " has type " + std::to_string(t->type) + ", which has no product on this card";
+        err = t == nullptr ? "the pack lacks " + name
+                           : name + " has type " + std::to_string(t->type) + ": this runtime takes " + (type == kQ8 ? "Q8_0 dense matrices" : "FP32 here");
         return nullptr;
     }
     uint8_t* d = nullptr;
@@ -99,6 +101,9 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
 
 bool Stage::load(std::string& err) {
     const int64_t E = g_.n_embd, H = shape_.heads;
+    const TensorRef* table = s_.pack->find("token_embd.weight");
+    if (table == nullptr || table->type != kQ8) return err = "token_embd.weight is not Q8_0", false;
+    table_ = s_.file + table->offset;
     for (int i = 0, moe = 0; i < s_.last; ++i) {
         const char kind = g_.kind(i);
         if (i < s_.first) {
@@ -202,7 +207,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     shape_ = {g_.ssm_heads, g_.ssm_groups};
     Dense::Room room;
     room.rows = s.chunk;
-    room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp}));
+    room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
     room.codes = s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
     const core::OnDevice on(s.device);
     return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
@@ -230,14 +235,12 @@ void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
 
 bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
-    const TensorRef* t = s_.pack->find("token_embd.weight");
     const int E = g_.n_embd;
-    if (t == nullptr || t->type != kQ8) return err = "the pack's token_embd is not Q8_0", false;
     if (!drain(err)) return false;   // the last chunk may still read emb_h_
     const uint64_t row = matrix_bytes(kQ8, 1, E);
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
+        const uint8_t* from = table_ + static_cast<uint64_t>(tokens[r]) * row;
         float* to = emb_h_ + static_cast<size_t>(r) * static_cast<size_t>(E);
         for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
     }

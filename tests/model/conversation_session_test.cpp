@@ -30,7 +30,9 @@ public:
     int64_t max_context() const override { return 100; }
     int64_t position() const override { return pos_; }
     bool reset() override { return pos_ = 0, true; }
-    int feed_rows() const override { return 3; }
+    int feed_rows() const override { return rows; }
+    int checkpoint_rows() const override { return apart; }
+    int rows = 3, apart = 1;
     void reading(int64_t tokens) override { left_ = tokens; }
     int64_t unread() const { return left_; }
     bool feed(const int32_t* t, int n, bool prompt) override {
@@ -441,6 +443,15 @@ static void checkpoints() {
     got.clear();
     r.kept = [&](int64_t at) { return got.push_back(at), plain.position() == at; };
     check(t->prefill_chunk(r).ok() && got == want, "a conversation that sets nothing aside stops at them");
+    for (const int rows : {3, 4, 6, 12}) {
+        Counting chunked;
+        chunked.rows = rows, chunked.apart = 12;
+        const auto u = make_conversation_session(chunked, "none");
+        r.keep = {4, 13, 20};
+        got.clear();
+        r.kept = [&](int64_t at) { return got.push_back(at), chunked.position() == at; };
+        check(u->prefill_chunk(r).ok() && got == std::vector<int64_t>({12, 24}), "with checkpoint_rows() the chunk size moves no checkpoint");
+    }
 }
 
 #if defined(__linux__)

@@ -24,6 +24,8 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
                  "general.sampling.penalty_repeat": "repetition_penalty",
                  "general.sampling.penalty_last_n": "penalty_last_n"}
 
+QWEN4EXP_NAMES = {2560: "Qwen3.8-Flash-Next", 2048: "Qwen4-35B-A3B"}   # by hidden size, as in src/models/registry_table.cpp
+
 
 def cache_root() -> Path:
     return Path.home() / ".cache" / "basalt"
@@ -98,6 +100,18 @@ class ModelSpec:
     vision_exe: str | None = None
 
 
+def pack_name(meta: dict) -> str | None:
+    """The model's name in its pack. The two models of the architecture qwen4exp are told apart by their width: the
+    converter used to call every GGUF of it Flash-Next."""
+    kv, name = meta.get("gguf_kv") or {}, meta.get("name")
+    if kv.get("general.architecture") == "qwen4exp" and name:
+        own = QWEN4EXP_NAMES.get(kv.get("qwen4exp.embedding_length"))
+        for other in QWEN4EXP_NAMES.values():
+            if own and other != own and str(name).startswith(other):
+                return own + str(name)[len(other):]
+    return name
+
+
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
     a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder (ValueError if it cannot be
@@ -118,7 +132,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
                       "Give the server user write access to the cache parent. In a container, check that /data is writable",
                       str(cdir)) from e
-    cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
+    cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or pack_name(meta) or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),

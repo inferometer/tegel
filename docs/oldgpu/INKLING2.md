@@ -7,10 +7,14 @@ An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inklin
 
 - **One card:** everything lies on it but the token embedding and the experts that do not fit, which stay in RAM. While tokens
   are generated the CPU computes those; for a prompt of more than 64 tokens they are copied to the card chunk by chunk (4,096 tokens).
-- **A second card** (`--gpu 0,1`) holds and computes experts only.
+- **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
+  **No model run with a second card has been done yet**: only the kernels were tested.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 
 `--max-context` is 32,768 unless given. The KV cache is fp16.
+
+The model has run on one GTX 1080, with prompts of up to 3,319 tokens, and on one RTX 3070, with 300 tokens in all. Longer prompts
+and RTX 20 cards have not been run with the model; on an RTX 2070 the kernels were tested.
 
 ## Output
 

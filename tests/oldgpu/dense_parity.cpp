@@ -99,7 +99,7 @@ void parity(const Type& t, int n_in) {
     m.w = dw.p;
     Dense d;
     Dense::Room room;
-    room.rows = rows;
+    room.rows = rows, room.half_cores = true;
     room.need(m.type, n_in);
     std::string err;
     if (!d.open(room, err)) return expect(false, err);
@@ -220,7 +220,7 @@ void bench(const Type& t, bool chunks) {
     basalt::oldgpu::find_top(w.data(), m);
     Dense d;
     Dense::Room room;
-    room.rows = rows;
+    room.rows = rows, room.half_cores = true;
     room.need(m.type, n_in);
     std::string err;
     if (!d.open(room, err)) return expect(false, err);

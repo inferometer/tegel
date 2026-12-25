@@ -61,6 +61,7 @@ bool HostMlps::add(const Mlp& m, std::string& err) {
     for (const Matrix* x : {&m.gate, &m.up, &m.down})
         if (!x->on_cpu)
             return err = "an MLP with a matrix of type " + std::to_string(x->type) + " cannot stay in host memory: the card has no rows with the CPU's bits", false;
+    for (const Matrix* x : {&m.gate, &m.up, &m.down}) backend::common::cpu_rows_fast(static_cast<backend::QuantFormat>(x->type), x->n_in);
     Held h;
     h.m = m, h.bytes = bytes(m);
     if (!good(cudaHostAlloc(reinterpret_cast<void**>(&h.host), h.bytes, cudaHostAllocDefault), err)) return false;

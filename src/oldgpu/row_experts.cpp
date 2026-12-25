@@ -5,10 +5,12 @@
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/mxfp4_by_column.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <set>
 
 namespace basalt::oldgpu {
@@ -195,7 +197,15 @@ bool RowExperts::rounds() const {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
         return false;
     if (!mmq::built() || 10 * major + minor < mmq::kLeastCc) return false;
-    return std::any_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return layer_rounds(shape_, l, act_); });
+    int rounding = 0, slow = 0;   // layers; MXFP4 has quick FP32 products of its own
+    for (const ExpertLayer& l : shape_.layers) {
+        const bool rounds = layer_rounds(shape_, l, act_);
+        rounding += rounds, slow += !rounds && !Products::mxfp4(shape_, l, act_);
+    }
+    static std::atomic<bool> said{false};
+    if (slow > 0 && !said.exchange(true))
+        log::warn(who_, "no int8 product takes the experts of %d of the %zu layers on this card: a long prompt computes them in FP32, which is slow", slow, shape_.layers.size());
+    return rounding > 0;
 }
 
 uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
@@ -212,6 +222,8 @@ std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounde
         return elems > 0 && cols % std::max(elems, 32) == 0;
     };
     for (const ExpertLayer& l : shape_.layers) {
+        backend::common::cpu_rows_fast(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in);
+        backend::common::cpu_rows_fast(backend::quant_format_from_type(static_cast<uint16_t>(l.down_type)), shape_.n_ff);
         if (!Products::mxfp4(shape_, l, act_) && (!reads(l.up_type, shape_.n_in) || !reads(l.down_type, shape_.n_ff)))
             return err = std::string(who_) + ": experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " in this size have no product on this card", nullptr;
         const size_t one = static_cast<size_t>(shape_.n_ff * backend::common::cpu_detail::format_row_bytes(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in));

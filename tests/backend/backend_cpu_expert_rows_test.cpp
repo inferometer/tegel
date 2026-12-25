@@ -54,6 +54,7 @@ void check_type(const Type& type, std::mt19937& rng) {
     constexpr int rows = 33, tokens = 33;   // rows in kUnpacked's order take the tokens in several passes
     for (const int cols : {elems, 3 * elems, 2560, 19968}) {   // the last: Muse Glimmer's hidden width
         const int64_t rb = detail::format_row_bytes(fmt, cols);
+        if (!common::cpu_rows_fast(fmt, cols)) return fail(fmt, "is called slow");
         std::vector<uint8_t> w(static_cast<size_t>(rows * rb));
         for (uint8_t& b : w) b = static_cast<uint8_t>(rng());
         const size_t blocks = w.size() / static_cast<size_t>(bytes);
