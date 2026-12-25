@@ -2,7 +2,6 @@
 #include "model/conversation_session.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
-#include "model/host_sampler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +93,10 @@ public:
         return r.logits != nullptr ? copy_logits(r.n_tokens - 1, r.logits) : Result{};
     }
 
+    std::string sampling_refusal(const kernels::SamplerParams& p) const override {
+        return host_sampler_refusal(p);
+    }
+
     Result set_logit_bias(const float* bias) override {
         if (bias == nullptr) bias_.clear();
         else bias_.assign(bias, bias + c_.vocab());
@@ -118,7 +121,7 @@ public:
         for (int i = 0; i < n; ++i) {
             const std::vector<float>* l = row_logits(row0 + i);
             if (l == nullptr) return {Status::Error, c_.error()};
-            logprobs(*l, picks[i], top, out + i * kernels::kLogprobStride);
+            logprobs_host(l->data(), static_cast<int>(l->size()), picks[i], top, out + i * kernels::kLogprobStride);
         }
         return {};
     }
@@ -283,29 +286,6 @@ private:
         return !l.empty() || c_.logits(row, l) ? &l : nullptr;
     }
 
-    /// The pick's log probability and the row's likeliest tokens (basalt/kernels/logprobs.hpp).
-    static void logprobs(const std::vector<float>& logits, int32_t pick, int top, float* out) {
-        const float peak = *std::max_element(logits.begin(), logits.end());
-        double sum = 0.0;
-        for (const float l : logits) sum += std::exp(static_cast<double>(l) - peak);
-        const float norm = static_cast<float>(peak + std::log(sum));
-        out[0] = logits[static_cast<size_t>(pick)] - norm;
-        out[1] = norm;
-        top = std::min(top, kernels::kLogprobMaxTop);
-        std::vector<int32_t> ids(logits.size());
-        std::iota(ids.begin(), ids.end(), 0);
-        const int listed = std::min<int>(top, static_cast<int>(ids.size()));
-        std::partial_sort(ids.begin(), ids.begin() + listed, ids.end(), [&](int32_t a, int32_t b) {
-            const float la = logits[static_cast<size_t>(a)], lb = logits[static_cast<size_t>(b)];
-            return la != lb ? la > lb : a < b;
-        });
-        for (int j = 0; j < top; ++j) {
-            const int32_t id = j < listed ? ids[static_cast<size_t>(j)] : -1;
-            std::memcpy(out + 2 + 2 * j, &id, sizeof id);
-            out[3 + 2 * j] = id >= 0 ? logits[static_cast<size_t>(id)] - norm : -INFINITY;
-        }
-    }
-
     Result seek(int64_t pos, int64_t n) {
         if (pos < 0 || pos + n > c_.max_context())
             return {Status::Refused, "the request runs past the context of " + std::to_string(c_.max_context()) + " tokens"};
@@ -326,13 +306,11 @@ private:
         d.history_len = history_len_;
         kernels::SamplerParams p = params_;
         p.counter += static_cast<uint64_t>(row);
-        if (p.greedy && bias == nullptr && allow_mask == nullptr && (d.history == nullptr || p.penalty_last_n <= 0)) {
-            if (!c_.likeliest(row, token)) return {Status::Error, c_.error()};
-            if (token >= 0) return {};
-        }
+        std::string err;
+        if (!draw_short(c_, row, p, d, token, err)) return {Status::Error, err};
+        if (token >= 0) return {};
         const std::vector<float>* l = row_logits(row);
         if (l == nullptr) return {Status::Error, c_.error()};
-        std::string err;
         if (!sample_host(l->data(), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
         return {};
     }
@@ -351,6 +329,19 @@ private:
 };
 
 }  // namespace
+
+bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err) {
+    token = -1;
+    const int n = short_list_len(p, d, static_cast<int>(c.vocab()));
+    if (n == 0) return true;
+    ShortList list;
+    const bool best = p.greedy && (d.history == nullptr || p.penalty_last_n <= 0);
+    if (!(best ? c.likeliest(row, token) : c.shortlist(row, n, list))) {
+        err = c.error();
+        return false;
+    }
+    return list.ids.empty() || sample_short(list, p, d, token, err);
+}
 
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv) {
     return std::make_unique<Session>(c, std::move(kv));
