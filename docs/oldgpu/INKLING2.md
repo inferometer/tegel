@@ -5,6 +5,9 @@ An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inklin
 
 ## Pack
 
+The program has to be built with `inkling2` in `BASALT_MODELS`, or with every model; the example in the [README](../../README.md) builds
+two others.
+
 The IQ4_NL GGUF of ggml-org converts without a change to its weights:
 
 ```sh
@@ -49,13 +52,15 @@ Two different cards together have not been run.
 
 ## Speed
 
-| Card | Prompt read, tok/s | Generated, tok/s |
-|---|---|---|
-| RTX 2080 Ti | 1,692 and 1,694 | 38.2 and 38.1 |
+| Cards | Experts in VRAM | Prompt read, tok/s | Generated, tok/s |
+|---|---|---|---|
+| RTX 2080 Ti, 300 W | 1,369 of 3,072 | 1,692 and 1,694 | 38.2 and 38.1 |
+| RTX 3060, 120 W | 1,600 of 3,072 | 1,010 and 1,039 | 36.5 and 37.1 |
+| Two RTX 3060, the second for experts, 120 W each | all | 1,049 and 1,052 | 47.5 and 47.2 |
 
-Two runs with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`, 1,369 of 3,072 experts in VRAM, at commit
-6ee00e193. The card had 300 W and PCIe 3.0 x16, the CPU was a Xeon E5-2686 v4. The prompt is source code that breaks off, and the output
-goes on with it.
+Two runs each with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`, at commit 6ee00e193; all gave the same
+tokens. The cards had PCIe 3.0 x16. The RTX 3060 allows 170 W and ran at the limit it had. The CPUs were server ones, a Xeon E5-2686 v4
+and two E5-2673 v4 (20 threads used). The prompt is source code that breaks off, and the output goes on with it.
 
 ## Checked against llama.cpp
 

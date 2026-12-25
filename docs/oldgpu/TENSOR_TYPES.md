@@ -142,6 +142,7 @@ its own size only.
 | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS, Q4_K, a few Q5_K | Q8_0, Q6_K, Q5_K, BF16 |
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
+| NemoChonk GSQ-RCO-IQ3_S | IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS | Q8_0, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, BF16 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
 
@@ -161,8 +162,18 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. With less than 64 GB of RAM, an
-  IQ3 build.
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. An IQ3 build only when the RAM is too
+  small for that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is
+  expected (inferred from the kernels' times; no timed run yet).
+
+  | Pack | Size | Mean KLD | Same most likely token | Perplexity above the original | Commit |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_XL, dense matrices in Q8_0 | 49.7 GiB | 0.0070 ± 0.0005 | 96.9 % | +0.65 % | 37503f2d8 with uncommitted changes |
+  | GSQ-RCO-IQ3_S | 37.2 GiB | 0.0499 ± 0.0035 | 92.1 % | +5.80 % | 85dcb1c3d |
+
+  Measured against the released weights in vLLM, on 61,830 answer tokens of the same 60 conversations, RTX 3070 with the RTX
+  2070 SUPER as helper. The two scores come from different builds. On two prompts (64 and 706 tokens) the first
+  build's logits are the same, bit for bit, as those of bf9d4acaf, which is newer than the second build.
 - Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_formats.cuh`,

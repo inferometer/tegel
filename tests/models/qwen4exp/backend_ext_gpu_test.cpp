@@ -13,6 +13,7 @@
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "../../oldgpu/random_blocks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -702,6 +703,19 @@ void test_qsa_select() {
     }
 }
 
+/// Experts of [gate | up | down] blobs on the shared launch.
+void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vector<backend::mx::Item>& items, const backend::mx::Runs& runs, const float* x,
+                 float* out) {
+    oldgpu::ExpertShape shape;
+    shape.n_in = N, shape.n_ff = F, shape.gated = true;
+    oldgpu::ExpertLayer l;
+    l.up_type = static_cast<int>(gu), l.down_type = static_cast<int>(down);
+    l.down_at = static_cast<size_t>(oldgpu_test::row_bytes(gu, N)) * 2 * static_cast<size_t>(F), l.up_at = l.down_at / 2;
+    float* h = dev_zero<float>(items.size() * static_cast<size_t>(F));
+    std::string err;
+    check(oldgpu::row_experts(stream, shape, l, {}, items.data(), dev(items), runs, x, h, out, err), "row experts " + err);
+}
+
 /// A card runs an expert to the bits of the CPU engine, so a sum may mix both; it does not depend on where each ran.
 void test_routed_experts() {
     struct Shape {
@@ -753,20 +767,13 @@ void test_routed_experts() {
         check(backend::common::run_cpu_expert(ca, "test").ok(), "cpu experts run");
 
         const uint8_t* dblobs = dev(blobs);
-        std::vector<ext::ExpertItem> items;
-        for (int i = 0; i < rows * top_k; ++i)
-            items.push_back({dblobs + ids[static_cast<size_t>(i)] * (gb + db), i / top_k});
-        ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F};
-        const uint64_t sb = ext::routed_experts_scratch_bytes(static_cast<int64_t>(items.size()), sh.F);
+        std::vector<backend::mx::Item> items;
+        for (int i = 0; i < rows * top_k; ++i) items.push_back({dblobs + ids[static_cast<size_t>(i)] * (gb + db), i / top_k, i});
         float* card = dev_zero<float>(slots.size());
-        ext::RoutedExpertsArgs a;
-        a.x = dev(x);
-        a.items = dev(items);
-        a.out = card;
-        a.n_items = static_cast<int>(items.size());
-        a.scratch = {dev_zero<uint8_t>(sb), sb};
-        a.stream = bstream();
-        run(ops->routed_experts(*device, p, a), "routed_experts");
+        const float* dx = dev(x);
+        backend::mx::Runs alone;
+        alone.n1 = static_cast<int>(items.size());
+        row_experts(sh.gu, sh.down, sh.N, sh.F, items, alone, dx, card);
         const std::string name = std::string(backend::quant_format_name(sh.gu)) + "/" + backend::quant_format_name(sh.down);
         const std::vector<float> got = fetch(card, slots.size());
         bool finite = true;
@@ -776,30 +783,22 @@ void test_routed_experts() {
 
         // the same items as runs that share a blob
         {
-            std::vector<ext::ExpertItem> runs;
-            std::vector<float> want_runs;
-            const int lens[] = {8, 8, 4, 2, 2, 1, 1, 1};
+            std::vector<backend::mx::Item> shared;
+            backend::mx::Runs runs;
+            runs.n4 = 17, runs.n2 = 2, runs.n1 = 3;   // more items than travel in a launch
             int e = 0;
-            for (const int len : lens) {
-                for (int j = 0; j < len; ++j) runs.push_back({dblobs + e * (gb + db), j % rows});
+            for (int r = 0; r < runs.n4 + runs.n2 + runs.n1; ++r) {
+                for (int j = 0, len = r < runs.n4 ? 4 : r < runs.n4 + runs.n2 ? 2 : 1; j < len; ++j)
+                    shared.push_back({dblobs + e * (gb + db), j % rows, static_cast<int32_t>(shared.size())});
                 e = (e + 1) % n_expert;
             }
-            ext::RoutedExpertsArgs s1 = a;
-            const uint64_t rb = ext::routed_experts_scratch_bytes(static_cast<int64_t>(runs.size()), sh.F);
-            const size_t rn = runs.size() * static_cast<size_t>(sh.N);
-            s1.items = dev(runs);
-            s1.n_items = static_cast<int>(runs.size());
-            s1.scratch = {dev_zero<uint8_t>(rb), rb};
-            s1.out = dev_zero<float>(rn);
-            run(ops->routed_experts(*device, p, s1), "routed_experts single");
-            const auto single = fetch(s1.out, rn);
-            ext::RoutedExpertsArgs s8 = s1;
-            s8.in_runs[0] = 16;
-            s8.in_runs[1] = 4;
-            s8.in_runs[2] = 4;
-            s8.out = dev_zero<float>(rn);
-            run(ops->routed_experts(*device, p, s8), "routed_experts runs");
-            same("routed experts in runs", fetch(s8.out, rn), single);
+            backend::mx::Runs single;
+            single.n1 = runs.items();
+            const size_t rn = shared.size() * static_cast<size_t>(sh.N);
+            float *one = dev_zero<float>(rn), *many = dev_zero<float>(rn);
+            row_experts(sh.gu, sh.down, sh.N, sh.F, shared, single, dx, one);
+            row_experts(sh.gu, sh.down, sh.N, sh.F, shared, runs, dx, many);
+            same("routed experts in runs", fetch(many, rn), fetch(one, rn));
         }
 
         const float* host_slots = dev(slots);
@@ -861,13 +860,6 @@ void test_routed_experts() {
                             }
             same(name + " sum over " + std::to_string(parts) + " launches", fetch(acc, added.size()), added);
         }
-        cu(cudaStreamSynchronize(stream), "warm");
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 20; ++i) ops->routed_experts(*device, p, a);
-        cu(cudaStreamSynchronize(stream), "bench");
-        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
-        std::printf("  routed %-14s bits equal, %7.1f us for %zu experts (%.1f GB/s weights)\n", name.c_str(), us, items.size(),
-                    static_cast<double>(items.size()) * static_cast<double>(gb + db) / us * 1e-3);
         free_all();
     }
 }
@@ -1374,7 +1366,7 @@ void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
         const float* x = dev(randn(static_cast<size_t>(T * N)));
         ext::SharedExpertGatedPlan sp;
         sp.gate = g->d, sp.up = u->d, sp.down = d->d, sp.gate_vec = gv->d, sp.n_embd = N, sp.n_ff = F;
-        const uint64_t sb = ext::routed_experts_scratch_bytes(T * K, F);
+        const uint64_t sb = ext::shared_expert_scratch_bytes(T, F);
         void* scr = dev_zero<uint8_t>(sb);
         float *shared = rows(N), *slots = rows(K * N), *bo = rows(N);
         ext::SharedExpertGatedArgs sa;
@@ -1382,13 +1374,13 @@ void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
         run(ops->shared_expert_gated(*device, sp, sa), "shared");
 
         // expert k serves token t unless bit t of k is set; token 0 of one token has them all
-        std::vector<ext::ExpertItem> items;
-        std::vector<backend::mx::Item> by_run[3];   // for row_experts(): runs of 4, 2 and 1
+        std::vector<backend::mx::Item> items;       // alone
+        std::vector<backend::mx::Item> by_run[3];   // in runs of 4, 2 and 1
         std::vector<int32_t> src(static_cast<size_t>(T * K), 0);
         const std::vector<float> w = randn(static_cast<size_t>(T * K), 0.3f), R = randn(static_cast<size_t>(T * hc * N)),
                                  inj = randn(static_cast<size_t>(T * hc));
         std::vector<float> used(static_cast<size_t>(T * K), 0.0f);
-        float *sg = rows(F), *su = rows(F), *sh = rows(F), *go = rows(1), *so = rows(N), *mine = rows(K * N), *h = rows(K * F);
+        float *sg = rows(F), *su = rows(F), *sh = rows(F), *go = rows(1), *so = rows(N), *mine = rows(K * N);
         for (int k = 0; k < K; ++k) {
             std::vector<backend::mx::Item> sharing;
             for (int t = 0; t < T; ++t) {
@@ -1396,16 +1388,16 @@ void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
                 src[static_cast<size_t>(t * K + k)] = static_cast<int32_t>(items.size());
                 used[static_cast<size_t>(t * K + k)] = w[static_cast<size_t>(t * K + k)];
                 sharing.push_back({dblobs + k * (gb + db), t, static_cast<int32_t>(items.size())});
-                items.push_back({dblobs + k * (gb + db), t});
+                items.push_back(sharing.back());
             }
             auto next = sharing.begin();
             for (int i = 0, len = 4; len > 0; ++i, len /= 2)
                 for (; sharing.end() - next >= len; next += len) by_run[i].insert(by_run[i].end(), next, next + len);
         }
         const int n = static_cast<int>(items.size());
-        ext::RoutedExpertsArgs ra;
-        ra.x = x, ra.items = dev(items), ra.out = slots, ra.n_items = n, ra.scratch = {scr, sb}, ra.stream = bstream();
-        run(ops->routed_experts(*device, {gate_up, ex_down, N, F}, ra), "routed_experts");
+        backend::mx::Runs alone;
+        alone.n1 = n;
+        row_experts(gate_up, ex_down, N, F, items, alone, x, slots);
         ext::RoutedSumArgs rs;
         rs.card = rs.host = slots, rs.weights = dev(used), rs.src = dev(src), rs.out = bo, rs.rows = T, rs.top_k = K, rs.n_embd = N;
         rs.stream = bstream();
@@ -1466,17 +1458,11 @@ void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
         act.x = sg, act.aux = su, act.out = sh, act.tokens = T;
         products({act});
         products({product(*d, sh, so, T)});
-        oldgpu::ExpertShape shape;
-        shape.n_in = N, shape.n_ff = F, shape.gated = true;
-        oldgpu::ExpertLayer layer;
-        layer.up_type = static_cast<int>(gate_up), layer.down_type = static_cast<int>(ex_down);
-        layer.up_at = static_cast<size_t>(gb) / 2, layer.down_at = static_cast<size_t>(gb);
         std::vector<backend::mx::Item> sorted;
         for (const auto& r : by_run) sorted.insert(sorted.end(), r.begin(), r.end());
         backend::mx::Runs runs;
         runs.n4 = static_cast<int>(by_run[0].size()) / 4, runs.n2 = static_cast<int>(by_run[1].size()) / 2, runs.n1 = static_cast<int>(by_run[2].size());
-        std::string err;
-        check(oldgpu::row_experts(stream, shape, layer, {}, sorted.data(), nullptr, runs, x, h, mine, err), "row experts " + err);
+        row_experts(gate_up, ex_down, N, F, sorted, runs, x, mine);
         bits("row experts" + types + tokens_name(T), fetch(mine, static_cast<size_t>(n * N)), fetch(slots, static_cast<size_t>(n * N)));
         std::vector<ext::RowHcOpenArgs> o(static_cast<size_t>(T));
         for (int t = 0; t < T; ++t) {
