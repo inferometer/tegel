@@ -1,9 +1,9 @@
 # Tegel
 
-Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, RTX 20 and RTX 30 (Pascal, Turing
-and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB: the card holds
-the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU computes with them. A
-second card can take part of the work. The branch is `oldgpu/main`.
+Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, GTX 16, RTX 20 and RTX 30 (Pascal,
+Turing and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB, Qwen4 also
+with 6 GB: the card holds the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU
+computes with them. A second card can take part of the work. The branch is `oldgpu/main`.
 
 What follows down to [Basalt](#basalt) is for these cards. The rest of the page is Basalt's own README: its releases, its NVFP4 packs
 and its requirements are for Blackwell cards and do not apply here.
@@ -27,11 +27,14 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
 | GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
 | the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
+| GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 624 | 49.6 | ebe81a749 |
+| the same | the same | 15,999 | 624 | 51.0 | ebe81a749 |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
 
-K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of
-free RAM, started without the expert profile that an installed Tegel loads by itself.
+K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2
+CPUs. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM, started without the expert profile that an installed Tegel
+loads by itself.
 
 ### From a clone to a chat
 
@@ -43,13 +46,13 @@ You need:
 
 | Card | Driver | CUDA toolkit | Compiler |
 |---|---|---|---|
-| RTX 20, RTX 30 | 580 or newer | 13.0 or newer | GCC 13 or newer |
+| RTX 20, RTX 30, GTX 16 | 580 or newer | 13.0 or newer | GCC 13 or newer |
 | GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
 With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
 [patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
 
-**1. Build.** For RTX 20 and RTX 30, with `nvcc` on the `PATH`:
+**1. Build.** For RTX 20, RTX 30 and GTX 16, with `nvcc` on the `PATH`:
 
 ```sh
 git clone -b oldgpu/main https://github.com/inferometer/tegel
@@ -80,8 +83,7 @@ uv tool run --from huggingface-hub hf download unsloth/Qwen4-35B-A3B-GGUF --incl
     --compat-bf16 --no-vision --name Qwen4-35B-A3B --out models/Qwen4-35B-A3B-UD-IQ4_XS.basalt
 ```
 
-The converter warns that your own packs are slower than Basalt's official ones. That is about Blackwell cards; old cards cannot run
-those. The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
+The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
 
 **3. Start the server.** Save this as `basalt_config.json`:
 
