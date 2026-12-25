@@ -23,10 +23,11 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 
 | Card | Model | Prompt tokens | Reading | Writing | Commit |
 |---|---|---|---|---|---|
-| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 781 | 38.7 | 69e201b09 |
-| the same | the same | 15,999 | 739 | 38.8 | 69e201b09 |
+| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 779 | 40.2 | 1bcb08d3d |
+| the same | the same | 15,999 | 739 | 40.5 | 1bcb08d3d |
 
-Context 17,000, K/V in FP16. The runs on RTX cards follow.
+Context 17,000, K/V in FP16. This pack holds the n-gram table in Q8_0 (21.8 GB); the file of the steps below brings it in IQ4_NL (11.5 GB).
+Everything else is the same. Runs with that file and on RTX cards follow.
 
 ### From a clone to a chat
 

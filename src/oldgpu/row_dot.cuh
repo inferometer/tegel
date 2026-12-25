@@ -283,18 +283,19 @@ struct Span<QuantFormat::IQ4_XS, 8> {
     }
     ROW_FN void read(const uint8_t* p, int t) { load(p, t), share(t); }
     ROW_FN void at(int g, float (&v)[4]) const {
-        const float a = 32768.0f * half(head.x) * static_cast<float>(steps(g));
+        const int ls = static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32;
+        const float a = 32768.0f * half(head.x) * static_cast<float>(ls);
         const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu);
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = a * (unit8(q, i) - (1.0f + 128.0f / 32768.0f));   // both sides of the product exact
     }
     ROW_FN void converted(int g, float (&v)[4]) const {
-        const float s = half(head.x) * static_cast<float>(steps(g));
+        const int ls = static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32;
+        const float s = half(head.x) * static_cast<float>(ls);
         const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu) ^ 0x80808080u;
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = s * byte_s(q, i);
     }
-    ROW_FN int steps(int g) const { return static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32; }
 };
 
 /// The 16 bytes of codes at `At` in each of eight blocks of `Bytes` bytes, 4 k + 2 of them.  After `share` c[g] is word
