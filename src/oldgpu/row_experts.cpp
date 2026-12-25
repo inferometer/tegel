@@ -8,10 +8,13 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/mxfp4_by_column.hpp"
+#include "oldgpu/prompt_host.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <set>
 #include <type_traits>
 #include <utility>
@@ -23,6 +26,11 @@ namespace mx = backend::mx;
 namespace {
 
 constexpr int kMxfp4 = static_cast<int>(backend::QuantFormat::MXFP4), kMxfp8 = static_cast<int>(backend::QuantFormat::MXFP8);
+
+constexpr int kBeside = 512;   ///< pairs of a layer the CPU computes beside the link
+
+/// Device bytes of a gated expert's values between the CPU's two products.
+size_t beside_hidden_bytes(const ExpertShape& s, size_t most) { return s.gated ? std::min(most, static_cast<size_t>(kBeside)) * static_cast<size_t>(s.n_ff) * 4 : 0; }
 
 /// Floats between the products for each pair.
 size_t hidden_width(const ExpertShape& s, bool rounded) { return static_cast<size_t>(s.n_ff) * (s.gated && rounded ? 3 : 1); }
@@ -52,22 +60,27 @@ class Products final : public ExpertProduct {
 public:
     Products(const ExpertShape& s, ExpertActivation act, bool by_column, bool half_cores) : s_(s), act_(act), by_column_(by_column), half_cores_(half_cores) {}
     ~Products() override {
+        if (own_ != nullptr) (void) cudaStreamSynchronize(own_), (void) cudaStreamDestroy(own_);
         for (void* p : owned_) backend::WeightMemory::instance().free(p);
         cudaFreeHost(items_h_);
         cudaFreeHost(tables_);
+        for (const cudaEvent_t e : {ready_, landed_})
+            if (e != nullptr) (void) cudaEventDestroy(e);
+        for (void* p : {static_cast<void*>(b_from_), static_cast<void*>(b_pair_), b_xq_, static_cast<void*>(b_prod_), static_cast<void*>(b_out_)}) cudaFreeHost(p);
     }
 
-    /// The buffers' bytes: the items, the hidden values, by_column's sums, the rounded rows, i at i.
-    static std::array<size_t, 5> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
+    /// The buffers' bytes: the items, the hidden values, by_column's sums, the rounded rows, i at i, the hidden values of the CPU's pairs.
+    static std::array<size_t, 6> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
         return {static_cast<size_t>(total) * sizeof(mx::Item), static_cast<size_t>(most) * hidden_width(s, rounded) * 4, by_column ? by_column_sums(s.n_in) * 4 : 0,
-                rounded ? rounded_bytes(s, most) : 0, rounded ? static_cast<size_t>(most) * 4 : 0};
+                rounded ? rounded_bytes(s, most) : 0, rounded ? static_cast<size_t>(most) * 4 : 0,
+                rounded ? beside_hidden_bytes(s, static_cast<size_t>(most)) : 0};
     }
     static size_t aligned(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
     bool open(int most, int total, bool rounded, uint8_t* at, std::string& err) {
         most_ = static_cast<size_t>(most);
         shared_ = at != nullptr;
-        const std::array<size_t, 5> n = sizes(s_, most, total, rounded, by_column_);
+        const std::array<size_t, 6> n = sizes(s_, most, total, rounded, by_column_);
         cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n[0], cudaHostAllocDefault);
         const auto take = [&](auto*& p, size_t bytes) {
             if (e != cudaSuccess || bytes == 0) return;
@@ -76,7 +89,7 @@ public:
             else if ((e = backend::WeightMemory::instance().alloc(&got, bytes)) == cudaSuccess) owned_.push_back(got);
             p = static_cast<std::remove_reference_t<decltype(p)>>(got);
         };
-        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]);
+        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]), take(b_hidden_, n[5]);
         if (rounded) {
             // a launch's tables: two pointers and a bound an expert and one more bound, two rows and a scale tail a pair
             const size_t parts = on_half(s_) ? 2 * sizeof(mx::Part) * (static_cast<size_t>(total) / mx::Part::kMostRows + static_cast<size_t>(s_.n_expert)) : 0;
@@ -93,7 +106,7 @@ public:
         for (const int t : up) mmq::load(t, up_rows(), true);
         for (const int t : down) mmq::load(t, s_.n_in, true);
         products_ = std::make_unique<mmq::Context>();
-        return true;
+        return open_beside(err);
     }
 
     void begin() override { n_items_ = 0, used_ = 0, stale_ |= shared_; }
@@ -179,6 +192,71 @@ public:
         return run(s, m, hidden_, nullptr, err);
     }
 
+    int beside_pairs(int layer) const override { return beside_[static_cast<size_t>(layer)] ? static_cast<int>(b_most_) : 0; }
+
+    bool beside_begin(cudaStream_t s, const Launch& l, std::string& err) override {
+        const ExpertLayer& at = s_.layers[static_cast<size_t>(l.layer)];
+        // the last layer's results are on the card: the tables may be written again
+        if (!good(cudaStreamSynchronize(own_), err)) return false;
+        b_work_.clear();
+        int n = 0;
+        for (const Work& w : *l.work) {
+            b_work_.push_back({w.blob, n, static_cast<int>(w.pairs->size())});
+            for (const int32_t p : *w.pairs) b_from_[n] = p / s_.n_used, b_pair_[n] = p, ++n;
+        }
+        b_layer_ = l.layer, b_total_ = n, b_to_ = l.out, b_columns_ = l.ram_form;
+        if (!good(cudaEventRecord(ready_, s), err) || !good(cudaStreamWaitEvent(own_, ready_, 0), err)) return false;
+        mmq::quantize(l.x, b_from_, b_xq_, at.up_type, s_.n_in, s_.n_in, n, own_);
+        return true;
+    }
+
+    bool beside_end(cudaStream_t s, double& cpu_us, double& steps_us, std::string& err) override {
+        namespace host = prompt_host;
+        using Clock = std::chrono::steady_clock;
+        const auto since = [](Clock::time_point t0) { return std::chrono::duration<double, std::micro>(Clock::now() - t0).count(); };
+        const ExpertLayer& at = s_.layers[static_cast<size_t>(b_layer_)];
+        const int64_t n = b_total_, stride = n * host::kBlockBytes;
+        const auto step = [&] {   // the card's
+            const auto t0 = Clock::now();
+            const bool ok = good(cudaStreamSynchronize(own_), err);
+            steps_us += since(t0);
+            return ok;
+        };
+        const auto products = [&](bool down) {
+            const auto t0 = Clock::now();
+            const auto fmt = backend::quant_format_from_type(static_cast<uint16_t>(down ? at.down_type : at.up_type));
+            backend::common::run_cpu_tasks(0, static_cast<int>(b_work_.size()), [&](int i) {
+                const Held& w = b_work_[static_cast<size_t>(i)];
+                std::vector<const uint8_t*> rows(static_cast<size_t>(w.count));
+                std::vector<float*> to(static_cast<size_t>(w.count));
+                for (int r = 0; r < w.count; ++r) {
+                    rows[static_cast<size_t>(r)] = static_cast<const uint8_t*>(b_xq_) + static_cast<int64_t>(w.from + r) * host::kBlockBytes;
+                    to[static_cast<size_t>(r)] = down ? b_out_ + static_cast<int64_t>(w.from + r) * s_.n_in : b_prod_ + static_cast<int64_t>(w.from + r) * up_rows();
+                }
+                if (down && b_columns_) (void) host::products_mxfp4_columns(w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
+                else if (down) (void) host::products(fmt, w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
+                else (void) host::products(fmt, w.blob + (s_.gated ? 0 : at.up_at), up_rows(), s_.n_in, rows.data(), stride, w.count, to.data());
+            });
+            cpu_us += since(t0);
+        };
+        if (!step()) return false;
+        products(false);
+        const float* hidden = b_prod_;
+        if (s_.gated) {
+            mmq::SwigluForm f;
+            f.gate_softcap = act_.gate_softcap, f.up_softcap = act_.up_softcap;
+            mmq::swiglu(b_prod_, b_hidden_, n, s_.n_ff, false, own_, nullptr, nullptr, 0, f);
+            hidden = b_hidden_;
+        } else if (!relu2_values(own_, b_prod_, n * s_.n_ff, act_.up_softcap, err)) {
+            return false;
+        }
+        mmq::quantize(hidden, nullptr, b_xq_, at.down_type, s_.n_ff, s_.n_ff, n, own_);
+        if (!step()) return false;
+        products(true);
+        land_rows(b_out_, b_to_, b_pair_, static_cast<int>(n), s_.n_in, own_);
+        return good(cudaEventRecord(landed_, own_), err) && good(cudaStreamWaitEvent(s, landed_, 0), err);
+    }
+
     /// MXFP4 rows with a capped activation have a product of their own.
     static bool mxfp4(const ExpertShape& s, const ExpertLayer& l, const ExpertActivation& a) {
         return !s.gated && a.up_softcap > 0.0f && l.up_type == kMxfp4 && l.down_type == kMxfp4;
@@ -203,6 +281,24 @@ private:
     }
     int64_t up_rows() const { return s_.gated ? 2 * static_cast<int64_t>(s_.n_ff) : s_.n_ff; }
 
+    static bool good(cudaError_t e, std::string& err) {
+        return e == cudaSuccess || (err = std::string("experts beside the link: ") + cudaGetErrorString(e), false);
+    }
+    /// What beside_begin and beside_end need, where the CPU has the products of a rounding layer's types. The card reads
+    /// and writes the page-locked buffers in place: a copy would wait behind the experts on their way up.
+    bool open_beside(std::string& err) {
+        for (size_t l = 0; l < s_.layers.size(); ++l)
+            beside_.push_back(rounds_[l] && prompt_host::covers(backend::quant_format_from_type(static_cast<uint16_t>(s_.layers[l].up_type))) &&
+                              prompt_host::covers(backend::quant_format_from_type(static_cast<uint16_t>(s_.layers[l].down_type))));
+        if (std::find(beside_.begin(), beside_.end(), true) == beside_.end()) return true;
+        b_most_ = std::min(most_, static_cast<size_t>(kBeside));
+        const auto host = [&](auto*& p, size_t bytes) { return good(cudaHostAlloc(reinterpret_cast<void**>(&p), bytes, cudaHostAllocMapped), err); };
+        return good(cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking), err) && good(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming), err) &&
+               good(cudaEventCreateWithFlags(&landed_, cudaEventDisableTiming), err) && host(b_from_, b_most_ * 4) && host(b_pair_, b_most_ * 4) &&
+               host(b_xq_, mmq::q8_bytes(static_cast<int64_t>(b_most_), std::max(s_.n_in, s_.n_ff))) &&
+               host(b_prod_, b_most_ * static_cast<size_t>(up_rows()) * 4) && host(b_out_, b_most_ * static_cast<size_t>(s_.n_in) * 4);
+    }
+
     const ExpertShape& s_;
     ExpertActivation act_;
     bool by_column_ = false, half_cores_ = false;
@@ -220,6 +316,22 @@ private:
     bool stale_ = true;           ///< same_ has yet to be written
     uint8_t* tables_ = nullptr;   ///< page-locked; the card reads them in place: a copy would wait behind the experts on their way up
     size_t used_ = 0;
+    // the experts the CPU computes beside the link
+    struct Held {
+        const uint8_t* blob;      ///< in host memory
+        int from, count;          ///< its pairs among the layer's
+    };
+    std::vector<bool> beside_;    ///< by layer
+    size_t b_most_ = 0;
+    cudaStream_t own_ = nullptr;
+    cudaEvent_t ready_ = nullptr, landed_ = nullptr;
+    int32_t *b_from_ = nullptr, *b_pair_ = nullptr;   ///< page-locked, as all but b_hidden_: a pair's row, and the pair
+    void* b_xq_ = nullptr;        ///< a product's rows as the card rounded them
+    float *b_prod_ = nullptr, *b_out_ = nullptr, *b_hidden_ = nullptr;   ///< the first products, the second, and a gated expert's values between
+    std::vector<Held> b_work_;
+    int b_layer_ = 0, b_total_ = 0;
+    bool b_columns_ = false;      ///< they lie in RAM's form: the down matrix by columns
+    float* b_to_ = nullptr;
 };
 
 }  // namespace

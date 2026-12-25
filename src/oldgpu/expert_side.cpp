@@ -140,6 +140,21 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     return true;
 }
 
+bool ExpertSide::beside_begin(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err) {
+    const core::OnDevice on(s_.device);
+    std::vector<ExpertProduct::Work> work;
+    for (size_t i = 0; i < g.size(); ++i) work.push_back({blobs[i], &g[i].pairs});
+    ExpertProduct::Launch l;
+    l.layer = r.layer, l.work = &work, l.x = r.x, l.out = r.out;
+    l.ram_form = s_.model->ram_form(r.layer) != nullptr;   // as RAM holds them
+    return now_->product->beside_begin(s_.stream, l, err);
+}
+
+bool ExpertSide::beside_end(double& cpu_us, double& steps_us, std::string& err) {
+    const core::OnDevice on(s_.device);
+    return now_->product->beside_end(s_.stream, cpu_us, steps_us, err);
+}
+
 bool ExpertSide::send_back(const Rows& r, unsigned out, int pairs, std::string& err) {
     const Out& o = outs_[out];
     const char* what = "the helper's results";

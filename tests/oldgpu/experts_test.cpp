@@ -27,6 +27,7 @@ void check(bool ok, const std::string& what) {
 class Named final : public ExpertModel {
 public:
     /// `form`: RAM holds the experts in a form of its own, and `on_card`: the exact product wants them so.
+    static inline int beside_pairs_seen = 0;   ///< pairs whose experts the CPU's share took
     explicit Named(size_t layers, bool form = false, bool on_card = false) : on_card_(on_card) {
         shape_.n_in = kWidth, shape_.n_ff = 64, shape_.n_expert = kExperts, shape_.n_used = kUsed;
         constexpr std::pair<size_t, size_t> kSizes[] = {{1u << 20, 72}, {655396, 0}, {1200004, 256}};
@@ -64,15 +65,27 @@ private:
         void begin() override {}
         bool exact(cudaStream_t s, const Launch& l, std::string& err) override { return copy(s, l, 0, err); }
         bool rounded(cudaStream_t s, const Launch& l, std::string& err) override { return copy(s, l, 0x3f, err); }
+        // experts in host memory: the rounded product's results, when the layer's launches are queued
+        int beside_pairs(int) const override { return 24; }
+        bool beside_begin(cudaStream_t, const Launch& l, std::string&) override { return beside_ = l, beside_work_ = *l.work, true; }
+        bool beside_end(cudaStream_t s, double& cpu_us, double& steps_us, std::string& err) override {
+            beside_.work = &beside_work_;
+            for (const Work& w : beside_work_) beside_pairs_seen += static_cast<int>(w.pairs->size());
+            cpu_us += 100.0 * static_cast<double>(beside_work_.size()), steps_us += 300.0;
+            return copy(s, beside_, 0x3f, err, cudaMemcpyHostToDevice);
+        }
 
     private:
-        /// The last byte of a result says which of the two products ran.
-        bool copy(cudaStream_t s, const Launch& l, int mark, std::string& err) const {
+        Launch beside_;
+        std::vector<Work> beside_work_;
+        /// The last byte of a result says which of the two products ran. `blobs`: where the experts lie.
+        bool copy(cudaStream_t s, const Launch& l, int mark, std::string& err, cudaMemcpyKind blobs = cudaMemcpyDeviceToDevice) const {
             const ExpertLayer& e = s_.layers[static_cast<size_t>(l.layer)];
             cudaError_t bad = cudaSuccess;
-            const auto put = [&](void* to, const void* from, size_t n) {
-                if (bad == cudaSuccess && n > 0) bad = cudaMemcpyAsync(to, from, n, cudaMemcpyDeviceToDevice, s);
+            const auto put_as = [&](void* to, const void* from, size_t n, cudaMemcpyKind kind) {
+                if (bad == cudaSuccess && n > 0) bad = cudaMemcpyAsync(to, from, n, kind, s);
             };
+            const auto put = [&](void* to, const void* from, size_t n) { put_as(to, from, n, blobs); };
             if (at_ != nullptr) bad = cudaMemsetAsync(at_, 0xff, bytes_, s);   // memory it was lent
             size_t i = 0;
             for (const Work& w : *l.work)
@@ -80,9 +93,9 @@ private:
                     float* out = l.out + (l.packed ? i++ : static_cast<size_t>(p)) * kWidth;
                     const size_t turn = l.ram_form ? e.bytes / 2 : 0;
                     put(out, w.blob + turn, kPart * 4), put(out + kPart, w.blob + (turn > 0 ? turn : e.bytes) - kPart * 4, kPart * 4);
-                    put(out + 2 * kPart, l.x + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
+                    put_as(out + 2 * kPart, l.x + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4, cudaMemcpyDeviceToDevice);
                     if (bad == cudaSuccess) bad = cudaMemsetAsync(out + 3 * kPart, 0, kPart * 4, s);
-                    put(out + 3 * kPart, w.blob + e.bytes, std::min<size_t>(e.tail, kPart * 4 - 4));
+                    if (blobs == cudaMemcpyDeviceToDevice) put(out + 3 * kPart, w.blob + e.bytes, std::min<size_t>(e.tail, kPart * 4 - 4));   // host memory has no tail
                     if (bad == cudaSuccess && mark != 0) bad = cudaMemsetAsync(reinterpret_cast<uint8_t*>(out + kWidth) - 1, mark, 1, s);
                 }
             if (bad != cudaSuccess) err = cudaGetErrorString(bad);
@@ -264,6 +277,7 @@ void moving(int helper, const Named& model, const std::vector<uint8_t>& section,
     bool ends = true;
     for (int i = 0; i < 12; ++i, ++step) ends &= forward(i % 3 == 0 ? 1 : 5 * i, true, true);
     check(ends, "the few last rows of a long prompt get its products, none the CPU's " + b.err);
+    check(model.ram_form(0) != nullptr || Named::beside_pairs_seen > 0, "experts of a long prompt computed in host memory beside the link: " + std::to_string(Named::beside_pairs_seen) + " pairs");
     check(b.again > 0, "second visits read places that first ones gave away: " + std::to_string(b.again) + " pairs");
     for (int i = 0; i < 120; ++i) single &= forward(1, false), step += i % 10 == 0;
     check(single, "decoded rows " + b.err);

@@ -734,6 +734,12 @@ int cpu_pool_threads(int cores, double quota) {
     return kernels::cpu::auto_pool_workers(cores, 0, 0, false, quota, kernels::cpu::PoolAffinity::All);
 }
 
+void run_cpu_tasks(int n_threads, int n, const std::function<void(int)>& task) {
+    parallel_for(threads_for(n_threads), n, 1, [&task](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) task(static_cast<int>(i));
+    });
+}
+
 Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads) {
     constexpr int kRowsATask = 64;
     if (x == nullptr || y == nullptr || rows <= 0 || gate.n_out != up.n_out || gate.n_in != up.n_in || down.n_in != up.n_out) return error("cpu_swiglu: a bad call");
