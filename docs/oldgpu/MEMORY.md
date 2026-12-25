@@ -7,7 +7,7 @@ what goes where. On one card, Qwen4-35B-A3B and Qwen3.8-Flash-Next refuse a cont
 |---|---|---|---|---|
 | Qwen4-35B-A3B, IQ4_XS | 40.8 GiB | 2.7 / 3.2 GiB | 142,336 / 233,472 | 21 GiB |
 | Qwen3.8-Flash-Next, IQ3_XXS | 72.7 GiB | 4.5 / 5.1 GiB | 48,128 / 124,928 | 45 GiB |
-| Mistral 5 Nano (NemoChonk Nano 95B), Q8_0 | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 185,344 | 50 GiB |
+| Mistral 5 Nano (NemoChonk Nano 95B), UD-Q4_K_XL, dense layers in Q8_0 | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 185,344 | 50 GiB |
 
 Calculated from the packs, the first two by the start check itself: fp16 K/V in VRAM, the default VRAM reserve included, and for the
 longest context 5.5 GiB of free VRAM (6 GB) and 7.4 (8 GB; NemoChonk 7.2). `--kv int8` (Qwen4 and Flash-Next) reaches about 1.8
