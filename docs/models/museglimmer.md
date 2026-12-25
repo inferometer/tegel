@@ -195,9 +195,10 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   1,000 tok/s, then 128 tokens decode at 21.5 tok/s with `--spec 0` and at 14.7 tok/s with `--spec 16`, to the same tokens.
   `generate` checks all 15 drafts of every window, of which 100 of 495 were kept. The server does not: it chooses each window's
   length, or none, from the times and drafts it has seen.
-- **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, a 1,980-token prompt and 256 tokens of
-  answer, two runs each: 23.6 and 25.2 tok/s with `--spec 16`, 14.0 and 14.0 tok/s with `--spec 0`, the same text. The answer
-  repeated parts of the document it was asked about, so most drafts were kept (412 of 483); other chats will gain less.
+- **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, two 1,980-token prompts with 256 tokens of
+  answer each, `--spec 0`: the even cut (26 and 26 layers) reads the prompt in 2.4 to 2.5 s and decodes at 16.4 tok/s; with all but
+  one layer on the first card it is 3.8 s and 14.0 tok/s, with the same text. With `--spec 16` and that full first card one prompt
+  gave 23.6 and 25.2 tok/s. The answer repeated parts of the document, so most drafts were kept (412 of 483); other chats gain less.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat
