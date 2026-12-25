@@ -21,18 +21,18 @@ constexpr HalfUe4m3 kHalfUe4m3;
 
 struct NVFP4Dec {
     static constexpr int kElems = 64, kBytes = 36;
+    static constexpr bool kUnpacked = true;
     struct Block {
         Block(const NoTables&, const uint8_t*) {}
     };
     static inline void group(const NoTables&, const Block&, const uint8_t* blk, int i, Group& g) {
         // Two sub-blocks of eight bytes: elements 0..7 in the low nibbles, 8..15 in the high ones.
-        const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 8, 9, 10, 11,
-                                               4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15);
-        const __m256i b = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load16(blk + 4 + 16 * i)), order);
-        const __m256i codes = _mm256_blend_epi32(b, _mm256_srli_epi16(b, 4), 0xAA);
-        nibble_floats(_mm256_and_si256(codes, _mm256_set1_epi8(0x0F)), kE2m1Doubled, g);
-        scale_halves(_mm256_broadcast_ss(&kHalfUe4m3.v[blk[2 * i] & 127]),
-                     _mm256_broadcast_ss(&kHalfUe4m3.v[blk[2 * i + 1] & 127]), g);
+        const __m128i b = load16(blk + 4 + 16 * i), low = _mm_set1_epi8(0x0F);
+        const __m128i first = _mm_and_si128(b, low), last = _mm_and_si128(_mm_srli_epi16(b, 4), low);
+        const __m256i codes = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(first, last)),
+                                                      _mm_unpackhi_epi64(first, last), 1);
+        unpack_floats(codes, kE2m1Doubled, g);
+        scale_group(lane_scales(kHalfUe4m3.v[blk[2 * i] & 127], kHalfUe4m3.v[blk[2 * i + 1] & 127]), g);
     }
 };
 
@@ -57,11 +57,12 @@ inline float ue8m0(uint8_t x) {
 
 struct MXFP8Dec {
     static constexpr int kElems = 128, kBytes = 132;
+    static constexpr bool kUnpacked = true;
     struct Block {
         Block(const NoTables&, const uint8_t*) {}
     };
     static inline void group(const NoTables&, const Block&, const uint8_t* blk, int i, Group& g) {
-        const __m256i b = spread_bytes(blk + 4 + 32 * i), low = _mm256_set1_epi8(0x0F), mag = _mm256_set1_epi8(0x7F);
+        const __m256i b = load32(blk + 4 + 32 * i), low = _mm256_set1_epi8(0x0F), mag = _mm256_set1_epi8(0x7F);
         const __m256i m = _mm256_and_si256(b, mag), sign = _mm256_andnot_si256(mag, b);
         __m256i b3 = _mm256_shuffle_epi8(byte_table(kE4m3.normal3), _mm256_and_si256(_mm256_srli_epi16(b, 4), low));
         __m256i b2 = _mm256_slli_epi16(_mm256_and_si256(b, low), 4);

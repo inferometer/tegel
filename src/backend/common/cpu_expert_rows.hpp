@@ -65,11 +65,12 @@ inline uint16_t u16(const uint8_t* p) {
     return v;
 }
 
-inline float hsum_ps(__m256 v) {
-    __m128 res = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
-    res = _mm_add_ss(res, _mm_movehdup_ps(res));
-    return _mm_cvtss_f32(res);
+/// The low half plus the high one.
+inline __m128 halves_ps(__m256 v) { return _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)); }
+/// Four lanes added at distance 2, then 1.
+inline float hsum_ps(__m128 v) {
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    return _mm_cvtss_f32(_mm_add_ss(v, _mm_movehdup_ps(v)));
 }
 
 /// The 32 weights of one group, in element order.
@@ -94,8 +95,7 @@ inline __m256i byte_table(const uint8_t* p) {
     return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(p)));
 }
 
-/// Floats from their upper two bytes, one element per byte in the order the unpacks undo: four elements at a time,
-/// 0 8 16 24 in the low lane and 4 12 20 28 in the high one.
+/// 32 floats in kUnpacked's order from their upper two bytes, one byte of each per element in element order.
 inline void upper_bytes_floats(__m256i b2, __m256i b3, Group& g) {
     const __m256i lo = _mm256_unpacklo_epi8(b2, b3), hi = _mm256_unpackhi_epi8(b2, b3), zero = _mm256_setzero_si256();
     g.v[0] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, lo));
@@ -104,22 +104,14 @@ inline void upper_bytes_floats(__m256i b2, __m256i b3, Group& g) {
     g.v[3] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, hi));
 }
 
-/// The floats of 32 nibble codes in that order; b2 and b3 are the halves of a NibbleFloats table.
+/// The same from nibble codes; b2 and b3 are the halves of a NibbleFloats table.
 inline void unpack_floats(__m256i codes, const uint8_t* b2, const uint8_t* b3, Group& g) {
     upper_bytes_floats(_mm256_shuffle_epi8(byte_table(b2), codes), _mm256_shuffle_epi8(byte_table(b3), codes), g);
 }
-inline void nibble_floats(__m256i codes, const NibbleFloats& t, Group& g) { unpack_floats(codes, t.b2, t.b3, g); }
+inline void unpack_floats(__m256i codes, const NibbleFloats& t, Group& g) { unpack_floats(codes, t.b2, t.b3, g); }
 
-/// The codes of 16 bytes that hold elements 0..15 in their low nibbles and 16..31 in their high ones.
-inline __m256i nibble_codes(const uint8_t* q) {
-    const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11,
-                                           4, 5, 6, 7, 12, 13, 14, 15, 4, 5, 6, 7, 12, 13, 14, 15);
-    const __m256i b = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load16(q)), order);
-    return _mm256_and_si256(_mm256_blend_epi32(b, _mm256_srli_epi16(b, 4), 0xCC), _mm256_set1_epi8(0x0F));
-}
-
-/// The floats of 32 byte codes less an integer, in nibble_floats' order.  A code in the low bits of the float 2^23 adds
-/// itself to it; `offset` is 2^23 plus the integer.
+/// The same from byte codes less an integer.  A code in the low bits of the float 2^23 adds itself to it; `offset` is 2^23
+/// plus the integer.
 inline void byte_floats(__m256i codes, __m256 offset, Group& g) {
     const __m256i zero = _mm256_setzero_si256(), top = _mm256_set1_epi16(0x4B00);
     const __m256i lo = _mm256_unpacklo_epi8(codes, zero), hi = _mm256_unpackhi_epi8(codes, zero);
@@ -131,11 +123,6 @@ inline void byte_floats(__m256i codes, __m256 offset, Group& g) {
 inline __m256 code_offset(int bias) { return _mm256_set1_ps(8388608.0f + static_cast<float>(bias)); }
 
 inline __m256i load32(const uint8_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); }
-
-/// 32 bytes in element order, put in the order byte_floats and nibble_floats read.
-inline __m256i spread_bytes(const uint8_t* q) {
-    return _mm256_permutevar8x32_epi32(load32(q), _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
-}
 
 /// The low nibbles of 16 bytes, then the high ones: 32 codes in element order.
 inline __m256i split_nibbles(const uint8_t* q) {
@@ -150,13 +137,11 @@ inline void scale_group(__m256 scale, Group& g) {
     g.v[3] = _mm256_mul_ps(scale, g.v[3]);
 }
 
-/// The same with a scale for each half of the group.
-inline void scale_halves(__m256 first, __m256 second, Group& g) {
-    g.v[0] = _mm256_mul_ps(first, g.v[0]);
-    g.v[1] = _mm256_mul_ps(first, g.v[1]);
-    g.v[2] = _mm256_mul_ps(second, g.v[2]);
-    g.v[3] = _mm256_mul_ps(second, g.v[3]);
+/// A scale for each half of a group in kUnpacked's order.
+inline __m256 lane_scales(const float& first, const float& second) {
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_broadcast_ss(&first)), _mm_broadcast_ss(&second), 1);
 }
+inline __m256 lane_scales(const float* two) { return lane_scales(two[0], two[1]); }
 
 inline uint32_t u32(const uint8_t* p) {
     uint32_t v;
@@ -227,11 +212,9 @@ struct Acc {
     /// Lanes added at distance 16, 8, 4, 2, 1.
     template <bool Unpacked>
     inline float sum() const {
-        if constexpr (!Unpacked) return hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3)));
-        const auto halves = [](__m256 a, __m256 b) {
-            return _mm256_add_ps(_mm256_permute2f128_ps(a, b, 0x20), _mm256_permute2f128_ps(a, b, 0x31));
-        };
-        return hsum_ps(_mm256_add_ps(halves(a0, a1), halves(a2, a3)));
+        if constexpr (Unpacked)
+            return hsum_ps(_mm_add_ps(_mm_add_ps(halves_ps(a0), halves_ps(a2)), _mm_add_ps(halves_ps(a1), halves_ps(a3))));
+        return hsum_ps(halves_ps(_mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3))));
     }
 };
 
