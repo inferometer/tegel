@@ -61,7 +61,7 @@ bool Memory::cells(SegKv& kv, int64_t cap, size_t width, std::string& err) {
     return counting || (good(cudaMemset(k, 0, 2 * n), "the KV cache", err) && good(cudaMemset(v, 0, 2 * n), "the KV cache", err));
 }
 
-bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err) {
+bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err, float plus) {
     const TensorRef* t = pack.find(name);
     const bool halves = t != nullptr && t->type == basalt::oldgpu::kBf16;
     if (t == nullptr || (t->type != kF32 && !halves) || t->bytes != static_cast<uint64_t>(n) * (halves ? 2 : 4))
@@ -70,10 +70,15 @@ bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name,
     if (!take(d, static_cast<size_t>(n), name, err)) return false;
     out = d;
     if (counting) return true;
-    std::vector<float> wide(halves ? static_cast<size_t>(n) : 0);
-    for (size_t i = 0; i < wide.size(); ++i) wide[i] = bf16_to_fp32(read_u16(file + t->offset + 2 * i));
-    return good(cudaMemcpy(d, halves ? static_cast<const void*>(wide.data()) : file + t->offset, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
+    std::vector<float> wide(static_cast<size_t>(n));
+    if (!halves) std::memcpy(wide.data(), file + t->offset, wide.size() * 4);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = (halves ? bf16_to_fp32(read_u16(file + t->offset + 2 * i)) : wide[i]) + plus;
+    return good(cudaMemcpy(d, wide.data(), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
 }
+
+/// The NVFP4 release's own layout: a layer's norms hold w of the factor 1 + w, and the pairs that rotate lie 64 values apart.
+/// A GGUF holds the factor, and the pairs side by side.
+static bool as_released(const Pack& p) { return p.find("blk.0.attn_qgkv.weight") != nullptr; }
 
 static bool newer_form(const TensorRef* t) { return t != nullptr && basalt::oldgpu::block_type(t->type) != t->type; }
 
@@ -176,6 +181,7 @@ Stage::~Stage() {
 bool Stage::load(std::string& err) {
     const Pack& p = *s_.pack;
     const int64_t E = g_.n_embd, q = static_cast<int64_t>(g_.n_head) * g_.hd, kv = static_cast<int64_t>(g_.n_kv) * g_.hd;
+    const float centered = as_released(p) ? 1.0f : 0.0f;
     for (int i = s_.first; i < s_.last; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         const int at = i - s_.first;
@@ -193,7 +199,7 @@ bool Stage::load(std::string& err) {
             const auto part = [&](int64_t first, int64_t n_out, Matrix& to) { return mem_.rows(p, s_.file, b + "attn_qgkv", 2 * (q + kv), first, n_out, E, true, to, err); };
             return part(0, q, l.q) && part(q, q, l.gate) && part(2 * q, kv, l.k) && part(2 * q + kv, kv, l.v);
         };
-        const auto n = [&](const char* name, const float*& to) { return mem_.f32(p, s_.file, b + name + ".weight", E, to, err); };
+        const auto n = [&](const char* name, const float*& to) { return mem_.f32(p, s_.file, b + name + ".weight", E, to, err, centered); };
         if (!attention() || !m("attn_output", E, q, l.o) || !mlp("ffn_gate", g_.n_ff, E, l.mlp.gate) || !mlp("ffn_up", g_.n_ff, E, l.mlp.up) ||
             !mlp("ffn_down", E, g_.n_ff, l.mlp.down) || !n("attn_norm", l.attn_norm) || !n("post_attention_norm", l.post_attn) ||
             !n("ffn_norm", l.ffn_norm) || !n("post_ffw_norm", l.post_ffw))
@@ -207,7 +213,7 @@ bool Stage::load(std::string& err) {
         layers_.push_back(l);
     }
     const bool ends = s_.last == g_.n_layers;
-    return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err) &&
+    return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err, ends ? 0.0f : centered) &&
            (!ends || (newer_form(p.find("output.weight")) ? mem_.rows(p, s_.file, "output", vocab_rows(p, "output"), 0, g_.n_vocab, E, true, head_, err)
                                                           : mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err)));
 }
@@ -350,7 +356,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
     Prepare p;
     p.q = q_, p.k = k_, p.v = v_, p.q_out = q_;
     p.q_scale = g_.q_scale / std::sqrt(static_cast<float>(g_.hd)), p.eps = g_.rms_eps;
-    p.pos0 = pos0, p.rope = rope_, p.adjacent = true, p.sh = l.sh, p.kv = l.kv;
+    p.pos0 = pos0, p.rope = rope_, p.adjacent = !as_released(*s_.pack), p.sh = l.sh, p.kv = l.kv;
     prepare(p, rows, stream_);
     Attend a;
     a.q = q_, a.pos0 = pos0, a.gate = gate_, a.sh = l.sh, a.kv = l.kv, a.out = gate_;

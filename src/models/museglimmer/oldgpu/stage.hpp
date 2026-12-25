@@ -46,9 +46,9 @@ public:
         p = static_cast<T*>(v);
         return true;
     }
-    /// A tensor of `pack`: `n` values of F32 or BF16; a matrix (one in a newer card's form by rows()), or the `part`-th of
+    /// A tensor of `pack`: `n` values of F32 or BF16, `plus` added to each; a matrix (one in a newer card's form by rows()), or the `part`-th of
     /// `parts` blocks of n_in columns of one. find() leaves the matrix in `file`.
-    bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err);
+    bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err, float plus = 0.0f);
     bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err,
                 int part = 0, int parts = 1);
     bool find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts = 1);
