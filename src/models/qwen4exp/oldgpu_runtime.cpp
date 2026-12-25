@@ -3085,7 +3085,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     const int64_t N = gm_.n_embd, F = gm_.n_ff, li = &L - layers_.data(), E = gm_.n_expert;
     const int top_k = static_cast<int>(gm_.n_expert_used), n_slots = rows * top_k;
     const bool own = li == gm_.n_layers;   // the draft layer, whose experts are all on the card
-    const bool guess = !own && li + 1 < hi_ && share_.guess_pays(li + 1);
+    const bool guess = !own && li + 1 < hi_ && share_.guess_pays(li + 1) && share_.ahead(li, 0, 0.0, 0.0) > 0;
     const auto queued = [&](cudaError_t e, const char* what) {
         if (e != cudaSuccess) err_ = std::string(what) + ": " + cuda_text(e);
         return e == cudaSuccess;
