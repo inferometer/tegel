@@ -338,6 +338,7 @@ public:
     void restored(int64_t position) override {
         position_ = position;
         forget_cells(position - 1);
+        forget_rows();
     }
     bool sets_aside() const override { return keeps_before_; }
     void aside() override { aside_next_ = true; }
@@ -638,6 +639,7 @@ private:
     /// Books the stages marked since `before` as the draft layer's.
     void book_draft(const double (&before)[kStageCount]);
 
+    void forget_rows();
     // QSA per-chunk buffers
     float* d_q_full_ = nullptr;
     float* d_qcur_ = nullptr;
@@ -3760,7 +3762,13 @@ void OldGpuQwen4Runtime::forget_cells(int64_t from) {
     known.erase(std::lower_bound(known.begin(), known.end(), static_cast<int32_t>(std::max<int64_t>(from, 0))), known.end());
 }
 
-/// The draft layer's cells below the first token that differs stay valid.
+/// The rows no cell was made of yet are another conversation's, or another position's.
+void OldGpuQwen4Runtime::forget_rows() {
+    if (next_ != nullptr) return next_->forget_rows();
+    if (mtp_ != nullptr) mtp_->R = nullptr, mtp_->at = mtp_->rows = 0;
+}
+
+/// The draft layer's cells below the first token that differs stay valid; its head takes this conversation's own tokens.
 void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
     const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
     forget_cells((mine - history_tokens_.begin()) - 1);
@@ -3768,6 +3776,12 @@ void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
 }
 
 bool OldGpuQwen4Runtime::keep(int64_t position) {
+    OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (last.mtp_ == nullptr || n == 0) return;
+    const core::OnDevice on(last.dev_index_);
+    const int64_t from = std::max<int64_t>(0, n - kContextRows);
+    if (!last.note_tokens(tokens + from, static_cast<int>(n - from)) || !last.sync_stream("draft head rows"))
+        basalt::log::warn("basalt generate", "drafts without this conversation's own tokens: %s", last.err_.c_str());
     if (position == position_) return true;
     const int64_t kept = window_ - (position_ - position);
     if (position > position_ || kept < 1) {
@@ -3919,6 +3933,7 @@ bool OldGpuQwen4Runtime::reset() {
     return true;
 }
 
+    forget_rows();
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
     if (n <= kCpuRows && !settle()) return false;
