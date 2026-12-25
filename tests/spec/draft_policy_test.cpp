@@ -17,6 +17,8 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+// Lookup windows alone, where a row costs as much as a plain token:
+//  17. a size not run for a while keeps its measured cost (not the guessed shape), and a middling copy is not taken.
 // Drafting against plain rounds (draft_next, observe_round):
 //  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
@@ -301,6 +303,18 @@ int run_draft_policy_test() {
         for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
             finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
         check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
+    }
+    {
+        DraftPolicy p(4);
+        for (int i = 0; i < 20; ++i) p.observe(false, 1, 0, 0, 10.0);
+        for (int i = 0; i < 12; ++i) {                                     // windows of 3 rows: three plain rounds, half kept
+            p.observe(true, 3, 1, 4, 30.0);
+            for (int j = 0; j < 5; ++j) p.observe(false, 1, 0, 0, 10.0);
+        }
+        for (int i = 0; i < 100; ++i) p.observe(false, 1, 0, 0, 10.0);     // ordinary text: plain rounds only
+        check(p.cost_ms(3) > 2.5 * p.cost_ms(1), "a size not run lately keeps its measured cost");
+        check(p.cost_ms(2) > 1.7 * p.cost_ms(1) && p.cost_ms(4) > 3.2 * p.cost_ms(1), "the sizes beside it follow the measured rows");
+        check(!p.choose_window(nullptr, 0, 3, 4).lookup, "a middling copy is not taken where a row costs a token");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

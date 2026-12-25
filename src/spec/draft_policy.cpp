@@ -99,18 +99,21 @@ bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[
 
 double DraftPolicy::base(int t) const {
     if (recent(t)) return base_[t];
-    // sizes measured lately (else any measured) stand in for t: interpolated, extrapolated by the cost of a row, or
-    // scaled by the prior shape
-    for (const bool lately : {true, false}) {
-        const double b = base_from(t, lately);
-        if (b > 0) return b;
-    }
+    // what stands in for t, best first: the line through sizes measured lately (the cost of a row now), t's own old
+    // measurement, the line through any measured sizes, and only then one measured size scaled by the prior shape
+    if (const double b = line(t, true); b > 0) return b;
+    if (base_n_[t] > 0) return base_[t];
+    if (const double b = line(t, false); b > 0) return b;
+    for (const bool lately : {true, false})
+        for (int d = 1; d < kMaxT; ++d)
+            for (const int u : {t - d, t + d})
+                if (u >= 1 && u <= kMaxT && base_n_[u] > 0 && (!lately || recent(u))) return base_[u] * shape_[t] / shape_[u];
     return shape_[t];
 }
 
-double DraftPolicy::base_from(int t, bool lately) const {
+double DraftPolicy::line(int t, bool lately) const {
     // the measured sizes next to t: between two, the line through them; above the largest, its line on from the two
-    // largest (the cost of a row on this machine); below the smallest, or with one, the prior shape scales it
+    // largest (the cost of a row on this machine)
     int lo = 0, hi = 0, below = 0;
     for (int u = 1; u <= kMaxT; ++u) {
         if (u == t || base_n_[u] <= 0 || (lately && !recent(u))) continue;
@@ -120,8 +123,6 @@ double DraftPolicy::base_from(int t, bool lately) const {
     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
     if (lo > 0 && below > 0)
         return base_[lo] + std::max(0.0, (base_[lo] - base_[below]) / (double) (lo - below)) * (double) (t - lo);
-    if (lo > 0) return base_[lo] * shape_[t] / shape_[lo];
-    if (hi > 0) return base_[hi] * shape_[t] / shape_[hi];
     return -1.0;
 }
 

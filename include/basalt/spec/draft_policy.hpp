@@ -91,7 +91,7 @@ private:
     bool unmeasured(int t) const;          // a size measured too few times, or too long ago, to trust its cost
     bool recent(int t) const;              // measured within the last rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
-    double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
+    double line(int t, bool lately) const;   // t's base on the line through two other (recent) sizes; < 0 without them
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
