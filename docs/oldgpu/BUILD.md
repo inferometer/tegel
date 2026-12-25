@@ -121,6 +121,11 @@ Files added/changed by T1:
 - Tests: any top-level `tests/backend/*_test.cpp` becomes executable `backend_<stem>` and ctest
   `backend_<stem>` with label `cpu`, linked against `basalt_backend_common` + backend libs.
   (Arch GPU tests under `tests/backend/arch/**` are left to their owning task/CMake hook.)
+- GPU tests (label `gpu`) cover upstream's kernels too, and many of those need a newer card than the one they run on.
+  ctest runs each through `gpu_test_run` (`tests/common`): a test that stops at a kernel the build holds no code for on
+  this card, or at one an old-GPU build refuses, counts as skipped and its output says which kernel. A test that knows
+  what it needs asks `card_below()` (`tests/common/card_below.hpp`) at its start, or before the part that needs it. Any
+  other nonzero exit is a failure, also when a missing kernel follows it.
 
 The T0 drafter capability/arm descriptors and KV ZHA opt-in contract (D0) are documented in
 [BACKEND-API.md](BACKEND-API.md).
