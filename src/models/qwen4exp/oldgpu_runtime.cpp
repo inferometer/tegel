@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "basalt/spec/draft_policy.hpp"
@@ -520,6 +521,7 @@ private:
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
     static constexpr int kCpuRows = backend_ext::kFewRows;           // feeds up to this may leave experts to the CPU
     int64_t reading_ = 0;      // tokens the feeds read together
+    bool fp32_attention_ = false;   // another card of the run lacks the prompt attention's tensor cores
     bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
     int64_t chunk_rows_ = 1;   // the most a chunk may hold
     int64_t usual_rows_ = 1;   // what one takes of a longer prompt
@@ -1727,6 +1729,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_attn_plan.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
             L.qsa_attn_plan.gated_output = true;
             L.qsa_attn_plan.eps = eps_;
+            L.qsa_attn_plan.fp32 = fp32_attention_;
         } else {
             L.gdn_slot = n_gdn_++;
             GdnPlan& g = L.gdn;
@@ -4099,6 +4102,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const core::OnDevice on(next->dev_index_);
         if (e == cudaSuccess) e = core::gpu_mem_info(&there, &total);
         if (e != cudaSuccess) return fail(1, "cannot read the cards' free memory");
+        const auto cores = [](const OldGpuQwen4Runtime& r) {
+            return 10 * r.device_.caps().cc_major + r.device_.caps().cc_minor >= backend_ext::cuda::kTensorCoreCc;
+        };
+        fp32_attention_ = next->fp32_attention_ = cores(*this) != cores(*next);   // the layers' bits do not go by the cut
         const int64_t head_rows = split_head(*next);
         hi_ = next->lo_ = split_layer(here, there);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);

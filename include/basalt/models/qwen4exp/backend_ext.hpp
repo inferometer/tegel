@@ -515,6 +515,7 @@ struct QsaAttnPlan {
     QsaKvMode kv_mode = QsaKvMode::F16;
     bool gated_output = true;
     float eps = 0.0f;
+    bool fp32 = false;   ///< the prompt attention without tensor cores, whose bits are the same on every card
 };
 
 /// QSA attention call.  The model produces q/q_full (normed + rotated), new_k/new_v (normed + rotated), indexer
@@ -695,6 +696,8 @@ inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t 
 
 /// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
 /// in the prompt arithmetic, whatever the rows of its chunks and of a call: how a card cuts it does not change a bit.
+/// Cards below sm_75 have no tensor cores for the prompt attention and give slightly different bits there, unless
+/// QsaAttnPlan::fp32 keeps the others from using theirs.
 inline constexpr int kFewRows = 64;
 
 /// Readies the prompt products on the current device: in the prompt arithmetic (cuda::prompt_arithmetic) every op's products
