@@ -40,6 +40,14 @@ ROW_FN float odd_multiple(float d, uint32_t f19) { return d * fmaf(32.0f, __uint
 template <QuantFormat F>
 struct Packed;
 
+/// The 16 bytes of global memory at `at`.  A pointer made from a number, or read from memory, could be to any memory for the
+/// compiler, and before sm_70 the load for that is slower.
+ROW_FN uint4 global16(uintptr_t at) {
+    const uint4* p = reinterpret_cast<const uint4*>(at);
+    if constexpr (kBeforeSm70) __builtin_assume(__isGlobal(p));
+    return *p;
+}
+
 /// How a warp copies a span of each of its 8 M rows to shared memory, kWide 16-byte words a row: here as they lie, with
 /// wide consecutive loads.  A type whose blocks lie on odd addresses brings its own.
 template <QuantFormat F, int M>
@@ -69,7 +77,7 @@ struct Copy {
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             const uintptr_t p = reinterpret_cast<uintptr_t>(from[i]) + off;
-            w.q[i] = *reinterpret_cast<const uint4*>(min((p & ~uintptr_t{15}) + 16 * word[i], (p + here - 1) & ~uintptr_t{15}));
+            w.q[i] = global16(min((p & ~uintptr_t{15}) + 16 * word[i], (p + here - 1) & ~uintptr_t{15}));
         }
     }
     ROW_FN void store(const Words& w, int off, int lane, Room& room) const {
