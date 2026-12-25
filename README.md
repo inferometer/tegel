@@ -11,7 +11,7 @@ and its requirements are for Blackwell cards and do not apply here.
 | | Runs on old cards |
 |---|---|
 | Tuned | Qwen4-35B-A3B, Qwen3.8-Flash-Next, NemoChonk Nano (`mistral5`) |
-| Runs, slowly | Nemotron Cascade 3, Qwen3.8-27B |
+| Runs, less tuned | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md), [Inkling 2 Mini](docs/oldgpu/INKLING2.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [Nemotron Cascade 3](docs/models/nemotron-cascade3.md); each page says what has been tested |
 | Not yet | the other models, images and video |
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
@@ -19,22 +19,32 @@ has never run on a card.
 
 ### Speed
 
-<!-- TEGEL-SPEED-TABLE: to be filled in. Each row: card, model and pack, prompt tokens and tokens/s, generated tokens and tokens/s, context, commit. -->
+Tokens per second for one conversation, the prompt read cold, then 128 tokens written. Mean of two runs.
 
-*Measurements follow.*
+| Card | Model | Prompt tokens | Reading | Writing | Commit |
+|---|---|---|---|---|---|
+| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 782 | 43.3 | b6c7248a1 |
+| the same | the same | 15,999 | 743 | 38.9 | b6c7248a1 |
+| GTX 1080 Ti 11 GB (250 W, PCIe 3.0 x16), Core i5-8500 | the same | 2,047 | 1,032 | 52.8 | c27596a3f |
+| the same | the same | 15,999 | 887 | 51.0 | c27596a3f |
+| RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
+| RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
+
+K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of
+free RAM, started without the expert profile that an installed Tegel loads by itself.
 
 ### From a clone to a chat
 
 You need:
 
-- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below, and its driver.
+- Linux x86-64, a CPU with AVX2, an NVIDIA card of the table below.
 - 32 GB of RAM for the pack of this example, and 70 GB of free disk (32 GB of downloads and the pack made from them).
 - CMake 3.30 or newer, Ninja, Git, and the toolkit and compiler of your card:
 
-| Card | CUDA toolkit | Compiler |
-|---|---|---|
-| RTX 20, RTX 30 | 13.0 or newer | GCC 13 or newer |
-| GTX 10 | 12.9 (CUDA 13 cannot compile for it) | GCC 13 or 14 |
+| Card | Driver | CUDA toolkit | Compiler |
+|---|---|---|---|
+| RTX 20, RTX 30 | 580 or newer | 13.0 or newer | GCC 13 or newer |
+| GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
 With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
 [patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
@@ -55,8 +65,8 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
     -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=61-real
 ```
 
-`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for
-RTX 30.
+`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
+30. A Tesla P100 takes `60-real` in place of `61-real`; it reads prompts slowly so far.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
 checks the driver, the card, cuBLAS and the Python packages.

@@ -60,6 +60,9 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
+On cards before Blackwell this works for Qwen4-35B-A3B, Qwen3.8-Flash-Next and Inkling 2 Mini. The other models there, NemoChonk
+among them, read a chat again from its start when you come back to it after another one.
+
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
 leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
@@ -142,7 +145,7 @@ The API's `timings` object and the matching `done`-line values are request-level
 
 When the engine reports decode windows, `timings.decode_windows` counts them and `timings.decode_window_tokens` counts output tokens from those passes. Dividing the latter by the former gives the server log's `dl` before rounding. The counts include prompt-lookup windows and are independent of draft acceptance.
 
-When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. An engine that reports no read time leaves both out.
+When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. A reply the server continues in another pass (it closed the thinking) keeps the figures of its first pass, which read the prompt, as `prompt_ms` does. An engine that reports no read time leaves both out.
 
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the

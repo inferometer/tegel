@@ -1,7 +1,22 @@
 # Inkling 2 Mini on GTX 10, RTX 20 and RTX 30 cards
 
 An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inkling2/oldgpu`, with the shared kernels of
-`src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores. Which pack to make: [tensor types](TENSOR_TYPES.md).
+`src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
+
+## Pack
+
+The program has to be built with `inkling2` in `BASALT_MODELS`, or with every model; the example in the [README](../../README.md) builds
+two others.
+
+The IQ4_NL GGUF of ggml-org converts without a change to its weights:
+
+```sh
+uv tool run --from huggingface-hub hf download ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-IQ4_NL.gguf --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/Inkling-2-Mini-IQ4_NL.gguf --out models/Inkling-2-Mini-IQ4_NL.basalt --workers 4
+```
+
+Both files together take 35.3 GB of disk; the GGUF can go afterwards. Leave `--compat-bf16` out: with it the output head is stored as
+BF16 and takes more VRAM. More about the types: [tensor types](TENSOR_TYPES.md).
 
 ## Cards
 
@@ -12,12 +27,38 @@ An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inklin
 
 `--max-context` is 32,768 unless given. The KV cache is fp16.
 
+The model has run on these cards:
+
+| Cards | Longest prompt, tokens |
+|---|---|
+| One RTX 2080 Ti | 8,200 |
+| One RTX 3060 | 8,200 |
+| Two RTX 3060, the second for experts | 8,200 |
+| One GTX 1080 | 3,319 |
+| One RTX 3070 | 300 with the generated ones |
+
+Two different cards together have not been run.
+
 ## Output
 
 - Generated tokens, and prompts that add up to 64 tokens to a conversation, are computed in FP32, with the same bits on the card
   and on the CPU.
 - A longer prompt rounds the activations for the integer products and uses FP16 tensor cores for attention. All its tokens are computed that
   way. When a GTX 10 card takes part, attention is FP32 on every card.
+- Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first three rows of the
+  table above gave the same tokens and the same probabilities for the same requests.
+
+## Speed
+
+| Cards | Experts in VRAM | Prompt read, tok/s | Generated, tok/s |
+|---|---|---|---|
+| RTX 2080 Ti, 300 W | 1,369 of 3,072 | 1,692 and 1,694 | 38.2 and 38.1 |
+| RTX 3060, 120 W | 1,600 of 3,072 | 1,010 and 1,039 | 36.5 and 37.1 |
+| Two RTX 3060, the second for experts, 120 W each | all | 1,049 and 1,052 | 47.5 and 47.2 |
+
+Two runs each with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`, at commit 6ee00e193; all gave the same
+tokens. The cards had PCIe 3.0 x16. The RTX 3060 allows 170 W and ran at the limit it had. The CPUs were server ones, a Xeon E5-2686 v4
+and two E5-2673 v4 (20 threads used). The prompt is source code that breaks off, and the output goes on with it.
 
 ## Checked against llama.cpp
 
@@ -41,8 +82,8 @@ After a 160-token prompt, read with rounded activations, 140 more tokens were co
 flash attention): mean KL 0.0018 on the GTX 1080, with the same top token in 137 of 140, and 0.0018 on the RTX 3070, 140 of 140, on
 another text.
 
-Not covered: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of more
-than one chunk, the second card.
+Not compared with llama.cpp: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of
+more than one chunk, the second card. The second card gives the same output as one card alone.
 
 ## Not there yet
 

@@ -8,13 +8,19 @@ selection-only bias and scale 2.5), and 6 NoPE GQA attention layers (`*`, 32 que
 
 ## Pack
 
-No published `.basalt` pack: convert a `nemotron_h_moe` GGUF with the merged rule in
-[docs/model-file/nemotron-h.md](../model-file/nemotron-h.md) (for example `cascade-3-Q4_0-experts-Q8_0.gguf` or an
-IQ4-class community quant):
+No published `.basalt` pack: convert a `nemotron_h_moe` GGUF ([the rule](../model-file/nemotron-h.md)). In the toolkit's folder, after
+`uv sync`, with a program built with `nemotronh` in `BASALT_MODELS` or with every model (the README's example builds two others):
 
 ```sh
-python3 tools/convert/convert.py --gguf MODEL.gguf --out MODEL.basalt --name "Nemotron Cascade 3"
+uv tool run --from huggingface-hub hf download Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF cascade-3-Q4_0-experts-Q8_0.gguf --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/cascade-3-Q4_0-experts-Q8_0.gguf \
+    --out models/cascade-3-Q4_0-experts-Q8_0.basalt --name "Nemotron Cascade 3"
 ```
+
+The GGUF has 18.9 GB and the pack 19.0 GB, so 38 GB of disk while both are there. The pack does not need the GGUF.
+
+The runtime takes one layout, that of this file: every dense matrix and the token table in Q8_0, the
+router and all 1-D tensors in FP32. It refuses other types for these at load. The routed experts have run in Q4_0 only.
 
 The pack keeps every tensor in its GGUF type; routed experts are ungated `[up | down]` blobs in `experts.layout` v5. The
 tokenizer is pixtral/tekken (single digit, no contractions, `ignore_merges`).
@@ -36,15 +42,19 @@ tokenizer is pixtral/tekken (single digit, no contractions, `ignore_merges`).
 
 ## Running it
 
-The runtime is in the builds with `TEGEL_PROFILE=modern` (RTX 20 and 30) and `legacy` (GTX 10). It runs on one card, or with
-`--gpu 0,1 --gpu-mode split` on two: the second card holds the later layers, and a prompt's chunks run on both at once. One
-slot, `--kv fp16`, text only.
+The runtime is in the builds with `TEGEL_PROFILE=modern` (RTX 20 and 30) and `legacy` (GTX 10). It has one slot, `--kv fp16`, and
+takes text only. The model has run on one RTX 2070 SUPER. Written but not yet run with the model:
+
+- **Two cards**, `--gpu 0,1 --gpu-mode split`: the second card holds the later layers, and a prompt's chunks run on both at once.
+- **GTX 10:** only the kernels were tested, on a GTX 1080.
+- **Checkpoints** of the running state (49.9 MB whatever the context) for prompt reuse.
+
+How it works:
 
 - The dense weights (1.96 GB) and the state are on the card; the token table is read from the pack in RAM. What VRAM is left
   holds routed experts, the most used ones; the others are kept in page-locked RAM, 16.5 GB for all of them.
-- A prompt is read in chunks of 4096 rows. Experts that are not on the card are uploaded for the chunk. Chunks of more than
-  64 rows use the int8 and FP16 tensor-core products, so their results round differently from single rows.
-- A decoded row, and a prompt chunk of up to 64 rows, is computed in FP32. Its result does not depend on the card, on how the
-  rows are divided, or on where an expert is; the CPU computes the experts that are not on the card.
-- The running state is 49.9 MB whatever the context, and the engine checkpoints it for prompt reuse.
-- Not there: several slots, drafting (the model has no MTP layer), quantized KV, `--route-tail-skip` and `--route-prior`.
+- A prompt is read in chunks of 4096 rows. Experts that are not on the card are uploaded for the chunk. For a decoded row the
+  CPU computes them.
+- How the output is rounded, and how it compares with llama.cpp: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md).
+- Not there: parking a conversation (after another chat, the first one's text is read again), several slots, drafting (the
+  model has no MTP layer), quantized KV, `--route-tail-skip` and `--route-prior`.

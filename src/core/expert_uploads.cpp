@@ -5,13 +5,13 @@
 
 namespace basalt::core {
 
-bool ExpertUploads::open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err, size_t scratch_bytes) {
+bool ExpertUploads::open(int device, size_t blob_bytes, int depth, int64_t places, std::string& err, size_t scratch_bytes, bool pinned) {
     close();
     device_ = device;
     blob_ = (blob_bytes + 255) / 256 * 256;
     void* p = nullptr;
-    cudaError_t e = cudaMallocHost(&p, blob_ * static_cast<size_t>(depth));
-    pinned_ = static_cast<uint8_t*>(p);
+    cudaError_t e = pinned ? cudaSuccess : cudaMallocHost(&p, blob_ * static_cast<size_t>(depth));
+    staging_ = static_cast<uint8_t*>(p);
     if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
     if (e == cudaSuccess && scratch_bytes > 0) e = cudaMalloc(reinterpret_cast<void**>(&scratch_), scratch_bytes);
     done_.assign(static_cast<size_t>(depth), nullptr);
@@ -44,9 +44,9 @@ void ExpertUploads::close() {
     }
     for (cudaEvent_t d : done_)
         if (d != nullptr) (void) cudaEventDestroy(d);
-    if (pinned_ != nullptr) (void) cudaFreeHost(pinned_);
+    if (staging_ != nullptr) (void) cudaFreeHost(staging_);
     if (scratch_ != nullptr) (void) cudaFree(scratch_);
-    pinned_ = scratch_ = nullptr;
+    staging_ = scratch_ = nullptr;
     done_.clear();
     free_.clear();
     waiting_.clear();
@@ -108,11 +108,15 @@ void ExpertUploads::run() {
         }
         if (const LeavingExpert& l = c.leaving; e == cudaSuccess && l.keep != nullptr)
             e = l.size.to_ram(stream_, c.dst, c.place_ram_form, l.keep, scratch_);
-        uint8_t* staged = pinned_ + static_cast<size_t>(c.buffer) * blob_;
         const ExpertSize& size = c.size;
-        std::memcpy(staged, c.blob, size.bytes);
-        std::memset(staged + size.bytes, 0, size.zeros);
-        if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, staged, size.bytes + size.zeros, cudaMemcpyHostToDevice, stream_);
+        const uint8_t* from = c.blob;
+        if (staging_ != nullptr) {
+            uint8_t* staged = staging_ + static_cast<size_t>(c.buffer) * blob_;
+            std::memcpy(staged, c.blob, size.bytes);
+            from = staged;
+        }
+        if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, from, size.bytes, cudaMemcpyHostToDevice, stream_);
+        if (e == cudaSuccess && size.zeros > 0) e = cudaMemsetAsync(c.dst + size.bytes, 0, size.zeros, stream_);
         if (e == cudaSuccess && size.form != nullptr && c.ram_form != c.place_ram_form) e = size.form->turn(stream_, c.dst, size.bytes, 1, c.place_ram_form, scratch_);
         if (e == cudaSuccess) e = cudaEventRecord(done_[static_cast<size_t>(c.buffer)], stream_);
         {

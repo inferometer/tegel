@@ -13,7 +13,7 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
-| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, not tuned, no drafter; the second card's experts have not been run: [its page](INKLING2.md) |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
@@ -27,39 +27,75 @@ They need less memory instead.
 
 ## Kernels any model can call
 
-`oldgpu::row_product` (`src/oldgpu/row_product.hpp`) multiplies one to a few rows of activations with a packed matrix in
-FP32, for generation. The bits are the same for any number of rows, on every card, and on the CPU. `prefill::mmq`
-(`include/basalt/prefill/moe_mmq.hpp`) does prompt chunks on the integer tensor cores of RTX 20 and RTX 30 and with byte
-dot products on GTX 10. Both read the weights as the pack stores them. A model is only as fast as this once its backend
-calls them; the tables above say which do.
+`oldgpu::row_product` (`src/oldgpu/row_product.hpp`) multiplies 1 to 64 rows of activations with a packed matrix in FP32,
+for generation. The bits are the same for any number of rows, on every card, and on the CPU. `prefill::mmq`
+(`include/basalt/prefill/moe_mmq.hpp`) does long prompt chunks on the integer tensor cores of RTX 20 and RTX 30 and with byte
+dot products on GTX 10. The shared expert tier (`row_experts`) runs routed experts in the K, classic and IQ1 to IQ4 types
+and in MXFP4; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights as the pack
+stores them. A model has to call them: the tables above and below say which do.
+
+GTX 16 cards run the code of RTX 20 but have no tensor cores. On a GTX 1660 SUPER the results are right (the kernel tests pass, with
+the RTX cards' bits where a test fixes them), but prompts are read slowly: 512 rows times an IQ4_XS matrix of 4096 x 4096 take
+8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations), and the other types take as long.
 
 | Type | A few rows | Prompt chunks |
 |---|---|---|
-| IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | a kernel of their own (`row_block.cuh`, `row_grid.cuh`) | yes |
-| NVFP4, MXFP4 | the same kernel (`row_fp4.cuh`) | yes |
+| Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
+| Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, Q2_0 | yes | yes |
+| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
+| IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | yes, through shared memory (`row_block.cuh`, `row_grid.cuh`) | yes |
+| NVFP4, MXFP4 | yes, through shared memory (`row_fp4.cuh`) | yes |
 | MXFP8 | yes | no: FP32 rows, or the FP16 tensor cores in NemoChonk's dense layers |
-| IQ4_XS, IQ4_NL, Q2_0, Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0 | yes | yes |
 | NVFP4_PLANES, FP8 | no | no |
 
-Speeds of the types that read through shared memory, in GB/s of packed weights. Random weights, each matrix with enough
-copies to miss the caches, in short bursts on a warm card; the RTX 2070 drives a desktop, so its numbers move by a tenth or
-more. In brackets the common decoder (`row_dot.cuh`) on the same card. The card's memory gives about 420 GB/s (RTX 2070) and
-250 (GTX 1080) to a plain read.
+Generation speed in GB/s of packed weights for 1 / 2 / 4 rows, as `oldgpu_types_bench` prints it: the fastest of a few passes
+over 256 MB of matrices of 4096 x 4096 with random weights. The weights count once: two rows at 100 GB/s take as long as one
+row at 100. The first line is a plain read of the same memory in the same run.
 
-| Type | RTX 2070: 1 row, 17408 x 5120 | 1 row, 5120 x 5120 | 2 rows | 4 rows | GTX 1080: 1 row, 17408 x 5120 | 1 row, 5120 x 5120 | 2 rows | 4 rows |
-|---|---|---|---|---|---|---|---|---|
-| NVFP4 | 220 (212) | 201 (207) | 176 | 129 | 165 (96) | 145 (96) | 157 | 98 |
-| MXFP4 | 242 (157) | 173 (143) | 166 | 130 | 149 (88) | 126 (86) | 119 | 82 |
-| IQ1_S | 100 (50) | 73 (48) | 77 | 51 | 74 (42) | 65 (32) | 67 | 40 |
-| IQ1_M | 110 (52) | 79 (51) | 79 | 54 | 77 (46) | 70 (40) | 71 | 40 |
-| IQ2_XXS | 142 (58) | 105 (55) | 106 | 65 | 92 (40) | 83 (42) | 81 | 46 |
-| IQ2_XS | 122 (70) | 98 (67) | 111 | 70 | 96 (53) | 90 (42) | 93 | 54 |
-| IQ2_S | 142 (59) | 106 (59) | 108 | 76 | 106 (48) | 99 (37) | 104 | 61 |
-| IQ3_XXS | 141 (85) | 122 (79) | 128 | 90 | 117 (48) | 105 (49) | 101 | 60 |
-| IQ3_S | 157 (81) | 129 (82) | 136 | 94 | 126 (58) | 115 (49) | 116 | 74 |
+| Type | RTX 3070 | RTX 2070 | GTX 1080 |
+|---|---|---|---|
+| plain read | 421 | 423 | 250 |
+| Q2_K | 243 / 213 / 126 | 183 / 130 / 96 | 106 / 90 / 51 |
+| Q3_K | 307 / 269 / 172 | 234 / 158 / 128 | 138 / 112 / 68 |
+| Q4_K | 357 / 339 / 189 | 297 / 209 / 154 | 159 / 130 / 86 |
+| Q5_K | 368 / 358 / 226 | 342 / 250 / 190 | 166 / 143 / 94 |
+| Q6_K | 378 / 369 / 244 | 358 / 256 / 211 | 189 / 144 / 111 |
+| Q4_0 | 339 / 322 / 201 | 208 / 181 / 137 | 142 / 104 / 75 |
+| Q4_1 | 366 / 353 / 209 | 299 / 217 / 167 | 179 / 157 / 97 |
+| Q5_0 | 350 / 340 / 207 | 260 / 190 / 153 | 155 / 117 / 86 |
+| Q5_1 | 366 / 367 / 231 | 323 / 227 / 185 | 190 / 156 / 110 |
+| Q8_0 | 380 / 377 / 259 | 347 / 272 / 220 | 176 / 133 / 110 |
+| Q2_0 | 226 / 207 / 115 | 151 / 115 / 67 | 95 / 79 / 48 |
+| IQ1_S | 120 / 104 / 81 | 86 / 66 / 50 | 57 / 56 / 34 |
+| IQ1_M | 135 / 106 / 81 | 93 / 76 / 55 | 63 / 60 / 35 |
+| IQ2_XXS | 143 / 125 / 86 | 113 / 98 / 65 | 70 / 66 / 38 |
+| IQ2_XS | 166 / 133 / 103 | 101 / 100 / 70 | 73 / 71 / 45 |
+| IQ2_S | 179 / 140 / 108 | 112 / 100 / 73 | 78 / 80 / 48 |
+| IQ3_XXS | 197 / 150 / 109 | 135 / 119 / 86 | 87 / 82 / 49 |
+| IQ3_S | 221 / 175 / 138 | 148 / 123 / 93 | 99 / 96 / 60 |
+| IQ4_NL | 307 / 269 / 180 | 198 / 161 / 135 | 152 / 96 / 68 |
+| IQ4_XS | 303 / 277 / 185 | 228 / 193 / 129 | 146 / 118 / 73 |
+| NVFP4 | 292 / 255 / 203 | 235 / 192 / 132 | 140 / 101 / 74 |
+| MXFP4 | 288 / 225 / 182 | 172 / 165 / 131 | 90 / 74 / 63 |
+| MXFP8 | 391 / 384 / 327 | 352 / 345 / 228 | 159 / 151 / 145 |
 
-The two and four rows are of the larger matrix: at 100 GB/s four rows take as long as one row at 25. A matrix of fewer rows
-is slower because less of the card is busy.
+The types that go through shared memory gain with the number of matrix rows. One row of activations times 17408 x 5120, and
+in brackets the same with the common decoder of the other types (`row_dot.cuh`):
+
+| Type | RTX 3070 | RTX 2070 | GTX 1080 |
+|---|---|---|---|
+| IQ1_S | 183 (145) | 109 (55) | 74 (41) |
+| IQ1_M | 203 (146) | 119 (56) | 77 (46) |
+| IQ2_XXS | 230 (147) | 159 (62) | 92 (40) |
+| IQ2_XS | 270 (172) | 138 (76) | 96 (53) |
+| IQ2_S | 268 (135) | 150 (64) | 106 (48) |
+| IQ3_XXS | 288 (205) | 178 (92) | 116 (47) |
+| IQ3_S | 335 (216) | 160 (87) | 126 (58) |
+| NVFP4 | 375 (315) | 273 (247) | 168 (96) |
+| MXFP4 | 365 (249) | 257 (183) | 152 (89) |
+
+A single small matrix is the exception: 1280 x 2560 in NVFP4 runs at 110 GB/s on the RTX 2070, and at 166 with the common
+decoder.
 
 ## Qwen4 and Qwen3.8-Flash-Next
 
@@ -91,30 +127,13 @@ values small. These types need the sum of every 32 inputs, and the integer kerne
 Qwen4's prompts use the same kernels without that rule: its Q4_K experts have no caps, and its sums stay far below the limit.
 Recorded in the kernels over 7,255 tokens of C++, Python, Japanese, English prose, a tool's JSON, a diff in a chat and odd
 repeats (UD-IQ4_XS, RTX 3070): at most 174 in the down experts (layer 39) and 51 in the Q5_K matrices. A larger sum would be held
-at 65504, an approximate product without a warning.
+at 65504, an approximate product without a warning. In the dense Qwen3.8-27B (UD-Q3_K_XL, 8,000 tokens of code, Japanese, prose and
+tool output, RTX 2070) the largest sum was 434, before a down matrix of layer 58; prompts with chat marks were not measured.
 
 Experts off the cards lie in page-locked RAM, each in a place of its own size. RAM that is left keeps copies of experts on the
 cards: at most half of it, and none that leaves less than 11 GiB available. What RAM cannot hold is read from the file.
 In a pack with experts of several sizes each size keeps the number of card places it starts with: a hot expert replaces one of
 its own size only.
-
-## The shared kernels
-
-`src/oldgpu` and `src/prefill` hold the kernels that every model may use. A model still has to call them, so a type listed
-here is not yet a type that each model above runs.
-
-| Type | 1 to 64 rows, FP32 (`row_product`) | Long prompt chunks (`prefill::mmq`) |
-|---|---|---|
-| Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
-| Q3_K, Q4_K, Q5_K, Q6_K | yes | yes |
-| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
-| IQ2_XXS to IQ4_XS, IQ4_NL, Q2_0 | yes | yes |
-| IQ1_S, IQ1_M, NVFP4, MXFP4, MXFP8 | yes | yes |
-
-The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. The shared expert
-tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types; IQ2 and IQ3 rows go through shared memory there too. Qwen4 and
-Flash-Next generate with the same `row_experts`, which for them also takes F32, F16 and BF16. `oldgpu_types_bench` prints the
-speed of each type on a card.
 
 ## What was run
 
@@ -123,6 +142,7 @@ speed of each type on a card.
 | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS, Q4_K, a few Q5_K | Q8_0, Q6_K, Q5_K, BF16 |
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
+| NemoChonk GSQ-RCO-IQ3_S | IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS | Q8_0, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, BF16 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
 
@@ -142,8 +162,18 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. With less than 64 GB of RAM, an
-  IQ3 build.
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. An IQ3 build only when the RAM is too
+  small for that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is
+  expected (inferred from the kernels' times; no timed run yet).
+
+  | Pack | Size | Mean KLD | Same most likely token | Perplexity above the original | Commit |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_XL, dense matrices in Q8_0 | 49.7 GiB | 0.0070 ± 0.0005 | 96.9 % | +0.65 % | 37503f2d8 with uncommitted changes |
+  | GSQ-RCO-IQ3_S | 37.2 GiB | 0.0499 ± 0.0035 | 92.1 % | +5.80 % | 85dcb1c3d |
+
+  Measured against the released weights in vLLM, on 61,830 answer tokens of the same 60 conversations, RTX 3070 with the RTX
+  2070 SUPER as helper. The two scores come from different builds. On two prompts (64 and 706 tokens) the first
+  build's logits are the same, bit for bit, as those of bf9d4acaf, which is newer than the second build.
 - Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_formats.cuh`,
