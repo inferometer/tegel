@@ -18,6 +18,10 @@ struct CpuMatrix {
 /// y [rows][] = down (silu(gate x) * up x) with the bits of an expert's rows, each matrix in a format of its own.
 Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads);
 
+/// The threads that compute experts when none are asked for: one for each of `cores` physical cores, or under a quota (in CPUs,
+/// 0: none) as many as fit it beside the caller. A group that has spent its quota stands still until the next period.
+int cpu_pool_threads(int cores, double quota);
+
 /// Whether the CPU has vector rows for matrices `cols` values wide in `fmt`. The log says it once a type and width when it has
 /// not: a runtime asks while it loads, for every matrix the CPU may compute.
 bool cpu_rows_fast(QuantFormat fmt, int cols);

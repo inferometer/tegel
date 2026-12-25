@@ -151,6 +151,16 @@ on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type:
 bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
 ```
 
+The drafter's file was replaced on 23 December 2026: the selector and the convolutions are in BF16 now, no longer in Q4_K. Both files
+work; take the current one. With it, 104 of 435 drafts were kept on a prompt where the older file kept 100 of 495, one prompt only.
+
+The first release for old cards reads the older file only. With a pack made from the current one it stops at start with "the
+drafter's selector codebooks are not Q4_K" unless `--spec 0` is given. For that program, download the older file by revision:
+
+```sh
+hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --revision 50d3ef7c9a
+```
+
 - **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter. The second
   reads one prompt chunk while the first reads the next.
 - **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
@@ -163,17 +173,24 @@ bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --g
   no bit.
 - **Limits.** One request at a time, FP16 keys and values, no images or video.
 
-What has run with the whole model, the 15.1 GB pack of the command above, all of it on builds from before the release and with
-4,096 tokens of context:
+What has run with the whole model, the 15.1 GB pack of the command above, with 4,096 tokens of context:
 
-- **GTX 1080** (8 GB, 35 of the 52 MLPs in host memory): the server with the drafter answered a question with three facts
-  correctly and wrote 256 tokens of code. Over 24 decoded tokens the logits have a mean KL divergence of 9e-6 to
-  llama.cpp's, over its ten most likely tokens.
-- **RTX 3070 with an RTX 2070 SUPER**: only a test program around the model's code. A 3,172-token prompt gave the same logits,
-  bit for bit, with two different cuts and on the RTX 3070 alone with 25 MLPs in host memory. The drafter ran on one short
-  prompt.
-- **Not tested:** `basalt` itself on two cards, so neither the command above nor its speed; a GeForce 10 card together with an
-  RTX card; whether both kinds of card give the same logits; longer contexts; conversations of many turns.
+- **RTX 3070 with an RTX 2070 SUPER:** the server with the drafter answers a question and a follow-up turn correctly. After a
+  33-token prompt, 24 rows of logits have the same bits as on the GTX 1080. After a 3,172-token prompt, 6 rows have the same bits
+  with two different cuts and on the RTX 3070 alone with MLPs in host memory.
+- **GTX 1080** (8 GB, 35 of the 52 MLPs in host memory), builds from before the release: the server with the drafter answered a
+  question with three facts correctly and wrote 256 tokens of code. Over the 24 rows the logits have a mean KL divergence of
+  9e-6 to llama.cpp's, over its ten most likely tokens.
+- **The server on the RTX 3070 and 2070 SUPER,** one run each, the same text with and without the drafter: 256 tokens of code after a
+  190-token prompt at 36.8 tok/s with `--spec 16` and 21.4 with `--spec 0`; 128 tokens after a 2,129-token prompt at 21.5 and 21.3.
+- **`basalt generate` on those two cards,** one run each, a question about 2,000 tokens of source code: the prompt is read at about
+  1,000 tok/s, then 128 tokens decode at 21.5 tok/s with `--spec 0` and at 14.7 tok/s with `--spec 16`, to the same tokens.
+  `generate` checks all 15 drafts of every window, of which 100 of 495 were kept. The server does not: it chooses each window's
+  length, or none, from the times and drafts it has seen.
+- **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, a 1,980-token prompt and 256 tokens of
+  answer, two runs each: 23.6 and 25.2 tok/s with `--spec 16`, 14.0 and 14.0 tok/s with `--spec 0`, the same text. The answer
+  repeated parts of the document it was asked about, so most drafts were kept (412 of 483); other chats will gain less.
+- **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat
 
