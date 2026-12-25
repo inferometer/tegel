@@ -195,7 +195,7 @@ void placements() {
     const auto small = [&](double places, double share, double link) { return card(places, share, link, 10240, 320, 1703936, 20480); };
     const auto large = [&](double places, double share, double link) { return card(places, share, link, 24576, 480, 1.78e6, 24576); };
     check(oldgpu::history_belongs_in_ram({small(1001, 1, kFast)}), "one card with few experts: RAM");
-    check(!oldgpu::history_belongs_in_ram({small(1001, 1, kSlow)}), "the same behind a slow link: VRAM");
+    for (const double places : {1001, 800, 600}) check(!oldgpu::history_belongs_in_ram({small(places, 1, kSlow)}), "the same behind a slow link: VRAM");
     check(!oldgpu::history_belongs_in_ram({small(2900, 0.5, kFast), small(2600, 0.5, kSlow)}), "two cards with half the experts: VRAM");
     check(!oldgpu::history_belongs_in_ram({large(1700, 0.5, kFast), large(1470, 0.5, kSlow)}), "a large model on two cards: VRAM");
     HistoryCard full = large(0, 1, kSlow);

@@ -24,7 +24,7 @@ struct HistoryCard {
 inline double lacking(const HistoryCard& c, double held) { return 0.75 * c.used * std::exp(-7.0 * std::clamp(held / c.experts, 0.0, 1.0)); }
 
 /// Whether the K/V goes to RAM: when a card cannot hold it, or when the experts gained save more time than the history costs
-/// even if every picked block has to be fetched.
+/// even if every picked block has to be fetched, with a quarter to spare, since both are estimates.
 inline bool history_belongs_in_ram(const std::vector<HistoryCard>& cards) {
     constexpr double kCpu = 21e9;       // bytes of lacking experts that the CPU computes in a second
     constexpr double kLinkUse = 0.83;   // of the link's rate, what copies reach
@@ -34,7 +34,7 @@ inline bool history_belongs_in_ram(const std::vector<HistoryCard>& cards) {
         saved += (lacking(c, c.room - c.kv) - lacking(c, c.room - c.kept)) / kCpu;
         spent += c.link > 0 ? c.picked / (kLinkUse * c.link) : INFINITY;
     }
-    return saved > spent;
+    return saved > 1.25 * spent;
 }
 
 }  // namespace basalt::models::qwen4exp::oldgpu
