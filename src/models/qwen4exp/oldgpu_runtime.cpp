@@ -33,7 +33,6 @@
 #include "models/qwen4exp/oldgpu_expert_flights.hpp"
 #include "models/qwen4exp/oldgpu_help_rule.hpp"
 #include "models/qwen4exp/oldgpu_history.hpp"
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "models/qwen4exp/oldgpu_host_experts.hpp"
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
@@ -219,7 +218,7 @@ public:
     OldGpuQwen4Runtime& operator=(const OldGpuQwen4Runtime&) = delete;
 
     /// Runs the model on this card, or with `next` its first layers here and the rest there.
-    int run(std::unique_ptr<OldGpuQwen4Runtime> next);
+    int run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vram_context);
 
     // Conversation
     int64_t vocab() const override { return n_vocab_; }
@@ -815,8 +814,8 @@ private:
     static constexpr int64_t kHistoryCells = shape::kHistoryCells;   // of a layer on the card, unless --kv-resident says more
     History history_;
     int64_t history_cells_ = 0;             // of a layer on the card; 0: all of the K/V
-    bool place_history(OldGpuQwen4Runtime* next);
-    bool history_card(int64_t kept, HistoryCard& c) const;
+    bool place_history(OldGpuQwen4Runtime* next, int64_t most);
+    uint64_t history_room() const;
     /// This card's K/V over `cells` cells of every layer.
     uint64_t kv_bytes(int64_t cells) const;
     int generate();
@@ -1967,32 +1966,25 @@ uint64_t OldGpuQwen4Runtime::kv_bytes(int64_t cells) const {
     return static_cast<uint64_t>(layers) * History::bytes(qsa_shape(), o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16, cells);
 }
 
-/// What weigh_history() needs of this card, before anything is loaded; false when its memory cannot be read.
-bool OldGpuQwen4Runtime::history_card(int64_t kept, HistoryCard& c) const {
+/// The VRAM that this card's weights and buffers leave to its K/V, before anything is loaded; UINT64_MAX when its memory cannot be read.
+uint64_t OldGpuQwen4Runtime::history_room() const {
     constexpr double kBuffers = 1073741824.0;   // about what the chunks' buffers take
     const core::OnDevice on(dev_index_);
     size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return UINT64_MAX;
     std::vector<double> dense(static_cast<size_t>(gm_.n_layers), 0.0);
     double head = 0.0;
     count_dense(dense, head);
-    c.room = static_cast<double>(free_b) - static_cast<double>(static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) - kBuffers;
-    if (hi_ == gm_.n_layers) c.room -= head;
-    for (int64_t l = lo_; l < hi_; ++l) {
-        c.room -= dense[static_cast<size_t>(l)];
-        c.experts += static_cast<double>(expert_place(l)) * static_cast<double>(gm_.n_expert);
-        c.used += static_cast<double>(expert_place(l)) * static_cast<double>(gm_.n_expert_used);
-    }
-    c.kv = static_cast<double>(kv_bytes(o_.max_context));
-    c.kept = static_cast<double>(kv_bytes(kept));
-    c.picked = static_cast<double>(kv_bytes(std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1)));
-    c.link = core::device_rates(dev_index_).link_bytes;
-    return true;
+    double room = static_cast<double>(free_b) - static_cast<double>(static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) - kBuffers;
+    if (hi_ == gm_.n_layers) room -= head;
+    for (int64_t l = lo_; l < hi_; ++l) room -= dense[static_cast<size_t>(l)];
+    return static_cast<uint64_t>(std::max(0.0, room));
 }
 
-/// Decides for both cards where the K/V lies and takes the RAM for it, before the experts of either card take theirs.
-/// --kv-resident says it; without it a long context's goes to RAM where that is faster, and to VRAM when RAM is refused.
-bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
+/// Decides for both cards where the K/V lies and takes the RAM for it, before the experts of either card take theirs. RAM where
+/// --kv-resident says so, and without it only where a card cannot hold its part; refused RAM ends the start. `most`: the longest
+/// context whose K/V one card holds; two cards calculate it here, now that the layers are cut.
+bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next, int64_t most) {
     int64_t cells = std::max(o_.kv_resident, kHistoryCells);
     cells = (cells + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize;
     if (cells >= o_.max_context) return true;
@@ -2000,28 +1992,19 @@ bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
     for (OldGpuQwen4Runtime* r : {next, this})
         if (r != nullptr) cards.push_back(r);
     if (o_.kv_resident <= 0) {
-        if (o_.max_context <= 2 * cells) return true;
-        std::vector<HistoryCard> weighed(cards.size());
-        for (size_t i = 0; i < cards.size(); ++i)
-            if (!cards[i]->history_card(cells, weighed[i])) return true;
-        const HistoryChoice h = weigh_history(weighed);
-        const bool untested = shape_of(gm_) == kFlashShape;   // its output with the K/V in RAM is yet to be compared
-        const bool to_ram = h.ram() && !untested;
-        const auto tokens = static_cast<long long>(o_.max_context);
-        if (h.fits)
-            basalt::log::info("basalt generate", "K/V of %lld tokens to %s: in RAM it saves about %.1f ms a token and costs up to %.1f (--kv-resident sets it)", tokens,
-                              to_ram ? "RAM" : "VRAM", 1e3 * h.saved, 1e3 * h.spent);
-        else if (to_ram)
-            basalt::log::info("basalt generate", "K/V of %lld tokens to RAM: VRAM does not hold it", tokens);
-        else
-            basalt::log::warn("basalt generate", "VRAM may not hold the K/V of %lld tokens: --kv-resident %lld keeps it in RAM, untested for this model", tokens,
-                              static_cast<long long>(cells));
-        if (!to_ram) return true;
+        if (next != nullptr) {
+            most = o_.max_context;
+            for (const OldGpuQwen4Runtime* r : cards) {
+                const uint64_t page = r->kv_bytes(kQsaPageSize), room = r->history_room();
+                if (r->kv_bytes(o_.max_context) > room) most = std::min(most, static_cast<int64_t>(room / page) * kQsaPageSize);
+            }
+        }
+        if (most >= o_.max_context) return true;
+        basalt::log::info("basalt generate", "K/V in RAM: VRAM holds that of about %lld tokens, not of %lld", static_cast<long long>(most), static_cast<long long>(o_.max_context));
     }
     uint64_t ram = 0;
     for (const OldGpuQwen4Runtime* r : cards) ram += r->kv_bytes(o_.max_context);
-    platform::HostMemory hm;
-    const uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) : UINT64_MAX;
+    const uint64_t room = ram_for_experts(o_, gm_, 0).room;
     std::string why;
     if (ram > room) why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
     for (size_t i = 0; i < cards.size() && why.empty(); ++i) {
@@ -2032,9 +2015,9 @@ bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next) {
     }
     if (why.empty()) return true;
     for (OldGpuQwen4Runtime* r : cards) r->history_.close(), r->history_cells_ = 0;
-    if (o_.kv_resident > 0) return err_ = why + ": a lower --max-context or --kv int8 takes less", false;
-    basalt::log::warn("basalt generate", "%s: the K/V stays in VRAM", why.c_str());
-    return true;
+    err_ = why + (o_.kv_resident > 0 || most <= 0 ? ": a lower --max-context or --kv int8 takes less"
+                                                  : "; VRAM holds the K/V of about " + std::to_string(most) + " tokens: lower --max-context to that, or --kv int8 takes less");
+    return false;
 }
 
 bool OldGpuQwen4Runtime::allocate_layer_states() {
@@ -5521,7 +5504,7 @@ core::LayerCut OldGpuQwen4Runtime::split_layer(core::CutCard here, core::CutCard
     return core::layer_cut(layers, here, there, static_cast<int>(from), static_cast<int>(to));
 }
 
-int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
+int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vram_context) {
     const auto fail = [&](int code, const std::string& why) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", why.c_str());
         return code;
@@ -5559,7 +5542,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
                           1.0 / first.speed, 1.0 / second.speed, 1e-3 * first.link, 1e-3 * second.link);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
     }
-    if (!place_history(next.get())) return fail(2, err_);
+    if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
     const RamRoom ram = ram_for_experts(o_, gm_, all);
@@ -5800,7 +5783,7 @@ RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_
 }
 
 int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
-                       float model_eps, const std::vector<Card>& cards) {
+                       float model_eps, const std::vector<Card>& cards, int64_t vram_context) {
     for (const Card& c : cards)
         if (c.device->caps().device_index < 0) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: backend device has no CUDA ordinal");
@@ -5808,7 +5791,7 @@ int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::Mode
         }
     const core::OnDevice on(cards.front().device->caps().device_index);
     const auto make = [&](const Card& c) { return std::make_unique<OldGpuQwen4Runtime>(o, model_file, gm, n_vocab, model_eps, c); };
-    return make(cards.front())->run(cards.size() > 1 ? make(cards[1]) : nullptr);
+    return make(cards.front())->run(cards.size() > 1 ? make(cards[1]) : nullptr, vram_context);
 }
 
 }  // namespace basalt::models::qwen4exp::oldgpu
@@ -5819,7 +5802,7 @@ int run_oldgpu_runtime(Options& o, core::ModelFile& model_file, const core::Mode
 
 namespace basalt::models::qwen4exp::oldgpu {
 
-int run_oldgpu_runtime(Options&, core::ModelFile&, const core::ModelGeometry&, int64_t, float, const std::vector<Card>&) {
+int run_oldgpu_runtime(Options&, core::ModelFile&, const core::ModelGeometry&, int64_t, float, const std::vector<Card>&, int64_t) {
     basalt::log::error("basalt generate",
                        "old-GPU Qwen4 execution needs a legacy/modern old-GPU profile build (this build has no "
                        "old-GPU Qwen4 runtime)");

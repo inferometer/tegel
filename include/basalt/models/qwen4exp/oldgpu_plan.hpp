@@ -112,7 +112,7 @@ struct PlanOptions {
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
     int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
-    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: the runtime decides
+    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: history_in_ram() decides
     uint64_t history_ram_bytes = 0;   ///< what the K/V takes there
     bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
@@ -148,6 +148,10 @@ int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int
 
 /// The bytes of the K/V of `options.context` tokens.
 uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options);
+
+/// The RAM that the K/V takes: all of it where --kv-resident says so, or by itself where a card cannot hold it (calculated with even
+/// shares for a split, whose runtime decides by the real ones); 0: it stays in VRAM. `most`: the longest context whose K/V one card holds.
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, int64_t& most);
 
 /// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
 /// on a card nor in RAM.

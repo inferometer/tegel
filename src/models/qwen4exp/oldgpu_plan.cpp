@@ -298,6 +298,23 @@ uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& option
     return g.qsa_interval > 0 ? static_cast<uint64_t>(g.n_layers / g.qsa_interval * options.context) * cell_bytes(g, options.kv == "int8") : 0;
 }
 
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, int64_t& most) {
+    most = options.context;
+    if (std::max(options.kv_resident, shape::kHistoryCells) >= options.context) return 0;
+    const uint64_t all = history_bytes(pack.geo, options);
+    if (options.kv_resident > 0) return all;
+    PlanOptions vram = options;
+    vram.history_ram_bytes = 0;
+    bool fits = true;
+    for (const CardPlan& c : plan_oldgpu(pack, cards, vram).cards) {
+        const uint64_t room = c.vram_budget_bytes > c.dense_required_bytes ? c.vram_budget_bytes - c.dense_required_bytes : 0;
+        if (c.run.total() <= room) continue;
+        fits = false;
+        if (!options.split) most = longest_context(pack.geo, pack.geo.n_layers, options.kv == "int8", options.copies_state, pack.largest_expert_bytes(), room);
+    }
+    return fits ? 0 : all;
+}
+
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
 // that go to the file is this power of the file's share of the experts, times what code, which uses the most, gives.
 uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share) {
