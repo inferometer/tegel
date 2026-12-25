@@ -448,12 +448,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
             for (QuantFormat f : pack.gguf_formats) {
                 check_format(survey, f, TensorRole::Dense, "gguf dense projections (gguf_formats)", card);
             }
-            for (int64_t l = 0; l < pack.experts_layout.n_layers; ++l) {
-                check_format(survey, pack.experts_layout.gate_up_fmt[static_cast<size_t>(l)], TensorRole::ExpertGateUp,
-                             "routed expert gate/up (experts.layout)", card);
-                check_format(survey, pack.experts_layout.down_fmt[static_cast<size_t>(l)], TensorRole::ExpertDown,
-                             "routed expert down (experts.layout)", card);
-            }
+            // The experts' formats are the runtime's to judge, not the codec's: read_expert_layout refuses what row_experts does not read.
             // KV format advertised by the backend codec.
             if (kv_format && (*kv_format == backend::KvFormat::F16 || *kv_format == backend::KvFormat::INT8)) {
                 const backend::KvFormatCaps kv_caps = backend::device_kv_format_caps(*survey.device);

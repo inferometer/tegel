@@ -554,7 +554,7 @@ private:
     float* d_host_slots_ = nullptr;   // [rows][top_k][n_embd]: outputs of the experts run on the CPU
     float* d_route_w_ = nullptr;
     int32_t* d_route_src_ = nullptr;
-    backend_ext::ExpertItem* d_items_ = nullptr;
+    backend::mx::Item* d_items_ = nullptr;
     float* d_ple_emb_ = nullptr;
     float* d_hc_lo_ = nullptr;
     float* d_hc_rs_ = nullptr;
@@ -677,7 +677,7 @@ private:
     float* h_host_slots_ = nullptr;
     float* h_route_w_ = nullptr;
     int32_t* h_route_src_ = nullptr;
-    backend_ext::ExpertItem* h_items_ = nullptr;
+    backend::mx::Item* h_items_ = nullptr;
     float* h_router_logits_ = nullptr;
     float* h_logits_ = nullptr;
     int32_t* h_steps_ = nullptr;
@@ -1272,6 +1272,13 @@ bool OldGpuQwen4Runtime::parse_pack() {
         return false;
 
     // token_embd and PLE table from meta.tensors
+    const auto readable = [&](const char* name, const MetaTensor& t) {   // a row of it, now rather than at the first token
+        std::vector<float> probe(static_cast<size_t>(t.cols), 0.0f);
+        std::string derr;
+        if (dequantize_row_host(t.fmt, t.data, t.cols, t.row_bytes, probe.data(), derr)) return true;
+        err_ = std::string(name) + " format " + backend::quant_format_name(t.fmt) + " is not supported by the host row decoder: " + derr;
+        return false;
+    };
     {
         const auto it = meta_tensors_.find("token_embd.weight");
         if (it == meta_tensors_.end()) {
@@ -1285,6 +1292,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
                    std::to_string(gm_.n_embd) + ")";
             return false;
         }
+        if (!readable("token embedding", mt)) return false;
         embed_fmt_ = mt.fmt;
         embed_rows_ = mt.rows;
         embed_cols_ = mt.cols;
@@ -1315,16 +1323,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_row_bytes_ = mt.row_bytes;
         ple_table_base_ = mt.data;
         has_ple_ = true;
-        {
-            std::string derr;
-            std::vector<float> probe(static_cast<size_t>(ple_table_cols_), 0.0f);
-            if (!dequantize_row_host(ple_table_fmt_, ple_table_base_, ple_table_cols_, ple_table_row_bytes_,
-                                     probe.data(), derr)) {
-                err_ = std::string("PLE table format ") + backend::quant_format_name(ple_table_fmt_) +
-                       " is not supported by the host row decoder: " + derr;
-                return false;
-            }
-        }
+        if (!readable("PLE table", mt)) return false;
     } else if (has_ple_weights) {
         err_ = "pack has blk.1.ple_key.weight but no per_layer_token_embd.weight PLE table";
         return false;
@@ -2113,7 +2112,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     d_host_slots_ = alloc_dev<float>(C * K * N, "host expert outputs");
     d_route_w_ = alloc_dev<float>(R * K, "routing weights");
     d_route_src_ = alloc_dev<int32_t>(R * K, "routing sources");
-    d_items_ = alloc_dev<backend_ext::ExpertItem>(R * K, "expert items");
+    d_items_ = alloc_dev<backend::mx::Item>(R * K, "expert items");
     max_spans_ = static_cast<size_t>(gm_.n_expert) + 2 * (R * K / kItemsPerCall + static_cast<size_t>(gm_.n_expert) / kStreamBlobs + 2);
     d_item_rows_ = alloc_dev<int32_t>(R * K, "expert item rows");
     d_bounds_ = alloc_dev<int32_t>(2 * max_spans_, "expert bounds");
@@ -2192,7 +2191,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     }
     const int64_t sff = gm_.shared_ff > 0 ? gm_.shared_ff : gm_.n_ff;
     scratch = std::max(scratch, backend_ext::shared_expert_scratch_bytes(piece_rows_, sff));
-    scratch = std::max(scratch, backend_ext::routed_experts_scratch_bytes(kItemsPerCall, gm_.n_ff));
+    scratch = std::max(scratch, backend_ext::prompt_experts_scratch_bytes(kItemsPerCall, gm_.n_ff));
     scratch = std::max<uint64_t>(scratch, kRowTokens * basalt::oldgpu::kTopScratch * sizeof(float));
     if (n_qsa_ > 0) {
         for (const LayerRuntime& L : layers_)
@@ -2251,7 +2250,7 @@ bool OldGpuQwen4Runtime::allocate_host_tables() {
     h_host_slots_ = alloc_host<float>(C * K * N, "pinned expert outputs");
     h_route_w_ = alloc_host<float>(R * K, "pinned routing weights");
     h_route_src_ = alloc_host<int32_t>(R * K, "pinned routing sources");
-    h_items_ = alloc_host<backend_ext::ExpertItem>(R * K, "pinned expert items");
+    h_items_ = alloc_host<backend::mx::Item>(R * K, "pinned expert items");
     h_router_logits_ = alloc_host<float>(R * static_cast<size_t>(gm_.n_expert), "pinned router logits");
     h_logits_ = alloc_host<float>(kRowTokens * static_cast<size_t>(n_vocab_), "pinned logits");
     h_best_ = alloc_host<backend_ext::RowBest>(kRowTokens, "pinned likeliest tokens");
@@ -3434,19 +3433,24 @@ bool OldGpuQwen4Runtime::keep_lent(int64_t from) {
     return going.empty() || sync_stream("the lent places' experts");
 }
 
+/// An expert's matrices for row_experts.
+basalt::oldgpu::ExpertLayer in_rows(const ExpertLayoutRow& ex) {
+    basalt::oldgpu::ExpertLayer l;
+    l.up_type = static_cast<int>(ex.gu_fmt), l.down_type = static_cast<int>(ex.down_fmt);
+    l.up_at = ex.gu_bytes / 2, l.down_at = ex.gu_bytes;
+    return l;
+}
+
 bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
     constexpr int kMost = kRowTokens * backend_ext::kRowSlots;
     static_assert(kRowTokens == 4 && kMost <= basalt::oldgpu::kItemsInLaunch);
     const ExpertLayoutRow& ex = li == gm_.n_layers ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
-    basalt::oldgpu::ExpertLayer at;
-    at.up_type = static_cast<int>(ex.gu_fmt), at.down_type = static_cast<int>(ex.down_fmt);
-    at.up_at = ex.gu_bytes / 2, at.down_at = ex.gu_bytes;
     backend::mx::Item items[kMost];
     backend::mx::Item* end = items;
     for (const auto& r : l.runs) end = std::copy(r.begin(), r.end(), end);
     backend::mx::Runs runs;
     runs.n4 = static_cast<int>(l.runs[0].size()) / 4, runs.n2 = static_cast<int>(l.runs[1].size()) / 2, runs.n1 = static_cast<int>(l.runs[2].size());
-    return basalt::oldgpu::row_experts(stream_, expert_shape_, at, {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_);
+    return basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_);
 }
 
 /// `link_rate`: bytes a microsecond, as the tier's fill had it.
@@ -3740,7 +3744,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     struct Call {
         size_t batch = 0;   // the upload its last experts come from, 0: none so far
         int from = 0, count = 0;
-        int in_runs[3] = {0, 0, 0};
+        backend::mx::Runs runs;
         int span = 0, n_spans = 0, bounds = 0, max_rows = 0;   // its share of the experts
     };
     struct Sum {   // calls whose outputs d_card_slots_ holds together
@@ -3850,18 +3854,16 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
                 h_bounds_[n_bounds++] = item - c.from;
             }
         } else {
-            for (int step = 0; step < 4; ++step) {   // the experts' runs of 8, 4 and 2 rows, then the rest
-                const int len = 8 >> step;
+            for (int len = 4; len > 0; len /= 2)   // the experts' runs of 4 and 2 rows, then the rest
                 for (const Span* s = first; s < last; ++s) {
-                    const int done = step == 0 ? 0 : s->count & ~(2 * len - 1);
+                    const int done = len == 4 ? 0 : s->count & ~(2 * len - 1);
                     const int end = s->count & ~(len - 1);
                     for (int i = done; i < end; ++i) {
-                        h_items_[item] = {s->blob, s->slots[i] / top_k};
+                        h_items_[item] = {s->blob, s->slots[i] / top_k, item - c.from};
                         item_of[static_cast<size_t>(s->slots[i])] = item++;
                     }
-                    if (step < 3) c.in_runs[step] += end - done;
+                    (len == 4 ? c.runs.n4 : len == 2 ? c.runs.n2 : c.runs.n1) += (end - done) / len;
                 }
-            }
         }
     }
     // each sum's items by row, a row's experts ascending
@@ -3908,8 +3910,6 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             !send_table(d_matrices_, h_matrices_, bytes, rows, "expert gate/up") ||
             !send_table(d_matrices_ + max_spans_, h_matrices_ + max_spans_, bytes, rows, "expert down"))
             return false;
-    } else if (!copy_h2d_async(d_items_, h_items_, static_cast<size_t>(n_items) * sizeof(backend_ext::ExpertItem), "expert items")) {
-        return false;
     }
 
     backend_ext::RoutedExpertsPlan rp;
@@ -3949,15 +3949,9 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
             pa.stream = stream;
             if (!check_result(ext_.prompt_experts(device_, rp, pa), "prompt_experts")) return false;
         } else {
-            backend_ext::RoutedExpertsArgs ra;
-            ra.x = d_mixed_;
-            ra.items = d_items_ + c.from;
-            ra.out = out;
-            ra.n_items = c.count;
-            std::copy(std::begin(c.in_runs), std::end(c.in_runs), std::begin(ra.in_runs));
-            ra.scratch = scratch;
-            ra.stream = stream;
-            if (!check_result(ext_.routed_experts(device_, rp, ra), "routed_experts")) return false;
+            if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(expert_layers_[static_cast<size_t>(li)]), {}, h_items_ + c.from, d_items_ + c.from, c.runs,
+                                             d_mixed_, reinterpret_cast<float*>(d_scratch_), out, err_))
+                return false;
         }
         if (add && ci == sums[sum].last_call) {
             backend_ext::RoutedAddArgs aa;

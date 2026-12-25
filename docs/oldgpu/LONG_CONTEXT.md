@@ -25,7 +25,7 @@ so the output has the same bits as with the K/V in VRAM.
 ## Measured
 
 Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 tokens that goes on with a pasted file of 8,612 tokens and
-128 generated ones. Every row has the same text.
+128 generated ones. Every row has the same text. One run for each number, commit f6930cf88.
 
 | Card | K/V | Experts in VRAM | Reading the file | Generation |
 | --- | --- | --- | --- | --- |
@@ -35,4 +35,4 @@ Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 toke
 | | VRAM, its default | 1,121 | 11.9 s | 41.7 tok/s |
 
 On the 2070 SUPER the RAM pays after about 400 generated tokens for a file of this size, so there it is worth the flag for long
-answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way.
+answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way (commit 40819e557).

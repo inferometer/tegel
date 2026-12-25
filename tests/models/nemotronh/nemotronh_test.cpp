@@ -490,6 +490,7 @@ int main() {
                 const auto tf = ad->tool_form();
                 check(tf.call_open == "<tool_call>\n" && tf.fn_open == "<function=" && tf.param_open == "<parameter=",
                       "Qwen-family <tool_call><function=...> tool form");
+                check(tf.after_calls == "\n", "a line break may stand between the last call and the turn's end");
                 // finish_flags: kv validation
                 auto o = ad->make_options();
                 o->model = pack_path;

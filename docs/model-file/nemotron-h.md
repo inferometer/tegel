@@ -5,11 +5,11 @@
 converter keeps every tensor in the type the GGUF stores it in; it adds no quantization or rounding.
 
 ```sh
-python3 tools/convert/convert.py \
+.venv/bin/python tools/convert/convert.py \
   --gguf models/cascade-3-Q4_0-experts-Q8_0.gguf \
   --out models/cascade-3-Q4_0-experts-Q8_0.basalt \
   --name "Nemotron-Labs Cascade-3 30B-A3B Q4_0-experts-Q8_0"
-python3 tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf
+.venv/bin/python tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf
 ```
 
 Cascade 3 has 52 blocks: 23 Mamba-2 (`M`), 23 MoE (`E`) and 6 NoPE attention (`*`), pattern

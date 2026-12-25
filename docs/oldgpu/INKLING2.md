@@ -5,6 +5,9 @@ An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inklin
 
 ## Pack
 
+The program has to be built with `inkling2` in `BASALT_MODELS`, or with every model; the example in the [README](../../README.md) builds
+two others.
+
 The IQ4_NL GGUF of ggml-org converts without a change to its weights:
 
 ```sh

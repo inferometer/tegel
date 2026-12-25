@@ -145,7 +145,8 @@ with fp16 cells), or two 16 GB cards for the pack.
 ## Cards without FP4 tensor cores
 
 Tegel's builds ([building](../oldgpu/BUILD.md)) run the packs made from GGUFs ([model file](../model-file/museglimmer.md))
-on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, after `uv sync`:
+on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, after `uv sync`, with a program built with
+`museglimmer` in `BASALT_MODELS` or with every model (the README's example builds two others):
 
 ```sh
 uv tool run --from huggingface-hub hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
