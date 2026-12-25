@@ -53,7 +53,7 @@ __global__ void step_kernel(Step s) {
 #pragma unroll
     for (int j = 0; j < J; ++j) item[j] = s.item(i + j), x[j] = s.x + static_cast<size_t>(s.down ? i + j : item[j].row) * s.cols;
     const uint8_t* w = item[0].blob + s.at + (up ? s.up_from_gate : 0) + (live ? r : 0) * s.row_bytes;
-    if constexpr (row::kBeforeSm70) __builtin_assume(__isGlobal(w));   // as in global16()
+    if constexpr (row::kBeforeSm70) __builtin_assume(__isGlobal(w));   // a pointer from memory could be to any memory, which is slower to read there
     float v[J];
     row::dot<F, true>(w, x, s.cols, v);
     const bool lead = live && t % row::kRowThreads == 0 && !up;

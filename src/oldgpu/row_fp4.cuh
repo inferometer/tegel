@@ -66,7 +66,7 @@ struct Copy<QuantFormat::MXFP4, M> {
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             const uintptr_t p = reinterpret_cast<uintptr_t>(from[i]) + off + block;
-            const uint4 a = global16(p & ~uintptr_t{15}), b = global16((p + 16) & ~uintptr_t{15});
+            const uint4 a = *reinterpret_cast<const uint4*>(p & ~uintptr_t{15}), b = *reinterpret_cast<const uint4*>((p + 16) & ~uintptr_t{15});
             const uint32_t both[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
             for (int j = 0; j < 8; ++j) w.w[i][j] = both[j];
