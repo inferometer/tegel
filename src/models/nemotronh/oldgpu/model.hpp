@@ -15,6 +15,12 @@
 
 namespace basalt::models::nemotronh::oldgpu {
 
+/// How many of the `left` tokens still to read a prompt's next chunk takes: never so many that a long prompt is left with a
+/// last chunk of so few rows that it would be computed as single rows are.
+constexpr int next_chunk(int64_t left, int chunk) {
+    return static_cast<int>(left <= chunk ? left : std::min<int64_t>(chunk, left - Stage::kFewRows - 1));
+}
+
 class Model final : public model::LoadedModel, private model::Conversation {
 public:
     const model::ModelDesc& desc() const override { return desc_; }
@@ -28,8 +34,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
-    /// Never leaves a long prompt a last chunk of so few rows that it would be computed as single rows are.
-    int next_rows(int64_t left) const override { return static_cast<int>(left <= chunk_ ? left : std::min<int64_t>(chunk_, left - Stage::kFewRows - 1)); }
+    int next_rows(int64_t left) const override { return next_chunk(left, chunk_); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;

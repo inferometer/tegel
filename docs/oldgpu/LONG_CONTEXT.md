@@ -16,4 +16,19 @@ so the output has the same bits as with the K/V in VRAM.
 - **`--kv int8`** halves the RAM and the traffic, and changes the output.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.
   The start line `attention history in RAM` states the sizes.
-- A new turn is read a little slower, since a long prompt picks many more blocks than a generated token.
+- A pasted file is read a little slower, since a long prompt picks many more blocks than a generated token.
+
+## Measured
+
+Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 tokens that goes on with a pasted file of 8,612 tokens and
+128 generated ones. Every row has the same text.
+
+| Card | K/V | Experts in VRAM | Reading the file | Generation |
+| --- | --- | --- | --- | --- |
+| RTX 3070 (PCIe 4.0 x8) | RAM, its default | 2,549 of 10,240 | 9.3 s | 53.6 and 58.3 tok/s |
+| | VRAM | 1,211 | 9.1 and 9.3 s | 45.9 tok/s, and 36.2 in a run that something disturbed |
+| RTX 2070 SUPER (PCIe 3.0 x8) | RAM | 2,459 | 12.5 s | 44.4 tok/s |
+| | VRAM, its default | 1,121 | 11.9 s | 41.7 tok/s |
+
+On the 2070 SUPER the RAM pays after about 400 generated tokens for a file of this size, so there it is worth the flag for long
+answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way.

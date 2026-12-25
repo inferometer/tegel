@@ -11,7 +11,7 @@ and its requirements are for Blackwell cards and do not apply here.
 | | Runs on old cards |
 |---|---|
 | Tuned | Qwen4-35B-A3B, Qwen3.8-Flash-Next, NemoChonk Nano (`mistral5`) |
-| Runs, slowly | Nemotron Cascade 3, Qwen3.8-27B |
+| Runs, less tuned | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md), [Inkling 2 Mini](docs/oldgpu/INKLING2.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [Nemotron Cascade 3](docs/models/nemotron-cascade3.md); each page says what has been tested |
 | Not yet | the other models, images and video |
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
@@ -19,9 +19,14 @@ has never run on a card.
 
 ### Speed
 
-<!-- TEGEL-SPEED-TABLE: to be filled in. Each row: card, model and pack, prompt tokens and tokens/s, generated tokens and tokens/s, context, commit. -->
+Tokens per second for one conversation, the prompt read cold, then 128 tokens written. Mean of two runs.
 
-*Measurements follow.*
+| Card | Model | Prompt tokens | Reading | Writing | Commit |
+|---|---|---|---|---|---|
+| GTX 1080 8 GB (180 W, PCIe 3.0 x8), Ryzen 5 2600 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 781 | 38.7 | 69e201b09 |
+| the same | the same | 15,999 | 739 | 38.8 | 69e201b09 |
+
+Context 17,000, K/V in FP16. The runs on RTX cards follow.
 
 ### From a clone to a chat
 
