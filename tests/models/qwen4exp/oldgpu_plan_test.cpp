@@ -708,6 +708,20 @@ void test_small_machines() {
               run_bytes(pack.geo, pack.geo.n_layers, fp16 + 1024, false, true, pack.expert_blob_bytes).total() > room,
           "the longest context is the longest");
 
+    // what the experts may page-lock and what the page cache keeps are two things
+    PlanOptions ram = text_options();
+    ram.ram_known = true;
+    const auto with = [&](uint64_t lock, uint64_t cache) {
+        ram.host_ram_bytes = lock, ram.page_cache_bytes = cache;
+        return plan_oldgpu(pack, {survey_for(*f.dev, ext, 8 * kGiB)}, ram);
+    };
+    const OldGpuPlan empty = with(0, 0), budget = with(4 * kGiB, 20 * kGiB), mapped = with(0, UINT64_MAX), short_of = with(4 * kGiB, 4 * kGiB);
+    check(empty.supported && contains(empty.warning, "RAM has no room for experts") && contains(empty.warning, "--ram-reserve-mib"), "a start without free RAM says so");
+    check(budget.warning.empty() && contains(budget.reason, "are read through the page cache") && budget.file_bytes_per_token == 0 && budget.expert_slots_ram > 2000 && budget.expert_slots_ram < 2530,
+          "--resident-budget-gib on a PC with room: the page cache has the others");
+    check(mapped.warning.empty() && mapped.expert_slots_ram == 0 && contains(mapped.reason, "0.00 GiB of them held in RAM"), "--mmap-experts holds none and is no warning");
+    check(short_of.warning.empty() && contains(short_of.reason, "come from the SSD") && short_of.file_bytes_per_token > 0, "and without room they come from the SSD");
+
     // a long context's K/V in RAM: counted once, there
     PlanOptions o = text_options();
     o.context = 131072;

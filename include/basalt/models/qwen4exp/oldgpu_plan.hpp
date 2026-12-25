@@ -121,6 +121,7 @@ struct PlanOptions {
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
     bool ram_known = false;
     uint64_t host_ram_bytes = 0;      ///< RAM the experts may take
+    uint64_t page_cache_bytes = 0;    ///< experts off the cards up to this are read through the page cache when they are not held
     uint64_t conversation_ram_bytes = 0;  ///< what was set aside before that for a server's conversations
 };
 

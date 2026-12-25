@@ -306,14 +306,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.kv_resident = o.kv_resident;
             popts.history_moves = shape_of(gm) != kFlashShape;
             oldgpu::HistoryPlace history;
-            const oldgpu::RamRoom free_ram = oldgpu::ram_for_experts(o, gm, 0);   // not readable: enough, as the runtime takes it
-            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, free_ram.known ? free_ram.experts : UINT64_MAX, &history);
+            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::ram_for_experts(o, gm, 0).room, &history);
             popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
             const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes);
             popts.ram_known = ram.known;
             popts.host_ram_bytes = ram.experts;
+            popts.page_cache_bytes = ram.mapped ? UINT64_MAX : ram.room;
             popts.conversation_ram_bytes = ram.conversations;
             const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
             if (!plan.supported) {

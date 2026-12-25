@@ -508,11 +508,16 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         const uint64_t beside = host_bytes(pack.geo, options.context, options.split, plan.expert_blob_bytes, true);
         plan.expert_slots_ram = options.host_ram_bytes > beside ? (options.host_ram_bytes - beside) / plan.expert_blob_bytes : 0;
     }
-    if (plan.expert_count > 0) {
+    const bool cached = plan.expert_bytes_host <= options.page_cache_bytes;
+    if (plan.expert_count > 0 && !cached) {
         const uint64_t in_ram = plan.expert_slots_ram * plan.expert_blob_bytes;
         const double share = static_cast<double>(plan.expert_bytes_host - in_ram) / static_cast<double>(plan.expert_count * plan.expert_blob_bytes);
         plan.file_bytes_per_token = file_bytes_per_token(pack.geo.n_layers, pack.geo.n_expert, pack.geo.n_expert_used, plan.expert_blob_bytes, share);
     }
+
+    if (options.ram_known && !cached && plan.expert_slots_ram == 0 && plan.expert_slots_host > 0)
+        plan.warning += (plan.warning.empty() ? "" : "; ") + ("RAM has no room for experts beside the reserve: every prompt or turn longer than " + std::to_string(backend_ext::kFewRows) + " tokens reads " +
+                        gib(plan.expert_bytes_host) + " from the SSD, and the start itself still needs RAM. Close other programs, or lower --ram-reserve-mib");
 
     bool any_card_refusal = false;
     for (const CardPlan& c : plan.cards) any_card_refusal = any_card_refusal || !c.refusals.empty();
@@ -554,7 +559,8 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         out << "  experts off the cards: " << gib(plan.expert_bytes_host) << ", " << gib(plan.expert_bytes_host - from_file) << " of them held in RAM";
         if (!options.ram_known) out << " (the free RAM cannot be read)";
         else out << " (room for " << gib(options.host_ram_bytes) << ")";
-        if (from_file > 0)
+        if (from_file > 0 && cached) out << "; the other " << gib(from_file) << " are read through the page cache";
+        else if (from_file > 0)
             out << "; the other " << gib(from_file) << " come from the SSD for every prompt or turn longer than " << backend_ext::kFewRows << " tokens, again after each " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows)
                 << " of them, and about "
                 << (plan.file_bytes_per_token + 500000) / 1000000 << " MB for a generated token";
