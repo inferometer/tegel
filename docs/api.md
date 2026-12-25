@@ -45,8 +45,8 @@ check that both pages still render.
   with nothing but white space between the two calls, both are given.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
-  what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` is taken as complete when streaming and
-  asked for again otherwise. A call left open after a finished one is dropped.
+  what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` when the model ends the reply is taken as
+  complete when streaming and asked for again otherwise. A call left open after a finished one is dropped.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
