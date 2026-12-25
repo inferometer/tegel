@@ -448,8 +448,10 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     // file is this power of the file's share of the experts, times what code, which uses the most, gives for each shape
     // RAM holds a copy of every expert, those on the cards too, or of none
     plan.expert_slots_ram = !options.ram_known || options.host_ram_bytes >= total_expert_bytes ? remaining_experts : 0;
+    if (plan.expert_slots_ram == 0) plan.file_cache_bytes = std::min(options.host_ram_bytes, plan.expert_bytes_host);
     if (plan.expert_count > 0) {
-        const double share = static_cast<double>(remaining_experts - plan.expert_slots_ram) / static_cast<double>(plan.expert_count);
+        const uint64_t in_ram = plan.expert_slots_ram * plan.expert_blob_bytes + plan.file_cache_bytes;
+        const double share = static_cast<double>(plan.expert_bytes_host - in_ram) / static_cast<double>(plan.expert_count * plan.expert_blob_bytes);
         const double uses = static_cast<double>(pack.geo.n_layers * pack.geo.n_expert_used) * std::pow(share, 1.6) * (pack.geo.n_expert > 256 ? 0.53 : 0.28);
         plan.file_bytes_per_token = static_cast<uint64_t>(uses * static_cast<double>(plan.expert_blob_bytes));
     }
@@ -494,8 +496,8 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         out << "  experts off the cards: " << gib(plan.expert_bytes_host) << ", " << gib(plan.expert_bytes_host - from_file) << " of them held in RAM";
         if (options.ram_known) out << " (which has room for " << gib(options.host_ram_bytes) << " and holds all " << gib(total_expert_bytes) << " or none)";
         if (from_file > 0)
-            out << ", " << gib(from_file) << " read from the SSD when a token needs them, about " << (plan.file_bytes_per_token + 500000) / 1000000
-                << " MB a token in code, less in other text: more free RAM or a second card makes it faster";
+            out << "; " << gib(from_file) << " stay in the file, of which free RAM caches " << gib(plan.file_cache_bytes) << ": about " << (plan.file_bytes_per_token + 500000) / 1000000
+                << " MB a token are read from the SSD in code, less in other text; more free RAM or a second card makes it faster";
         out << "\n";
     }
     for (const std::string& r : global_refusals) out << "  - " << r << "\n";
