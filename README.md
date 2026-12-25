@@ -3,7 +3,7 @@
 Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, GTX 16, RTX 20 and RTX 30 (Pascal,
 Turing and Ampere, sm_61, sm_75, sm_80 and sm_86), on Linux x86-64. A mixture-of-experts model runs with one card of 8 GB, Qwen4 also
 with 6 GB: the card holds the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU
-computes with them. A second card can take part of the work. The branch is `oldgpu/main`.
+computes with them. A second card can take part of the work.
 
 What follows down to [Basalt](#basalt) is for these cards. The rest of the page is Basalt's own README: its releases, its NVFP4 packs
 and its requirements are for Blackwell cards and do not apply here.
@@ -102,7 +102,7 @@ On Ubuntu 25.04 and newer (glibc 2.41 on), one header of CUDA 12.9 and 13.0 need
 **1. Build.** For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvcc` on the `PATH`:
 
 ```sh
-git clone -b oldgpu/main https://github.com/inferometer/tegel
+git clone https://github.com/inferometer/tegel
 cd tegel
 cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
 cmake --build --preset release                                  # bin/basalt, and .venv with the server's Python packages
