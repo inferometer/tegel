@@ -21,6 +21,7 @@ common_sources=(
   "${repo_dir}/src/backend/common/cpu_bridge.cpp"
   "${repo_dir}/src/backend/common/cpu_expert_engine.cpp"
   "${repo_dir}/src/backend/common/cpu_expert_avx2.cpp"
+  "${repo_dir}"/src/backend/common/cpu_expert_rows_*.cpp
   "${repo_dir}/src/backend/common/zha/zha_host.cpp"
   "${repo_dir}/src/platform/cpu.cpp"
 )
@@ -32,16 +33,14 @@ common_objs=()
 for src in "${common_sources[@]}"; do
   obj="${build_dir}/$(basename "${src}" .cpp).o"
   extra_flags=()
-  if [[ "$(basename "${src}")" == "cpu_expert_avx2.cpp" ]]; then
-    case "$(uname -m)" in
-      x86_64|amd64) extra_flags=(-mavx2 -mfma -mf16c -mno-avx512f) ;;
-    esac
-  fi
+  case "$(uname -m)/$(basename "${src}")" in
+    x86_64/cpu_expert_avx2.cpp|x86_64/cpu_expert_rows_*) extra_flags=(-mavx2 -mfma -mf16c -mno-avx512f) ;;
+  esac
   "${cxx}" "${cxxflags[@]}" "${extra_flags[@]}" -c "${src}" -o "${obj}"
   common_objs+=("${obj}")
 done
 
-for test in registry caps plan ext drafter cpu_expert; do
+for test in registry caps plan ext drafter cpu_expert cpu_expert_rows; do
   src="${repo_dir}/tests/backend/backend_${test}_test.cpp"
   bin="${build_dir}/backend_${test}_test"
   "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"

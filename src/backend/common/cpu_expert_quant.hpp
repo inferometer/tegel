@@ -141,6 +141,8 @@ inline bool format_geometry(QuantFormat fmt, int& elems, int& bytes) {
         case QuantFormat::Q8_K: elems = 256; bytes = 292; return true;
         case QuantFormat::IQ4_NL: elems = 32; bytes = 18; return true;
         case QuantFormat::IQ4_XS: elems = 256; bytes = 136; return true;
+        case QuantFormat::IQ1_S: elems = 256; bytes = 50; return true;
+        case QuantFormat::IQ1_M: elems = 256; bytes = 56; return true;
         case QuantFormat::IQ2_XXS: elems = 256; bytes = 66; return true;
         case QuantFormat::IQ2_XS: elems = 256; bytes = 74; return true;
         case QuantFormat::IQ2_S: elems = 256; bytes = 82; return true;
@@ -392,6 +394,8 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
             const uint8_t code = (within < 16) ? (b & 0x0F) : (b >> 4);
             return d * static_cast<float>(ls - 32) * iq4nl_value(code);
         }
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
         case QuantFormat::IQ2_XXS:
         case QuantFormat::IQ2_XS:
         case QuantFormat::IQ2_S:

@@ -1,0 +1,16 @@
+# src/oldgpu/row_product.cmake - the FP32 products of a few rows with packed weights of any quantized type
+add_library(tegel_rows STATIC src/oldgpu/row_product.cpp src/oldgpu/row_product_k.cu src/oldgpu/row_product_iq.cu)
+target_include_directories(tegel_rows PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(tegel_rows PUBLIC warnings basalt_backend_common ${_gpu_runtime_target})
+set_target_properties(tegel_rows PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_RUNTIME_LIBRARY Static
+  TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+if(BUILD_TESTING)
+  add_executable(oldgpu_row_product_test tests/oldgpu/row_product_test.cpp)
+  target_link_libraries(oldgpu_row_product_test PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
+  basalt_gpu_test(NAME oldgpu_row_product_test COMMAND oldgpu_row_product_test)
+  set_tests_properties(oldgpu_row_product_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # a line of speeds a type; not a test
+  add_executable(oldgpu_types_bench EXCLUDE_FROM_ALL tests/oldgpu/types_bench.cu)
+  target_link_libraries(oldgpu_types_bench PRIVATE tegel_rows mmq basalt_backend_common ${_gpu_runtime_target})
+  set_target_properties(oldgpu_types_bench PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
