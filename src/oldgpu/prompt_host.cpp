@@ -83,11 +83,13 @@ void each_row(Product product, const uint8_t* w, int64_t w_rows, int64_t cols, c
 }  // namespace
 
 void products_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if (kernels::cpu::cpu_avx512_ok()) return products_iq4_xs_avx512(w, w_rows, cols, rows, stride, n, out);
     if (kernels::cpu::cpu_avx2_ok()) return products_iq4_xs_avx2(w, w_rows, cols, rows, stride, n, out);
     each_row<float>(product_iq4_xs, w, w_rows, cols, rows, stride, n, out);
 }
 
 void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if (kernels::cpu::cpu_avx512_ok()) return products_q4_k_avx512(w, w_rows, cols, rows, stride, n, out);
     if (kernels::cpu::cpu_avx2_ok()) return products_q4_k_avx2(w, w_rows, cols, rows, stride, n, out);
     each_row<uint16_t>(product_q4_k, w, w_rows, cols, rows, stride, n, out);
 }
@@ -97,13 +99,15 @@ bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t 
     if (!covers(f)) return false;
     if (f == backend::QuantFormat::IQ4_XS) products_iq4_xs(w, w_rows, cols, rows, stride, n, out);
     else if (f == backend::QuantFormat::Q4_K) products_q4_k(w, w_rows, cols, rows, stride, n, out);
+    else if (kernels::cpu::cpu_avx512_ok()) products_scaled_avx512(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     else products_scaled_avx2(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     return true;
 }
 
 bool products_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
     if (!covers(backend::QuantFormat::MXFP4)) return false;
-    products_mxfp4_columns_avx2(w, n_out, cols, rows, stride, n, out);
+    if (kernels::cpu::cpu_avx512_ok()) products_mxfp4_columns_avx512(w, n_out, cols, rows, stride, n, out);
+    else products_mxfp4_columns_avx2(w, n_out, cols, rows, stride, n, out);
     return true;
 }
 bool covers(backend::QuantFormat f) {

@@ -25,12 +25,21 @@ const char* name_of(QuantFormat f) {
 }
 
 using Products = void (*)(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
+using ScaledProducts = void (*)(const host::ScaledForm&, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
+
+/// The products of one instruction set; `scaled` and `columns` null: the ones prompt_host picks.
+struct Set {
+    const char* name;
+    Products iq4_xs, q4_k;
+    ScaledProducts scaled = nullptr;
+    Products columns = nullptr;
+};
 
 /// `n` random rounded rows laid out as the card keeps them (block k of row r at block k * n + r), every code from -127
 /// to 127 and scales of both signs, through `products` and row by row through the product of one row.
-void compare(const char* name, Products products, QuantFormat f, int w_rows, int cols, int n, unsigned seed) {
+void compare(const Set& set, QuantFormat f, int w_rows, int cols, int n, unsigned seed) {
     const std::vector<uint8_t> w = random_rows(f, w_rows, cols, seed);
-    const int blocks = cols / 128;
+    const int blocks = (cols + 127) / 128;
     const int64_t stride = static_cast<int64_t>(n) * 144;
     std::vector<uint8_t> rounded(static_cast<size_t>(blocks) * static_cast<size_t>(stride));
     std::mt19937 rng(seed + 1);
@@ -51,12 +60,13 @@ void compare(const char* name, Products products, QuantFormat f, int w_rows, int
     std::vector<std::vector<float>> out(static_cast<size_t>(n), std::vector<float>(static_cast<size_t>(w_rows) + 1, 7.0f));
     std::vector<float*> outs;
     for (int r = 0; r < n; ++r) rows.push_back(rounded.data() + static_cast<size_t>(r) * 144), outs.push_back(out[static_cast<size_t>(r)].data());
-    if (products != nullptr) products(w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
-    else if (std::strcmp(name, "avx2") == 0) host::products_scaled_avx2(*host::scaled_form(f), w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
+    if (f == QuantFormat::IQ4_XS) set.iq4_xs(w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
+    else if (f == QuantFormat::Q4_K) set.q4_k(w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
+    else if (set.scaled != nullptr) set.scaled(*host::scaled_form(f), w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
     else host::products(f, w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
 
     size_t differ = 0;
-    std::vector<int8_t> codes(static_cast<size_t>(cols));
+    std::vector<int8_t> codes(static_cast<size_t>(blocks) * 128);
     std::vector<uint8_t> scales(static_cast<size_t>(blocks) * 16);
     std::vector<float> one(static_cast<size_t>(w_rows));
     for (int r = 0; r < n; ++r) {
@@ -75,24 +85,29 @@ void compare(const char* name, Products products, QuantFormat f, int w_rows, int
     }
     failures += differ != 0;
     compared += static_cast<size_t>(n) * static_cast<size_t>(w_rows);
-    if (differ != 0) std::printf("  FAIL %s %s %d x %d, %d rows: %zu products differ\n", name, name_of(f), w_rows, cols, n, differ);
+    if (differ != 0) std::printf("  FAIL %s %s %d x %d, %d rows: %zu products differ\n", set.name, name_of(f), w_rows, cols, n, differ);
 }
 
-void all(const char* name, Products iq4_xs, Products q4_k) {
+void all(const Set& set) {
     unsigned seed = 5;
-    for (const int n : {1, 2, 3, 4, 8, 16, 31, 32, 33, 70}) {
-        compare(name, iq4_xs, QuantFormat::IQ4_XS, 1024, 2048, n, seed += 3);   // Qwen4's gate and up
-        compare(name, q4_k, QuantFormat::Q4_K, 2048, 512, n, seed += 3);        // and its down
-    }
+    const auto counts = [](const auto& run) {   // every number of rows a pass takes, and more than a pass
+        for (int n = 1; n <= 33; ++n) run(n);
+        run(70);
+    };
+    counts([&](int n) {
+        compare(set, QuantFormat::IQ4_XS, 1024, 2048, n, seed += 3);   // Qwen4's gate and up
+        compare(set, QuantFormat::Q4_K, 2048, 512, n, seed += 3);    // and its down
+    });
     // the types with one scale for 32 values, in the shapes of Nemotron's, Inkling's and NemoChonk's experts
     for (const QuantFormat f : {QuantFormat::Q4_0, QuantFormat::IQ4_NL, QuantFormat::MXFP4}) {
-        for (const int n : {1, 2, 5, 31, 32, 33, 70}) compare(name, nullptr, f, 928, 2688, n, seed += 3), compare(name, nullptr, f, 2304, 1152, n, seed += 3);
-        for (const int w_rows : {1, 7, 9, 13}) compare(name, nullptr, f, w_rows, 768, 3, seed += 3);
+        counts([&](int n) { compare(set, f, 928, 2688, n, seed += 3), compare(set, f, 2304, 1152, n, seed += 3); });
+        for (const int w_rows : {1, 7, 9, 13, 15, 16, 17, 31, 33}) compare(set, f, w_rows, 768, 3, seed += 3);
+        for (const int cols : {32, 96, 160, 416}) compare(set, f, 37, cols, 3, seed += 3);
     }
-    for (const int w_rows : {1, 7, 9, 13})
+    for (const int w_rows : {1, 7, 9, 13, 15, 16, 17, 31, 33})
         for (const int n : {1, 5}) {
-            compare(name, iq4_xs, QuantFormat::IQ4_XS, w_rows, 768, n, seed += 3);
-            compare(name, q4_k, QuantFormat::Q4_K, w_rows, 256, n, seed += 3);
+            compare(set, QuantFormat::IQ4_XS, w_rows, 768, n, seed += 3);
+            compare(set, QuantFormat::Q4_K, w_rows, 256, n, seed += 3);
         }
 }
 
@@ -117,7 +132,7 @@ std::vector<uint8_t> to_columns(const std::vector<uint8_t>& rows, int n_out, int
 
 /// An MXFP4 matrix by rows through the product of one row, and by columns through the products that read it so, one row
 /// and several: `zeros` of 16 codes are zero, as after a squared ReLU, some steps wholly, and one row has none.
-void by_columns(int n_out, int cols, int n, int zeros, unsigned seed) {
+void by_columns(const Set& set, int n_out, int cols, int n, int zeros, unsigned seed) {
     const std::vector<uint8_t> w = random_rows(QuantFormat::MXFP4, n_out, cols, seed);
     const std::vector<uint8_t> columns = to_columns(w, n_out, cols);
     const int blocks = cols / 128;
@@ -140,8 +155,9 @@ void by_columns(int n_out, int cols, int n, int zeros, unsigned seed) {
     std::vector<std::vector<float>> out(static_cast<size_t>(n), std::vector<float>(static_cast<size_t>(n_out) + 1, 7.0f));
     std::vector<float*> outs;
     for (int r = 0; r < n; ++r) rows.push_back(rounded.data() + static_cast<size_t>(r) * 144), outs.push_back(out[static_cast<size_t>(r)].data());
-    const bool vectors = host::products_mxfp4_columns(columns.data(), n_out, cols, rows.data(), stride, n, outs.data());
-    failures += vectors != host::covers(QuantFormat::MXFP4);
+    bool vectors = true;
+    if (set.columns != nullptr) set.columns(columns.data(), n_out, cols, rows.data(), stride, n, outs.data());
+    else vectors = host::products_mxfp4_columns(columns.data(), n_out, cols, rows.data(), stride, n, outs.data()), failures += vectors != host::covers(QuantFormat::MXFP4);
 
     size_t differ = 0;
     std::vector<int8_t> codes(static_cast<size_t>(cols));
@@ -160,27 +176,32 @@ void by_columns(int n_out, int cols, int n, int zeros, unsigned seed) {
     }
     failures += differ != 0;
     compared += static_cast<size_t>(n) * static_cast<size_t>(n_out) * (vectors ? 2 : 1);
-    if (differ != 0) std::printf("  FAIL MXFP4 by columns %d x %d, %d rows, %d of 16 zero: %zu differ\n", n_out, cols, n, zeros, differ);
+    if (differ != 0) std::printf("  FAIL %s MXFP4 by columns %d x %d, %d rows, %d of 16 zero: %zu differ\n", set.name, n_out, cols, n, zeros, differ);
 }
 
 }  // namespace
 
 int main() {
-    all("picked", host::products_iq4_xs, host::products_q4_k);
-    if (basalt::kernels::cpu::cpu_avx2_ok()) all("avx2", host::products_iq4_xs_avx2, host::products_q4_k_avx2);
+    std::vector<Set> sets{{"picked", host::products_iq4_xs, host::products_q4_k}};
+    if (basalt::kernels::cpu::cpu_avx2_ok()) sets.push_back({"avx2", host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2, host::products_mxfp4_columns_avx2});
     else std::printf("no AVX2: only the product of one row was run\n");
+    if (basalt::kernels::cpu::cpu_avx512_ok()) sets.push_back({"avx512", host::products_iq4_xs_avx512, host::products_q4_k_avx512, host::products_scaled_avx512, host::products_mxfp4_columns_avx512});
+    else std::printf("no AVX-512: its products were not run\n");
     // the entry by type takes what covers() names, and nothing else
     if (host::covers(QuantFormat::IQ4_XS) && host::covers(QuantFormat::Q4_K))
-        all("by type",
+        sets.push_back({"by type",
             [](const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
                 failures += !host::products(QuantFormat::IQ4_XS, w, w_rows, cols, rows, stride, n, out);
             },
             [](const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
                 failures += !host::products(QuantFormat::Q4_K, w, w_rows, cols, rows, stride, n, out);
-            });
-    unsigned seed = 900;
-    for (const int zeros : {0, 8, 13, 15})   // NemoChonk's down matrix, then other sizes
-        for (const int n : {1, 2, 5, 33}) by_columns(768, 4096, n, zeros, seed += 3), by_columns(32, 256, n, zeros, seed += 3), by_columns(96, 1280, n, zeros, seed += 3);
+            }});
+    for (const Set& set : sets) {
+        all(set);
+        unsigned seed = 900;
+        for (const int zeros : {0, 8, 13, 15})   // NemoChonk's down matrix, then other sizes
+            for (const int n : {1, 2, 5, 33}) by_columns(set, 768, 4096, n, zeros, seed += 3), by_columns(set, 32, 256, n, zeros, seed += 3), by_columns(set, 96, 1280, n, zeros, seed += 3);
+    }
     failures += host::covers(QuantFormat::Q8_0) || host::products(QuantFormat::Q8_0, nullptr, 0, 0, nullptr, 0, 0, nullptr);
     std::printf("%zu products compared\n%s\n", compared, failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
