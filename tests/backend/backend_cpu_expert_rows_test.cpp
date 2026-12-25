@@ -1,7 +1,7 @@
-// tests/backend/backend_cpu_expert_rows_test.cpp - the AVX2 rows of the K, classic, FP4/FP8, IQ4 and IQ1 formats give the
-// bits of the scalar decoder in the 32-lane order, for any number of rows and tokens, and that decoder the values of the
-// independent one in include/basalt/artifact/dequant.hpp.  No packed type falls back to the scalar rows for its width.
-// The engine applies the scales behind an NVFP4 expert.
+// tests/backend/backend_cpu_expert_rows_test.cpp - the AVX2 rows of every packed format give the bits of the scalar decoder in
+// the 32-lane order, for any number of rows and tokens, and that decoder the values of the independent one in
+// include/basalt/artifact/dequant.hpp.  No packed type falls back to the scalar rows for its width.  The engine applies the
+// scales behind an NVFP4 expert.
 #include "basalt/artifact/dequant.hpp"
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
@@ -32,6 +32,8 @@ constexpr Type kTypes[] = {
     {QuantFormat::NVFP4, basalt::dequantize_nvfp4}, {QuantFormat::MXFP8, basalt::dequantize_mxfp8},
     {QuantFormat::IQ1_S, nullptr}, {QuantFormat::IQ1_M, nullptr}, {QuantFormat::MXFP4, basalt::dequantize_mxfp4},
     {QuantFormat::IQ4_NL, basalt::dequantize_iq4_nl}, {QuantFormat::IQ4_XS, basalt::dequantize_iq4_xs},
+    {QuantFormat::Q2_0, basalt::dequantize_q2_0}, {QuantFormat::IQ2_XXS, nullptr}, {QuantFormat::IQ2_XS, nullptr},
+    {QuantFormat::IQ2_S, nullptr}, {QuantFormat::IQ3_XXS, nullptr}, {QuantFormat::IQ3_S, nullptr},
 };
 
 int failures = 0;
