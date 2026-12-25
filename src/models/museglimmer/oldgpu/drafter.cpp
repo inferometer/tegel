@@ -93,7 +93,7 @@ bool Drafter::need(const Setup& s, uint64_t& bytes, std::string& err) {
 bool Drafter::open(const Setup& s, std::string& err) {
     s_ = s, d_ = s.pack->geo.draft, width_ = s.pack->geo.n_embd, vocab_ = s.pack->geo.n_vocab;
     sh_.n_head = d_.n_head, sh_.n_kv = d_.n_kv, sh_.hd = d_.hd, sh_.rot = d_.hd / 2, sh_.window = d_.window;
-    mem_.device = s.last->device();
+    mem_.device = s.last->device(), mem_.room.half_cores = s.half_cores;
     stream_ = s.last->stream();
     const core::OnDevice on(mem_.device);
     size_t before = 0, after = 0, all = 0;

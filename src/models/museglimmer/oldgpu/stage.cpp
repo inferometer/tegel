@@ -204,7 +204,7 @@ bool Stage::need(const Setup& s, uint64_t& bytes, std::string& err) {
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
-    mem_.device = s.device;
+    mem_.device = s.device, mem_.room.half_cores = s.half_cores;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !load(err) || !buffers(err) || !dense_.open(mem_.room, err)) return false;
     for (cudaEvent_t& e : emb_ev_)
@@ -278,7 +278,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
     prepare(p, rows, stream_);
     Attend a;
     a.q = q_, a.pos0 = pos0, a.gate = gate_, a.sh = l.sh, a.kv = l.kv, a.out = gate_;
-    if (cores && s_.attend_cores) {
+    if (cores && s_.half_cores) {
         attend_chunk(a, rows, stream_);
     } else {
         const int64_t keys = l.sh.window > 0 ? std::min<int64_t>(l.sh.window, pos0 + rows) : pos0 + rows;

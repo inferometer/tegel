@@ -90,7 +90,7 @@ public:
         int window = 1;                    ///< rows whose logits stay: a decode window's
         int hosted = 0;                    ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                   ///< for those (0: as many as the CPU has cores)
-        bool attend_cores = false;         ///< the prompt arithmetic's attention runs on tensor cores: every card of the model has them
+        bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
     };
     ~Stage();
     /// Device bytes open() takes.

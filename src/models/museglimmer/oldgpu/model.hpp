@@ -72,7 +72,7 @@ private:
     int64_t context_ = 0;
     int window_ = 1, chunk_ = 0;
     bool long_ = false;                           ///< the prompt tokens read together take the prompt arithmetic
-    bool attend_cores_ = false;                   ///< every card has tensor cores
+    bool half_cores_ = false;                     ///< every card has FP16 tensor cores
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<Drafter> drafter_;
     Crossing crossing_[2];

@@ -13,6 +13,7 @@ public:
         const uint8_t* file = nullptr;
         int64_t context = 0;
         int chunk = 0;                    ///< rows a forward of the model has at most
+        bool half_cores = false;          ///< as in Stage::Setup
         Stage* last = nullptr;            ///< the stage with the head, on the same card
     };
     static bool need(const Setup& s, uint64_t& bytes, std::string& err);

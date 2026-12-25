@@ -48,7 +48,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.context = context_;
     s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
     s.threads = req.pool_workers;
-    s.attend_cores = attend_cores_;
+    s.half_cores = half_cores_;
     s.window = cut.draft ? std::clamp(req.spec, 1, kRows) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
@@ -127,10 +127,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (e == nullptr || e->type != basalt::oldgpu::kBf16 || e->bytes != static_cast<uint64_t>(g.n_vocab) * static_cast<uint64_t>(g.n_embd) * 2)
         return fail("this card's runtime reads a BF16 token_embd.weight only");
 
-    attend_cores_ = true;
+    half_cores_ = true;
     for (size_t i = 0; i < std::max<size_t>(req.gpus.cards.size(), 1); ++i) {
         const core::OnDevice on(req.gpus.cards.empty() ? 0 : req.gpus.cards[i].device);
-        attend_cores_ = attend_cores_ && attend_cores();
+        half_cores_ = half_cores_ && attend_cores();
     }
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
@@ -152,7 +152,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         }
     if (cut.draft) {
         Drafter::Setup d;
-        d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = chunk_, d.last = stages_.back().get();
+        d.pack = &pack_, d.file = map_.data(), d.context = context_, d.chunk = chunk_, d.half_cores = half_cores_, d.last = stages_.back().get();
         drafter_ = std::make_unique<Drafter>();
         if (!drafter_->open(d, err_)) return fail(err_);
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
