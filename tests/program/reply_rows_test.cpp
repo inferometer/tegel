@@ -101,10 +101,38 @@ void random_request() {
     }
 }
 
+// A reply with an open limit is the same for every split of it into windows: whole when its end id is among the first N
+// picks or it does not begin with the start id, else cut at N.
+void limits() {
+    for (int c = 0; c < 20000 && g_fail == 0; ++c) {
+        const int total = 1 + below(24), n = 1 + below(24);
+        std::vector<int32_t> reply((size_t) total);
+        for (int32_t& t : reply) t = 10 + below(12);
+        OpenLimit limit{n, 10, c % 2 ? 11 + below(2) : -1};
+        bool closed = limit.start >= 0 && reply[0] != limit.start;
+        for (int i = 0; i < std::min(n, total); ++i) closed = closed || reply[(size_t) i] == limit.end;
+        int64_t produced = 0;
+        while (produced < limit.of(total)) {
+            const int a = std::min(below(5), total - (int) produced - 1);
+            const int32_t* picks = reply.data() + produced;
+            // a guard draws row `cut` again: an end id behind it is dropped with its row and lifts nothing
+            const int cut = below(a + 1);
+            std::vector<int32_t> dropped(picks, picks + a + 1);
+            for (int i = cut + 1; i <= a; ++i) dropped[(size_t) i] = limit.end;
+            const OpenLimit kept = limit.seen(dropped.data(), 0, cut, produced);
+            CHECK(kept.tokens == limit.seen(picks, 0, cut, produced).tokens);
+            limit = limit.seen(picks, 0, a, produced);
+            produced += reply_rows(picks, 0, a, produced, limit.of(total), kEos, false).emit;
+        }
+        CHECK(produced == (closed ? total : std::min(n, total)));
+    }
+}
+
 }  // namespace
 
 int main() {
     fixed_cases();
+    limits();
     for (int i = 0; i < 20000 && g_fail == 0; ++i) random_request();
     if (g_fail != 0) {
         std::printf("reply_rows_test: %d failures\n", g_fail);
