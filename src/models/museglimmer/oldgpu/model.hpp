@@ -1,0 +1,80 @@
+// src/models/museglimmer/oldgpu/model.hpp - the model on cards without FP4 tensor cores: a GGUF's matrices in the types the
+// pack holds them in, a range of layers per card, the pack's DFlash 2 drafter, and the one conversation they hold.
+#pragma once
+
+#include "basalt/model/adapter.hpp"
+#include "basalt/platform/mapped_file.hpp"
+#include "model/conversation_session.hpp"
+#include "models/museglimmer/oldgpu/drafter.hpp"
+#include "models/museglimmer/oldgpu/stage.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace basalt::models::museglimmer::oldgpu {
+
+class Model final : public model::LoadedModel, private model::Conversation {
+public:
+    ~Model() override;
+    const model::ModelDesc& desc() const override { return desc_; }
+    int64_t context() const override { return context_; }
+    model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
+                       std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+
+private:
+    int64_t vocab() const override { return pack_.geo.n_vocab; }
+    int64_t max_context() const override { return context_; }
+    int64_t position() const override { return pos_; }
+    bool reset() override;
+    int feed_rows() const override { return kChunk; }
+    bool feed(const int32_t* tokens, int n, bool prompt) override;
+    bool settle() override;
+    bool logits(int row, std::vector<float>& out) override;
+    bool likeliest(int row, int32_t& token) override;
+    int window_rows() const override { return window_; }
+    bool keep(int64_t position) override;
+    bool drafts() const override { return drafter_ != nullptr; }
+    bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
+    void running_state(core::RunningState& s) const override;
+    void restored(int64_t position) override;
+    model::ModelSession::ExpertCounts expert_counts() const override { return {}; }
+    std::vector<model::ModelSession::CardExperts> card_experts() const override { return {}; }
+    std::vector<model::ModelSession::CardKv> card_kv() const override;
+    const std::string& error() const override { return err_; }
+
+    /// How the layers lie: the first card's end, and whether the drafter comes along.
+    struct Cut {
+        int first = 0;
+        bool draft = false;
+    };
+    /// The cut that keeps the most layers on the first card; without the drafter where it leaves no room for it.
+    bool choose(const model::LoadRequest& req, const Stage::Setup& s, Cut& cut);
+    /// The head's rows cover row `row` of the last feed().
+    bool have_head(int row);
+
+    static constexpr int kChunk = 512;            ///< a prompt's rows at a time
+    static constexpr int64_t kRing = 4096;        ///< positions a sliding-window layer keeps: its window, and as many to step back
+
+    /// A chunk's rows between the cards.
+    struct Crossing {
+        float* rows = nullptr;
+        cudaEvent_t given = nullptr, taken = nullptr;
+    };
+    Pack pack_;
+    model::ModelDesc desc_;
+    platform::MappedFile map_;
+    int64_t context_ = 0;
+    int window_ = 1;
+    std::vector<std::unique_ptr<Stage>> stages_;
+    std::unique_ptr<Drafter> drafter_;
+    Crossing crossing_[2];
+    int64_t crossed_ = 0;
+    int64_t pos_ = 0;
+    int last_rows_ = 0;
+    int head_row_ = 0, head_rows_ = 0;            ///< the rows of the last feed() whose logits are there
+    std::string err_;
+};
+
+}  // namespace basalt::models::museglimmer::oldgpu
