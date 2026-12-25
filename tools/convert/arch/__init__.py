@@ -38,6 +38,8 @@ class Arch:
     needs_hf_dir = False
     # takes a DSpark drafter GGUF (--dspark) as the dspark/gguf section
     dspark_ok = False
+    # the float tensors also lie in a `dense` section of their own (else the engine reads them from `gguf`)
+    dense_section = True
     # the model's sampling defaults, for a GGUF that does not carry them (llama.cpp's general.sampling.* keys)
     sampling_kv: dict = {}
     # the matrices of a routed expert in blob order (an expert that is not gated is up, down)
@@ -57,6 +59,11 @@ class Arch:
     def split_source(self, model, kv: dict) -> None:
         """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
         of the pack)."""
+
+    def add_drafter(self, model, path) -> None:
+        """Adds the tensors and metadata of a drafter's GGUF (--drafter) to the source model."""
+        from model_sections import ConvertError
+        raise ConvertError(f"{self.name} GGUFs take no --drafter")
 
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""

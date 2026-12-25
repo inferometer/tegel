@@ -1,5 +1,5 @@
 // prefill_mmq_tiles_test - every MMQ kernel a launch can pick (moe_mmq.hpp), against a double-precision reference.
-// For each of the 20 formats:
+// For each of the 22 formats:
 //   - weights of 256 rows (the plain tiles) and of 200 (rows not a multiple of 128: the "fallback" tiles);
 //   - every tile width: the rows the launch sizes its tile against run from 8 to 128 in steps of 8, and MMQ takes its
 //     narrowest tile of at least that many;
@@ -48,7 +48,7 @@ constexpr int FEW = 5;     // the experts of the stream-k launch
 constexpr int GROUP = 32;  // one warp reads the expert boundaries
 
 const ggml_type kFormats[] = {
-    GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,  GGML_TYPE_Q2_K,    GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,
+    GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q4_0,   GGML_TYPE_Q4_1,  GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,  GGML_TYPE_Q2_K,    GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,
     GGML_TYPE_Q5_K,  GGML_TYPE_Q6_K,    GGML_TYPE_IQ1_S,  GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4,  GGML_TYPE_NVFP4,
 };
@@ -97,6 +97,7 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
             case GGML_TYPE_Q6_K: put(208, 0.00002f * s); break;                         // {ql, qh, int8 scales, d}
             case GGML_TYPE_Q4_K: put(0, 0.0002f * s); put(2, 0.0015f * s); break;       // {d, dmin, ...}
             case GGML_TYPE_Q5_K: put(0, 0.0001f * s); put(2, 0.00155f * s); break;
+            case GGML_TYPE_Q4_1: put(0, 0.004f * s); put(2, -0.030f * s); break;
             case GGML_TYPE_Q5_1: put(0, 0.002f * s); put(2, -0.031f * s); break;        // {d, m, ...}: the minimum is added
             case GGML_TYPE_IQ1_M: {   // its fp16 sits in the top nibbles of the block's last four int16
                 const ggml_fp16_t h = ggml_fp32_to_fp16(0.002f * s);

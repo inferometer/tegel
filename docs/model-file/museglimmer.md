@@ -94,80 +94,52 @@ that a flipped byte is refused.
 ## From a GGUF
 
 `tools/convert/arch/museglimmer.py` converts llama.cpp's GGUFs with `general.architecture` `muse-glimmer` (also
-`muse_glimmer` and `museglimmer`):
+`muse_glimmer` and `museglimmer`), with the GGUF of the model's DFlash 2 drafter (`general.architecture` `dflash`) when
+`--drafter` names one:
 
 ```sh
 python3 tools/convert/convert.py \
   --gguf models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --drafter models/DFLASH.gguf \
   --out models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.basalt \
   --name "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"
-python3 tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf
+python3 tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf --drafter models/DFLASH.gguf
 ```
 
-Every tensor keeps the GGUF's bytes and type: nothing is dequantized, requantized or rounded.
+Every tensor keeps the GGUF's bytes and type, and lies in the pack once: nothing is dequantized, requantized or rounded.
 
-- `gguf`, `meta.tensors`: all 731 text tensors as stored (`token_embd.weight` BF16, `output.weight`,
-  `output_norm.weight`; per layer the four centered norms and `attn_q_norm`/`attn_k_norm` F32, and the attention
-  `attn_q`, `attn_gate`, `attn_k`, `attn_v`, `attn_output` and FFN `ffn_gate`, `ffn_up`, `ffn_down` matrices). The
-  mixed per-layer quant types of GSQ-RCO quants survive exactly (IQ3_S, IQ3_XXS, Q3_K, IQ4_XS, Q2_K, IQ2_S, IQ2_XS,
-  Q8_0, IQ2_XXS, Q4_K, IQ1_M, IQ1_S and the single `Q2_0` `attn_gate` in layer 12). There are no routed experts, no MTP
-  block and no side sections (`experts`, `experts.layout`, `hc8`, `mtp/*`, `vision/*` are absent).
-- `dense`, `dense.index`: the 314 float tensors copied byte for byte (313 F32 norms and the BF16 token embedding), as
-  the shared dense pool; quantized tensors are rows of `dense.index` with kind 0 and are served from `gguf`.
+- `gguf`, `meta.tensors`: the 731 text tensors as stored (`token_embd.weight` BF16, `output.weight`,
+  `output_norm.weight`; per layer the four norms, already `1 + w`, and `attn_q_norm`/`attn_k_norm` F32, and the
+  `attn_q`, `attn_gate`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate`, `ffn_up`, `ffn_down` matrices, each in its own
+  type). The query and key rows keep llama.cpp's order, in which the rotated pairs are neighbours (2 i, 2 i + 1); the
+  NVFP4 release's are half a head apart. There is no `dense` section: packs made before 25 December 2026 have one, a second
+  copy of the 314 float tensors (2.70 GB) that nothing reads.
+- The drafter's 81 tensors as `dflash.*`, under the names of the table above, with F32 norms and convolution bases and
+  Q4_K or Q6_K matrices. Its feature projection stays one matrix, `dflash.fc.weight` (33,280 columns, 6,656 per target
+  layer); the loader cuts it. Its metadata becomes `museglimmer.dflash.*`: llama.cpp numbers a target layer by the layer
+  that reads its output, the pack by the one that writes it (`[2, 14, 26, 38, 50]` becomes `[1, 13, 25, 37, 49]`).
 - `gguf_kv`: `general.architecture` normalized to `museglimmer` and every `muse-glimmer.*` key renamed to
   `museglimmer.*` (llama.cpp's `muse-glimmer.logit_scale` becomes `museglimmer.output_multiplier`). The fields
   llama.cpp does not write are derived from the GGUF: `attention.q_scale` from the constant `attn_q_norm.weight`
-  (llama.cpp synthesizes it as a broadcast of `qk_scale_factor`, 3.87 in the local file) with `attn_k_norm.weight`
-  checked to be all ones; `attention.post_norm_epsilon` 1e-8 (llama.cpp's `post_norm_eps` for this model);
-  `vocab_size` from the tokenizer; `image_token_id` / `video_token_id` from `<|image|>` / `<|video|>` (200090/200091).
-  Sampling defaults are `temp = 1.0`, `top_p = 0.95`, `top_k = 64` when the GGUF lacks them.
-- `tokenizer/*`: the 200,048-token byte-level BPE vocabulary, merges, token types, `tokenizer.json` and
-  `chat_template.jinja` (17 KB). The GGUF's `tokenizer.ggml.pre = llama4` is normalized to `museglimmer`: llama.cpp
-  maps `llama4` to the GPT4O split (o200k cased words, digits in threes, `ignore_merges`), which is the split
-  `src/models/museglimmer/adapter.cpp` runs. `meta.gguf_kv` carries `tokenizer.ggml.pre = museglimmer` too.
+  (llama.cpp synthesizes it as a broadcast of `qk_scale_factor`, 3.87) with `attn_k_norm.weight` checked to be all
+  ones; `attention.post_norm_epsilon` 1e-8 (llama.cpp's `post_norm_eps` for this model); `vocab_size` from the
+  tokenizer; `image_token_id` / `video_token_id` from `<|image|>` / `<|video|>` (200090/200091). Sampling defaults are
+  `temp = 1.0`, `top_p = 0.95`, `top_k = 64` when the GGUF lacks them.
+- `tokenizer/*`: vocabulary, merges, token types, `tokenizer.json` and `chat_template.jinja`. The GGUF's
+  `tokenizer.ggml.pre = llama4` is normalized to `museglimmer`: llama.cpp maps `llama4` to the GPT4O split (o200k cased
+  words, digits in threes, `ignore_merges`), which is the split `src/models/museglimmer/adapter.cpp` runs.
 - `meta`: `arch` `museglimmer`, `geometry` (the normalized prefixed keys), `gguf_source` (source architecture,
-  derivations), the tensor table, source fingerprint and the Apache License 2.0 text.
+  derivations), the tensor table, the sources' fingerprints and the Apache License 2.0 text.
 
-Refused: routed-expert tensors (`*_exps.weight`, router; Muse Glimmer 1.5 30B is dense), vision or drafter tensors
-(`v.*`, `dflash.*`, `mtp.*`), metadata for a vision tower or drafter, malformed geometry (head width other than 128,
-widths not multiples of 256, head counts not fitting the engine's 32 heads / power-of-two groups, wrong per-layer
-pattern, missing tokenizer template/tokens/`<|image|>`), quantized norm weights, non-constant or non-positive q norm
-weights, non-unit k norm weights, missing/extra/wrong-shape tensors, and the options `--drafter`, `--dflash2`, `--dfly`,
-`--dspark`, `--mmproj`, `--sections-from`, `--mtp-source`, `--mtp-dense`, `--draft-vocab`. `--compat-bf16` is accepted
-but changes nothing (no conversion records). `--dry-run` prints the section plan and `--verify` checks every section
-SHA-256 and tensor byte against the GGUF.
+Refused: routed-expert tensors, vision or drafter tensors inside the model's GGUF, malformed geometry (head width other
+than 128, widths not multiples of 256, head counts not fitting the engine's 32 heads / power-of-two groups, wrong
+per-layer pattern, missing tokenizer template/tokens/`<|image|>`), quantized norm weights, a q norm that is not one
+positive constant, a k norm that is not all ones, missing/extra/wrong-shape tensors, a drafter of another width,
+vocabulary or kind, and the options `--dflash2`, `--dfly`, `--dspark`, `--mmproj`, `--sections-from`, `--mtp-source`,
+`--mtp-dense`, `--draft-vocab`. The GGUFs hold no vision tower; a pack from the NVFP4 release does.
 
-### DFlash and vision
-
-The local optional `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` is architecture `dflash` (5 layers, Q4_K/Q6_K projections
-and F32 norms/convolutions/selector, llama.cpp tensor names `fc.weight`, `selector_*`, `blk.L.*_conv_base/_proj`,
-`dflash.target_layers = [2, 14, 26, 38, 50]`). The engine's drafter (`src/models/museglimmer/drafter_load.cpp`) reads
-`dflash.*` projections as NVFP4_PLANES with F32 `.scale`, norms/convolutions/selector as BF16, and target layers
-`[1, 13, 25, 37, 49]`, so the Q4_K/Q6_K/F32 GGUF is not converted: a standalone `dflash` GGUF, `--drafter`,
-`--dflash2`, `--dfly` and `--dspark` are refused with a clear message. Attach Meta's DFlash 2 NVFP4 assistant release with
-`convert.py --checkpoint Muse-Glimmer-1.5-30B-NVFP4 --drafter Muse-Glimmer-1.5-30B-NVFP4-assistant` (or keep the GGUF
-pack text-only). The local model GGUF carries no vision tower (`--mmproj` is refused); the tower is converted from the
-NVFP4 release with `--checkpoint` as `v.*` MXFP8/NVFP4_PLANES/BF16 tensors.
-
-### Loader gaps for GGUF packs
-
-The pack is truthful about the GGUF's native types, but the current engine `src/models/museglimmer/` path is still the
-NVFP4 release loader: `model.cpp` `mat()` requires NVFP4_PLANES (type 45) + F32 `.scale`, `norm()` requires BF16
-centered norms (it applies `1 + w`), the prompt path requires the release's static MLP `input_scale` tensors, and the
-attention q, gate, k and v projections are stacked as `attn_qgkv`; `attn_q_norm`/`attn_k_norm` weights are not read (the
-geometry's `q_scale` is used). The old-GPU build only stubs `stq_prompt_mxfp8` and has no migrated `museglimmer` model
-path, so this pack does not load there yet: a load of it reaches `MuseGlimmerModel::plan` and is refused on the first
-projection (e.g. `token_embd.weight is not NVFP4_PLANES`). A future old-GPU `museglimmer` path must read the `gguf`/`dense`
-tensors through the backend codec and honour GGUF conventions: the F32 layer norms already hold `1 + w` (llama.cpp's
-converter folded the shift in), `attn_q_norm`/`attn_k_norm` carry the q scale/identity rather than being absent, the MLP
-has no static `input_scale` tensors, and llama.cpp unpermuted q/k into its NORM rope layout.
-
-Old-GPU codec policy (`src/backend/common/codec/codec.hpp`, `8ea393e60`): Q8_0/I8 are Native on dp4a profiles
-(sm_61/70/72/75/80/86); Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS are software Decode; the scalar-only
-IQ1_S/IQ1_M, IQ2_XXS/IQ2_XS/IQ2_S and IQ3_XXS/IQ3_S families are Repack to Q8_0 on every old-card family through the
-exact scalar decoders (explicit allow-repack required, never Native/Decode); Norm accepts only F32/F16/BF16; Vision is
-None on the old-GPU backends; NVFP4_PLANES is None on Turing/Ampere (Repack on Volta/Pascal), so even the NVFP4 release
-path is not runnable on the local RTX 3070/2070 SUPER old-GPU path without a migrated model path.
+These packs run in Tegel's builds for cards without FP4 tensor cores
+([oldgpu](../models/museglimmer.md#cards-without-fp4-tensor-cores)); Basalt's own path reads the NVFP4 release's layout.
 
 ## STQ packs
 

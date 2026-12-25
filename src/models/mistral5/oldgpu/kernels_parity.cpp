@@ -111,7 +111,10 @@ void q8_products() {
         Matrix m;
         m.type = kQ8, m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
         Dense d;
-        expect(d.open(rows, n_in, true, err), "the dense products' buffers " + err);
+        Dense::Room room;
+        room.rows = rows;
+        room.need(kQ8, n_in);
+        expect(d.open(room, err), "the dense products' buffers " + err);
         d.load(m);
         const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
         for (const bool cores : {false, true}) {
