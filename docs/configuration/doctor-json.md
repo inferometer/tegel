@@ -32,7 +32,7 @@ exists. With a model file in the settings, its own folder is the one reported; `
   `gpus` when the checks skip the machine (`--mock-engine`), `disk` when no folder is known.
 - `gpus` lists the cards the process sees (`CUDA_VISIBLE_DEVICES` applies); `index` is the `nvidia-smi` number and `arch` the
   compute capability.
-- `ram.available_mib` is the RAM the process can get, capped by a container's limit on Linux.
+- `ram.total_mib` is the machine's RAM and `ram.available_mib` what the process can get, both capped by a container's limit on Linux.
 - `checks` has one entry per check, in order. `status` is `ok`, `warn` or `fail`, and `message` is the line `basalt doctor`
   prints (a `warn` as a `warning:` line), with its fix when the status is `fail`.
 
