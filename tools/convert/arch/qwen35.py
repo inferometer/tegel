@@ -820,7 +820,7 @@ def _check_args(a):
 
 def build(a, paths, out, dry):
     import convert
-    from convert_job import DryWriter, Job, die, fingerprint, source_record
+    from convert_job import SMALL_SECTIONS_BYTES, DryWriter, Job, check_room, die, fingerprint, source_record
     from model_file import Stream, TENSOR_ALIGN
     import model_sections as S
 
@@ -858,6 +858,9 @@ def build(a, paths, out, dry):
     elif no_vision:
         mmproj = None
 
+    if not dry:
+        vision = sum(len(data) if data is not None else size for _, data, _, _, size in vision_sections)
+        check_room(out, sum(ft.size for ft in plan.tensors) + vision + SMALL_SECTIONS_BYTES)
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     err = None
