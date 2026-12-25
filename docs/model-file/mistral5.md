@@ -157,7 +157,7 @@ returned `OK` (exit 0).
 Verify a GGUF-built pack against its source with:
 
 ```sh
-python3 tools/convert/convert.py --verify PACK.basalt \
+.venv/bin/python tools/convert/convert.py --verify PACK.basalt \
   --gguf NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
 ```
 
