@@ -95,6 +95,7 @@ struct PeerShare::Impl {
     int prepared = 0;
     uint64_t prepared_at = 0;
     std::vector<const uint8_t*> prepared_blobs;
+    std::vector<size_t> prepared_sizes;     // experts of each
     std::atomic<uint64_t> staged{0};        // groups whose copies the worker has issued, all below this number
     std::vector<uint32_t> tok_stamp;
     uint32_t tok_gen = 0;
@@ -429,7 +430,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
              cudaEventCreateWithFlags(&m->ev_xin, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_acc_out, cudaEventDisableTiming) == cudaSuccess;
         for (int b = 0; ok && b < d.stage_bufs; ++b)
-            ok = ok && cudaEventCreateWithFlags(&m->ev_staged[(size_t) b], cudaEventDisableTiming) == cudaSuccess &&
+            ok = ok && cudaEventCreate(&m->ev_staged[(size_t) b]) == cudaSuccess &&   // timed: staged_us()
                  cudaEventCreateWithFlags(&m->ev_free[(size_t) b], cudaEventDisableTiming) == cudaSuccess;
         for (int b = 0; ok && b < kMaxBufs; ++b)
             for (cudaEvent_t* e : {&m->ev_done[b], &m->ev_out[b]})
@@ -548,7 +549,9 @@ bool PeerShare::prepare_group(const Layer& L, const std::vector<Expert>& experts
     if (m.prepared == 0) {
         m.prepared_at = m.group;
         m.prepared_blobs.clear();
+        m.prepared_sizes.clear();
     }
+    m.prepared_sizes.push_back(experts.size());
     std::vector<std::pair<const uint8_t*, bool>> blobs;
     for (const Expert& e : experts) {
         blobs.emplace_back(e.blob, e.on_peer);
@@ -568,6 +571,19 @@ int PeerShare::preparing() const {
         n += g >= m.staged.load(std::memory_order_acquire) ||
              cudaEventQuery(m.ev_staged[(size_t) (g % (uint64_t) m.d.stage_bufs)]) == cudaErrorNotReady;
     return n;
+}
+
+double PeerShare::staged_us() const {
+    const Impl& m = *m_;
+    double least = 0.0;
+    for (int g = 1; g < m.prepared && m.prepared_at + (uint64_t) g < m.staged.load(std::memory_order_acquire); ++g) {
+        const auto at = [&](int i) { return m.ev_staged[(size_t) ((m.prepared_at + (uint64_t) i) % (uint64_t) m.d.stage_bufs)]; };
+        float ms = 0.0f;
+        if (cudaEventQuery(at(g)) != cudaSuccess || cudaEventElapsedTime(&ms, at(g - 1), at(g)) != cudaSuccess) break;
+        const double us = 1e3 * ms / (double) std::max<size_t>(m.prepared_sizes[(size_t) g], 1);
+        if (us > 0.0 && (least == 0.0 || us < least)) least = us;
+    }
+    return least;
 }
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,

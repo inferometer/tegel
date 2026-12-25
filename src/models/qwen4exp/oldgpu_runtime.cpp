@@ -431,6 +431,9 @@ private:
     std::unique_ptr<prefill::PeerShare> help_;       // of this card's layers' experts, there
     bool helped_ = false;                            // the chunk under way is
     std::vector<int32_t> help_ahead_;                // experts sent there before the routes are known
+    bool help_pays_ = true;                          // it took some in the chunk's last layer that had any to give: only then are more sent ahead
+    double help_rate_ = 0.0;                         // bytes a us its link carries beside the chunk's other work
+    bool no_help_told_ = false;
     double link_rate_ = 0.0;                         // bytes a us, measured at the start
     void open_help(OldGpuQwen4Runtime& other);
     void settle_help(OldGpuQwen4Runtime& other);
@@ -2678,7 +2681,13 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         return false;
     }
     std::string no_help;
-    helped_ = helped_ && help_->lend(helper_->d_R_, helper_->chunk_bytes_, no_help);
+    if (helped_ && !help_->lend(helper_->d_R_, helper_->chunk_bytes_, no_help)) {
+        helped_ = false;
+        if (!std::exchange(no_help_told_, true))
+            basalt::log::warn("basalt generate", "CUDA%d reads a short prompt without CUDA%d: %s", dev_index_, helper_->dev_index_, no_help.c_str());
+    }
+    help_pays_ = true;
+    help_rate_ = helped_ ? helper_->link_rate_ : 0.0;
     bool ok = true;
     for (int64_t l = lo_; ok && l < hi_; ++l) {
         const int li = static_cast<int>(l);
@@ -2784,7 +2793,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
     n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
     n.long_ = long_;
-    if (!long_ || helped_) {   // the CPU experts serve one card at a time, and a chunk that is helped has both
+    if (!long_ || n.helped_) {   // the CPU experts serve one card at a time, and a chunk that is helped has both
         if (n.take_over(rows, pos0, prompt)) return true;
         err_ = n.err_;
         return false;
@@ -3553,7 +3562,7 @@ bool OldGpuQwen4Runtime::read_ahead(int64_t li, int rows) {
         if (!on_card(li, e)) wanted_.push_back(e);
     if (tier_.valid() && one_sum(rows))   // else the experts run in ascending order
         std::stable_sort(wanted_.begin(), wanted_.end(), [&](int32_t a, int32_t b) { return heat_.heat(li, a) > heat_.heat(li, b); });
-    const size_t room = static_cast<size_t>(layer_parts_ * kStreamBlobs) + (helps(li) ? static_cast<size_t>(help_->stage_capacity()) : 0);
+    const size_t room = static_cast<size_t>(layer_parts_ * kStreamBlobs) + (helps(li) && help_pays_ ? static_cast<size_t>(help_->stage_capacity()) : 0);
     wanted_.resize(std::min(wanted_.size(), room));
     if (!wanted_.empty()) ahead_layer_ = li;
     return read_on();
@@ -3575,7 +3584,7 @@ bool OldGpuQwen4Runtime::read_on() {
             ahead_.push_back(std::move(part));
             sent = true;
         }
-        if (more_ahead() && helps(ahead_layer_) && static_cast<int>(help_ahead_.size()) < help_->stage_capacity() && help_->preparing() < kAheadParts) {
+        if (more_ahead() && helps(ahead_layer_) && help_pays_ && static_cast<int>(help_ahead_.size()) < help_->stage_capacity() && help_->preparing() < kAheadParts) {
             std::vector<prefill::PeerShare::Expert> group;
             for (const int32_t e : next(kHelpPart)) {
                 group.push_back({.blob = expert_blob(ahead_layer_, e)});
@@ -3597,7 +3606,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(gm_.n_expert));
     for (int32_t i = 0; i < rows * top_k; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
     CardItems c;
-    const bool help = stream_misses && helps(li);
+    const bool help = helps(li) && (stream_misses || !help_ahead_.empty());   // what was sent ahead is taken back even when every expert is resident
     if (help) choose_help(li, by_expert, c);
     if (!plan_calls(li, by_expert, rows, stream_misses, c)) return false;
     n_items = c.n_items + c.help_items;
@@ -3643,7 +3652,8 @@ void OldGpuQwen4Runtime::open_help(OldGpuQwen4Runtime& other) {
 void OldGpuQwen4Runtime::settle_help(OldGpuQwen4Runtime& other) {
     bool formats = false;
     for (int64_t l = 0; l < gm_.n_layers; ++l) formats = formats || help_covers(l);
-    const char* why = works_in_turns(half_cores_, formats && prompt_products_ && other.prompt_products_, experts_ram_.data() != nullptr && other.experts_ram_.data() != nullptr);
+    const char* why = works_in_turns(half_cores_, formats && prompt_products_ && other.prompt_products_, experts_ram_.data() != nullptr && other.experts_ram_.data() != nullptr,
+                                     link_rate_ > 0.0 && other.link_rate_ > 0.0);
     if (why == nullptr && (help_ == nullptr || other.help_ == nullptr)) why = "the memory they share was refused";
     if (why != nullptr) {
         help_.reset();
@@ -3704,8 +3714,9 @@ void OldGpuQwen4Runtime::choose_help(int64_t li, const std::vector<std::vector<i
     for (const int32_t e : rest) rest_rows.push_back(rows_of(e));
     const int on_way = help_->preparing();
     const double bytes = static_cast<double>(expert_layers_[static_cast<size_t>(li)].blob_bytes), row = static_cast<double>(gm_.n_embd) * sizeof(float);
+    if (const double us = help_->staged_us(); us > 0.0) help_rate_ = std::min(helper_->link_rate_, bytes / us);
     const HelpLink here{under_way * kStreamBlobs * bytes / link_rate_, bytes / link_rate_};
-    const HelpLink there{on_way * kHelpPart * bytes / helper_->link_rate_, bytes / helper_->link_rate_};
+    const HelpLink there{on_way * kHelpPart * bytes / help_rate_, bytes / help_rate_};
     const Help h = share_experts(here, there, ahead, on_way, kHelpPart, rest_rows, row / link_rate_ + row / helper_->link_rate_, kHelpFixedUs, kHelpGainUs);
     c.help_kept = std::min(c.help.size(), static_cast<size_t>(h.parts) * kHelpPart);
     c.there.assign(by_expert.size(), 0);
@@ -3714,6 +3725,7 @@ void OldGpuQwen4Runtime::choose_help(int64_t li, const std::vector<std::vector<i
     for (size_t k = h.from; k < rest.size(); ++k) c.there[static_cast<size_t>(rest[k])] = 1;
     for (size_t e = 0; e < by_expert.size(); ++e)
         if (c.there[e] != 0) c.help_items += static_cast<int>(by_expert[e].size());
+    if (c.help_sent > 0 || !rest.empty()) help_pays_ = c.help_items > 0;
 }
 
 /// Starts the helper on its experts; its items take the places behind the card's own and join its one sum.

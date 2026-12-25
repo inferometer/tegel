@@ -120,6 +120,8 @@ public:
     bool prepare_group(const Layer& L, const std::vector<Expert>& experts);
     /// How many of the prepared groups are still on their way.
     int preparing() const;
+    /// Microseconds an expert took on its way into the prepared groups, the shortest by group; 0 before two of them have arrived.
+    double staged_us() const;
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream` (or on `input_ready_event` when
     /// provided, allowing overlap with subsequent work on `main_stream` that does not modify x, w_main, or dst); the
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row), or in

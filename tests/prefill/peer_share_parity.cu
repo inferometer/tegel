@@ -19,6 +19,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -423,8 +424,15 @@ int main() {
                 }
                 if (!share.lend(lent, bytes, err)) throw std::runtime_error(err);
                 if (share.stage_capacity() != 4 * bufs) ++fail;
+                // a layer that needs none of what was sent ahead for it, then one that does
+                std::vector<basalt::prefill::PeerShare::Expert> unused(some.begin(), some.begin() + 8);
+                for (auto& e : unused) e.n = 0;
+                for (int k = 0; k < 2; ++k) share.prepare_group(L, {unused.begin() + 4 * k, unused.begin() + 4 * k + 4});
+                if (!share.run(L, x, T, unused, out, s, err)) throw std::runtime_error(err);
                 int groups = 0;
                 for (; share.prepare_group(L, {some.begin() + 4 * groups, some.begin() + 4 * groups + 4}); ++groups) {}
+                while (share.preparing() > 0) std::this_thread::yield();
+                if (const double us = share.staged_us(); us <= 0.0 || us > 1e5) ++fail;
                 if (groups != bufs || share.preparing() > groups) ++fail;
                 cudaMemsetAsync(out, 0, (size_t) T * K * N * 4, s);
                 if (!share.run(L, x, T, some, out, s, err)) throw std::runtime_error(err);

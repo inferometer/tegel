@@ -49,12 +49,13 @@ int main() {
     using basalt::core::CardChip;
     const CardChip rtx3070{86, 46, "NVIDIA GeForce RTX 3070"}, rtx2070s{75, 40, "NVIDIA GeForce RTX 2070 SUPER"}, gtx1660{75, 22, "NVIDIA GeForce GTX 1660"},
         gtx1080{61, 20, "NVIDIA GeForce GTX 1080"}, v100{70, 80, "Tesla V100"};
-    const auto turns = [](CardChip a, CardChip b, bool formats = true, bool pinned = true) { return works_in_turns(basalt::core::all_have_tensor_cores(std::array{a, b}), formats, pinned); };
+    const auto turns = [](CardChip a, CardChip b, bool formats = true, bool pinned = true, bool links = true) { return works_in_turns(basalt::core::all_have_tensor_cores(std::array{a, b}), formats, pinned, links); };
     check(turns(rtx3070, rtx2070s) == nullptr && turns(rtx2070s, rtx3070) == nullptr, "an RTX 30 and an RTX 20 help each other");
     for (const CardChip& c : {gtx1660, gtx1080, v100})
         for (const char* why : {turns(rtx3070, c), turns(c, rtx3070), turns(rtx2070s, c)})
             check(why != nullptr && std::string_view(why).find("tensor cores") != std::string_view::npos, "a GTX 1660, a GTX 1080 and a V100 beside an RTX card are refused with the reason");
     check(turns(rtx3070, rtx2070s, false) != nullptr && turns(rtx3070, rtx2070s, true, false) != nullptr, "other formats and experts in the file are refused");
+    check(turns(rtx3070, rtx2070s, true, true, false) != nullptr, "a link without a measured speed is refused");
     std::printf(failed ? "oldgpu_help_rule_test: %d FAILED\n" : "oldgpu_help_rule_test: ok\n", failed);
     return failed != 0;
 }
