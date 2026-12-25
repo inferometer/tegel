@@ -13,7 +13,7 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types under "Experts" in [their own table](#qwen4-and-qwen38-flash-next) | those under "Dense matrices" there: fewer | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
-| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0, and NVFP4 with MXFP8 of the public pack; the others of the shared tier have not been run | Q8_0; output head also BF16 | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ2 to IQ4; the converter stores IQ1 as Q8_0 and refuses Q2_0 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
@@ -67,7 +67,10 @@ Packs for newer cards hold some matrices in forms of their own. They become bloc
 | int8 rows with an FP32 scale each (`dense_i8` and `head_i8` of Qwen4) | Q8_0 | the scale is rounded to FP16 |
 | FP8 rows with a BF16 scale each (`hc_fp8` of Qwen4) | BF16 | each weight is rounded to BF16 |
 
-The kernels and the conversions are tested. The NVFP4 pack of Qwen3.8-27B has been tried with a short text; no other such pack has been run yet.
+The kernels and the conversions are tested. The public NVFP4 packs of Qwen3.8-27B and Qwen4 have
+been tried with short texts; no other pack with these forms has been run yet. What the roundings change was measured with Qwen4, over 250 positions
+of a 1,000-token text, against a run with each int8 and FP8 row's exact values: mean KL 0.009, median 0.002, at most 0.40, and the same
+likeliest token at 243. UD-IQ4_XS, another quantization of the model, is 0.13 away from that run.
 
 Generation speed in GB/s of packed weights for 1 / 2 / 4 rows, as `oldgpu_types_bench` prints it: the fastest of a few passes
 over 256 MB of matrices of 4096 x 4096 with random weights. The weights count once: two rows at 100 GB/s take as long as one
@@ -133,7 +136,7 @@ decoder.
 | MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
-| NVFP4 | fast | fast | refused | not run |
+| NVFP4 | fast | fast | refused | yes, short texts |
 | MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | not run |
 
 - "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
@@ -142,7 +145,8 @@ decoder.
 - Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started.
   Flash-Next GSQ-RCO-Q2_0 is such a file, with Q3_K and a little Q4_0 and Q5_0.
 - The public NVFP4 pack for newer cards holds its dense matrices as int8 and FP8 rows, which become Q8_0 and BF16: see the forms
-  above.
+  above. Its own draft layer does not
+  load here; a separate draft file (`--mtp`) does.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
   n-gram table of Qwen4's UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10 and GTX 16,
