@@ -102,7 +102,15 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
     }
     uint8_t* d = nullptr;
     if (counting_) return (void) take(d, load + tail, name.c_str(), err), s_.file + t->offset;
-    if (!take(d, load + tail, name.c_str(), err) || !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err) ||
+    if (!take(d, load + tail, name.c_str(), err)) return nullptr;
+    const bool scanned = type == kMxfp8 || type == kBf16;   // find_top reads it in host memory
+    if (!scanned) {
+        core::LoadItem item;
+        item.file = plan_.file(s_.pack->experts_range.path);
+        item.off = t->offset, item.bytes = load, item.dev = d, item.device = s_.device;
+        plan_.add(item);
+    }
+    if ((scanned && !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err)) ||
         (tail > 0 && !good(cudaMemset(d + load, 0, tail), name.c_str(), err)))
         return nullptr;
     return d;
@@ -303,7 +311,8 @@ bool Stage::open(const Setup& s, std::string& err) {
         return false;
     for (cudaEvent_t* e : {&routed_ev_, &normed_ev_, &piece_[0].ready, &piece_[0].scanned, &piece_[1].ready, &piece_[1].scanned})
         if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
-    if (!load(err) || !buffers(err)) return false;
+    if (!load(err) || !core::Loader().run(plan_, err) || !buffers(err)) return false;
+    plan_ = {};
     for (Block& b : blocks_) {
         for (Joined* j : {&b.gdp_in, &b.qkv})
             for (Matrix& m : j->parts) dense_.load(m);

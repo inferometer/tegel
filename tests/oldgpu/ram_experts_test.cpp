@@ -4,6 +4,7 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@ namespace {
 bool memory = true;               // what the system gives
 uint64_t lockable = ~uint64_t{0}; // what the driver locks at most
 uint64_t bytes_read = 0, given_back = 0;
+bool wsl = false;                 // where the driver is asked before anything is read
 int failed = 0;
 void check(bool ok, const char* what) {
     if (ok) return;
@@ -56,6 +58,7 @@ bool Loader::run(const LoadPlan& plan, std::string&) {
 }
 }  // namespace basalt::core
 bool basalt::platform::drop_mapped_view(const void*, uint64_t, uint64_t, uint64_t bytes) { return given_back += bytes, true; }
+std::string basalt::platform::host_os_name() { return wsl ? "WSL2" : "Linux"; }
 
 int main() {
     using basalt::oldgpu::RamExperts;
@@ -89,25 +92,28 @@ int main() {
         return true;
     };
     const auto nobody = [&](RamExperts& r) {
-        return r.bytes() == 0 && r.started() == 0 && bytes_read == 0 && !r.refused().empty() && change(r) && r.empty() == 0 && r.enter(0, 1) == nullptr &&
+        return r.bytes() == 0 && r.started() == 0 && bytes_read == (memory && !wsl ? all : 0) && !r.refused().empty() && change(r) && r.empty() == 0 && r.enter(0, 1) == nullptr &&
                r.hand_over({0, 1}, {0, 2}) == nullptr;
     };
 
-    const auto full = open(true, ~uint64_t{0}, false);
-    check(full->bytes() == all + spares && full->refused().empty() && bytes_read == all && given_back == 0 && right(*full, 0, 0) && right(*full, 1, 3), "room for all holds all, each its own bytes");
-    check(change(*full) && full->empty() == 10 && full->enter(1, 1) != nullptr, "their places go on to others");
+    for (const bool asks : {false, true}) {
+        wsl = asks;
+        const auto full = open(true, ~uint64_t{0}, false);
+        check(full->bytes() == all + spares && full->refused().empty() && bytes_read == all && given_back == 0 && right(*full, 0, 0) && right(*full, 1, 3), "room for all holds all, each its own bytes");
+        check(change(*full) && full->empty() == 10 && full->enter(1, 1) != nullptr, "their places go on to others");
 
-    for (const bool whole : {false, true}) {
-        check(nobody(*open(false, ~uint64_t{0}, whole)), "memory refused: nobody is held, and experts change sides without a place");
-        check(nobody(*open(true, 0, whole)), "nothing locked: the same");
-        check(nobody(*open(true, spares + kSmall, whole)), "less than one expert and the spares: the same");
+        for (const bool whole : {false, true}) {
+            check(nobody(*open(false, ~uint64_t{0}, whole)), "memory refused: nobody is held, and experts change sides without a place");
+            check(nobody(*open(true, 0, whole)), "nothing locked: the same");
+            check(nobody(*open(true, spares + kSmall, whole)), "less than one expert and the spares: the same");
+        }
+        const auto part = open(true, spares + kLarge + kSmall + 100, false);
+        check(part->started() == 2 && right(*part, 1, 2) && right(*part, 0, 1) && part->find(1, 0) == nullptr && !part->refused().empty(), "a part locked holds the first of the order");
+        check(bytes_read == (wsl ? 0 : all) + kLarge + kSmall && part->bytes() == spares + kLarge + kSmall, "and reads no others, but for the first try beside the driver");
+        check(given_back == basalt::core::ram_padded(all + spares) - lockable, "what the driver refused goes back to the system");
+        check(change(*part) && part->empty() == 4, "whose places change hands");
+        check(nobody(*open(true, spares + kLarge + kSmall + 100, true)), "all or nobody: a part is nobody");
     }
-    const auto part = open(true, spares + kLarge + kSmall + 100, false);
-    check(part->started() == 2 && right(*part, 1, 2) && right(*part, 0, 1) && part->find(1, 0) == nullptr && !part->refused().empty(), "a part locked holds the first of the order");
-    check(bytes_read == kLarge + kSmall && part->bytes() == spares + kLarge + kSmall, "and reads no others");
-    check(given_back == basalt::core::ram_padded(all + spares) - lockable, "what the driver refused goes back to the system");
-    check(change(*part) && part->empty() == 4, "whose places change hands");
-    check(nobody(*open(true, spares + kLarge + kSmall + 100, true)), "all or nobody: a part is nobody");
 
     RamExperts never;
     check(change(never) && never.enter(0, 0) == nullptr && never.hand_over({0, 0}, {0, 1}) == nullptr, "nobody has a place before open()");

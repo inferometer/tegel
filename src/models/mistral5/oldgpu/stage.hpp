@@ -14,6 +14,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/loader.hpp"
 
 #include <cuda_runtime.h>
 
@@ -156,6 +157,7 @@ private:
     cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
     cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
+    core::LoadPlan plan_;                ///< load()'s tensors on their way to the card, until open() runs it
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
     int idx_kw_cols_ = 0;                ///< floats a row of idx_kw, or of idx_k and idx_w, has

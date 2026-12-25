@@ -3,6 +3,9 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
+
+#include <thread>
 
 namespace basalt::oldgpu {
 
@@ -15,13 +18,25 @@ bool RamExperts::open(const Setup& s, std::string& err) {
         places_ = {};
         return true;
     }
+    bool placed = false;
     if (!ram_.allocation_pinned()) {
         constexpr uint64_t kSlice = uint64_t{1} << 30;
         std::vector<uint64_t> cuts;
         for (uint64_t at = 0; at < want; at += kSlice) cuts.push_back(at);
         cuts.push_back(core::ram_padded(want));
-        pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false);
-        if (pin_.registered_bytes < want) want = s.whole ? 0 : places_.open(s.bytes, s.n_expert, s.order, pin_.registered_bytes, s.spares);
+        {
+            // the driver locks on one thread, for about as long as the drive reads the same bytes: both at once, except where it
+            // is likely to refuse a part
+            std::jthread reader;
+            const bool beside = !platform::kBoundHostRegistration && platform::host_os_name() != "WSL2";
+            if (beside) reader = std::jthread([&] { placed = read(s, err); });
+            pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false);
+            if (beside && (reader.join(), !placed)) return false;
+        }
+        if (pin_.registered_bytes < want) {
+            placed = false;
+            want = s.whole ? 0 : places_.open(s.bytes, s.n_expert, s.order, pin_.registered_bytes, s.spares);
+        }
         if (want == 0) {
             const std::string why = pin_.refused;
             close();
@@ -32,6 +47,10 @@ bool RamExperts::open(const Setup& s, std::string& err) {
         if (const uint64_t rest = cuts.back() - pin_.registered_bytes; rest > 0) platform::drop_mapped_view(ram_.data() + pin_.registered_bytes, rest, 0, rest);
     }
     bytes_ = want;
+    return placed || read(s, err);
+}
+
+bool RamExperts::read(const Setup& s, std::string& err) const {
     core::LoadPlan plan;
     const int file = plan.file(s.file.path);
     for (const auto& [layer, expert] : places_.started()) {

@@ -142,8 +142,8 @@ public:
     RamExperts(const RamExperts&) = delete;
     RamExperts& operator=(const RamExperts&) = delete;
 
-    /// Page-locks the places before it reads a byte: a driver that refuses all or a part of them costs no read, and the
-    /// experts that do not fit what it gave stay in the file. False with `err` when a read fails.
+    /// Reads the experts into their places while the driver page-locks them. One that refuses a part costs a second reading,
+    /// of the experts that fit what it gave; the others stay in the file. False with `err` when a read fails.
     bool open(const Setup& s, std::string& err);
     void close();
     uint64_t bytes() const { return bytes_; }
@@ -163,6 +163,7 @@ public:
     uint64_t room_of(int64_t layer, int64_t expert) const { return places_.room_of(layer, expert); }
 
 private:
+    bool read(const Setup& s, std::string& err) const;
     uint8_t* in_ram(uint64_t at) const { return at == RamPlaces::kNowhere ? nullptr : ram_.data() + at; }
 
     RamPlaces places_;
