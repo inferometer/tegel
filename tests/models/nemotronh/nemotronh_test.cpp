@@ -490,18 +490,13 @@ int main() {
                 const auto tf = ad->tool_form();
                 check(tf.call_open == "<tool_call>\n" && tf.fn_open == "<function=" && tf.param_open == "<parameter=",
                       "Qwen-family <tool_call><function=...> tool form");
-                // finish_flags: kv validation and routing flags with top-k read from the pack
+                // finish_flags: kv validation
                 auto o = ad->make_options();
                 o->model = pack_path;
                 o->kv = "int8";
                 check(ad->finish_flags(*o).value_or(0) == 2, "an unsupported --kv is refused");
-                auto o2 = ad->make_options();
-                o2->model = pack_path;
-                o2->kv = "fp16";
-                o2->route.tail_skip = 1;
-                check(!ad->finish_flags(*o2) && o2->lossy.size() == 1 &&
-                          o2->lossy[0].effect == "--route-tail-skip 1 drops low-ranked missed experts",
-                      "routing flags take the pack's top-k=2");
+                o->kv = "fp16";
+                check(!ad->finish_flags(*o), "--kv fp16 is taken");
                 // adapter validate/describe via a pack virtual view (GgufFile over meta.gguf_kv needs full metadata;
                 // here validate_meta is exercised by the metadata tests above and pack parser).
             }
@@ -525,9 +520,6 @@ int main() {
             model::LoadRequest slots = req;
             slots.sessions = 2;
             check(m.plan(slots, reads, sessions).status == model::Status::Refused, "two slots are refused (one slot)");
-            model::LoadRequest skip = req;
-            skip.route.tail_skip = 1;
-            check(m.plan(skip, reads, sessions).status == model::Status::Refused, "lossy routing is refused");
             check(m.plan(req, reads, sessions).status == model::Status::NotImplemented, "sizes the kernels do not have are refused");
         }
 #endif

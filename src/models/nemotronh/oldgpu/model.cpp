@@ -33,7 +33,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.sessions > 1) return {model::Status::Refused, "nemotronh: one slot only on this card"};
     if (req.vision) return fail("--vision: a text model");
     if (req.draft) return fail("the pack has no drafter");
-    if (req.route.tail_skip != 0 || req.route.prior != 0.0f) return {model::Status::Refused, "nemotronh: this card's runtime has no lossy routing"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     if (const std::string why = Stage::refusal(g); !why.empty()) return {model::Status::NotImplemented, "nemotronh: " + why};

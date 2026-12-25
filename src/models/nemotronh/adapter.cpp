@@ -13,7 +13,7 @@
 #include "models/nemotronh/adapter.hpp"
 
 #include "basalt/model/kv_formats.hpp"
-#include "basalt/model/route_flags.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/nemotronh/meta.hpp"
@@ -27,8 +27,6 @@
 
 namespace basalt::models::nemotronh {
 namespace {
-
-constexpr float kRoutePriorBare = 0.5f;
 
 #if !defined(BASALT_TEGEL_OLDGPU)
 /// The model's one runtime is the one of the old-GPU profiles.
@@ -83,20 +81,7 @@ public:
 
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
 
-    // --kv fp16 only; the routing flags are accepted for ExpertTier once it is wired, like the other MoE models.
-    std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt nemotronh")) return code;
-        int top_k = 0;
-        if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
-            core::ModelFile file;
-            std::string err;
-            const core::Json* geo = !o.model.empty() && file.open(o.model, err) && file.load_meta(err)
-                                        ? file.meta().get("geometry") : nullptr;
-            const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
-            top_k = used && used->is_number() ? (int) used->num() : 0;
-        }
-        return model::finish_route_flags(o, top_k, kRoutePriorBare, "basalt nemotronh");
-    }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override { return model::check_kv(kv_formats(), o.kv, "basalt nemotronh"); }
 };
 
 }  // namespace
