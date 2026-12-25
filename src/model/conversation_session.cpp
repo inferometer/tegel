@@ -97,9 +97,11 @@ public:
         return host_sampler_refusal(p);
     }
 
+    bool slot_logit_bias() const override { return true; }   // bias_ is this session's own
     Result set_logit_bias(const float* bias) override {
         if (bias == nullptr) bias_.clear();
         else bias_.assign(bias, bias + c_.vocab());
+        only_lowers_ = lowered_by(bias_.data(), static_cast<int>(bias_.size()), lowered_);
         return {};
     }
 
@@ -301,6 +303,7 @@ private:
     Result draw(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
         HostDraw d;
         d.bias = bias;
+        if (bias == bias_.data() && only_lowers_) d.lowered = &lowered_;
         d.allow_mask = allow_mask;
         d.history = history_.empty() ? nullptr : history_.data() + row * history_len_;
         d.history_len = history_len_;
@@ -319,6 +322,8 @@ private:
     std::string kv_;
     int64_t aside_at_ = -1;                  // the position of the state the conversation set aside, not yet taken
     std::vector<float> bias_;
+    std::vector<int32_t> lowered_;           // the ids bias_ lowers,
+    bool only_lowers_ = false;               // if it raises none
     std::vector<std::vector<float>> rows_;   // the last window's logits, each empty until asked for
     int64_t window_from_ = 0;                // where the last window starts
     std::vector<int32_t> history_;           // of every row of the window
@@ -335,7 +340,7 @@ bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const
     const int n = short_list_len(p, d, static_cast<int>(c.vocab()));
     if (n == 0) return true;
     ShortList list;
-    const bool best = p.greedy && (d.history == nullptr || p.penalty_last_n <= 0);
+    const bool best = p.greedy && d.bias == nullptr && (d.history == nullptr || p.penalty_last_n <= 0);
     if ((best && !c.likeliest(row, token)) || (token < 0 && !c.shortlist(row, n, needs_sums(p) ? p.temperature : 0.0f, list))) {
         err = c.error();
         return false;

@@ -825,24 +825,37 @@ class OutputParser(CodeTracker):
                 self._reset_scan()
                 self.state, self.lead = "content", True
 
+    def _unclosed_call(self) -> ToolCall | None:
+        """The open call where only its closing tag is missing. The streamed reading decides, so that a reply gives the same
+        calls whether it streams or not."""
+        scan = self
+        if not self.stream_tools:
+            scan = type(self)(False, stream_tools=True)
+            scan.schemas, scan.state, scan.buf, scan.capped = self.schemas, "call", self.buf, self.capped
+            scan._scan(final=True)
+        if scan.ss != "done":
+            return None
+        try:
+            call = parse_tool_call(self.buf[:scan.sp], self.schemas.get(scan.scall.name), self.call_close, self.call_open)
+        except ValueError:
+            return None
+        call.id = scan.scall.id
+        return call
+
     def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
         unfinished with no "tool_call").  `capped`: the token cap (or a cancel) ended the output, so a call without its
         close tag is cut: it is no text, and never a finished call."""
         self.capped = capped
         out = self.feed("", final=True)
+        call = self._unclosed_call() if self.state == "call" else None
+        if call is not None:
+            out.append(Event("tool_call", call=call))
         if self.state == "call" and self.stream_tools and self.scall is not None:
-            if self.ss == "done":               # only </tool_call> is missing
-                try:
-                    call = parse_tool_call(self.buf[:self.sp], self.schemas.get(self.scall.name), self.call_close, self.call_open)
-                    call.id = self.scall.id
-                    out.append(Event("tool_call", call=call))
-                except ValueError:
-                    pass                        # it stays unfinished
-            self.buf = ""
+            self.buf = ""                       # without its "tool_call" it stays unfinished
             self._reset_scan()
             return out
-        if self.state == "call" and capped:
+        if call is not None or self.state == "call" and capped:
             self.buf, self.state = "", "content"
             self._reset_scan()
             return out

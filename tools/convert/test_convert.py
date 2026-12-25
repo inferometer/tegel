@@ -816,6 +816,13 @@ class Qwen4ExpDefaultNameTest(unittest.TestCase):
         self.assertEqual(self.name("model.gguf"), "Qwen3.8-Flash-Next")
         self.assertEqual(self.name("model.gguf", sections_from=True), "Qwen3.8-Flash-Next")
 
+    def test_the_width_tells_qwen4_from_flash_next(self):
+        kv = {"qwen4exp.embedding_length": 2048}
+        for gguf, want in (("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "Qwen4-35B-A3B UD-IQ4_XS"),
+                           ("Qwen4-35B-A3B-Q8_0.gguf", "Qwen4-35B-A3B Q8_0"), ("model.gguf", "Qwen4-35B-A3B")):
+            self.assertEqual(self.arch.default_name(gguf, kv), want)
+        self.assertEqual(self.arch.default_name("Qwen3.8-Flash-Next-Q8_0.gguf", {"qwen4exp.embedding_length": 2560}), "Qwen3.8-Flash-Next Q8_0")
+
     def test_only_the_file_name_is_used(self):
         gguf = "/models/unsloth/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
         self.assertEqual(self.name(gguf), "Qwen3.8-Flash-Next UD-Q4_K_XL")
