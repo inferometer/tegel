@@ -170,7 +170,7 @@ next-n block, and `--mtp MTP.basalt` loads it. Windows hold up to 4 tokens, the 
 list, and the output is that of plain decode. A server can also draft without the pack: where the reply repeats text of the
 conversation (an edited file, a quoted function), the tokens that followed the earlier occurrence fill the window, at no cost
 in VRAM. This lookup is on by default on one card, where the runs below measured it. On two cards no run has measured it, so
-it starts there only with `--suffix-draft 3` (or `--spec 4`). `--suffix-draft 0` or `--spec 1` gives plain decode. The engine
+it starts there only with `--suffix-draft 3` (or `--spec 4`), as it does for Flash-Next. `--suffix-draft 0` or `--spec 1` gives plain decode. The engine
 times its windows and stops taking those that cost more than their tokens are worth. Under `--reproducible`, which cannot
 time a window, a server without the draft layer keeps plain decode.
 
