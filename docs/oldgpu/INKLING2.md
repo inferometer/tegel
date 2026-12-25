@@ -37,6 +37,7 @@ The model has run on these cards:
 | One RTX 3060 | 8,200 |
 | Two RTX 3060, the second for experts | 8,200 |
 | One GTX 1080 | 3,319 |
+| One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
 
 Two different cards together have not been run.
@@ -61,6 +62,9 @@ Two different cards together have not been run.
 Two runs each with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`, at commit 6ee00e193; all gave the same
 tokens. The cards had PCIe 3.0 x16. The RTX 3060 allows 170 W and ran at the limit it had. The CPUs were server ones, a Xeon E5-2686 v4
 and two E5-2673 v4 (20 threads used). The prompt is source code that breaks off, and the output goes on with it.
+
+A GTX 1080 Ti (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container) held 1,493 of the 3,072 experts with `--max-context 8192`.
+It read prompts of 1,984 tokens at 351 and 374 tok/s and wrote 128 tokens at 28.5 and 28.0 tok/s, at commit d7e754749 through the server.
 
 ## Checked against llama.cpp
 

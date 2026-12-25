@@ -38,7 +38,8 @@ CUDA 12.x + glibc C23 math header conflict.
 
 ## Configure commands
 
-From the checkout. Legacy (CUDA 12.9, g++-13):
+From the checkout, with the path of your own toolkit: NVIDIA's packages put them into `/usr/local/cuda-12.9` and `/usr/local/cuda-13.0`.
+These commands need CMake 3.24, so Ubuntu 24.04's own will do; the README's presets need 3.30. Legacy (CUDA 12.9, g++-13):
 
 ```sh
 cmake -S . -B build-legacy -G Ninja \
@@ -330,10 +331,9 @@ uv sync --group test && .venv/bin/python -m pytest -q
 ### Compromises / known gaps (old-GPU profile)
 
 - Upstream CUDA targets are compiled for the sm_80/86 subset of the profile (`core` carries sm_60..
-  86 for the runtime core; per-family backend libs carry their own archs). On sm_60/61/70/72/75 an
-  old-GPU model path that calls an upstream kernel direct will get a CUDA "no kernel image"
-  error unless routed through a backend/T5/T6/T7 path; no such kernel is silently stubbed without
-  an explicit refusal in the callers listed above.
+  86 for the runtime core; per-family backend libs carry their own archs). A model without an old-GPU
+  runtime of its own (`ModelAdapter::before_sm80`) is refused at the start when one of the cards is older
+  than sm_80, with the models that run on it.
 - The upstream prompt and decode kernels for Blackwell stay stubbed: prompt GEMMs, `window_gemm`,
   GDN/QSA/hyper-connection kernels and TMA attention paths refuse at runtime with a clear message. The
   models of the README's table do not use them on old cards: they run on the old-GPU runtimes.

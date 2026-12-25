@@ -43,7 +43,7 @@ tokenizer is pixtral/tekken (single digit, no contractions, `ignore_merges`).
 ## Running it
 
 The runtime is in the builds with `TEGEL_PROFILE=modern` (RTX 20 and 30) and `legacy` (GTX 10). It has one slot, `--kv fp16`, and
-takes text only. The model has run on an RTX 3070, an RTX 2070 SUPER, on both together, and on one and two RTX 3060 12 GB.
+takes text only. The model has run on a GTX 1080 Ti, an RTX 3070, an RTX 2070 SUPER, on the last two together, and on one and two RTX 3060 12 GB.
 
 - **Two cards**, `--gpu 0,1 --gpu-mode split`: the second card holds the later layers, and a prompt's chunks run on both at once. On two
   RTX 3060 all routed experts fit in VRAM, with 28 and 24 layers. The logits after 64 and after 2,048 tokens are bit for bit those of
@@ -60,7 +60,9 @@ cold, 256 tokens written):
 | 16,080 tokens, 32,768 | 1 | 1,445 of 2,944 | 7.13 and 7.12 s | 48.7 and 51.1 tok/s |
 | | 2 | all | 6.30 and 5.90 s | 84.2 and 85.3 tok/s |
 
-Written but not yet run with the model: **GTX 10**; only the kernels were tested, on a GTX 1080.
+On one **GTX 1080 Ti** 11 GB (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container; commit d7e754749) with a context of 8,192,
+1,326 of 2,944 experts lay in VRAM. It read prompts of 1,988 tokens at 918 and 1,161 tok/s, the first right after the start, and wrote 128
+tokens at 46.1 and 50.9 tok/s. A short chat and two summaries read right; its logits have not been compared with a reference.
 
 How it works:
 

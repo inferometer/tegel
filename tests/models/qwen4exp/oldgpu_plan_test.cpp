@@ -13,7 +13,6 @@
 //     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/oldgpu_plan.hpp"
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "oldgpu/fit.hpp"
 
 #include "basalt/backend/device.hpp"
@@ -748,7 +747,6 @@ void test_small_machines() {
     // a long context's K/V in RAM: counted once, there
     PlanOptions o = text_options();
     o.context = 131072;
-    o.history_moves = true;
     const auto card = [&](uint64_t free) {
         DeviceSurvey d = survey_for(*f.dev, ext, free);
         d.link_bytes = 12e9;
@@ -756,63 +754,6 @@ void test_small_machines() {
     };
     const uint64_t kv = history_bytes(pack.geo, o);
     check(kv == 131072ull * 20480, "the K/V of 128K tokens");
-    const auto host = [&](double room, uint64_t of) {
-        HistoryRam r;
-        r.kv = static_cast<double>(of), r.room = room, r.experts = static_cast<double>(pack.experts_bytes);
-        r.alone = room, r.beside = std::max(0.0, room - r.kv);
-        return r;
-    };
-    HistoryPlace p;
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(20.0 * kGiB, kv), &p) == kv && p.needs_ram, "a K/V that the card cannot hold goes to RAM");
-    const DeviceSurvey tight = card(6 * kGiB + 512 * kMiB);
-    check(history_in_ram(pack, {tight}, o, host(20.0 * kGiB, kv), &p) == kv && p.needs_ram && p.most > 2 * shape::kHistoryCells && p.most < o.context, "a card just too small for it");
-    PlanOptions most = o;
-    most.context = p.most;
-    const bool holds = plan_oldgpu(pack, {tight}, most).supported;
-    most.context += 1024;
-    check(holds && !plan_oldgpu(pack, {tight}, most).supported, "holds the context it names and no longer one");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(2.0 * kGiB, kv), &p) == 0 && p.warn, "not when RAM has no room for it");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(static_cast<double>(UINT64_MAX), kv)) == kv, "RAM that cannot be read counts as enough");
-
-    // one that fits goes to RAM where a token takes less time and RAM still has room for every expert off the card
-    DeviceSurvey good = card(8 * kGiB);
-    good.link_bytes = 15.75e9;
-    check(history_in_ram(pack, {good}, o, host(40.0 * kGiB, kv), &p) == kv && !p.needs_ram && contains(p.note, "to RAM: in RAM it saves") && !contains(p.note, "SSD"), "with RAM for all: there");
-    check(history_in_ram(pack, {good}, o, host(static_cast<double>(pack.experts_bytes), kv), &p) == kv, "the experts on the card need no room in RAM");
-    check(history_in_ram(pack, {good}, o, host(8.0 * kGiB, kv), &p) == 0 && !p.warn && contains(p.note, "more of the experts to the SSD"), "with little RAM: on the card");
-    uint64_t least = 0;   // the threshold: the experts off the card and the K/V, no more
-    for (uint64_t mib = 8 * 1024; mib <= 24 * 1024 && least == 0; mib += 64)
-        if (history_in_ram(pack, {good}, o, host(static_cast<double>(mib * kMiB), kv)) == kv) least = mib * kMiB;
-    PlanOptions there_o = o;
-    there_o.history_ram_bytes = kv;
-    const uint64_t off = plan_oldgpu(pack, {good}, there_o).expert_bytes_host;
-    check(least >= off + kv - 64 * kMiB && least <= off + kv + 128 * kMiB, "from the RAM on that holds both");
-    DeviceSurvey slow = good;
-    slow.link_bytes = 4e9;
-    check(history_in_ram(pack, {slow}, o, host(40.0 * kGiB, kv), &p) == 0 && contains(p.note, "to VRAM"), "behind a slow link: on the card");
-
-    // what the rule leaves on the card the plan accepts, a draft layer beside it or not
-    int refused = 0, on_card = 0;
-    for (const uint64_t drafter : {uint64_t{0}, uint64_t{627068249}})
-        for (const bool int8 : {false, true})
-            for (uint64_t mib = 5120; mib <= 11264; mib += 128)
-                for (int64_t context = 45056; context <= 1048576; context += context < 262144 ? 1024 : 8192) {
-                    PlanOptions c = o;
-                    c.context = context, c.drafter_bytes = drafter, c.copies_state = drafter > 0, c.kv = int8 ? "int8" : "fp16";
-                    DeviceSurvey d = card(mib * kMiB);
-                    d.link_bytes = 3e9;
-                    c.history_ram_bytes = history_in_ram(pack, {d}, c, host(static_cast<double>(UINT64_MAX), history_bytes(pack.geo, c)));
-                    if (c.history_ram_bytes > 0) continue;
-                    ++on_card;
-                    refused += plan_oldgpu(pack, {d}, c).supported ? 0 : 1;
-                }
-    check(on_card > 1000 && refused == 0, "the plan refuses none that the rule leaves on the card");
-
-    PlanOptions given = o;
-    given.kv_resident = 40960;
-    check(history_in_ram(pack, {card(7 * kGiB)}, given, host(0, kv)) == kv, "--kv-resident says so");
-    given.kv_resident = 0, given.history_moves = false;
-    check(history_in_ram(pack, {card(4 * kGiB)}, given, host(20.0 * kGiB, kv)) == 0, "a model it is untested for keeps its K/V on the card");
     const OldGpuPlan here = plan_oldgpu(pack, {card(7 * kGiB)}, o);
     o.history_ram_bytes = kv;
     const OldGpuPlan there = plan_oldgpu(pack, {card(7 * kGiB)}, o);

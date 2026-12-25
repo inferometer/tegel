@@ -142,9 +142,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!map) return fail(err_);
     map_ = std::move(*map);
 
-    const TensorRef* e = pack_.find("token_embd.weight");
-    if (e == nullptr || (e->type != basalt::oldgpu::kBf16 && basalt::oldgpu::block_type(e->type) == e->type) || e->bytes != basalt::oldgpu::form_bytes(e->type, g.n_vocab, g.n_embd))
-        return fail("this card's runtime reads a BF16 or NVFP4 token_embd.weight only");
+    if (!embedding_known(pack_, map_.data(), err_)) return fail(err_);
 
     std::vector<int> devices{0};
     if (!req.gpus.cards.empty()) devices.clear();

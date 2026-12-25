@@ -133,6 +133,10 @@ double DraftPolicy::line(int t, bool lately) const {
     return -1.0;
 }
 
+// Where every round has a match (a long copy) no round of one row is timed, the scale follows the windows alone, and a
+// row that costs more than a token is never noticed: after kStale rounds without one, a round stays plain
+bool DraftPolicy::plain_due() const { return timed_ && round_ > 0 && !recent(1); }
+
 bool DraftPolicy::retry_due() const { return timed_ && windows_at_ > 0 && round_ - windows_at_ > retry_wait_; }
 
 // two rows as the sizes measured lately price them, when the windows' own prices are old
@@ -178,6 +182,7 @@ double DraftPolicy::drafter_tokens(const float* chance, int t) const {
 DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int match) const {
     Pick p;
     p.t = t;
+    if (t == 1 && plain_due()) return p;   // no drafter window to keep: a round of one row
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;

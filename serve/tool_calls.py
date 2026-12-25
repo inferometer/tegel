@@ -141,11 +141,9 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
     # model's next call follows with nothing but space between. Other text and then an opening may be the value's: the close was then
     # a quoted whole call's, and would cut the value.
     if final:
-        value, rest = text[:max(fallback, 0)], text[max(fallback, 0):]
-        _, closer, behind = rest.partition(close)
+        value, (_, closer, behind) = text[:max(fallback, 0)], text[max(fallback, 0):].partition(close)
         quotes = openings(value, opener) > value.count(close) and openings(behind, opener) and not behind.lstrip().startswith(opener)
-        closed = closer or rest.rstrip().endswith(FUNC_END) and not openings(rest, opener)      # only its close tag is missing
-        return fallback if fallback >= 0 and closed and not cut and not quotes else -1, False
+        return fallback if fallback >= 0 and closer and not cut and not quotes else -1, False
     return (-2, True) if fallback >= 0 else (-1, False)
 
 
@@ -475,6 +473,13 @@ def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
             _union_variants(root, alt, out, depth + 1)
     if not unions and isinstance(schema.get("properties"), dict):
         out.append(schema)
+
+
+def _required(tool: dict | None) -> set[str]:
+    """The names of the parameters that a tool's schema requires."""
+    params = (tool or {}).get("parameters")
+    names = params.get("required") if isinstance(params, dict) else None
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
 
 
 def _tool_properties(tool: dict | None) -> dict:

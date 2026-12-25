@@ -6,7 +6,6 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/quant.hpp"
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "oldgpu/fit.hpp"
 #include "oldgpu/row_types.hpp"
 
@@ -297,40 +296,6 @@ int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int
 
 uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options) {
     return g.qsa_interval > 0 ? static_cast<uint64_t>(g.n_layers / g.qsa_interval * options.context) * cell_bytes(g, options.kv == "int8") : 0;
-}
-
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, const HistoryRam& ram, HistoryPlace* place) {
-    const backend_ext::Geometry& g = pack.geo;
-    const int64_t kept = std::max(options.kv_resident, shape::kHistoryCells);
-    if (kept >= options.context || cards.empty() || g.qsa_interval <= 0) return 0;
-    const uint64_t all = history_bytes(g, options);
-    if (options.kv_resident > 0) return all;   // or the start fails
-    if (options.context <= 2 * kept) return 0;
-    const int64_t shares = options.split ? static_cast<int64_t>(cards.size()) : 1, layers = g.n_layers / shares;
-    const bool int8 = options.kv == "int8";
-    const uint64_t blob = pack.largest_expert_bytes();
-    const auto kv = [&](int64_t cells) { return static_cast<double>(static_cast<uint64_t>(layers / g.qsa_interval * cells) * cell_bytes(g, int8)); };
-    // what plan_oldgpu() counts beside the K/V, so that what it would refuse does not fit here either
-    const double run = static_cast<double>(run_bytes(g, layers, options.context, int8, options.copies_state, blob, kept).total()) - kv(kept);
-    std::vector<HistoryCard> weighed;
-    for (size_t i = 0; i < static_cast<size_t>(shares); ++i) {
-        const bool last = i + 1 == static_cast<size_t>(shares);
-        HistoryCard c;
-        c.room = static_cast<double>(cards[i].free_bytes) - static_cast<double>(options.vram_reserve_bytes + (last ? options.drafter_bytes : 0)) -
-                 static_cast<double>(pack.dense_load_bytes()) / static_cast<double>(shares) - run;
-        c.kv = kv(options.context), c.kept = kv(kept), c.picked = kv(std::min<int64_t>(options.context, g.idx_top_k + g.idx_block - 1));
-        c.experts = static_cast<double>(pack.experts_bytes) / static_cast<double>(shares);
-        c.used = c.experts * static_cast<double>(g.n_expert_used) / static_cast<double>(std::max<int64_t>(g.n_expert, 1));
-        c.link = cards[i].link_bytes;
-        weighed.push_back(c);
-    }
-    HistoryPlace p = choose_history(weighed, ram, options.context, kept, options.history_moves);
-    if (const HistoryCard& c = weighed.front(); !options.split && c.kv > c.room) {
-        p.needs_ram = true;
-        p.most = longest_context(g, layers, int8, options.copies_state, blob, static_cast<uint64_t>(std::max(0.0, c.room + run)));
-    }
-    if (place != nullptr) *place = p;
-    return p.in_ram ? all : 0;
 }
 
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses

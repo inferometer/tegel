@@ -14,7 +14,7 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
-| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ2 to IQ4; the converter stores IQ1 as Q8_0 and refuses Q2_0 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
+| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ2 to IQ4; the converter stores IQ1 as Q8_0 and refuses Q2_0 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
 
@@ -62,12 +62,12 @@ Packs for newer cards hold some matrices in forms of their own. They become bloc
 
 | Form | Becomes | Exact |
 |---|---|---|
-| NVFP4_PLANES with one FP32 scale (Qwen3.8-27B, Muse Glimmer) | NVFP4; the scale multiplies the outputs | yes |
+| NVFP4_PLANES with one FP32 scale (Qwen3.8-27B) | NVFP4; the scale multiplies the outputs | yes |
 | FP8 rows with an FP32 scale each (the head of Qwen3.8-27B) | MXFP8; the scales multiply the outputs | yes |
 | int8 rows with an FP32 scale each (`dense_i8` and `head_i8` of Qwen4) | Q8_0 | the scale is rounded to FP16 |
 | FP8 rows with a BF16 scale each (`hc_fp8` of Qwen4) | BF16 | each weight is rounded to BF16 |
 
-The kernels and the conversions are tested; no such pack has been run with a model yet.
+The kernels and the conversions are tested. The NVFP4 pack of Qwen3.8-27B has been tried with a short text; no other such pack has been run yet.
 
 Generation speed in GB/s of packed weights for 1 / 2 / 4 rows, as `oldgpu_types_bench` prints it: the fastest of a few passes
 over 256 MB of matrices of 4096 x 4096 with random weights. The weights count once: two rows at 100 GB/s take as long as one

@@ -24,6 +24,7 @@ public:
 
     Result prefill_chunk(const PrefillRequest& r) override {
         const Result read = read_chunk(r);
+        c_.coming({});
         aside_at_ = -1;   // whichever way the read ended, its copy is not a checkpoint of the next one
         return read;
     }
@@ -40,12 +41,14 @@ public:
         static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
         auto keep = r.keep.begin();
         c_.reading(r.n_tokens);
+        c_.coming({r.tokens, static_cast<size_t>(r.n_tokens)});
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
             const int n = c_.next_rows(r.n_tokens - at);
             const int64_t end = r.pos + at + n;
             // one copy at a time: a position reached while the last one leaves waits for the next chunk
-            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0 && (at + n) % c_.checkpoint_rows() == 0;
+            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0 && (at + n) % c_.checkpoint_rows() == 0 &&
+                              !(c_.sets_aside() && better_next(r, keep, at + n));
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
             if (here && c_.sets_aside()) c_.aside();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
@@ -65,8 +68,21 @@ public:
             at += n;
             if (r.progress) r.progress(at);
         }
+        c_.coming({});
         if (!c_.settle()) return {Status::Error, c_.error()};
         return hand_aside() ? Result{} : Result{Status::Error, kNotTaken};
+    }
+
+    /// Whether the chunk after the one that ends at `at` should have the copy, which only every second end can: when a position is
+    /// wanted there too and the ends left are odd in number. So the last end inside the read has one, and a chat edited near its
+    /// end reads less again.
+    bool better_next(const PrefillRequest& r, std::vector<int64_t>::const_iterator keep, int at) const {
+        const int64_t end = r.pos + at, next = end + c_.next_rows(r.n_tokens - at);
+        keep = std::upper_bound(keep, r.keep.end(), end);
+        if (keep == r.keep.end() || *keep > next) return false;
+        int ends = 0;
+        for (int left = r.n_tokens - at; (left -= c_.next_rows(left)) > 0;) ++ends;
+        return ends % 2 == 1;
     }
 
     bool checkpoints_in_read() const override { return true; }
@@ -199,6 +215,7 @@ public:
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
         if (!same_shapes(layers, kv)) return other_cells();
+        if (!c_.hold(positions)) return {Status::Error, c_.error()};
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (parts_of(kv[i])[j]->size() < layers[i].parts[j].bytes) return other_cells();
@@ -238,6 +255,7 @@ public:
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
         if (!same_shapes(layers, shapes) || kv.layers() != layers.size()) return other_cells();
+        if (!c_.hold(positions)) return {Status::Error, c_.error()};
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (kv.bytes(i, static_cast<int>(j)) != layers[i].parts[j].bytes) return other_cells();

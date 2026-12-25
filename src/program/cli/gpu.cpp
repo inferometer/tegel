@@ -7,6 +7,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
 #include "../generate/session_model.hpp"
 
@@ -34,6 +35,8 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     bool known = false;
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
+    if (choice.error.empty() && adapter != nullptr && !adapter->before_sm80())
+        choice.error = bp::check_before_sm80(choice, o.model_name.empty() ? adapter->arch() : o.model_name, basalt::models::models_before_sm80(), visible);
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given

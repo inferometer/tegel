@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <string>
 
-/// X(name) for each, a QuantFormat.
-#define OLDGPU_ROW_FORMATS(X) \
+/// X(name) for each, a QuantFormat. The kernels of the second list are a module of their own.
+#define OLDGPU_PLAIN_ROW_FORMATS(X) \
     X(Q8_0) X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) \
     X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(Q2_0) \
-    X(IQ1_S) X(IQ1_M) X(NVFP4) X(MXFP4) X(MXFP8) X(F32) X(F16) X(BF16)
+    X(IQ1_S) X(IQ1_M) X(F32) X(F16) X(BF16)
+#define OLDGPU_FP_ROW_FORMATS(X) X(NVFP4) X(MXFP4) X(MXFP8)
+#define OLDGPU_ROW_FORMATS(X) OLDGPU_PLAIN_ROW_FORMATS(X) OLDGPU_FP_ROW_FORMATS(X)
 
 namespace basalt::oldgpu {
 

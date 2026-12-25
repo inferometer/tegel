@@ -102,8 +102,6 @@ struct DeviceSurvey {
     double link_bytes = 0;              ///< a second from the host; 0: not known
 };
 
-struct HistoryPlace;   // oldgpu_history_rule.hpp
-struct HistoryRam;
 
 struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
@@ -114,9 +112,8 @@ struct PlanOptions {
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
     int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
-    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: history_in_ram() decides
-    bool history_moves = false;       ///< it may do so for this model
-    uint64_t history_ram_bytes = 0;   ///< what it said the K/V takes there
+    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: the runtime decides
+    uint64_t history_ram_bytes = 0;   ///< what the K/V takes there
     bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
     bool ram_known = false;
@@ -151,9 +148,6 @@ int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int
 
 /// The bytes of the K/V of `options.context` tokens.
 uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options);
-/// The RAM that a long context's K/V takes, by --kv-resident or choose_history(); 0: it stays on the cards. On one card the runtime
-/// does as this says; two are taken for equal, and it asks again when it has cut the layers. `place`: the choice, when there was one.
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, const HistoryRam& ram, HistoryPlace* place = nullptr);
 
 /// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
 /// on a card nor in RAM.

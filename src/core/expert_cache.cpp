@@ -4,6 +4,7 @@
 #include "basalt/core/expert_cache.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <algorithm>
@@ -283,7 +284,7 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
 // Read-only; the same `layout_.off[i] < pos` rule `shrink` and `slots_after_shrink` select with.
 int64_t ExpertCache::seg_start_below(int64_t pos) const { return layout_.start_below(pos, mapped_segs_); }
 
-bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
+bool ExpertCache::shrink(int64_t keep_bytes, std::string& err, KvReservoir* pages) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -291,6 +292,10 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
+    if (pages != nullptr && (seg_ != (int64_t) pages->granule() || layout_.off[(size_t) keep] < head_end_)) {
+        err = "only the expert cache's elastic tail can lend its pages";
+        return false;
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -306,11 +311,14 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
             }
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
+        uint8_t* const at = base_ + layout_.off[(size_t) i];
+        const uint64_t n = (uint64_t) layout_.size[(size_t) i];
+        if (pages != nullptr ? !vmm::unmap_only(at, n) : !vmm::unmap(at, n, segs_[(size_t) i])) {
             err = "the driver refused to release an expert-cache segment";
             retire();
             return false;
         }
+        if (pages != nullptr) pages->join(segs_[(size_t) i]);
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
@@ -320,7 +328,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     return true;
 }
 
-bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+bool ExpertCache::grow(int64_t want_bytes, std::string& err, KvReservoir* pages) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -328,10 +336,16 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
     while (mapped_segs_ < (int64_t) segs_.size() &&
            layout_.off[(size_t) mapped_segs_] + layout_.size[(size_t) mapped_segs_] <= want_bytes) {
         const size_t i = (size_t) mapped_segs_;
-        segs_[i] = vmm::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
+        uint8_t* const at = base_ + layout_.off[i];
+        if (pages == nullptr) {
+            segs_[i] = vmm::map(at, (uint64_t) layout_.size[i]);
+        } else if (const unsigned long long h = pages->part(); h != 0) {
+            if (vmm::map_handle(at, (uint64_t) layout_.size[i], h)) segs_[i] = h;
+            else pages->join(h);
+        }
         if (segs_[i] == 0) {
             (void) cudaGetLastError();
-            err = "the driver has no VRAM for another expert-cache segment";
+            err = "no VRAM for another expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
             return false;
         }

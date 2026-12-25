@@ -66,6 +66,8 @@ class ContextOverflow(unittest.TestCase):
                         self.assertIn("exceeds the context window", message)
                         self.assertIn(f"prompt ({prompt} tokens)", message)
                         self.assertIn(detail, message)
+                        # the way out has to be one: with no room left no max_tokens helps
+                        self.assertIn("--max-context" if prompt >= CTX - CTX_SLACK else "smaller max_tokens", message)
                         if path == "/v1/messages":       # Anthropic's own wording first, ours after it
                             want = ("prompt is too long" if budget is None or prompt > CTX - CTX_SLACK - 1
                                     else "input length and `max_tokens` exceed context limit")
