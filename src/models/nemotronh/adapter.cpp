@@ -50,7 +50,7 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 #if defined(BASALT_TEGEL_OLDGPU)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
-    program::GpuModes gpu_modes() const override { return {0, 2, 0, true, false, true}; }   // split: the later layers on the second card
+    program::GpuModes gpu_modes() const override { return {0, 2}; }   // split: the later layers on the second card
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NoRuntime>(); }
     program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }

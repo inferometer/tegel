@@ -19,6 +19,7 @@
 // reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
 // filled with a value that encodes its own coordinates.
 #include "basalt/models/qwen4exp/kernels/gdn.hpp"
+#include "../../../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -157,6 +158,7 @@ int main(int argc, char** argv) {
             if (!(rel > 0.05)) ++bad;
         }
 
+        basalt::test::failed_checks(bad);
         // the kernel
         float *d_st = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr, *d_b = nullptr,
               *d_o = nullptr;

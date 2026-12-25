@@ -19,6 +19,9 @@ struct HostDraw {
 
 /// Names the request field in `p` that sample_host() does not implement; empty: none. A greedy draw reads none of them.
 std::string host_sampler_refusal(const kernels::SamplerParams& p);
+/// All of those fields, as a word of the engine's INFO line: the server leaves its defaults for them out.
+inline constexpr const char* kHostSamplerLacks =
+    " undrawn=thinking_temperature,tfs,typical,top_a,xtc_probability,dynatemp_min,dynatemp_max,smoothing_factor";
 
 /// Greedy, or temperature / top-k / top-p / min-p with the repetition, frequency and presence penalties. The draw
 /// depends on (seed, counter) only. False with `err` for a sampler option outside that list or a row with no token left.

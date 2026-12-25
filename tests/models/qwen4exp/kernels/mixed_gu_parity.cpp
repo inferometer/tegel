@@ -22,6 +22,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "../../../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -377,6 +378,7 @@ int main() {
         e.wd = deq(TD, e.d.data(), H, FF);
     }
     cpu_part(ex, rng);
+    basalt::test::failed_checks(g_fail);
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("  no CUDA device: the GPU part is skipped\n");

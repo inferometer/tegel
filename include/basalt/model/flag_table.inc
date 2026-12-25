@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 9b9401777e4394ea7453c5ca0561ddb305485aa2693b4f28a9ef103e77284b92
+// table sha256 ae97b4f9846fd8a08313addb969459a1bb729b033ac241efc7bcf5d844c79c6b
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)

@@ -1,5 +1,6 @@
 // tests/kernels/expert_plan_cards_test.cpp - check moe_plan on each visible card. The long case needs the higher
 // shared-memory limit on each card independently. Short cases cover partial warps and experts off the card.
+#include "../common/card_below.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 
 #include <cuda_runtime.h>
@@ -79,6 +80,10 @@ int main() {
         std::printf("expert_plan_cards_test: no card, skipped\n");
         return 77;
     }
+    std::vector<int> devs;
+    for (int dev = 0; dev < cards; ++dev)
+        if (!basalt::test::card_below(dev, 8, 0, "moe_plan")) devs.push_back(dev);
+    if (devs.empty()) return 77;
     std::mt19937 rng(7);
     int fails = 0;
     for (int ne : {512, 256}) {
@@ -96,13 +101,13 @@ int main() {
                 std::copy_n(ids.begin(), kUsed, ids.begin() + 3 * kUsed);   // repeats across warps
                 for (int e = 0; e < ne; e += 4) blobs[e] = 0;
             }
-            for (int dev = 0; dev < cards; ++dev) fails += plan_on(dev, ids, blobs);
+            for (int dev : devs) fails += plan_on(dev, ids, blobs);
             if (rows == 1) {
                 std::fill(blobs.begin(), blobs.end(), 0);
-                for (int dev = 0; dev < cards; ++dev) fails += plan_on(dev, ids, blobs);
+                for (int dev : devs) fails += plan_on(dev, ids, blobs);
             }
         }
     }
-    std::printf("expert_plan_cards_test: %d cards, %d failures\n", cards, fails);
+    std::printf("expert_plan_cards_test: %d cards, %d failures\n", (int) devs.size(), fails);
     return fails ? 1 : 0;
 }

@@ -52,7 +52,7 @@ public:
         bool half = false;    ///< FP16 rows
         bool codes = false;   ///< 8-bit rows
         bool wide = false;    ///< and their low halves
-        bool half_cores = true;   ///< every card of the run has FP16 tensor cores; else no card uses them for BF16 and MXFP8
+        bool half_cores = false;  ///< every card of the run has FP16 tensor cores, so a chunk uses them for BF16 and MXFP8
         int columns_out = 0;  ///< the most outputs of a matrix by columns
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
@@ -71,7 +71,7 @@ public:
     bool run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x = false, int64_t ld_out = 0);
 
 private:
-    bool half_cores_ = true;
+    bool half_cores_ = false;
     uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *codes_low_ = nullptr;   ///< the rows' codes, and the low bytes of 16-bit ones
     float* sums_ = nullptr;                          ///< q8_by_column's

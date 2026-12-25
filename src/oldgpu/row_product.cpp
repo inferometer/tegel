@@ -51,7 +51,11 @@ bool row_product(cudaStream_t s, QuantFormat fmt, const uint8_t* w, int n_out, i
         return false;
     }
     if (rows <= 0 || n_out <= 0) return true;
-    const RowCall c{s, w, static_cast<int64_t>(n_in / lowbit::block_elems(fmt)) * lowbit::block_bytes(fmt), n_out, n_in, x, out, ld_out, rows};
+    int device = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
+        return err = "row_product: no current card", false;
+    const RowCall c{s, w, static_cast<int64_t>(n_in / lowbit::block_elems(fmt)) * lowbit::block_bytes(fmt), n_out, n_in, x, out, ld_out, rows, 100 * major + 10 * minor};
     const bool launched = row_product_k(fmt, c) || row_product_iq(fmt, c) || row_product_block(fmt, c) || row_product_fp(fmt, c);
     const cudaError_t e = cudaGetLastError();
     if (launched && e == cudaSuccess) return true;
