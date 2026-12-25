@@ -80,6 +80,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -137,6 +138,16 @@ struct ExpertLayoutRow {
     uint64_t down_bytes = 0;
 };
 
+/// `f` on a thread of its own, or here where the system starts no more of them.
+template <class F>
+void on_thread(std::thread& t, const F& f) {
+    try {
+        t = std::thread(f);
+    } catch (const std::system_error&) {
+        f();
+    }
+}
+
 /// part(from, to, err) over [0, rows), a long chunk's rows spread over a few threads.
 template <class Part>
 bool in_parts(int rows, std::string& err, const Part& part) {
@@ -149,10 +160,11 @@ bool in_parts(int rows, std::string& err, const Part& part) {
         ok[static_cast<size_t>(p)] = part(static_cast<int>(int64_t{rows} * p / parts), static_cast<int>(int64_t{rows} * (p + 1) / parts),
                                           errs[static_cast<size_t>(p)]);
     };
-    std::vector<std::thread> others;
-    for (int p = 1; p < parts; ++p) others.emplace_back(run, p);
+    std::vector<std::thread> others(static_cast<size_t>(parts));
+    for (int p = 1; p < parts; ++p) on_thread(others[static_cast<size_t>(p)], [&run, p] { run(p); });
     run(0);
-    for (std::thread& t : others) t.join();
+    for (std::thread& t : others)
+        if (t.joinable()) t.join();
     for (int p = 0; p < parts; ++p)
         if (!ok[static_cast<size_t>(p)]) {
             err = errs[static_cast<size_t>(p)];
@@ -228,7 +240,7 @@ public:
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
-    bool shortlist(int row, int n, model::ShortList& out) override;
+    bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     void set_history(const int32_t* tokens, int64_t n) override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override {
@@ -513,6 +525,7 @@ private:
     int32_t likeliest_[backend_ext::kRowTokens] = {};      // of those rows
     TopLogit *d_top_ = nullptr, *h_top_ = nullptr;   // their top_logits lists over top_listed_ values, 0: none
     int top_listed_ = 0;
+    float top_temperature_ = 0.0f;   // of their sums, 0: without
     // With two cards the head's rows lie on both: the first card's are the lower tokens. The last card owns the results.
     int64_t head_from_ = 0, head_rows_ = 0;   // this card's rows
     OldGpuQwen4Runtime* head_peer_ = nullptr; // on the last card: the card with the rows before
@@ -736,7 +749,7 @@ private:
     int64_t split_head(OldGpuQwen4Runtime& next);
     bool find_best(const float* logits, int rows, int64_t cols);
     bool best_found(int rows);
-    bool find_top(int rows, int n);
+    bool find_top(int rows, int n, float temperature);
     std::vector<uint32_t> ple_ids_;          // the chunk's n-gram rows, then those a prompt reads ahead
     bool ask_ple_rows(const std::vector<int32_t>& seq, int rows, int64_t pos0);
     bool decode_ple_rows(int rows);
@@ -2215,7 +2228,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         }
         if (!sync_stream("expert tier fill")) return false;
         if (!open_flights(static_cast<double>(used) / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count())) return false;
-        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_, experts_ram_.data() != nullptr)) return false;
+        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_, 0, experts_ram_.data() != nullptr)) return false;
     }
     while (chunk_rows_ > piece_rows_ && chunk_buffers(nullptr, chunk_rows_, kStreamParts).bytes > static_cast<uint64_t>(tier_.valid() ? tier_.bytes() : 0))
         chunk_rows_ = (chunk_rows_ - 1) / kPieceRows * kPieceRows;
@@ -2506,7 +2519,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
         err_ = n.err_;
         return false;
     }
-    n.behind_ = std::thread([&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
+    on_thread(n.behind_, [&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
     return true;
 }
 
@@ -2569,11 +2582,11 @@ bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
     return true;
 }
 
-bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
+bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::ShortList& out) {
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
-        if (next_->shortlist(row, n, out)) return true;
+        if (next_->shortlist(row, n, temperature, out)) return true;
         err_ = next_->err_;
         return false;
     }
@@ -2583,34 +2596,24 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
     int most = basalt::oldgpu::most_top(static_cast<int>(head_rows_));
     if (head_peer_ != nullptr) most = std::min(most, basalt::oldgpu::most_top(static_cast<int>(head_peer_->head_rows_)));
     if (n > most) return true;
-    if (top_listed_ < n) {
+    if (top_listed_ < n || (temperature > 0.0f && top_temperature_ != temperature)) {
         top_listed_ = 0;
-        if (!find_top(logits_rows_, n)) return false;
+        if (!find_top(logits_rows_, n, temperature)) return false;
         if (head_peer_ != nullptr) {
             const core::OnDevice there(head_peer_->dev_index_);
-            if (!head_peer_->find_top(logits_rows_, n) || !head_peer_->sync_stream("highest logits")) {
+            if (!head_peer_->find_top(logits_rows_, n, temperature) || !head_peer_->sync_stream("highest logits")) {
                 err_ = head_peer_->err_;
                 return false;
             }
         }
         if (!sync_stream("highest logits")) return false;
-        top_listed_ = n;
+        top_listed_ = n, top_temperature_ = temperature;
     }
     model::ShortList all;
-    const int room = top_room(top_listed_);
-    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)}) {
-        if (card == nullptr) continue;
-        const TopLogit* list = card->h_top_ + (row - logits_from_) * room;
-        if (list->index >= room) return true;   // cut short: the whole row is needed
-        std::vector<TopLogit> listed(list + 1, list + 1 + list->index);
-        std::sort(listed.begin(), listed.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
-        model::ShortList share;
-        for (const auto& [value, index] : listed) {
-            share.ids.push_back(index + static_cast<int32_t>(card->head_from_));
-            share.logits.push_back(value);
-        }
-        model::join_share(all, share);
-    }
+    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)})
+        if (card != nullptr && !basalt::oldgpu::add_listed(card->h_top_ + (row - logits_from_) * top_room(top_listed_), top_listed_,
+                                                           static_cast<int32_t>(card->head_from_), all))
+            return true;   // cut short: the whole row is needed
     out = std::move(all);
     return true;
 }
@@ -3185,7 +3188,7 @@ void OldGpuQwen4Runtime::admit_misses() {
         const auto [l, e] = cpu_misses_[i];
         const int32_t slot = heat_.take(l, e);
         if (slot != core::ExpertHeat::kNone)
-            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l));
+            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), {expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l)});
     }
     cpu_misses_.clear();
 }
@@ -3714,9 +3717,9 @@ bool OldGpuQwen4Runtime::best_found(int rows) {
     return true;
 }
 
-/// The highest `n` of this card's logits of each row, on their way to h_top_.
-bool OldGpuQwen4Runtime::find_top(int rows, int n) {
-    const cudaError_t e = basalt::oldgpu::top_logits(d_logits_, rows, static_cast<int>(head_rows_), n, d_top_, reinterpret_cast<float*>(d_scratch_), stream_);
+/// The highest `n` of this card's logits of each row, with a `temperature` above 0 the sums too, on their way to h_top_.
+bool OldGpuQwen4Runtime::find_top(int rows, int n, float temperature) {
+    const cudaError_t e = basalt::oldgpu::top_logits(d_logits_, rows, static_cast<int>(head_rows_), n, temperature, d_top_, reinterpret_cast<float*>(d_scratch_), stream_);
     if (e != cudaSuccess) err_ = std::string("highest logits: ") + cuda_text(e);
     return e == cudaSuccess && copy_d2h_async(h_top_, d_top_, static_cast<size_t>(rows * top_room(n)) * sizeof(TopLogit),
                                               "highest logits D2H");

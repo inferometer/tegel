@@ -211,7 +211,11 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None,
     if max_ram is not None and max_ram < RAM_PER_WORKER:
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
     m = ModelFile(pack)
-    meta = json.loads(m.read("meta"))
+    try:
+        meta = json.loads(m.read("meta"))
+    except ValueError as e:
+        print(f"meta: not readable: {e}")
+        return False
     if "quantized_from" in meta:
         if max_ram is not None:
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")

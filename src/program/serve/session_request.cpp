@@ -241,6 +241,10 @@ bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
 
 Flow SessionRequest::set_sampling() {
     hist_n = req_sp.penalty_last_n;
+    if (const std::string why = rt_.session().sampling_refusal(req_sp); !why.empty()) {
+        std::printf("ERR sampling %s\n", why.c_str());
+        return Flow::next;
+    }
     const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
     if (!r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());

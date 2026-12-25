@@ -135,6 +135,16 @@ def _run_field(name):
                     lambda engine, value: setattr(engine._run, name, value))
 
 
+def _going_away(proc) -> bool:
+    """A killed engine keeps its pid, without an exit status, until all its memory is released: seconds, in which a
+    request sent to it would be lost. Its address space is gone at once, which Linux shows."""
+    try:
+        with open(f"/proc/{proc.pid}/statm", "rb") as f:
+            return f.read(2) == b"0 "
+    except (OSError, AttributeError):
+        return False
+
+
 class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
@@ -620,7 +630,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def alive(self) -> bool:
         run = self._run
         proc = run.proc
-        return proc is not None and not run.ended and proc.poll() is None
+        return proc is not None and not run.ended and proc.poll() is None and not _going_away(proc)
 
     def exit_code(self):
         proc = self.proc

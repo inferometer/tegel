@@ -1,4 +1,4 @@
-// src/oldgpu/row_dot.cuh - the dot product of one weight row with one or a few activation rows.
+// src/oldgpu/row_dot.cuh - how a kernel reads and decodes a weight row for its dot products (row_tile.cuh).
 //
 // The 32 lanes of backend/common/expert_math.hpp are held four to a thread: eight threads own a row, a warp four rows.
 // A thread reads its four neighbours in one access and issues the reads of kSpan elements before it waits for the
@@ -21,13 +21,18 @@ constexpr int kLongSpan = 1024;  ///< the same with one lane to a thread, which 
 
 #define ROW_FN __device__ __forceinline__
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+constexpr bool kBeforeSm70 = true;
+#else
+constexpr bool kBeforeSm70 = false;
+#endif
 /// Before sm_70 the read-only load is the faster one for packed weights and what many rows share.  Only for memory that the
 /// launch does not write.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-template <typename T> ROW_FN T cached(const T* p) { return __ldg(p); }
-#else
-template <typename T> ROW_FN T cached(const T* p) { return *p; }
-#endif
+template <typename T>
+ROW_FN T cached(const T* p) {
+    if constexpr (kBeforeSm70) return __ldg(p);
+    else return *p;
+}
 ROW_FN uint32_t u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }   ///< a word on a 2-byte boundary
 ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const unsigned int*>(p); }
@@ -221,9 +226,14 @@ struct Span<QuantFormat::Q6_K, 8, Round> {
     ROW_FN void at(int g, float (&v)[4]) const {
         const int h = g >> 2, i = g & 3;
         const uint32_t w = low[2 * h + (i & 1)];
-        const uint32_t q = ((i < 2 ? w << 1 : w >> 3) & 0x1e1e1e1eu) | (turned(top[h], 5 - 2 * i) & 0x60606060u) | 0x80808080u;
         const float s = half(d) * static_cast<float>(static_cast<int8_t>(sc[g >> 1] >> (16 * (g & 1) + side)));
-        centred<6, 32>(q, s, v);
+        if constexpr (kBeforeSm70) {   // a conversion is as fast as a byte_perm there
+            const uint32_t q = ((i < 2 ? w : w >> 4) & 0x0f0f0f0fu) | (((top[h] >> (2 * i)) & 0x03030303u) << 4);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = s * (byte_u(q, k) - 32.0f);
+        } else {
+            centred<6, 32>(((i < 2 ? w << 1 : w >> 3) & 0x1e1e1e1eu) | (turned(top[h], 5 - 2 * i) & 0x60606060u) | 0x80808080u, s, v);
+        }
 #pragma unroll
         for (int k = 0; k < 4; ++k) v[k] = stored<Round>(v[k]);
     }
@@ -505,54 +515,6 @@ ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, fl
             a[k][2] = fmaf(v[2], xk[k][g].z, a[k][2]);
             a[k][3] = fmaf(v[3], xk[k][g].w, a[k][3]);
         }
-    }
-}
-
-/// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
-/// The weights are read and decoded once.  `Ahead`: a span's weights load while the span before it is summed, which long
-/// rows gain from.  Every thread of the warp calls it; the groups may differ in w and x.
-template <QuantFormat F, bool Ahead, bool Round = false, int V>
-ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
-    const int t = threadIdx.x & (kRowThreads - 1);
-    float a[V][4] = {};
-    int at = 0;
-    using S = Span<F, 8, Round>;
-    if constexpr (Ahead) {
-        if (cols >= kSpan) {
-            S s, next;
-            s.read(w, t);
-            for (w += S::kBytes; cols - at >= 2 * kSpan; at += kSpan, w += S::kBytes) {
-                next.read(w, t);
-                accumulate<S, 8>(s, x, at, t, a);
-                s = next;
-            }
-            accumulate<S, 8>(s, x, at, t, a);
-            at += kSpan;
-        }
-    } else {
-        for (; cols - at >= kSpan; at += kSpan, w += S::kBytes) {
-            S s;
-            s.read(w, t);
-            accumulate<S, 8>(s, x, at, t, a);
-        }
-    }
-    if constexpr (kBlockElems<F> < kSpan) {
-        constexpr int G = kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32;
-        using T = Span<F, G, Round>;
-        for (; at < cols; at += 32 * G, w += T::kBytes) {
-            T s;
-            s.read(w, t);
-            accumulate<T, G>(s, x, at, t, a);
-        }
-    }
-#pragma unroll
-    for (int k = 0; k < V; ++k) {
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1)
-#pragma unroll
-            for (int i = 0; i < 4; ++i) a[k][i] += __shfl_down_sync(0xFFFFFFFFu, a[k][i], off);
-        a[k][0] += a[k][2], a[k][1] += a[k][3];
-        sum[k] = a[k][0] + a[k][1];
     }
 }
 

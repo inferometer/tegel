@@ -168,26 +168,15 @@ void test_conv(bool fresh) {
 struct Cache {
     Attend a;
     int cells;
-    Dev<uint16_t> k, v, ks, vs;
-    Dev<int8_t> kc, vc;
-    Cache(int cells, int window, int ring, bool q8)
-        : cells(cells), k(q8 ? 1 : cells * kKvRow), v(k.n), ks(q8 ? cells * kKvRow / 32 : 1), vs(ks.n), kc(q8 ? cells * kKvRow : 1), vc(kc.n) {
+    Dev<uint16_t> k, v;
+    Cache(int cells, int window, int ring) : cells(cells), k(cells * kKvRow), v(k.n) {
         good(cudaMemset(k.p, 0xff, k.n * 2)), good(cudaMemset(v.p, 0xff, v.n * 2));   // not a number until written
-        good(cudaMemset(ks.p, 0x7f, ks.n * 2)), good(cudaMemset(vs.p, 0x7f, vs.n * 2));
-        good(cudaMemset(kc.p, 1, kc.n)), good(cudaMemset(vc.p, 1, vc.n));
         a.n_head = kHeads, a.kv_heads = kKv, a.window = window, a.ring = ring;
-        if (q8) a.kq = {kc.p, ks.p}, a.vq = {vc.p, vs.p};
-        else a.k = k.p, a.v = v.p;
+        a.k = k.p, a.v = v.p;
     }
     Floats read(bool values) const {
         Floats out;
-        if (a.k) {
-            for (const uint16_t h : (values ? v : k).host()) out.push_back(half(h));
-        } else {
-            const std::vector<int8_t> c = (values ? vc : kc).host();
-            const std::vector<uint16_t> s = (values ? vs : ks).host();
-            for (size_t i = 0; i < c.size(); ++i) out.push_back(c[i] * half(s[i / 32]));
-        }
+        for (const uint16_t h : (values ? v : k).host()) out.push_back(half(h));
         return out;
     }
 };
@@ -196,7 +185,7 @@ struct Cache {
 void test_clips(float alpha, float floor, int64_t pos) {
     const int rows = 6, dims[2] = {kHeadDim, kRel};
     const float limits[2] = {kClip, 8.0f};
-    Cache c(64, 64, 64, false);
+    Cache c(64, 64, 64);
     const Floats none(rows * kKvRow, 0.0f), w(kKvRow * 4, 0.0f), st(kKvRow * 3, 0.0f);
     Dev<float> zero(none), dw(w), s1(st), s2(st);
     std::vector<Floats> x, scale;
@@ -232,14 +221,14 @@ void test_clips(float alpha, float floor, int64_t pos) {
     }
 }
 
-void test_store(bool taps, bool q8) {
+void test_store(bool taps) {
     const std::vector<int> calls = {1, 9, 1, 30};
     const int rows = 41, ring = 64;
     const int64_t pos = 50;   // the rows cross the ring's end
     const Floats k = normal(rows * kKvRow, 2.5f), v = normal(rows * kKvRow), kw = normal(kKvRow * 4, 0.4f), vw = normal(kKvRow * 4, 0.4f), st = normal(kKvRow * 3),
                  kt = normal(rows * kKv * 4, 0.3f), vt = normal(rows * kKv * 4, 0.3f);
     Dev<float> dk(k), dv(v), dkw(kw), dvw(vw), dkt(kt), dvt(vt), ks(st), vs(st), ks1(st), vs1(st);
-    Cache c(ring, ring, ring, q8), c1(ring, ring, ring, q8);
+    Cache c(ring, ring, ring), c1(ring, ring, ring);
     const auto store = [&](Cache& to, float* kst, float* vst, int at, int n) {
         KvStore s;
         s.k = dk.p + at * kKvRow, s.v = dv.p + at * kKvRow, s.k_conv = dkw.p, s.v_conv = dvw.p, s.k_state = kst, s.v_state = vst;
@@ -266,17 +255,8 @@ void test_store(bool taps, bool q8) {
     for (int cell = 0; cell < ring; ++cell)   // cells no row has reached
         if (const int64_t p = cell + ((pos - cell + ring - 1) / ring) * ring; p >= pos + rows)
             for (int i = 0; i < kKvRow; ++i) gk[cell * kKvRow + i] = gv[cell * kKvRow + i] = 0.0f;
-    const std::string what = std::string("keys and values") + (taps ? ", taps" : "") + (q8 ? ", INT8" : ", FP16");
-    if (q8) {   // each value within half a step of its 32, the step rounded to FP16: both as shares of that room
-        for (auto [got, ref] : {std::pair{&gk, &rk}, std::pair{&gv, &rv}})
-            for (size_t b = 0; b < ref->size(); b += 32) {
-                double top = 1e-9;
-                for (size_t i = b; i < b + 32; ++i) top = std::max(top, std::fabs((*ref)[i]));
-                const double room = top * (0.5 / 127 + 1.0 / 2048);
-                for (size_t i = b; i < b + 32; ++i) (*got)[i] = static_cast<float>(((*got)[i] - (*ref)[i]) / room), (*ref)[i] = 0.0;
-            }
-    }
-    check(what + ": keys", gk, rk, q8 ? 1.01 : 8e-3), check(what + ": values", gv, rv, q8 ? 1.01 : 4e-3), same(what, both, both1);
+    const std::string what = std::string("keys and values") + (taps ? ", taps" : "");
+    check(what + ": keys", gk, rk, 8e-3), check(what + ": values", gv, rv, 4e-3), same(what, both, both1);
 }
 
 /// A mix, and beside it in the call one of two of its states for a query; `normed`: with norms, and its last state made by a
@@ -378,9 +358,9 @@ void test_control(int count) {
 }
 
 /// Rows [pos, pos + rows) over a cache every cell of which holds its position's key and value.
-void test_attend(int64_t pos, int rows, int window, bool q8) {
+void test_attend(int64_t pos, int rows, int window) {
     const int ring = window > 0 ? window + 512 : 0, cells = window > 0 ? ring : static_cast<int>(pos) + rows;
-    Cache c(cells, window, ring, q8);
+    Cache c(cells, window, ring);
     const int64_t first = window > 0 ? std::max<int64_t>(0, pos + rows - ring) : 0;
     const int filled = static_cast<int>(pos + rows - first);
     {
@@ -432,7 +412,7 @@ void test_attend(int64_t pos, int rows, int window, bool q8) {
         for (const int t : checked) some.insert(some.end(), all.begin() + t * kHeads * kHeadDim, all.begin() + (t + 1) * kHeads * kHeadDim);
         return some;
     };
-    const std::string what = std::string(window > 0 ? "window" : "full") + (q8 ? ", INT8" : ", FP16") + ", " + std::to_string(rows) + " rows at " + std::to_string(pos);
+    const std::string what = std::string(window > 0 ? "window" : "full") + ", " + std::to_string(rows) + " rows at " + std::to_string(pos);
     if (rows <= 64) {
         for (int t = 0; t < rows; t += 8) run(y.p, t, std::min(8, rows - t), Way::Rows);
         for (int t = 0; t < rows; ++t) run(y1.p, t, 1, Way::Rows);
@@ -458,17 +438,14 @@ int main() {
         test_rows();
         test_clips(0.0f, 0.0f, 0), test_clips(0.1f, 8192.0f, 8188), test_clips(0.1f, 8192.0f, 100000);
         for (const bool fresh : {true, false}) test_conv(fresh);
-        for (const bool taps : {false, true})
-            for (const bool q8 : {false, true}) test_store(taps, q8);
+        for (const bool taps : {false, true}) test_store(taps);
         for (const bool normed : {false, true}) {
             for (int n = 1; n <= kMaxStates; ++n) test_mix(n, 1, normed);
             test_mix(2, 3, normed), test_mix(4, 3, normed), test_mix(2, 4, normed);
         }
         for (const int n : {1, 3}) test_control(n);
-        for (const bool q8 : {false, true}) {
-            test_attend(0, 5, 0, q8), test_attend(0, 5, 1024, q8), test_attend(1020, 9, 1024, q8), test_attend(1500, 40, 1024, q8), test_attend(5000, 9, 0, q8);
-            test_attend(0, 512, 1024, q8), test_attend(1400, 512, 1024, q8), test_attend(3000, 512, 0, q8);
-        }
+        test_attend(0, 5, 0), test_attend(0, 5, 1024), test_attend(1020, 9, 1024), test_attend(1500, 40, 1024), test_attend(5000, 9, 0);
+        test_attend(0, 512, 1024), test_attend(1400, 512, 1024), test_attend(3000, 512, 0);
     }
     std::printf("%s\n", failures == 0 ? "all ok" : (std::to_string(failures) + " checks FAILED").c_str());
     return failures == 0 ? 0 : 1;

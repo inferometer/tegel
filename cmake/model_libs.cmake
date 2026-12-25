@@ -16,7 +16,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(model PUBLIC artifact warnings)
+target_link_libraries(model PUBLIC core artifact warnings)
 if(NOT MSVC)   # its sum over the vocabulary compiles to vector code only where a comparison may not trap
   set_source_files_properties(src/model/host_sampler.cpp PROPERTIES COMPILE_OPTIONS -fno-trapping-math)
 endif()
@@ -48,8 +48,7 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu
-    src/oldgpu/top_logits.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -57,7 +56,7 @@ if(BASALT_TEGEL_OLDGPU)
     TEGEL_KEEP_PROFILE_ARCHS TRUE)
   target_include_directories(model_qwen4exp_oldgpu_ext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq ${_gpu_runtime_target})
+  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq tegel_oldgpu ${_gpu_runtime_target})
 endif()
 # TEGEL-END
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -269,12 +268,6 @@ if(BUILD_TESTING)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_gpu_test)
     basalt_gpu_test(MUST_RUN NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
     set_tests_properties(qwen4exp_backend_ext_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-    # the lists of the highest logits, and the host sampler's picks from them, against the whole rows (exit 77 without a card)
-    add_executable(oldgpu_top_logits_test tests/oldgpu/top_logits_test.cpp)
-    target_include_directories(oldgpu_top_logits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
-    basalt_gpu_test(NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
-    set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_executable(qwen4exp_oldgpu_expert_flights_test tests/models/qwen4exp/oldgpu_expert_flights_test.cpp)
     target_include_directories(qwen4exp_oldgpu_expert_flights_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_oldgpu_expert_flights_test PRIVATE warnings ${_gpu_runtime_target})
@@ -600,7 +593,7 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/session.cpp
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
-target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
 # TEGEL-BEGIN: T5 dense stage-op adapter links backend common + per-arch backend libs (resolve_weight/prepare/registries)
 tegel_link_backends(dense)

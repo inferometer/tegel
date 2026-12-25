@@ -52,6 +52,23 @@ __device__ __forceinline__ void warp_scatter_sum(float* v, int lane) {
     }
 }
 
+__global__ void embed_coded_kernel(const uint8_t* __restrict__ coded, bool q8, int width, float* __restrict__ streams) {
+    const size_t r = blockIdx.x;
+    const uint8_t* row = coded + r * (q8 ? width / 32 * 34 : width * 2);
+    float* out = streams + r * kStreams * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v;
+        if (q8) {
+            const uint8_t* b = row + i / 32 * 34;
+            v = static_cast<float>(static_cast<int8_t>(b[2 + i % 32])) * __half2float(*reinterpret_cast<const __half*>(b));
+        } else {
+            v = __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(row)[i]) << 16);
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) out[static_cast<size_t>(s) * width + i] = v;
+    }
+}
+
 // ---- cache rows -------------------------------------------------------------------------------------------------------
 
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
@@ -335,6 +352,12 @@ int chunks_of(int64_t keys) { return static_cast<int>((keys + kChunk - 1) / kChu
 
 }  // namespace
 
+void embed_coded(const uint8_t* coded, bool q8, int rows, int width, float* streams, void* stream) {
+    if (rows <= 0) return;
+    embed_coded_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(coded, q8, width, streams);
+    check("embed_coded");
+}
+
 void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows, const Cache& c, void* stream) {
     if (rows <= 0) return;
     kv_store_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(k, v, ld, c.kv + static_cast<size_t>(pos0) * 2 * kSdsaHeadDim);
@@ -354,8 +377,7 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     if (rows <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned x = static_cast<unsigned>(chunks_of(keys));
-    static const bool cores = has_prompt_attend();
-    if (prompt && cores) prompt_scores(qf, qw, pos, rows, keys, c.idx, scores, ld, stream);
+    if (prompt && has_prompt_attend()) prompt_scores(qf, qw, pos, rows, keys, c.idx, scores, ld, stream);
     else if (rows == 1) idx_scores_kernel<1><<<dim3(x, 1), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     else idx_scores_kernel<8><<<dim3(x, (rows + 7) / 8), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     check("idx_scores");
@@ -369,8 +391,7 @@ void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel
     const cudaStream_t s = (cudaStream_t) stream;
     const int chunks = chunks_of(std::min<int64_t>(keys, top_k));
     AttendPart* parts = static_cast<AttendPart*>(scratch);
-    static const bool cores = has_prompt_attend();
-    if (prompt && cores) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
+    if (prompt && has_prompt_attend()) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
     else attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
     merge_kernel<<<dim3(kHeads, rows), kThreads, 0, s>>>(pos, top_k, chunks, parts, out);
     check("attend");

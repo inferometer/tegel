@@ -7,7 +7,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
-#include "oldgpu/row_dot.cuh"
+#include "oldgpu/row_tile.cuh"
 
 #include <cuda_runtime.h>
 
