@@ -26,12 +26,17 @@ struct Matrix {
     int top = 0;         ///< the largest exponent, for the FP16 products of BF16 and MXFP8
     bool int8 = false;   ///< the int8 products take it (Dense::load)
     size_t tail = 0;     ///< zeros behind the last row
+    bool by_column = false;   ///< in the form of q8_columns.hpp, for inputs that are mostly zero (lay)
     bool on_cpu = false; ///< the CPU may compute its few rows: Q8_0 and FP8 rows then keep the CPU's order of sums on the card too
 };
 /// The bytes of [n_out][n_in] in `type`; 0 for a type or a width without products here.
 uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in);
 /// The tail the int8 products read past a matrix whose rows have n_in values; 0 for a type they do not take.
 uint64_t matrix_tail(int type, int64_t n_in);
+/// Whether lay() can turn a matrix.
+bool has_columns(const Matrix& m);
+/// Writes the matrix by columns, or by rows again, into `spare`, as large as the matrix; the old place is then the spare one.
+bool lay(cudaStream_t s, Matrix& m, bool by_column, uint8_t*& spare, std::string& err);
 /// Finds `m.top` from the rows in host memory. False when the FP16 products do not hold their range.
 bool find_top(const uint8_t* host, Matrix& m);
 
@@ -47,7 +52,8 @@ public:
         bool half = false;    ///< FP16 rows
         bool codes = false;   ///< 8-bit rows
         bool wide = false;    ///< and their low halves
-        bool half_cores = true;   ///< every card of the run has FP16 tensor cores; else no card uses them for BF16 and MXFP8
+        bool half_cores = false;  ///< every card of the run has FP16 tensor cores, so a chunk uses them for BF16 and MXFP8
+        int columns_out = 0;  ///< the most outputs of a matrix by columns
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
     };
@@ -59,15 +65,17 @@ public:
     bool open(const Room& room, std::string& err);
     /// Readies a matrix's int8 products where the card has them.
     void load(Matrix& m) const;
+    /// A matrix by columns gives the bits of its rows with `cores` false, and has no products with it true.
     /// out [rows][n_out] = x [rows][n_in] W^T. `same_x`: the values at x are those of the last run. `ld_out`: from one row of
     /// out to the next (0: n_out).
     bool run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x = false, int64_t ld_out = 0);
 
 private:
+    bool half_cores_ = false;
     uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *codes_low_ = nullptr;   ///< the rows' codes, and the low bytes of 16-bit ones
+    float* sums_ = nullptr;                          ///< q8_by_column's
     int32_t *same_ = nullptr, *spans_ = nullptr;     ///< 0, 1, ...; {0, n} for every row count n
-    bool half_cores_ = true;
     const float* coded_ = nullptr;                   ///< the rows codes_ holds
     int coded_as_ = -1;                              ///< in which layout
     std::unique_ptr<prefill::mmq::Context> int8_;

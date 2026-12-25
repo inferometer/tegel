@@ -34,19 +34,23 @@ __global__ void read_kernel(const uint4* __restrict__ p, size_t n, unsigned* __r
     if (a == 0x12345678u) *out = a;
 }
 
-/// Milliseconds of one call of `f`, over `reps` of them after one that warms up.
+/// Milliseconds of the fastest of `reps` calls of `f`, after one that warms up: another user of the card slows some.
 double ms_of(int reps, const std::function<void()>& f) {
     cudaEvent_t a, b;
     ck(cudaEventCreate(&a)), ck(cudaEventCreate(&b));
     f();
-    ck(cudaEventRecord(a));
-    for (int i = 0; i < reps; ++i) f();
-    ck(cudaEventRecord(b));
-    ck(cudaEventSynchronize(b));
-    float ms = 0.0f;
-    ck(cudaEventElapsedTime(&ms, a, b));
+    float best = 0.0f;
+    for (int i = 0; i < reps; ++i) {
+        ck(cudaEventRecord(a));
+        f();
+        ck(cudaEventRecord(b));
+        ck(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, a, b));
+        if (i == 0 || ms < best) best = ms;
+    }
     cudaEventDestroy(a), cudaEventDestroy(b);
-    return ms / reps;
+    return best;
 }
 
 constexpr int kOut = 4096, kIn = 4096, kPrompt = 512;
@@ -103,7 +107,7 @@ int main(int argc, char** argv) {
             std::printf(" | %d row%s %.3f ms %.0f GB/s", n, n == 1 ? "" : "s", ms, bytes / ms / 1e6);
         }
         const int type = static_cast<int>(f);
-        if (mmq::fits(type, kOut)) {
+        if (f != QuantFormat::MXFP8 && mmq::fits(type, kOut)) {   // MXFP8's activation codes are not in an old-GPU build
             const bool sixteen = f != QuantFormat::Q2_K;
             for (const bool wide : {false, true}) {
                 if (wide && !sixteen) continue;

@@ -265,14 +265,14 @@ inline void all_rows(const Tab& tab, const RowJob& j) {
 
 template <typename Dec, typename Tab>
 bool rows_impl(const Tab& tab, const RowJob& j) {
-    constexpr int kFloats = 16384, kTokens = 32;   // reordered at a time
+    constexpr int kWidest = 32768, kFloats = 16384, kTokens = 32;   // a row at most; reordered at a time, one token at least
     if (j.cols % Dec::kElems != 0) return false;
     if constexpr (!kUnpackedOrder<Dec>) {
         all_rows<Dec>(tab, j);
     } else {
-        if (j.cols > kFloats) return false;
-        alignas(64) float x[kFloats];
-        const int most = kFloats / j.cols < kTokens ? kFloats / j.cols : kTokens;
+        if (j.cols > kWidest) return false;
+        alignas(64) float x[kWidest];
+        const int fit = kFloats / j.cols, most = fit < 1 ? 1 : fit < kTokens ? fit : kTokens;
         for (int from = 0; from < j.nt; from += most) {
             const float* act[kTokens];
             const int nt = j.nt - from < most ? j.nt - from : most;

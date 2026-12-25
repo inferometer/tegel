@@ -4,11 +4,10 @@
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "basalt/backend/device.hpp"
-#include "backend/common/expert_math.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
-#include "oldgpu/row_dot.cuh"
+#include "oldgpu/row_tile.cuh"
 
 #include <cuda_runtime.h>
 
@@ -53,6 +52,12 @@ struct ProductsKernelArgs {
 template <bool Ahead, int V>
 __device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
     const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
+    // One token's Q8_0 rows before sm_70: alone dot()'s tile is the faster form, among all the types of this kernel the slower.
+    if constexpr (row::kBeforeSm70 && V == 1) {
+        if (p.fmt == QuantFormat::Q8_0)
+            return p.as_bf16 ? row::dot_spans<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
+                             : row::dot_spans<QuantFormat::Q8_0, Ahead, false>(w, x, p.cols, s);
+    }
     if (p.as_bf16)
         return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
                                           : row::dot<QuantFormat::Q6_K, Ahead, true>(w, x, p.cols, s);
@@ -126,7 +131,6 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     }
     const int i = block * kProductRows + tid / row::kRowThreads;
     int r = i;
-    if (p.post == RowPost::ExpertPair) r = i / 2 + (i & 1) * (p.rows / 2);
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
     product_dot<Ahead>(p, x, live ? r : 0, s);
@@ -161,11 +165,6 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
             case RowPost::ScaledSilu:
                 if (lead) out[r] = math::silu(s[k] * p.scale);
                 break;
-            case RowPost::ExpertPair: {
-                const float up = __shfl_down_sync(0xFFFFFFFFu, s[k], row::kRowThreads);
-                if (lead && (i & 1) == 0) out[r] = backend::expert_math::silu(s[k]) * up;
-                break;
-            }
             case RowPost::HcMix: {
                 const float v = lead ? p.aux[k * p.aux_stride + r] : 0.0f, g = math::sigmoid(s[k]);
                 float sum = 0.0f;
@@ -458,7 +457,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         const bool needs_aux = p.post == RowPost::GdnConv || p.post == RowPost::HcMix || p.post == RowPost::SwiGlu;
         if (needs_aux && p.aux == nullptr) return err("row_products: missing second input");
         if (p.post == RowPost::GdnConv && p.state == nullptr) return err("row_products: missing convolution history");
-        if ((p.post == RowPost::HcMix && p.rows % 4 != 0) || (p.post == RowPost::ExpertPair && p.rows % 2 != 0))
+        if (p.post == RowPost::HcMix && p.rows % 4 != 0)
             return err("row_products: rows do not divide");
         lanes[i] = false;
         if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {

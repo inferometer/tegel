@@ -60,6 +60,9 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
+On cards before Blackwell this works for Qwen4-35B-A3B, Qwen3.8-Flash-Next and Inkling 2 Mini. The other models there, NemoChonk
+among them, read a chat again from its start when you come back to it after another one.
+
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
 leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
@@ -249,13 +252,15 @@ and the audio daemons faulting beside it. Parked K/V is now page-locked for as l
 whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
 locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
 pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
-total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+total beside the bytes it parked. Most Linux desktops allow 8 MiB; the server then says so once at its start. `memlock` in
+/etc/security/limits.conf raises the limit, for a service `LimitMEMLOCK=infinity`. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more; what stops hurting is the switch.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
-Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
-RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
+Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
+after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
+turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.

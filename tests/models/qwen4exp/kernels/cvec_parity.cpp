@@ -7,6 +7,8 @@
 
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "../../../common/card_below.hpp"
+#include "../../../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -72,6 +74,7 @@ int main() {
     std::string err;
     if (!k::cvec_upload(dir, s, /*project*/ 0, 4, 44, N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
     check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(45), "covers(): steered layers only");
+    basalt::test::failed_checks(g_fail);
 
     std::vector<float> R((size_t) (T * D)), bo((size_t) (T * N)), inj((size_t) (T * HC));
     for (auto& x : R) x = nd(rng) * 3.0f;
@@ -228,6 +231,7 @@ int main() {
     } else {
         for (int d = 1; d < devices; ++d) {
             ck(cudaSetDevice(d), "set the stage's device");
+            if (basalt::test::card_below(d, 8, 0, "the stage's part of this test")) continue;
             if (!k::cvec_replicate(err)) {
                 std::fprintf(stderr, "cvec_replicate: %s\n", err.c_str());
                 check(false, "cvec_replicate puts the tables on the stage's device");

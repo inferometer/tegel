@@ -1,4 +1,4 @@
-// src/oldgpu/row_dot.cuh - the dot product of one weight row with one or a few activation rows.
+// src/oldgpu/row_dot.cuh - how a kernel reads and decodes a weight row for its dot products (row_tile.cuh).
 //
 // The 32 lanes of backend/common/expert_math.hpp are held four to a thread: eight threads own a row, a warp four rows.
 // A thread reads its four neighbours in one access and issues the reads of kSpan elements before it waits for the
@@ -21,13 +21,18 @@ constexpr int kLongSpan = 1024;  ///< the same with one lane to a thread, which 
 
 #define ROW_FN __device__ __forceinline__
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+constexpr bool kBeforeSm70 = true;
+#else
+constexpr bool kBeforeSm70 = false;
+#endif
 /// Before sm_70 the read-only load is the faster one for packed weights and what many rows share.  Only for memory that the
 /// launch does not write.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-template <typename T> ROW_FN T cached(const T* p) { return __ldg(p); }
-#else
-template <typename T> ROW_FN T cached(const T* p) { return *p; }
-#endif
+template <typename T>
+ROW_FN T cached(const T* p) {
+    if constexpr (kBeforeSm70) return __ldg(p);
+    else return *p;
+}
 ROW_FN uint32_t u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }   ///< a word on a 2-byte boundary
 ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const unsigned int*>(p); }
@@ -38,7 +43,8 @@ ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<i
 
 // A conversion from integer to float takes four times as long as a sum or a byte_perm.  So codes become floats by their
 // place under the exponent of 1, and the step to the weight is an FMA of exact terms with the one rounding of
-// lowbit_decode.hpp's.
+// lowbit_decode.hpp's.  Before sm_70 a conversion takes no longer, and a span with `converted`, which gives the bits of
+// `at`, is read by that where one row runs alone (accumulate).
 /// 1 + (b & 127) / 128 for byte i of w, b, whose top bit is set.
 ROW_FN float unit(uint32_t w, int i) { return __uint_as_float(__byte_perm(w, 0x3Fu, 0x4055u | (static_cast<uint32_t>(i) << 8))); }
 /// 1 + b / 2^15 for byte i of w.
@@ -159,6 +165,11 @@ struct Span<QuantFormat::Q8_0, G, Round> {
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = stored<Round>(fmaf(a, unit8(c, i), b));
     }
+    ROW_FN void converted(int g, float (&v)[4]) const {
+        const float s = half(d[g]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = stored<Round>(s * byte_s(q[g], i));
+    }
 };
 
 /// Q4_K, and Q5_K with its plane of fifth bits: FP16 steps of the scales and minimums, their six bits, the codes.
@@ -186,6 +197,15 @@ struct SpanK {
             above<5>(((g & 1 ? w >> 2 : w << 2) & 0x3c3c3c3cu) | (turned(fifth, 6 - g) & 0x40404040u) | 0x80808080u, s, low, v);
         else
             above<4>(((g & 1 ? w >> 1 : w << 3) & 0x78787878u) | 0x80808080u, s, low, v);
+    }
+    ROW_FN void converted(int g, float (&v)[4]) const requires Five {
+        const int at = 8 * (g & 3);
+        uint32_t sc = head.y >> at, mn = head.z >> at;
+        if (g >= 4) sc = ((head.w >> at) & 15u) | ((sc >> 2) & 48u), mn = ((head.w >> (at + 4)) & 15u) | ((mn >> 2) & 48u);
+        const float s = half(head.x) * static_cast<float>(sc & 63u), low = half(head.x >> 16) * static_cast<float>(mn & 63u);
+        const uint32_t high = g < 4 ? fifth << (4 - g) : fifth >> (g - 4), c4 = c[g >> 1] >> (4 * (g & 1));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = fmaf(s, byte_u((c4 & 0x0f0f0f0fu) | (high & 0x10101010u), i), -low);
     }
 };
 template <> struct Span<QuantFormat::Q4_K, 8> : SpanK<false> {};
@@ -221,9 +241,14 @@ struct Span<QuantFormat::Q6_K, 8, Round> {
     ROW_FN void at(int g, float (&v)[4]) const {
         const int h = g >> 2, i = g & 3;
         const uint32_t w = low[2 * h + (i & 1)];
-        const uint32_t q = ((i < 2 ? w << 1 : w >> 3) & 0x1e1e1e1eu) | (turned(top[h], 5 - 2 * i) & 0x60606060u) | 0x80808080u;
         const float s = half(d) * static_cast<float>(static_cast<int8_t>(sc[g >> 1] >> (16 * (g & 1) + side)));
-        centred<6, 32>(q, s, v);
+        if constexpr (kBeforeSm70) {   // a conversion is as fast as a byte_perm there
+            const uint32_t q = ((i < 2 ? w : w >> 4) & 0x0f0f0f0fu) | (((top[h] >> (2 * i)) & 0x03030303u) << 4);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = s * (byte_u(q, k) - 32.0f);
+        } else {
+            centred<6, 32>(((i < 2 ? w << 1 : w >> 3) & 0x1e1e1e1eu) | (turned(top[h], 5 - 2 * i) & 0x60606060u) | 0x80808080u, s, v);
+        }
 #pragma unroll
         for (int k = 0; k < 4; ++k) v[k] = stored<Round>(v[k]);
     }
@@ -263,6 +288,13 @@ struct Span<QuantFormat::IQ4_XS, 8> {
         const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu);
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = a * (unit8(q, i) - (1.0f + 128.0f / 32768.0f));   // both sides of the product exact
+    }
+    ROW_FN void converted(int g, float (&v)[4]) const {
+        const int ls = static_cast<int>(((head.y >> (4 * g)) & 15u) | (((head.x >> (16 + 2 * g)) & 3u) << 4)) - 32;
+        const float s = half(head.x) * static_cast<float>(ls);
+        const uint32_t q = iq4_levels((c[g] >> shift) & 0x0f0f0f0fu) ^ 0x80808080u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = s * byte_s(q, i);
     }
 };
 
@@ -497,7 +529,8 @@ ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, fl
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         float v[4];
-        s.at(g, v);
+        if constexpr (kBeforeSm70 && requires { s.converted(g, v); }) s.converted(g, v);
+        else s.at(g, v);
 #pragma unroll
         for (int k = 0; k < V; ++k) {
             a[k][0] = fmaf(v[0], xk[k][g].x, a[k][0]);
@@ -505,54 +538,6 @@ ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, fl
             a[k][2] = fmaf(v[2], xk[k][g].z, a[k][2]);
             a[k][3] = fmaf(v[3], xk[k][g].w, a[k][3]);
         }
-    }
-}
-
-/// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
-/// The weights are read and decoded once.  `Ahead`: a span's weights load while the span before it is summed, which long
-/// rows gain from.  Every thread of the warp calls it; the groups may differ in w and x.
-template <QuantFormat F, bool Ahead, bool Round = false, int V>
-ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
-    const int t = threadIdx.x & (kRowThreads - 1);
-    float a[V][4] = {};
-    int at = 0;
-    using S = Span<F, 8, Round>;
-    if constexpr (Ahead) {
-        if (cols >= kSpan) {
-            S s, next;
-            s.read(w, t);
-            for (w += S::kBytes; cols - at >= 2 * kSpan; at += kSpan, w += S::kBytes) {
-                next.read(w, t);
-                accumulate<S, 8>(s, x, at, t, a);
-                s = next;
-            }
-            accumulate<S, 8>(s, x, at, t, a);
-            at += kSpan;
-        }
-    } else {
-        for (; cols - at >= kSpan; at += kSpan, w += S::kBytes) {
-            S s;
-            s.read(w, t);
-            accumulate<S, 8>(s, x, at, t, a);
-        }
-    }
-    if constexpr (kBlockElems<F> < kSpan) {
-        constexpr int G = kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32;
-        using T = Span<F, G, Round>;
-        for (; at < cols; at += 32 * G, w += T::kBytes) {
-            T s;
-            s.read(w, t);
-            accumulate<T, G>(s, x, at, t, a);
-        }
-    }
-#pragma unroll
-    for (int k = 0; k < V; ++k) {
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1)
-#pragma unroll
-            for (int i = 0; i < 4; ++i) a[k][i] += __shfl_down_sync(0xFFFFFFFFu, a[k][i], off);
-        a[k][0] += a[k][2], a[k][1] += a[k][3];
-        sum[k] = a[k][0] + a[k][1];
     }
 }
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "backend/common/mx_gemm.hpp"
+#include "oldgpu/down_by_column.hpp"
 #include "oldgpu/expert_product.hpp"
 
 namespace basalt::oldgpu {
@@ -16,23 +17,29 @@ struct ExpertActivation {
 class RowExperts final : public ExpertModel {
 public:
     /// `who` begins the messages.
-    RowExperts(ExpertShape shape, ExpertActivation act, const char* who) : act_(act), who_(who) { shape_ = std::move(shape); }
+    RowExperts(ExpertShape shape, ExpertActivation act, const char* who);
     bool rounds() const override;
     uint64_t bytes(int most, int total, bool rounded) const override;
     std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const override;
     bool on_cpu(const Host& h, std::string& err) const override;
+    const core::ExpertForm* ram_form(int layer) const override { return forms_[static_cast<size_t>(layer)].get(); }
+    bool ram_form_on_card() const override { return by_column_; }
 
 private:
+    std::vector<std::shared_ptr<DownByColumn>> forms_;   ///< by layer: after a squared ReLU, an MXFP4 down matrix by columns
+    bool by_column_ = false;                     ///< the cards have a product for every layer's
     ExpertActivation act_;
     const char* who_;
 };
 
+constexpr int kItemsInLaunch = 64;   ///< items that travel in a launch's arguments
 /// Whether row_experts reads rows of this ggml type.
 bool row_format(int type);
 /// One layer's experts in FP32: h[i] = the activation of items[i].blob's gate and up rows times x[items[i].row], then
-/// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats.
+/// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats. Up to kItemsInLaunch items
+/// travel with the launches; more are copied to `on_card`, from page-locked memory that stays as it is until then.
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items,
-                 const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
+                 backend::mx::Item* on_card, const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
 /// x = max(cap tanh(x / cap), 0)^2, or max(x, 0)^2 with cap 0, n values.
 bool relu2_values(cudaStream_t s, float* x, int64_t n, float cap, std::string& err);
 

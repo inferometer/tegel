@@ -1,4 +1,5 @@
 #include "native_expert_parity.hpp"
+#include "../common/failed_checks.hpp"
 
 namespace native_expert_parity_test {
 
@@ -265,6 +266,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
                 (double) f.bytes / us * 1e-3);
     failures += check_nvfp4_multi(f, blob, seed, false);
     failures += check_nvfp4_multi(f, blob, seed, true);
+    basalt::test::failed_checks(failures + (ok ? 0 : 1));
     failures += gpu_nvfp4(f, blob, x, G, U, D, sc, ref, got, s);
     return failures + (ok ? 0 : 1);
 }

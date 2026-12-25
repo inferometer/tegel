@@ -53,12 +53,13 @@ __global__ void block_conv_kernel(const float* __restrict__ x, const float* __re
     const int groups = width / group;
     for (int i = threadIdx.x; i < width; i += kThreads) {
         float v = (k[i / group] + base[i]) * x[r * width + i];
-        if (r > 0) v += (k[groups + i / group] + base[width + i]) * x[(r - 1) * width + i];
+        if (r > 0) v = fmaf(k[groups + i / group] + base[width + i], x[(r - 1) * width + i], v);
         out[r * width + i] = v;
     }
 }
 
 // ---- before the attention: a warp a head, lane l its values 4 l .. 4 l + 3 ---------------------------------------------
+// The sums of two products are written as FMAs: which product a compiler would fuse is its own choice, and the bits with it.
 
 __global__ void prepare_kernel(Prepare p) {
     constexpr int D = kDim / 32, H = kDim / 2;
@@ -83,7 +84,7 @@ __global__ void prepare_kernel(Prepare p) {
             const float2* hi = reinterpret_cast<const float2*>(p.rope.hi) + (pos >> 8) * H;
             const auto angle = [&](int pair) {
                 const float2 a = hi[pair], b = lo[pair];
-                return make_float2(a.x * b.x - a.y * b.y, a.y * b.x + a.x * b.y);
+                return make_float2(fmaf(a.x, b.x, -(a.y * b.y)), fmaf(a.y, b.x, a.x * b.y));
             };
             if (p.adjacent) {
 #pragma unroll
@@ -92,7 +93,7 @@ __global__ void prepare_kernel(Prepare p) {
                     if (pair >= p.sh.rot) continue;
                     const float2 c = angle(pair);
                     const float v = x[i], w = x[i + 1];
-                    x[i] = v * c.x - w * c.y, x[i + 1] = w * c.x + v * c.y;
+                    x[i] = fmaf(v, c.x, -(w * c.y)), x[i + 1] = fmaf(w, c.x, v * c.y);
                 }
             } else {   // value i < 64 and its partner i + 64 sit 16 lanes apart
 #pragma unroll
@@ -101,7 +102,7 @@ __global__ void prepare_kernel(Prepare p) {
                     const int pair = (lane & 15) * D + i;
                     if (pair >= p.sh.rot) continue;
                     const float2 c = angle(pair);
-                    x[i] = lane >= 16 ? x[i] * c.x + other * c.y : x[i] * c.x - other * c.y;
+                    x[i] = fmaf(x[i], c.x, lane >= 16 ? other * c.y : -(other * c.y));
                 }
             }
         }

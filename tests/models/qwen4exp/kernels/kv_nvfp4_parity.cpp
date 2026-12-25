@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "nvfp4_oracle.hpp"
+#include "../../../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -80,6 +81,7 @@ int main() {
                 const float x = sign ? -v : v;
                 bad += nvfp4::e4m3_magnitude_code(x) != nvfp4::e4m3_magnitude_code_by_search(x);
             }
+        basalt::test::failed_checks((int) bad);
         if (bad) {
             std::fprintf(stderr, "FAIL: the E4M3 encode disagrees with the codebook search in %ld cases\n", bad);
             ++g_fail;

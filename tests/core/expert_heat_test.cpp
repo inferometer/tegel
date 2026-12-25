@@ -50,7 +50,9 @@ int main() {
         check(places.size() == S && *places.begin() == 0 && *places.rbegin() == S - 1, "every place has one owner");
         const bool resident = h.slot_of(l, e) != ExpertHeat::kNone;
         const double mine = h.heat(l, e);
+        const int32_t next = h.place_for(l, e, {});
         const int32_t got = h.take(l, e);
+        check(got == next, "an expert is told the place that it then takes");
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the coldest gives way by the margin");
     }
 
@@ -113,7 +115,7 @@ int main() {
     check(g.take(0, 4) == 0 && g.slot_of(0, 0) == ExpertHeat::kNone, "the places left go on changing hands");
     check(g.take(0, 0) == ExpertHeat::kNone, "a lent place is not given out");
     g.reclaim();
-    check(g.take(0, 0) == 2 && g.take(0, 2) == 3 && g.slot_of(0, 1) == 1, "misses take the places given back, however cold");
+    check(g.place_for(0, 0, {}) == 2 && g.take(0, 0) == 2 && g.take(0, 2) == 3 && g.slot_of(0, 1) == 1, "misses take the places given back, however cold");
     check(g.take(0, 5) == ExpertHeat::kNone, "then a place changes hands by heat again");
     // two cards' places: an expert asks for one card's, and that card's coldest gives way
     ExpertHeat t;
@@ -126,7 +128,9 @@ int main() {
             if (const int32_t s = t.slot_of(k / E, k % E); s != ExpertHeat::kNone && (s >= S / 3) == (card == 1)) cold = std::min(cold, t.heat(k / E, k % E));
         const bool resident = t.slot_of(l, e) != ExpertHeat::kNone;
         const double mine = t.heat(l, e);
-        const int32_t got = t.take(l, e, {L}, card == 1 ? ExpertHeat::Card::Second : ExpertHeat::Card::First);
+        const ExpertHeat::Card on = card == 1 ? ExpertHeat::Card::Second : ExpertHeat::Card::First;
+        const int32_t next = t.place_for(l, e, {L}, on), got = t.take(l, e, {L}, on);
+        check(got == next, "and it is told before");
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the card's coldest gives way");
         check(got == ExpertHeat::kNone || (got >= S / 3) == (card == 1), "the place is the card's");
     }
