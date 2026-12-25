@@ -717,6 +717,7 @@ private:
     bool read_expert_layout(const core::ModelFile& file, const std::string& section, int64_t first, std::vector<ExpertLayoutRow>& out);
     bool load_plans();
     bool allocate_runtime();
+    bool allocate_host_tables();
     bool upload_f32_vector(const std::string& name, int64_t count, const float*& out_ptr);
 
     /// `count` > 0: only that many of the rows, from `first` on.
@@ -1972,15 +1973,9 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     d_item_rows_ = alloc_dev<int32_t>(R * K, "expert item rows");
     d_bounds_ = alloc_dev<int32_t>(2 * max_spans_, "expert bounds");
     d_matrices_ = alloc_dev<const void*>(2 * max_spans_, "expert matrices");
-    h_item_rows_ = alloc_host<int32_t>(R * K, "pinned expert item rows");
-    h_bounds_ = alloc_host<int32_t>(2 * max_spans_, "pinned expert bounds");
-    h_matrices_ = alloc_host<const void*>(2 * max_spans_, "pinned expert matrices");
     d_sum_rows_ = alloc_dev<int32_t>(R * K, "rows with expert outputs");
     d_sum_bounds_ = alloc_dev<int32_t>(R * K + max_spans_, "outputs of each row");
-    h_sum_rows_ = alloc_host<int32_t>(R * K, "pinned rows with expert outputs");
-    h_sum_bounds_ = alloc_host<int32_t>(R * K + max_spans_, "pinned outputs of each row");
-    if (!d_sum_rows_ || !d_sum_bounds_ || !h_sum_rows_ || !h_sum_bounds_) return false;
-    if (!d_item_rows_ || !d_bounds_ || !d_matrices_ || !h_item_rows_ || !h_bounds_ || !h_matrices_) return false;
+    if (!d_sum_rows_ || !d_sum_bounds_ || !d_item_rows_ || !d_bounds_ || !d_matrices_) return false;
     if (chunk_rows_ > kCpuRows && ext_.prompt_products != nullptr) {
         backend_ext::PromptProductsArgs pa;
         pa.rows = piece_rows_;
@@ -2081,11 +2076,27 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     scratch_bytes_ = (scratch + 255ull) & ~255ull;
     if (scratch_bytes_ < 256) scratch_bytes_ = 256;
     d_scratch_ = alloc_dev_raw<uint8_t>(static_cast<size_t>(scratch_bytes_), "extension scratch");
-    if (d_scratch_ == nullptr) return false;
+    return d_scratch_ != nullptr;
+}
 
-    // pinned host staging
-    h_R_ = alloc_host<float>(R * D, "pinned R");
-    h_emb_ = alloc_host<float>(R * N, "pinned embedding");
+/// The pinned tables, for chunks of the rows the cards agreed on.
+bool OldGpuQwen4Runtime::allocate_host_tables() {
+    const core::OnDevice on(dev_index_);
+    const size_t R = static_cast<size_t>(chunk_rows_), C = std::min<size_t>(R, kCpuRows), N = static_cast<size_t>(gm_.n_embd);
+    const size_t K = static_cast<size_t>(gm_.n_expert_used);
+    h_item_rows_ = alloc_host<int32_t>(R * K, "pinned expert item rows");
+    h_bounds_ = alloc_host<int32_t>(2 * max_spans_, "pinned expert bounds");
+    h_matrices_ = alloc_host<const void*>(2 * max_spans_, "pinned expert matrices");
+    h_sum_rows_ = alloc_host<int32_t>(R * K, "pinned rows with expert outputs");
+    h_sum_bounds_ = alloc_host<int32_t>(R * K + max_spans_, "pinned outputs of each row");
+    if (!h_item_rows_ || !h_bounds_ || !h_matrices_ || !h_sum_rows_ || !h_sum_bounds_) return false;
+    if (lo_ > 0) {
+        h_R_ = alloc_host<float>(R * static_cast<size_t>(gm_.hc) * N, "pinned R");
+        if (!h_R_) return false;
+    } else {
+        h_emb_ = alloc_host<float>(R * N, "pinned embedding");
+        if (!h_emb_) return false;
+    }
     h_mixed_ = alloc_host<float>(C * N, "pinned mixed");
     h_host_slots_ = alloc_host<float>(C * K * N, "pinned expert outputs");
     h_route_w_ = alloc_host<float>(R * K, "pinned routing weights");
@@ -2102,7 +2113,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
             return false;
         }
     }
-    if (!h_best_ || !h_R_ || !h_emb_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
+    if (!h_best_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
         !h_router_logits_ || !h_logits_)
         return false;
     if (has_ple_) {
@@ -4083,7 +4094,11 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         if (!next->load_plans()) return fail(1, next->err_);
     }
     if (!load_plans()) return fail(1, err_);
-    if (next != nullptr) chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
+    if (next != nullptr) {
+        chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
+        if (!next->allocate_host_tables()) return fail(1, next->err_);
+    }
+    if (!allocate_host_tables()) return fail(1, err_);
     basalt::log::info("basalt generate", "prompt chunks of up to %lld rows", static_cast<long long>(feed_rows()));
     next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
