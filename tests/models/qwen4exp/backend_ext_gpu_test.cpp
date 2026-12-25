@@ -543,8 +543,8 @@ void test_norm_rope() {
 /// Up to kFewRows rows a row alone has the same bits.  More rows take the prompt attention, close but not equal.
 void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
     const int64_t PS = 256, pages = 9, cap = 2051;
-    const int widths[] = {3, 256, 257, 1500, 2051};
     const bool few = rows <= ext::kFewRows;
+    const int widths[] = {3, few ? 64 : 256, 257, 1500, 2051};
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
         const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows);
@@ -635,6 +635,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
             o.new_v += r * KV * D;
             o.ids += r * cap;
             o.steps += r * ext::kQsaStepCount;
+            o.cells = widths[r];   // the short rows take their own launch
             o.attn += r * H * D;
             o.attn_gated += r * H * D;
             run(ops->qsa_decode_attn(*device, plan, o), "qsa_decode_attn");

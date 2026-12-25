@@ -569,10 +569,13 @@ struct QsaAttnPlan {
 /// no host readback, no allocation, no synchronization.
 inline constexpr int64_t kQsaAttnTile = 256;  ///< selected cells one tile of the attention reads
 
-/// Scratch bytes QsaAttnArgs::scratch needs: every tile's maximum, weight sum and weighted value.
+/// Floats of a tile's record: the scores of its cells, which its weighted values, maximum and weight sum replace.
+inline constexpr int64_t qsa_attn_record(int64_t head_dim) { return (head_dim > kQsaAttnTile ? head_dim : kQsaAttnTile) + 2; }
+
+/// Scratch bytes QsaAttnArgs::scratch needs: every tile's record.
 inline constexpr uint64_t qsa_attn_scratch_bytes(int64_t rows, const QsaShape& s, int64_t cap) {
     const int64_t tiles = (cap + kQsaAttnTile - 1) / kQsaAttnTile;
-    return (static_cast<uint64_t>(rows * s.n_head * tiles * (s.head_dim + 2)) * 4ull + 255ull) & ~255ull;
+    return (static_cast<uint64_t>(rows * s.n_head * tiles * qsa_attn_record(s.head_dim)) * 4ull + 255ull) & ~255ull;
 }
 
 struct QsaAttnArgs {
@@ -584,6 +587,7 @@ struct QsaAttnArgs {
     const int32_t* ids = nullptr;       ///< device [rows][cap]
     const int32_t* steps = nullptr;     ///< device [rows][kQsaStepCount]
     int64_t cap = 0;
+    int64_t cells = 0;                  ///< the most cells a row of steps selects, as the host knows it (0: cap)
     float* attn = nullptr;              ///< device [rows][n_head][head_dim] FP32 raw attention output
     float* attn_gated = nullptr;        ///< optional device same shape, gated output
     int rows = 0;

@@ -10,10 +10,12 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace basalt::models::qwen4exp::backend_ext {
 namespace {
@@ -468,7 +470,8 @@ struct QsaAttnKernelArgs {
     const int32_t* page_table;
     float* attn;
     float* attn_gated;
-    float* tiles;  // [rows * n_head][n_tiles][head_dim + 2]: weighted values, maximum, weight sum
+    float* tiles;  // [rows * n_head][n_tiles][record]: the cells' scores, then head_dim weighted values, maximum, weight sum
+    int64_t record;
     int64_t n_tiles;
     int64_t rows;
     int64_t n_head;
@@ -479,103 +482,292 @@ struct QsaAttnKernelArgs {
     int64_t cap;
 };
 
-/// Element d of physical pool row `prow`, for K or V.
+/// Heads one block reads the pool for, elements of a row a thread holds, cells a thread reads at once.
+constexpr int kAttnHeads = 4, kAttnDims = 8, kAttnAhead = 8;
+constexpr int kScoreCells = 8 * kAttnAhead;   ///< cells of a score block
+constexpr int kFewCells = 8 * kAttnAhead;     ///< up to here a head is one launch and its join
+
+/// The physical row of selected cell j of token `row` for KV head `kv`, or -1.
+__device__ __forceinline__ int32_t pool_row(const QsaAttnKernelArgs& a, int row, int kv, int j) {
+    const int32_t cell = a.ids[static_cast<int64_t>(row) * static_cast<int>(a.cap) + j], size = static_cast<int32_t>(a.page_size);
+    if (cell < 0) return -1;
+    const int32_t at = cell / size, page = a.page_table[at];
+    return page < 0 ? -1 : (page * static_cast<int32_t>(a.n_head_kv) + kv) * size + cell - at * size;
+}
+
+/// The head set of a block and the tile records of its heads.
+struct AttnHeads {
+    int row, kv, first, count, width;
+    __device__ __forceinline__ explicit AttnHeads(const QsaAttnKernelArgs& a) {
+        const int group = static_cast<int>(a.group), n_kv = static_cast<int>(a.n_head_kv), sets = (group + kAttnHeads - 1) / kAttnHeads;
+        const int rest = static_cast<int>(blockIdx.y) / sets, set = static_cast<int>(blockIdx.y) - rest * sets;
+        row = rest / n_kv, kv = rest - row * n_kv;
+        first = kv * group + set * kAttnHeads;
+        count = min(kAttnHeads, (kv + 1) * group - first);
+        width = min(a.steps[row * kQsaStepCount + kQsaStepWidth], static_cast<int32_t>(a.cap));
+    }
+    __device__ __forceinline__ float* record(const QsaAttnKernelArgs& a, int h, int tile) const {
+        return a.tiles + (static_cast<int64_t>(row * static_cast<int>(a.n_head) + first + h) * static_cast<int>(a.n_tiles) + tile) * static_cast<int>(a.record);
+    }
+};
+
+/// N elements of a pool row as stored, read whole. `at` gives them as FP32, a non-finite INT8 scale as 0.
+template <bool Int8, int N>
+struct PoolValues;
+template <int N>
+struct PoolValues<false, N> {
+    uint32_t w[N / 2] = {};
+    __device__ __forceinline__ void read(const uint16_t* f16, const int8_t*, const uint16_t*, int64_t at) {
+        using Words = std::conditional_t<N == 8, uint4, uint2>;
+        const Words v = *reinterpret_cast<const Words*>(f16 + at);
+        w[0] = v.x, w[1] = v.y;
+        if constexpr (N == 8) w[2] = v.z, w[3] = v.w;
+    }
+    __device__ __forceinline__ float at(int i) const {
+        return __half2float(__ushort_as_half(static_cast<uint16_t>(w[i >> 1] >> (16 * (i & 1)))));
+    }
+};
+template <int N>
+struct PoolValues<true, N> {
+    uint32_t w[N / 4] = {};
+    float scale = 0.0f;
+    __device__ __forceinline__ void read(const uint16_t*, const int8_t* q8, const uint16_t* scales, int64_t at) {
+        const uint2 v = *reinterpret_cast<const uint2*>(q8 + at);
+        const float sc = __half2float(__ushort_as_half(scales[at / 64]));
+        w[0] = v.x, w[1] = v.y, scale = finite_f32(sc) ? sc : 0.0f;
+    }
+    __device__ __forceinline__ float at(int i) const { return static_cast<float>(static_cast<int8_t>(w[i >> 2] >> (8 * (i & 3)))) * scale; }
+};
+
+/// Element d of physical row `prow` of a pool: read as stored, then as FP32, a non-finite INT8 scale as 0.
 template <bool Int8>
-__device__ __forceinline__ float pool_value(const uint16_t* f16, const int8_t* q8, const uint16_t* q8_scale, int64_t prow,
-                                            int64_t head_dim, int d) {
-    if constexpr (!Int8) {
-        return __half2float(__ushort_as_half(f16[prow * head_dim + d]));
-    } else {
-        const float sc = __half2float(__ushort_as_half(q8_scale[prow * (head_dim / 64) + d / 64]));
-        return finite_f32(sc) ? static_cast<float>(q8[prow * head_dim + d]) * sc : 0.0f;
+struct PoolValue {
+    int32_t code;
+    uint32_t scale;
+    __device__ __forceinline__ void read(const uint16_t* f16, const int8_t* q8, const uint16_t* scales, int64_t prow, int64_t head_dim, int d) {
+        if constexpr (Int8) code = q8[prow * head_dim + d], scale = scales[prow * (head_dim / 64) + d / 64];
+        else code = f16[prow * head_dim + d];
+    }
+    __device__ __forceinline__ float value() const {
+        if constexpr (!Int8) return __half2float(__ushort_as_half(static_cast<uint16_t>(code)));
+        const float sc = __half2float(__ushort_as_half(static_cast<uint16_t>(scale)));
+        return finite_f32(sc) ? static_cast<float>(code) * sc : 0.0f;
+    }
+};
+
+/// The sums over the warp of 2 Off values a lane, sum i on lane i for Off = 16: lanes at distance 16, 8, 4, 2, 1, each step
+/// folding two halves of the sums into one shuffle.
+template <int Off>
+__device__ __forceinline__ float warp_sums(const float (&s)[2 * Off]) {
+    const bool high = (threadIdx.x & Off) != 0;
+    float t[Off];
+#pragma unroll
+    for (int i = 0; i < Off; ++i) t[i] = (high ? s[i + Off] : s[i]) + __shfl_xor_sync(0xFFFFFFFFu, high ? s[i] : s[i + Off], Off);
+    if constexpr (Off == 1) return t[0];
+    else return warp_sums<Off / 2>(t);
+}
+
+/// The scores of kScoreCells selected cells for a block's heads, into their tile records.  A warp reads the keys of
+/// kAttnAhead cells at once, a lane every 32nd element; a branch around a read would make the warp wait for each cell.
+template <bool Int8>
+__global__ void qsa_attn_scores_kernel(QsaAttnKernelArgs a) {
+    constexpr int kSteps = kAttnDims;   // a row of at most 32 * kAttnDims elements
+    const AttnHeads heads(a);
+    const int lane = threadIdx.x & 31, D = static_cast<int>(a.head_dim);
+    const int cell0 = static_cast<int>(blockIdx.x) * kScoreCells + (threadIdx.x >> 5) * kAttnAhead;
+    if (cell0 >= heads.width) return;
+    const int mine = cell0 + (lane & (kAttnAhead - 1));
+    const int32_t prow = mine < heads.width ? pool_row(a, heads.row, heads.kv, mine) : -1;
+    PoolValue<Int8> key[kAttnAhead][kSteps];
+    float q[kAttnHeads][kSteps], s[32];
+#pragma unroll
+    for (int c = 0; c < kAttnAhead; ++c) {
+        const int32_t r = max(__shfl_sync(0xFFFFFFFFu, prow, c), 0);   // a cell without a row reads row 0; its score is not used
+#pragma unroll
+        for (int u = 0; u < kSteps; ++u) key[c][u].read(a.k_pool, a.k_q, a.k_scale, r, D, min(lane + 32 * u, D - 1));
+    }
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h) {
+        const float* from = a.q + (heads.row * a.n_head + heads.first + min(h, heads.count - 1)) * a.head_dim;
+#pragma unroll
+        for (int u = 0; u < kSteps; ++u) q[h][u] = from[min(lane + 32 * u, D - 1)];
+    }
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h)
+#pragma unroll
+        for (int u = 0; u < kSteps; ++u) q[h][u] = lane + 32 * u < D ? q[h][u] : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s[i] = 0.0f;
+#pragma unroll
+    for (int c = 0; c < kAttnAhead; ++c)
+#pragma unroll
+        for (int u = 0; u < kSteps; ++u) {
+            const float k = lane + 32 * u < D ? key[c][u].value() : 0.0f;
+#pragma unroll
+            for (int h = 0; h < kAttnHeads; ++h) s[h * kAttnAhead + c] = fmaf(k, q[h][u], s[h * kAttnAhead + c]);
+        }
+    const float dot = warp_sums<16>(s);
+    const int h = lane / kAttnAhead;
+    if (h < heads.count && mine < heads.width)
+        heads.record(a, h, mine / static_cast<int>(kQsaAttnTile))[mine % static_cast<int>(kQsaAttnTile)] = prow >= 0 ? dot * rsqrt_f32(static_cast<float>(D)) : -INFINITY;
+}
+
+/// One tile of the selected cells for a block's heads: a softmax over the tile, normalised by its own maximum.  A warp
+/// owns every eighth cell and a thread kAttnDims elements of its rows.  The record's scores give way to the result.
+template <bool Int8>
+__global__ void qsa_attn_tile_kernel(QsaAttnKernelArgs a) {
+    constexpr int kTile = static_cast<int>(kQsaAttnTile), kWarps = 8, kBatches = kTile / kWarps / kAttnAhead;
+    __shared__ float weight[kAttnHeads][kTile];
+    __shared__ float acc[kWarps][kAttnHeads][32 * kAttnDims];
+    __shared__ float red[kAttnHeads][kWarps];
+    __shared__ int32_t rows_of[kTile];
+    const AttnHeads heads(a);
+    const int tile = static_cast<int>(blockIdx.x), cells = min(heads.width - tile * kTile, kTile);
+    if (cells <= 0) return;
+    const int D = static_cast<int>(a.head_dim), tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, d0 = lane * kAttnDims;
+
+    float w[kAttnHeads], m[kAttnHeads];
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h) w[h] = h < heads.count && tid < cells ? heads.record(a, h, tile)[tid] : -INFINITY;
+    rows_of[tid] = tid < cells ? pool_row(a, heads.row, heads.kv, tile * kTile + tid) : -1;
+    __syncthreads();
+
+    using Values = PoolValues<Int8, kAttnDims>;
+    const auto read = [&](Values (&v)[kAttnAhead], int batch) {
+#pragma unroll
+        for (int c = 0; c < kAttnAhead; ++c) {
+            const int32_t r = max(rows_of[(batch * kAttnAhead + c) * kWarps + warp], 0);   // no row: row 0, not used
+            v[c].read(a.v_pool, a.v_q, a.v_scale, static_cast<int64_t>(r) * D + min(d0, D - kAttnDims));
+        }
+    };
+    Values now[kAttnAhead], next[kAttnAhead];
+    read(now, 0);
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h) {
+        m[h] = w[h];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) m[h] = max_f32(m[h], __shfl_xor_sync(0xFFFFFFFFu, m[h], off));
+        if (lane == 0) red[h][warp] = m[h];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h) {
+#pragma unroll
+        for (int k = 0; k < kWarps; ++k) m[h] = max_f32(m[h], red[h][k]);
+        w[h] = tid >= cells || m[h] == -INFINITY ? 0.0f : math::exp_f32(w[h] - m[h]);
+        weight[h][tid] = w[h];
+    }
+    __syncthreads();
+
+    float sum[kAttnHeads][kAttnDims] = {};
+#pragma unroll 1
+    for (int b = 0; b < kBatches; ++b) {
+        if (b + 1 < kBatches) read(next, b + 1);
+#pragma unroll
+        for (int c = 0; c < kAttnAhead; ++c) {
+            const bool live = rows_of[(b * kAttnAhead + c) * kWarps + warp] >= 0;
+            float v[kAttnDims];
+#pragma unroll
+            for (int i = 0; i < kAttnDims; ++i) v[i] = live ? now[c].at(i) : 0.0f;
+#pragma unroll
+            for (int h = 0; h < kAttnHeads; ++h) {
+                const float p = weight[h][(b * kAttnAhead + c) * kWarps + warp];
+#pragma unroll
+                for (int i = 0; i < kAttnDims; ++i) sum[h][i] = fmaf(p, v[i], sum[h][i]);
+            }
+            now[c] = next[c];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h)
+#pragma unroll
+        for (int i = 0; i < kAttnDims; ++i) acc[warp][h][d0 + i] = sum[h][i];
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h) {   // the weights' sum: lanes at distance 16, 8, 4, 2, 1, then the warps in order
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) w[h] += __shfl_down_sync(0xFFFFFFFFu, w[h], off);
+        if (lane == 0) red[h][warp] = w[h];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < kAttnHeads; ++h) {
+        if (h >= heads.count) break;
+        float* out = heads.record(a, h, tile);
+        float v = 0.0f, l = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kWarps; ++k) v += acc[k][h][tid];
+        if (tid < D) out[tid] = v;
+        if (tid != h) continue;
+#pragma unroll
+        for (int k = 0; k < kWarps; ++k) l += red[h][k];
+        out[D] = m[h], out[D + 1] = l;
     }
 }
 
-/// One tile of one head's selected cells: a softmax over the tile, normalised by its own maximum.  A warp owns every
-/// eighth cell and a lane every 32nd element.
+/// The record of a head's only tile, of at most kFewCells cells, in one launch: the scores and sums of the two kernels above
+/// in their order, a block a head.
 template <bool Int8>
-__global__ void qsa_attn_tile_kernel(QsaAttnKernelArgs a) {
-    extern __shared__ float smem[];
-    constexpr int kTile = static_cast<int>(kQsaAttnTile);
-    constexpr int kAhead = 8;   // pool values of a lane read at once
-    float* weight = smem;       // [kTile]
-    float* acc = smem + kTile;  // [8][head_dim]
-    __shared__ int32_t rows_of[kTile];
-    __shared__ float red[8];
-    const int64_t tile = blockIdx.x;
-    const int64_t hr = blockIdx.y;
-    const int64_t row = hr / a.n_head, head = hr % a.n_head;
-    const int64_t width = min(static_cast<int64_t>(a.steps[row * kQsaStepCount + kQsaStepWidth]), a.cap);
-    const int64_t left = width - tile * kTile;
-    if (left <= 0) return;
-    const int cells = static_cast<int>(min(left, static_cast<int64_t>(kTile)));
-    const int32_t* ids = a.ids + row * a.cap + tile * kTile;
-    const float* q = a.q + hr * a.head_dim;
-    const int D = static_cast<int>(a.head_dim);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const float scale = rsqrt_f32(static_cast<float>(D));
+__global__ void qsa_attn_few_kernel(QsaAttnKernelArgs a) {
+    constexpr int kWarps = 8, kSteps = kAttnDims;
+    __shared__ float weight[kFewCells], acc[kWarps][32 * kAttnDims], red[kWarps];
+    __shared__ int32_t rows_of[kFewCells];
+    const int head = static_cast<int>(blockIdx.x), n_head = static_cast<int>(a.n_head), row = head / n_head, D = static_cast<int>(a.head_dim);
+    const int kv = (head - row * n_head) / static_cast<int>(a.group), tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int cells = min(min(a.steps[row * kQsaStepCount + kQsaStepWidth], static_cast<int32_t>(a.cap)), kFewCells);
+    if (cells <= 0) return;
+    if (tid < kFewCells) rows_of[tid] = tid < cells ? pool_row(a, row, kv, tid) : -1;
+    __syncthreads();
 
-    if (tid < cells) {
-        const int32_t cell = ids[tid];
-        const int32_t page = cell < 0 ? -1 : a.page_table[cell / a.page_size];
-        rows_of[tid] = page < 0 ? -1
-                                : static_cast<int32_t>((page * a.n_head_kv + head / a.group) * a.page_size +
-                                                       cell % a.page_size);
+    PoolValue<Int8> key[kAttnAhead][kSteps], val[kAttnAhead][kSteps];
+    float q[kSteps];
+    int32_t at[kAttnAhead];
+#pragma unroll
+    for (int c = 0; c < kAttnAhead; ++c) {
+        at[c] = rows_of[c * kWarps + warp];
+#pragma unroll
+        for (int u = 0; u < kSteps; ++u) key[c][u].read(a.k_pool, a.k_q, a.k_scale, max(at[c], 0), D, min(lane + 32 * u, D - 1));
     }
-    __syncthreads();
-    for (int j = warp; j < cells; j += 8) {
-        const int32_t prow = rows_of[j];
+#pragma unroll
+    for (int u = 0; u < kSteps; ++u) q[u] = a.q[static_cast<int64_t>(head) * D + min(lane + 32 * u, D - 1)];
+#pragma unroll
+    for (int c = 0; c < kAttnAhead; ++c) {
         float dot = 0.0f;
-        if (prow >= 0)
-            for (int d = lane; d < D; d += 32 * kAhead) {
-                float k[kAhead];
 #pragma unroll
-                for (int u = 0; u < kAhead; ++u)
-                    k[u] = d + 32 * u < D ? pool_value<Int8>(a.k_pool, a.k_q, a.k_scale, prow, D, d + 32 * u) : 0.0f;
+        for (int u = 0; u < kSteps; ++u) dot = lane + 32 * u < D ? fmaf(key[c][u].value(), q[u], dot) : dot;
 #pragma unroll
-                for (int u = 0; u < kAhead; ++u)
-                    if (d + 32 * u < D) dot = fmaf(k[u], q[d + 32 * u], dot);
-            }
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
-        if (lane == 0) weight[j] = prow >= 0 ? dot * scale : -INFINITY;
+        if (lane == 0) weight[c * kWarps + warp] = at[c] >= 0 ? dot * rsqrt_f32(static_cast<float>(D)) : -INFINITY;
+#pragma unroll
+        for (int u = 0; u < kSteps; ++u) val[c][u].read(a.v_pool, a.v_q, a.v_scale, max(at[c], 0), D, min(lane + 32 * u, D - 1));
     }
     __syncthreads();
-    float m = tid < cells ? weight[tid] : -INFINITY;
+    float m = -INFINITY;
+#pragma unroll
+    for (int c = 0; c < kFewCells / 32; ++c) m = max_f32(m, weight[32 * c + lane]);
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) m = max_f32(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
-    if (lane == 0) red[warp] = m;
     __syncthreads();
-    for (int w = 0; w < 8; ++w) m = max_f32(m, red[w]);
+    const float w = tid < cells && m != -INFINITY ? math::exp_f32(weight[tid] - m) : 0.0f;
     __syncthreads();
-    if (tid < cells) weight[tid] = m == -INFINITY ? 0.0f : math::exp_f32(weight[tid] - m);
-    for (int d = tid; d < 8 * D; d += 256) acc[d] = 0.0f;
+    if (tid < kFewCells) weight[tid] = w;
     __syncthreads();
-    float* mine = acc + warp * D;
-    for (int j = warp; j < cells; j += 8) {
-        const int32_t prow = rows_of[j];
-        if (prow < 0) continue;
-        const float p = weight[j];
-        for (int d = lane; d < D; d += 32 * kAhead) {
-            float v[kAhead];
+    float sum[kSteps] = {};
 #pragma unroll
-            for (int u = 0; u < kAhead; ++u)
-                v[u] = d + 32 * u < D ? pool_value<Int8>(a.v_pool, a.v_q, a.v_scale, prow, D, d + 32 * u) : 0.0f;
+    for (int c = 0; c < kAttnAhead; ++c) {
+        const float p = weight[c * kWarps + warp];
 #pragma unroll
-            for (int u = 0; u < kAhead; ++u)
-                if (d + 32 * u < D) mine[d + 32 * u] = fmaf(p, v[u], mine[d + 32 * u]);
-        }
+        for (int u = 0; u < kSteps; ++u) sum[u] = fmaf(p, at[c] >= 0 ? val[c][u].value() : 0.0f, sum[u]);
     }
+#pragma unroll
+    for (int u = 0; u < kSteps; ++u) acc[warp][lane + 32 * u] = sum[u];
     __syncthreads();
-    float* out = a.tiles + (hr * a.n_tiles + tile) * (D + 2);
-    for (int d = tid; d < D; d += 256) {
-        float v = 0.0f;
-        for (int w = 0; w < 8; ++w) v += acc[w * D + d];
-        out[d] = v;
-    }
-    const float l = block_sum_256_qsa(tid < cells ? weight[tid] : 0.0f, red);
-    if (tid == 0) {
-        out[D] = m;
-        out[D + 1] = l;
-    }
+    float* out = a.tiles + static_cast<int64_t>(head) * a.n_tiles * a.record;
+    float v = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kWarps; ++k) v += acc[k][tid];
+    if (tid < D) out[tid] = v;
+    const float l = block_sum_256_qsa(w, red);
+    if (tid == 0) out[D] = m, out[D + 1] = l;
 }
 
 /// Joins a head's tiles: each is rescaled from its own maximum to the head's.
@@ -586,13 +778,13 @@ __global__ void qsa_attn_join_kernel(QsaAttnKernelArgs a) {
     const int64_t hr = i / D, d = i % D, row = hr / a.n_head;
     const int64_t width = min(static_cast<int64_t>(a.steps[row * kQsaStepCount + kQsaStepWidth]), a.cap);
     const int64_t tiles = width > 0 ? (width + kQsaAttnTile - 1) / kQsaAttnTile : 0;
-    const float* t = a.tiles + hr * a.n_tiles * (D + 2);
+    const float* t = a.tiles + hr * a.n_tiles * a.record;
     float m = -INFINITY;
-    for (int64_t k = 0; k < tiles; ++k) m = max_f32(m, t[k * (D + 2) + D]);
+    for (int64_t k = 0; k < tiles; ++k) m = max_f32(m, t[k * a.record + D]);
     float v = 0.0f, l = 0.0f;
     if (m != -INFINITY)
         for (int64_t k = 0; k < tiles; ++k) {
-            const float* tk = t + k * (D + 2);
+            const float* tk = t + k * a.record;
             const float w = math::exp_f32(tk[D] - m);
             v = fmaf(w, tk[d], v);
             l = fmaf(w, tk[D + 1], l);
@@ -625,7 +817,10 @@ bool shape_select_ok(const QsaShape& s, std::string& why) {
 bool shape_attn_ok(const QsaShape& s, QsaKvMode mode, std::string& why) {
     if (s.n_head <= 0 || s.n_head_kv <= 0) { why = "n_head and n_head_kv must be positive"; return false; }
     if (s.n_head % s.n_head_kv != 0) { why = "n_head must be a multiple of n_head_kv"; return false; }
-    if (s.head_dim <= 0 || (s.head_dim % 4) != 0) { why = "head_dim must be positive and a multiple of 4"; return false; }
+    if (s.head_dim <= 0 || s.head_dim % kAttnDims != 0 || s.head_dim > 32 * kAttnDims) {
+        why = "head_dim must be a multiple of 8 up to 256";
+        return false;
+    }
     if (s.page_size <= 0) { why = "page_size must be positive"; return false; }
     if (mode == QsaKvMode::INT8 && (s.head_dim % 64) != 0) {
         why = "INT8 KV requires head_dim to be a multiple of 64";
@@ -762,10 +957,6 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
             return err(std::string(who) + ": INT8 pools need k_q, v_q, k_scale and v_scale");
     }
     const int64_t D = plan.shape.head_dim;
-    // the tile kernel's dynamic part: a weight per cell and one row of values per warp
-    const size_t smem = static_cast<size_t>(kQsaAttnTile + 8 * D) * sizeof(float);
-    if (smem + kQsaAttnTile * sizeof(int32_t) + 8 * sizeof(float) > 48 * 1024)
-        return err(std::string(who) + ": head_dim exceeds the portable kernel shared-memory limit");
     const int64_t n_head = plan.shape.n_head;
     const int64_t n_head_kv = plan.shape.n_head_kv;
     const int64_t rows = args.rows;
@@ -827,7 +1018,7 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
     }
 
     if (prompt && prompt_qsa_ready(plan.shape, rows)) return prompt_qsa(plan, args);
-    const int64_t tiles = (args.cap + kQsaAttnTile - 1) / kQsaAttnTile;
+    const int64_t cells = args.cells > 0 ? std::min(args.cells, args.cap) : args.cap, tiles = (cells + kQsaAttnTile - 1) / kQsaAttnTile;
     QsaAttnKernelArgs ka{args.q,
                          args.q_full,
                          args.new_k,
@@ -844,6 +1035,7 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
                          args.attn,
                          args.attn_gated,
                          static_cast<float*>(args.scratch.data),
+                         qsa_attn_record(D),
                          tiles,
                          rows,
                          n_head,
@@ -852,11 +1044,14 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
                          D,
                          plan.shape.page_size,
                          args.cap};
-    const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(rows * n_head));
-    if (plan.kv_mode == QsaKvMode::INT8)
-        qsa_attn_tile_kernel<true><<<grid, 256, smem, stream>>>(ka);
-    else
-        qsa_attn_tile_kernel<false><<<grid, 256, smem, stream>>>(ka);
+    const auto launch = [&]<bool Int8>() {
+        if (cells <= kFewCells) return qsa_attn_few_kernel<Int8><<<static_cast<unsigned>(rows * n_head), 256, 0, stream>>>(ka);
+        const auto sets = static_cast<unsigned>(rows * n_head_kv * ((ka.group + kAttnHeads - 1) / kAttnHeads));
+        qsa_attn_scores_kernel<Int8><<<dim3(static_cast<unsigned>((cells + kScoreCells - 1) / kScoreCells), sets), 256, 0, stream>>>(ka);
+        qsa_attn_tile_kernel<Int8><<<dim3(static_cast<unsigned>(tiles), sets), 256, 0, stream>>>(ka);
+    };
+    if (plan.kv_mode == QsaKvMode::INT8) launch.template operator()<true>();
+    else launch.template operator()<false>();
     if (Result r = launch_check("qsa attention tiles"); !r.ok()) return r;
     qsa_attn_join_kernel<<<join_blocks, 256, 0, stream>>>(ka);
     return launch_check("qsa attention");
