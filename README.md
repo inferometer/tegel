@@ -10,7 +10,7 @@ and its requirements are for Blackwell cards and do not apply here.
 
 | | Runs on old cards |
 |---|---|
-| Tuned | Qwen4-35B-A3B, [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards), [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`; run on an RTX 3070 with an RTX 2070 SUPER, not yet on a GTX 10) |
+| Tuned | Qwen4-35B-A3B, [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards), [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`; run on an RTX 2080 Ti and on an RTX 3070 with an RTX 2070 SUPER, not yet on a GTX 10) |
 | Runs, less tuned | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md), [Inkling 2 Mini](docs/oldgpu/INKLING2.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [Nemotron Cascade 3](docs/models/nemotron-cascade3.md); each page says what has been tested |
 | Not yet | the other models, images and video |
 
