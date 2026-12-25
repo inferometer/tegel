@@ -1,0 +1,37 @@
+// src/oldgpu/cells.hpp - how a runtime gives out its attention caches so that a chat can be parked
+// (model::Conversation::cells and copy_cells): for caches with one row a position.
+#pragma once
+
+#include "basalt/core/on_device.hpp"
+#include "model/conversation_session.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+
+namespace basalt::oldgpu {
+
+/// A layer's cells below `positions`: where each of its caches starts on `device`, two at most, and the bytes of a row.
+struct CacheRows {
+    void* at = nullptr;
+    size_t row_bytes = 0;
+};
+inline model::ConversationCells cells_of(int device, int64_t positions, int64_t heads, int64_t head_dim, std::initializer_list<CacheRows> caches) {
+    model::ConversationCells c;
+    c.device = device;
+    c.shape.cells = positions, c.shape.page_size = 1, c.shape.heads = heads, c.shape.head_dim = head_dim;
+    size_t i = 0;
+    for (const CacheRows& r : caches) c.parts[i++] = {static_cast<uint8_t*>(r.at), static_cast<size_t>(positions) * r.row_bytes};
+    return c;
+}
+
+/// Copies between host memory and a cache behind the work on `stream`, which is `device`'s, and waits for it.
+inline bool copy_cells(int device, cudaStream_t stream, void* to, const void* from, size_t bytes, bool to_host) {
+    const core::OnDevice on(device);
+    return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+           cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+}  // namespace basalt::oldgpu

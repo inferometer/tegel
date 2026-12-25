@@ -10,8 +10,11 @@
 #include "oldgpu/mxfp4_by_column.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <set>
+#include <type_traits>
+#include <utility>
 
 namespace basalt::oldgpu {
 namespace mmq = prefill::mmq;
@@ -38,31 +41,38 @@ class Products final : public ExpertProduct {
 public:
     Products(const ExpertShape& s, ExpertActivation act, bool by_column) : s_(s), act_(act), by_column_(by_column) {}
     ~Products() override {
-        auto& mem = backend::WeightMemory::instance();
-        for (void* p : {static_cast<void*>(items_d_), static_cast<void*>(hidden_), static_cast<void*>(sums_), rounded_, static_cast<void*>(same_)})
-            if (p != nullptr) mem.free(p);
+        for (void* p : owned_) backend::WeightMemory::instance().free(p);
         cudaFreeHost(items_h_);
         cudaFreeHost(tables_);
     }
 
-    bool open(int most, int total, bool rounded, std::string& err) {
-        auto& mem = backend::WeightMemory::instance();
+    /// The buffers' bytes: the items, the hidden values, by_column's sums, the rounded rows, i at i.
+    static std::array<size_t, 5> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
+        return {static_cast<size_t>(total) * sizeof(mx::Item), static_cast<size_t>(most) * hidden_width(s, rounded) * 4, by_column ? by_column_sums(s.n_in) * 4 : 0,
+                rounded ? mmq::q8_bytes(most, std::max(s.n_in, s.n_ff)) : 0, rounded ? static_cast<size_t>(most) * 4 : 0};
+    }
+    static size_t aligned(size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+    bool open(int most, int total, bool rounded, uint8_t* at, std::string& err) {
         most_ = static_cast<size_t>(most);
-        const size_t n = static_cast<size_t>(total) * sizeof(mx::Item);
-        cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n, cudaHostAllocDefault);
-        if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&items_d_), n);
-        if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&hidden_), most_ * hidden_width(s_, rounded) * 4);
-        if (e == cudaSuccess && by_column_) e = mem.alloc(reinterpret_cast<void**>(&sums_), by_column_sums(s_.n_in) * 4);
-        if (e == cudaSuccess && rounded) {
+        shared_ = at != nullptr;
+        const std::array<size_t, 5> n = sizes(s_, most, total, rounded, by_column_);
+        cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n[0], cudaHostAllocDefault);
+        const auto take = [&](auto*& p, size_t bytes) {
+            if (e != cudaSuccess || bytes == 0) return;
+            void* got = at;
+            if (shared_) at += aligned(bytes);
+            else if ((e = backend::WeightMemory::instance().alloc(&got, bytes)) == cudaSuccess) owned_.push_back(got);
+            p = static_cast<std::remove_reference_t<decltype(p)>>(got);
+        };
+        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]);
+        if (rounded) {
             // a launch's tables: two pointers and a bound an expert and one more bound, two rows a pair
             const size_t bytes = static_cast<size_t>(total) * 8 + static_cast<size_t>(s_.n_expert) * (20 + 4 + 8);
-            e = mem.alloc(&rounded_, mmq::q8_bytes(most, std::max(s_.n_in, s_.n_ff)));
-            if (e == cudaSuccess) e = mem.alloc(reinterpret_cast<void**>(&same_), most_ * 4);
             if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_), bytes, cudaHostAllocMapped);
         }
         if (e != cudaSuccess) return err = std::string("the experts' buffers: ") + cudaGetErrorString(e), false;
         if (!rounded) return true;
-        mmq::iota(same_, most, nullptr);
         std::set<int> up, down;
         for (const ExpertLayer& l : s_.layers) {
             rounds_.push_back(layer_rounds(s_, l, act_));
@@ -74,7 +84,7 @@ public:
         return true;
     }
 
-    void begin() override { n_items_ = 0, used_ = 0; }
+    void begin() override { n_items_ = 0, used_ = 0, stale_ |= shared_; }
 
     bool exact(cudaStream_t s, const Launch& l, std::string& err) override {
         const ExpertLayer& at = s_.layers[static_cast<size_t>(l.layer)];
@@ -108,6 +118,7 @@ public:
         if (!rounds_[static_cast<size_t>(l.layer)]) return exact(s, l, err);
         const std::vector<Work>& work = *l.work;
         if (work.empty()) return true;
+        if (std::exchange(stale_, false)) mmq::iota(same_, static_cast<int64_t>(most_), s);
         const size_t n = work.size();
         size_t pairs = 0, longest = 0;
         for (const Work& w : work) pairs += w.pairs->size(), longest = std::max(longest, w.pairs->size());
@@ -175,6 +186,9 @@ private:
     std::unique_ptr<mmq::Context> products_;
     void* rounded_ = nullptr;
     int32_t* same_ = nullptr;     ///< i at i
+    std::vector<void*> owned_;    ///< device memory of its own
+    bool shared_ = false;         ///< or none: others write into the buffers between two layers
+    bool stale_ = true;           ///< same_ has yet to be written
     uint8_t* tables_ = nullptr;   ///< page-locked; the card reads them in place: a copy would wait behind the experts on their way up
     size_t used_ = 0;
 };
@@ -209,12 +223,12 @@ bool RowExperts::rounds() const {
 }
 
 uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
-    const uint64_t n = static_cast<uint64_t>(most);
-    return (by_column_ ? by_column_sums(shape_.n_in) * 4 : 0) + static_cast<uint64_t>(total) * sizeof(mx::Item) + n * hidden_width(shape_, rounded) * 4 +
-           (rounded ? mmq::q8_bytes(most, std::max(shape_.n_in, shape_.n_ff)) + n * 4 : 0);
+    uint64_t bytes = 0;
+    for (const size_t n : Products::sizes(shape_, most, total, rounded, by_column_)) bytes += Products::aligned(n);
+    return bytes;
 }
 
-std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounded, std::string& err) const {
+std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounded, uint8_t* at, std::string& err) const {
     const float g = act_.gate_softcap, u = act_.up_softcap;
     if (shape_.gated ? (g > 0.0f) != (u > 0.0f) : g != 0.0f) return err = std::string(who_) + ": a gated expert has both soft caps or none, another none on a gate", nullptr;
     const auto reads = [](int type, int cols) {
@@ -231,7 +245,7 @@ std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounde
         if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;
     }
     auto p = std::make_unique<Products>(shape_, act_, by_column_);
-    return p->open(most, total, rounded, err) ? std::move(p) : nullptr;
+    return p->open(most, total, rounded, at, err) ? std::move(p) : nullptr;
 }
 
 bool RowExperts::on_cpu(const Host& h, std::string& err) const {

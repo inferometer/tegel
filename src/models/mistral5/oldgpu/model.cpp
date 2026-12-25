@@ -7,6 +7,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -206,9 +207,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         stages_.push_back(&second_->stage);
     }
     for (const Stage* t : stages_)
-        basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB",
+        basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB, %lld of the experts' places lent to prompt chunks over %d tokens",
                           t->device(), t->blocks(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
-                          static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB);
+                          static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB,
+                          static_cast<long long>(t->experts().lendable()), Stage::kPiece);
     if (helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
@@ -265,6 +267,28 @@ void Model::running_state(core::RunningState& s) const {
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
     s.peer_device = second_->stage.device();
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    for (const Stage* s : stages_)
+        for (int l = 0; l < s->n_caches(); ++l) {
+            const Cache c = s->cache(l);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 2, kSdsaHeadDim, {{c.kv, kKvRowBytes}, {c.idx, kIdxRowBytes}}));
+        }
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    for (const Stage* s : stages_)
+        if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
+    return false;
+}
+
+uint64_t Model::weights_in_file() const {
+    uint64_t n = 0;
+    for (const Stage* s : stages_) n += s->experts().in_file_bytes();
+    return n;
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {

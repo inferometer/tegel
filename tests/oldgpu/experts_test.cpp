@@ -14,22 +14,24 @@
 namespace {
 using namespace basalt::oldgpu;
 
-constexpr int kExperts = 48, kUsed = 4, kWidth = 256, kPart = 64, kRows = 600;   // a result: four parts of 64 values
+constexpr int kExperts = 48, kUsed = 4, kWidth = 256, kPart = 64, kRows = 600, kOwn = 100;
+constexpr uint64_t kLent = 9u << 20;   // a result: four parts of 64 values
 int failures = 0;
 void check(bool ok, const std::string& what) {
     std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     failures += !ok;
 }
 
-/// Up to three layers of experts. A pair's "product": its expert's first and last bytes, its row's first, and what follows
+/// Up to six layers of experts, of three sizes. A pair's "product": its expert's first and last bytes, its row's first, and what follows
 /// the expert.
 class Named final : public ExpertModel {
 public:
     /// `form`: RAM holds the experts in a form of its own, and `on_card`: the exact product wants them so.
     explicit Named(size_t layers, bool form = false, bool on_card = false) : on_card_(on_card) {
         shape_.n_in = kWidth, shape_.n_ff = 64, shape_.n_expert = kExperts, shape_.n_used = kUsed;
-        for (const auto& [bytes, tail] : {std::pair<size_t, size_t>{1u << 20, 72}, {655396, 0}, {1200004, 256}}) {
-            if (shape_.layers.size() == layers) break;
+        constexpr std::pair<size_t, size_t> kSizes[] = {{1u << 20, 72}, {655396, 0}, {1200004, 256}};
+        for (size_t l = 0; l < layers; ++l) {
+            const auto [bytes, tail] = kSizes[l % 3];
             shape_.layers.push_back({0, 0, section_, bytes, 0, bytes / 2, tail});
             forms_.push_back(form ? std::make_unique<SwappedHalves>(bytes) : nullptr);
             section_ += kExperts * bytes;
@@ -38,8 +40,8 @@ public:
     uint64_t section() const { return section_; }
     bool rounds() const override { return true; }
     const basalt::core::ExpertForm* ram_form(int layer) const override { return forms_[static_cast<size_t>(layer)].get(); }
-    uint64_t bytes(int, int, bool) const override { return 0; }
-    std::unique_ptr<ExpertProduct> make(int, int, bool, std::string&) const override { return std::make_unique<Product>(shape_); }
+    uint64_t bytes(int most, int, bool) const override { return static_cast<uint64_t>(most) * kWidth * 4; }
+    std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, uint8_t* at, std::string&) const override { return std::make_unique<Product>(shape_, at, at == nullptr ? 0 : bytes(most, total, rounded)); }
     bool ram_form_on_card() const override { return on_card_; }
     bool on_cpu(const Host& h, std::string&) const override {
         const ExpertLayer& l = shape_.layers[static_cast<size_t>(h.layer)];
@@ -58,7 +60,7 @@ public:
 private:
     class Product final : public ExpertProduct {
     public:
-        explicit Product(const ExpertShape& s) : s_(s) {}
+        Product(const ExpertShape& s, uint8_t* at, size_t bytes) : s_(s), at_(at), bytes_(bytes) {}
         void begin() override {}
         bool exact(cudaStream_t s, const Launch& l, std::string& err) override { return copy(s, l, 0, err); }
         bool rounded(cudaStream_t s, const Launch& l, std::string& err) override { return copy(s, l, 0x3f, err); }
@@ -71,6 +73,7 @@ private:
             const auto put = [&](void* to, const void* from, size_t n) {
                 if (bad == cudaSuccess && n > 0) bad = cudaMemcpyAsync(to, from, n, cudaMemcpyDeviceToDevice, s);
             };
+            if (at_ != nullptr) bad = cudaMemsetAsync(at_, 0xff, bytes_, s);   // memory it was lent
             size_t i = 0;
             for (const Work& w : *l.work)
                 for (const int32_t p : *w.pairs) {
@@ -86,6 +89,8 @@ private:
             return bad == cudaSuccess;
         }
         const ExpertShape& s_;
+        uint8_t* at_;
+        size_t bytes_;
     };
     bool on_card_ = false;
     uint64_t section_ = 0;
@@ -149,14 +154,15 @@ private:
 /// A tier over a model's experts, room for `resident` of the first layer's on each card, and the stage around it.
 class Bench {
 public:
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram)
-        : model_(model), section_(section) {
+    /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows.
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0)
+        : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
-        s.max_rows = kRows, s.full_chunks = true, s.device = main_card, s.helper = helper, s.stream = stream;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         bool ok = tier.open(s, err);
@@ -171,7 +177,7 @@ public:
             cudaSetDevice(main_card);
         }
         ok = ok && least > want && tier.fill(least - want, err) && tier.hold(err);
-        check(ok && tier.slots() > 0 && tier.slots() < tier.total(), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards " + err);
+        check(ok && (tier.slots() > 0 || resident < 3.0) && (lent > 0 || tier.slots() < tier.total()), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards" + (lent > 0 ? ", " + std::to_string(tier.lendable()) + " places to lend " : " ") + err);
     }
     ~Bench() {
         tier.close();
@@ -182,7 +188,9 @@ public:
     /// A forward visits every layer twice, as a looped model does; `pick`: slot j's expert.
     template <class Pick>
     bool forward(int rows, bool prompt, bool rounded, const Pick& pick) {
-        bool good = tier.begin(prompt, rounded, err);
+        bool good = tier.ready(rows, err);
+        if (lent_ > 0 && rows > kOwn) good = good && cudaMemsetAsync(tier.lent(), 0xff, lent_, stream) == cudaSuccess;
+        good = good && tier.begin(prompt, rounded, err);
         for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
             int64_t hits[2] = {};
             for (int pass = 0; good && pass < 2; ++pass) {
@@ -203,7 +211,7 @@ public:
             good = good && right(visits_[0]) && right(visits_[1]);
         }
         tier.end(rows);
-        return good;
+        return good && (lent_ == 0 || rows <= kOwn || untouched());
     }
 
     cudaStream_t stream = nullptr;
@@ -215,6 +223,11 @@ public:
     bool late = false;   ///< `traffic` was still on at the last second visit
 
 private:
+    /// What the stage wrote into the memory it was lent.
+    bool untouched() {
+        std::vector<uint8_t> v(lent_);
+        return cudaMemcpy(v.data(), tier.lent(), lent_, cudaMemcpyDeviceToHost) == cudaSuccess && std::all_of(v.begin(), v.end(), [](uint8_t b) { return b == 0xff; });
+    }
     bool right(const Visit& v) {
         if (cudaMemcpy(got_.data(), v.out, static_cast<size_t>(v.rows) * kUsed * kWidth * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
         const ExpertLayer& l = model_.shape().layers[static_cast<size_t>(v.layer)];
@@ -231,14 +244,15 @@ private:
 
     const Named& model_;
     const std::vector<uint8_t>& section_;
+    const uint64_t lent_;
     void* ballast_ = nullptr;
     Visit visits_[2];
     std::vector<float> got_ = std::vector<float>(kRows * kUsed * kWidth);
 };
 
 /// Experts from a window that moves on, so that they change places all the time.
-void moving(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t most_ram) {
-    Bench b(0, helper, model, section, path, 27.0, most_ram);
+void moving(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t most_ram, uint64_t lent = 0, double resident = 27.0) {
+    Bench b(0, helper, model, section, path, resident, most_ram, lent);
     int step = 0;
     const uint64_t in_file = b.tier.in_file_bytes();
     const auto forward = [&](int rows, bool prompt, bool rounded = false) { return b.forward(rows, prompt, rounded, [&](int j) { return (step * 9 + j * 5 + static_cast<int>(b.rng() % 5)) % kExperts; }); };
@@ -278,6 +292,42 @@ void late_upload(const std::vector<uint8_t>& section, const std::string& path) {
     check(late && ok, std::string("a place taken again before its expert arrived") + (late ? " " : ": the upload was not late ") + b.err);
 }
 
+/// A chunk borrows places while experts from the file are still on their way there.
+void late_lending(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    Bench b(0, -1, model, section, path, 130.0, 150u << 20, kLent);
+    const auto all = [](int j) { return j; };
+    bool ok = b.forward(kRows, true, true, all);
+    constexpr int kFile = kExperts - 1;   // the ranking's last ones are not in RAM
+    const auto row = [&] { return b.forward(1, false, false, [](int j) { return kFile - j; }); };
+    ok &= row();
+    Traffic traffic;
+    traffic.to_card();
+    ok &= row();
+    bool late = false;
+    const auto& side = *b.tier.sides()[0];
+    for (int32_t p = side.lent_from; p < b.tier.slots(); ++p) late |= !side.card.holds(p);
+    ok &= b.forward(kRows, true, true, all);
+    traffic.wait();
+    ok &= row() && row() && b.forward(48, true, true, all) && row();
+    check(late && ok, std::string("places are lent while experts are on their way there") + (late ? " " : ": they were not late ") + b.err);
+}
+
+/// A card with room for every expert keeps them all: long chunks have memory of their own.
+void apart(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    Bench b(0, -1, model, section, path, 450.0, UINT64_MAX, kLent);
+    const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+    const bool ok = b.forward(kRows, true, true, any) && b.forward(1, false, false, any) && b.forward(48, true, true, any) && b.forward(kRows, true, true, any);
+    check(ok && b.tier.slots() == b.tier.total() && b.tier.lendable() == 0 && b.tier.hits() == b.tier.lookups(), "nothing is lent where everything fits " + b.err);
+}
+
+/// A card without room for a long chunk's buffers beside its reserve still opens: they are taken, and no expert has a place.
+void no_room(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    Bench b(0, -1, model, section, path, 2.5, UINT64_MAX, kLent);
+    const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+    const bool ok = b.forward(kRows, true, true, any) && b.forward(1, false, false, any) && b.forward(48, true, true, any) && b.forward(kRows, true, true, any);
+    check(ok && b.tier.slots() == 0 && b.tier.lendable() == 0, "a nearly full card has no places " + b.err);
+}
+
 /// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.
 void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     const Named model(1);
@@ -296,8 +346,8 @@ void late_place(const std::vector<uint8_t>& section, const std::string& path) {
 int main() {
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
-    const Named model(3);
-    std::vector<uint8_t> section(model.section());
+    const Named model(3), large(6);
+    std::vector<uint8_t> section(large.section());
     std::mt19937_64 rng(3);
     for (size_t i = 0; i + 8 <= section.size(); i += 8) {
         const uint64_t v = rng();
@@ -311,6 +361,12 @@ int main() {
     moving(-1, model, section, path.string(), 30u << 20);
     late_upload(section, path.string()), late_place(section, path.string());
     if (cards > 1) std::printf("with a helper\n"), moving(1, model, section, path.string(), UINT64_MAX);
+    std::printf("long chunks borrow places\n");
+    moving(-1, large, section, path.string(), UINT64_MAX, kLent, 130.0);
+    moving(-1, large, section, path.string(), 150u << 20, kLent, 130.0);
+    if (cards > 1) moving(1, large, section, path.string(), UINT64_MAX, kLent, 115.0);
+    late_lending(large, section, path.string());
+    apart(large, section, path.string()), no_room(large, section, path.string());
     std::printf("a form in RAM\n");
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);
@@ -319,6 +375,8 @@ int main() {
     const Named turned(3, true, true);
     moving(cards > 1 ? 1 : -1, turned, section, path.string(), UINT64_MAX);
     moving(-1, turned, section, path.string(), 30u << 20);
+    const Named both(6, true, true);
+    moving(cards > 1 ? 1 : -1, both, section, path.string(), UINT64_MAX, kLent, cards > 1 ? 115.0 : 130.0);
     std::filesystem::remove(path);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
