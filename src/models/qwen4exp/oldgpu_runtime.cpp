@@ -1219,6 +1219,13 @@ bool OldGpuQwen4Runtime::parse_pack() {
         return false;
 
     // token_embd and PLE table from meta.tensors
+    const auto readable = [&](const char* name, const MetaTensor& t) {   // a row of it, now rather than at the first token
+        std::vector<float> probe(static_cast<size_t>(t.cols), 0.0f);
+        std::string derr;
+        if (dequantize_row_host(t.fmt, t.data, t.cols, t.row_bytes, probe.data(), derr)) return true;
+        err_ = std::string(name) + " format " + backend::quant_format_name(t.fmt) + " is not supported by the host row decoder: " + derr;
+        return false;
+    };
     {
         const auto it = meta_tensors_.find("token_embd.weight");
         if (it == meta_tensors_.end()) {
@@ -1232,6 +1239,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
                    std::to_string(gm_.n_embd) + ")";
             return false;
         }
+        if (!readable("token embedding", mt)) return false;
         embed_fmt_ = mt.fmt;
         embed_rows_ = mt.rows;
         embed_cols_ = mt.cols;
@@ -1262,16 +1270,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_row_bytes_ = mt.row_bytes;
         ple_table_base_ = mt.data;
         has_ple_ = true;
-        {
-            std::string derr;
-            std::vector<float> probe(static_cast<size_t>(ple_table_cols_), 0.0f);
-            if (!dequantize_row_host(ple_table_fmt_, ple_table_base_, ple_table_cols_, ple_table_row_bytes_,
-                                     probe.data(), derr)) {
-                err_ = std::string("PLE table format ") + backend::quant_format_name(ple_table_fmt_) +
-                       " is not supported by the host row decoder: " + derr;
-                return false;
-            }
-        }
+        if (!readable("PLE table", mt)) return false;
     } else if (has_ple_weights) {
         err_ = "pack has blk.1.ple_key.weight but no per_layer_token_embd.weight PLE table";
         return false;

@@ -3,6 +3,30 @@
 Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
 quality: [precision](../precision/qwen38-flash-next.md).
 
+## On GTX 10, RTX 20 and RTX 30 cards
+
+An old-GPU build ([Tegel](../../README.md)) runs a pack made from a GGUF, here ISTA-DASLab's GSQ-RCO files in IQ3_XXS. In the
+toolkit's folder, after the build of the README:
+
+```sh
+uv tool run --from huggingface-hub hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include "IQ3_XXS/*" --local-dir models
+.venv/bin/python tools/convert/convert.py --gguf models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --compat-bf16 --no-vision --out models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS.basalt
+```
+
+The download is 76 GB in two files and the pack 78 GB, so 154 GB of disk while both are there. The pack does not need the GGUFs. Its
+experts take 40 GiB, and those the cards do not hold must fit in the free RAM. The [speeds](../../README.md#speed) were measured
+with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `model`.
+
+- **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
+- **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
+- **One request at a time** (`max-running` 1), and text only: `vision` is refused.
+- **No drafter.** Leave `spec` unset: above 1 it stops the start with `--spec needs a drafter: --mtp FILE`. No draft layer has been run
+  with this model on these cards. A pack that carries a drafter, as Basalt's own do, is refused.
+- **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
+
+The rest of this page describes Blackwell cards.
+
 ## Pack
 
 Packs on [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), all named `Qwen3.8-FN-` plus:
