@@ -2875,6 +2875,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
         sa.cap = cap_;
         sa.max_blocks = max_blocks_;
         sa.rows = static_cast<int>(std::min(select_rows_, rows - from));
+        sa.cells = h_steps_[(r0 + from + sa.rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepNKv];   // positions rise
         sa.scratch = scratch;
         sa.stream = stream;
         if (!check_result(ext_.qsa_select(device_, L.qsa_sel_plan, sa), "qsa select")) return false;

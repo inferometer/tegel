@@ -497,6 +497,7 @@ struct QsaSelectArgs {
     int32_t* ids = nullptr;             ///< device [rows][cap] selection output
     int64_t cap = 0;
     int64_t max_blocks = 0;
+    int64_t cells = 0;                  ///< the most cells (n_kv) of a row, as the host knows it: it picks the launch, never the ids (0: few)
     int rows = 0;
     backend::Scratch scratch;           ///< when scores is null: >= qsa_select_scratch_bytes(rows, max_blocks)
     backend::Stream stream;

@@ -749,14 +749,20 @@ void test_qsa_select() {
         d.ids = ids;
         d.scratch = {dev_zero<uint8_t>(sb), sb};
         d.stream = bstream();
-        run(ops->qsa_select(*device, plan, d), "qsa_select");
-        std::vector<int32_t> got(want.size());
-        cu(cudaMemcpy(got.data(), ids, got.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
-        for (int r = 0; r < rows; ++r)
-            check(std::equal(got.begin() + r * cap, got.begin() + (r + 1) * cap, want.begin() + r * cap),
-                  "qsa_select row of " + std::to_string(n_kvs[r]) + (ties ? " cells, tied" : " cells"));
+        for (const int64_t cells : {int64_t{0}, int64_t{262141}}) {   // the launch for few cells, then the deep one
+            d.cells = cells;
+            cu(cudaMemcpy(ids, blank.data(), blank.size() * 4, cudaMemcpyHostToDevice), "blank ids");
+            run(ops->qsa_select(*device, plan, d), "qsa_select");
+            std::vector<int32_t> got(want.size());
+            cu(cudaMemcpy(got.data(), ids, got.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
+            for (int r = 0; r < rows; ++r)
+                check(std::equal(got.begin() + r * cap, got.begin() + (r + 1) * cap, want.begin() + r * cap),
+                      "qsa_select row of " + std::to_string(n_kvs[r]) + (ties ? " cells, tied" : " cells") +
+                          (cells == 0 ? "" : ", deep launch"));
+        }
         d.rows = 1;
         d.steps += 8 * 4;
+        d.cells = n_kvs[8];
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) ops->qsa_select(*device, plan, d);
         cu(cudaStreamSynchronize(stream), "bench");
