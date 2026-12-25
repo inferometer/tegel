@@ -52,7 +52,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region when the cap holds the whole set and the experts run on one card (a peer start pins the experts and places alone) |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
 
 On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
 windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster of the
@@ -118,6 +118,33 @@ Command line `--name`; the Where column says which config block takes it.
 | `script` | server | string, repeatable | a short greeting | The mock engine's answers, in turn; the last one repeats. |
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
 
+### JSON Schema patterns
+
+The grammar converter supports a subset of regular expressions, anchored with `^` and `$`; a string
+field's `pattern` becomes a GBNF rule the model must satisfy. Supported: literal text, `.`,
+character classes with ranges and negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`),
+`\D`, `\w` (`[A-Za-z0-9_]`), `\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`,
+groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing
+`?` is accepted and, the match being anchored, does not change which strings pass). The escapes
+`\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character
+they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
+
+The pattern matches the decoded string value; the grammar rule matches its JSON encoding. Printable
+characters appear raw; `"`, `\` and the control characters appear as their JSON escapes (`\"`, `\\`,
+`\t`, `\n`, `\r`, `\f`, `\b`, and `\u00xx` for the control characters without a short escape). A
+pattern string therefore always stays inside its quotes and always decodes to valid JSON: `.` and
+negated classes cannot swallow the closing quote or a separator, and a raw control byte can never
+appear inside the string.
+
+Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=`
+and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`,
+`\S`) inside a character class.
+
+If the converter meets a pattern outside this subset it accepts any string for that field and logs a
+warning once per grammar (`basalt grammar: warning: unsupported JSON Schema pattern ...`). The request
+can still succeed, so a 200 response is not evidence the pattern was enforced. Validate the result in
+your application if you rely on the pattern.
+
 ### Allowed tools in Responses requests
 
 `/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
@@ -153,7 +180,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `vram-reserve-mib` | entry or engine | MiB | unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots; 1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5; 1536 on Hy4-flash with one card, 512 a card on a split; 512 MiB on Mistral 5 Nano) | VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
+| `vram-reserve-mib` | entry or engine | MiB | unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots; 1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5; 1536 on Hy4-flash with one card, 512 a card on a split; 512 MiB on Mistral 5 Nano; 512 MiB on Nemotron Cascade 3) | VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
 | `resident-experts` | entry or engine | switch | on with a profile | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
 | `resident-budget-gib` | entry or engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
 | `mmap-experts` | entry or engine | switch | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
@@ -200,8 +227,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `mtp` | entry or engine | file | none | Qwen4-35B-A3B on the GPUs the old-GPU runtime serves. The model's draft layer as a pack of its own (`convert.py --mtp-only`); its experts and head rows take about 0.65 GB on the card with the output head. Windows hold at most 4 tokens, and drafting pauses where it does not pay. |
 | `mtp-window` | entry or engine | cells | 32768 (`0` = all) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells. |
 | `relaxed-drafting` | entry or engine (`[P]`) | `true` or 0 to 1 | off | Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
-| `route-tail-skip` | entry or engine (`[R]`) | `true` or 1 to k-1 (k: the model's routed experts per token; 1 to 9 on Flash-Next and Qwen4-35B-A3B) | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash, ERNIE-5.5-Flash and Nemotron Cascade 3. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
-| `route-prior` | entry or engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash, ERNIE-5.5-Flash and Nemotron Cascade 3. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `route-tail-skip` | entry or engine (`[R]`) | `true` or 1 to k-1 (k: the model's routed experts per token; 1 to 9 on Flash-Next and Qwen4-35B-A3B) | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `route-prior` | entry or engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 
 ## Slots
 

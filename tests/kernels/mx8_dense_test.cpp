@@ -11,6 +11,7 @@
 // Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -770,6 +771,7 @@ int main(int argc, char** argv) {
         std::printf("mx8_dense_test: no CUDA device, skipped\n");
         return 77;
     }
+    if (basalt::test::card_below(12, 0, "the block-scaled FP8 product")) return 77;
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
     const int fails = run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full);
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");

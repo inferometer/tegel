@@ -848,6 +848,10 @@ int memlock_limit_cases() {
             rl.rlim_max = c.hard == ~0ull ? RLIM_INFINITY : (rlim_t) c.hard;
             if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) _exit(3);   // the parent's own hard limit is below the case
             const uint64_t bytes = 64 * MiB;
+            const std::string refusal = basalt::platform::lock_refusal(bytes);   // asked twice: the first may lock nothing
+            const bool foretold = refusal.empty() == c.want_ok && basalt::platform::lock_refusal(bytes) == refusal &&
+                                  basalt::platform::lock_refusal(4 * MiB).empty();
+            std::printf("memlock %-28s -> refusal foretold: '%s'%s\n", c.name, refusal.c_str(), foretold ? "" : "   <-- WRONG");
             void* p = std::malloc(bytes);
             std::memset(p, 1, bytes);
             const basalt::platform::LockResult r = basalt::platform::lock_resident(p, bytes);
@@ -857,7 +861,7 @@ int memlock_limit_cases() {
             const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
                                         : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
                                            r.note.find("LimitMEMLOCK") != std::string::npos);
-            _exit(good ? 0 : 1);
+            _exit(good && foretold ? 0 : 1);
         }
         int st = 0;
         waitpid(pid, &st, 0);

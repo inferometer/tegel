@@ -28,6 +28,9 @@ using LockProgress = std::function<void(uint64_t done)>;
 /// locked in chunks (a prefix stays locked when a later chunk is refused) and `progress` hears each one finish.
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
 
+/// Why lock_resident would be refused `bytes` more, or empty: asked of the OS without touching a page.
+std::string lock_refusal(uint64_t bytes);
+
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
@@ -49,6 +52,11 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
+
+/// Whether a block of 2 MiB or more can ask for transparent huge pages here: Linux with the kernel's mode "always" or
+/// "madvise". Never on Windows or macOS, or with the mode "never". Read once, so the answer is the same for the life of the
+/// process: a caller may choose how to allocate by it and release the same way.
+bool hugepages_on_request();
 
 /// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
 /// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge

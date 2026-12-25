@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "nvfp4_oracle.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -568,6 +569,7 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (basalt::test::card_below(8, 9, "the tensor-core prompt attention")) return 77;
     std::string dump;
     std::vector<int64_t> layers;
     bool do_bench = false, bands = false;

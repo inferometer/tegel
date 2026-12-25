@@ -11,14 +11,19 @@ because most of a token's work is there.
 | Model | Routed experts | Dense matrices | State |
 |---|---|---|---|
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
-| NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
+| NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, not tuned, no drafter; the second card's experts have not been run: [its page](INKLING2.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
-NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) convert only with `--compat-bf16`, which rounds the
-experts again to MXFP4. The pack is then as large as a 4-bit one and no more accurate than its source, so there is no
-reason to use them yet.
+NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) keep them when converted without `--compat-bf16`; that
+flag rounds the experts again to MXFP4, for the runtime of newer cards, which reads nothing else.
+
+MXFP4 is the fastest expert type for NemoChonk when the experts do not all fit on the cards. About 84 % of an expert's
+hidden values are zero after its squared ReLU, so RAM holds the second matrix by columns and the CPU reads only the
+columns of the others. The IQ types store four or eight neighbours of a row as one code and cannot be laid out that way.
+They need less memory instead.
 
 ## Kernels any model can call
 
@@ -72,6 +77,23 @@ is slower because less of the card is busy.
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
 
+## Models on the shared expert tier
+
+NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. It reads:
+
+- the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q2_0), each side of an expert in
+  a type of its own, and MXFP4 where the activation is capped;
+- prompts over 64 tokens on the integer products, generation in FP32 with the CPU's bits. The server may read a prompt in
+  parts, up to a checkpoint and then the rest; each part counts by its own length.
+
+A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
+values small. These types need the sum of every 32 inputs, and the integer kernels hold that sum in FP16, which ends at 65504.
+
+Experts off the cards lie in page-locked RAM, each in a place of its own size. RAM that is left keeps copies of experts on the
+cards: at most half of it, and none that leaves less than 11 GiB available. What RAM cannot hold is read from the file.
+In a pack with experts of several sizes each size keeps the number of card places it starts with: a hot expert replaces one of
+its own size only.
+
 ## The shared kernels
 
 `src/oldgpu` and `src/prefill` hold the kernels that every model may use. A model still has to call them, so a type listed
@@ -97,6 +119,7 @@ prints the speed of each type on a card.
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
+| Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
 
 ## Same output on every card?
 
@@ -114,8 +137,10 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`.
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. With less than 64 GB of RAM, an
+  IQ3 build.
+- Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
-The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `mmq::supported`
-(`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and
+The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_formats.cuh`,
+`mmq::supported` (`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and
 `cpu_expert_rows_*.cpp` beside it. A change to one of them changes this page.

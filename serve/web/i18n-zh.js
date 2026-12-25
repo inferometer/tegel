@@ -251,6 +251,8 @@ window.BASALT_LOCALES.zh = {
   "chat.copyCode": "复制代码",
   "chat.stopped": "已停止",
   "chat.failed": "请求失败：{error}",
+  "chat.statIn": "输入 {n}",
+  "chat.statOut": "输出 {n}",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

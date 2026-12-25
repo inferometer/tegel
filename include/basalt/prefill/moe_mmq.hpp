@@ -29,6 +29,8 @@ size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
 /// (the activations there are zeros, so the products are unchanged).  A buffer MMQ reads a matrix from in place needs
 /// this many readable bytes after it, zeroed (a stray scale there could be a NaN, and NaN times zero is NaN).
 size_t read_past_bytes(int ggml_type, int64_t cols);
+/// Whether the rows rounded for this type keep the sum of every 16 or 32 values, in FP16: a sum above 65504 is cut there.
+bool keeps_sums(int ggml_type);
 /// A group buffer's slot for one expert's gate and up rows ([n_ff, n_embd] of `gate_type`, then of `up_type`):
 /// matrix_bytes of the [2 n_ff, n_embd] matrix when the types agree; otherwise rounded up to whole blocks of both
 /// types and 16 bytes, so the gate product and the up product each step from expert to expert in whole blocks.

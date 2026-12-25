@@ -3,7 +3,7 @@
 // Qwen4-Exp (Qwen3.8-Flash-Next / Qwen4-35B-A3B) has its own engine and its own Blackwell-oriented CUDA
 // kernels (QSA sparse attention + indexer, hyper-connections, Qwen4's GDN convention, PLE, BF16/GGUF dense
 // projections).  The generic T0 stage table (include/basalt/backend/ops.hpp) cannot express those stages, and
-// the old-GPU builds of the upstream kernels are refusing stubs (see src/oldgpu/stubs/qwen4exp_*).  This
+// the old-GPU builds of the upstream kernels are refusing stubs (src/models/qwen4exp/oldgpu).  This
 // header is the model-owned extension contract an old-GPU backend implements so a Qwen4 engine can run on
 // Pascal through Ampere without calling any upstream Blackwell kernel.
 //
@@ -765,7 +765,6 @@ enum class RowPost : uint8_t {
     ScaledSilu,  ///< out[r] = silu(s[r] * scale)
     GdnConv,     ///< out[r] = silu(conv of channel r's history and s[r]); aux = taps F32 [rows][4], state = history [rows][3],
                  ///< which the tokens advance in order
-    ExpertPair,  ///< out[r] = silu(s[r]) * s[r + rows / 2] for r < rows / 2, with the SiLU of expert_math.hpp
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
     Copy,        ///< no weights: out[r] = x[r]

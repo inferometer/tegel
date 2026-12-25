@@ -40,7 +40,7 @@
 "                       Default: GPU 0 alone\n"
 "  --gpu-mode MODE      what two or more GPUs do together, required with them: peer (the main card runs\n"
 "                       every layer and the others help), split (the layers are divided), tensor or auto\n"
-"                       (peer or split, by what fits; Mistral 5 Nano on an old-GPU build)\n"
+"                       (peer or split, by what fits; a model that offers it, on an old-GPU build)\n"
 "  --gpu-share A,B,..   the cards' relative shares, one positive number per card in the order of --gpu\n"
 "                       (like 3,1); not with one card\n"
 "  --gpu-plan           print the GPU choice as one JSON line and exit (no model needed)\n"

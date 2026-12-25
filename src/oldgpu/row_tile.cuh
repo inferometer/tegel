@@ -1,8 +1,10 @@
-// src/oldgpu/row_tile.cuh - row_dot.cuh's dot products for several weight rows on the same eight threads, so that one
-// read of the activations serves them all.  The bits are dot()'s.
+// src/oldgpu/row_tile.cuh - dot products with the spans of row_dot.cuh: `dot` of one weight row on eight threads, and
+// `dot_tile` of several, so that one read of the activations serves them all.  Both give the same bits.
 #pragma once
 
 #include "oldgpu/row_dot.cuh"
+
+#include <type_traits>
 
 namespace basalt::oldgpu::row {
 
@@ -26,7 +28,7 @@ ROW_FN void load_x(const float* const (&x)[V], int at, int from, int t, float4 (
 #pragma unroll
     for (int k = 0; k < V; ++k)
 #pragma unroll
-        for (int g = 0; g < H; ++g) xk[k][g] = cached(reinterpret_cast<const float4*>(x[k] + at) + 8 * (from + g) + t);
+        for (int g = 0; g < H; ++g) xk[k][g] = reinterpret_cast<const float4*>(x[k] + at)[8 * (from + g) + t];
 }
 /// a[m][k] += groups `from` to from + H - 1 of weight row m times xk[k], in lane order.
 template <int H, typename S, int M, int V>
@@ -49,7 +51,7 @@ ROW_FN void share_span(S& s, int t) {
 }
 
 /// sum[m][k] = w[m] . x[k], on thread 0 of each group of eight; cols as dot()'s.
-template <QuantFormat F, int M, int V>
+template <QuantFormat F, int M, int V, bool Round = false>
 ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], int cols, float (&sum)[M][V]) {
     const int t = threadIdx.x & (kRowThreads - 1), spans = cols / kSpan;
     float a[M][V][4];
@@ -59,7 +61,7 @@ ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], i
         for (int k = 0; k < V; ++k)
 #pragma unroll
             for (int i = 0; i < 4; ++i) a[m][k][i] = 0.0f;
-    using S = Span<F, kSpan / 32>;
+    using S = Span<F, kSpan / 32, Round>;
     // The loads for a turn are issued at the end of the one before.  In its own turn the compiler puts each load just before
     // its use, to save registers, and the thread waits for every load in turn instead of once for all.
     constexpr int kGroups = kSpan / 32, kHeld = V <= 2 ? kGroups : kGroups / 2;
@@ -86,7 +88,7 @@ ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], i
     }
     if constexpr (kBlockElems<F> < kSpan) {
         constexpr int G = kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32;
-        using T = Span<F, G>;
+        using T = Span<F, G, Round>;
         int64_t p = static_cast<int64_t>(spans) * S::kBytes;
         for (int at = spans * kSpan; at < cols; at += 32 * G, p += T::kBytes) {
             T one[M];
@@ -109,6 +111,71 @@ ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], i
             l[0] += l[2], l[1] += l[3];
             sum[m][k] = l[0] + l[1];
         }
+}
+
+/// dot() that reads the activations of a span when it sums it.
+template <QuantFormat F, bool Ahead, bool Round, int V>
+ROW_FN void dot_spans(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
+    const int t = threadIdx.x & (kRowThreads - 1);
+    float a[V][4] = {};
+    int at = 0;
+    using S = Span<F, 8, Round>;
+    if constexpr (Ahead) {
+        if (cols >= kSpan) {
+            S s, next;
+            s.read(w, t);
+            for (w += S::kBytes; cols - at >= 2 * kSpan; at += kSpan, w += S::kBytes) {
+                next.read(w, t);
+                accumulate<S, 8>(s, x, at, t, a);
+                s = next;
+            }
+            accumulate<S, 8>(s, x, at, t, a);
+            at += kSpan;
+        }
+    } else {
+        for (; cols - at >= kSpan; at += kSpan, w += S::kBytes) {
+            S s;
+            s.read(w, t);
+            accumulate<S, 8>(s, x, at, t, a);
+        }
+    }
+    if constexpr (kBlockElems<F> < kSpan) {
+        constexpr int G = kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32;
+        using T = Span<F, G, Round>;
+        for (; at < cols; at += 32 * G, w += T::kBytes) {
+            T s;
+            s.read(w, t);
+            accumulate<T, G>(s, x, at, t, a);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < V; ++k) {
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[k][i] += __shfl_down_sync(0xFFFFFFFFu, a[k][i], off);
+        a[k][0] += a[k][2], a[k][1] += a[k][3];
+        sum[k] = a[k][0] + a[k][1];
+    }
+}
+
+/// Whether dot() reads the activations ahead too.  Not for the grid types, whose lookups wait for the codes anyway, nor before
+/// sm_70 for one activation row where the weights take most of the reads or of the decoding.
+template <QuantFormat F, int V>
+constexpr bool kAsTile = !std::is_base_of_v<SpanGrid, Span<F, kSpan / 32>> &&
+                         !(kBeforeSm70 && V == 1 && (kBlockElems<F> == 1 || F == QuantFormat::IQ4_XS || F == QuantFormat::Q6_K));
+
+/// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
+/// The weights are read and decoded once.  `Ahead`: a span loads while the span before it is summed, which long rows gain
+/// from.  Every thread of the warp calls it; the groups may differ in w and x.
+template <QuantFormat F, bool Ahead, bool Round = false, int V>
+ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&sum)[V]) {
+    if constexpr (Ahead && kAsTile<F, V>) {
+        const uint8_t* const one[1] = {w};
+        dot_tile<F, 1, V, Round>(one, x, cols, reinterpret_cast<float (&)[1][V]>(sum));
+    } else {
+        dot_spans<F, Ahead, Round>(w, x, cols, sum);
+    }
 }
 
 }  // namespace basalt::oldgpu::row

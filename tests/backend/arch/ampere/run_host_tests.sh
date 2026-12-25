@@ -4,37 +4,36 @@
 # T1's cmake/backend_targets.cmake only globs tests/backend/*_test.cpp (top level), so this arch test is standalone.
 # Usage:
 #   tests/backend/arch/ampere/run_host_tests.sh [modern|legacy]
-# Environment overrides: BUILD_ROOT (default /tmp/opencode/infero-t4-<profile>-build), CXX, CC.
+# Environment overrides: BUILD_ROOT (the build folder), CUDA_12_9_ROOT or CUDA_13_0_ROOT (the toolkit), CXX, CC.
 # No GPU is used: only CPU compilation/configuration and host-only test execution (device_index = -1).
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 profile="${1:-modern}"
-build_dir="${BUILD_ROOT:-/tmp/opencode/infero-t4-${profile}-build}"
+build_dir="${BUILD_ROOT:-${TMPDIR:-/tmp}/tegel-backend-${profile}}"
 
 if [[ "${profile}" == "modern" ]]; then
-  cuda_root="/home/shogo/opt/cuda-13.0"
-  cxx_default="/usr/bin/g++"
-  cc_default="/usr/bin/gcc"
+  cuda_root="${CUDA_13_0_ROOT:-$HOME/opt/cuda-13.0}"
+  cxx="$(command -v "${CXX:-g++}" || echo g++)"
+  cc="$(command -v "${CC:-gcc}" || echo gcc)"
   cuda_compiler="${cuda_root}/bin/nvcc"
   archs="75-real;80-real;86-real"
   config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}" -DTEGEL_PROFILE=modern
+           -DCMAKE_C_COMPILER="${cc}" -DCMAKE_CXX_COMPILER="${cxx}" -DCMAKE_CUDA_HOST_COMPILER="${cxx}"
            -DCMAKE_CUDA_ARCHITECTURES="${archs}" -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON )
 elif [[ "${profile}" == "legacy" ]]; then
-  cuda_root="/home/shogo/opt/cuda-12.9"
-  cxx_default="/home/shogo/opt/gcc-13-local/bin/g++-13"
-  cc_default="/home/shogo/opt/gcc-13-local/bin/gcc-13"
+  cuda_root="${CUDA_12_9_ROOT:-$HOME/opt/cuda-12.9}"
+  cxx="$(command -v "${CXX:-g++-13}" || echo g++-13)"
+  cc="$(command -v "${CC:-gcc-13}" || echo gcc-13)"
   cuda_compiler="${cuda_root}/bin/nvcc"
   config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}"
-           -DCMAKE_C_COMPILER="${cc_default}" -DCMAKE_CXX_COMPILER="${cxx_default}"
-           -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
+           -DCMAKE_C_COMPILER="${cc}" -DCMAKE_CXX_COMPILER="${cxx}"
+           -DCMAKE_CUDA_HOST_COMPILER="${cxx}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
            -DBUILD_TESTING=ON )
 else
   echo "unknown profile '${profile}' (expected modern or legacy)" >&2
   exit 2
 fi
-
-cxx="${CXX:-${cxx_default}}"
 
 # Always (re)configure: CMake's CONFIGURE_DEPENDS glob must pick up arch sources before builtin_backends.inc is read
 # below (a cached build dir may predate the pascal/volta/turing directories or list different backend families).
@@ -42,19 +41,6 @@ cxx="${CXX:-${cxx_default}}"
 
 # Build every backend library listed in the generated registration include so registry.cpp's builtin table links
 # (modern lists ampere+turing; legacy lists pascal+volta+turing+ampere).
-mapfile -t families < <(sed -n 's/^BASALT_BUILT_BACKEND(\(.*\))$/\1/p' "${build_dir}/generated/builtin_backends.inc" 2>/dev/null || true)
-targets=()
-backend_libs=()
-for fam in "${families[@]}"; do
-  targets+=("basalt_backend_${fam}")
-  backend_libs+=("${build_dir}/libbasalt_backend_${fam}.a")
-done
-if [[ ${#targets[@]} -eq 0 ]]; then
-  echo "no builtin backend entries found in ${build_dir}/generated/builtin_backends.inc" >&2
-  exit 1
-fi
-# Build every backend library listed in the generated registration include so registry.cpp's builtin table links
-# (legacy lists ampere/turing/pascal/volta; modern lists ampere/turing).
 mapfile -t families < <(sed -n 's/^BASALT_BUILT_BACKEND(\(.*\))$/\1/p' "${build_dir}/generated/builtin_backends.inc" 2>/dev/null || true)
 targets=()
 backend_libs=()
