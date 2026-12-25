@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "prep.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -581,7 +582,7 @@ static bool check_decode_graph(bool reduced) {
                     "finite=%d pdl_launches=%ld\n", shape.depth, rows, mma_plan_name(plan),
                     info.stages == 0 ? (info.ping_pong ? "registers-ping-pong" : "registers") : mma_ring_name(info), replays,
                     info.prime_span, identical, (long long) bucket, (long long) fewest, finite, pdl_launches);
-        pass &= identical && finite && pdl_launches > 0 && primed;
+        pass &= identical && finite && (pdl_launches > 0 || basalt::test::card_below(9, 0, "a dependent launch")) && primed;
     }
     if (stream) cudaStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,

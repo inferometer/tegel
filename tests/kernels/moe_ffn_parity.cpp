@@ -11,6 +11,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -288,7 +289,7 @@ int main() {
 
     // ---- the tensor-core forms (W4A16, FP32 accumulation): against double precision, and a pair's rows the same at any width
     std::printf("tile gate_up and down (f16 activations, tensor cores):\n");
-    {
+    if (!basalt::test::card_below(9, 0, "the tile products' part of this test")) {
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
         unsigned long long* dtb = up(tb);

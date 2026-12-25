@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -325,7 +326,7 @@ int main() {
     // dequantized from its q4_0 blocks to fp16 at gather. Its summation order differs from the old kernel's
     // (accuracy-level, not bitwise - qsa_prompt_attn.hpp says the same of its int8 mode), so: tolerance check
     // against the SAME dequant reference, output un-rotated exactly as src/models/qwen4exp/prefill/qsa.cpp does.
-    {
+    if (!basalt::test::card_below(8, 9, "the tensor-core prompt attention's part of this test")) {
         float* d_at4 = dalloc<float>((size_t) QH * D);
         const bool took = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_step, cells, s, d_at4, 1, nullptr);
         if (!took) {
