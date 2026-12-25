@@ -65,10 +65,11 @@ The model has run on these cards:
 | RTX 2080 Ti, 300 W | 1,369 of 3,072 | 1,692 and 1,694 | 38.2 and 38.1 |
 | RTX 3060, 120 W | 1,600 of 3,072 | 1,010 and 1,039 | 36.5 and 37.1 |
 | Two RTX 3060, the second for experts, 120 W each | all | 1,049 and 1,052 | 47.5 and 47.2 |
+| RTX 2070 SUPER, 215 W | 772 of 3,072 | 1,045 and 1,046 | 36.6 and 36.5 |
 
-Two runs each with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`, at commit 6ee00e193; all gave the same
-tokens. The cards had PCIe 3.0 x16. The RTX 3060 allows 170 W and ran at the limit it had. The CPUs were server ones, a Xeon E5-2686 v4
-and two E5-2673 v4 (20 threads used). The prompt is source code that breaks off, and the output goes on with it.
+Two runs each with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`; all gave the same tokens. The first three
+rows are from commit 6ee00e193, with PCIe 3.0 x16 and server CPUs, a Xeon E5-2686 v4 and two E5-2673 v4 (20 threads used). The RTX 3060
+allows 170 W and ran at the limit it had. The RTX 2070 SUPER ran commit 88bc0a08e, with PCIe 3.0 x8 and a Ryzen 5 3600XT. The prompt is source code that breaks off, and the output goes on with it.
 
 A GTX 1080 Ti (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container) held 1,493 of the 3,072 experts with `--max-context 8192`.
 It read prompts of 1,984 tokens at 351 and 374 tok/s and wrote 128 tokens at 28.5 and 28.0 tok/s, at commit d7e754749 through the server.
