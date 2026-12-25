@@ -125,10 +125,13 @@ std::unique_ptr<Mat> mat(QuantFormat fmt, int64_t rows, int64_t cols, float sd =
     return m;
 }
 
-void compare(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double tol) {
+/// The largest error against the rms of `want`, or of `scale` where the error comes from there.
+void compare(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double tol,
+             const std::vector<float>* scale = nullptr) {
     double mx = 0.0, ss = 0.0, worst = 0.0;
     for (size_t i = 0; i < want.size(); ++i) {
-        ss += static_cast<double>(want[i]) * want[i];
+        const double s = scale != nullptr ? (*scale)[i] : want[i];
+        ss += s * s;
         const double e = std::fabs(static_cast<double>(got[i]) - want[i]);
         worst = std::isfinite(got[i]) ? std::max(worst, e) : INFINITY;
         mx = std::max(mx, std::fabs(static_cast<double>(want[i])));
@@ -597,7 +600,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
         run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
         compare(name + " attention", ga, want, 2e-5);
-        compare(name + " gated", gg, want_g, 4e-5);   // the gate halves the rms the error is taken against, not the largest error
+        compare(name + " gated", gg, want_g, 2e-5, &want);   // the gate halves the rms, not the attention's largest error
         if (prompt) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);
