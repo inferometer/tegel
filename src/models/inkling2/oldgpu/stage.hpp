@@ -103,7 +103,7 @@ private:
     void control(const Layer& w, int first, int n, const float* const* cur, const float* const* norm, float* const* out, int rows, float* copy = nullptr);
     /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
     bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err);
-    bool moe(const Layer& w, const Visit& v, int rows, bool prompt, const Conv& tail, std::string& err);
+    bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err);
     float* fresh();
     void release(const float* p);
 
