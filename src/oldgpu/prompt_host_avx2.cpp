@@ -20,7 +20,7 @@ constexpr int kMostRows = 32;   // rows of the feed a pass over the weights
 inline float half_to_float(const uint8_t* p) {
     uint16_t h;
     std::memcpy(&h, p, 2);
-    return _cvtsh_ss(h);
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 }
 
 inline int load32(const uint8_t* p) {
