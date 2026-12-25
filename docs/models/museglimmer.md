@@ -169,9 +169,10 @@ What has run with the whole model, the 15.1 GB pack of the command above, all of
 - **GTX 1080** (8 GB, 35 of the 52 MLPs in host memory): the server with the drafter answered a question with three facts
   correctly and wrote 256 tokens of code. Over 24 decoded tokens the logits have a mean KL divergence of 9e-6 to
   llama.cpp's, over its ten most likely tokens.
-- **RTX 3070 with an RTX 2070 SUPER**: only the command line. A 3,172-token prompt gave the same logits, bit for bit, with two
-  different cuts and on the RTX 3070 alone with 25 MLPs in host memory. The drafter ran on one short prompt.
-- **Not tested:** the command above, which is the server on two cards; speed on two cards; a GeForce 10 card together with an
+- **RTX 3070 with an RTX 2070 SUPER**: only a test program around the model's code. A 3,172-token prompt gave the same logits,
+  bit for bit, with two different cuts and on the RTX 3070 alone with 25 MLPs in host memory. The drafter ran on one short
+  prompt.
+- **Not tested:** `basalt` itself on two cards, so neither the command above nor its speed; a GeForce 10 card together with an
   RTX card; whether both kinds of card give the same logits; longer contexts; conversations of many turns.
 
 ## Chat
