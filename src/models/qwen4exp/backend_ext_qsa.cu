@@ -359,7 +359,6 @@ constexpr int kLiveGroups = 1280;        ///< groups whose blocks the choice rea
 constexpr int kLiveWords = kLiveGroups * kQsaSelectGroup / 32;
 constexpr int kTopkHeld = 1024;          ///< blocks near the cut, and blocks that get cells, that a row keeps in shared memory
 static_assert(kLiveWords <= kDeepThreads, "a thread counts a mask word");
-constexpr int64_t kDeepCells = 20000;    ///< from here on the deep launch is the faster one
 
 /// The sum of v over the threads before this one; every thread of the block calls it. `warps`: shared, one a warp.
 template <int Warps>
@@ -1197,12 +1196,14 @@ Result qsa_index_append_op(backend::Device&, const QsaIndexPlan& plan, const Qsa
     return launch_check("qsa_index_append");
 }
 
-/// Whether the deep choice has been seen to win on this card: on sm_75 and sm_86 from kDeepCells on; a GTX 1080 lost at 32,003
-/// cells and has not been timed deeper.
-static bool deep_choice_wins() {
+/// The cell count from which the deep launch has been seen to win: on sm_75 and sm_86 a row alone from 20,000 cells and
+/// the rows of a chunk, which share the card, from 65,000; on sm_61 a row alone from 65,000 (a chunk was not timed there).
+static int64_t deep_from(int rows) {
     int device = 0, major = 0;
-    return cudaGetDevice(&device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 7;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess)
+        return INT64_MAX;
+    if (major >= 7) return rows == 1 ? 20000 : 65000;
+    return rows == 1 ? 65000 : INT64_MAX;
 }
 
 Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelectArgs& args) {
@@ -1249,8 +1250,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
     const int64_t groups = (args.max_blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, need = args.cap / plan.shape.idx_block + 2;
     const uint64_t scores_bytes = (static_cast<uint64_t>(args.rows) * static_cast<uint64_t>(args.max_blocks) * 4ull + 255ull) & ~255ull;
     const bool room = args.scratch.data != nullptr && args.scratch.bytes >= qsa_select_scratch_bytes(args.rows, args.max_blocks);
-    if (args.cells >= kDeepCells && room && groups <= 32 * kGroupWords && 2 * need <= kLiveGroups && need <= kTopkHeld &&
-        deep_choice_wins()) {
+    if (room && groups <= 32 * kGroupWords && 2 * need <= kLiveGroups && need <= kTopkHeld && args.cells >= deep_from(args.rows)) {
         uint32_t* maxima = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(args.scratch.data) + scores_bytes);
         const dim3 across(static_cast<unsigned>((groups + 255) / 256), static_cast<unsigned>(args.rows));
         qsa_select_maxima_kernel<<<across, 256, 0, stream>>>(ka, scores, maxima);
