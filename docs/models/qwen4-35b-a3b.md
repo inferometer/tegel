@@ -169,12 +169,35 @@ On the GPUs the old-GPU runtime serves, the draft layer is a pack of its own:
 next-n block, and `--mtp MTP.basalt` loads it. Windows hold up to 4 tokens, the draft head adds the context's own tokens to its
 list, and the output is that of plain decode. A server can also draft without the pack: where the reply repeats text of the
 conversation (an edited file, a quoted function), the tokens that followed the earlier occurrence fill the window, at no cost
-in VRAM. This lookup is off by default and starts with `--suffix-draft 3` (or `--spec 4`). The engine times its windows and
-stops taking those that cost more than their tokens are worth. Under `--reproducible`, which cannot time a window, a server
-without the draft layer keeps plain decode.
+in VRAM. This lookup is on by default on one card, where the runs below measured it. On two cards no run has measured it, so
+it starts there only with `--suffix-draft 3` (or `--spec 4`). `--suffix-draft 0` or `--spec 1` gives plain decode. The engine
+times its windows and stops taking those that cost more than their tokens are worth. Under `--reproducible`, which cannot
+time a window, a server without the draft layer keeps plain decode.
 
-Measured on one RTX 2080 Ti (11 GB, 300 W, PCIe 3.0 x16, Xeon E5-2686 v4) with UD-IQ4_XS at commit 4072bccb4,
-`--max-context 32768`, lookup against `--suffix-draft 0`, four server starts each:
+Measured with UD-IQ4_XS at v0.10.0 (commit 5988a11ac), `--max-context 32768`, lookup (`--suffix-draft 3`) against
+`--suffix-draft 0`, two server starts of each in turn. The repeated code is a module of this repository written out again
+with one name changed, the new text a story asked for after a manual:
+
+| Card | Request | Prompt | New tokens | Plain tok/s | Lookup tok/s |
+|---|---|---|---|---|---|
+| RTX 3070 (220 W) | repeated code | 1,897 | 256 | 74.6, 73.6 | 129.7, 130.3 |
+| RTX 3070 (220 W) | new story | 1,924 | 300 | 87.4, 87.3 | 87.0, 87.1 |
+| GTX 1080 (180 W, PCIe x8) | repeated code | 1,897 | 256 | 40.1, 41.2 | 69.1, 70.0 |
+| GTX 1080 (180 W, PCIe x8) | new story | 1,924 | 300 | 43.8, 45.2 | 44.6, 44.9 |
+
+The text was the same with and without lookup in every start, also for the code and (on the RTX 3070) the story sampled with
+a seed. On repeated code every draft was kept (187 to 189 of the 256 tokens). On the story the engine tried 3 to 5 drafts, kept
+at most 2, and wrote 0.4 % slower on the RTX 3070; on the GTX 1080 the two plain starts differ by 3 %, more than lookup
+changed. With two starts a side a loss of about 1 % on new text is not excluded. Other programs ran on the RTX 3070's PC
+during its run.
+
+The default itself, with no flag given, ran on the RTX 3070 at commit b7cb2fefd against `--suffix-draft 0`: two chats sent at
+the same moment to one server, which takes them in turn, twice in each of two starts a side. All eight texts of each chat were
+the same. The repeated code went from 74 to 81 tok/s to 139 to 148. The story wrote at 81 to 90 tok/s without lookup and 77 to
+90 with it (0.987 of plain in the mean): the plain starts differ by 11 % among themselves here, so this run does not show
+whether a chat with new text loses anything beside one that repeats.
+
+An earlier run on one RTX 2080 Ti (11 GB, 300 W, PCIe 3.0 x16, Xeon E5-2686 v4), commit 4072bccb4, four server starts each:
 
 | Request | Prompt | New tokens | Plain tok/s | Lookup tok/s |
 |---|---|---|---|---|
@@ -184,8 +207,7 @@ Measured on one RTX 2080 Ti (11 GB, 300 W, PCIe 3.0 x16, Xeon E5-2686 v4) with U
 
 The text was the same with and without lookup in every start, sampled too. Four texts that repeat nothing (three stories and
 an essay, 600 new tokens each, seven starts a side) took 0.25 % longer with lookup; the starts differ among themselves by
-about 1 %, so a loss of up to 1 % is not excluded. The other cards of this runtime (GTX 10, RTX 30, two cards) have no such
-run yet, which is why lookup is not the default.
+about 1 %, so a loss of up to 1 % is not excluded.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
 configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's

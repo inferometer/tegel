@@ -232,7 +232,7 @@ public:
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
     /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
-    bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_); }
+    bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_, lookup_measured_); }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
@@ -612,6 +612,7 @@ private:
     // A prompt read leaves its state at a checkpoint in the same copies.
     bool windows_ = false;
     bool keeps_before_ = false;          // the copies are there
+    bool lookup_measured_ = false;       // this model on this number of cards has a card run of lookup windows
     bool aside_next_ = false;            // the next chunk ends at such a checkpoint
     /// The recurrent state's memory with the PLE history, the GDN states and the indexers' open blocks at these places; no
     /// `index`: the layers' own.
@@ -5151,6 +5152,11 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", why.c_str());
         return code;
     };
+    // Lookup windows are the default where a card run gave plain decode's text, a gain on repeated text and no loss beyond
+    // 1 % on new text: Qwen4-35B-A3B on one card (RTX 3070, also GTX 1080 and RTX 2080 Ti) and Flash-Next on two (RTX 3070 +
+    // RTX 2070 SUPER). Every other setup stays plain until it has such a run of its own
+    const int shape = shape_of(gm_);
+    lookup_measured_ = next == nullptr ? shape == kA3bShape : shape == kFlashShape;
     if (!validate_request()) return fail(2, err_);
     if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
