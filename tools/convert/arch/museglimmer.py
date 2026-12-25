@@ -76,6 +76,10 @@ DRAFTER_LAYER = {
     "attn_conv_proj.weight": ("attn_conv.weight", "h", "conv"),
     "ffn_conv_proj.weight": ("ffn_conv.weight", "h", "conv"),
 }
+# what the engine multiplies a drafter's matrices in and reads its selector's codebooks in
+DRAFTER_TYPES = frozenset({"BF16", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1",
+                           "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "Q2_0",
+                           "MXFP4", "NVFP4", "MXFP8"})
 # the drafter's metadata: dflash.<key> -> museglimmer.dflash.<name>
 DRAFTER_KV = {
     "block_count": "block_count", "block_size": "block_size", "conv_kernel_size": "conv_kernel",
@@ -282,6 +286,8 @@ class MuseGlimmer(Arch):
             t = have[name]
             if not _shape_is(t, [size[d] for d in dims]) or (len(dims) != 2 and t.type_name != "F32"):
                 raise _err(f"--drafter {path.name}: {name} is {t.type_name} {list(t.shape)}, expected {[size[d] for d in dims]}")
+            if len(dims) == 2 and t.type_name not in DRAFTER_TYPES:
+                raise _err(f"--drafter {path.name}: {name} is {t.type_name}, a type the engine has no drafter products for")
             if t.expected_bytes() is None or g.data_start + t.offset + t.expected_bytes() > bytes_held:
                 raise _err(f"--drafter {path.name}: {name} is truncated or of an unknown type")
             model.where[to] = (g, t, path)

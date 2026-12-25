@@ -2,7 +2,6 @@
 #include "models/museglimmer/oldgpu/drafter.hpp"
 
 #include "backend/common/weight_memory.hpp"
-#include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/blocks.hpp"
 
@@ -17,7 +16,7 @@ namespace {
 
 using basalt::oldgpu::add, basalt::oldgpu::add_norm, basalt::oldgpu::swiglu;
 
-constexpr int kQ4K = 12, kRank = 256;   ///< the selector's codebooks: a Q4_K block a token
+constexpr int kRank = 256;   ///< the selector's
 
 int tap_of(int layer) {
     for (int j = 0; j < kTaps; ++j)
@@ -35,10 +34,8 @@ bool Drafter::load(std::string& err) {
     for (int j = 0; j < kTaps; ++j)
         if (!mem_.matrix(p, s_.file, "dflash.fc.weight", E, E, fc_[j], err, j, kTaps)) return false;
     if (!f("hidden_norm.weight", E, hidden_norm_) || !f("norm.weight", E, norm_) || !m("selector.hidden.weight", d_.rank, E, select_)) return false;
-    pred_ = p.find("dflash.selector.pred"), succ_ = p.find("dflash.selector.succ");
-    for (const TensorRef* t : {pred_, succ_})
-        if (t == nullptr || t->type != kQ4K || d_.rank != kRank || t->bytes != static_cast<uint64_t>(vocab_) * 144)
-            return err = "the drafter's selector codebooks are not Q4_K of rank 256", false;
+    if (d_.rank != kRank) return err = "the drafter's selector has rank " + std::to_string(d_.rank) + ", not 256", false;
+    if (!pred_.open(p, s_.file, "dflash.selector.pred", vocab_, kRank, err) || !succ_.open(p, s_.file, "dflash.selector.succ", vocab_, kRank, err)) return false;
     for (int i = 0; i < d_.layers; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         Layer l;
@@ -221,7 +218,6 @@ bool Drafter::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
         !good(cudaStreamSynchronize(stream_), "a block", err))
         return false;
     // the path: each row's best candidate by its logit and the selector's product with the token before it
-    const auto code = [&](const TensorRef* t, int32_t id, float* row) { dequantize_q4_K(s_.file + t->offset + static_cast<size_t>(id) * 144, row); };
     const int top = std::min(d_.top_k, kTopRow);
     std::vector<std::pair<float, int32_t>> best;
     float before[kRank], after[kRank];
@@ -236,11 +232,11 @@ bool Drafter::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
         std::partial_sort(best.begin(), best.begin() + static_cast<std::ptrdiff_t>(held), best.end(),
                           [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
         best.resize(held);
-        code(pred_, at, before);
+        pred_.row(at, before);
         const float* h = sel_h_ + static_cast<size_t>(made) * kRank;
         for (int i = 0; i < kRank; ++i) before[i] *= h[i];
         for (auto& [score, id] : best) {
-            code(succ_, id, after);
+            succ_.row(id, after);
             for (int i = 0; i < kRank; ++i) score += before[i] * after[i];
         }
         const auto pick = std::max_element(best.begin(), best.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
