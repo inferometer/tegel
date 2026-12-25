@@ -196,6 +196,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         head_rest_ = std::make_unique<HeadPart>();
         if (!head_rest_->open(pack_, map_.data(), helper ? s.helper : s.device, err_)) return fail(err_);
     }
+    if (req.hold_checkpoints) {
+        const core::OnDevice on(s.device);
+        req.hold_checkpoints(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float), context_);
+    }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
