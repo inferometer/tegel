@@ -361,8 +361,8 @@ std::string check_before_sm80(const GpuChoice& c, const std::string& model, cons
         if (k < 0 || (size_t) k >= visible.size() || visible[(size_t) k].cc_major == 0 || visible[(size_t) k].cc_major >= 8) continue;
         std::string runs;
         for (const std::string& o : others) runs += (runs.empty() ? "" : ", ") + o;
-        return model + " has no kernels for " + gpu_label(visible, k) + ", which is " + arch_name(visible[(size_t) k]) + ": this build has them for sm_80 and sm_86 (RTX 30) only" +
-               (runs.empty() ? "" : "; on this card it runs " + runs);
+        return model + " does not run on " + gpu_label(visible, k) + ": this build has its kernels only for RTX 30 cards (sm_86) and the A100 (sm_80)" +
+               (runs.empty() ? "" : "; on GTX 10, GTX 16 and RTX 20 cards it runs " + runs);
     }
     return {};
 }
