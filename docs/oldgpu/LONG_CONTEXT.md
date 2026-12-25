@@ -7,7 +7,7 @@ For Qwen4-35B-A3B and Qwen3.8-Flash-Next. The attention cache (K/V) of these mod
 the experts' last places give way, 2,048 tokens at a time. So a large `--max-context` takes no experts from a short chat. When a
 short chat follows a long one, the experts get the room back after 64 generated tokens. The memory stays with the engine all the time, so
 another program cannot take it from a running chat. The start line `the K/V grows with the chat` gives the sizes and the experts that stay
-at the full context. With the layers on two cards the whole K/V is taken at the start.
+at the full context. With the layers on two cards the K/V grows on each.
 
 Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-context 131072`, fp16: a chat starts with 5,043 of 10,240
 experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of
@@ -16,6 +16,10 @@ experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, tw
 A GTX 1080 (8 GB, PCIe 3.0 x8) with the same context starts with 3,188 experts instead of 1,441. With 2,047 prompt tokens and 256
 generated, two runs each, 5d60ae043 reads 771 tokens a second and writes 48.0; 09262db76 read 718 and wrote 41.3. Part of that comes from
 faster kernels: with a context of 17,000 the two write 48.2 and 45.6.
+
+An RTX 3070 and an RTX 2070 SUPER with the layers on both and the same context start with 7,193 and 7,212 experts instead of 5,464 and
+5,484. With 20,000 prompt tokens and 128 generated, two runs each, 6629b6519 reads 2,951 and 2,865 tokens a second and writes 95.2 and
+95.6; 79fe2b438 read 2,563 and 2,775 and wrote 91.9 and 93.0.
 
 The engine can keep the whole K/V in page-locked RAM instead. The card then holds the block index (1.3 and 1.5 KB a token) and, for
 every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and 0.5 GiB together. A token's attention reads at most
