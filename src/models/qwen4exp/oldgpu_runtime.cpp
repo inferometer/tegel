@@ -936,7 +936,8 @@ private:
     bool find_top(int rows, int n, float temperature);
     PromptRows prompt_rows_;
     void ask_ple_rows(const uint32_t* ids, size_t n) const;
-    bool decode_ple_rows(const uint32_t* ids, int from, int to, std::string& err) const;
+    bool take_ple_rows(const uint32_t* ids, size_t n, uint8_t* to, std::string& err) const;
+    bool decode_ple_rows(const uint8_t* rows, int from, int to, std::string& err) const;
     bool fill_chunk_meta(int rows, int64_t pos0);
     bool upload_chunk_meta(int rows);
     bool read_inputs(int rows);
@@ -1493,8 +1494,9 @@ bool OldGpuQwen4Runtime::parse_pack() {
             err_ = "PLE metadata: " + e;
             return false;
         }
-        prompt_rows_.open(consts, [this](const uint32_t* ids, size_t n) { ask_ple_rows(ids, n); },
-                          [this](const uint32_t* ids, int from, int to, std::string& err) { return decode_ple_rows(ids, from, to, err); }, platform::thread_drive_bytes);
+        prompt_rows_.open(consts, static_cast<size_t>(ple_table_row_bytes_), [this](const uint32_t* ids, size_t n) { ask_ple_rows(ids, n); },
+                          [this](const uint32_t* ids, size_t n, uint8_t* to, std::string& err) { return take_ple_rows(ids, n, to, err); },
+                          [this](const uint8_t* rows, int from, int to, std::string& err) { return decode_ple_rows(rows, from, to, err); }, platform::thread_drive_bytes);
         const auto meta_int = [&](const char* key, int64_t def) -> int64_t {
             const basalt::MetaValue* v = gguf_->get(key);
             return v != nullptr && v->is_num() ? static_cast<int64_t>(v->num()) : def;
@@ -2687,26 +2689,26 @@ void OldGpuQwen4Runtime::ask_ple_rows(const uint32_t* ids, size_t n) const {
     ngram::prefetch_mapped_rows(ple_table_base_, static_cast<uint64_t>(ple_table_rows_), static_cast<uint32_t>(ple_table_row_bytes_), ids, n);
 }
 
-bool OldGpuQwen4Runtime::decode_ple_rows(const uint32_t* ids, int from, int to, std::string& err) const {
-    const int64_t N = gm_.n_embd;
-    const int64_t pdim = ple_table_cols_;
-    const int n_heads = basalt::kernels::PLE_N_HEADS;
-    std::string derr;
-    for (int i = from; i < to; ++i) {
-        float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-        for (int h = 0; h < n_heads; ++h) {
-            const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
-            if (static_cast<int64_t>(rid) >= ple_table_rows_) {
-                err = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
-                return false;
-            }
-            const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
-            if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_, dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
-                err = "PLE table row decode: " + derr;
-                return false;
-            }
+bool OldGpuQwen4Runtime::take_ple_rows(const uint32_t* ids, size_t n, uint8_t* to, std::string& err) const {
+    const size_t bytes = static_cast<size_t>(ple_table_row_bytes_);
+    for (size_t i = 0; i < n; ++i) {
+        if (static_cast<int64_t>(ids[i]) >= ple_table_rows_) {
+            err = "PLE n-gram row id " + std::to_string(ids[i]) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
+            return false;
         }
+        std::memcpy(to + i * bytes, ple_table_base_ + static_cast<uint64_t>(ids[i]) * bytes, bytes);
     }
+    return true;
+}
+
+bool OldGpuQwen4Runtime::decode_ple_rows(const uint8_t* rows, int from, int to, std::string& err) const {
+    const int64_t pdim = ple_table_cols_;   // a token's rows lie side by side in its n_embd values
+    std::string derr;
+    for (int64_t r = int64_t{from} * basalt::kernels::PLE_N_HEADS; r < int64_t{to} * basalt::kernels::PLE_N_HEADS; ++r)
+        if (!dequantize_row_host(ple_table_fmt_, rows + r * ple_table_row_bytes_, pdim, ple_table_row_bytes_, h_ple_emb_ + r * pdim, derr)) {
+            err = "PLE table row decode: " + derr;
+            return false;
+        }
     return true;
 }
 

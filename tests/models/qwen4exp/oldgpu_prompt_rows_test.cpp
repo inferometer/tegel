@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -17,14 +18,15 @@ static void check(bool ok, const char* what) {
     if (!ok) { ++failures; std::printf("FAIL %s\n", what); }
 }
 
-/// A drive that notes what it is asked for, `wait` for every call, and the rows read last. It gives a byte for a row: when the row
-/// is asked for, or when it is read if the system `drops` what was asked for.
+/// A drive that notes what it is asked for, `wait` for every call, what is copied from it and the rows read last. A row's bytes are
+/// its number. It gives a byte for a row: when it is asked for, or when it is copied if the system `drops` what was asked for.
 struct Drive {
     std::chrono::microseconds wait{0};
-    bool in_ram = false, drops = false;
+    bool drops = false;
     static inline thread_local uint64_t bytes = 0;
     std::mutex mu;
-    std::vector<uint32_t> asked, read;
+    std::vector<uint32_t> asked, taken, read;
+    size_t most_between = 0;   ///< asked for and not copied yet
     bool fails = false;
 
     PromptRows::Ask ask() {
@@ -32,20 +34,30 @@ struct Drive {
             if (wait.count() > 0) std::this_thread::sleep_for(wait);
             const std::lock_guard<std::mutex> lock(mu);
             asked.insert(asked.end(), rows, rows + n);
-            if (!in_ram && !drops) bytes += n;
+            most_between = std::max(most_between, asked.size() - taken.size());
+            if (!drops) bytes += n;
         };
     }
-    PromptRows::Read reads() {
-        return [this](const uint32_t* rows, int from, int to, std::string& err) {
+    PromptRows::Take take() {
+        return [this](const uint32_t* rows, size_t n, uint8_t* to, std::string& err) {
             const std::lock_guard<std::mutex> lock(mu);
-            const size_t at = static_cast<size_t>(from) * PLE_N_HEADS, end = static_cast<size_t>(to) * PLE_N_HEADS;
-            read.resize(std::max(read.size(), end));
-            std::copy(rows + at, rows + end, read.begin() + static_cast<std::ptrdiff_t>(at));
-            if (!in_ram && drops) bytes += end - at;
+            taken.insert(taken.end(), rows, rows + n);
+            std::memcpy(to, rows, n * sizeof(uint32_t));
+            if (drops) bytes += n;
             if (fails) err = "no such row";
             return !fails;
         };
     }
+    PromptRows::Read reads() {
+        return [this](const uint8_t* rows, int from, int to, std::string&) {
+            const std::lock_guard<std::mutex> lock(mu);
+            const size_t at = static_cast<size_t>(from) * PLE_N_HEADS, end = static_cast<size_t>(to) * PLE_N_HEADS;
+            read.resize(std::max(read.size(), end));
+            std::memcpy(&read[at], rows + at * sizeof(uint32_t), (end - at) * sizeof(uint32_t));
+            return true;
+        };
+    }
+    void open(PromptRows& rows) { rows.open(kernels::ple_artifact_consts(), sizeof(uint32_t), ask(), take(), reads(), given); }
     static uint64_t given() { return bytes; }
     size_t count() {
         const std::lock_guard<std::mutex> lock(mu);
@@ -87,7 +99,7 @@ static void chunks(int from) {
     Drive d;
     d.wait = kSlow;
     PromptRows rows;
-    rows.open(kernels::ple_artifact_consts(), d.ask(), d.reads(), Drive::given);
+    d.open(rows);
     const std::vector<int32_t> t = text(1500, 7);
     const int end = static_cast<int>(t.size()), chunk = 400;
     rows.coming({t.data() + from, t.size() - static_cast<size_t>(from)});
@@ -111,7 +123,7 @@ static void cancelled() {
     Drive d;
     d.wait = kSlow;
     PromptRows rows;
-    rows.open(kernels::ple_artifact_consts(), d.ask(), d.reads(), Drive::given);
+    d.open(rows);
     const std::vector<int32_t> t = text(8000, 11);
     std::string err;
     rows.coming(t);
@@ -134,59 +146,35 @@ static void cancelled() {
     check(rows.land(err) && d.read == rows_of(other, 100, 400), "the next text reads its own rows");
 }
 
-/// Nothing is asked for ahead when it brings nothing: rows in RAM, a system that does not keep them, a drive nobody counts.
-static void not_ahead(const char* what, bool in_ram, bool drops, bool counted) {
+/// A system short of RAM drops pages it has read: a row is copied soon after it is asked for, and once.
+static void soon_and_once(bool drops) {
     Drive d;
-    d.in_ram = in_ram;
     d.drops = drops;
     PromptRows rows;
-    rows.open(kernels::ple_artifact_consts(), d.ask(), d.reads(), counted ? PromptRows::Drive(Drive::given) : [] { return uint64_t{0}; });
-    const std::vector<int32_t> t = text(3000, 17);
+    d.open(rows);
+    const std::vector<int32_t> t = text(3100, 17);
     std::string err;
     rows.coming(t);
     d.read.clear();
-    rows.begin(until(t, 1500), 0, 1500);
-    check(rows.land(err), what);
-    const size_t then = d.count();
-    rows.ahead(1500);
-    const PromptRows::Tally tally = rows.tally();   // ends what is asked for ahead, so the count is final
-    check(d.count() == then && then == 1500 * PLE_N_HEADS, what);
-    check(tally.rows == then && tally.asked == 0 && tally.missed == (drops && counted ? then : 0), what);
+    rows.begin(until(t, 100), 0, 100);
+    check(rows.land(err), "a chunk lands");
+    rows.ahead(3000);
     d.read.clear();
-    rows.begin(t, 1500, 1500);
-    check(rows.land(err) && d.read == rows_of(t, 1500, 3000), "the next chunk asks for its rows itself");
-}
-
-/// A system that begins to drop what was asked for ends it for the prompt; the next prompt tries again.
-static void dropped() {
-    Drive d;
-    PromptRows rows;
-    rows.open(kernels::ple_artifact_consts(), d.ask(), d.reads(), Drive::given);
-    const std::vector<int32_t> t = text(400, 23);
-    std::string err;
-    const auto step = [&](int at) {   // whether the chunk after the one at `at` is asked for ahead
-        d.read.clear();
-        rows.begin(until(t, at + 100), at, 100);
-        check(rows.land(err), "a chunk lands");
-        const size_t then = d.count();
-        rows.ahead(100);
-        for (int ms = 0; ms < 200 && d.count() < then + 100 * PLE_N_HEADS; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return d.count() > then;
-    };
-    rows.coming(t);
-    check(step(0), "rows on the drive are asked for ahead");
-    d.drops = true;
-    check(!step(100), "not once they were not kept");
-    d.drops = false;
-    check(!step(200), "nor later in that prompt");
-    rows.coming(t);
-    check(step(0), "the next prompt tries again");
+    rows.begin(t, 100, 3000);
+    check(rows.land(err) && d.read == rows_of(t, 100, 3100), "the chunk fetched ahead is read");
+    const std::vector<uint32_t> all = rows_of(t, 0, 3100);
+    check(same_rows(d.asked, all) && same_rows(d.taken, all), "every row is asked for once and copied once");
+    check(d.most_between <= 3 * 256, "few rows are asked for and not copied yet");
+    const PromptRows::Tally tally = rows.tally();
+    check(tally.rows == all.size() && tally.asked == (drops ? 0 : all.size()) && tally.missed == (drops ? all.size() : 0), "what the drive gave, and when");
+    rows.coming({});
+    check(rows.tally().rows == 0, "each prompt counts its own");
 }
 
 static void others() {
     Drive d;
     PromptRows rows;
-    rows.open(kernels::ple_artifact_consts(), d.ask(), d.reads(), Drive::given);
+    d.open(rows);
     const std::vector<int32_t> t = text(600, 19);
     std::string err;
     d.read.clear();
@@ -208,6 +196,18 @@ static void others() {
     rows.begin(until(t, 300), 250, 50);
     check(!rows.land(err) && err == "no such row", "a row that cannot be read fails the chunk");
     d.fails = false;
+    d.wait = std::chrono::microseconds{0};
+    rows.coming({t.data() + 250, 100});
+    d.read.clear();
+    rows.begin(until(t, 300), 250, 50);
+    check(rows.land(err), "a chunk lands");
+    d.fails = true;
+    rows.ahead(50);
+    d.read.clear();
+    rows.begin(until(t, 350), 300, 50);
+    err.clear();
+    check(!rows.land(err) && err == "no such row", "so does one that could not be fetched ahead");
+    d.fails = false;
     d.read.clear();
     rows.begin(until(t, 350), 300, 50);
     rows.coming({});   // a chunk that failed before it landed
@@ -221,10 +221,8 @@ int main() {
     chunks(1);
     chunks(37);
     cancelled();
-    not_ahead("rows in RAM", true, false, true);
-    not_ahead("rows not kept", false, true, true);
-    not_ahead("a drive nobody counts", false, false, false);
-    dropped();
+    soon_and_once(false);
+    soon_and_once(true);
     others();
     if (failures == 0) std::printf("oldgpu_prompt_rows_test: ok\n");
     return failures == 0 ? 0 : 1;

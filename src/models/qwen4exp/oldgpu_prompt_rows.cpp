@@ -12,9 +12,11 @@ using basalt::oldgpu::in_parts;
 using basalt::oldgpu::on_thread;
 using kernels::PLE_N_HEADS;
 
-void PromptRows::open(const kernels::PleConsts& c, Ask ask, Read read, Drive drive) {
+void PromptRows::open(const kernels::PleConsts& c, size_t row_bytes, Ask ask, Take take, Read read, Drive drive) {
     consts_ = c;
+    row_bytes_ = row_bytes;
     ask_ = std::move(ask);
+    take_ = std::move(take);
     read_ = std::move(read);
     drive_ = std::move(drive);
 }
@@ -25,8 +27,7 @@ void PromptRows::Chunk::set(int64_t at, int32_t before2, int32_t before1, const 
     tokens[0] = before2;
     tokens[1] = before1;
     std::copy_n(t, count, tokens.begin() + 2);
-    asked = false;
-    from_drive = 0;
+    fetched = false;
 }
 
 void PromptRows::name_rows(Chunk& c) const {
@@ -35,38 +36,38 @@ void PromptRows::name_rows(Chunk& c) const {
         kernels::ngram_rows(&c.tokens[i + 2], &c.tokens[i], 1, consts_, &c.rows[i * PLE_N_HEADS]);
 }
 
-/// Asks for the rows of `c`, over a few threads or on this one, until stop().
-void PromptRows::ask_rows(Chunk& c, bool parts) {
-    constexpr int kAtATime = 16;   // tokens
-    std::atomic<uint64_t> bytes{0}, rows{0};
-    const auto some = [&](int from, int to, std::string&) {
-        const uint64_t before = drive_();
-        int at = from;
-        for (; at < to && !stop_.load(std::memory_order_relaxed); at += kAtATime)
+bool PromptRows::fetch(Chunk& c, bool parts, bool ask, std::string& err) {
+    constexpr int kAtATime = 16, kBefore = 2 * kAtATime;   // tokens
+    c.bytes.resize(c.rows.size() * row_bytes_);
+    std::atomic<uint64_t> asked{0}, missed{0}, rows{0};
+    const auto some = [&](int from, int to, std::string& e) {
+        const auto ask_for = [&](int at) {
+            if (!ask || at >= to) return;
+            const uint64_t before = drive_();
             ask_(&c.rows[static_cast<size_t>(at) * PLE_N_HEADS], static_cast<size_t>(std::min(kAtATime, to - at)) * PLE_N_HEADS);
-        bytes += drive_() - before;
-        rows += static_cast<uint64_t>(std::min(at, to) - from) * PLE_N_HEADS;
+            asked += drive_() - before;
+        };
+        for (int at = from; at < from + kBefore; at += kAtATime) ask_for(at);
+        for (int at = from; at < to; at += kAtATime) {
+            if (stop_.load(std::memory_order_relaxed)) return false;
+            ask_for(at + kBefore);
+            const size_t first = static_cast<size_t>(at) * PLE_N_HEADS, n = static_cast<size_t>(std::min(kAtATime, to - at)) * PLE_N_HEADS;
+            const uint64_t before = drive_();
+            if (!take_(&c.rows[first], n, &c.bytes[first * row_bytes_], e)) return false;
+            missed += drive_() - before;
+            rows += n;
+        }
         return true;
     };
-    std::string none;
-    (void) (parts ? in_parts(c.n(), none, some) : some(0, c.n(), none));
-    c.from_drive = bytes;
-    c.asked = true;
+    c.fetched = parts ? in_parts(c.n(), err, some) : some(0, c.n(), err);
     tally_.rows += rows;
-    tally_.asked += bytes;
+    tally_.asked += asked;
+    tally_.missed += missed;
+    return c.fetched;
 }
 
 bool PromptRows::read_rows(std::string& err) {
-    std::atomic<uint64_t> bytes{0};
-    const bool ok = in_parts(now_.n(), err, [&](int from, int to, std::string& e) {
-        const uint64_t before = drive_();
-        const bool done = read_(now_.rows.data(), from, to, e);
-        bytes += drive_() - before;
-        return done;
-    });
-    tally_.missed += bytes;
-    kept_ = kept_ && bytes <= now_.from_drive / 4;
-    return ok;
+    return in_parts(now_.n(), err, [&](int from, int to, std::string& e) { return read_(now_.bytes.data(), from, to, e); });
 }
 
 void PromptRows::stop() {
@@ -80,7 +81,6 @@ void PromptRows::stop() {
 void PromptRows::coming(std::span<const int32_t> tokens) {
     stop();
     coming_ = tokens;
-    kept_ = true;
     tally_ = {};
 }
 
@@ -105,8 +105,7 @@ void PromptRows::begin(const std::vector<int32_t>& seq, int64_t pos, int n) {
         if (next_.pos == now_.pos && next_.tokens == now_.tokens) std::swap(now_, next_);
         else name_rows(now_);
         next_.pos = -1;
-        if (!now_.asked) ask_rows(now_, true);
-        read_ok_ = read_rows(read_err_);
+        read_ok_ = (now_.fetched || fetch(now_, true, true, read_err_)) && read_rows(read_err_);
     });
 }
 
@@ -117,12 +116,13 @@ bool PromptRows::land(std::string& err) {
 }
 
 void PromptRows::ahead(int n) {
-    if (n <= 0 || now_.from_drive == 0 || !kept_) return;
+    if (n <= 0) return;
     const std::vector<int32_t>& t = now_.tokens;
     next_.set(now_.pos + now_.n(), t[t.size() - 2], t.back(), coming_.data(), n);
     on_thread(asking_, [this] {
         name_rows(next_);
-        ask_rows(next_, false);
+        std::string again;   // a chunk that is not fetched here is fetched when it begins, which says why it cannot be
+        (void) fetch(next_, false, true, again);
     });
 }
 
