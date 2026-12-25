@@ -5,15 +5,18 @@
 
 namespace basalt::program::serve {
 
-size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
+SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit, bool yields) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
-    size_t written = 0;
+    Spilled out;
+    size_t& written = out.written;
+    const std::function<bool()> stop = yields ? std::function<bool()>([this] { return line_waits(); }) : nullptr;
     if (at_exit)
         while (conversations->size() > 0) {
             basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
             if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) continue;
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
             if (disk.put(std::move(s), disk_queue_cap())) ++written;
+            else out.refused = true;
         }
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20), disk_floor);
@@ -28,8 +31,11 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             std::string se;
             bool refused_before = false;
             const bool stored = write_streamed(ids, imgs, cks, cvec, guard_park_floor(),
-                                               "disk write", se, true, nullptr, &refused_before);
-            if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
+                                               "disk write", se, true, nullptr, &refused_before, stop);
+            if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) {
+                out.refused = true;
+                return;
+            }
             if (stored) {
                 // between requests the caller goes on while one was written: only what it will not find to write again
                 if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
@@ -41,8 +47,9 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             }
             // refused before it began: the image route below is the one the routes of auto would have offered
         }
+        const bool refused = std::exchange(out.refused, true);   // until the writer has it
         if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
-        if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
+        if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now
         if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
         basalt::core::SavedConversation image;
         std::string se;
@@ -50,7 +57,9 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
             return;
         }
-        if (disk.put(std::move(image), disk_queue_cap())) ++written;
+        if (!disk.put(std::move(image), disk_queue_cap())) return;
+        ++written;
+        out.refused = refused;
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
@@ -69,7 +78,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     // the disk tier's figures leave the engine on report_conversations()'s line and nowhere else: a conversation
     // this wrote from the session is otherwise counted in the store and absent from every figure outside it.
     if (written > 0) report_conversations();
-    return written;
+    return out;
 }
 
 // Idle sessions holding elastic KV past their start base, oldest-idle first (batch slot >= 0, or -1 for solo).

@@ -223,7 +223,12 @@ public:
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
-    virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
+    struct Spilled {
+        size_t written = 0;
+        bool refused = false;   // a conversation the disk tier lacks stayed unwritten
+    };
+    /// `yields`: a request that comes ends a write from the session.
+    virtual Spilled spill_to_disk(bool at_exit, size_t limit, bool yields = false) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
     /// when none is waiting to ripen, 0 when one is ripe and the park ladder would not take it.  The idle wait stays
@@ -745,6 +750,7 @@ public:
     }
     bool batch_on();
     bool try_next_line(std::string& out);
+    bool line_waits();
 };
 
 }  // namespace basalt::program::serve
