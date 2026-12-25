@@ -151,8 +151,11 @@ on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type:
 bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
 ```
 
-The drafter needs the file from before 23 December 2026: its replacement holds some matrices in BF16, and a pack made with it stops at
-start with "the drafter's selector codebooks are not Q4_K" unless `--spec 0` is given. Download it by revision:
+The drafter's file was replaced on 23 December 2026: the selector and the convolutions are in BF16 now, no longer in Q4_K. Both files
+work; take the current one. With it, 104 of 435 drafts were kept on a prompt where the older file kept 100 of 495, one prompt only.
+
+The first release for old cards reads the older file only. With a pack made from the current one it stops at start with "the
+drafter's selector codebooks are not Q4_K" unless `--spec 0` is given. For that program, download the older file by revision:
 
 ```sh
 hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --revision 50d3ef7c9a
@@ -181,7 +184,10 @@ What has run with the whole model, the 15.1 GB pack of the command above, with 4
 - **Speed on the two RTX cards,** one run of `basalt generate` each, a question about 2,000 tokens of source code: the prompt is
   read at about 1,000 tok/s, then 128 tokens decode at 21.5 tok/s with `--spec 0` and at 14.7 tok/s with `--spec 16`, to the same
   tokens. `generate` checks all 15 drafts of every window, of which 100 of 495 were kept. The server does not: it chooses each
-  window's length, or none, from the times and drafts it has seen. Its speed at this length has not been measured.
+  window's length, or none, from the times and drafts it has seen.
+- **The server on two RTX 3060** (PCIe 3.0 x16, 120 W each), the current drafter file, a 1,980-token prompt and 256 tokens of
+  answer, two runs each: 23.6 and 25.2 tok/s with `--spec 16`, 14.0 and 14.0 tok/s with `--spec 0`, the same text. The answer
+  repeated parts of the document it was asked about, so most drafts were kept (412 of 483); other chats will gain less.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat
