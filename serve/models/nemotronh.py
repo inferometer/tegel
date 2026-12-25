@@ -10,7 +10,7 @@ from serve.util.text import IM_END
 
 class NemotronH(Qwen):
     name = "nemotronh"
-    stop_texts = (IM_END,)
+    stop_texts = (IM_END, "</s>")
     effort_turn = ""                    # the template has no effort turn: `low_effort` is one of its switches
     video_pad = ""
     video_marker = ""

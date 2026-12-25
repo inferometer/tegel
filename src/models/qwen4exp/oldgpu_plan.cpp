@@ -6,9 +6,12 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/quant.hpp"
+#include "oldgpu/fit.hpp"
+#include "oldgpu/row_types.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -150,20 +153,24 @@ uint64_t ExpertsLayoutSummary::expert_count() const {
     return static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(n_expert);
 }
 
-bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err) {
+bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first) {
     out = ExpertsLayoutSummary{};
     err.clear();
     std::istringstream in(text);
     std::string raw;
     bool header = false;
-    uint64_t header_total = 0;
-    int64_t expected_layer = 0;
+    uint64_t header_total = 0, version = 0, next_offset = 0;
+    int64_t expected_layer = first;
     while (std::getline(in, raw)) {
         const std::string line = trim(raw);
         if (line.empty()) continue;
         if (line[0] == '#') {
-            if (line.find("experts v5") != std::string::npos) {
+            if (header_number(line, "experts v", version)) {
                 header = true;
+                if (version < 5 || version > 8) {
+                    err = "experts.layout version " + std::to_string(version) + " is not supported (5 to 8 are)";
+                    return false;
+                }
                 uint64_t n_expert = 0;
                 if (!header_number(line, "n_expert", n_expert) || n_expert == 0 || n_expert > 65536) {
                     err = "experts.layout header has no valid n_expert";
@@ -179,12 +186,21 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
             err = "experts.layout has a layer line before the '# experts v5' header";
             return false;
         }
+        const auto type_name = [](int64_t type) { return std::string(backend::quant_format_name(backend::quant_format_from_type(static_cast<uint16_t>(type)))); };
         std::istringstream ls(line);
-        int64_t layer = 0;
-        int64_t gu = 0, down = 0;
+        int64_t layer = 0, gu = 0, down = 0;
+        if (version == 8 && line[0] == 'e') {
+            err = "experts.layout: the experts of layer " + std::to_string(expected_layer - 1) + " have types of their own, which is not supported";
+            return false;
+        }
         uint64_t offset = 0, blob = 0;
         if (!(ls >> layer >> gu >> down >> offset >> blob)) {
             err = "experts.layout line is malformed: " + line;
+            return false;
+        }
+        int64_t up = gu;
+        if (version >= 7 && !(ls >> up)) {
+            err = "experts.layout line lacks the up rows' type: " + line;
             return false;
         }
         std::string extra;
@@ -197,7 +213,7 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
                   std::to_string(expected_layer) + ")";
             return false;
         }
-        if (gu < 0 || gu > 65535 || down < 0 || down > 65535) {
+        if (gu < 0 || gu > 65535 || down < 0 || down > 65535 || up < 0 || up > 65535) {
             err = "experts.layout layer " + std::to_string(layer) + " has an out-of-range ggml type id";
             return false;
         }
@@ -208,31 +224,102 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
                   std::to_string(gu) + "/" + std::to_string(down);
             return false;
         }
+        if (up != gu) {
+            err = "experts.layout: the gate rows of layer " + std::to_string(layer) + " are in " + type_name(gu) + " and its up rows in " + type_name(up) +
+                  "; gate and up rows of different types are not supported";
+            return false;
+        }
+        if (offset != next_offset || (blob != 0 && static_cast<uint64_t>(out.n_expert) > (UINT64_MAX - offset) / blob)) {
+            err = "experts.layout layer " + std::to_string(layer) + " offset " + std::to_string(offset) + " disagrees with the layers before it (" +
+                  std::to_string(next_offset) + ") or its bytes overflow";
+            return false;
+        }
         out.gate_up_fmt.push_back(gu_fmt);
         out.down_fmt.push_back(d_fmt);
         out.blob_bytes.push_back(blob);
+        out.offsets.push_back(offset);
+        next_offset = offset + blob * static_cast<uint64_t>(out.n_expert);
         ++expected_layer;
     }
     if (!header || out.gate_up_fmt.empty()) {
         err = "experts.layout has no layer entries";
         return false;
     }
-    out.n_layers = expected_layer;
-    uint64_t total = 0;
-    for (uint64_t b : out.blob_bytes) {
-        if (out.n_expert > 0 && b > UINT64_MAX / static_cast<uint64_t>(out.n_expert)) {
-            err = "experts.layout byte total overflows";
-            return false;
-        }
-        total += b * static_cast<uint64_t>(out.n_expert);
-    }
-    out.total_bytes = total;
-    if (header_total != 0 && header_total != total) {
+    out.n_layers = expected_layer - first;
+    out.total_bytes = next_offset;
+    if (header_total != 0 && header_total != out.total_bytes) {
         err = "experts.layout header total " + std::to_string(header_total) + " disagrees with the layer sum " +
-              std::to_string(total);
+              std::to_string(out.total_bytes);
         return false;
     }
     return true;
+}
+
+/// A cell's K/V in one layer.
+static uint64_t cell_bytes(const backend_ext::Geometry& g, bool int8_kv) {
+    return static_cast<uint64_t>(2 * g.n_head_kv * (int8_kv ? g.head_dim + g.head_dim / 64 * 2 : 2 * g.head_dim));
+}
+
+RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes, int64_t resident) {
+    constexpr int64_t kPiece = shape::kPieceRows, kChunk = shape::kChunkRows, kExpertsAtOnce = shape::kOwnParts * shape::kStreamBlobs, kPair = 36, kLogitRows = 8;
+    const auto u = [](int64_t n) { return static_cast<uint64_t>(std::max<int64_t>(n, 0)); };
+    const int64_t rows = std::min(kPiece, context), chunk = std::min(kChunk, context), N = g.n_embd;
+    const int64_t qsa = g.qsa_interval > 0 ? layers / g.qsa_interval : 0, gdn = layers - qsa;
+    const int64_t pooled = g.idx_block > 0 ? context / g.idx_block + 2 : 0;
+    const int64_t selected = std::min(context, g.idx_top_k + g.idx_block - 1);
+    RunBytes b;
+    const uint64_t state = u(g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size + g.ssm_conv_channels * (g.ssm_d_conv - 1)) * 4;
+    b.conversation = u(qsa) * (u(resident > 0 ? std::min(resident, context) : context) * cell_bytes(g, int8_kv) + u((pooled + g.idx_block) * g.idx_key_dim) * 4) + u(gdn) * state * (copies_state ? 2 : 1) +
+                     u(context) * (u(g.n_rot) * 4 + 1);   // the rotations' tables, the pages' table
+    const uint64_t scratch = std::max({backend_ext::gdn_scratch_bytes(rows, g.ssm_conv_channels, g.ssm_v_heads, g.ssm_state_size),
+                                       backend_ext::hc_scratch_bytes(rows, g.hc, N), backend_ext::qsa_select_scratch_bytes(rows, pooled)});
+    const int64_t floats = rows * (g.hc * N + 4 * N + 2 * g.hc + g.n_expert) + std::min<int64_t>(rows * g.n_expert_used, 16384) * N +
+                           backend_ext::kFewRows * N * (1 + g.n_expert_used) + rows * g.n_head * g.head_dim * 5 +
+                           rows * (2 * g.n_head_kv * g.head_dim + (g.idx_q_heads + 1) * g.idx_key_dim + selected) + kLogitRows * g.n_vocab;
+    b.buffers = u(floats) * 4 + u(chunk * g.n_expert_used * kPair) + scratch + u(kExpertsAtOnce) * expert_bytes;
+    return b;
+}
+
+uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split, uint64_t expert_bytes, bool from_file) {
+    const int64_t rows = std::min((split ? shape::kSplitChunkRows : shape::kChunkRows) + shape::kPieceRows, context);
+    const int64_t embeddings = g.has_ple ? 2 : 1, pair = 36;   // a row's tokens and n-grams; a (row, expert) pair's tables
+    const uint64_t page = 4096, staging = 32 * ((1ull << 20) + page);
+    return static_cast<uint64_t>(rows * (4 * (embeddings * g.n_embd + g.n_expert) + g.n_expert_used * pair)) +
+           (from_file ? static_cast<uint64_t>(shape::kFileParts * shape::kStreamBlobs) * ((expert_bytes + page - 1) / page * page) + staging : 0);
+}
+
+int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room, int64_t resident) {
+    return basalt::oldgpu::largest_to_fit(1024, g.context_length > 0 ? g.context_length : int64_t{1} << 20, [&](int64_t context) {
+        return run_bytes(g, layers, context, int8_kv, copies_state, expert_bytes, resident).total() <= room;
+    });
+}
+
+uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options) {
+    return g.qsa_interval > 0 ? static_cast<uint64_t>(g.n_layers / g.qsa_interval * options.context) * cell_bytes(g, options.kv == "int8") : 0;
+}
+
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, int64_t& most) {
+    most = options.context;
+    if (std::max(options.kv_resident, shape::kHistoryCells) >= options.context) return 0;
+    const uint64_t all = history_bytes(pack.geo, options);
+    if (options.kv_resident > 0) return all;
+    PlanOptions vram = options;
+    vram.history_ram_bytes = 0;
+    bool fits = true;
+    for (const CardPlan& c : plan_oldgpu(pack, cards, vram).cards) {
+        const uint64_t room = c.vram_budget_bytes > c.dense_required_bytes ? c.vram_budget_bytes - c.dense_required_bytes : 0;
+        if (c.run.total() <= room) continue;
+        fits = false;
+        if (!options.split) most = longest_context(pack.geo, pack.geo.n_layers, options.kv == "int8", options.copies_state, pack.largest_expert_bytes(), room);
+    }
+    return fits ? 0 : all;
+}
+
+// From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
+// that go to the file is this power of the file's share of the experts, times what code, which uses the most, gives.
+uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share) {
+    const double uses = static_cast<double>(layers * n_expert_used) * std::pow(share, 1.6) * (n_expert > 256 ? 0.53 : 0.28);
+    return static_cast<uint64_t>(uses * static_cast<double>(expert_bytes));
 }
 
 uint64_t PackSurvey::gguf_dense_bytes() const {
@@ -241,6 +328,10 @@ uint64_t PackSurvey::gguf_dense_bytes() const {
 }
 
 uint64_t PackSurvey::dense_load_bytes() const { return dense_bytes + gguf_dense_bytes(); }
+
+uint64_t PackSurvey::largest_expert_bytes() const {
+    return experts_layout.blob_bytes.empty() ? expert_blob_bytes : *std::max_element(experts_layout.blob_bytes.begin(), experts_layout.blob_bytes.end());
+}
 
 OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options) {
     OldGpuPlan plan;
@@ -257,21 +348,15 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                     "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 path (start without a "
                     "drafter; drafter ops are a later phase)");
     }
-    if (pack.has_drafter_pack && !options.allow_drafter_pack) {
-        add_refusal(global_refusals,
-                    "pack carries an MTP/DFlash2/DMTP drafter section, which old-GPU Qwen4 v1 cannot run; convert a "
-                    "pack without the drafter sections or wait for the drafter phase");
-    }
-    if (pack.has_hc_fp8_section) {
-        add_refusal(global_refusals,
-                    "pack carries Blackwell hc_fp8 hyper-connection rows (meta.hc_fp8); old-GPU Qwen4 v1 needs the "
-                    "BF16 hyper-connection matrices of a compat-bf16 pack");
-    }
     if (pack.geo.has_ple && !pack.has_ple_table) {
         add_refusal(global_refusals,
                     "geometry declares PLE layers but the pack has no per_layer_token_embd n-gram table");
     }
     if (cards.empty()) add_refusal(global_refusals, "no target GPU was provided");
+    // The experts' types are row_experts' to judge, not the codec's.
+    for (size_t l = 0; l < pack.experts_layout.gate_up_fmt.size(); ++l)
+        if (const std::string why = basalt::oldgpu::experts_refused(static_cast<int>(pack.experts_layout.gate_up_fmt[l]), static_cast<int>(pack.experts_layout.down_fmt[l]), true); !why.empty())
+            add_refusal(global_refusals, "experts: " + why);
 
     // ---- KV format --------------------------------------------------------------------------------------------
     std::optional<backend::KvFormat> kv_format = backend::kv_format_from_name(options.kv);
@@ -305,13 +390,14 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     const uint64_t dense_load = pack.dense_load_bytes();
 
     // ---- per-card capability, format, stage and memory checks ------------------------------------------------
-    uint64_t remaining_experts = plan.expert_count;
+    uint64_t remaining_experts = plan.expert_count, need_all = 0, have_all = 0;
     plan.cards.reserve(cards.size());
     for (size_t ci = 0; ci < cards.size(); ++ci) {
         const DeviceSurvey& survey = cards[ci];
         CardPlan card;
         card.label = card_label(survey);
         card.dense_required_bytes = options.split ? dense_load / cards.size() : ci == 0 ? dense_load : 0;
+        if (ci + 1 == cards.size()) card.dense_required_bytes += options.drafter_bytes;
 
         if (survey.device == nullptr) {
             add_refusal(card, "no backend::Device attached/opened for this card");
@@ -356,7 +442,6 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
             for (QuantFormat f : pack.gguf_formats) {
                 check_format(survey, f, TensorRole::Dense, "gguf dense projections (gguf_formats)", card);
             }
-            // The experts' formats are the runtime's to judge, not the codec's: read_expert_layout refuses what row_experts does not read.
             // KV format advertised by the backend codec.
             if (kv_format && (*kv_format == backend::KvFormat::F16 || *kv_format == backend::KvFormat::INT8)) {
                 const backend::KvFormatCaps kv_caps = backend::device_kv_format_caps(*survey.device);
@@ -372,14 +457,34 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                                                      : (survey.device != nullptr ? survey.device->caps().mem_bytes : 0);
         card.vram_budget_bytes =
             raw > options.vram_reserve_bytes ? raw - options.vram_reserve_bytes : 0;
-        if (survey.device != nullptr && card.dense_required_bytes > card.vram_budget_bytes) {
+        // the runtime cuts the layers by the cards, not evenly: an even share that is too large refuses nothing
+        if (!options.split && survey.device != nullptr && card.dense_required_bytes > card.vram_budget_bytes) {
             add_refusal(card, "dense weights " + gib(card.dense_required_bytes) + " exceed this card's VRAM budget " +
                                   gib(card.vram_budget_bytes) + " after the " + gib(options.vram_reserve_bytes) +
                                   " reserve (dense host offload is not part of v1)");
         }
-        const uint64_t room = card.vram_budget_bytes > card.dense_required_bytes
+        uint64_t room = card.vram_budget_bytes > card.dense_required_bytes
                                   ? card.vram_budget_bytes - card.dense_required_bytes
                                   : 0;
+        const int64_t layers = options.split ? pack.geo.n_layers / static_cast<int64_t>(cards.size()) : pack.geo.n_layers;
+        const uint64_t largest = pack.largest_expert_bytes();
+        const int64_t resident = options.history_ram_bytes > 0 ? std::max(options.kv_resident, shape::kHistoryCells) : 0;
+        if (options.context > 0) card.run = run_bytes(pack.geo, layers, options.context, options.kv == "int8", options.copies_state, largest, resident);
+        need_all += card.dense_required_bytes + card.run.total();
+        have_all += card.vram_budget_bytes;
+        if (!options.split && survey.device != nullptr && room > 0 && card.run.total() > room) {
+            const int64_t fp16 = longest_context(pack.geo, layers, false, options.copies_state, largest, room, resident);
+            const int64_t int8 = longest_context(pack.geo, layers, true, options.copies_state, largest, room, resident);
+            add_refusal(card, "a context of " + std::to_string(options.context) + " tokens takes " + gib(card.run.total()) + " beside " +
+                                  gib(card.dense_required_bytes) + " of weights, and the card has " + gib(card.vram_budget_bytes) +
+                                  " after the " + gib(options.vram_reserve_bytes) + " reserve: " +
+                                  (int8 == 0 ? std::string("too little for any context")
+                                             : "--max-context " + std::to_string(fp16) + " is the most with --kv fp16, " + std::to_string(int8) +
+                                                   " with --kv int8, and no expert is on the card then" +
+                                                   (resident > 0 ? "" : "; --kv-resident " + std::to_string(shape::kHistoryCells) + " keeps the K/V in RAM")));
+        }
+        const uint64_t beside = card.run.total() + options.pin_table_bytes;
+        room = room > beside ? room - beside : 0;
         uint64_t slots = plan.expert_blob_bytes != 0 ? room / plan.expert_blob_bytes : 0;
         if (slots > remaining_experts) slots = remaining_experts;
         card.expert_slots = slots;
@@ -390,23 +495,30 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         plan.cards.push_back(std::move(card));
     }
 
+    if (options.split && need_all > have_all)
+        plan.warning = "a context of " + std::to_string(options.context) + " tokens and the weights take about " + gib(need_all) + ", and the cards have " +
+                       gib(have_all) + " together after their reserves: if the start fails, a smaller --max-context" + (options.kv == "int8" ? "" : " or --kv int8") + " takes less";
     plan.expert_slots_vram = plan.expert_count - remaining_experts;
     plan.expert_slots_host = remaining_experts;
     plan.expert_bytes_vram = plan.expert_slots_vram * plan.expert_blob_bytes;
     plan.expert_bytes_host = plan.expert_slots_host * plan.expert_blob_bytes;
     plan.ple_table_bytes_host = pack.ple_table_bytes;
-    // Experts and the PLE n-gram table are both read through the read-only mmap; only the expert spill is a
-    // resident working-set requirement here.  PLE rows are touched lazily through the page cache (26.82 GiB on
-    // QFN), so counting the whole table as resident would refuse packs that fit comfortably.
-    plan.host_bytes_required = plan.expert_bytes_host;
-    plan.host_ram_fits = options.host_ram_bytes == 0 || plan.host_bytes_required <= options.host_ram_bytes;
-    if (!plan.host_ram_fits) {
-        add_refusal(global_refusals,
-                    "host RAM requirement " + gib(plan.host_bytes_required) + " (expert spill " +
-                        gib(plan.expert_bytes_host) + "; PLE table " + gib(plan.ple_table_bytes_host) +
-                        " is lazy mmap/page-cache) exceeds the " + gib(options.host_ram_bytes) +
-                        " host RAM budget");
+    // no refusal for want of RAM: what it does not hold is read from the file
+    plan.expert_slots_ram = remaining_experts;
+    if (plan.expert_bytes_host > options.host_ram_bytes && plan.expert_blob_bytes > 0) {
+        const uint64_t beside = host_bytes(pack.geo, options.context, options.split, plan.expert_blob_bytes, true);
+        plan.expert_slots_ram = options.host_ram_bytes > beside ? (options.host_ram_bytes - beside) / plan.expert_blob_bytes : 0;
     }
+    const bool cached = plan.expert_bytes_host <= options.page_cache_bytes;
+    if (plan.expert_count > 0 && !cached) {
+        const uint64_t in_ram = plan.expert_slots_ram * plan.expert_blob_bytes;
+        const double share = static_cast<double>(plan.expert_bytes_host - in_ram) / static_cast<double>(plan.expert_count * plan.expert_blob_bytes);
+        plan.file_bytes_per_token = file_bytes_per_token(pack.geo.n_layers, pack.geo.n_expert, pack.geo.n_expert_used, plan.expert_blob_bytes, share);
+    }
+
+    if (options.ram_known && !cached && plan.expert_slots_ram == 0 && plan.expert_slots_host > 0)
+        plan.warning += (plan.warning.empty() ? "" : "; ") + ("RAM has no room for experts beside the reserve: every prompt or turn longer than " + std::to_string(backend_ext::kFewRows) + " tokens reads " +
+                        gib(plan.expert_bytes_host) + " from the SSD, and the start itself still needs RAM. Close other programs, or lower --ram-reserve-mib");
 
     bool any_card_refusal = false;
     for (const CardPlan& c : plan.cards) any_card_refusal = any_card_refusal || !c.refusals.empty();
@@ -414,8 +526,12 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     plan.status = plan.supported ? backend::Status::Ok : backend::Status::Refused;
 
     // ---- diagnostic text --------------------------------------------------------------------------------------
+    std::string first;   // the server's terminal shows a failed start's first line alone
+    for (const CardPlan& c : plan.cards)
+        if (first.empty() && !c.refusals.empty()) first = "card " + c.label + ": " + c.refusals.front();
+    if (first.empty() && !global_refusals.empty()) first = global_refusals.front();
     std::ostringstream out;
-    out << "old-GPU Qwen4 plan: " << (plan.supported ? "supported" : "REFUSED") << "\n";
+    out << "old-GPU Qwen4 plan: " << (plan.supported ? "supported" : "REFUSED: " + first) << "\n";
     out << "  pack: qwen4exp " << pack.geo.n_layers << " layers, n_embd " << pack.geo.n_embd << ", ";
     if (pack.geo.has_experts()) {
         out << pack.geo.n_expert << " experts top-" << pack.geo.n_expert_used << ", ff " << pack.geo.n_ff
@@ -438,17 +554,25 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     out << "  KV format: " << options.kv << "\n";
     for (const CardPlan& card : plan.cards) {
         out << "  card " << card.label << ": VRAM budget " << gib(card.vram_budget_bytes) << " (reserve "
-            << gib(options.vram_reserve_bytes) << "), dense " << gib(card.dense_required_bytes) << ", expert slots "
+            << gib(options.vram_reserve_bytes) << "), dense " << gib(card.dense_required_bytes) << ", conversation " << gib(card.run.conversation)
+            << ", buffers " << gib(card.run.buffers) << ", expert slots "
             << card.expert_slots << " (" << gib(card.expert_bytes_in_vram) << ")" << "\n";
         for (const std::string& r : card.refusals) out << "    - " << r << "\n";
     }
-    out << "  host tier: " << plan.expert_slots_host << " experts spilled " << gib(plan.expert_bytes_host)
-        << " (PLE table " << gib(plan.ple_table_bytes_host) << " lazy mmap/page-cache, not counted)";
-    if (options.host_ram_bytes > 0) {
-        out << " vs " << gib(options.host_ram_bytes) << " host RAM (" << (plan.host_ram_fits ? "fits" : "DOES NOT FIT")
-            << ")";
+    if (plan.expert_slots_host > 0) {
+        const uint64_t from_file = (plan.expert_slots_host - plan.expert_slots_ram) * plan.expert_blob_bytes;
+        out << "  experts off the cards: " << gib(plan.expert_bytes_host) << ", " << gib(plan.expert_bytes_host - from_file) << " of them held in RAM";
+        if (!options.ram_known) out << " (the free RAM cannot be read)";
+        else out << " (room for " << gib(options.host_ram_bytes) << ")";
+        if (from_file > 0 && cached) out << "; the other " << gib(from_file) << " are read through the page cache";
+        else if (from_file > 0)
+            out << "; the other " << gib(from_file) << " come from the SSD for every prompt or turn longer than " << backend_ext::kFewRows << " tokens, again after each " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows)
+                << " of them, and about "
+                << (plan.file_bytes_per_token + 500000) / 1000000 << " MB for a generated token";
+        if (options.history_ram_bytes > 0) out << "; the K/V takes " << gib(options.history_ram_bytes) << " of RAM before them";
+        if (options.conversation_ram_bytes > 0) out << "; " << gib(options.conversation_ram_bytes) << " of RAM are set aside for conversations";
+        out << "\n";
     }
-    out << "\n";
     for (const std::string& r : global_refusals) out << "  - " << r << "\n";
     plan.reason = out.str();
     return plan;

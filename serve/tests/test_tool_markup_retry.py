@@ -13,7 +13,7 @@ from pathlib import Path
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, Event
-from serve.markup import ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
+from serve.markup import RepeatedText, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -195,8 +195,7 @@ class Retry(unittest.TestCase):
                 self.assertNotIn("tool_markup_retry", done)
 
     def test_a_call_left_open_after_prose_leaves_no_markup(self):
-        for lead, body in itertools.product(("Let me look.\n\n", "Let me look.\n", "Let me look. "),
-                                            ("ls", "ls\n</parameter>\n</function>")):
+        for lead, body in itertools.product(("Let me look.\n\n", "Let me look.\n", "Let me look. "), ("ls", "ls\n</parameter>")):
             with self.subTest(lead=lead, body=body):
                 reply = lead + "<tool_call>\n<function=bash>\n<parameter=command>\n" + body
                 engine, text, calls, done, _ = self.run_reply([reply, CALL], stream_tools=False)
@@ -221,6 +220,28 @@ class Retry(unittest.TestCase):
                     engine, text, calls, done, _ = self.run_reply([lead + opened, retry], stream_tools=False, sampling=stop)
                     self.assertEqual((len(engine.prompts), text), (2, want))
 
+    def test_a_retry_that_repeats_the_sent_text_sends_it_once(self):
+        dead, sent = "<tool_call>\nnot a call\n</tool_call>", "Let me look.\n\n"
+        for (again, want, calls), stop in itertools.product(((sent + CALL, sent.rstrip("\n"), ["bash"]),
+                                                             (sent + "RETRY", sent + "RETRY", []),
+                                                             ("Let me see. " + CALL, sent + " see. ", ["bash"]),
+                                                             ("RETRY", sent + "RETRY", [])),
+                                                            ({}, {"stop": ["\n\nHuman:"]})):
+            for stream in (False, True):
+                with self.subTest(again=again[:20], stop=stop, stream=stream):
+                    engine, text, got, done, _ = self.run_reply([sent + dead, again], stream_tools=stream, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text.rstrip(), got), (2, want.rstrip(), calls))
+
+    def test_text_without_blanks_is_compared_by_character(self):
+        again = RepeatedText("ファイルを読みます。")
+        out = [ev.text for c in "ファイルを開きます。" for ev in again.push([], [Event("content", c)])[1]]
+        self.assertEqual("".join(out), "開きます。")
+
+    def test_blanks_alone_are_no_repeat(self):
+        again = RepeatedText("Let me look.")
+        self.assertEqual(again.push([], [Event("content", "\n")]), ([], []))
+        self.assertEqual(again.end(), ([], [Event("content", "\n")]))
+
     def test_a_call_left_open_after_a_good_one_leaves_no_markup(self):
         for lead, stream, stop in itertools.product(("", "x\n\n"), (False, True), ({}, {"stop": ["ZZZ"]})):
             for opened in ("<tool_call>", "<tool_call>\n", "<tool_call>\n<function=bash>\n<parameter=command>\nls"):
@@ -231,6 +252,39 @@ class Retry(unittest.TestCase):
                     if "<function=" in opened and not stream:
                         self.assertEqual(done["unread_tool_markup"],
                                          {"reason": "cut_off", "chars": len(opened), "names": ["bash"]})
+
+    def test_a_second_open_call_leaves_no_markup(self):
+        # the one retry, or a call that went out, is behind it: complete but for its closer it is a call, else it is dropped
+        opened = "<tool_call>\n<function=bash>\n<parameter=command>\nls"
+        almost = opened + "\n</parameter>\n</function>"
+        for (first, passes), stop in itertools.product(((["Look.\n\n" + opened], 2), (["Look.\n\n" + CALL + "\n"], 1)),
+                                                       ({}, {"stop": ["ZZZ"]})):
+            for last, whole in ((opened, False), (opened + " </function>", False), ("<tool_call>\n<function=bash</function>", False),
+                                (almost, True), (almost + "\n", True), ("<tool_call>\n<function=bash>\n</function>", True),
+                                (almost + "ZZ tail", True), (almost + "\n</tool_ca", True), (almost + "\n</function>", True)):
+                with self.subTest(passes=passes, stop=stop, last=last[52:]):
+                    replies = first + [last] if passes == 2 else [first[0] + last]
+                    engine, text, calls, done, _ = self.run_reply(replies, stream_tools=False, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text), (passes, "Look."))
+                    self.assertEqual(calls, ["bash"] * (2 - passes + whole))
+                    self.assertEqual("unread_tool_markup" in done, not whole)
+
+    def test_a_call_without_its_closer_is_the_same_call_streamed_or_not(self):
+        almost = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>"
+        for lead, tail in itertools.product(("", "Look.\n\n", CALL + "\n"), ("", "\n", "ZZ tail", "\nDone.", "\n</tool_ca", "\n</function>")):
+            seen = []
+            for stream in (False, True):
+                engine, text, calls, done, _ = self.run_reply([lead + almost + tail, "RETRY"], stream_tools=stream)
+                seen.append((len(engine.prompts), text, calls))
+            with self.subTest(lead=lead[:6], tail=tail):
+                self.assertEqual(seen[0], seen[1])
+                self.assertEqual(seen[0], (1, "Look." if lead.startswith("Look") else "", ["bash"] * (1 + lead.startswith(CALL))))
+
+    def test_two_good_calls_are_two_calls(self):
+        for stream, end in itertools.product((False, True), ("", "\n")):
+            engine, text, calls, done, _ = self.run_reply([CALL + "\n" + CALL + end], stream_tools=stream)
+            self.assertEqual((len(engine.prompts), text, calls), (1, "", ["bash", "bash"]))
+            self.assertNotIn("unread_tool_markup", done)
 
     def test_the_tag_as_a_word_after_a_call_stays(self):
         for stream in (False, True):

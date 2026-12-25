@@ -6,15 +6,13 @@ import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
                               ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, openings, parse_tool_call)
+                              _required, _tail, _text_kinds, _tool_properties, call_end, hold_back, openings, parse_tool_call)
 
 
 class JsonPrefix:
-    """A JSON value read as it streams. `safe` is the length of the longest prefix read so far that text appended after
-    it closes into valid JSON without inventing a key or a value, and `closer` is that text: a point inside a string
-    (not inside an escape), after a whole value, or right after an opening bracket. A dangling key, colon or comma and a
-    number or literal not yet ended are not such points, so a value cut off there loses them (vLLM #53739). The value's
-    own end is the last point: what follows it is not the value's."""
+    """A JSON value read as it streams. `safe` is the length of the longest prefix read so far that ends inside a string (not inside
+    an escape), after a whole value, or right after an opening bracket. A dangling key, colon or comma and a number or literal not
+    yet ended are not such points. The value's own end is the last point: what follows it is not the value's."""
 
     _PLAIN = re.compile(r'[^"\\]*')
     _WORD = re.compile(r"[0-9A-Za-z.+-]*")
@@ -27,15 +25,10 @@ class JsonPrefix:
         self.hex = 0                    # digits of a \u escape read
         self.pos = 0                    # characters read
         self.safe = 0
-        self.closer = ""
-
-    def _mark(self, at: int, open_string: bool = False) -> None:
-        self.safe = at
-        self.closer = ('"' if open_string else "") + "".join("}" if c == "{" else "]" for c in reversed(self.stack))
 
     def _after_value(self, at: int) -> None:
         self.state = "after" if self.stack else "end"
-        self._mark(at)
+        self.safe = at
 
     def feed(self, text: str) -> None:
         base, i, n = self.pos, 0, len(text)
@@ -47,7 +40,7 @@ class JsonPrefix:
                 if j > i:
                     i = j
                     if not self.key:
-                        self._mark(base + i, True)
+                        self.safe = base + i
                 elif c == '"':
                     i += 1
                     if self.key:
@@ -67,7 +60,7 @@ class JsonPrefix:
                     continue
                 self.state = "string"
                 if not self.key:
-                    self._mark(base + i, True)
+                    self.safe = base + i
                 continue
             if st == "unicode":
                 if c not in "0123456789abcdefABCDEF":
@@ -78,7 +71,7 @@ class JsonPrefix:
                 if self.hex == 4:
                     self.state = "string"
                     if not self.key:
-                        self._mark(base + i, True)
+                        self.safe = base + i
                 continue
             if st == "word":
                 j = self._WORD.match(text, i).end()
@@ -101,10 +94,10 @@ class JsonPrefix:
                 elif c in "{[":
                     self.stack.append(c)
                     self.state = "first_key" if c == "{" else "first_value"
-                    self._mark(base + i + 1)
+                    self.safe = base + i + 1
                 elif c == '"':
                     self.state, self.key = "string", False
-                    self._mark(base + i + 1, True)
+                    self.safe = base + i + 1
                 elif c in "-0123456789tfn":
                     self.state, self.word = "word", ""
                     continue
@@ -360,6 +353,7 @@ class OutputParser(CodeTracker):
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.smissing = set()        # the parameters its tool requires that have not come yet
         self.spname = ""
         self.svstart = 0
         self._call_parts = []
@@ -418,6 +412,7 @@ class OutputParser(CodeTracker):
                     return out
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
+                self.smissing = _required(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -441,6 +436,7 @@ class OutputParser(CodeTracker):
                     self.sfirst = False
                     self.sp += b + 1
                     self.spname = pname
+                    self.smissing.discard(pname)
                     after_hdr = stripped[b + 1:]
                     text, null = _text_kinds(self.sdeclared.get(pname))
                     if text and not null:
@@ -456,8 +452,8 @@ class OutputParser(CodeTracker):
                         self._param_wait_tags = False
                         self._param_tail = after_hdr[-(len(PARAM_END) - 1):]
                 elif stripped.startswith("</function>"):
-                    if not (closed or final and not self.capped):
-                        return out          # the cap may still cut the call: its JSON stays open until the call is closed
+                    if not (closed or final and not self.capped and not self.smissing):
+                        return out          # not closed: cut by the cap, or the end of a call that its value quotes
                     args("}")
                     self.sp += len("</function>")
                     self.ss = "done"
@@ -788,12 +784,12 @@ class OutputParser(CodeTracker):
                 i = self._call_end(final) if self._call_has_end and (final or self._call_check) else -1
                 if i < 0 and not final:
                     self._call_check = False
-                call = None
+                call, closed = None, i >= 0 and self.buf.startswith(self.call_close, i)
                 if i >= 0:
                     body = self.buf[:i]
                     name = body.strip()[len("<function="):].split(">", 1)[0]
                     try:
-                        call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
+                        call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open, closed)
                     except ValueError:
                         pass
                 if self.stream_tools:
@@ -811,7 +807,6 @@ class OutputParser(CodeTracker):
                         out += self._scan(final=final)
                 if i < 0:
                     return out
-                closed = self._buf.startswith(self.call_close, i)
                 self._buf = self._buf[i + len(self.call_close) * closed:]
                 if call is None:
                     if self.scall is None:                  # one a client has the start of stays unfinished
@@ -825,24 +820,37 @@ class OutputParser(CodeTracker):
                 self._reset_scan()
                 self.state, self.lead = "content", True
 
+    def _unclosed_call(self) -> ToolCall | None:
+        """The open call where only its closing tag is missing. The streamed reading decides, so that a reply gives the same
+        calls whether it streams or not."""
+        scan = self
+        if not self.stream_tools:
+            scan = type(self)(False, stream_tools=True)
+            scan.schemas, scan.state, scan.buf, scan.capped = self.schemas, "call", self.buf, self.capped
+            scan._scan(final=True)
+        if scan.ss != "done":
+            return None
+        try:
+            call = parse_tool_call(self.buf[:scan.sp], self.schemas.get(scan.scall.name), self.call_close, self.call_open)
+        except ValueError:
+            return None
+        call.id = scan.scall.id
+        return call
+
     def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
         unfinished with no "tool_call").  `capped`: the token cap (or a cancel) ended the output, so a call without its
         close tag is cut: it is no text, and never a finished call."""
         self.capped = capped
         out = self.feed("", final=True)
+        call = self._unclosed_call() if self.state == "call" else None
+        if call is not None:
+            out.append(Event("tool_call", call=call))
         if self.state == "call" and self.stream_tools and self.scall is not None:
-            if self.ss == "done":               # only </tool_call> is missing
-                try:
-                    call = parse_tool_call(self.buf[:self.sp], self.schemas.get(self.scall.name), self.call_close, self.call_open)
-                    call.id = self.scall.id
-                    out.append(Event("tool_call", call=call))
-                except ValueError:
-                    pass                        # it stays unfinished
-            self.buf = ""
+            self.buf = ""                       # without its "tool_call" it stays unfinished
             self._reset_scan()
             return out
-        if self.state == "call" and capped:
+        if call is not None or self.state == "call" and capped:
             self.buf, self.state = "", "content"
             self._reset_scan()
             return out

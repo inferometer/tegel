@@ -5,11 +5,30 @@ target_include_directories(tegel_rows PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 target_link_libraries(tegel_rows PUBLIC warnings basalt_backend_common ${_gpu_runtime_target})
 set_target_properties(tegel_rows PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_RUNTIME_LIBRARY Static
   TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+set_source_files_properties(src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_scaled_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 if(BUILD_TESTING)
   add_executable(oldgpu_row_product_test tests/oldgpu/row_product_test.cpp)
   target_link_libraries(oldgpu_row_product_test PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
   basalt_gpu_test(MUST_RUN NAME oldgpu_row_product_test COMMAND oldgpu_row_product_test)
   set_tests_properties(oldgpu_row_product_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # a long feed's products on the CPU against the card's
+  add_executable(oldgpu_prompt_host_parity tests/oldgpu/prompt_host_parity.cpp src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_scaled.cpp src/oldgpu/prompt_host_scaled_avx2.cpp)
+  target_link_libraries(oldgpu_prompt_host_parity PRIVATE tegel_rows mmq kernels_cpu basalt_backend_common ${_gpu_runtime_target})
+  basalt_gpu_test(MUST_RUN NAME oldgpu_prompt_host_parity COMMAND oldgpu_prompt_host_parity)
+  set_tests_properties(oldgpu_prompt_host_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the same products of several rows in one pass over the weights against the product of one row (host only)
+  add_executable(oldgpu_prompt_host_rows_test tests/oldgpu/prompt_host_rows_test.cpp src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_scaled.cpp src/oldgpu/prompt_host_scaled_avx2.cpp)
+  target_include_directories(oldgpu_prompt_host_rows_test PRIVATE include src)
+  target_link_libraries(oldgpu_prompt_host_rows_test PRIVATE warnings kernels_cpu)
+  basalt_cpu_test(NAME oldgpu_prompt_host_rows_test COMMAND oldgpu_prompt_host_rows_test)
+  # what a row costs by rows an expert and threads; not a test
+  add_executable(oldgpu_prompt_host_bench EXCLUDE_FROM_ALL tests/oldgpu/prompt_host_bench.cpp src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_scaled.cpp src/oldgpu/prompt_host_scaled_avx2.cpp)
+  target_include_directories(oldgpu_prompt_host_bench PRIVATE include src)
+  target_link_libraries(oldgpu_prompt_host_bench PRIVATE warnings kernels_cpu Threads::Threads)
+  # the link and the CPU at once; not a test
+  add_executable(oldgpu_prompt_host_link_bench EXCLUDE_FROM_ALL tests/oldgpu/prompt_host_link_bench.cpp src/oldgpu/prompt_host.cpp src/oldgpu/prompt_host_avx2.cpp src/oldgpu/prompt_host_scaled.cpp src/oldgpu/prompt_host_scaled_avx2.cpp)
+  target_include_directories(oldgpu_prompt_host_link_bench PRIVATE include src)
+  target_link_libraries(oldgpu_prompt_host_link_bench PRIVATE warnings kernels_cpu Threads::Threads ${_gpu_runtime_target})
   # a line of speeds a type; not a test
   add_executable(oldgpu_types_bench EXCLUDE_FROM_ALL tests/oldgpu/types_bench.cu)
   target_link_libraries(oldgpu_types_bench PRIVATE tegel_rows mmq basalt_backend_common ${_gpu_runtime_target})

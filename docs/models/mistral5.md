@@ -9,14 +9,27 @@ terms): 95B parameters, about 7B active a token, text and images. Runs with the 
 
 An old-GPU build ([Tegel](../../README.md)) runs the pack made from Unsloth's NemoChonk Nano GGUF. The
 [model file](../model-file/mistral5.md#gguf-conversion-nemochonk) page has the download and convert commands and the RAM and VRAM it
-needs: 64 GB of RAM is the size to have. It has run on an RTX 3070 with an RTX 2070 SUPER, and not yet on a GTX 10 card.
+needs: 64 GB of RAM is the size to have. It has run on an RTX 2080 Ti alone and on an RTX 3070 with an RTX 2070 SUPER, and not yet on
+a GTX 10 card.
 
 - **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 65,536 on two 8 GB cards. Longer
   ones need `split`, and `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
+  One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
+  ([MEMORY.md](../oldgpu/MEMORY.md)).
 - **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
 - **One request at a time,** text only, and no drafter: the pack holds none. `--spec N` (2 to 8, off by default) lets the
   server verify up to N tokens a pass where a reply repeats text of its conversation (prompt lookup); the tokens are those of
   plain decoding.
+
+Tokens per second for one conversation, the prompt read cold, then 128 tokens written; means of three runs:
+
+| Card | Quant | Prompt tokens | Reading | First token after | Writing | Commit |
+|---|---|---|---|---|---|---|
+| RTX 2080 Ti 11 GB (300 W, PCIe 3.0 x16), Xeon E5-2686 v4 | UD-Q4_K_XL, dense matrices in Q8_0 | 2,047 | 560 | 3.9 s | 33.5 | 05a6ced5b |
+| the same | the same | 8,192 | 1,441 | 6.1 s | 32.2 | 05a6ced5b |
+
+Context 16,384, K/V in FP16, in a container with 34.5 CPUs and 62 GiB of RAM. 1,172 of the 14,336 experts were in VRAM, and the start
+took 50 to 64 s.
 
 The rest of this page describes Blackwell cards.
 

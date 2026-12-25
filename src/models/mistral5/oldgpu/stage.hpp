@@ -47,6 +47,7 @@ public:
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         uint64_t keep_free = 0;
+        bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
@@ -55,17 +56,19 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
-        uint64_t main = 0, helper = 0;
+        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow as well
+        uint64_t later = 0;                ///< what the server takes on the stage's card afterwards
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
 
-    /// The rows' streams from their tokens, or as the stage before left them (host memory).
+    /// The rows' streams from their tokens, or as the stage before left them (host memory). They begin a chunk.
     bool embed(const int32_t* tokens, int rows, std::string& err);
     bool take_streams(const float* host, int rows, std::string& err);
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
     bool drain(std::string& err);
+    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once; a longer chunk's rows lie in memory the experts lend
     static constexpr int kFewRows = 64;        ///< a prompt of at most this many has the bits of single rows
     /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
     /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
@@ -92,7 +95,6 @@ public:
     const RoutedExperts& experts() const { return experts_; }
 
 private:
-    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or an MLP takes at once
     static constexpr int kAttendRows = 64;     ///< rows the attention takes at once
 
     struct Port {
@@ -149,6 +151,17 @@ private:
     RoutedExperts::Setup experts_setup();
     bool load(std::string& err);
     bool buffers(std::string& err);
+    struct ChunkRows {
+        float *streams = nullptr, *upd = nullptr, *routed = nullptr, *xr = nullptr, *xa = nullptr;
+        float *lat = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
+        int32_t *pos = nullptr, *ids = nullptr;
+        int rows = 0;
+        uint64_t bytes = 0;
+    };
+    ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    void use_rows(const ChunkRows& c);
+    /// A chunk of `rows` rows comes: its buffers are the stage's own, or lent ones.
+    bool ready(int rows, std::string& err);
 
     /// The MLPs' second matrices by rows for the tensor cores, by columns for all other products.
     bool lay_downs(bool cores, std::string& err);
@@ -199,14 +212,16 @@ private:
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     int decoded_ = 0;                    ///< rows of the last forward, if it decoded them
 
-    // a chunk's rows
+    // a chunk's rows (use_rows)
+    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
+    int rows_ = 0;                       ///< as many have room in the buffers below
     float *streams_ = nullptr, *upd_ = nullptr, *routed_ = nullptr, *xr_ = nullptr, *xa_ = nullptr;
-    float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;
+    float *lat_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;
     int32_t *pos_ = nullptr, *ids_ = nullptr;
     // a piece's rows
     float *proj_ = nullptr, *conv_ = nullptr, *ab_ = nullptr, *mix_ = nullptr, *kw_ = nullptr, *xln_ = nullptr, *iq_ = nullptr;
     Piece piece_[2];                     ///< the first in the buffers above; no second for a small chunk
-    float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr, *rlog_ = nullptr;
+    float *qf_ = nullptr, *qw_ = nullptr, *scores_ = nullptr;
     int64_t score_cap_ = 0;
     int32_t* sel_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;

@@ -451,6 +451,10 @@ class Qwen35Test(unittest.TestCase):
         # a Q8_0 projection source still copies (same-type path)
         self.assertIn("Q4_K", Q35.PRESERVE_DENSE_TYPES)
         self.assertEqual(Q35._final_size("Q4_K", 256 * 3, "x"), 3 * 144)
+        # the small matrices here are too narrow for 256-value blocks
+        self.assertLessEqual({"IQ1_S", "IQ1_M"}, Q35.PRESERVE_DENSE_TYPES)
+        self.assertLessEqual(Q35.PRESERVE_DENSE_TYPES, Q35.FINAL_ID.keys())
+        self.assertEqual(Q35._final_size("IQ1_S", 256 * 3, "x"), 3 * 50)
         self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
 
     def test_head_is_the_embedding_and_f16_ab(self):

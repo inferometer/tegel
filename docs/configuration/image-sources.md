@@ -15,6 +15,9 @@ Videos follow the same rules, with 1 GiB per video and per request.
 **Earlier pictures:** a picture from the last user message on, which the model has not replied after, is refused when it cannot be read.
 An earlier one that no longer reads (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not be
 read]` in the prompt, with a warning in the log, so the conversation goes on. A source the policy below refuses is refused in any turn.
+A server without image input does the same with earlier pictures and with every picture in a tool result, so an agent that opened an
+image file can go on: the model reads `[image omitted: this server has no image input]`. A picture in the user message being asked is
+refused.
 
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.

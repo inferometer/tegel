@@ -4,7 +4,6 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/vram_reserve.hpp"
 #include "models/inkling2/meta.hpp"
 #include "oldgpu/cells.hpp"
 
@@ -16,6 +15,7 @@ namespace basalt::models::inkling2::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
+constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (layer, expert), the profile's order first, then the core's: its layers run several times a token.
@@ -64,7 +64,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.gpus.cards.size() > 1) s.helper = req.gpus.cards[1].device;
     s.context = context_;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
-    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kInkling2Reserve.mib)) << 20;
+    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
     stage_ = std::make_unique<Stage>();

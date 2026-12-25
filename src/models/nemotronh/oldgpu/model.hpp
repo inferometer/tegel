@@ -15,12 +15,6 @@
 
 namespace basalt::models::nemotronh::oldgpu {
 
-/// How many of the `left` tokens still to read a prompt's next chunk takes: never so many that a long prompt is left with a
-/// last chunk of so few rows that it would be computed as single rows are.
-constexpr int next_chunk(int64_t left, int chunk) {
-    return static_cast<int>(left <= chunk ? left : std::min<int64_t>(chunk, left - Stage::kFewRows - 1));
-}
-
 class Model final : public model::LoadedModel, private model::Conversation {
 public:
     const model::ModelDesc& desc() const override { return desc_; }
@@ -34,12 +28,14 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
-    int next_rows(int64_t left) const override { return next_chunk(left, chunk_); }
+    void reading(int64_t tokens) override { how_ = tokens > Stage::kFewRows ? Stage::Rows::long_prompt : Stage::Rows::prompt; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { pos_ = position; }
+    std::vector<model::ConversationCells> cells(int64_t positions) const override;
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
@@ -58,6 +54,7 @@ private:
     std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
     int last_rows_ = 0;
+    Stage::Rows how_ = Stage::Rows::prompt;   ///< the rows of the prompt being read
     std::string err_;
 };
 

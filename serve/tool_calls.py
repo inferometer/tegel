@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -153,6 +154,45 @@ def param_end(text: str, final: bool = False, name: str | None = None) -> int:
     return _param_end_info(text, final=final, name=name)[0]
 
 
+class NamedTags(NamedTuple):
+    """The tags of a call form that names its calls and parameters in attributes: `<call name="...">`."""
+    param: str                  # how a parameter's tag begins
+    param_end: str
+    call: str                   # how a call's tag begins
+    call_end: str
+    wrap: tuple[str, ...]       # the tags that may stand around calls
+    any_end: bool = False       # a parameter's close ends it whatever follows, else a parameter or the call's close must
+
+
+def named_value_end(text: str, tags: NamedTags, final: bool = False, cut: bool = False) -> tuple[int, int]:
+    """(where a parameter's value ends in `text`, the output from the value's start on, or -1; up to where `text` is the value's
+    for certain). It ends at the first parameter close (see any_end) before which every call that the value quotes has closed.
+    `final`: the output is over; then an opening the value quotes does not hide the end, unless `cut` (not the model ended the
+    output) or other text and an opening follow, as in _param_end_info. Only a `>` or `final` changes the answer."""
+    fallback, at = -1, text.find(tags.param_end)
+    while at >= 0:
+        after = text[at + len(tags.param_end):].lstrip()
+        if tags.any_end or after.startswith((tags.param, tags.call_end)):
+            if text.count(tags.call, 0, at) <= text.count(tags.call_end, 0, at):
+                return at, at
+            fallback = at if fallback < 0 else fallback
+        elif not final and (tags.param.startswith(after) or tags.call_end.startswith(after)):
+            return -1, at if fallback < 0 else fallback
+        at = text.find(tags.param_end, at + 1)
+    if fallback < 0:
+        return -1, len(text) - hold_back(text, (tags.param_end,))
+    if not final or cut:
+        return -1, fallback
+    behind = text[fallback:].partition(tags.call_end)[2]
+    if tags.call in behind:
+        rest = behind.lstrip()
+        while wrap := next((w for w in tags.wrap if rest.startswith(w)), None):
+            rest = rest[len(wrap):].lstrip()
+        if not rest.startswith(tags.call):
+            return -1, fallback
+    return fallback, fallback
+
+
 def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str = CALL_START, cut: bool = False) -> int:
     """Where a call body ends: the `</tool_call>` after its own `</function>` (found via param_end), or the next call's
     `<tool_call>` when that comes first; -1: incomplete. A body not in the call format ends at the first `</tool_call>`."""
@@ -167,7 +207,7 @@ def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str 
     if gt < 0:
         return -1
     if "<" in text[pos + 1:gt]:             # the name was cut off, and other markup follows
-        return text.find(close, pos)
+        return closes(pos)
     pos = gt + 1
     while True:
         rest = text[pos:]
@@ -178,7 +218,7 @@ def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str 
             if gt < 0:
                 return -1
             if "<" in text[pos + 1:gt]:
-                return text.find(close, pos)
+                return closes(pos)
             end, _ = _param_end_info(text[gt + 1:], final, text[pos:gt].split("=", 1)[1].strip(), close, opener, cut)
             if end < 0:
                 return -1
@@ -186,10 +226,10 @@ def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str 
         elif s.startswith(FUNC_END):
             s = text[pos + len(FUNC_END):].lstrip()
             return -1 if close.startswith(s) and s != close else closes(pos)
-        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s):
+        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s) or opener.startswith(s) and s != opener:
             return -1
         else:
-            return text.find(close, pos)
+            return closes(pos)
 
 
 def tool_choice_of(tool_choice) -> tuple[str, str | None]:
@@ -435,6 +475,13 @@ def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
         out.append(schema)
 
 
+def _required(tool: dict | None) -> set[str]:
+    """The names of the parameters that a tool's schema requires."""
+    params = (tool or {}).get("parameters")
+    names = params.get("required") if isinstance(params, dict) else None
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+
+
 def _tool_properties(tool: dict | None) -> dict:
     """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
     properties of every variant, string enums united, as the tool-call grammar does."""
@@ -472,10 +519,11 @@ def _tool_properties(tool: dict | None) -> dict:
     return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
-def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START,
+                    closed: bool = True) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
     (without a schema: when they parse as JSON objects, arrays, numbers or booleans). What follows the call's own
-    `</function>` is not its."""
+    `</function>` is not its. `closed`: its close tag followed; without it the call must have its `</function>`."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -507,6 +555,8 @@ def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END
         if value.endswith("\n"):
             value = value[:-1]
         args[pname] = _decode_param(value, props.get(pname))
+    if not closed and not rest.lstrip().startswith(FUNC_END):
+        raise ValueError("cut off, and another call opens: " + body[:80])
     return ToolCall(name=name, arguments=args)
 
 

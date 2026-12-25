@@ -100,6 +100,13 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
+# TEGEL-BEGIN: beside an Ampere card a Turing card takes a share of a prompt's experts (prefill::PeerShare), whose copies are kernels of this file
+set(TEGEL_TURING_PEER_FLAGS "")
+if(BASALT_TEGEL_OLDGPU AND CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)75(-|;|$)")
+  set(TEGEL_TURING_PEER_FLAGS "--generate-code=arch=compute_75,code=sm_75")
+  set_property(SOURCE src/kernels/cuda/elementwise.cu APPEND PROPERTY COMPILE_OPTIONS ${TEGEL_TURING_PEER_FLAGS})
+endif()
+# TEGEL-END
 
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The

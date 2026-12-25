@@ -159,9 +159,10 @@ class Qwen4Exp(Arch):
         return lic
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
+        name, mark = ("Qwen4-35B-A3B", "a3b") if kv.get("qwen4exp.embedding_length") == 2048 else ("Qwen3.8-Flash-Next", "flash-next")
+        tag = re.search(mark + r"[-.](.+)$", gguf_stem(first_gguf), re.I)
         # the quant comes from the file name; without a tag the name carries none rather than a guessed one
-        return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
+        return f"{name} {tag.group(1)}" if tag else name
 
 
 register(Qwen4Exp())

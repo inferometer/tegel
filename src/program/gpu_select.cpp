@@ -356,6 +356,32 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     return c;
 }
 
+std::string check_before_sm80(const GpuChoice& c, const std::string& model, const std::vector<std::string>& others, const std::vector<GpuCard>& visible) {
+    for (const int k : c.cards) {
+        if (k < 0 || (size_t) k >= visible.size() || visible[(size_t) k].cc_major == 0 || visible[(size_t) k].cc_major >= 8) continue;
+        std::string runs;
+        for (const std::string& o : others) runs += (runs.empty() ? "" : ", ") + o;
+        return model + " does not run on " + gpu_label(visible, k) + ": this build has its kernels only for RTX 30 cards (sm_86) and the A100 (sm_80)" +
+               (runs.empty() ? "" : "; on GTX 10, GTX 16 and RTX 20 cards it runs " + runs);
+    }
+    return {};
+}
+
+std::string check_kernel_archs(const GpuChoice& c, const std::string& model, const std::vector<int>& archs, const std::vector<GpuCard>& visible) {
+    for (const int k : c.cards) {
+        if (k < 0 || (size_t) k >= visible.size() || visible[(size_t) k].cc_major == 0) continue;
+        const GpuCard& g = visible[(size_t) k];
+        bool runs = false;   // a card runs the code of its own major version up to its minor one
+        std::string built;
+        for (const int a : archs) runs |= a / 10 == g.cc_major && a % 10 <= g.cc_minor, built += (built.empty() ? "sm_" : ", sm_") + std::to_string(a);
+        if (runs) continue;
+        const std::string number = std::to_string(g.cc_major) + std::to_string(g.cc_minor);
+        return model + " has no kernels for " + gpu_label(visible, k) + ", which is " + arch_name(g) + ": this build has them for " + built + " only; " +
+               (g.cc_major * 10 + g.cc_minor >= 75 ? "use the modern build (CUDA 13), or add " : "add ") + number + "-real to CMAKE_CUDA_ARCHITECTURES and build again";
+    }
+    return {};
+}
+
 std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, const std::vector<GpuCard>& visible) {
     if (c.mode == GpuMode::One) return {};
     const char* name = gpu_mode_name(c.mode);

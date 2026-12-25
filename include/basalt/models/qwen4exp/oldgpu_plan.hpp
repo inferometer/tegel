@@ -30,8 +30,8 @@
 namespace basalt::models::qwen4exp::oldgpu {
 
 /// Parsed `experts.layout` section (v5: `# experts v5: layer gu_type d_type offset blob_bytes (n_expert N, total B)`
-/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  Supports the layout
-/// the Qwen4 converter writes; unknown/older formats are refused with the offending line.
+/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  In v6 an NVFP4 blob ends
+/// in its scales; v7 adds the type of the up rows, v8 lines for experts of one layer with types of their own.
 struct ExpertsLayoutSummary {
     int64_t n_layers = 0;
     int64_t n_expert = 0;
@@ -39,6 +39,7 @@ struct ExpertsLayoutSummary {
     std::vector<backend::QuantFormat> gate_up_fmt;
     std::vector<backend::QuantFormat> down_fmt;
     std::vector<uint64_t> blob_bytes;
+    std::vector<uint64_t> offsets;   ///< of each layer in the section, each at the end of the one before
 
     /// True when every layer has the same expert formats and blob size (the local UD-IQ4_XS pack: IQ4_XS / Q4_K,
     /// 1,703,936 B).
@@ -47,9 +48,9 @@ struct ExpertsLayoutSummary {
     uint64_t expert_count() const;
 };
 
-/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not 0..n-1,
-/// types are unknown, or the totals disagree.
-bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err);
+/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not `first`, `first` + 1
+/// and so on, types are unknown, the totals disagree, or the experts of one layer or their gate and up rows differ in type.
+bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first = 0);
 
 /// Format roles and byte census of a Qwen4 pack needed by the old-GPU planner.  Populated from a `.basalt`
 /// pack's meta/sections by the loader gate; synthetic values are used by host tests.
@@ -82,13 +83,12 @@ struct PackSurvey {
     bool has_ple_table = false;
     bool has_dense_section = true;
     bool has_vision_pack = false;
-    bool has_drafter_pack = false;   ///< pack carries MTP/DFlash2/DMTP sections
     bool has_hc8_section = false;
-    bool has_hc_fp8_section = false; ///< pack carries Blackwell hc_fp8 rows (not supported by old-GPU v1)
 
     /// Bytes of active dense weights (dense section + the gguf tensors read in their own form) the cards load.
     uint64_t dense_load_bytes() const;
     uint64_t gguf_dense_bytes() const;
+    uint64_t largest_expert_bytes() const;
 };
 
 /// One target card's backend view.  `device` is the process-opened backend::Device (backend::cuda::open_cuda_device
@@ -99,7 +99,9 @@ struct DeviceSurvey {
     backend::Device* device = nullptr;  ///< backend public queries take a non-const Device&
     const backend_ext::Ops* extension = nullptr;
     uint64_t free_bytes = 0;
+    double link_bytes = 0;              ///< a second from the host; 0: not known
 };
+
 
 struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
@@ -107,15 +109,59 @@ struct PlanOptions {
     bool split = false;               ///< the layers are divided over the cards, and the dense weights with them
     bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
-    bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
-    uint64_t host_ram_bytes = 0;      ///< optional known host RAM (0: not checked)
+    uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
+    int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
+    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: history_in_ram() decides
+    uint64_t history_ram_bytes = 0;   ///< what the K/V takes there
+    bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
+    uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
+    bool ram_known = false;
+    uint64_t host_ram_bytes = 0;      ///< RAM the experts may take
+    uint64_t page_cache_bytes = 0;    ///< experts off the cards up to this are read through the page cache when they are not held
+    uint64_t conversation_ram_bytes = 0;  ///< what was set aside before that for a server's conversations
 };
+
+/// What the runtime allocates by, for the plan to count the same.
+namespace shape {
+inline constexpr int64_t kChunkRows = 8192, kSplitChunkRows = 2048;   ///< the most rows of a prompt chunk, on one card and on two
+inline constexpr int64_t kPieceRows = 512;    ///< rows the dense stages take at a time
+inline constexpr int kStreamBlobs = 16;       ///< experts in a part of an upload or read buffer
+inline constexpr int kOwnParts = 3;           ///< parts of the upload buffer beside the experts' places
+inline constexpr int64_t kHistoryCells = 20480;   ///< of a layer's K/V on the card at least when the history lies in RAM
+inline constexpr int kFileParts = 6;          ///< parts of the page-locked buffer for experts read from the file
+}  // namespace shape
+/// Page-locked bytes the run takes beside the experts: a chunk's tables, and with `from_file` the read buffer.
+uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split, uint64_t expert_bytes, bool from_file);
+
+/// Device bytes of a run beside the weights and the experts.
+struct RunBytes {
+    uint64_t conversation = 0;        ///< the KV cache, its index and the recurrent states: with the context
+    uint64_t buffers = 0;             ///< of a chunk
+    uint64_t total() const { return conversation + buffers; }
+};
+/// For `layers` of the model's layers on one card. `expert_bytes`: the largest expert's.
+/// `resident`: the cells of a layer's K/V on the card, 0 for all.
+RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes, int64_t resident = 0);
+/// The longest context whose run fits `room` bytes, a multiple of 1024 tokens, at most the model's; 0: none does.
+int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room, int64_t resident = 0);
+
+/// The bytes of the K/V of `options.context` tokens.
+uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options);
+
+/// The RAM that the K/V takes: all of it where --kv-resident says so, or by itself where a card cannot hold it (calculated with even
+/// shares for a split, whose runtime decides by the real ones); 0: it stays in VRAM. `most`: the longest context whose K/V one card holds.
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, int64_t& most);
+
+/// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
+/// on a card nor in RAM.
+uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share);
 
 struct CardPlan {
     std::string label;                ///< "NVIDIA GeForce RTX 3070 (sm_86)"
     uint64_t vram_budget_bytes = 0;   ///< memory budget after reserve
     uint64_t dense_required_bytes = 0;///< dense load placed on this card (the main card's, or an even share of a split)
+    RunBytes run;
     uint64_t expert_slots = 0;        ///< expert blobs this card's remaining VRAM holds
     uint64_t expert_bytes_in_vram = 0;
     std::vector<std::string> refusals;
@@ -125,16 +171,17 @@ struct OldGpuPlan {
     bool supported = false;
     backend::Status status = backend::Status::Refused;
     std::string reason;               ///< complete multi-line diagnostic (also valid when supported)
+    std::string warning;               ///< for the user, of a start that goes on; empty: none
     std::vector<CardPlan> cards;
     uint64_t expert_count = 0;
     uint64_t expert_blob_bytes = 0;
     uint64_t expert_slots_vram = 0;
-    uint64_t expert_slots_host = 0;
+    uint64_t expert_slots_host = 0;   ///< off the cards
+    uint64_t expert_slots_ram = 0;    ///< of those, held in RAM; the others are read from the file
+    uint64_t file_bytes_per_token = 0;///< estimated reads from the SSD for a decoded token
     uint64_t expert_bytes_vram = 0;
     uint64_t expert_bytes_host = 0;
     uint64_t ple_table_bytes_host = 0;
-    uint64_t host_bytes_required = 0; ///< mapped expert spill bytes (PLE table is lazy page-cache and not counted)
-    bool host_ram_fits = true;        ///< false only when PlanOptions::host_ram_bytes > 0 and exceeded
 };
 
 /// Plans/validates one Qwen4 pack against one or more target cards.  Pure host function: calls only the backend

@@ -9,6 +9,7 @@
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
@@ -22,6 +23,7 @@
 #include <sstream>
 #include <memory>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -130,6 +132,42 @@ int main(int argc, char** argv) {
     expect("nemotronh", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+#if defined(BASALT_TEGEL_OLDGPU)
+    // on a card before sm_80 a model has a runtime of its own or is refused, whichever of the cards it is; sm_86 takes all
+    {
+        const auto gpu = [](const char* name, int major, int minor) {
+            program::GpuCard c;
+            c.name = name, c.cc_major = major, c.cc_minor = minor;
+            return c;
+        };
+        const std::vector<program::GpuCard> cards = {gpu("RTX 3070", 8, 6), gpu("RTX 2070", 7, 5), gpu("GTX 1080", 6, 1)};
+        const std::vector<std::string> others = models::models_before_sm80();
+        for (const std::string& name : model::adapter_names()) {
+            const model::ModelAdapter& a = *model::find_adapter(name);
+            const auto refusal = [&](std::vector<int> chosen) {
+                program::GpuChoice c;
+                c.cards = std::move(chosen);
+                return a.before_sm80() ? std::string() : program::check_before_sm80(c, name, others, cards);
+            };
+            // qwen4exp makes no LoadedModel: its own run() takes the runtime for these cards
+            const std::unique_ptr<model::LoadedModel> m = a.make_model();
+            const bool own = m == nullptr ? name == "qwen4exp" : std::string(typeid(*m).name()).find("oldgpu") != std::string::npos;
+            check(own == a.before_sm80(), (name + " says whether it has a runtime for cards before sm_80").c_str());
+            for (const int old : {1, 2})
+                for (const std::vector<int>& chosen : {std::vector<int>{old}, std::vector<int>{0, old}}) {
+                    const std::string why = refusal(chosen);
+                    check(own ? why.empty() : why.find(name) == 0 && why.find("GPU " + std::to_string(old) + " (" + cards[static_cast<size_t>(old)].name + ")") != std::string::npos,
+                          (name + (own ? " runs on " : " is refused on ") + cards[static_cast<size_t>(old)].name + (chosen.size() > 1 ? " beside an RTX 3070" : "")).c_str());
+                }
+            check(refusal({0}).empty(), (name + " is not refused on an RTX 3070").c_str());
+        }
+        program::GpuChoice turing;
+        turing.cards = {1};
+        const std::string why = program::check_before_sm80(turing, "a model", others, cards);
+        check(std::all_of(others.begin(), others.end(), [&](const std::string& o) { return why.find(o) != std::string::npos; }), "the refusal names the models that run on the card");
+        std::printf("%s\n", why.c_str());
+    }
+#endif
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -280,7 +318,11 @@ int main(int argc, char** argv) {
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"inkling2", {"fp16"}, {}},
+#else
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+#endif
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},
         {"glm5next", {}, {}},
@@ -420,8 +462,8 @@ int main(int argc, char** argv) {
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
-            if (arch == "mistral5" || arch == "qwen35" || arch == "museglimmer") {
-                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone" : "An old-GPU build keeps Qwen3.8-27B and Muse Glimmer 1.5 in `fp16` alone";
+            if (arch == "mistral5" || arch == "qwen35" || arch == "museglimmer" || arch == "inkling2") {
+                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone" : "An old-GPU build keeps Qwen3.8-27B, Inkling 2 Mini, Muse Glimmer 1.5 and Mistral 5 Nano in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }

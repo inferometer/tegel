@@ -43,7 +43,7 @@ tokenizer is pixtral/tekken (single digit, no contractions, `ignore_merges`).
 ## Running it
 
 The runtime is in the builds with `TEGEL_PROFILE=modern` (RTX 20 and 30) and `legacy` (GTX 10). It has one slot, `--kv fp16`, and
-takes text only. The model has run on one RTX 2070 SUPER, and on one and two RTX 3060 12 GB.
+takes text only. The model has run on a GTX 1080 Ti, an RTX 3070, an RTX 2070 SUPER, on the last two together, and on one and two RTX 3060 12 GB.
 
 - **Two cards**, `--gpu 0,1 --gpu-mode split`: the second card holds the later layers, and a prompt's chunks run on both at once. On two
   RTX 3060 all routed experts fit in VRAM, with 28 and 24 layers. The logits after 64 and after 2,048 tokens are bit for bit those of
@@ -60,17 +60,29 @@ cold, 256 tokens written):
 | 16,080 tokens, 32,768 | 1 | 1,445 of 2,944 | 7.13 and 7.12 s | 48.7 and 51.1 tok/s |
 | | 2 | all | 6.30 and 5.90 s | 84.2 and 85.3 tok/s |
 
-Written but not yet run with the model:
-
-- **GTX 10:** only the kernels were tested, on a GTX 1080.
-- **Checkpoints** of the running state (49.9 MB whatever the context) for prompt reuse.
+On one **GTX 1080 Ti** 11 GB (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container; commit d7e754749) with a context of 8,192,
+1,326 of 2,944 experts lay in VRAM. It read prompts of 1,988 tokens at 918 and 1,161 tok/s, the first right after the start, and wrote 128
+tokens at 46.1 and 50.9 tok/s. A short chat and two summaries read right; its logits have not been compared with a reference.
 
 How it works:
 
 - The dense weights (1.96 GB) and the state are on the card; the token table is read from the pack in RAM. What VRAM is left
   holds routed experts, the most used ones; the others are kept in page-locked RAM, 16.5 GB for all of them.
 - A prompt is read in chunks of 4096 rows. Experts that are not on the card are uploaded for the chunk. For a decoded row the
-  CPU computes them.
+  CPU computes most of them.
+- The buffers of a chunk over 512 rows lie in places that hold experts the rest of the time. On two RTX 3070 8 GB (120 W each, PCIe 3.0 x16,
+  context 8,192) that made room for 2,098 instead of 1,785 of the 2,944 experts and wrote 4 % faster, with the same output (commit e65fc3b5d, two runs each):
+
+| Prompt tokens, written | Reading | Writing | Writing without it |
+|---|---|---|---|
+| 2,048, 600 | 3,077 and 3,062 tok/s | 99.3 and 99.4 tok/s | 95.9 and 95.8 tok/s |
+| 8,000, 128 | 4,195 and 4,186 tok/s | 93.2 and 93.1 tok/s | 89.4 and 89.4 tok/s |
+
 - How the output is rounded, and how it compares with llama.cpp: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md).
-- Not there: parking a conversation (after another chat, the first one's text is read again), several slots, drafting (the
-  model has no MTP layer), quantized KV, `--route-tail-skip` and `--route-prior`.
+- After another chat, an earlier one comes back from RAM and only its new text is read. This ran on one RTX 2070 SUPER and on an RTX 3070 with an
+  RTX 2070 SUPER (commit da133bf5f): a chat of 5,000 tokens, another chat, then the first one again with 500 more. All 5,000 tokens were kept, and
+  the last 40 rows of logits were bit for bit those of a chat that had stayed on the card. The same held after a cancelled prompt.
+- With `--conversation-cache-disk-mib` a chat also comes back after a new start, even if that one divides the layers between two cards
+  elsewhere. One run on the same two cards: 4,999 of the 5,000 tokens were kept. The one read again counts as part of the new prompt and is rounded, so the logits differ
+  slightly (mean KL 0.0032 over 40 rows, the top token the same in all).
+- Not there: several slots, drafting (the model has no MTP layer), quantized KV, `--route-tail-skip` and `--route-prior`.

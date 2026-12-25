@@ -3,16 +3,33 @@
 For Qwen4-35B-A3B and Qwen3.8-Flash-Next. The attention cache (K/V) of these models takes 20.5 and 24.6 KB of VRAM a token with
 `--kv fp16`: 2.5 and 3.0 GiB at 128K (calculated for Flash-Next). On an 8 GB card that is most of the room the experts have.
 
+**In VRAM the K/V grows with the chat.** At the start it has memory for 2,048 tokens, and the experts have the rest. As the chat grows,
+the experts' last places give way, 2,048 tokens at a time. So a large `--max-context` takes no experts from a short chat. When a
+short chat follows a long one, the experts get the room back after 64 generated tokens. The memory stays with the engine all the time, so
+another program cannot take it from a running chat. The start line `the K/V grows with the chat` gives the sizes and the experts that stay
+at the full context. With the layers on two cards the whole K/V is taken at the start.
+
+Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-context 131072`, fp16: a chat starts with 5,043 of 10,240
+experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of
+49.6.
+
+A GTX 1080 (8 GB, PCIe 3.0 x8) with the same context starts with 3,188 experts instead of 1,441. With 2,047 prompt tokens and 256
+generated, two runs each, 5d60ae043 reads 771 tokens a second and writes 48.0; 09262db76 read 718 and wrote 41.3. Part of that comes from
+faster kernels: with a context of 17,000 the two write 48.2 and 45.6.
+
 The engine can keep the whole K/V in page-locked RAM instead. The card then holds the block index (1.3 and 1.5 KB a token) and, for
 every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and 0.5 GiB together. A token's attention reads at most
 2,051 cells of a layer, which the index picks. The card fetches those it lacks before the attention runs. The arithmetic is the same,
 so the output has the same bits as with the K/V in VRAM.
 
-- **By itself** the engine does this for a `--max-context` above 40,960 when the card cannot hold the K/V, or when the experts that fit
-  in its place save more time than fetching blocks can cost. That is so for one card with few experts on a fast link. Two cards
-  that hold half the experts, or a card on a slow link, keep the K/V in VRAM. So does a PC without enough free RAM. The start log
-  gives the estimate and the choice. Flash-Next never does it by itself: there it is untested.
+- **By itself** the engine does this only when the card cannot hold the K/V of `--max-context`. On 8 GB with `--kv fp16` that is so at
+  262,144 for Qwen4 and at 131,072 for Flash-Next. Otherwise the K/V stays in VRAM, also where RAM would be faster. The start log says
+  when it goes to RAM. When RAM has no room for it either, the start ends before loading and names the context that VRAM holds.
+- **Just below the longest context the card holds**, few or no experts stay in VRAM: none at 237,568 with Qwen4 on an RTX 3070 (8 GB).
+  `--kv-resident 20480` keeps about 2,500 there. The speeds were not measured.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
+  It pays in long chats: a GTX 1080 (`--max-context 131072`) writes 42.3 tokens a second with 120,000 tokens in use instead of 39.9, but
+  44.3 instead of 45.4 with 4,000; the two are even at about 65,000 (calculated from these).
 - **`--kv int8`** halves the RAM and the traffic, and changes the output.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.
   The start line `attention history in RAM` states the sizes.
@@ -25,10 +42,34 @@ Qwen4-35B-A3B IQ4_XS, `--kv fp16`, `--max-context 131072`, a chat of 99,035 toke
 
 | Card | K/V | Experts in VRAM | Reading the file | Generation |
 | --- | --- | --- | --- | --- |
-| RTX 3070 (PCIe 4.0 x8) | RAM, its default | 2,549 of 10,240 | 9.3 s | 53.6 and 58.3 tok/s |
+| RTX 3070 (PCIe 4.0 x8) | RAM | 2,549 of 10,240 | 9.3 s | 53.6 and 58.3 tok/s |
 | | VRAM | 1,211 | 9.1 and 9.3 s | 45.9 tok/s, and 36.2 in a run that something disturbed |
 | RTX 2070 SUPER (PCIe 3.0 x8) | RAM | 2,459 | 12.5 s | 44.4 tok/s |
-| | VRAM, its default | 1,121 | 11.9 s | 41.7 tok/s |
+| | VRAM | 1,121 | 11.9 s | 41.7 tok/s |
 
 On the 2070 SUPER the RAM pays after about 400 generated tokens for a file of this size, so there it is worth the flag for long
 answers. On the two cards together generation gained nothing: 61 to 66 tok/s either way (commit 40819e557).
+
+## A short turn on a long chat
+
+A turn of 65 to about 2,500 new tokens is read as one chunk, and most of its time used to be the link: every routed expert that
+is not on the card was uploaded whole (1.7 MB with Qwen4 IQ4_XS), though a turn of 134 tokens uses most of them for one or two
+rows. Now the CPU computes those experts with the card's own integers while the link brings the others, divided by the times
+measured in the layers before. The outputs have the same bits wherever an expert is computed, and the expert tier admits what it
+admitted before: an expert that enters the tier behind its upload still goes by the link. Covered types: IQ4_XS and Q4_K.
+A chunk in which a second card helps is left to that card.
+
+Qwen4-35B-A3B IQ4_XS on an RTX 3070 (PCIe 4.0 x8) with a Ryzen 5 3600XT, 3,048 tokens of chat kept, 64 tokens written after each
+turn, time from the request to the first and to the 25th written token, the PC otherwise idle, two runs each, commit 632bc045f
+against b79ed9a39:
+
+| New tokens | First token before | now | Token 25 before | now |
+| --- | --- | --- | --- | --- |
+| 134 | 460 and 457 ms | 271 and 272 | 760 and 751 ms | 565 and 566 |
+| 204 | 517 and 506 | 313 and 313 | 816 and 804 | 611 and 612 |
+| 404 | 660 and 650 | 437 and 437 | 971 and 961 | 748 and 757 |
+| 704 | 755 and 744 | 562 and 564 | 1,057 and 1,040 | 858 and 861 |
+
+With the layers on that card and an RTX 2070 SUPER the first token of the same turns came 9 to 36 ms earlier (271 to 262 ms at
+134 new tokens, 518 to 483 at 704). A turn of 64 tokens or fewer is computed in FP32 and is not changed by this.
+`--diag-host-experts 0` turns the CPU's part off for a comparison.

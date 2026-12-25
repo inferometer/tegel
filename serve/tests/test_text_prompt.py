@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.process import ProcessEngine
-from serve.prompt import PromptText, primed, tokens_known
+from serve.prompt import LIMIT_KEY, PromptText, primed, tokens_known
 from serve.util.text import ByteTokenizer
 
 FAKE = r'''
@@ -43,6 +43,8 @@ while True:
             say("ERR context_overflow prompt=%d max_new=%s context=4096: prompt (%d tokens) + max_new (%s) exceeds the context (4096)" % (n, f[1], n, f[1]))
             continue
         say("PT %d %d" % (n, min(int(f[1]), room) if clip else int(f[1])))
+        if any(w.startswith("limit=") for w in f):
+            open(sys.argv[2], "ab").write(rd.readline())
         say("PP %d %d 0 100" % (n, n))
         say("T 7")
         say("DONE 1 %d 1.0 1.0 stop" % n)
@@ -93,6 +95,14 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual(prompt.max_new, 4096 - 8 - 3)
         self.assertEqual(out.getvalue().count("shortened to"), 1)
         self.assertIn("max_tokens 100000 shortened to 4085", out.getvalue())
+
+    def test_the_limit_goes_with_the_text_and_down_once_it_is_counted(self):
+        prompt = PromptText(ByteTokenizer(), "a b", clip=True)
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            for _ in engine.generate(prompt, 100, {LIMIT_KEY: (50, 5, -1)}, threading.Event()):
+                prompt.limit = 40
+            self.assertEqual(seen.read_bytes(), b"GENT 100 limit=50 limit_end=5 limit_start=-1 clip=1 3\na b|LIMIT 40\n")
 
     def test_an_overflow_comes_back_in_the_servers_words(self):
         prompt = PromptText(ByteTokenizer(), " ".join(["w"] * 4001))

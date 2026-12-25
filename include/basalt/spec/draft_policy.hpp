@@ -94,6 +94,7 @@ private:
     bool recent(int t) const;              // measured within the last rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double line(int t, bool lately) const;   // t's base on the line through two other (recent) sizes; < 0 without them
+    bool plain_due() const;                // no round of one row was timed lately: the next one is, before a lookup window
     bool retry_due() const;                // no window above one row for so long that one is tried again
     double fresh_pair_ms() const;          // two rows at the price the sizes measured lately imply
     bool retry_pays(float chance) const;   // a retry is due and one draft stated at `chance` would pay at that price

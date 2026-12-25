@@ -260,6 +260,42 @@ int main() {
         CHECK_STR(cards(pick("", v)), "0");
         CHECK(!pick("", v).warning.empty());
     }
+    // A model with kernels for sm_80 and sm_86 alone: the first older card is named, with the models that run on it.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 3070", 8, 6, 448, 8), card(1, "RTX 2070 SUPER", 7, 5, 448, 8), GpuCard{}};
+        const auto on = [&](std::vector<int> chosen, const std::vector<std::string>& others) {
+            GpuChoice c;
+            c.cards = std::move(chosen);
+            return check_before_sm80(c, "Qwen3.6-35B-A3B", others, v);
+        };
+        const std::string why = "Qwen3.6-35B-A3B does not run on GPU 1 (RTX 2070 SUPER): this build has its kernels only for RTX 30 cards (sm_86) and the A100 (sm_80)";
+        CHECK_STR(on({0}, {}), "");
+        CHECK_STR(on({1}, {}), why);
+        CHECK_STR(on({0, 1}, {"Qwen3.8-27B", "Inkling-2-Mini"}), why + "; on GTX 10, GTX 16 and RTX 20 cards it runs Qwen3.8-27B, Inkling-2-Mini");
+        CHECK_STR(on({2}, {}), "");   // a card nothing is known of
+    }
+    // A build for some of its profile's cards: a chosen card without code is refused, with the way out.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 3070", 8, 6, 448, 8), card(1, "GTX 1080", 6, 1, 320, 8), card(2, "RTX 2070", 7, 5, 448, 8), GpuCard{}};
+        const auto on = [&](std::vector<int> chosen, const std::vector<int>& archs) {
+            GpuChoice c;
+            c.cards = std::move(chosen);
+            return check_kernel_archs(c, "Qwen4-35B-A3B", archs, v);
+        };
+        const std::string why = "Qwen4-35B-A3B has no kernels for GPU 0 (RTX 3070), which is sm_86: this build has them for sm_61 only; use the modern build (CUDA 13), "
+                                "or add 86-real to CMAKE_CUDA_ARCHITECTURES and build again";
+        CHECK_STR(on({0}, {61}), why);
+        CHECK_STR(on({1, 0}, {61}), why);
+        CHECK_STR(on({1}, {61}), "");
+        CHECK_STR(on({1}, {60}), "");       // sm_60 code runs on sm_61
+        CHECK_STR(on({0}, {80}), "");       // and sm_80 code on sm_86
+        CHECK_STR(on({2}, {61, 80, 86}), "Qwen4-35B-A3B has no kernels for GPU 2 (RTX 2070), which is sm_75: this build has them for sm_61, sm_80, sm_86 only; "
+                                         "use the modern build (CUDA 13), or add 75-real to CMAKE_CUDA_ARCHITECTURES and build again");
+        CHECK_STR(on({1}, {75, 86}), "Qwen4-35B-A3B has no kernels for GPU 1 (GTX 1080), which is sm_61: this build has them for sm_75, sm_86 only; "
+                                     "add 61-real to CMAKE_CUDA_ARCHITECTURES and build again");
+        CHECK_STR(on({0, 1, 2}, {60, 61, 70, 72, 75, 80, 86}), "");
+        CHECK_STR(on({3}, {61}), "");       // a card nothing is known of
+    }
 #if defined(BASALT_TEGEL_OLDGPU)
     // Older cards of several capabilities: any mix in peer and split, one family in tensor.
     {

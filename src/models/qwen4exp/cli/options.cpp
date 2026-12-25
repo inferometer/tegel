@@ -106,6 +106,10 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
         return 2;
     }
+    if (!(o.diag_host_experts <= 1.0)) {
+        basalt::log::error("basalt generate", "--diag-host-experts must be a number from 0 to 1");
+        return 2;
+    }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
         basalt::log::error("basalt generate", "--peer-exclusive needs a second GPU (--gpu 0,1 --gpu-mode peer), --resident-experts and --serve");
         return 2;
@@ -168,6 +172,11 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
 std::optional<int> lookup_window(const CommonOptions& o) {
     if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
     return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
+}
+
+bool oldgpu_lookup_windows(const CommonOptions& o, bool measured) {
+    if (!o.serve || o.reproducible || o.suffix_draft <= 0) return false;
+    return o.spec_given ? o.spec > 1 : measured || o.suffix_draft_given;
 }
 
 bool normalize_speculation_options(Options& o) {
