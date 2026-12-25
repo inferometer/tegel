@@ -124,7 +124,7 @@ target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
 # TEGEL-BEGIN: qwen4exp old-GPU extension registration/planner links the old-GPU backend registries
 if(BASALT_TEGEL_OLDGPU)
-  target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext)
+  target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext tegel_ram_experts)
   tegel_link_backends(model_qwen4exp)
 endif()
 # TEGEL-END
