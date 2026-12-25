@@ -6,6 +6,7 @@
 // group(t, k, blk, i, g): the block's i-th group of 32 weights, in element order, rounded as the scalar decoder does.
 // With `static constexpr bool kUnpacked = true` group() gives them in the order in which 32 bytes unpack to 32-bit lanes:
 // vector m holds elements 4 m .. 4 m + 3 and 16 + 4 m .. 16 + 4 m + 3.
+// `static constexpr bool kRolled = true` keeps the loop over a block's groups from being unrolled.
 #pragma once
 
 #include "basalt/backend/types.hpp"
@@ -247,15 +248,20 @@ inline void dot_row(const Tab& t, const uint8_t* row, int cols, const float* con
         const uint8_t* blk = row + static_cast<size_t>(b) * Dec::kBytes;
         fetch_ahead<Dec>(blk, b);
         const typename Dec::Block k(t, blk);
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 8
-#endif
-        for (int i = 0; i < kGroups; ++i) {
+        const auto add_group = [&](int i) {
             const size_t at = static_cast<size_t>(b * kGroups + i) * 32;
             Group g;
             Dec::group(t, k, blk, i, g);
             s0.add(g, x0 + at);
             if constexpr (T == 2) s1.add(g, x1 + at);
+        };
+        if constexpr (requires { requires Dec::kRolled; }) {
+            for (int i = 0; i < kGroups; ++i) add_group(i);
+        } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+            for (int i = 0; i < kGroups; ++i) add_group(i);
         }
     }
     out[0][r] = s0.template sum<kUnpackedOrder<Dec>>();
