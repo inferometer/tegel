@@ -94,6 +94,10 @@ public:
         return r.logits != nullptr ? copy_logits(r.n_tokens - 1, r.logits) : Result{};
     }
 
+    std::string sampling_refusal(const kernels::SamplerParams& p) const override {
+        return host_sampler_refusal(p);
+    }
+
     Result set_logit_bias(const float* bias) override {
         if (bias == nullptr) bias_.clear();
         else bias_.assign(bias, bias + c_.vocab());
