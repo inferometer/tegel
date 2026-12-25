@@ -7,7 +7,7 @@ For Qwen4-35B-A3B and Qwen3.8-Flash-Next. The attention cache (K/V) of these mod
 the experts' last places give way, 2,048 tokens at a time. So a large `--max-context` takes no experts from a short chat. When a
 short chat follows a long one, the experts get the room back after 64 generated tokens. The memory stays with the engine all the time, so
 another program cannot take it from a running chat. The start line `the K/V grows with the chat` gives the sizes and the experts that stay
-at the full context.
+at the full context. With the layers on two cards the whole K/V is taken at the start.
 
 Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-context 131072`, fp16: a chat starts with 5,043 of 10,240
 experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of

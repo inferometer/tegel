@@ -2377,6 +2377,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     if (o_.serve && o_.prompt_cache > 0) running_state(state);
     const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + core::ExpertCache::kReadPast + state.regions_bytes();
     std::vector<int64_t> slot_bytes;
+    const bool whole = lo_ > 0 || hi_ < gm_.n_layers;   // layers on two cards: their K/V does not grow, its cost there is not measured
     uint64_t used = 0, later = kv_.growth(kv_cells_);   // of the K/V, at the full context
     for (;;) {
         size_t free_b = 0, total_b = 0;
@@ -2392,8 +2393,8 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
             used += bytes;
             slot_bytes.push_back(static_cast<int64_t>(bytes));
         }
-        if (later == 0 || (later < used && used + later > budget)) break;
-        // the K/V has room beside every expert, or needs more than the experts have: all of it now
+        if (later == 0 || (!whole && later < used && used + later > budget)) break;
+        // or the K/V has room beside every expert, or needs more than the experts have: all of it now
         bool refused = false;
         if (!kv_.back(kv_cells_, kv_pool_, stream_, refused, err_)) {
             err_ = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(later + kv_.backing()) +
