@@ -23,9 +23,9 @@ every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and
 so the output has the same bits as with the K/V in VRAM.
 
 - **By itself** the engine does this only when the card cannot hold the K/V of `--max-context`. On 8 GB with `--kv fp16` that is so at
-  262,144 for Qwen4 and, by calculation, above about 125,000 for Flash-Next. Otherwise the K/V stays in VRAM, also where RAM would be
-  faster. The start log says when it goes to RAM. When RAM has no room for it either, the start ends before loading and names the
-  context that VRAM holds.
+  262,144 for Qwen4 and at 131,072 for Flash-Next. Otherwise the K/V stays in VRAM, also where RAM would be faster. The start log says
+  when it goes to RAM. When RAM has no room for it either, the start ends before loading and names the context that VRAM holds, which
+  leaves no room for experts there.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
   It pays in long chats: a GTX 1080 (`--max-context 131072`) writes 42.3 tokens a second with 120,000 tokens in use instead of 39.9, but
   44.3 instead of 45.4 with 4,000; the two are even at about 65,000 (calculated from these).
