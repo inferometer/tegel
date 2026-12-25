@@ -7,6 +7,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -573,6 +574,7 @@ void bench_prompt_moe(int gu_type, int d_type, const char* name, cudaStream_t st
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 0, "the decode kernels this test compares with")) return 77;
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) do_bench |= std::string(argv[i]) == "--bench";
 

@@ -1,5 +1,8 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture and hands out its loader.
 #include "models/qwen35/loaded.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "models/qwen35/oldgpu/model.hpp"
+#endif
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -11,8 +14,16 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Loaded>(); }
-    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { qwen35::plan_memory(ask, out); }
+    std::unique_ptr<model::LoadedModel> make_model() const override {
+#if defined(BASALT_TEGEL_OLDGPU)
+        if (!moe_) return std::make_unique<oldgpu::Model>();
+#endif
+        return std::make_unique<Loaded>();
+    }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override {
+        if (own()) out.reason = "qwen35: no dry run for this card's runtime";
+        else qwen35::plan_memory(ask, out);
+    }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
@@ -20,18 +31,20 @@ public:
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
     // kBatch rows
-    int max_slots() const override { return kMaxRunning; }
+    int max_slots() const override { return own() ? 1 : kMaxRunning; }
     int quality_window() const override { return 0; }
     // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
     // layer split, whose later layers' cells sit on the cards that hold them)
     bool pooled_slots(const program::CommonOptions& o) const override {
+        if (own()) return false;
         const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
         const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
         return o.kv_resident == 0 && !split;
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
-    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    bool reads_beside(const program::CommonOptions& o) const override { return !own() && o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
+    // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override { return own() ? program::GpuModes{0, 2, 0} : program::GpuModes{2, 8, 0}; }
 
 
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
@@ -40,7 +53,10 @@ public:
         return has_drafter(o.model) ? default_spec() : 0;
     }
 
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
+    model::KvFormats kv_formats() const override {
+        if (own()) return {{"fp16"}};
+        return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}};
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
@@ -54,7 +70,11 @@ public:
                                (long long) o.kv_resident);
             return 2;
         }
-        int spec_limit = 16;
+        if (own() && (o.kv_resident != 0 || !model::rope_flag_words(o.rope).empty())) {
+            basalt::log::error("basalt qwen35", "%s: not on this card's runtime", o.kv_resident != 0 ? "--kv-resident" : "rope scaling");
+            return 2;
+        }
+        int spec_limit = own() ? oldgpu_window() : 16;
         if (o.spec_given && o.spec > 16 && !moe_) {
             core::ModelFile file;
             std::string err;
@@ -78,7 +98,22 @@ public:
 private:
     static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    int default_spec() const { return moe_ ? 8 : 16; }
+    int default_spec() const { return own() ? oldgpu_window() : moe_ ? 8 : 16; }
+    /// Whether the model runs on the runtime for cards without FP8 tensor cores.
+    bool own() const {
+#if defined(BASALT_TEGEL_OLDGPU)
+        return !moe_;
+#else
+        return false;
+#endif
+    }
+    static constexpr int oldgpu_window() {
+#if defined(BASALT_TEGEL_OLDGPU)
+        return oldgpu::Stage::kWindow;
+#else
+        return 0;
+#endif
+    }
     static bool has_drafter(const std::string& path) {
         core::ModelFile file;
         std::string err;

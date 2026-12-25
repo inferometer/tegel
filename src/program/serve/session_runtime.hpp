@@ -86,6 +86,7 @@ public:
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
+    Clock::time_point swapped_room_since_{};                 // every active slot swapped with no room: grace before `room`
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
@@ -97,7 +98,7 @@ public:
     // the solo session's and every idle slot's.
     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
     // session_park.cpp
-    size_t spill_to_disk(bool at_exit, size_t limit) override;
+    Spilled spill_to_disk(bool at_exit, size_t limit, bool yields = false) override;
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
@@ -116,12 +117,17 @@ public:
     }
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
+    /// False without the RAM for it too, with state_refused set: that costs the copy only.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    bool capture_image(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                       const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, basalt::core::ConversationSegmentPool* pool,
+                       bool reuse_restored);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
+                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr,
+                            const std::function<bool()>& stop = {});
     bool writes_beside(const basalt::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
@@ -131,11 +137,13 @@ public:
     /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
-    /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
+    /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).  `stop`: ends
+    /// the write once it is true.
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
+                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr,
+                        const std::function<bool()>& stop = {});
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
@@ -154,6 +162,7 @@ public:
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
+    void share_host_ram();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
     /// neither RAM nor the disk tier keeps it (pool_park's yield, park_idle_slot): the pool's yields do not offer it again
@@ -162,7 +171,10 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo);
+    bool pool_trim_partials(int b);
+    bool release_partials(int b);
+    basalt::model::Result pool_admit(int b, int64_t positions);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
@@ -187,6 +199,7 @@ private:
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
+    Clock::time_point room_beat_{};     // when the last bounded `WAIT` heartbeat went out while no slot could run
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     int active_ = 0;
@@ -296,7 +309,7 @@ public:
                                           std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
                 return true;
         }
-        const int n = drafts_ahead(T, max_window());
+        const int n = drafts_ahead(T - e0, max_window());   // forced prompt rows are not drafts the window used
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
@@ -387,6 +400,7 @@ private:
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
+    int forced_ = 0;   // the window's forced prompt rows before its emitted row
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it

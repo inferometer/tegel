@@ -177,11 +177,16 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = model::flag_default::prompt_cache;
+    bool prompt_cache_given = false;   ///< --prompt-cache on the command line
+    /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
+    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    bool prompt_cache_every_given = false;   ///< --prompt-cache-every on the command line
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
+    bool conversation_cache_mib_given = false;   ///< --conversation-cache-mib on the command line
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)
@@ -226,9 +231,10 @@ struct CommonOptions {
     /// root goes past a run of leading system turns, to the end of the last.
     int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
-    /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
-    /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
-    /// -1 = off (the checkpoint at the last <|im_start|>).
+    /// "system" of a trailing reasoning-effort turn).  When the turn before the last turn opener starts with
+    /// `<turn_token><tail_role_token>` (two-token templates, `reply_role_token >= 0`) or `<tail_role_token>` within
+    /// 64 tokens (single-token templates, `reply_role_token < 0`), the checkpoint goes in front of that turn instead.
+    /// -1 = off (the checkpoint at the last turn opener).
     int64_t tail_role_token = model::flag_default::tail_role_token;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {

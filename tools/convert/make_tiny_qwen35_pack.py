@@ -26,7 +26,7 @@ Why these numbers and not smaller:
 The GGUF is written directly in engine forms and converted with `tools/convert/convert.py`'s qwen35 path
 (`tools/convert/arch/qwen35.py`); `--verify` then repeats the conversion and checks every byte.
 
-Generated files (default under /mnt/models/tegel-models/tiny-qwen35/):
+Generated files (default under models/tiny-qwen35/):
   tiny-qwen35.gguf          the source synthetic GGUF
   tiny-qwen35.basalt        the pack
   tiny-qwen35-tokens.txt    prompt token ids (deterministic: bytes of "hello" = 104,101,108,108,111)
@@ -36,11 +36,10 @@ Usage:
   python3 tools/convert/make_tiny_qwen35_pack.py [--out PATH] [--seed N] [--force] [--dry-run] [--no-verify]
 
 Run (CPU-only generation):
-  /home/shogo/venv-haru/bin/python3 tools/convert/make_tiny_qwen35_pack.py --force
+  python3 tools/convert/make_tiny_qwen35_pack.py --force
 
 Run on GPU (manual, old-GPU build with T5b dense backend):
-  LD_LIBRARY_PATH=/home/shogo/opt/cuda-12.9/lib64 \\
-    basalt --model /mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt \\
+  bin/basalt --model models/tiny-qwen35/tiny-qwen35.basalt \\
            --tokens "104,101,108,108,111" --gpu 0 --max-context 1024 --max-new 8
 """
 from __future__ import annotations
@@ -65,7 +64,7 @@ import model_sections as S  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 
-DEFAULT_OUT = Path("/mnt/models/tegel-models/tiny-qwen35/tiny-qwen35.basalt")
+DEFAULT_OUT = Path("models/tiny-qwen35/tiny-qwen35.basalt")
 DEFAULT_SEED = 20261222
 
 # geometry (see module docstring for the engine constraints that set these)
@@ -278,8 +277,7 @@ def write_run_script(path: Path, pack: Path, tokens: Path) -> Path:
         "# Override BASALT=/path/to/basalt to choose the binary.\n"
         "set -eu\n"
         f'HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
-        'export LD_LIBRARY_PATH="/home/shogo/opt/cuda-12.9/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
-        f'exec "${{BASALT:-basalt}}" --model "${{1:-{pack}}}" --tokens "{ids}" \\\n'
+        f'exec "${{BASALT:-basalt}}" --model "${{1:-$HERE/{pack.name}}}" --tokens "{ids}" \\\n'
         "  --gpu 0 --max-context 1024 --max-new 8\n"
     )
     path.write_text(text, encoding="utf-8")

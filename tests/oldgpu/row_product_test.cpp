@@ -24,7 +24,9 @@ namespace cpu = basalt::backend::common::cpu_detail;
 struct Dev {
     void* p = nullptr;
     explicit Dev(size_t n, const void* from = nullptr) {
-        if (cudaMalloc(&p, n) != cudaSuccess || (from != nullptr && cudaMemcpy(p, from, n, cudaMemcpyHostToDevice) != cudaSuccess)) std::printf("no device memory\n"), std::exit(1);
+        cudaError_t e = cudaMalloc(&p, n);
+        if (e == cudaSuccess && from != nullptr) e = cudaMemcpy(p, from, n, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) std::printf("%s\n", cudaGetErrorString(e)), std::exit(1);
     }
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
@@ -66,15 +68,16 @@ bool check(QuantFormat f, int n_out, int n_in) {
     const size_t ld = static_cast<size_t>(n_out) + 3;   // the rows of out stand apart
     const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4);
     size_t wrong = 0, values = 0;
-    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 13, 64})
+    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 64})
         for (const int first : {0, kRows - rows}) {
             std::vector<float> got(ld * static_cast<size_t>(rows));
             std::string err;
             cudaMemset(dy.p, 0xff, ld * kRows * 4);
-            if (!basalt::oldgpu::row_product(nullptr, f, static_cast<const uint8_t*>(dw.p), n_out, n_in, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * n_in,
-                                             static_cast<float*>(dy.p), static_cast<int64_t>(ld), rows, err) ||
-                cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                std::printf("%s: %s\n", quant_format_name(f), err.c_str());
+            const bool ran = basalt::oldgpu::row_product(nullptr, f, static_cast<const uint8_t*>(dw.p), n_out, n_in, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * n_in,
+                                                         static_cast<float*>(dy.p), static_cast<int64_t>(ld), rows, err);
+            const cudaError_t e = cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost);
+            if (!ran || e != cudaSuccess) {
+                std::printf("%s: %s\n", quant_format_name(f), ran ? cudaGetErrorString(e) : err.c_str());
                 return false;
             }
             for (size_t i = 0; i < got.size(); ++i, ++values) {
@@ -96,10 +99,12 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return std::printf("no CUDA device: skipped\n"), 77;
     bool ok = true;
     for (const QuantFormat f : {QuantFormat::Q3_K, QuantFormat::Q4_0, QuantFormat::Q2_K, QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1,
-                                QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0,
+                                QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
-                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS}) {
+                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
+                                QuantFormat::NVFP4, QuantFormat::MXFP4, QuantFormat::MXFP8}) {
         for (const int n_in : {256, 768, 5120}) ok = check(f, 77, n_in) && ok;
+        ok = check(f, 4101, 256) && ok;   // some kernels take another shape for many rows
         if (lowbit::block_elems(f) > 64) continue;
         ok = check(f, 1856, 2688) && ok;
         ok = check(f, 131, 1856) && ok;

@@ -4,8 +4,15 @@
 
 #include "oldgpu/row_product.hpp"
 #include "oldgpu/row_tile.cuh"
+#include "oldgpu/row_window.cuh"
 
 namespace basalt::oldgpu::row {
+
+/// The oldest card that this build has kernels for, as __CUDA_ARCH__.
+constexpr int kOldestArch = [] {
+    constexpr int archs[] = {__CUDA_ARCH_LIST__};   // in rising order
+    return archs[0];
+}();
 
 /// Block (b, r) of T threads: T / 8 * M weight rows with the activation rows V r to V r + V - 1.
 template <QuantFormat F, int M, int V, int T>
@@ -39,10 +46,12 @@ int launch_groups(const RowCall& c, int from) {
     return from + groups * V;
 }
 
-/// `One`: the weight rows a thread takes with a single activation row, `Few`: with two to four, whose reads cost more.
+/// Windows by eights, the rest by fours and less.  `One`: the weight rows a thread takes with a single activation row,
+/// `Few`: with two to four, whose reads cost more.
 template <QuantFormat F, int One, int Few>
 void launch_rows(const RowCall& c) {
-    int at = launch_groups<F, Few, 4, 128 / Few>(c, 0);
+    int at = launch_window<F, 3, 8, 128>(c);
+    at = launch_groups<F, Few, 4, 128 / Few>(c, at);
     at = c.rows - at == 3 ? launch_groups<F, Few, 3, 128 / Few>(c, at) : launch_groups<F, Few, 2, 128 / Few>(c, at);
     launch_groups<F, One, 1, 128 / One>(c, at);
 }

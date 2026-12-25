@@ -1,5 +1,6 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
@@ -184,7 +185,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
         });
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
-                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
+                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) (why.floor >> 20));
     return capture_admit(need, floor, verdict);
 }
 
@@ -292,6 +293,11 @@ bool Runtime::try_next_line(std::string& out) {
     out = std::move(in_lines.front());
     in_lines.pop_front();
     return true;
+}
+
+bool Runtime::line_waits() {
+    std::lock_guard<std::mutex> lk(in_mu);
+    return !in_lines.empty() || in_eof;
 }
 
 int Runtime::init_protocol() {
@@ -534,8 +540,8 @@ void Runtime::note_free_vram() {
     if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
     } else {
-        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). "
-                                    "With --expert-cache auto, try raising --vram-reserve-mib", (long long) free_mib, floor);
+        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). %s",
+                          (long long) free_mib, floor, low_vram_advice(o.batch).c_str());
     }
 }
 

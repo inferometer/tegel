@@ -4,6 +4,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -423,6 +424,21 @@ int run_prompt_parts_test() {
               "one whose picture the conversation does not have is not");
     }
     {
+        using basalt::program::serve::read_checkpoints;
+        const auto gaps = [&](const std::vector<int64_t>& at, int64_t from, int64_t to, int64_t most) {
+            int64_t last = from;
+            for (const int64_t p : at) {
+                if (p - last < 1 || p - last > most) return false;
+                last = p;
+            }
+            return to - last <= most;
+        };
+        const auto plain = read_checkpoints(0, 90000, 8192);
+        check(gaps(plain, 0, 90000, 8192 + 1024) && plain.back() == 90000 - 1024 && plain[plain.size() - 2] == 90000 - 2048 && plain.size() < 16,
+              "a long read keeps checkpoints all along, closer together at its end");
+        check(read_checkpoints(89000, 90000, 8192).empty() && read_checkpoints(0, 90000, 0).empty(), "none in a short read or without a distance");
+    }
+    {
         // the turn checkpoint: Qwen's last turn token opens the reply's header, which the next turn may write differently
         // (#1152); Inkling's opens the user's turn only, and the next turn writes the whole prompt back (#1551)
         using basalt::program::serve::turn_boundary;
@@ -441,6 +457,79 @@ int run_prompt_parts_test() {
               "a turn token that opens the user's turn only: before a session model's last token");
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+        using basalt::program::serve::tail_role_boundary;
+        // two-token <turn><tail_role> opener
+        std::vector<int64_t> two;
+        turn(two, kSystem, 20);
+        turn(two, kUser, 20);
+        const int64_t two_tail = (int64_t) two.size();
+        turn(two, kSystem, 5);
+        const int64_t two_reply = (int64_t) two.size();
+        turn(two, kReply, 2);
+        check(tail_role_boundary(two, two_reply, 0, kTurn, kReply, kSystem) == two_tail,
+              "two-token tail role opener steps turn_at back before the tail turn");
+        // two-token template: bare tail_role_token in user prose must NOT match
+        std::vector<int64_t> prose;
+        turn(prose, kSystem, 10);
+        turn(prose, kUser, 5);
+        prose.push_back(kSystem);
+        prose.insert(prose.end(), 5, 7);
+        const int64_t prose_reply = (int64_t) prose.size();
+        turn(prose, kReply, 2);
+        check(tail_role_boundary(prose, prose_reply, 0, kTurn, kReply, kSystem) == prose_reply,
+              "two-token template ignores bare tail_role_token inside user prose");
+        // two-token template: leading [kTurn, kSystem] at index 0 with resume == 0 must not return 0
+        std::vector<int64_t> lead = {kTurn, kSystem, 7, 7, 7, kTurn, kReply};
+        check(tail_role_boundary(lead, 5, 0, kTurn, kReply, kSystem) == 5,
+              "two-token opener at index 0 with resume == 0 stays at turn_at");
+        // single-token <tail_role> opener (reply_role_token < 0) at exact distance 64
+        std::vector<int64_t> exact64(10, 7);
+        const int64_t exact64_tail = (int64_t) exact64.size();
+        exact64.push_back(999);
+        exact64.insert(exact64.end(), 63, 7);
+        const int64_t exact64_reply = (int64_t) exact64.size();
+        exact64.push_back(kTurn);
+        check(tail_role_boundary(exact64, exact64_reply, 0, kTurn, -1, 999) == exact64_tail,
+              "single-token tail role opener at exact distance 64 steps turn_at back");
+        // single-token <tail_role> opener at distance 65 must not match
+        std::vector<int64_t> far(10, 7);
+        far.push_back(999);
+        far.insert(far.end(), 64, 7);
+        const int64_t far_reply = (int64_t) far.size();
+        far.push_back(kTurn);
+        check(tail_role_boundary(far, far_reply, 0, kTurn, -1, 999) == far_reply,
+              "single-token tail role opener at distance 65 is ignored");
+        // single-token <tail_role> at index 0 with resume == 0 must stay at turn_at
+        std::vector<int64_t> single0 = {999, 7, 7, kTurn};
+        check(tail_role_boundary(single0, 3, 0, kTurn, -1, 999) == 3,
+              "single-token opener at index 0 with resume == 0 stays at turn_at");
+        // earlier turn_token stops the scan before an older single-token occurrence
+        std::vector<int64_t> blocked(10, 7);
+        blocked.push_back(999);
+        blocked.push_back(kTurn);
+        blocked.push_back(kUser);
+        blocked.insert(blocked.end(), 5, 7);
+        const int64_t blocked_reply = (int64_t) blocked.size();
+        blocked.push_back(kTurn);
+        check(tail_role_boundary(blocked, blocked_reply, 0, kTurn, -1, 999) == blocked_reply,
+              "a preceding turn_token stops the scan before an earlier tail_role_token");
+        // negative resume and out-of-range turn_at are clamped safely
+        check(tail_role_boundary(single0, 100, -5, kTurn, -1, 999) == 100,
+              "negative resume and turn_at > ids.size() are safe");
+        check(turn_boundary(q, qn, header, kTurn, kReply, true) == -1, "the same turn again starts at its checkpoint and takes no other");
+        // a client that renders each reply anew (its thinking left out): the next turn resumes before the last reply's header
+        std::vector<int64_t> chat = q;
+        int64_t resume = header;
+        for (int t = 0; t < 3; ++t) {
+            chat.resize((size_t) resume);
+            turn(chat, kReply, 20 + t);
+            turn(chat, kUser, 30);
+            const int64_t next = (int64_t) chat.size();
+            turn(chat, kReply, 4);
+            check(turn_boundary(chat, (int64_t) chat.size(), resume, kTurn, kReply, true) == next,
+                  "a turn that resumes before a reply rendered anew takes its own checkpoint");
+            resume = next;
+        }
     }
     {
         using basalt::program::serve::idle_tail;

@@ -40,6 +40,7 @@ basalt::oldgpu::ExpertShape expert_shape(const Geometry& g, const ExpertLayer* l
 }  // namespace
 
 Stage::~Stage() {
+    experts_.close();   // its cards still use the stream and buffers below
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
@@ -97,7 +98,7 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
     out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
     out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), err);
     if (out.w == nullptr) return false;
-    q8_ = q8_ || out.type == kQ8;
+    dense_room_.need(out.type, out.n_in);
     if (counting_ || find_top(s_.file + t->offset, out)) return true;
     err = name + ": its scales span more than the FP16 products hold";
     return false;
@@ -171,8 +172,8 @@ bool Stage::buffers(std::string& err) {
     const size_t cc = static_cast<size_t>(d.conv_cols()), q = static_cast<size_t>(g_.n_head) * g_.head_dim, iq = static_cast<size_t>(g_.idx_heads) * g_.idx_dim;
     const size_t widest = std::max<size_t>({static_cast<size_t>(g_.n_ff), cc + static_cast<size_t>(d.out_cols()), q + 2 * static_cast<size_t>(g_.head_dim)});
     const char* what = "the chunk's buffers";
-    const int widest_in = std::max(g_.n_embd, g_.n_ff);
-    counted_ += counting_ ? Dense::bytes(s_.chunk, widest_in, q8_) : 0;
+    dense_room_.rows = s_.chunk;
+    counted_ += counting_ ? dense_room_.bytes() : 0;
     const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * d.heads * kGdpV * kGdpK, "the recurrent state", err) &&
                        take(conv_state_, static_cast<size_t>(n_gdp_) * (d.conv - 1) * cc, "the recurrent state", err) &&
                        take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
@@ -186,7 +187,7 @@ bool Stage::buffers(std::string& err) {
           take(pairs_, R * k * L, what, err) && take(pos_, R, what, err) && take(ids_, R * k, what, err) &&
           take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
           take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
-          (counting_ || dense_.open(s_.chunk, widest_in, q8_, err)) && take(rlog_, R * g_.n_expert, what, err)))
+          (counting_ || dense_.open(dense_room_, err)) && take(rlog_, R * g_.n_expert, what, err)))
         return false;
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
     if (n_sdsa_ > 0) {

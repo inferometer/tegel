@@ -251,6 +251,8 @@ window.BASALT_LOCALES.tr = {
   "chat.copyCode": "Kodu kopyala",
   "chat.stopped": "Durduruldu",
   "chat.failed": "İstek başarısız: {error}",
+  "chat.statIn": "{n} girdi",
+  "chat.statOut": "{n} çıktı",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

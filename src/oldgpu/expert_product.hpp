@@ -68,14 +68,10 @@ public:
     /// between two begin() calls, over at most n_expert experts.
     virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const = 0;
 
-    /// Experts in host memory, `count` places `stride` bytes apart, and the pairs that name one. A tier whose places have
-    /// several sizes makes a call for each.
     struct Host {
         int layer = 0;
-        const uint8_t* base = nullptr;
-        size_t stride = 0;
-        int count = 0;
-        const int32_t* place = nullptr;               ///< [rows][n_used], -1: not in this call
+        const uint8_t* const* blobs = nullptr;        ///< [n_expert], where the layer's experts lie in host memory
+        const int32_t* ids = nullptr;                 ///< [rows][n_used], -1: not in this call
         const float* x = nullptr;                     ///< [rows][n_in]
         float* out = nullptr;                         ///< [rows * n_used][n_in], unweighted, only the named pairs'
         int rows = 0;

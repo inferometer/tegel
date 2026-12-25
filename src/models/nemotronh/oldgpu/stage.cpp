@@ -200,11 +200,14 @@ bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     shape_ = {g_.ssm_heads, g_.ssm_groups};
-    const bool int8 = s.least_cc >= prefill::mmq::kLeastCc;
+    Dense::Room room;
+    room.rows = s.chunk;
+    room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp}));
+    room.codes = s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
     const core::OnDevice on(s.device);
     return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
            good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) &&
-           dense_.open(s.chunk, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp}), int8, err) && load(err) && buffers(err) &&
+           dense_.open(room, err) && load(err) && buffers(err) &&
            open_experts(err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 

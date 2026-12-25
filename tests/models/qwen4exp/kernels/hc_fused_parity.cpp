@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -68,6 +69,7 @@ int main(int argc, char** argv) {
     }
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
     const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
+    if (basalt::test::card_below(9, 0, "the fused hyper-connection read")) return 77;
     if (!K::hc_fused_supported()) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
@@ -731,6 +733,13 @@ int main(int argc, char** argv) {
                     }
                     {
                         K::PdlScope ps(true);
+                        // Without the residual update, replay a short prefix before the
+                        // full read to force queue and Q8 counter reuse across widths.
+                        if (!cfg.apply && !cfg.router && W > 1) {
+                            for (int rep = 0; rep < 16; ++rep)
+                                K::hc_fused_read(make_args(1 + rep % (W - 1), 0), s);
+                            cudaMemsetAsync(gxq, 0xee, (size_t) W * (wn_embd / 32) * 36, s);
+                        }
                         K::hc_fused_read(make_args(W, 0), s);
                     }
                     if (cudaStreamSynchronize(s) != cudaSuccess) {

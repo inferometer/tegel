@@ -194,6 +194,11 @@ struct PrefillRequest : PrefillCallbacks {
     /// logits of the token after each, computed as the read computes the row. False ends the read with an error.
     std::function<bool(int, std::vector<float>&&)> row_logits;
     int logits_from = 0;
+    /// Only for a session with checkpoints_in_read(): where inside these tokens a checkpoint is wanted, ascending. The session
+    /// takes it at the end of the chunk that reaches the position, so that no chunk is cut for it, and calls `kept` with
+    /// that end once running_state() gives its state for a save. False ends the read with an error.
+    std::vector<int64_t> keep;
+    std::function<bool(int64_t)> kept;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -352,10 +357,15 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// Whether a prompt read can keep checkpoints on its way (PrefillRequest::keep).
+    virtual bool checkpoints_in_read() const { return false; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
+    /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
+    virtual int first_window_rows() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
@@ -407,6 +417,9 @@ public:
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Bytes of weights the session reads from their file as it runs. The page cache that holds them counts as free RAM, and
+    /// taking it would send the reads back to the drive.
+    virtual uint64_t weights_in_file() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.

@@ -210,23 +210,33 @@ Flow Runtime::dispatch() {
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
         if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
-        // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
-        // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
-        // waits
+        // idle: once no line has come for a second (a client's next turn usually comes sooner), the idle conversations
+        // whose time is up leave VRAM, one at a time while no line waits; after a longer pause, what a crash would lose
+        // goes to disk (QuietSave)
         bool got = try_next_line(line), parking = true;
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
-        while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
+        const auto now = [] { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); };
+        quiet_save.quiet(now());
+        const auto save_due = [&] { return disk.enabled() ? quiet_save.due(now()) : -1.0; };
+        while (!asleep && !got && (parking || park_wait_ms > 0 || save_due() >= 0.0)) {
+            int wait_ms = park_wait_ms > 0 ? park_wait_ms : parking ? 1000 : kExpireCheckMs;
+            if (const double due = save_due(); due >= 0.0) wait_ms = std::min(wait_ms, std::max(50, park_wait_ms_for(due)));
+            const int r = next_idle_line(wait_ms);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
-            got = r == 1;
-            while (!got && !(got = try_next_line(line)) && disk.enabled()) {
+            got = r == 1 || try_next_line(line);
+            while (!got && save_due() == 0.0) {
                 const BusyScope busy_scope("spill to disk");
-                if (spill_to_disk(false, 1) == 0) break;
+                const Spilled s = spill_to_disk(false, 1, true);
+                if (s.stopped) quiet_save.stopped(now());
+                else if (s.written == 0 && s.refused) quiet_save.refused(now());
+                else if (s.written == 0) quiet_save.saved();
+                got = try_next_line(line);
             }
             if (got) break;
+            if (expire_idle_conversations()) stats_tick(true);
             if (parking || park_wait_ms > 0) {
                 park_wait_ms = 0;
                 finish_park_prefault(true);
@@ -240,9 +250,7 @@ Flow Runtime::dispatch() {
             // here - where a conversation that went quiet at the end of a turn, with no further command to wake the
             // check, kept its KV until something else arrived.  A candidate that is ripe and still not taken (both
             // tiers refused it) gives no reason to stay awake: due is 0, and the wait ends.
-            if (!parking) {
-                if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
-            }
+            if (!parking) park_wait_ms = park_wait_ms_for(next_park_due());
         }
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
         while (!asleep && !got && o.conversation_idle_seconds > 0) {
@@ -254,6 +262,7 @@ Flow Runtime::dispatch() {
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
+    if (is_request_line(line)) quiet_save.request();
     finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
@@ -305,7 +314,7 @@ Flow Runtime::dispatch() {
                 const BusyScope busy_scope("spill to disk");
                 rt.ckd_finish();
                 rt.disk.flush();
-                for (size_t i = 0; rt.disk.enabled() && i <= rt.bs.size() && rt.spill_to_disk(false, 1) > 0; ++i)
+                for (size_t i = 0; rt.disk.enabled() && i <= rt.bs.size() && rt.spill_to_disk(false, 1).written > 0; ++i)
                     rt.disk.flush();
             }
             void model(bool down, std::string& err, std::string& reply) {

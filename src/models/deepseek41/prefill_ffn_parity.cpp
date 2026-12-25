@@ -18,6 +18,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "../../../tests/common/card_below.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -590,6 +591,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(8, 0, "the decode kernels this test compares with")) return 77;
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) return 77;
     dstest::Verdict v;

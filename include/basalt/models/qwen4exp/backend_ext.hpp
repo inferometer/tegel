@@ -3,7 +3,7 @@
 // Qwen4-Exp (Qwen3.8-Flash-Next / Qwen4-35B-A3B) has its own engine and its own Blackwell-oriented CUDA
 // kernels (QSA sparse attention + indexer, hyper-connections, Qwen4's GDN convention, PLE, BF16/GGUF dense
 // projections).  The generic T0 stage table (include/basalt/backend/ops.hpp) cannot express those stages, and
-// the old-GPU builds of the upstream kernels are refusing stubs (see src/oldgpu/stubs/qwen4exp_*).  This
+// the old-GPU builds of the upstream kernels are refusing stubs (src/models/qwen4exp/oldgpu).  This
 // header is the model-owned extension contract an old-GPU backend implements so a Qwen4 engine can run on
 // Pascal through Ampere without calling any upstream Blackwell kernel.
 //

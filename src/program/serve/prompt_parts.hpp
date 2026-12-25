@@ -75,8 +75,26 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
     if (turn_token >= 0)
         for (int64_t i = end - 1; i > resume; --i)
             if (ids[(size_t) i] == turn_token) { at = i; break; }
+    if (at < 0 && turn_token >= 0 && reply_role >= 0 && resume >= 0 && resume + 1 < end && ids[(size_t) resume] == turn_token &&
+        ids[(size_t) resume + 1] == reply_role)
+        return at;   // the same turn again: the read starts at its checkpoint
     const bool opens_reply = at >= 0 && reply_role >= 0 && at + 1 < (int64_t) ids.size() && ids[(size_t) at + 1] == reply_role;
     if (at_last_token && !opens_reply && end - 1 > resume) at = end - 1;
+    return at;
+}
+
+/// Where a read of (from, to) wants checkpoints on its way to the one at `to`, ascending: no more than `every` tokens apart,
+/// closer together towards the end, where a chat is edited most.
+inline std::vector<int64_t> read_checkpoints(int64_t from, int64_t to, int64_t every) {
+    constexpr int64_t kLeast = 1024;   // reading less again is not worth a checkpoint
+    std::vector<int64_t> at;
+    if (every <= 0) return at;
+    for (int64_t next = to;;) {
+        next -= std::min(std::max(every, kLeast), std::max(kLeast, to - next));
+        if (next - from < kLeast) break;
+        at.push_back(next);
+    }
+    std::reverse(at.begin(), at.end());
     return at;
 }
 
@@ -200,6 +218,31 @@ struct SlotStart {
     const Checkpoint* at = nullptr;
     const std::vector<Checkpoint>* chain = nullptr;
 };
+
+/// (opt-in) a short turn of `--tail-role-token`'s role right before `turn_at` stays out of the checkpoint.
+/// Two-token opener templates (`reply_role_token >= 0`) match `<turn_token><tail_role_token>`; single-token opener
+/// templates (`reply_role_token < 0`) match `<tail_role_token>` within 64 tokens before `turn_at`.
+inline int64_t tail_role_boundary(const std::vector<int64_t>& ids, int64_t turn_at, int64_t resume,
+                                  int64_t turn_token, int64_t reply_role_token, int64_t tail_role_token) {
+    if (turn_at <= 0 || tail_role_token < 0) return turn_at;
+    const int64_t lim = std::min<int64_t>(turn_at, (int64_t) ids.size());
+    const int64_t floor = std::max<int64_t>(0, resume);
+    if (turn_token >= 0 && reply_role_token >= 0) {
+        for (int64_t i = lim - 1; i > floor; --i) {
+            if (ids[(size_t) i] == turn_token) {
+                if (i + 1 < lim && ids[(size_t) i + 1] == tail_role_token) return i;
+                break;
+            }
+        }
+        return turn_at;
+    }
+    const int64_t min_single = std::max<int64_t>(floor + 1, lim - 64);
+    for (int64_t i = lim - 1; i >= min_single; --i) {
+        if (turn_token >= 0 && ids[(size_t) i] == turn_token) break;
+        if (ids[(size_t) i] == tail_role_token) return i;
+    }
+    return turn_at;
+}
 
 /// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
 /// vector `cvec`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never

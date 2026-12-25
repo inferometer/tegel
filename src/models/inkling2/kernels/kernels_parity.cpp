@@ -14,6 +14,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -392,7 +393,7 @@ void test_attention() {
         const uint64_t hash = print_hash("output", bytes_of(got));
         // Frozen outputs from the FP16/FP8 kernels on the fixed attention fixture.
         static constexpr uint64_t kBaseHashes[] = {0x72538aec1379b868ull, 0x59167d639fa4a77bull, 0x3460547e2a0576d1ull};
-        if (mode < 3) {
+        if (mode < 3 && !basalt::test::card_below(12, 0, "the frozen hash's part of this test")) {
             const bool baseline = hash == kBaseHashes[mode];
             std::printf("  previous FP16/FP8 baseline %s\n", baseline ? "matches" : "FAIL");
             failures += !baseline;

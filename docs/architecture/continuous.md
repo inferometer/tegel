@@ -42,8 +42,16 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   cannot back waits for a running slot's end when the pool's free room plus that slot's backing would cover it
   (`kv_fits_after`); only a request that no single running slot's end can make room for preempts the newest running slots.
   Preempted slots resume oldest first once the pool backs them (`restore_cells`, the state written back and
-  `running_restored`), and no admission runs while one waits. A swapped slot's tokens are the ones it gives unpreempted:
-  the cells and the state come back as they were, and nothing is read again.
+  `running_restored`), and an admission takes no free room while one waits (it may still preempt running slots through
+  `preempt_for`). A resuming slot parks only the idle conversations it needs for the room: if the pool already backs
+  it, none moves; otherwise eligible idle conversations leave VRAM one at a time until the back fits. A younger swapped
+  slot still tries to resume when an older one cannot fit. A swapped slot that cannot resume when none other can run
+  ends its request with `room` (its conversation goes to the RAM tier, like a running slot's cached conversation),
+  after a bounded 2 s grace so a pending `PFREE`/release of a partial or idle holder can free room first; if there are
+  several swapped slots they are still retried during the grace and only then end newest first. When the last active
+  slot leaves, the grace timer resets so the next batch starts fresh. While no slot can run beside a disk write a
+  bounded `WAIT <slot> <positions>` heartbeat keeps the server's silence watchdog informed. A swapped slot's tokens are the ones it gives unpreempted: the cells and the state come back as
+  they were, and nothing is read again.
 - **Counts.** After each round the engine says `INFO running=N preempted=N preemptions=N preempted_slots=...`; the server
   shows running, queued and preempted in `/v1/status` and marks a preempted slot in `/slots`.
 
@@ -63,6 +71,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
   request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
+  again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
 
