@@ -3,7 +3,8 @@
 #pragma once
 
 #include "oldgpu/row_dot.cuh"
+#include "oldgpu/row_spans_k.cuh"
 
 /// X(name) for each, a QuantFormat.
 #define OLDGPU_ROW_FORMATS(X) \
-    X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(Q2_0)
+    X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(Q2_0) X(Q4_0)
