@@ -90,10 +90,39 @@ struct Q6_KDec {
     }
 };
 
+/// The two-bit codes of group i as the low bits of 32 bytes: 32 bytes hold four groups.
+inline __m256i two_bits(const uint8_t* q, int i) {
+    return _mm256_srli_epi16(spread_bytes(q + static_cast<size_t>(i >> 2) * 32), 2 * (i & 3));
+}
+
+struct Q3_KDec {
+    static constexpr int kElems = 256, kBytes = 110;
+    struct Block {
+        alignas(32) float scale[16];
+        __m256i high;   // bit i of a byte is the third bit of an element of group i
+        Block(const NoTables&, const uint8_t* blk) : high(spread_bytes(blk)) {
+            // Six bits each less 32: the low nibbles of eight bytes, their high ones, then four bytes with the upper pairs.
+            const __m128i low = load8(blk + 96);
+            const __m128i nibbles = _mm_and_si128(_mm_unpacklo_epi64(low, _mm_srli_epi16(low, 4)), _mm_set1_epi8(0x0F));
+            const __m128i pairs = _mm_srlv_epi32(_mm_set1_epi32(static_cast<int>(u32(blk + 104))), _mm_setr_epi32(0, 2, 4, 6));
+            const __m128i top = _mm_slli_epi16(_mm_and_si128(pairs, _mm_set1_epi8(3)), 4);
+            scale_bytes(half_to_f32(u16(blk + 108)), _mm_sub_epi8(_mm_or_si128(nibbles, top), _mm_set1_epi8(32)), scale);
+        }
+    };
+    static inline void group(const NoTables&, const Block& k, const uint8_t* blk, int i, Group& g) {
+        const __m256i bit = _mm256_set1_epi8(static_cast<char>(1 << i));
+        const __m256i set = _mm256_cmpeq_epi8(_mm256_and_si256(k.high, bit), bit);
+        const __m256i low = _mm256_and_si256(two_bits(blk + 32, i), _mm256_set1_epi8(3));
+        byte_floats(_mm256_or_si256(low, _mm256_and_si256(set, _mm256_set1_epi8(4))), code_offset(4), g);
+        scale_halves(_mm256_broadcast_ss(&k.scale[2 * i]), _mm256_broadcast_ss(&k.scale[2 * i + 1]), g);
+    }
+};
+
 }  // namespace
 
 bool cpu_expert_rows_kq(QuantFormat fmt, const RowJob& job) {
     switch (fmt) {
+        case QuantFormat::Q3_K: return rows_impl<Q3_KDec>(NoTables{}, job);
         case QuantFormat::Q4_K: return rows_impl<Q4_KDec>(NoTables{}, job);
         case QuantFormat::Q5_K: return rows_impl<Q5_KDec>(NoTables{}, job);
         case QuantFormat::Q6_K: return rows_impl<Q6_KDec>(NoTables{}, job);

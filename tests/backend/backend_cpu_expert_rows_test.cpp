@@ -26,6 +26,7 @@ constexpr Type kTypes[] = {
     {QuantFormat::Q6_K, basalt::dequantize_q6_K}, {QuantFormat::Q4_0, basalt::dequantize_q4_0},
     {QuantFormat::Q8_0, basalt::dequantize_q8_0}, {QuantFormat::Q5_0, basalt::dequantize_q5_0},
     {QuantFormat::Q5_1, basalt::dequantize_q5_1}, {QuantFormat::Q4_1, nullptr},
+    {QuantFormat::Q3_K, basalt::dequantize_q3_K},
 };
 
 int failures = 0;
