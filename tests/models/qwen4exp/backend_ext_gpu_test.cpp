@@ -161,7 +161,7 @@ void test_linear() {
     const int cols = 2048;
     std::vector<std::array<int, 3>> cases;   // format, rows, outputs
     for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + 3 single rows
-    cases.push_back({static_cast<int>(QuantFormat::BF16), 71, 96});                     // whole tiles of 32 by 32, and 7 rows more
+    cases.push_back({static_cast<int>(QuantFormat::BF16), 519, 96});                    // whole tiles of 32 by 32, and 7 rows more
     for (const auto& [format, rows, outs] : cases) {
         const QuantFormat f = static_cast<QuantFormat>(format);
         const auto w = mat(f, outs, cols);
