@@ -101,8 +101,8 @@ bool ExpertCard::time_link(double& speed, std::string& err) {
 }
 
 bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string& err) {
-    if (size.bytes + size.zeros > s_.blob_bytes || experts.size() > static_cast<size_t>(fit(size))) return err = "more experts than a part of the upload buffer holds", false;
     if (ahead_ >= parts()) return err = "the experts' upload buffer is full", false;
+    if (size.bytes + size.zeros > s_.blob_bytes || experts.size() > static_cast<size_t>(fit(size))) return err = "more experts than a part of the upload buffer holds", false;
     Part& p = ring_[(next_ + static_cast<unsigned>(ahead_)) % ring_.size()];
     p.experts.clear();
     p.size = size;
