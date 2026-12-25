@@ -97,7 +97,8 @@ void test_lists(Card& card) {
                 check(same, what + ": the values with their indices");
                 double sum = 0.0;
                 for (int i = cols; temperature > 0.0f && i-- > 0;) sum += std::exp((static_cast<double>(x[i]) - head->value) / temperature);
-                check(std::fabs(std::bit_cast<double>(head[1]) - sum) <= 1e-11 * sum, what + ": the sum of the weights");
+                if (std::isfinite(head->value))   // there is none to refer to in a row with fewer groups than n
+                    check(std::fabs(std::bit_cast<double>(head[1]) - sum) <= 1e-11 * sum, what + ": the sum of the weights");
             }
         }
 }
