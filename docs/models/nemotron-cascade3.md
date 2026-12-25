@@ -43,9 +43,25 @@ tokenizer is pixtral/tekken (single digit, no contractions, `ignore_merges`).
 ## Running it
 
 The runtime is in the builds with `TEGEL_PROFILE=modern` (RTX 20 and 30) and `legacy` (GTX 10). It has one slot, `--kv fp16`, and
-takes text only. The model has run on one RTX 2070 SUPER. Written but not yet run with the model:
+takes text only. The model has run on one RTX 2070 SUPER, and on one and two RTX 3060 12 GB.
 
-- **Two cards**, `--gpu 0,1 --gpu-mode split`: the second card holds the later layers, and a prompt's chunks run on both at once.
+- **Two cards**, `--gpu 0,1 --gpu-mode split`: the second card holds the later layers, and a prompt's chunks run on both at once. On two
+  RTX 3060 all routed experts fit in VRAM, with 28 and 24 layers. The logits after 64 and after 2,048 tokens are bit for bit those of
+  either card alone.
+
+Measured on that machine through the server, two prompts each, with the same text on one card and on two (commit 6ee00e193, each
+card limited to 120 W of its 170 W, PCIe 3.0 x16, the program pinned to 20 cores of two Xeon E5-2673 v4; Q4_0 experts, prompts read
+cold, 256 tokens written):
+
+| Prompt, context | Cards | Experts in VRAM | Prompt | Writing |
+|---|---|---|---|---|
+| 1,919 tokens, 4,096 | 1 | 1,475 of 2,944 | 1.09 and 0.84 s | 50.1 and 54.8 tok/s |
+| | 2 | all | 0.80 and 0.80 s | 90.8 and 90.8 tok/s |
+| 16,080 tokens, 32,768 | 1 | 1,445 of 2,944 | 7.13 and 7.12 s | 48.7 and 51.1 tok/s |
+| | 2 | all | 6.30 and 5.90 s | 84.2 and 85.3 tok/s |
+
+Written but not yet run with the model:
+
 - **GTX 10:** only the kernels were tested, on a GTX 1080.
 - **Checkpoints** of the running state (49.9 MB whatever the context) for prompt reuse.
 
