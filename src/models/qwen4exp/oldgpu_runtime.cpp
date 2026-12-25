@@ -3309,6 +3309,7 @@ bool OldGpuQwen4Runtime::send_ahead(int64_t li, const float* logits, int rows, i
 
 /// Moves the hot ones of the experts just launched from where they landed into the tier, behind every launch that reads there.
 bool OldGpuQwen4Runtime::keep_flights(int64_t li, const std::vector<ExpertFlights::Flight>& used) {
+    if (used.empty()) return true;   // the draft layer has no entry in expert_layers_
     const size_t bytes = expert_layers_[static_cast<size_t>(li)].blob_bytes + expert_tail(li);
     for (const ExpertFlights::Flight& f : used) {
         const int32_t slot = heat_.take(li, f.expert);
