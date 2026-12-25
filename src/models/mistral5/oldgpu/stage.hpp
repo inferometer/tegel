@@ -3,10 +3,12 @@
 // residual streams.
 #pragma once
 
+#include "models/mistral5/oldgpu/head_part.hpp"
+#include "models/mistral5/oldgpu/kernels.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
-#include "models/mistral5/oldgpu/kernels.hpp"
 
+#include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 
 #include <cuda_runtime.h>
@@ -30,6 +32,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
     ~Stage();
@@ -49,8 +52,8 @@ public:
     bool drain(std::string& err);
     /// The blocks over `rows` rows from position pos0, moving the state past them.
     bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
-    /// The logits of row `row` of the last forward (the last stage).
-    bool logits(int row, float* host, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
+    bool logits(int row, HeadPart* rest, float* host, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
@@ -92,9 +95,11 @@ private:
     bool take(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
     bool take_host(T*& p, size_t count, std::string& err);
-    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
+    /// The first `load` of the tensor's `bytes`.
+    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
+    /// `rows`: only the first ones of n_out.
+    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows = 0);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     /// The stage's setup in the experts' terms.
     RoutedExperts::Setup experts_setup() const;
@@ -111,9 +116,9 @@ private:
     Setup s_;
     Geometry g_;
     bool counting_ = false;              ///< take() counts and gives nothing (need)
-    uint64_t counted_ = 0;
+    backend::WeightMemory::Count counted_;
     cudaStream_t stream_ = nullptr;
-    cudaEvent_t routed_ev_ = nullptr;
+    cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
@@ -145,7 +150,7 @@ private:
     // host memory the card reads or writes
     float* emb_h_ = nullptr;
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
-    float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
+    float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
 };
 

@@ -1,7 +1,6 @@
 // src/models/mistral5/oldgpu/stage.cpp - see stage.hpp.
 #include "models/mistral5/oldgpu/stage.hpp"
 
-#include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
@@ -31,7 +30,8 @@ Stage::~Stage() {
     cudaStreamSynchronize(stream_);
     for (void* p : owned_) backend::WeightMemory::instance().free(p);
     for (void* p : owned_host_) cudaFreeHost(p);
-    if (routed_ev_) cudaEventDestroy(routed_ev_);
+    for (cudaEvent_t e : {routed_ev_, normed_ev_})
+        if (e != nullptr) cudaEventDestroy(e);
     cudaStreamDestroy(stream_);
 }
 
@@ -39,7 +39,7 @@ Stage::~Stage() {
 
 template <class T>
 bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
-    if (counting_) return counted_ += count * sizeof(T) + backend::WeightMemory::kAlign, true;
+    if (counting_) return counted_.add(count * sizeof(T)), true;
     void* v = nullptr;
     if (!good(backend::WeightMemory::instance().alloc(&v, count * sizeof(T)), what, err)) return false;
     owned_.push_back(v);
@@ -57,7 +57,7 @@ bool Stage::take_host(T*& p, size_t count, std::string& err) {
     return true;
 }
 
-const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, std::string& err) {
+const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, std::string& err) {
     const TensorRef* t = s_.pack->find(name);
     if (t == nullptr || t->type != type || t->bytes != bytes) {
         err = t == nullptr ? "the pack lacks " + name
@@ -66,22 +66,23 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
         return nullptr;
     }
     uint8_t* d = nullptr;
-    if (counting_) return (void) take(d, bytes, name.c_str(), err), s_.file + t->offset;
-    if (!take(d, bytes, name.c_str(), err) ||
-        !good(cudaMemcpy(d, s_.file + t->offset, bytes, cudaMemcpyHostToDevice), name.c_str(), err))
+    if (counting_) return (void) take(d, load, name.c_str(), err), s_.file + t->offset;
+    if (!take(d, load, name.c_str(), err) ||
+        !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err))
         return nullptr;
     return d;
 }
 
 bool Stage::f32(const std::string& name, int64_t n, const float*& out, std::string& err) {
-    out = reinterpret_cast<const float*>(tensor(name, kF32, static_cast<uint64_t>(n) * 4, err));
+    out = reinterpret_cast<const float*>(tensor(name, kF32, static_cast<uint64_t>(n) * 4, static_cast<uint64_t>(n) * 4, err));
     return out != nullptr;
 }
-bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err) {
+bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows) {
+    if (rows == 0) rows = n_out;
     const TensorRef* t = s_.pack->find(name);
     out.type = t != nullptr && matrix_bytes(t->type, n_out, n_in) > 0 ? t->type : kMxfp8;
-    out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
-    out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), err);
+    out.n_out = static_cast<int>(rows), out.n_in = static_cast<int>(n_in);
+    out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), matrix_bytes(out.type, rows, n_in), err);
     if (out.w == nullptr) return false;
     q8_ = q8_ || out.type == kQ8;
     if (counting_ || find_top(s_.file + t->offset, out)) return true;
@@ -147,7 +148,7 @@ bool Stage::load(std::string& err) {
         blocks_.push_back(w);
     }
     if (s_.last != static_cast<int>(g_.blocks.size())) return true;
-    return matrix("output", g_.n_vocab, E, head_, err) && f32("output_norm", E, output_norm_, err) && f32("readout", kStreams, readout_, err);
+    return matrix("output", g_.n_vocab, E, head_, err, s_.head_rows) && f32("output_norm", E, output_norm_, err) && f32("readout", kStreams, readout_, err);
 }
 
 bool Stage::buffers(std::string& err) {
@@ -158,7 +159,7 @@ bool Stage::buffers(std::string& err) {
     const size_t widest = std::max<size_t>({static_cast<size_t>(g_.n_ff), cc + static_cast<size_t>(d.out_cols()), q + 2 * static_cast<size_t>(g_.head_dim)});
     const char* what = "the chunk's buffers";
     const int widest_in = std::max(g_.n_embd, g_.n_ff);
-    counted_ += counting_ ? Dense::bytes(s_.chunk, widest_in, q8_) : 0;
+    if (counting_) counted_.add(Dense::bytes(s_.chunk, widest_in, q8_));
     const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * d.heads * kGdpV * kGdpK, "the recurrent state", err) &&
                        take(conv_state_, static_cast<size_t>(n_gdp_) * (d.conv - 1) * cc, "the recurrent state", err) &&
                        take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
@@ -185,7 +186,7 @@ bool Stage::buffers(std::string& err) {
             return false;
         top_scratch_ = a, attend_scratch_ = b;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err))) return false;
+    if (head_.w && (!take(logits_, static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, E, err))) return false;
     if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
     if (!take_host(pos_h_, R, err) || !take_host(ids_h_, R * k, err) || !take_host(lat_h_, R * L, err) || !take_host(pairs_h_, R * k * L, err) ||
         !take_host(off_h_, R * k, err))
@@ -216,7 +217,7 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_ + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
     return true;
 }
 
@@ -225,7 +226,8 @@ bool Stage::open(const Setup& s, std::string& err) {
     g_ = s.pack->geo;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
-        !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err))
+        !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) ||
+        !good(cudaEventCreateWithFlags(&normed_ev_, cudaEventDisableTiming), "an event", err))
         return false;
     if (!load(err) || !buffers(err)) return false;
     for (Block& b : blocks_)
@@ -417,15 +419,18 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     return false;
 }
 
-bool Stage::logits(int row, float* host, std::string& err) try {
+bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
     const size_t at = static_cast<size_t>(row) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
     stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
+    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, normed_ev_, logits_h_, err)))
+        return false;
     if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err) ||
-        !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(g_.n_vocab) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
-        !good(cudaStreamSynchronize(stream_), "the logits", err))
+        !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(head_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+        !good(cudaStreamSynchronize(stream_), "the logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
     return true;

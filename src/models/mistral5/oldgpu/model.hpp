@@ -79,6 +79,7 @@ private:
     int chunk_ = kChunk;
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
+    std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last block; it reads and writes the last stage's host memory
     std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
     int last_rows_ = 0;
