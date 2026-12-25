@@ -4,15 +4,14 @@
 // decoded once for the V, activations read once for the Share.
 #pragma once
 
-#include "models/qwen4exp/backend_ext_row.cuh"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/dense_rows.hpp"
+#include "oldgpu/row_dot.cuh"
 
 #include <type_traits>
 
 namespace basalt::oldgpu::rows {
 
-namespace row = models::qwen4exp::backend_ext::cuda::row;
 using backend::QuantFormat;
 
 constexpr int kThreads = 128;

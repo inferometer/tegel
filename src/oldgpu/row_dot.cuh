@@ -1,4 +1,4 @@
-// src/models/qwen4exp/backend_ext_row.cuh - the dot product of one weight row with one or a few activation rows.
+// src/oldgpu/row_dot.cuh - the dot product of one weight row with one or a few activation rows.
 //
 // The 32 lanes of backend/common/expert_math.hpp are held four to a thread: eight threads own a row, a warp four rows.
 // A thread reads its four neighbours in one access and issues the reads of kSpan elements before it waits for the
@@ -6,18 +6,18 @@
 #pragma once
 
 #include "backend/common/lowbit_decode.hpp"
-#include "models/qwen4exp/backend_ext_math.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace basalt::models::qwen4exp::backend_ext::cuda::row {
+namespace basalt::oldgpu::row {
 
 using backend::QuantFormat;
 
 constexpr int kRowThreads = 8;   ///< threads of a row
 constexpr int kSpan = 256;       ///< elements read ahead
+constexpr int kLongSpan = 1024;  ///< the same with one lane to a thread, which has the registers for it
 
 #define ROW_FN __device__ __forceinline__
 
@@ -27,8 +27,16 @@ ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
 ROW_FN float byte_s(uint32_t w, int i) { return static_cast<float>(static_cast<int8_t>(w >> (8 * i))); }
+/// v as the CPU holds it: `Round`, the nearest BF16 value, ties to even.
 template <bool Round>
-ROW_FN float stored(float v) { return Round ? math::round_bf16(v) : v; }
+ROW_FN float stored(float v) {
+    if constexpr (Round) {
+        const uint32_t u = __float_as_uint(v);
+        return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+    } else {
+        return v;
+    }
+}
 
 /// Before sm_70 a read takes the memory unit once per row of the warp, whatever its size, so there the formats that need
 /// many small reads take whole aligned words, a different one on each thread, and pass them on by shuffles.
@@ -37,10 +45,21 @@ constexpr bool kWholeWords = true;
 #else
 constexpr bool kWholeWords = false;
 #endif
+/// There the read-only load is also the faster one for packed weights and what many rows share.  Only for memory that the
+/// launch does not write.
+template <typename T>
+ROW_FN T cached(const T* p) {
+    if constexpr (kWholeWords) return __ldg(p);
+    else return *p;
+}
+ROW_FN uint32_t u32_cached(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
 /// v of thread `from` of the caller's row.
 ROW_FN uint32_t of_thread(uint32_t v, int from) { return __shfl_sync(0xFFFFFFFFu, v, (threadIdx.x & 24) + from); }
 
-/// Thread t's view of G groups of 32 elements: `read` issues the reads, `at(g, v)` gives elements 32 g + 4 t + {0..3}.
+template <QuantFormat F> constexpr int kBlockElems = backend::lowbit::block_elems(F);
+
+/// Thread t's view of G groups of 32 elements, kBytes long: `read` issues the reads, `at(g, v)` gives elements
+/// 32 g + 4 t + {0..3}. More formats are specialised in files of their own, which a kernel includes beside this one.
 template <QuantFormat F, int G, bool Round = false>
 struct Span;
 
@@ -88,8 +107,8 @@ struct Span<QuantFormat::Q8_0, G, Round> {
 #pragma unroll
             for (int g = 0; g < G; g += 2) {
                 const uint8_t* b = p + 34 * g - (late ? 2 : 0);
-                const uint32_t one = u32(b + 4 * t + (late ? 4 : 0)), two = u32(b + 36 + 4 * t);
-                const uint32_t edge = u32(b + (!late ? 32 : t == 0 ? 0 : 68));
+                const uint32_t one = u32_cached(b + 4 * t + (late ? 4 : 0)), two = u32_cached(b + 36 + 4 * t);
+                const uint32_t edge = u32_cached(b + (!late ? 32 : t == 0 ? 0 : 68));
                 const uint32_t split = late ? two : one, whole = late ? one : two, after = of_thread(split, (t + 1) & 7);
                 const uint32_t joined = __funnelshift_rc(split, t == 7 ? edge : after, 16), low = of_thread(split, 0) & 0xffffu;
                 const uint32_t high = of_thread(edge, 0) >> 16;
@@ -152,8 +171,8 @@ struct Span<QuantFormat::Q6_K, 8, Round> {
             const uint32_t shift = 8 * static_cast<uint32_t>(p - b);
             uint32_t w[7], tail[5];   // the 32-byte planes, then the scales' five words
 #pragma unroll
-            for (int i = 0; i < 6; ++i) w[i] = u32(b + 32 * i + 4 * t);
-            w[6] = u32(b + 192 + 4 * min(t, 4));
+            for (int i = 0; i < 6; ++i) w[i] = u32_cached(b + 32 * i + 4 * t);
+            w[6] = u32_cached(b + 192 + 4 * min(t, 4));
 #pragma unroll
             for (int i = 0; i < 6; ++i) {
                 const uint32_t after = of_thread(t == 0 ? w[i + 1] : w[i], (t + 1) & 7);
@@ -364,11 +383,15 @@ struct Span<QuantFormat::IQ3_S, 8> : SpanGrid {
 
 template <typename S, int G, int V>
 ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, float (&a)[V][4]) {
+    constexpr bool kCache = V == 1 && S::kBytes <= 34 * G;   // more tokens or wider weights gain nothing from it
     float4 xk[V][G];
 #pragma unroll
     for (int k = 0; k < V; ++k)
 #pragma unroll
-        for (int g = 0; g < G; ++g) xk[k][g] = reinterpret_cast<const float4*>(x[k] + at)[8 * g + t];
+        for (int g = 0; g < G; ++g) {
+            const float4* from = reinterpret_cast<const float4*>(x[k] + at) + 8 * g + t;
+            xk[k][g] = kCache ? cached(from) : *from;
+        }
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         float v[4];
@@ -411,8 +434,8 @@ ROW_FN void dot(const uint8_t* w, const float* const (&x)[V], int cols, float (&
             accumulate<S, 8>(s, x, at, t, a);
         }
     }
-    if constexpr (math::block_elems(F) < kSpan) {
-        constexpr int G = math::block_elems(F) <= 32 ? 1 : static_cast<int>(math::block_elems(F) / 32);
+    if constexpr (kBlockElems<F> < kSpan) {
+        constexpr int G = kBlockElems<F> <= 32 ? 1 : kBlockElems<F> / 32;
         using T = Span<F, G, Round>;
         for (; at < cols; at += 32 * G, w += T::kBytes) {
             T s;
@@ -448,23 +471,26 @@ ROW_FN float element(const uint8_t* w, int i) {
 /// and few, long rows, where the lanes' chains and not the memory set the time.
 template <QuantFormat F, bool Round = false, int V>
 ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, float (&a)[V]) {
-    constexpr int G = kSpan / 32;
 #pragma unroll
     for (int k = 0; k < V; ++k) a[k] = 0.0f;
     int i = threadIdx.x & 31;
-    for (; i + kSpan <= cols + 31; i += kSpan) {
-        float v[G], y[V][G];
+    const auto spans = [&]<int G>() {   // of G groups, read before the first is summed
+        for (; i + 32 * G <= cols + 31; i += 32 * G) {
+            float v[G], y[V][G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            v[g] = stored<Round>(element<F>(w, i + 32 * g));
+            for (int g = 0; g < G; ++g) {
+                v[g] = stored<Round>(element<F>(w, i + 32 * g));
 #pragma unroll
-            for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+                for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+            }
+#pragma unroll
+            for (int g = 0; g < G; ++g)
+#pragma unroll
+                for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
         }
-#pragma unroll
-        for (int g = 0; g < G; ++g)
-#pragma unroll
-            for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
-    }
+    };
+    spans.template operator()<kLongSpan / 32>();
+    spans.template operator()<kSpan / 32>();
     for (; i < cols; i += 32) {
         const float v = stored<Round>(element<F>(w, i));
 #pragma unroll
@@ -476,4 +502,4 @@ ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, fl
         for (int off = 16; off > 0; off >>= 1) a[k] += __shfl_down_sync(0xFFFFFFFFu, a[k], off);
 }
 
-}  // namespace basalt::models::qwen4exp::backend_ext::cuda::row
+}  // namespace basalt::oldgpu::row

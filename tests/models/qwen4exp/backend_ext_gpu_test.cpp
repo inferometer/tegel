@@ -1064,6 +1064,7 @@ void test_row_products() {
         {QuantFormat::IQ2_XXS, 1280, 2560}, {QuantFormat::IQ2_XS, 1280, 2560}, {QuantFormat::IQ2_S, 1280, 2560},
         {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
         {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::Q8_0, 128, 8192},   {QuantFormat::Q8_0, 256, 8192},   {QuantFormat::Q8_0, 512, 2048},
         {QuantFormat::Q8_0, 600, 2080}};   // rows of an odd number of blocks, every other one off a word
     std::vector<std::unique_ptr<Mat>> ms;
     for (const auto& s : shapes) ms.push_back(mat(s.f, s.rows, s.cols));
@@ -1344,6 +1345,16 @@ void test_row_moe() {
         run(ops->hc_write(*device, {R0, bo, di, T, hc, N, bstream()}), "hc_write");
 
         products({product(*g, x, sg, T), product(*u, x, su, T), product(*gv, x, go, T)});
+        float* host = nullptr;   // the gates and the activations, written by the card
+        if (cudaMallocHost(&host, static_cast<size_t>(T * (N + 1)) * sizeof(float)) != cudaSuccess) std::abort();
+        ext::RowProduct copy;
+        copy.post = ext::RowPost::Copy, copy.rows = copy.x_stride = copy.out_stride = N, copy.x = x, copy.out = host + T, copy.tokens = T;
+        products({product(*gv, x, host, T), copy});
+        cudaStreamSynchronize(stream);
+        std::vector<float> want = fetch(go, static_cast<size_t>(T)), all = fetch(x, static_cast<size_t>(T * N));
+        want.insert(want.end(), all.begin(), all.end());
+        bits("row products to the host" + tokens_name(T), std::vector<float>(host, host + T * (N + 1)), want);
+        cudaFreeHost(host);
         ext::RowProduct act;
         act.post = ext::RowPost::SwiGlu, act.rows = act.x_stride = act.out_stride = act.aux_stride = F;
         act.x = sg, act.aux = su, act.out = sh, act.tokens = T;
