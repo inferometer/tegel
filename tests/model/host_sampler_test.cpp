@@ -1,12 +1,17 @@
 // tests/model/host_sampler_test.cpp - the host sampler against the distribution its parameters name.
 #include "model/host_sampler.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
+
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 using basalt::kernels::SamplerParams;
 using basalt::model::HostDraw;
+using basalt::model::host_sampler_refusal;
+using basalt::model::logprobs_host;
 using basalt::model::sample_host;
 
 static int failures = 0;
@@ -85,7 +90,17 @@ int main() {
 
     SamplerParams x;
     x.xtc_prob = 0.5f;
-    check(draw(l, x) == -1, "an unsupported option is refused");
+    check(draw(l, x) == -1 && host_sampler_refusal(x).starts_with("xtc_probability"), "an unsupported option is refused by name");
+    x.greedy = true;
+    check(draw(l, x) == 2 && host_sampler_refusal(x).empty(), "a greedy draw does not read it");
+
+    float lp[basalt::kernels::kLogprobStride];
+    logprobs_host(l.data(), 4, 0, 2, lp);
+    int32_t ids[2];
+    std::memcpy(&ids[0], lp + 2, sizeof ids[0]);
+    std::memcpy(&ids[1], lp + 4, sizeof ids[1]);
+    check(std::fabs(lp[0] - std::log(0.3f)) < 1e-5f && ids[0] == 2 && ids[1] == 0 && std::fabs(lp[3] - std::log(0.4f)) < 1e-5f,
+          "the pick's log probability and the likeliest tokens");
     std::printf("host_sampler_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

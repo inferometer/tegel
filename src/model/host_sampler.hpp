@@ -26,4 +26,7 @@ std::string host_sampler_refusal(const kernels::SamplerParams& p);
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err);
 
+/// The pick's log probability and the row's `top` likeliest tokens, kLogprobStride floats (basalt/kernels/logprobs.hpp).
+void logprobs_host(const float* logits, int n_vocab, int32_t pick, int top, float* out);
+
 }  // namespace basalt::model

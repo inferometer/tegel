@@ -1,10 +1,14 @@
 // src/model/host_sampler.cpp - see host_sampler.hpp.
 #include "model/host_sampler.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <map>
+#include <numeric>
 #include <utility>
 
 namespace basalt::model {
@@ -204,6 +208,26 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
     }
     token = pick;
     return true;
+}
+
+void logprobs_host(const float* logits, int n_vocab, int32_t pick, int top, float* out) {
+    const float peak = *std::max_element(logits, logits + n_vocab);
+    double sum = 0.0;
+    for (int v = 0; v < n_vocab; ++v) sum += std::exp(static_cast<double>(logits[v]) - peak);
+    const float norm = static_cast<float>(peak + std::log(sum));
+    out[0] = logits[pick] - norm;
+    out[1] = norm;
+    top = std::min(top, kernels::kLogprobMaxTop);
+    std::vector<int32_t> ids(static_cast<size_t>(n_vocab));
+    std::iota(ids.begin(), ids.end(), 0);
+    const int listed = std::min(top, n_vocab);
+    std::partial_sort(ids.begin(), ids.begin() + listed, ids.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] != logits[b] ? logits[a] > logits[b] : a < b; });
+    for (int j = 0; j < top; ++j) {
+        const int32_t id = j < listed ? ids[static_cast<size_t>(j)] : -1;
+        std::memcpy(out + 2 + 2 * j, &id, sizeof id);
+        out[3 + 2 * j] = id >= 0 ? logits[id] - norm : -INFINITY;
+    }
 }
 
 }  // namespace basalt::model

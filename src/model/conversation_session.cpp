@@ -122,7 +122,7 @@ public:
         for (int i = 0; i < n; ++i) {
             const std::vector<float>* l = row_logits(row0 + i);
             if (l == nullptr) return {Status::Error, c_.error()};
-            logprobs(*l, picks[i], top, out + i * kernels::kLogprobStride);
+            logprobs_host(l->data(), static_cast<int>(l->size()), picks[i], top, out + i * kernels::kLogprobStride);
         }
         return {};
     }
@@ -285,29 +285,6 @@ private:
     const std::vector<float>* row_logits(int row) {
         std::vector<float>& l = rows_[static_cast<size_t>(row)];
         return !l.empty() || c_.logits(row, l) ? &l : nullptr;
-    }
-
-    /// The pick's log probability and the row's likeliest tokens (basalt/kernels/logprobs.hpp).
-    static void logprobs(const std::vector<float>& logits, int32_t pick, int top, float* out) {
-        const float peak = *std::max_element(logits.begin(), logits.end());
-        double sum = 0.0;
-        for (const float l : logits) sum += std::exp(static_cast<double>(l) - peak);
-        const float norm = static_cast<float>(peak + std::log(sum));
-        out[0] = logits[static_cast<size_t>(pick)] - norm;
-        out[1] = norm;
-        top = std::min(top, kernels::kLogprobMaxTop);
-        std::vector<int32_t> ids(logits.size());
-        std::iota(ids.begin(), ids.end(), 0);
-        const int listed = std::min<int>(top, static_cast<int>(ids.size()));
-        std::partial_sort(ids.begin(), ids.begin() + listed, ids.end(), [&](int32_t a, int32_t b) {
-            const float la = logits[static_cast<size_t>(a)], lb = logits[static_cast<size_t>(b)];
-            return la != lb ? la > lb : a < b;
-        });
-        for (int j = 0; j < top; ++j) {
-            const int32_t id = j < listed ? ids[static_cast<size_t>(j)] : -1;
-            std::memcpy(out + 2 + 2 * j, &id, sizeof id);
-            out[3 + 2 * j] = id >= 0 ? logits[static_cast<size_t>(id)] - norm : -INFINITY;
-        }
     }
 
     Result seek(int64_t pos, int64_t n) {
