@@ -7,7 +7,7 @@ namespace basalt::oldgpu::row {
 
 /// The eight values of an index are a thread's lanes.
 struct GridLanes {
-    static constexpr int kStep = 4;
+    static constexpr int kStep = 4, kAhead = 1;
     ROW_FN static int first(int l) { return 8 * l; }
 };
 /// Entries of eight levels 8, 25 or 43 under a sign: level j in bits 4 (j % 4) + 2 (j / 4).

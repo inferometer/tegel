@@ -10,7 +10,7 @@
 
 namespace basalt::models::mistral5::kernel_test {
 
-inline bool test_moe_ring() {
+inline bool test_moe_ring(bool decode) {   // decode: the card has the shared decode kernels moe_plan_q8 is compared with
     constexpr int W = 768, K = 10, R = kBatchCap;
     struct Payload {
         MoeBell bell;
@@ -94,7 +94,7 @@ inline bool test_moe_ring() {
     ok &= std::equal(h->ids, h->ids + 4 * K, ids.data()) && std::equal(h->x, h->x + W, x.data());
     cudaFree(out), cudaFree(seq), cudaFree(tab), cudaFree(di), cudaFree(dx), cudaFreeHost(h);
     // moe_plan_q8: bit-identical to native_quantize_q8_1 + moe_plan across 1..32 rows (incl. duplicate & off-card ids).
-    {
+    if (decode) {
         constexpr int NE = 512, MR = 32, MP = MR * K;
         const auto lat = rnd(MR * W, -2, 2, 77);
         std::vector<unsigned long long> htab(NE, 0);

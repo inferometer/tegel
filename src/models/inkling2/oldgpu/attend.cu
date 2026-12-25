@@ -37,8 +37,6 @@ struct AttnArgs {
     const float* q;
     const half* kc;
     const half* vc;
-    Kvq8 kq;
-    Kvq8 vq;
     RelBias rel;
     const float* sinks;
     long long pos;
@@ -49,12 +47,6 @@ struct AttnArgs {
     const float* gate;   // out = o * sigmoid(gate)
     float* work;
 };
-
-template <bool Q8>
-__device__ __forceinline__ float cache_value(const half* c, const Kvq8& q8, size_t i) {
-    if constexpr (Q8) return (float) q8.codes[i] * __half2float(__ushort_as_half(q8.scales[i / 32]));
-    else return __half2float(c[i]);
-}
 
 // Ks holds the tile's keys in 4-value blocks, key-major ((d/4) * AT_KEYS + key) * 4 + d % 4, so a thread's four
 // consecutive dims of its own key are one 16-byte read and the warp's 32 keys are 32 neighbouring ones; Ps holds the
@@ -70,7 +62,7 @@ constexpr size_t attn_smem(int tq) {
 // the tokens' keys.  The keys go in tiles of AT_KEYS counted from position 0; a row's online softmax only takes
 // the keys the row attends, so a key the row does not see changes nothing (its weight is exactly 0 and the row's
 // max stays).
-template <int TQ, bool Q8>
+template <int TQ>
 __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
     constexpr int R = TQ * AT_PER;
     constexpr int RPT = (R * AT_KEYS + AT_THREADS - 1) / AT_THREADS;   // scores a thread per tile
@@ -115,7 +107,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
             const bool live = kp >= kb && kp < ke;
             const long long row = a.ring > 0 ? kp % a.ring : kp;
             const size_t base = (size_t(row) * a.kv_heads + g) * AT_DIM + tid;
-            Ks[(size_t(tid / 4) * AT_KEYS + j) * 4 + tid % 4] = live ? cache_value<Q8>(a.kc, a.kq, base) : 0.0f;
+            Ks[(size_t(tid / 4) * AT_KEYS + j) * 4 + tid % 4] = live ? __half2float(a.kc[base]) : 0.0f;
         }
         __syncthreads();
 
@@ -188,7 +180,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
             const bool live = kp >= kb && kp < ke;
             const long long row = a.ring > 0 ? kp % a.ring : kp;
             const size_t base = (size_t(row) * a.kv_heads + g) * AT_DIM + tid;
-            const float v = live ? cache_value<Q8>(a.vc, a.vq, base) : 0.0f;
+            const float v = live ? __half2float(a.vc[base]) : 0.0f;
             const float* pr = Ps + j * R;
             int r = 0;
             if constexpr (R % 4 == 0)
@@ -271,22 +263,13 @@ constexpr int DEC_SHARES = WARP / DEC_LANES;                              // a l
 static_assert(DEC_WARPS * WARP == AT_DIM, "attn_dec_kernel's merge takes a thread a value dimension");
 static_assert(AT_MAX_REL <= WARP, "a share has one bias weight at most");
 
-// Four values of a cache from value i: Q8_0 codes times their block's scale, or halves.
-template <bool Q8>
-__device__ __forceinline__ void load4(const half* c, const Kvq8& q8, size_t i, float* x) {
-    if constexpr (Q8) {
-        const int codes = *reinterpret_cast<const int*>(q8.codes + i);
-        const float d = __half2float(__ushort_as_half(q8.scales[i / 32]));
-#pragma unroll
-        for (int j = 0; j < 4; ++j) x[j] = (float) (signed char) (codes >> (8 * j)) * d;
-    } else {
-        const uint2 bits = *reinterpret_cast<const uint2*>(c + i);
-        const __half2 a = *reinterpret_cast<const __half2*>(&bits.x), b = *reinterpret_cast<const __half2*>(&bits.y);
-        x[0] = __low2float(a), x[1] = __high2float(a), x[2] = __low2float(b), x[3] = __high2float(b);
-    }
+// Four values of a cache from value i.
+__device__ __forceinline__ void load4(const half* c, size_t i, float* x) {
+    const uint2 bits = *reinterpret_cast<const uint2*>(c + i);
+    const __half2 a = *reinterpret_cast<const __half2*>(&bits.x), b = *reinterpret_cast<const __half2*>(&bits.y);
+    x[0] = __low2float(a), x[1] = __high2float(a), x[2] = __low2float(b), x[3] = __high2float(b);
 }
 
-template <bool Q8>
 __global__ void __launch_bounds__(DEC_WARPS * WARP, 5) attn_dec_kernel(AttnArgs a) {
     __shared__ float sm_m[DEC_WARPS][AT_PER], sm_l[DEC_WARPS][AT_PER];
     __shared__ float sm_o[DEC_WARPS][AT_PER][AT_DIM];
@@ -340,7 +323,7 @@ __global__ void __launch_bounds__(DEC_WARPS * WARP, 5) attn_dec_kernel(AttnArgs 
 #pragma unroll
         for (int c = 0; c < DEC_KEYS; ++c) {
             if (live[c]) {
-                load4<Q8>(a.vc, a.vq, at[c] + 4 * lane, vx[c]);
+                load4(a.vc, at[c] + 4 * lane, vx[c]);
             } else {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) vx[c][i] = 0.0f;
@@ -362,7 +345,7 @@ __global__ void __launch_bounds__(DEC_WARPS * WARP, 5) attn_dec_kernel(AttnArgs 
                 const int j = sub + DEC_LANES * k;
                 float kx[4];
                 if (here) {
-                    load4<Q8>(a.kc, a.kq, base + 4 * j, kx);
+                    load4(a.kc, base + 4 * j, kx);
                 } else {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) kx[i] = 0.0f;
@@ -520,14 +503,13 @@ constexpr int MMA_BIAS = MMA_KEYS + 8;                              // a warp's 
 static_assert(16 * MMA_WARPS / AT_PER * AT_PER >= 16 * MMA_WARPS - 2, "attn_mma_kernel: at most 2 unused rows");
 
 // The unsplit path on the tensor cores, the way kernels.cu's attn_flash128_kernel goes: the queries (scaled to log2
-// units and rounded to halves) stay in registers, a tile's keys and values go to shared memory as halves (a Q8_0
-// cache's codes times their scales, rounded), S = Q K^T and O += P V are m16n8k16 steps that sum floats, and each
+// units and rounded to halves) stay in registers, a tile's keys and values go to shared memory as halves,
+// S = Q K^T and O += P V are m16n8k16 steps that sum floats, and each
 // row keeps its online softmax in floats.  The relative-position bias is a product too: the warp's rows' R (16
 // values, rounded to halves) times the table's rows of the distances the tile spans (halves), a warp's 16 rows by
 // MMA_BIAS distances, put in shared memory as floats and read back at each score's distance.  Only the tiles
 // that hold a distance below the extent compute it.  The tiles are counted from position 0, so a row's sums do
 // not depend on the other rows of the block.  The sink is added at the end, as one more weight of no value.
-template <bool Q8>
 __global__ void __launch_bounds__(MMA_WARPS * WARP) attn_mma_kernel(AttnArgs a) {
 #if INKLING2_MMA
     __shared__ __align__(16) half ks[MMA_KEYS][MMA_KROW], vs[MMA_KEYS][MMA_KROW];
@@ -573,20 +555,8 @@ __global__ void __launch_bounds__(MMA_WARPS * WARP) attn_mma_kernel(AttnArgs a) 
             uint4 kx = make_uint4(0, 0, 0, 0), vx = kx;
             if (key >= lo && key < hi) {
                 const size_t at = (size_t(a.ring > 0 ? key % a.ring : key) * a.kv_heads + g) * AT_DIM + c;
-                const auto load = [&](const half* f16, const Kvq8& q8, bool quant) {
-                    if (!quant) return *reinterpret_cast<const uint4*>(f16 + at);
-                    const uint2 codes = *reinterpret_cast<const uint2*>(q8.codes + at);
-                    const float d = __half2float(__ushort_as_half(q8.scales[at / 32]));
-                    uint32_t h[4];
-                    for (int j = 0; j < 4; ++j) {
-                        const uint32_t word = j < 2 ? codes.x : codes.y, sh = 16 * (j % 2);
-                        h[j] = half2_bits((float) (signed char) (word >> sh) * d,
-                                          (float) (signed char) (word >> (sh + 8)) * d);
-                    }
-                    return make_uint4(h[0], h[1], h[2], h[3]);
-                };
-                kx = load(a.kc, a.kq, Q8);
-                vx = load(a.vc, a.vq, Q8);
+                kx = *reinterpret_cast<const uint4*>(a.kc + at);
+                vx = *reinterpret_cast<const uint4*>(a.vc + at);
             }
             *reinterpret_cast<uint4*>(&ks[r][c]) = kx;
             *reinterpret_cast<uint4*>(&vs[r][c]) = vx;
@@ -704,29 +674,25 @@ void attend(const Attend& c, const float* q, const RelBias& rel, const float* si
     if (rows <= 0) return;
     if (c.n_head != c.kv_heads * AT_PER || rel.n_rel != 16) throw std::invalid_argument("inkling2 attend: not the model's shape");
     AttnArgs a{};
-    a.q = q, a.kc = reinterpret_cast<const half*>(c.k), a.vc = reinterpret_cast<const half*>(c.v), a.kq = c.kq, a.vq = c.vq;
+    a.q = q, a.kc = reinterpret_cast<const half*>(c.k), a.vc = reinterpret_cast<const half*>(c.v);
     a.rel = rel, a.sinks = sinks, a.pos = pos, a.rows = rows, a.n_head = c.n_head, a.kv_heads = c.kv_heads;
     a.window = c.window, a.ring = c.ring, a.scale = 1.0f / sqrtf(static_cast<float>(AT_DIM)), a.out = out, a.gate = gate, a.work = work;
-    const bool q8 = c.kq.codes != nullptr;
     if (way == Way::Rows) {
         a.nslot = 1;
         for (int t = 0; t < rows; ++t) a.nslot = std::max(a.nslot, splits_at(pos + t, c.window).nslot);
         const dim3 g(static_cast<unsigned>(a.nslot), static_cast<unsigned>(c.kv_heads), static_cast<unsigned>(rows));
-        if (q8) attn_dec_kernel<true><<<g, DEC_WARPS * WARP, 0, st>>>(a);
-        else attn_dec_kernel<false><<<g, DEC_WARPS * WARP, 0, st>>>(a);
+        attn_dec_kernel<<<g, DEC_WARPS * WARP, 0, st>>>(a);
         check("inkling2 attend");
         if (a.nslot > 1) attn_join_kernel<<<rows * c.n_head, AT_DIM, 0, st>>>(a);
         return check("inkling2 attend");
     }
     if (way == Way::Cores) {
         const dim3 g(static_cast<unsigned>((rows + MMA_TOKENS - 1) / MMA_TOKENS), static_cast<unsigned>(c.kv_heads));
-        if (q8) attn_mma_kernel<true><<<g, MMA_WARPS * WARP, 0, st>>>(a);
-        else attn_mma_kernel<false><<<g, MMA_WARPS * WARP, 0, st>>>(a);
+        attn_mma_kernel<<<g, MMA_WARPS * WARP, 0, st>>>(a);
     } else {
         constexpr int TQ = 8;
         const dim3 g(1, static_cast<unsigned>(c.kv_heads), static_cast<unsigned>((rows + TQ - 1) / TQ));
-        if (q8) attn_kernel<TQ, true><<<g, AT_THREADS, attn_smem(TQ), st>>>(a);
-        else attn_kernel<TQ, false><<<g, AT_THREADS, attn_smem(TQ), st>>>(a);
+        attn_kernel<TQ><<<g, AT_THREADS, attn_smem(TQ), st>>>(a);
     }
     check("inkling2 attend");
     if (gate) gate_rows(out, gate, static_cast<int64_t>(rows) * c.n_head * AT_DIM, st);

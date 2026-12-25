@@ -7,6 +7,7 @@
 //  - the prompt attention over an NVFP4 cache against a double reference over the decoded values.
 // Exits 77 without a GPU.
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -303,9 +304,11 @@ int main() {
     for (int rows : {1, 3, 4, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
-    prompt(0, 200);
-    prompt(2048, 300);
-    prompt(3000, 777);
+    if (!basalt::test::card_below(9, 0, "the tensor-core prompt attention")) {
+        prompt(0, 200);
+        prompt(2048, 300);
+        prompt(3000, 777);
+    }
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
     return fails ? 1 : 0;
 }

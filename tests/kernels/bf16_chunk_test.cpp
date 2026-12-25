@@ -9,6 +9,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -135,6 +136,7 @@ bool report(const char* what, bool same) {
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(8, 9, "the FP8 product")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     bool ok = true;

@@ -23,8 +23,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 image="${TEGEL_DEV_IMAGE:-tegel-devcontainer:ubuntu-24.04}"
 name="${TEGEL_DEV_CONTAINER:-tegel-devcontainer}"
-cuda12="${CUDA_12_9_ROOT:-/home/shogo/opt/cuda-12.9}"
-cuda13="${CUDA_13_0_ROOT:-/home/shogo/opt/cuda-13.0}"
+cuda12="${CUDA_12_9_ROOT:-$HOME/opt/cuda-12.9}"
+cuda13="${CUDA_13_0_ROOT:-$HOME/opt/cuda-13.0}"
 
 usage() {
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'

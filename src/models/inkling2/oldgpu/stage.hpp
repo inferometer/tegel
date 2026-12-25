@@ -24,7 +24,7 @@ using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExper
 
 class Stage {
 public:
-    static constexpr int kFewRows = 64;    ///< a prompt chunk of at most this many has the bits of single rows
+    static constexpr int kFewRows = 64;    ///< a prompt read of at most this many has the bits of single rows
 
     struct Setup {
         const Pack* pack = nullptr;
@@ -40,8 +40,9 @@ public:
     bool open(const Setup& s, std::string& err);
     bool reset(std::string& err);
 
-    /// The tokens' rows at positions pos0 .., moving the state past them.
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, std::string& err);
+    /// The tokens' rows at positions pos0 .., moving the state past them. `cores`: with a long prompt read's products, whose
+    /// sums round otherwise than a row's; every chunk of such a read takes them.
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
     /// The logits of row `row` of the last forward.
     bool logits(int row, float* host, std::string& err);
 

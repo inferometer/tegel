@@ -428,11 +428,10 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Con
     return true;
 }
 
-bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, std::string& err) try {
+bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, err)) return false;
-    const bool cores = prompt && rows > kFewRows;   // the tensor-core products, whose sums round otherwise than a row's
     blocks_.clear(), bank_.clear();
     std::fill(std::begin(used_), std::end(used_), false);
     cur_ = fresh();

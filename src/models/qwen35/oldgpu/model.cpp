@@ -28,16 +28,6 @@ std::string gib(uint64_t b) {
     return t;
 }
 
-/// How fast a card reads a prompt, for comparing two. Per clock of a multiprocessor an RTX 30 card does 1.6 times an RTX 20's
-/// integer products (RTX 3070 against RTX 2070 SUPER, 28 to 35 against 16 to 18 T/s).
-double speed(int device) {
-    int units = 0, clock = 0, major = 0;
-    if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || cudaDeviceGetAttribute(&clock, cudaDevAttrClockRate, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || units <= 0 || clock <= 0)
-        return 1.0;
-    return units * static_cast<double>(clock) * (major >= 8 ? 1.6 : 1.0);
-}
-
 }  // namespace
 
 Model::~Model() { cudaFreeHost(rows_h_); }
@@ -62,7 +52,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         if (const cudaError_t e = cudaMemGetInfo(&f, &all); e != cudaSuccess) return err_ = std::string("free memory: ") + cudaGetErrorString(e), false;
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
-    for (Stage::Setup& s : setups) s.attention_cores = cores;
+    for (Stage::Setup& s : setups) s.half_cores = cores;
     /// The bytes setup i leaves free on its card, below 0 when it does not fit.
     const auto left = [&](size_t i, int64_t& out) {
         const uint64_t need = Stage::need(setups[i], err_);
@@ -71,29 +61,18 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     };
     if (setups.size() > 1) {
         const auto cut = [&](int at) { setups[0].last = setups[1].first = at; };
-        const double v0 = speed(setups[0].device), v1 = speed(setups[1].device);
-        const bool given = req.gpus.given.size() == 2;
-        const int wanted = std::clamp(static_cast<int>(std::lround((given ? req.gpus.given[0] : v0 / (v0 + v1)) * layers)), 1, layers - 1);
-        cut(wanted);
-        if (!given) {   // the cut both cards hold that is nearest to it; else the one that lacks as much on one card as on the other
-            int64_t a = 0, b = 0;
+        if (req.gpus.given.size() == 2) {
+            cut(std::clamp(static_cast<int>(std::lround(req.gpus.given[0] * layers)), 1, layers - 1));
+        } else {   // where the first card leaves no more free than the second
             int lo = 1, hi = layers - 1;
             while (lo < hi) {
-                const int mid = (lo + hi) / 2;
-                cut(mid);
+                int64_t a = 0, b = 0;
+                cut((lo + hi) / 2);
                 if (!left(0, a) || !left(1, b)) return false;
-                if (a > b) lo = mid + 1;
-                else hi = mid;
+                if (a > b) lo = (lo + hi) / 2 + 1;
+                else hi = (lo + hi) / 2;
             }
-            const int even = lo, step = wanted < even ? -1 : 1;
-            int at = even;
-            for (bool fits = true; fits && at != wanted;) {
-                cut(at + step);
-                if (!left(0, a) || !left(1, b)) return false;
-                fits = a >= 0 && b >= 0;
-                if (fits) at += step;
-            }
-            cut(at);
+            cut(lo);
         }
     }
     // the fewest MLPs in host memory with which each card holds the rest
