@@ -276,7 +276,8 @@ docker run --rm \
 Measured output: `NVIDIA GeForce RTX 3070, 8.6` and `NVIDIA GeForce RTX 2070 SUPER, 7.5`. A CUDA
 application inside the container would additionally need the driver's JIT compiler library
 (`libnvidia-ptxjitcompiler.so.*`) and any other driver libs it loads; that runtime path was not
-exercised. Until CDI is configured on the host, GPU parity and benchmark runs stay host-side, or use the explicit `--device`/driver-lib mounts above.
+exercised. Until CDI is configured on the host, GPU parity and benchmark runs stay host-side, or use the
+explicit `--device`/driver-lib mounts above.
 
 ## 6. Host-only notes (superseded)
 
