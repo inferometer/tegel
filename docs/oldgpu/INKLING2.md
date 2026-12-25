@@ -45,6 +45,16 @@ Two different cards together have not been run.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first three rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
+## Speed
+
+| Card | Prompt read, tok/s | Generated, tok/s |
+|---|---|---|
+| RTX 2080 Ti | 1,692 and 1,694 | 38.2 and 38.1 |
+
+Two runs with a cold prompt of 8,191 tokens and 128 generated ones, `--max-context 16384`, 1,369 of 3,072 experts in VRAM, at commit
+6ee00e193. The card had 300 W and PCIe 3.0 x16, the CPU was a Xeon E5-2686 v4. The prompt is source code that breaks off, and the output
+goes on with it.
+
 ## Checked against llama.cpp
 
 The reference is llama.cpp at commit 29b52d398 on the CPU, with the same IQ4_NL GGUF the pack was made from. Its normal CPU
