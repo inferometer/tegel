@@ -140,9 +140,11 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
     # model's next call follows with nothing but space between. Other text and then an opening may be the value's: the close was then
     # a quoted whole call's, and would cut the value.
     if final:
-        value, (_, closer, behind) = text[:max(fallback, 0)], text[max(fallback, 0):].partition(close)
+        value, rest = text[:max(fallback, 0)], text[max(fallback, 0):]
+        _, closer, behind = rest.partition(close)
         quotes = openings(value, opener) > value.count(close) and openings(behind, opener) and not behind.lstrip().startswith(opener)
-        return fallback if fallback >= 0 and closer and not cut and not quotes else -1, False
+        closed = closer or rest.rstrip().endswith(FUNC_END) and not openings(rest, opener)      # only its close tag is missing
+        return fallback if fallback >= 0 and closed and not cut and not quotes else -1, False
     return (-2, True) if fallback >= 0 else (-1, False)
 
 
@@ -167,7 +169,7 @@ def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str 
     if gt < 0:
         return -1
     if "<" in text[pos + 1:gt]:             # the name was cut off, and other markup follows
-        return text.find(close, pos)
+        return closes(pos)
     pos = gt + 1
     while True:
         rest = text[pos:]
@@ -178,7 +180,7 @@ def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str 
             if gt < 0:
                 return -1
             if "<" in text[pos + 1:gt]:
-                return text.find(close, pos)
+                return closes(pos)
             end, _ = _param_end_info(text[gt + 1:], final, text[pos:gt].split("=", 1)[1].strip(), close, opener, cut)
             if end < 0:
                 return -1
@@ -186,10 +188,10 @@ def call_end(text: str, final: bool = False, close: str = CALL_END, opener: str 
         elif s.startswith(FUNC_END):
             s = text[pos + len(FUNC_END):].lstrip()
             return -1 if close.startswith(s) and s != close else closes(pos)
-        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s):
+        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s) or opener.startswith(s) and s != opener:
             return -1
         else:
-            return text.find(close, pos)
+            return closes(pos)
 
 
 def tool_choice_of(tool_choice) -> tuple[str, str | None]:
@@ -472,10 +474,11 @@ def _tool_properties(tool: dict | None) -> dict:
     return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
-def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START,
+                    closed: bool = True) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
     (without a schema: when they parse as JSON objects, arrays, numbers or booleans). What follows the call's own
-    `</function>` is not its."""
+    `</function>` is not its. `closed`: its close tag followed; without it the call must have its `</function>`."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -507,6 +510,8 @@ def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END
         if value.endswith("\n"):
             value = value[:-1]
         args[pname] = _decode_param(value, props.get(pname))
+    if not closed and not rest.lstrip().startswith(FUNC_END):
+        raise ValueError("cut off, and another call opens: " + body[:80])
     return ToolCall(name=name, arguments=args)
 
 

@@ -40,6 +40,7 @@ inline bool pre(const std::shared_ptr<const Grammar>& g, const std::string& text
 inline bool call_ok(const std::shared_ptr<const Grammar>& g, const std::string& t) { return ok(g, t); }
 
 void test_json_args();
+void test_after_calls();
 void test_ernie55_tool_form();
 void test_shared_block_tool_form();
 void test_message_per_call_form();

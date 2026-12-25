@@ -18,16 +18,4 @@ namespace basalt::models::qwen4exp::backend_ext::cuda {
 backend::Result gemm(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
                      const char* what, const detail::MatView* before = nullptr);
 
-/// One matrix per item, `offset` bytes into its blob, over one row each:
-///   out[i][rows] = x[by_row ? items[i].row : i][cols] * W_i^T.
-/// `in_runs` as RoutedExpertsArgs: a run's weights are decoded once.
-struct ItemMatrix {
-    backend::QuantFormat fmt = backend::QuantFormat::Unknown;
-    int64_t offset = 0;
-    int64_t rows = 0;
-    int64_t cols = 0;
-};
-backend::Result gemm_items(cudaStream_t stream, const ItemMatrix& m, const ExpertItem* items, int64_t n_items,
-                           const int (&in_runs)[3], const float* x, bool by_row, float* out, const char* what);
-
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

@@ -5,6 +5,19 @@ under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the check
 terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
 `basalt serve PACK`. What it supports next to the others: [models](index.md).
 
+## On RTX 20 and RTX 30 cards
+
+An old-GPU build ([Tegel](../../README.md)) runs the pack made from Unsloth's NemoChonk Nano GGUF. The
+[model file](../model-file/mistral5.md#gguf-conversion-nemochonk) page has the download and convert commands and the RAM and VRAM it
+needs: 64 GB of RAM is the size to have. It has run on an RTX 3070 with an RTX 2070 SUPER, and not yet on a GTX 10 card.
+
+- **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 65,536 on two 8 GB cards. Longer
+  ones need `split`, and `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
+- **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
+- **One request at a time,** text only, and no drafter: the pack holds none, so leave `spec` unset.
+
+The rest of this page describes Blackwell cards.
+
 ## Pack
 
 The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
