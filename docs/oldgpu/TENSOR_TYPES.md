@@ -45,6 +45,10 @@ reason to use them yet.
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 
+On the CPU, the AVX2 rows gave the bits of the scalar decoder on real experts of Q2_K to Q5_K, Q4_0, Q8_0, Q2_0, the IQ2,
+IQ3 and IQ4 types, NVFP4, MXFP4 and MXFP8. Q6_K, Q4_1, Q5_0, Q5_1, IQ1_S and IQ1_M were compared on random blocks only: no
+pack at hand has such experts.
+
 ## Same output on every card?
 
 For Qwen4 and Flash-Next, up to 64 prompt tokens read at once and every generated token give the same bits on all cards.
