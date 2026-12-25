@@ -77,8 +77,8 @@ is slower because less of the card is busy.
 
 NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. It reads:
 
-- the types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2, IQ3, IQ4, Q2_0), each side of an expert in
-  a type of its own, and MXFP4 where the activation is capped;
+- the quantized types listed in `src/oldgpu/row_formats.cuh` (Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1, IQ2, IQ3, IQ4, Q2_0), each side
+  of an expert in a type of its own, and MXFP4 where the activation is capped;
 - prompt chunks over 64 rows on the integer products, generation in FP32 with the CPU's bits.
 
 A layer whose down experts are Q4_K or Q5_K stays on the slower FP32 rows in long chunks too, unless caps keep its hidden
@@ -101,8 +101,9 @@ here is not yet a type that each model above runs.
 | IQ1_S, IQ1_M, NVFP4, MXFP4, MXFP8 | yes | yes |
 
 The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. The shared expert
-tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types. `oldgpu_types_bench`
-prints the speed of each type on a card.
+tier (`row_experts`) runs the K, classic and IQ2 to IQ4 types; IQ2 and IQ3 rows go through shared memory there too. Qwen4 and
+Flash-Next generate with the same `row_experts`, which for them also takes F32, F16 and BF16. `oldgpu_types_bench` prints the
+speed of each type on a card.
 
 ## What was run
 
