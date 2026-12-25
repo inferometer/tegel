@@ -20,7 +20,7 @@ enum class MixerKind : uint8_t { Gdn = 0, Mamba, LinearAttention, Custom };
 ///
 /// kMixerFlagNoDtClamp (Mamba-2): the time step MUST NOT be clamped at any time_step_min / floor. softplus is applied
 /// directly to dt_raw + dt_bias; small steps (dt < 0.001, < 1e-6, ...) are representable and must not be raised
-/// (Nemotron Cascade 3 has ~19% of dt values below 0.001 and clamping breaks long-context recall). Mamba-2 prepare
+/// (a trained model can hold many dt values below 0.001, and clamping them breaks its long-context recall). Mamba-2 prepare
 /// always sets this bit and backends never clamp dt; a caller may set it explicitly. Mamba-2 prepare refuses unknown
 /// flag bits.
 constexpr uint32_t kMixerFlagNoDtClamp = 1u << 0;
@@ -30,10 +30,10 @@ constexpr uint32_t kMixerFlagNoDtClamp = 1u << 0;
 /// GDN (kind = Gdn): n_embd; n_head = value heads (h_v); head_dim = per-head state width (S); inner_size = channels
 ///   (2*h_k + h_v)*S; conv_width = 4.
 ///
-/// Mamba-2 (kind = Mamba, Nemotron-H): n_embd = model hidden; n_head = SSM head count H (== dt/time_step_rank);
+/// Mamba-2 (kind = Mamba): n_embd = model hidden; n_head = SSM head count H (== dt/time_step_rank);
 ///   head_dim = per-head state row count P (inner_size / n_head); inner_size = d_inner = H*P; group_count = number
-///   of B/C groups G (n_head % group_count == 0); state_size = N (per state row; 128 for Cascade 3, backends support
-///   up to 256); conv_width = depthwise causal conv kernel width K (1..8, 4 for Cascade 3; conv_dim =
+///   of B/C groups G (n_head % group_count == 0); state_size = N (per state row; backends support
+///   up to 256); conv_width = depthwise causal conv kernel width K (1..8; conv_dim =
 ///   inner_size + 2*group_count*state_size); time_step_rank = dt projection width (0 => n_head; Mamba-2 backends
 ///   require it to equal n_head: per-head dt). gated is unused by Mamba-2 (always gated y by silu(z)).
 struct MixerShape {
@@ -64,7 +64,7 @@ struct MixerShape {
 ///             (null => zero bias);
 ///   ssm_norm = device FP32 [inner_size] grouped RMSNorm weight laid out group-major (group g size inner/G) matching
 ///             the flattened GGUF [group_size, group_count] tensor; if null, norm WeightPlan F32/F16/BF16 flat
-///             [inner_size] is used instead. norm_eps > 0 is required (Cascade 3: 1e-5).
+///             [inner_size] is used instead. norm_eps > 0 is required.
 ///   state layout: (conv_width-1)*conv_dim FP32 conv history rows (oldest first) followed by
 ///             n_head*head_dim*state_size FP32 scan state [head][p][n]; state_bytes = total*4. Zero-initialised before
 ///             the first call; step() and chunk() advance it in place. Rollback/snapshot for speculative verify is

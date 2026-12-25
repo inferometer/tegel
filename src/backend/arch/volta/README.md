@@ -1,8 +1,8 @@
 # Volta backend (`cuda-volta`, sm_70 / sm_72)
 
 Fork-owned Tegel backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
-coverage + generic correctness fallbacks. There is no local Volta hardware on the kengamine box; this backend is
-verified by source compile, host tests and `cuobjdump` coverage only (no GPU execution). Ampere/Turing/Pascal have
+coverage + generic correctness fallbacks. **It has never run on a Volta card**: it is verified by source compile, host
+tests and `cuobjdump` coverage only. Ampere/Turing/Pascal have
 their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported targets (D1/D3) and refused by
 `supports_device` (sm_71 is also refused).
 
@@ -19,11 +19,11 @@ their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported t
 ## Build / test (CPU only, no GPU execution)
 
 ```sh
-# legacy: CUDA 12.9 + /home/shogo/opt/gcc-13-local (sm_60..86 profile; volta lib compiles 70;72)
+# legacy: CUDA 12.9 ($CUDA_12_9_ROOT) + g++-13 (sm_60..86 profile; volta lib compiles 70;72)
 tests/backend/arch/volta/run_host_tests.sh legacy
 ```
 
-The script configures with `/usr/bin/cmake` + Ninja into `/tmp/opencode/infero-t7-legacy-build`, builds the backend
+The script configures with `/usr/bin/cmake` + Ninja into `$BUILD_ROOT` (a folder under `/tmp` by default), builds the backend
 libraries listed in the generated `builtin_backends.inc` (pascal, volta, ampere), compiles the host test and runs it
 with `device_index = -1` (no CUDA runtime calls). `cuobjdump --list-elf libbasalt_backend_volta.a` shows `sm_70` and
 `sm_72` cubins only (each `.cu` object carries both); `tools/backend/check_arch_coverage.py --arches 70,72` passes for

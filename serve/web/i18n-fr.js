@@ -251,6 +251,8 @@ window.BASALT_LOCALES.fr = {
   "chat.copyCode": "Copier le code",
   "chat.stopped": "Arrêté",
   "chat.failed": "Échec de la requête : {error}",
+  "chat.statIn": "{n} en entrée",
+  "chat.statOut": "{n} en sortie",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

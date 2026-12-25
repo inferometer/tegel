@@ -195,13 +195,15 @@ add_executable(window_gemm_two_gpu tests/kernels/window_gemm_two_gpu.cpp)
 target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)
 set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+if(NOT BASALT_TEGEL_OLDGPU)   # no card before sm_89 converts these codes
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
-set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(narrow_bf16_parity PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)
 set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity.cpp
     tests/kernels/gqa_attn_parity_window.cpp)
@@ -244,7 +246,7 @@ basalt_cpu_test(NAME community_row_test COMMAND community_row_test)
 set_tests_properties(community_row_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
   if(BASALT_MODEL_QWEN4EXP)
-  basalt_gpu_test(NAME generate_prompt_test
+  basalt_gpu_test(MUST_RUN NAME generate_prompt_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/generate_prompt_test.py
                           --engine $<TARGET_FILE:basalt>
                           --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen3.8-FN-NVFP4.basalt)
@@ -252,7 +254,7 @@ if(Python3_Interpreter_FOUND)
   endif()
   if(BASALT_MODEL_HY4FLASH)
   # a long prompt's last-row logits in one chunk and in chunks of one attention step each
-  basalt_gpu_test(NAME hy4flash_prompt_steps_test
+  basalt_gpu_test(MUST_RUN NAME hy4flash_prompt_steps_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
                           --engine $<TARGET_FILE:basalt>
                           --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Hy4-flash-NVFP4.basalt)
@@ -340,7 +342,7 @@ if(NOT _iq_python STREQUAL "")
   # exit 3: numpy or the vendored gguf-py is missing (a trimmed checkout) - a skip, not a failure
   set_tests_properties(iq_parity_fixtures PROPERTIES FIXTURES_SETUP iq_fixture_data SKIP_RETURN_CODE 3)
   basalt_gpu_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
-  set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
+  set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data)
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -501,7 +503,7 @@ basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
 # the 2048-wide hc read (hc_fp8_mix.cu, its engine library) against a CPU reference, width invariance bitwise (GPU,
 # synthetic, no model; --bench adds timings)
 add_executable(hc_fp8_mix_ref_parity tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu)
-set_target_properties(hc_fp8_mix_ref_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(hc_fp8_mix_ref_parity PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
@@ -509,7 +511,7 @@ set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOU
 # tensor mode's two-card all-reduces (decode FP32, prompt reduce-scatter + all-gather) against the CPU over every link
 # the pair has, plus a stress run (GPU, two cards, synthetic; --bench adds timings)
 add_executable(tp_allreduce_parity tests/models/qwen4exp/kernels/tp_allreduce_parity.cu)
-set_target_properties(tp_allreduce_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(tp_allreduce_parity PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(tp_allreduce_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(tp_allreduce_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME tp_allreduce_parity COMMAND tp_allreduce_parity)
@@ -790,7 +792,7 @@ target_link_libraries(kv_disk_verifier_test PRIVATE model_qwen4exp_engine ${_gpu
 basalt_gpu_test(NAME kv_disk_verifier_test COMMAND kv_disk_verifier_test)
 if(BASALT_BUILD_BENCH)
   add_executable(kv_stream_disk_bench tests/models/qwen4exp/kernels/kv_stream_disk_bench.cu)
-  set_target_properties(kv_stream_disk_bench PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  set_target_properties(kv_stream_disk_bench PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
   target_include_directories(kv_stream_disk_bench PRIVATE ${_gpu_include_directories})
   target_link_libraries(kv_stream_disk_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 endif()

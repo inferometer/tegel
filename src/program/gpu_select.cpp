@@ -292,7 +292,9 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
             if (!others.empty()) {
                 std::string names;
                 for (int i : others) names += (names.empty() ? "" : ", ") + gpu_label(visible, i);
-                c.warning = names + " unused; to use more cards set gpu (0,1 or all) and gpu-mode";
+                // `all` names every card, also one that cannot help
+                c.warning = names + " unused; to use more cards set gpu (0," + std::to_string(others[0]) +
+                            ((int) others.size() == n - 1 ? " or all" : "") + ") and gpu-mode";
             }
         }
         return c;

@@ -251,6 +251,8 @@ window.BASALT_LOCALES.ar = {
   "chat.copyCode": "نسخ الكود",
   "chat.stopped": "تم الإيقاف",
   "chat.failed": "فشل الطلب: {error}",
+  "chat.statIn": "إدخال {n}",
+  "chat.statOut": "إخراج {n}",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

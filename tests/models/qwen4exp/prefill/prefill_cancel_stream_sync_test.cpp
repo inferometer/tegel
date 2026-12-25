@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "models/qwen4exp/prefill/state.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -541,6 +542,7 @@ bool test_tp_asymmetric_stage_fail_aborts_ple(const basalt::core::WeightTable& w
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(8, 0, "the prompt path of this test")) return 77;
     int failures = 0;
     auto check = [&](const char* name, bool ok) {
         std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);

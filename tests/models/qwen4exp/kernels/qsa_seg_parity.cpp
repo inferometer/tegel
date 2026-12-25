@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "nvfp4_oracle.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -166,6 +167,7 @@ struct Out {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 9, "the tensor-core decode attention")) return 77;
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
     const k::RopeScaling& sc = k::rope_scaling();
     const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, S_);

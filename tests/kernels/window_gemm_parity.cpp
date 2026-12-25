@@ -8,6 +8,7 @@
 // --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2 (--bench-dflash2: the
 // Qwen4 DFlash 2 drafter's products in each format).  Exit 77 without a GPU.
 #include "window_gemm_parity_util.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -845,6 +846,7 @@ void bench_layer(int T, double seconds) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(9, 0, "the window products")) return 77;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench27") == 0) {

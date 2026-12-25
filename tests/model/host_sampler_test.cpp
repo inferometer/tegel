@@ -1,13 +1,17 @@
 // tests/model/host_sampler_test.cpp - the host sampler against the distribution its parameters name.
 #include "model/host_sampler.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <random>
 #include <vector>
 
 using basalt::kernels::SamplerParams;
 using basalt::model::HostDraw;
 using basalt::model::sample_host;
+using basalt::model::ShortList;
 
 static int failures = 0;
 static void check(bool ok, const char* what) {
@@ -34,6 +38,87 @@ static void shares(const std::vector<float>& l, SamplerParams p, const std::vect
         const double got = (double) n[v] / kDraws;
         check(want[v] == 0.0 ? n[v] == 0 : std::fabs(got - want[v]) < 0.015, what);
     }
+}
+
+/// The n likeliest of a row and those equal to the last of them, a few more behind, as the cards list them.
+static ShortList likeliest(const std::vector<float>& l, int n) {
+    std::vector<float> order = l;
+    const size_t last = std::min(order.size(), (size_t) (n + n / 4)) - 1;
+    std::nth_element(order.begin(), order.begin() + (std::ptrdiff_t) last, order.end(), std::greater<>());
+    ShortList s;
+    for (size_t v = 0; v < l.size(); ++v)
+        if (l[v] >= order[last]) s.ids.push_back((int32_t) v), s.logits.push_back(l[v]);
+    return s;
+}
+
+/// The same from two cards, the first of which has the tokens up to `cut`: each lists the n likeliest of its share.
+static ShortList likeliest(const std::vector<float>& l, int n, size_t cut) {
+    if (cut == 0) return likeliest(l, n);
+    ShortList all = likeliest({l.begin(), l.begin() + (std::ptrdiff_t) cut}, n), next = likeliest({l.begin() + (std::ptrdiff_t) cut, l.end()}, n);
+    for (int32_t& v : next.ids) v += (int32_t) cut;
+    basalt::model::join_share(all, next);
+    return all;
+}
+
+/// Every setting picks from the likeliest tokens what it picks from the whole rows, or says that it needs those.
+static void short_lists(const std::vector<std::vector<float>>& rows, int draws, double first_share) {
+    std::mt19937_64 rng(5);
+    for (const int top_k : {0, 40, 200, 300})
+        for (const float top_p : {1.0f, 0.95f})
+            for (const float min_p : {0.0f, 0.005f, 0.05f})
+                for (const bool penalties : {false, true}) {
+                    int all = 0, whole = 0;
+                    for (const float temperature : {0.2f, 0.8f, 1.0f, 1.5f, 3.0f})
+                        for (const std::vector<float>& l : rows) {
+                            const int n_vocab = (int) l.size();
+                            SamplerParams p;
+                            p.top_k = top_k, p.top_p = top_p, p.min_p = min_p, p.temperature = temperature, p.seed = rng();
+                            std::vector<int32_t> history(64, -1);
+                            const ShortList best = likeliest(l, 40);
+                            HostDraw d;
+                            if (penalties) {
+                                for (size_t i = 4; i < history.size(); ++i)
+                                    history[i] = i % 2 == 0 ? best.ids[rng() % best.ids.size()] : (int32_t) (rng() % (uint64_t) n_vocab);
+                                d.history = history.data(), d.history_len = 64;
+                                p.penalty_last_n = 60, p.penalty_repeat = 1.1f, p.penalty_freq = 0.2f, p.penalty_present = 0.5f;
+                            }
+                            const int n = basalt::model::short_list_len(p, d, n_vocab);
+                            const ShortList list = n > 0 ? likeliest(l, n, (size_t) (first_share * n_vocab)) : ShortList{};
+                            if (n > 0 && (int) list.ids.size() < n) check(false, "a list has the tokens asked for");
+                            for (int i = 0; i < draws; ++i, ++all) {
+                                p.counter = (uint64_t) i;
+                                int32_t part = -1;
+                                std::string err;
+                                if (n > 0 && !basalt::model::sample_short(list, p, d, part, err)) check(false, "a draw from a short list");
+                                if (part < 0) ++whole;
+                                else if (part != draw(l, p, d)) check(false, "a short list picks what the whole row does");
+                            }
+                        }
+                    const bool listed = top_k == 40 || top_k == 200 || (top_k == 300 && top_p < 1.0f) || (top_k == 300 && min_p == 0.0f);
+                    const bool never = top_k == 0 && (top_p < 1.0f || min_p == 0.0f);
+                    check(!listed || whole == 0, "a top_k takes a short list");
+                    check(!never || whole == all, "without top_k and min_p, or with top_p alone, the row is needed");
+                    if (whole > 0)
+                        std::printf("  top_k %d top_p %.2f min_p %.3f%s: %d of %d draws took the whole row\n", top_k, top_p, min_p, penalties ? " penalties" : "", whole, all);
+                }
+}
+
+/// Usual rows, flat ones, and coarse ones full of ties.
+static std::vector<std::vector<float>> made_rows() {
+    std::mt19937_64 rng(3);
+    std::normal_distribution<float> bell;
+    std::vector<std::vector<float>> rows;
+    for (int r = 0; r < 24; ++r) {
+        std::vector<float> l(6000);
+        for (float& v : l) {
+            v = 2.0f * bell(rng) - 4.0f;
+            if (r % 3 == 1) v *= 0.1f;
+            if (r % 3 == 2) v = std::round(v * 4.0f) / 4.0f;
+        }
+        for (int i = 0; r % 3 != 1 && i < 12; ++i) l[rng() % l.size()] += 9.0f + bell(rng);
+        rows.push_back(std::move(l));
+    }
+    return rows;
 }
 
 int main() {
@@ -86,6 +171,24 @@ int main() {
     SamplerParams x;
     x.xtc_prob = 0.5f;
     check(draw(l, x) == -1, "an unsupported option is refused");
+    for (const double first_share : {0.0, 1.0 / 16, 0.5}) short_lists(made_rows(), 4, first_share);
+    p = {};
+    p.top_k = 0, p.top_p = 1.0f, p.min_p = 0.005f, p.temperature = 0.001f;
+    p.penalty_last_n = 2, p.penalty_present = 3.0f;
+    const int32_t both[2] = {0, 1};
+    d = {};
+    d.history = both, d.history_len = 2;
+    int32_t token = 0;
+    std::string err;
+    check(basalt::model::sample_short({{0, 1}, {5.0f, 4.0f}}, p, d, token, err) && token == -1, "penalties under all of a list leave the row to decide");
+    p = {};
+    p.top_k = 0, p.top_p = 1.0f, p.min_p = 0.005f;
+    d = {};
+    check(basalt::model::short_list_len(p, d, 1000) > 0, "min_p alone takes a short list");
+    d.bias = l.data();
+    check(basalt::model::short_list_len(p, d, 1000) == 0, "a bias may raise any token");
+    d = {}, d.allow_mask = &none;
+    check(basalt::model::short_list_len(p, d, 1000) == 0, "a mask may leave none of the likeliest");
     std::printf("host_sampler_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
