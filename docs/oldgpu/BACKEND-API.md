@@ -173,7 +173,7 @@ All fields are appended/default-initialized so existing plans keep their old beh
 - Host coverage: each arch host test includes a Python-float64-derived fixture oracle
   (`tests/backend/arch/mamba_test_common.hpp`) covering conv/history, scan/state, gated norm and
   out projection, plus the Cascade-3 geometry/state-size prepare case and pre-launch step/chunk
-  dispatch checks. No GPU execution/parity has been run (port :8085 owns the GPUs).
+  dispatch checks. No GPU execution/parity has been run.
 
 ### ExpertTier / CPU spill (`stages/moe.hpp`, `stages/cpu.hpp`)
 

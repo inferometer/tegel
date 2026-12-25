@@ -251,6 +251,8 @@ window.BASALT_LOCALES.ko = {
   "chat.copyCode": "코드 복사",
   "chat.stopped": "중지됨",
   "chat.failed": "요청 실패: {error}",
+  "chat.statIn": "입력 {n}",
+  "chat.statOut": "출력 {n}",
   "chat.statTokens": "{n} 토큰",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

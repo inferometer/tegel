@@ -7,10 +7,10 @@ present, or a requested PTX check fails.
 
 Examples:
   # Legacy artifact (CUDA 12.9 profile): all of sm_60,61,70,72,75,80,86 must be present
-  tools/backend/check_arch_coverage.py --profile legacy --cuobjdump /home/shogo/opt/cuda-12.9/bin/cuobjdump bin/basalt
+  tools/backend/check_arch_coverage.py --profile legacy --cuobjdump $HOME/opt/cuda-12.9/bin/cuobjdump bin/basalt
 
   # Modern artifact (CUDA 13 profile): sm_75,80,86; no Pascal/Volta/Ada/Blackwell
-  tools/backend/check_arch_coverage.py --profile modern --cuobjdump /home/shogo/opt/cuda-13.0/bin/cuobjdump bin/basalt
+  tools/backend/check_arch_coverage.py --profile modern --cuobjdump $HOME/opt/cuda-13.0/bin/cuobjdump bin/basalt
 
   # Explicit list / union across several archives
   tools/backend/check_arch_coverage.py --arches 75,80,86 --union build/generated/foo.o build/bar.a
@@ -75,7 +75,7 @@ def find_cuobjdump(explicit: str | None) -> str:
             return c
     sys.stderr.write(
         "check_arch_coverage: cuobjdump not found; pass --cuobjdump /path/to/cuobjdump "
-        "(e.g. /home/shogo/opt/cuda-12.9/bin/cuobjdump) or put the CUDA toolkit bin on PATH\n"
+        "(e.g. $HOME/opt/cuda-12.9/bin/cuobjdump) or put the CUDA toolkit bin on PATH\n"
     )
     raise SystemExit(2)
 

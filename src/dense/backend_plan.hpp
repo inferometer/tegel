@@ -854,7 +854,8 @@ inline bool sample_params_supported(const kernels::SamplerParams& sp, std::strin
         return no("frequency/presence penalties not in SampleOps (repetition penalty is)");
     if (sp.min_keep != 1) return no("min_keep != 1 not in SampleOps");
     if (sp.row_offsets != nullptr) return no("per-row draw offsets (tree depth) not in SampleOps");
-    if (sp.draw_drafts || sp.n_drawn > 0 || sp.drafts != nullptr || sp.q_ids != nullptr || sp.q_p != nullptr)
+    // draw_drafts alone only allows drawn drafts: a window that holds none draws as usual
+    if (sp.n_drawn > 0 || sp.drafts != nullptr || sp.q_ids != nullptr || sp.q_p != nullptr)
         return no("speculative-sampling drafts not in SampleOps");
     if (why != nullptr) why->clear();
     return true;

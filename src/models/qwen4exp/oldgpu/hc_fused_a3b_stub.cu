@@ -1,6 +1,6 @@
-// src/oldgpu/stubs/qwen4exp_hc_fused_a3b_stub.cu - old-GPU profile replacement for hc_fused_a3b.cu.
+// src/models/qwen4exp/oldgpu/hc_fused_a3b_stub.cu - old-GPU profile replacement for hc_fused_a3b.cu.
 //
-// The 2048-wide variant of the fused hyper-connection read; see qwen4exp_hc_fused_stub.cu.
+// The 2048-wide variant of the fused hyper-connection read; see hc_fused_stub.cu.
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 

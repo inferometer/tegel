@@ -59,8 +59,6 @@ inline constexpr int kMinContext = 1024;       ///< min configured context
 inline constexpr int kMaxContext = 1 << 20;    ///< max configured context (1,048,576)
 inline constexpr float kSummaryLogWeight = 4.15888308336f;  ///< ln(64), virtual weight of a 64-token chunk summary
 inline constexpr uint32_t kExtensionVersion = 1;
-inline constexpr char kInklingArch[] = "inkling2";
-inline constexpr char kMuseArch[] = "museglimmer";
 
 /// summary_step(heads): bytes reserved per position per summary array (K or V). One completed chunk occupies
 /// summary_step(heads) * kChunk bytes; the kernel writes heads*kHeadDim FP16 values (heads*256 bytes) at its start.
@@ -69,10 +67,10 @@ constexpr int summary_step(int heads) {
     return ((heads * kHeadDim * 2 / kChunk) + 15) & ~15;
 }
 
-/// row_bytes(ink, heads): bytes of one K (or V) token row in each model's native INT8 leaf layout:
-///   ink=true  (Inkling):  [head 0: 128 int8 codes, 2 fp16 scales][12 pad] ... = heads*144 bytes;
-///   ink=false (Muse):     [all heads: heads*128 int8 codes][heads: 2 fp16 scales (4 bytes/head)][pad to 16]
-///                         = round_up(heads*132, 16) bytes.
+/// row_bytes(ink, heads): bytes of one K (or V) token row in the two INT8 leaf layouts of the models' caches:
+///   ink=true:  [head 0: 128 int8 codes, 2 fp16 scales][12 pad] ... = heads*144 bytes;
+///   ink=false: [all heads: heads*128 int8 codes][heads: 2 fp16 scales (4 bytes/head)][pad to 16]
+///              = round_up(heads*132, 16) bytes.
 constexpr int row_bytes(bool ink, int heads) {
     return ink ? heads * 144 : ((heads * 132 + 15) & ~15);
 }
@@ -195,7 +193,7 @@ inline constexpr ZhaCaps base_caps() {
 // ---- configuration, layer, query and operations ---------------------------------------------------------------
 
 struct ZhaConfig {
-    bool ink = false;                 ///< true = Inkling native row layout, false = Muse Glimmer layout
+    bool ink = false;                 ///< the row layout (row_bytes): true = each head with its scales, false = all heads, then all scales
     int heads = 2;                    ///< KV heads, 1..8
     int slots = 1;                    ///< addressable visit-layer slots (>= layers)
     int layers = 1;                   ///< number of bound global layers (leaf owner count)
@@ -240,7 +238,7 @@ class ZhaCache;
 struct ZhaOps;
 
 /// Version-1 model extension table (pure POD function pointers, no CUDA types). Register it with a model arch string
-/// through the per-arch extension registries (ExtensionEntry{kInklingArch/kMuseArch, kExtensionVersion, ops()}) or
+/// through the per-arch extension registries (extension_entry(arch)) or
 /// call the table functions directly. All calls return Result; none throw.
 struct ZhaOps {
     uint32_t abi_version = kExtensionVersion;
