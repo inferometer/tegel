@@ -66,7 +66,6 @@ DeviceCaps caps(int major, int minor) {
 Result stub_linear(Device&, const LinearPlan&, const LinearArgs&) { return {}; }
 Result stub_rms(Device&, const RmsNormArgs&) { return {}; }
 Result stub_add(Device&, const AddRowsArgs&) { return {}; }
-Result stub_rope(Device&, const RopeArgs&) { return {}; }
 Result stub_hc_read(Device&, const HcPlan&, const HcReadArgs&) { return {}; }
 Result stub_hc_write(Device&, const HcWriteArgs&) { return {}; }
 Result stub_gdn_step(Device&, const GdnPlan&, const GdnArgs&) { return {}; }
@@ -78,7 +77,6 @@ Result stub_qprompt(Device&, const QsaAttnPlan&, const QsaAttnArgs&) { return {}
 Result stub_ple(Device&, const PlePlan&, const PleArgs&) { return {}; }
 Result stub_shared(Device&, const SharedExpertGatedPlan&, const SharedExpertGatedArgs&) { return {}; }
 
-backend::Result stub_routed(backend::Device&, const RoutedExpertsPlan&, const RoutedExpertsArgs&) { return {}; }
 backend::Result stub_routed_sum(backend::Device&, const RoutedSumArgs&) { return {}; }
 backend::Result stub_row_products(backend::Device&, const RowProductsArgs&) { return {}; }
 backend::Result stub_row_hc_open(backend::Device&, const RowHcOpenArgs*, int) { return {}; }
@@ -95,7 +93,6 @@ Ops full_ops() {
     o.linear = &stub_linear;
     o.rms_norm = &stub_rms;
     o.add_rows = &stub_add;
-    o.rope = &stub_rope;
     o.hc_read = &stub_hc_read;
     o.hc_write = &stub_hc_write;
     o.gdn_step = &stub_gdn_step;
@@ -106,7 +103,6 @@ Ops full_ops() {
     o.qsa_prompt_attn = &stub_qprompt;
     o.ple_block = &stub_ple;
     o.shared_expert_gated = &stub_shared;
-    o.routed_experts = &stub_routed;
     o.routed_sum = &stub_routed_sum;
     o.row_products = &stub_row_products;
     o.row_hc_open = &stub_row_hc_open;
@@ -321,15 +317,15 @@ void test_abi_metadata() {
     check(required_ops(no_ple) == (kAllOps & ~op_bit(OpBit::PleBlock)), "no-PLE geometry drops ple_block");
     const Geometry dense = dense_pack().geo;
     check(required_ops(dense) == (kAllOps & ~(op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
-                                           op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+                                           op_bit(OpBit::RoutedSum) |
                                            op_bit(OpBit::RoutedAdd))),
           "dense geometry requires linear+QSA+GDN+hc glue but no ple/shared expert");
 
     check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
     Ops partial = full_ops();
     partial.qsa_select = nullptr;
-    partial.rope = nullptr;
-    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
+    partial.norm_rope = nullptr;
+    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::NormRope))),
           "implemented_ops derives from non-null pointers");
 
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -446,9 +442,9 @@ void test_planner_refusals() {
         check(contains(p.reason, "REFUSED"), "refusal reason banner");
         check(contains(p.reason, "no qwen4exp backend extension v1 registered on this device"),
               "no extension diagnostic");
-        for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
+        for (const char* name : {"linear", "rms_norm", "add_rows", "norm_rope", "hc_read", "hc_write", "gdn_step",
                                  "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
-                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_experts", "routed_sum"}) {
+                                 "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_sum"}) {
             check(contains(p.reason, name), (std::string("missing op named: ") + name).c_str());
         }
         check(p.expert_count == 10240 && p.expert_blob_bytes == 1703936, "pack survey expert count/blob");
@@ -504,14 +500,20 @@ void test_planner_refusals() {
         }
     }
 
-    // 4. Format refusals: unsupported expert format, Repack-only format, and KV not advertised.
+    // 4. Format refusals: unsupported head format, Repack-only format, and KV not advertised. The experts' are not the codec's.
     {
         g_none_fmt = QuantFormat::IQ4_XS;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
         g_none_fmt = QuantFormat::Unknown;
-        check(!p.supported && contains(p.reason, "weight format IQ4_XS for routed expert gate/up") &&
+        check(p.supported, "an expert format the codec does not know is left to the runtime");
+    }
+    {
+        g_none_fmt = QuantFormat::Q6_K;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        g_none_fmt = QuantFormat::Unknown;
+        check(!p.supported && contains(p.reason, "weight format Q6_K for output head") &&
                   contains(p.reason, "unsupported by this backend"),
-              "unsupported IQ4_XS expert format refused with role");
+              "unsupported Q6_K head format refused with role");
     }
     {
         g_repack_fmt = QuantFormat::BF16;

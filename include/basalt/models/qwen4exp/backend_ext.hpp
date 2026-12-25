@@ -18,7 +18,7 @@
 //       - HeadOps / SampleOps (logits + sampling; the final RMSNorm can be folded into HeadPlan::norm_w/eps).
 //   * this extension owns the Qwen4-specific stages:
 //       - dense linear projections (BF16 or decoded GGUF/K-quant/IQ4_XS WeightPlans),
-//       - weighted RMSNorm, residual row add and partial NEOX rope,
+//       - weighted RMSNorm alone or with partial NEOX rope, residual row add,
 //       - hyper-connection read/write (include/basalt/models/qwen4exp/kernels/hc_fused.hpp,
 //         kernels/fused_gr.hpp, prefill/kernels_body_hc.inc),
 //       - Qwen4 GDN step/chunk (upstream convention: conv+SiLU on the whole qkv stream, L2 q/k norm, gate =
@@ -75,7 +75,6 @@ enum class OpBit : uint32_t {
     Linear = 1u << 0,
     RmsNorm = 1u << 1,
     AddRows = 1u << 2,
-    Rope = 1u << 3,
     HcRead = 1u << 4,
     HcWrite = 1u << 5,
     GdnStep = 1u << 6,
@@ -86,7 +85,6 @@ enum class OpBit : uint32_t {
     QsaPromptAttn = 1u << 11,
     PleBlock = 1u << 12,
     SharedExpertGated = 1u << 13,
-    RoutedExperts = 1u << 14,
     RoutedSum = 1u << 15,
     RowProducts = 1u << 16,
     RowHcOpen = 1u << 17,
@@ -102,11 +100,11 @@ enum class OpBit : uint32_t {
 constexpr uint32_t op_bit(OpBit bit) { return static_cast<uint32_t>(bit); }
 
 inline constexpr uint32_t kAllOps =
-    op_bit(OpBit::Linear) | op_bit(OpBit::RmsNorm) | op_bit(OpBit::AddRows) | op_bit(OpBit::Rope) |
+    op_bit(OpBit::Linear) | op_bit(OpBit::RmsNorm) | op_bit(OpBit::AddRows) |
     op_bit(OpBit::HcRead) | op_bit(OpBit::HcWrite) | op_bit(OpBit::GdnStep) | op_bit(OpBit::GdnChunk) |
     op_bit(OpBit::QsaIndexAppend) | op_bit(OpBit::QsaSelect) | op_bit(OpBit::QsaDecodeAttn) |
     op_bit(OpBit::QsaPromptAttn) | op_bit(OpBit::PleBlock) | op_bit(OpBit::SharedExpertGated) |
-    op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+    op_bit(OpBit::RoutedSum) |
     op_bit(OpBit::RowProducts) | op_bit(OpBit::RowHcOpen) | op_bit(OpBit::RowGdn) | op_bit(OpBit::RowGdnKeep) |
     op_bit(OpBit::RowHistoryKeep) | op_bit(OpBit::RowBest) | op_bit(OpBit::RoutedAdd) |
     op_bit(OpBit::NormRope) | op_bit(OpBit::RowHcRead);
@@ -206,25 +204,8 @@ struct AddRowsArgs {
     backend::Stream stream;
 };
 
-/// Partial NEOX rope on q/k rows.  `x` is [rows][head_dim] FP32 in place (x may alias out); only the first
-/// `n_rot` dims rotate, with NEOX pairing pair (i, i + n_rot/2) (rope.hpp / rope.cu):
-///   out[i]        = a*cos - b*sin
-///   out[i+n_rot/2]= a*sin + b*cos
-/// `cos_tab`/`sin_tab` are device FP32 [max_pos][n_rot/2] built on the host in float64 with rope scaling folded
-/// in (rope_scaling.hpp); `pos_dev` is device int32 [rows] (capture-safe, never a host scalar).  M-RoPE 3-axis
-/// tables (vision) are outside v1: text positions are equal across all axes.
-struct RopeArgs {
-    float* x = nullptr;            ///< [rows][head_dim]
-    const int32_t* pos_dev = nullptr;  ///< [rows] device positions (cell indices)
-    const float* cos_tab = nullptr;    ///< [max_pos][n_rot/2]
-    const float* sin_tab = nullptr;    ///< [max_pos][n_rot/2]
-    int rows = 0;
-    int head_dim = 0;
-    int n_rot = 0;
-    backend::Stream stream;
-};
-
-/// rms_norm and then rope of up to three sets of vectors in one launch, with the bits of the two ops.
+/// Up to three sets of vectors in one launch: rms_norm, then the partial NEOX rope of the first n_rot values, pair
+/// (i, i + n_rot/2) = (a, b): a*cos - b*sin and a*sin + b*cos, the products with sin rounded, those with cos fused.
 struct NormRopeSet {
     const float* x = nullptr;       ///< vector i at i * stride
     int64_t stride = 0;             ///< in floats
@@ -237,7 +218,7 @@ struct NormRopeSet {
 struct NormRopeArgs {
     NormRopeSet sets[3];
     int n_sets = 0;
-    const float* cos_tab = nullptr;   ///< as RopeArgs
+    const float* cos_tab = nullptr;   ///< [max_pos][n_rot/2], built on the host in float64 with the rope scaling in it
     const float* sin_tab = nullptr;
     int n_rot = 0;
     float eps = 0.0f;
@@ -698,36 +679,12 @@ inline constexpr uint64_t shared_expert_scratch_bytes(int64_t rows, int64_t n_ff
 // Routed experts resident on the card
 // ---------------------------------------------------------------------------------------------------------------
 
-/// One expert to run on one row: its pack blob [gate | up | down] on the device and the row of x it reads.
-struct ExpertItem {
-    const uint8_t* blob = nullptr;
-    int64_t row = 0;
-};
-
 struct RoutedExpertsPlan {
     backend::QuantFormat gate_up_fmt = backend::QuantFormat::Unknown;  ///< gate then up, each [n_ff][n_embd]
     backend::QuantFormat down_fmt = backend::QuantFormat::Unknown;     ///< [n_embd][n_ff], right after up
     int n_embd = 0;
     int n_ff = 0;
 };
-
-///   out[i] = down_e @ (silu(gate_e @ x) * (up_e @ x))   for item i, with the arithmetic of
-/// backend/common/expert_math.hpp: the bits the CPU expert engine gives for the same expert and row.
-struct RoutedExpertsArgs {
-    const float* x = nullptr;           ///< device [rows][n_embd]
-    const ExpertItem* items = nullptr;  ///< device [n_items]
-    float* out = nullptr;               ///< device [n_items][n_embd]
-    int n_items = 0;
-    /// How many leading items come as runs of 8, then of 4, then of 2 items that share a blob; the rest are single.
-    int in_runs[3] = {0, 0, 0};
-    backend::Scratch scratch;
-    backend::Stream stream;
-};
-
-/// Scratch bytes RoutedExpertsArgs::scratch needs: gate, up and their product for every item.
-inline constexpr uint64_t routed_experts_scratch_bytes(int64_t n_items, int64_t n_ff) {
-    return (static_cast<uint64_t>(n_items) * 3 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
-}
 
 /// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
 /// in the prompt arithmetic, whatever the rows of its chunks and of a call: how a card cuts it does not change a bit.
@@ -755,14 +712,19 @@ struct PromptExpertsArgs {
     int n_experts = 0;
     int64_t n_items = 0;
     int64_t max_rows = 0;                    ///< the most items of one expert
-    backend::Scratch scratch;                ///< n_items * 2 * n_ff floats
+    backend::Scratch scratch;                ///< prompt_experts_scratch_bytes()
     backend::Stream stream;
 };
+
+/// Gate and up of every item.
+inline constexpr uint64_t prompt_experts_scratch_bytes(int64_t n_items, int64_t n_ff) {
+    return (static_cast<uint64_t>(n_items) * 2 * static_cast<uint64_t>(n_ff) * 4ull + 255ull) & ~255ull;
+}
 
 ///   out[r] = sum over k ascending of weights[r][k] * v[r][k]   (one FMA each), where v is card[src] for src >= 0 and
 /// host[r][k] for src < 0.
 struct RoutedSumArgs {
-    const float* card = nullptr;    ///< device [n_items][n_embd], RoutedExpertsArgs::out
+    const float* card = nullptr;    ///< device [n_items][n_embd], the experts' outputs
     const float* host = nullptr;    ///< device [rows][top_k][n_embd]
     const float* weights = nullptr; ///< device [rows][top_k]
     const int32_t* src = nullptr;   ///< device [rows][top_k]
@@ -945,7 +907,6 @@ struct Ops {
     backend::Result (*linear)(backend::Device& device, const LinearPlan& plan, const LinearArgs& args) = nullptr;
     backend::Result (*rms_norm)(backend::Device& device, const RmsNormArgs& args) = nullptr;
     backend::Result (*add_rows)(backend::Device& device, const AddRowsArgs& args) = nullptr;
-    backend::Result (*rope)(backend::Device& device, const RopeArgs& args) = nullptr;
     backend::Result (*hc_read)(backend::Device& device, const HcPlan& plan, const HcReadArgs& args) = nullptr;
     backend::Result (*hc_write)(backend::Device& device, const HcWriteArgs& args) = nullptr;
     backend::Result (*gdn_step)(backend::Device& device, const GdnPlan& plan, const GdnArgs& args) = nullptr;
@@ -960,8 +921,6 @@ struct Ops {
     backend::Result (*ple_block)(backend::Device& device, const PlePlan& plan, const PleArgs& args) = nullptr;
     backend::Result (*shared_expert_gated)(backend::Device& device, const SharedExpertGatedPlan& plan,
                                            const SharedExpertGatedArgs& args) = nullptr;
-    backend::Result (*routed_experts)(backend::Device& device, const RoutedExpertsPlan& plan,
-                                      const RoutedExpertsArgs& args) = nullptr;
     backend::Result (*routed_sum)(backend::Device& device, const RoutedSumArgs& args) = nullptr;
     /// Optional: a card they are not built for refuses, and its prompts run on the other ops.
     backend::Result (*prompt_products)(backend::Device& device, const PromptProductsArgs& args) = nullptr;
@@ -988,8 +947,8 @@ uint32_t required_ops(const Geometry& geometry);
 /// Registers this model's extension table with every old-GPU backend registry compiled into this build (legacy:
 /// ampere/turing/pascal/volta; modern: ampere/turing), mirroring qwen35's backend_ext::register_extensions().  In
 /// an upstream profile returns NotImplemented without side effects.  The table holds every portable CUDA
-/// op (linear/rms_norm/add_rows/rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
-/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_experts/routed_sum/routed_add and the row ops) in old-GPU builds.
+/// op (linear/rms_norm/add_rows/norm_rope/hc_read/hc_write/gdn_step/gdn_chunk/qsa_index_append/qsa_select/
+/// qsa_decode_attn/qsa_prompt_attn/ple_block/shared_expert_gated/routed_sum/routed_add and the row ops) in old-GPU builds.
 backend::Result register_extensions();
 
 /// The model-owned extension table pointer (every portable CUDA op in old-GPU builds, all-null in upstream
