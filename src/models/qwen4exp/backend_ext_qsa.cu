@@ -236,52 +236,121 @@ struct QsaSelectKernelArgs {
 
 constexpr int kIndexKeys = 4, kIndexHeads = 4, kIndexSteps = 4;   ///< keys of a warp, heads and elements of a lane read at once
 constexpr int64_t kScoreTile = 8 * kIndexKeys;                    ///< pooled keys one block scores
+constexpr int kScoreRows = 8;                                     ///< rows of a chunk it scores them for
+constexpr int kIndexDots = kIndexKeys * kIndexHeads;
+static_assert(kIndexDots == 16, "warp_sums fills a warp's five lane bits with sixteen sums");
 
-/// The score of a pooled key: the sum over the heads of its positive products.  A warp has every eighth key of the tile.
+/// a where the lane's bit is set, else b: the bits of one of them.
+__device__ __forceinline__ float lane_pick(uint32_t set, float a, float b) {
+    return __uint_as_float((__float_as_uint(a) & set) | (__float_as_uint(b) & ~set));
+}
+
+/// A step of warp_sums: the sums of 2 N registers, each in both lanes of a pair that `2 * off` apart, move into N.
+template <int N>
+__device__ __forceinline__ void warp_sums_step(const float (&v)[2 * N], float (&out)[N], int lane, int off) {
+    const uint32_t upper = (lane & 2 * off) ? ~0u : 0u;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[i] = lane_pick(upper, v[2 * i + 1], v[2 * i]);
+        out[i] += __shfl_xor_sync(0xFFFFFFFFu, out[i], off);
+    }
+}
+
+/// The warp's sums of 16 values a lane, each the sum that xor shuffles over 16, 8, 4, 2, 1 lanes give it alone, bit for
+/// bit: after a step a sum stands in both lanes of a pair, so from then on two share a register.  Sum i ends in sum_lane(i).
+__device__ __forceinline__ float warp_sums(float (&v)[kIndexDots], int lane) {
+    float v8[8], v4[4], v2[2], v1[1];
+#pragma unroll
+    for (int i = 0; i < kIndexDots; ++i) v[i] += __shfl_xor_sync(0xFFFFFFFFu, v[i], 16);
+    warp_sums_step<8>(v, v8, lane, 8);
+    warp_sums_step<4>(v8, v4, lane, 4);
+    warp_sums_step<2>(v4, v2, lane, 2);
+    warp_sums_step<1>(v2, v1, lane, 1);
+    return v1[0];
+}
+
+__device__ __forceinline__ int sum_lane(int i) { return (i >> 3 & 1) << 1 | (i >> 2 & 1) << 2 | (i >> 1 & 1) << 3 | (i & 1) << 4; }
+
+/// The score of a pooled key: the sum over the heads of its positive products.  A warp has every eighth key of the tile
+/// and holds its keys while the block's rows pass: the rows of a chunk read a long context's keys once for kScoreRows.
+template <int R>
 __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
-    const int64_t row = blockIdx.y;
-    const int32_t* st = a.steps + row * kQsaStepCount;
-    const int64_t n_kv = st[kQsaStepNKv];
-    const int64_t n_bid = st[kQsaStepNBid];
-    if (n_bid < 0 || n_kv <= 0) return;
-    const int64_t bmax = n_bid < a.max_blocks ? n_bid : a.max_blocks - 1, first = blockIdx.x * kScoreTile + (threadIdx.x >> 5);
-    if (first > bmax) return;
+    const int64_t row0 = static_cast<int64_t>(blockIdx.y) * R;
+    const int64_t first = blockIdx.x * kScoreTile + (threadIdx.x >> 5);
+    int64_t top = -1, last = -1;   // the last block a row scores, and the last pooled key a row reads
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int32_t* st = a.steps + min(row0 + r, a.rows - 1) * kQsaStepCount;
+        const int64_t n_kv = st[kQsaStepNKv];
+        const int64_t n_bid = st[kQsaStepNBid];
+        if ((n_bid < 0) | (n_kv <= 0)) continue;   // both reads leave together
+        top = max(top, min(n_bid, a.max_blocks - 1));
+        last = max(last, min(n_bid, a.max_blocks) - 1);
+    }
+    if (first > top) return;
     const int lane = threadIdx.x & 31, D = static_cast<int>(a.idx_dim), H = static_cast<int>(a.idx_heads);
-    float score[kIndexKeys];
+    const int mine = lane & (kIndexKeys - 1);   // the key whose score the lane collects
+    int from_lane[kIndexHeads];
 #pragma unroll
-    for (int k = 0; k < kIndexKeys; ++k) score[k] = 0.0f;
-    float key[kIndexKeys][kIndexSteps], q[kIndexHeads][kIndexSteps];
+    for (int h = 0; h < kIndexHeads; ++h) from_lane[h] = sum_lane(mine * kIndexHeads + h);
+    // Elements past the head's width are zeros in keys and queries: such a product changes at most the sign of a zero sum,
+    // and only sums above zero count.
+    float key[kIndexKeys][kIndexSteps], dead[kIndexSteps];
+#pragma unroll
+    for (int u = 0; u < kIndexSteps; ++u) dead[u] = lane + 32 * u < D ? a.dead[lane + 32 * u] : 0.0f;
 #pragma unroll
     for (int k = 0; k < kIndexKeys; ++k) {
-        const int64_t b = min(first + 8 * k, bmax);
-        const float* from = b == n_bid ? a.dead : a.pooled + b * a.pooled_stride;
+        const float* from = a.pooled + max(min(first + 8 * k, last), int64_t{0}) * a.pooled_stride;
 #pragma unroll
-        for (int u = 0; u < kIndexSteps; ++u) key[k][u] = from[min(lane + 32 * u, D - 1)];
+        for (int u = 0; u < kIndexSteps; ++u) key[k][u] = last >= 0 && lane + 32 * u < D ? from[lane + 32 * u] : 0.0f;
     }
-    for (int h0 = 0; h0 < H; h0 += kIndexHeads) {
+    for (int64_t row = row0; row < row0 + R && row < a.rows; ++row) {
+        const int32_t* st = a.steps + row * kQsaStepCount;
+        const int64_t n_kv = st[kQsaStepNKv];
+        const int64_t n_bid = st[kQsaStepNBid];
+        if (n_bid < 0 || n_kv <= 0) continue;
+        const int64_t bmax = n_bid < a.max_blocks ? n_bid : a.max_blocks - 1;
+        if (first > bmax) continue;
+        // the row's unfinished block has the dead key: it takes that key's place while the row passes
+        const int64_t tail = n_bid - first;
+        const bool swap = tail >= 0 && tail < 8 * kIndexKeys && tail % 8 == 0;
+        const auto dead_in = [&] {
 #pragma unroll
-        for (int h = 0; h < kIndexHeads; ++h) {
-            const float* from = a.q_idx + (row * H + min(h0 + h, H - 1)) * D;
+            for (int k = 0; k < kIndexKeys; ++k)
 #pragma unroll
-            for (int u = 0; u < kIndexSteps; ++u) q[h][u] = from[min(lane + 32 * u, D - 1)];
-        }
+                for (int u = 0; u < kIndexSteps; ++u) {
+                    const float was = key[k][u];
+                    if (tail == 8 * k) key[k][u] = dead[u], dead[u] = was;
+                }
+        };
+        if (swap) dead_in();
+        float score = 0.0f;
+        for (int h0 = 0; h0 < H; h0 += kIndexHeads) {
+            float dot[kIndexDots];
 #pragma unroll
-        for (int h = 0; h < kIndexHeads; ++h)
+            for (int h = 0; h < kIndexHeads; ++h) {
+                const float* from = a.q_idx + (row * H + min(h0 + h, H - 1)) * D;
+                float q[kIndexSteps];
 #pragma unroll
-            for (int k = 0; k < kIndexKeys; ++k) {
-                float dot = 0.0f;
+                for (int u = 0; u < kIndexSteps; ++u) q[u] = lane + 32 * u < D ? from[lane + 32 * u] : 0.0f;
 #pragma unroll
-                for (int u = 0; u < kIndexSteps; ++u) dot = lane + 32 * u < D ? fmaf(key[k][u], q[h][u], dot) : dot;
+                for (int k = 0; k < kIndexKeys; ++k) {
+                    float d = 0.0f;
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-                if (h0 + h < H && dot > 0.0f) score[k] += dot;
+                    for (int u = 0; u < kIndexSteps; ++u) d = fmaf(key[k][u], q[u], d);
+                    dot[k * kIndexHeads + h] = d;
+                }
             }
-    }
-    if (lane != 0) return;
+            const float sums = warp_sums(dot, lane);
 #pragma unroll
-    for (int k = 0; k < kIndexKeys; ++k) {
-        const int64_t b = first + 8 * k;
-        if (b <= bmax) scores[row * a.max_blocks + b] = b == n_bid && n_kv % a.idx_block != 0 ? score[k] + 1e9f : score[k];
+            for (int h = 0; h < kIndexHeads; ++h) {
+                const float sum = __shfl_sync(0xFFFFFFFFu, sums, from_lane[h]);
+                if (h0 + h < H && sum > 0.0f) score += sum;
+            }
+        }
+        const int64_t b = first + 8 * mine;
+        if (lane < kIndexKeys && b <= bmax) scores[row * a.max_blocks + b] = b == n_bid && n_kv % a.idx_block != 0 ? score + 1e9f : score;
+        if (swap) dead_in();
     }
 }
 
@@ -948,8 +1017,9 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
                            args.max_blocks,
                            args.cap};
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    const dim3 grid(static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile), static_cast<unsigned>(args.rows));
-    qsa_select_scores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
+    const unsigned tiles = static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile);
+    if (args.rows == 1) qsa_select_scores_kernel<1><<<tiles, 256, 0, stream>>>(ka, scores);
+    else qsa_select_scores_kernel<kScoreRows><<<dim3(tiles, static_cast<unsigned>((args.rows + kScoreRows - 1) / kScoreRows)), 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
     qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), kTopkThreads, 0, stream>>>(ka, scores);
     return launch_check("qsa_select topk");
