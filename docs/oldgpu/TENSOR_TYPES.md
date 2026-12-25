@@ -59,6 +59,13 @@ cards: at most half of it, and none that leaves less than 11 GiB available. What
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 
+## Same output on every card?
+
+For Qwen4 and Flash-Next, up to 64 prompt tokens read at once and every generated token give the same bits on all cards.
+Longer prompts are read with rounded activations: RTX 20 and RTX 30 agree, a GTX 10 differs slightly from them, because
+its prompt attention has no tensor cores to use. In a split of a GTX 10 and an RTX both cards leave them out, so the
+output does not depend on which card has which layer.
+
 ## NVFP4 and FP8
 
 These need the FP4 and FP8 tensor cores of newer cards. Old cards have none, so the types bring no speed here: the

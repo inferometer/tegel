@@ -70,6 +70,46 @@ int main() {
     check(park_wait_ms_for(0.004) == 54, "a ripening under the guard still opens the wait", f(park_wait_ms_for(0.004)));
     check(park_wait_ms_for(0.0001) > 0 && park_wait_ms_for(-0.0001) == 0, "any positive due keeps the wait open");
 
+    // The disk tier's save: one write per pause, after the wait, however many turns came before it.
+    {
+        using basalt::program::serve::QuietSave;
+        QuietSave s;
+        int writes = 0;
+        double wrote_at = 0.0, last_turn = 0.0;
+        s.quiet(0.0);
+        check(s.due(1000.0) < 0.0, "no request yet: nothing to save", f(s.due(1000.0)));
+        for (double t = 1000.0; t < 3000.0; t += 1.0) {   // four turns a minute apart, each 20 s long, then quiet
+            const bool starts = t < 1240.0 && (int) (t - 1000.0) % 60 == 0;
+            const bool runs = t < 1240.0 && (int) (t - 1000.0) % 60 < 20;
+            if (starts) s.request();
+            if (runs) { last_turn = t + 1.0; continue; }
+            s.quiet(t);
+            if (s.due(t) == 0.0) { ++writes; wrote_at = t; s.saved(); }
+        }
+        check(writes == 1, "several turns inside the wait give one save", f(writes));
+        check(wrote_at == last_turn + QuietSave::kWait, "and it comes the whole wait after the last turn's end", f(wrote_at - last_turn));
+        s.request();
+        s.quiet(4000.0);
+        s.quiet(4200.0);   // a status line is no request
+        check(s.due(4250.0) == QuietSave::kWait - 250.0, "a line that is no request does not start the wait again", f(s.due(4250.0)));
+        s.request();
+        check(s.due(9999.0) < 0.0, "no save while a request runs", f(s.due(9999.0)));
+        s.quiet(10000.0);
+        s.refused(10300.0);   // no RAM or no room on the disk just then
+        check(s.due(10300.0) == 2 * QuietSave::kWait, "a refused save stays due, after a pause", f(s.due(10300.0)));
+        s.refused(10900.0);
+        check(s.due(10900.0) == 4 * QuietSave::kWait, "and the pauses grow", f(s.due(10900.0)));
+        s.stopped(11000.0);
+        check(s.due(11000.0) == 4 * QuietSave::kWait, "one that a line ended waits no longer than before", f(s.due(11000.0)));
+        for (int i = 0; i < 40; ++i) s.refused(20000.0);
+        check(s.due(20000.0) == QuietSave::kMost, "an hour at most", f(s.due(20000.0)));
+        s.saved();
+        check(s.due(99999.0) < 0.0, "a save ends it", f(s.due(99999.0)));
+        s.request();
+        s.quiet(100000.0);
+        check(s.due(100000.0) == QuietSave::kWait, "a request starts over", f(s.due(100000.0)));
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "ok");
     return failures;
 }
