@@ -2553,19 +2553,12 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
         if (!sync_stream("highest logits")) return false;
         top_listed_ = n;
     }
-    std::vector<TopLogit> all;
-    const int room = top_room(top_listed_);
-    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)}) {
-        if (card == nullptr) continue;
-        const TopLogit* list = card->h_top_ + (row - logits_from_) * room;
-        if (list->index >= room) return true;   // cut short: the whole row is needed
-        for (int i = 1; i <= list->index; ++i) all.push_back({list[i].value, list[i].index + static_cast<int32_t>(card->head_from_)});
-    }
-    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
-    for (const auto& [value, id] : all) {
-        out.ids.push_back(id);
-        out.logits.push_back(value);
-    }
+    model::ShortList all;
+    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)})
+        if (card != nullptr && !basalt::oldgpu::add_listed(card->h_top_ + (row - logits_from_) * top_room(top_listed_), top_listed_,
+                                                           static_cast<int32_t>(card->head_from_), all))
+            return true;   // cut short: the whole row is needed
+    out = std::move(all);
     return true;
 }
 

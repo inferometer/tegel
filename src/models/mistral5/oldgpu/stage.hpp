@@ -9,6 +9,7 @@
 #include "oldgpu/experts.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/top_logits.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 
@@ -54,6 +55,8 @@ public:
     bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
     /// The logits of row `row` of the last forward (the last stage).
     bool logits(int row, float* host, std::string& err);
+    /// Its `n` highest ones or a few more; an empty list where that takes the whole row.
+    bool shortlist(int row, int n, model::ShortList& out, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
@@ -97,6 +100,7 @@ private:
     bool take_host(T*& p, size_t count, std::string& err);
     const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
+    bool head(int row, std::string& err);
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     /// The stage's setup in the experts' terms, once its blocks are known.
@@ -145,7 +149,9 @@ private:
     int64_t score_cap_ = 0;
     int32_t* sel_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
-    float* logits_ = nullptr;
+    float *logits_ = nullptr, *top_logits_scratch_ = nullptr;
+    int logits_row_ = -1;   // the row of the last forward that logits_ holds
+    basalt::oldgpu::TopLogit *listed_ = nullptr, *listed_h_ = nullptr;
     // host memory the card reads or writes
     float* emb_h_ = nullptr;
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;

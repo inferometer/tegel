@@ -1,11 +1,14 @@
 // src/oldgpu/top_logits.hpp - the highest values of a few rows of logits, for a draw on the host that needs no others.
 #pragma once
 
+#include "model/host_sampler.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace basalt::oldgpu {
 
@@ -29,5 +32,18 @@ inline constexpr int most_top(int cols) {
 /// list[r * top_room(n)].index of them follow that entry.  A number past the room for them says that the list is cut short.
 /// x, `list` and `scratch` are on the card.
 cudaError_t top_logits(const float* x, int rows, int cols, int n, TopLogit* list, float* scratch, cudaStream_t stream);
+
+/// Puts a row's list, on the host now, behind the tokens in `out`; its first value is token `from`'s, after all of them.
+/// False when it was cut short.
+inline bool add_listed(const TopLogit* list, int n, int32_t from, model::ShortList& out) {
+    if (list->index >= top_room(n)) return false;
+    std::vector<TopLogit> all(list + 1, list + 1 + list->index);
+    std::sort(all.begin(), all.end(), [](const TopLogit& a, const TopLogit& b) { return a.index < b.index; });
+    for (const TopLogit& t : all) {
+        out.ids.push_back(from + t.index);
+        out.logits.push_back(t.value);
+    }
+    return true;
+}
 
 }  // namespace basalt::oldgpu

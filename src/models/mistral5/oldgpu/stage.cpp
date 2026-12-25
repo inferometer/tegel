@@ -17,6 +17,7 @@ namespace basalt::models::mistral5::oldgpu {
 namespace {
 
 constexpr int kF32 = 0;
+constexpr size_t kListed = basalt::oldgpu::top_room(basalt::oldgpu::kMostTop);
 
 bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -199,7 +200,9 @@ bool Stage::buffers(std::string& err) {
             return false;
         top_scratch_ = a, attend_scratch_ = b;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err))) return false;
+    if (head_.w && (!take(logits_, static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) ||
+                    !take(top_logits_scratch_, basalt::oldgpu::kTopScratch, what, err) || !take(listed_, kListed, what, err) || !take_host(listed_h_, kListed, err)))
+        return false;
     if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
     if (!take_host(pos_h_, R, err) || !take_host(ids_h_, R * k, err) || !take_host(lat_h_, R * L, err) || !take_host(pairs_h_, R * k * L, err) ||
         !take_host(off_h_, R * k, err))
@@ -383,6 +386,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     const size_t E = static_cast<size_t>(g_.n_embd);
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, err)) return false;
     chunk_pos_ = pos0;
+    logits_row_ = -1;
     const bool cores = prompt && rows > kFewRows;   // the tensor-core products, whose sums round otherwise than a row's
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
     if (!good(cudaMemcpyAsync(pos_, pos_h_, static_cast<size_t>(rows) * 4, cudaMemcpyHostToDevice, stream_), "the positions", err)) return false;
@@ -434,17 +438,43 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     return false;
 }
 
-bool Stage::logits(int row, float* host, std::string& err) try {
-    const core::OnDevice on(s_.device);
+/// Starts the output head over a row of the last forward, unless logits_ holds it.
+bool Stage::head(int row, std::string& err) {
+    if (logits_row_ == row) return true;
     const size_t at = static_cast<size_t>(row) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
     stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
-    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err) ||
+    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err)) return false;
+    logits_row_ = row;
+    return true;
+}
+
+bool Stage::logits(int row, float* host, std::string& err) try {
+    const core::OnDevice on(s_.device);
+    if (!head(row, err) ||
         !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(g_.n_vocab) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err))
         return false;
     std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
+    return true;
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Stage::shortlist(int row, int n, model::ShortList& out, std::string& err) try {
+    out = {};
+    const int vocab = static_cast<int>(g_.n_vocab);
+    if (n > basalt::oldgpu::most_top(vocab)) return true;
+    const core::OnDevice on(s_.device);
+    if (!head(row, err) ||
+        !good(basalt::oldgpu::top_logits(logits_, 1, vocab, n, listed_, top_logits_scratch_, stream_), "the highest logits", err) ||
+        !good(cudaMemcpyAsync(listed_h_, listed_, static_cast<size_t>(basalt::oldgpu::top_room(n)) * sizeof(*listed_), cudaMemcpyDeviceToHost, stream_),
+              "the highest logits", err) ||
+        !good(cudaStreamSynchronize(stream_), "the highest logits", err))
+        return false;
+    if (!basalt::oldgpu::add_listed(listed_h_, n, 0, out)) out = {};
     return true;
 } catch (const std::exception& e) {
     err = e.what();

@@ -242,6 +242,11 @@ bool Model::logits(int row, std::vector<float>& out) {
     return stages_.back()->logits(row, out.data(), err_);
 }
 
+bool Model::shortlist(int row, int n, model::ShortList& out) {
+    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    return stages_.back()->shortlist(row, n, out, err_);
+}
+
 void Model::running_state(core::RunningState& s) const {
     first_->running_state(s.regions);
     s.stream = first_->stream();
