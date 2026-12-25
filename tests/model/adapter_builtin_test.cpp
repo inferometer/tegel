@@ -289,7 +289,11 @@ int main(int argc, char** argv) {
 #else
         {"mistral5", {"fp8", "int8"}, {}},
 #endif
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"museglimmer", {"fp16"}, {}},
+#else
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+#endif
         {"nemotronh", {"fp16"}, {}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
@@ -416,8 +420,8 @@ int main(int argc, char** argv) {
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
-            if (arch == "mistral5" || arch == "qwen35") {
-                const char* text = arch == "qwen35" ? "An old-GPU build keeps Qwen3.8-27B in `fp16` alone" : "an old-GPU build takes `fp16` alone";
+            if (arch == "mistral5" || arch == "qwen35" || arch == "museglimmer") {
+                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone" : "An old-GPU build keeps Qwen3.8-27B and Muse Glimmer 1.5 in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }
