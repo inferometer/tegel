@@ -976,12 +976,21 @@ void test_prompt_products() {
     };
     for (const Shape& sh : {Shape{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, Shape{QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
                             Shape{QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
-                            Shape{QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640}}) {
+                            Shape{QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
+                            Shape{QuantFormat::NVFP4, QuantFormat::NVFP4, 2048, 512}, Shape{QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}}) {
         const int n_expert = 7, top_k = 2;
-        const int64_t gb = math::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = math::row_bytes(sh.down, sh.F) * sh.N;
-        const int64_t step = gb + db + 256;   // zeros after each down matrix
+        const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
+        const int64_t step = gb + db + 256;   // zeros after each down matrix, or its scales
         std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
         for (int e = 0; e < n_expert; ++e) {
+            if (sh.gu == QuantFormat::NVFP4) {
+                const auto g = oldgpu_test::random_rows(sh.gu, 2 * sh.F, sh.N, rng()), d = oldgpu_test::random_rows(sh.down, sh.N, sh.F, rng());
+                const float scales[4] = {0.0011f * static_cast<float>(e + 1), 0.02f, 0.3f / static_cast<float>(e + 1), 0.0f};
+                std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
+                std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
+                std::memcpy(blobs.data() + e * step + gb + db, scales, sizeof scales);
+                continue;
+            }
             const auto g = mat(sh.gu, 2 * sh.F, sh.N), d = mat(sh.down, sh.N, sh.F);
             std::memcpy(blobs.data() + e * step, g->raw.data(), static_cast<size_t>(gb));
             std::memcpy(blobs.data() + e * step + gb, d->raw.data(), static_cast<size_t>(db));
@@ -1000,6 +1009,7 @@ void test_prompt_products() {
         cp.down_fmt = sh.down;
         cp.gate_up_weights = blobs.data();
         cp.down_weights = blobs.data() + gb;
+        cp.scale_tail = sh.gu == QuantFormat::NVFP4;
         cp.gate_up_expert_stride = cp.down_expert_stride = step;
         cp.gated = true;
         std::vector<float> slots(ids.size() * static_cast<size_t>(sh.N));

@@ -7,7 +7,7 @@
 //   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
 //     header/lines/order/unknown-type/total-mismatch refusals;
 //   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
-//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter/hc_fp8 requests, dense-card fit
+//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter requests, dense-card fit
 //     and host-RAM overrun;
 //   * plan_oldgpu success with a complete fake extension: dense pack and MoE pack, single card and mixed sm86/sm75
 //     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
@@ -398,7 +398,7 @@ void test_experts_layout_parser() {
           "parse 40-layer local layout");
 
     ExpertsLayoutSummary bad;
-    check(!parse_experts_layout("0 23 12 0 1703936\n", bad, err) && contains(err, "before the '# experts v5' header"),
+    check(!parse_experts_layout("0 23 12 0 1703936\n", bad, err) && contains(err, "before the '# experts v6' header"),
           "layout line without header refused");
     check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes (n_expert 256, total 0)\n"
                                 "1 23 12 0 1703936\n0 23 12 436207616 1703936\n",
@@ -418,6 +418,10 @@ void test_experts_layout_parser() {
     check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes\n0 23 12 0 1703936\n", bad, err) &&
               contains(err, "no valid n_expert"),
           "missing n_expert refused");
+    ExpertsLayoutSummary scaled;
+    check(parse_experts_layout("# experts v6: layer gu_type d_type offset blob_bytes (n_expert 256, total 452988928)\n0 40 40 0 1769488\n", scaled, err) &&
+              scaled.gate_up_fmt[0] == QuantFormat::NVFP4 && scaled.expert_count() == 256,
+          "parse a v6 layout with NVFP4 blobs");
     ExpertsLayoutSummary nonuniform;
     const std::string mixed = "# experts v5: layer gu_type d_type offset blob_bytes (n_expert 4, total 0)\n"
                               "0 23 12 0 100\n1 8 12 400 200\n";
@@ -503,9 +507,15 @@ void test_planner_refusals() {
         g_none_fmt = QuantFormat::IQ4_XS;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
         g_none_fmt = QuantFormat::Unknown;
-        check(!p.supported && contains(p.reason, "weight format IQ4_XS for routed expert gate/up") &&
+        check(p.supported, "an expert format the codec does not know is left to the runtime");
+    }
+    {
+        g_none_fmt = QuantFormat::Q6_K;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        g_none_fmt = QuantFormat::Unknown;
+        check(!p.supported && contains(p.reason, "weight format Q6_K for output head") &&
                   contains(p.reason, "unsupported by this backend"),
-              "unsupported IQ4_XS expert format refused with role");
+              "unsupported Q6_K head format refused with role");
     }
     {
         g_repack_fmt = QuantFormat::BF16;
@@ -530,7 +540,7 @@ void test_planner_refusals() {
         }
     }
 
-    // 5. Request-level refusals: vision, drafter, drafter pack, hc_fp8 pack, dense OOM, host RAM overrun.
+    // 5. Request-level refusals: vision, drafter, dense OOM, host RAM overrun.
     {
         PlanOptions o = text_options();
         o.vision_requested = true;
@@ -542,20 +552,6 @@ void test_planner_refusals() {
         o.drafter_requested = true;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
         check(!p.supported && contains(p.reason, "MTP/DFlash2/DMTP drafters are not implemented"), "drafter request refused");
-    }
-    {
-        PackSurvey with_drafter = pack;
-        with_drafter.has_drafter_pack = true;
-        const OldGpuPlan p = plan_oldgpu(with_drafter, {survey_for(*f.dev, &g_ops, free8)}, text_options());
-        check(!p.supported && contains(p.reason, "pack carries an MTP/DFlash2/DMTP drafter section"),
-              "drafter pack refused");
-    }
-    {
-        PackSurvey hcfp8 = pack;
-        hcfp8.has_hc_fp8_section = true;
-        const OldGpuPlan p = plan_oldgpu(hcfp8, {survey_for(*f.dev, &g_ops, free8)}, text_options());
-        check(!p.supported && contains(p.reason, "Blackwell hc_fp8 hyper-connection rows"),
-              "hc_fp8 pack refused");
     }
     {
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, 2 * kGiB)}, text_options());

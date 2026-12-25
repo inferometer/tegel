@@ -14,6 +14,7 @@
 //   * tools/convert/model_sections.py (dense.index / experts / experts.layout),
 //   * include/basalt/models/qwen4exp/kernels/{ngram,rope}.hpp (host n-gram hash + float64 rope table).
 #include "basalt/models/qwen4exp/oldgpu_runtime.hpp"
+#include "basalt/models/qwen4exp/oldgpu_plan.hpp"
 
 #if defined(BASALT_TEGEL_OLDGPU)
 
@@ -33,6 +34,7 @@
 #include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "oldgpu/miss_share.hpp"
+#include "oldgpu/pack_form.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/top_logits.hpp"
 #include "basalt/spec/draft_policy.hpp"
@@ -55,6 +57,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -121,6 +125,7 @@ struct MetaTensor {
     int64_t row_bytes = 0;
     uint64_t bytes = 0;
     const uint8_t* data = nullptr;   // in the mapped pack
+    const uint8_t* scales = nullptr;   // where the pack has int8 or FP8 rows (`data`) with a scale each: stored() makes `fmt` of them
 };
 
 struct DenseRow {
@@ -137,9 +142,10 @@ struct ExpertLayoutRow {
     QuantFormat gu_fmt = QuantFormat::Unknown;
     QuantFormat down_fmt = QuantFormat::Unknown;
     uint64_t offset = 0;       // inside the experts section
-    uint64_t blob_bytes = 0;   // one expert: [gate_up][down]
+    uint64_t blob_bytes = 0;   // one expert: [gate_up][down][NVFP4's scales]
     uint64_t gu_bytes = 0;     // gate_up bytes inside one blob
     uint64_t down_bytes = 0;
+    uint64_t scale_bytes = 0;  // the FP32 scales {gate, up, down, 0} behind an NVFP4 expert's down rows
 };
 
 /// `f` on a thread of its own, or here where the system starts no more of them.
@@ -679,6 +685,7 @@ private:
     bool parse_meta_tensor(const std::string& name, const core::Json& t, const uint8_t* section, uint64_t section_bytes, MetaTensor& out);
     bool map_pack(const core::ModelFile& file, platform::MappedFile& map);
     bool read_tensors(const core::ModelFile& file, const platform::MappedFile& map);
+    bool read_row_forms(const core::ModelFile& file, const platform::MappedFile& map);
     bool read_dense_index(const core::ModelFile& file, const platform::MappedFile& map, const std::string& pool);
     bool read_expert_layout(const core::ModelFile& file, const std::string& section, int64_t first, std::vector<ExpertLayoutRow>& out);
     bool load_plans();
@@ -1041,6 +1048,76 @@ bool OldGpuQwen4Runtime::read_tensors(const core::ModelFile& file, const platfor
     return true;
 }
 
+/// The matrices the pack holds only as rows for newer cards, into meta_tensors_: int8 codes with an FP32 scale a row (dense_i8,
+/// head_i8), which become Q8_0, and E4M3 codes with a BF16 scale a row (hc_fp8), which become BF16.
+bool OldGpuQwen4Runtime::read_row_forms(const core::ModelFile& file, const platform::MappedFile& map) {
+    const auto add = [&](const std::string& name, const char* section, const core::Json* rows, const core::Json* cols, uint64_t codes, const core::Json* scales, bool fp8) {
+        const core::ModelFile::Section* s = file.find(section);
+        const bool sized = s != nullptr && s->offset <= map.size() && s->bytes <= map.size() - s->offset && rows != nullptr && rows->is_number() && cols != nullptr &&
+                           cols->is_number() && scales != nullptr && scales->is_number();
+        const uint64_t r = sized ? rows->u64() : 0, c = sized ? cols->u64() : 0;
+        if (r == 0 || c == 0 || r >> 31 != 0 || c >> 31 != 0 || c % 32 != 0 || codes > s->bytes || r * c > s->bytes - codes || scales->u64() > s->bytes ||
+            r * (fp8 ? 2 : 4) > s->bytes - scales->u64()) {
+            err_ = std::string("meta.") + section + ": " + name + " is malformed or lies outside the section";
+            return false;
+        }
+        MetaTensor t;
+        t.fmt = fp8 ? QuantFormat::BF16 : QuantFormat::Q8_0;
+        t.type_id = static_cast<int>(t.fmt);
+        t.rows = static_cast<int64_t>(r), t.cols = static_cast<int64_t>(c);
+        t.row_bytes = fp8 ? 2 * t.cols : t.cols / 32 * 34;
+        t.bytes = r * static_cast<uint64_t>(t.row_bytes);
+        t.data = map.data() + s->offset + codes, t.scales = map.data() + s->offset + scales->u64();
+        meta_tensors_.emplace(name, t);
+        return true;
+    };
+    const core::Json& meta = file.meta();
+    if (const core::Json* head = meta.get("head_i8"); head != nullptr && !add("output.weight", "head_i8", head->get("out"), head->get("in"), 0, head->get("scales_offset"), false)) return false;
+    for (const bool fp8 : {false, true}) {
+        const char* section = fp8 ? "hc_fp8" : "dense_i8";
+        const core::Json* record = meta.get(section);
+        const core::Json* tensors = record != nullptr ? record->get("tensors") : nullptr;
+        if (tensors == nullptr || !tensors->is_object()) continue;
+        for (const auto& [name, t] : tensors->members) {
+            const core::Json* codes = t.get(fp8 ? "codes" : "offset");
+            if (!add(name, section, t.get(fp8 ? "rows" : "out"), t.get(fp8 ? "cols" : "in"), codes != nullptr && codes->is_number() ? codes->u64() : ~uint64_t{0},
+                     t.get(fp8 ? "scales" : "scales_offset"), fp8))
+                return false;
+        }
+    }
+    return true;
+}
+
+/// `rows` rows of `t` from `first` on, in its format; `made` holds them where the pack has another form. A row's FP32 scale is
+/// rounded to FP16, and a product of FP8 code and scale to BF16.
+const uint8_t* stored(const MetaTensor& t, int64_t first, int64_t rows, std::vector<uint8_t>& made) {
+    if (t.scales == nullptr) return t.data + first * t.row_bytes;
+    made.resize(static_cast<size_t>(rows * t.row_bytes));
+    const bool fp8 = t.fmt == QuantFormat::BF16;
+    if (!fp8) basalt::oldgpu::to_blocks(static_cast<int>(QuantFormat::I8), t.data, t.rows, t.cols, first, rows, made.data());
+    std::string err;
+    (void) in_parts(static_cast<int>(rows), err, [&](int from, int to, std::string&) {
+        for (int64_t r = from; r < to; ++r) {
+            uint8_t* row = made.data() + r * t.row_bytes;
+            if (fp8) {
+                uint16_t scale, value;
+                std::memcpy(&scale, t.scales + 2 * (first + r), 2);
+                for (int64_t c = 0; c < t.cols; ++c) {
+                    value = kernels::bf16_from_f32(backend::lowbit::e4m3_to_f32(t.data[(first + r) * t.cols + c]) * kernels::f32_from_bf16(scale));
+                    std::memcpy(row + 2 * c, &value, 2);
+                }
+            } else {
+                float scale;
+                std::memcpy(&scale, t.scales + 4 * (first + r), 4);
+                const ggml_fp16_t half = ggml_fp32_to_fp16(scale);
+                for (int64_t at = 0; at < t.row_bytes; at += 34) std::memcpy(row + at, &half, 2);
+            }
+        }
+        return true;
+    });
+    return made.data();
+}
+
 /// The index of the section `pool`, into dense_rows_.
 bool OldGpuQwen4Runtime::read_dense_index(const core::ModelFile& file, const platform::MappedFile& map, const std::string& pool) {
     const core::ModelFile::Section* section = file.find(pool);
@@ -1099,7 +1176,7 @@ bool OldGpuQwen4Runtime::read_dense_index(const core::ModelFile& file, const pla
     return true;
 }
 
-/// The layout of an experts section (v5: a line per layer: layer gu_type down_type offset blob_bytes), whose layers are `first` on.
+/// The layout of an experts section (v5 and v6: a line per layer: layer gu_type down_type offset blob_bytes), whose layers are `first` on.
 bool OldGpuQwen4Runtime::read_expert_layout(const core::ModelFile& file, const std::string& section, int64_t first,
                                             std::vector<ExpertLayoutRow>& out) {
     const uint64_t bytes = file.find(section) != nullptr ? file.find(section)->bytes : 0;
@@ -1115,11 +1192,11 @@ bool OldGpuQwen4Runtime::read_expert_layout(const core::ModelFile& file, const s
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line[0] == '#') {
-            if (line.find("experts v5") != std::string::npos) header = true;
+            if (experts_header(line)) header = true;
             continue;
         }
         if (!header) {
-            err_ = section + ".layout: data line before the '# experts v5' header";
+            err_ = section + ".layout: data line before the '# experts v6' header";
             return false;
         }
         std::istringstream ls(line);
@@ -1161,9 +1238,10 @@ bool OldGpuQwen4Runtime::read_expert_layout(const core::ModelFile& file, const s
         if (!row_bytes_for_format(row.down_fmt, gm_.n_ff, down_row_bytes, err_)) return false;
         row.gu_bytes = static_cast<uint64_t>(2 * gm_.n_ff) * static_cast<uint64_t>(gu_row_bytes);
         row.down_bytes = static_cast<uint64_t>(gm_.n_embd) * static_cast<uint64_t>(down_row_bytes);
-        if (row.gu_bytes + row.down_bytes != blob) {
+        row.scale_bytes = basalt::oldgpu::scale_tail(gu_type, down_type);
+        if (const uint64_t want = row.gu_bytes + row.down_bytes + row.scale_bytes; want != blob) {
             err_ = section + ".layout: layer " + std::to_string(layer) + " blob " + std::to_string(blob) +
-                   " disagrees with gate_up+down bytes " + std::to_string(row.gu_bytes + row.down_bytes);
+                   " disagrees with its matrices' bytes " + std::to_string(want);
             return false;
         }
         if (off != expected_offset) {
@@ -1214,7 +1292,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         return false;
     }
     expert_layers_.assign(static_cast<size_t>(gm_.n_layers), ExpertLayoutRow{});
-    if (!read_tensors(model_file_, map_) || !read_dense_index(model_file_, map_, "dense") ||
+    if (!read_tensors(model_file_, map_) || !read_row_forms(model_file_, map_) || !read_dense_index(model_file_, map_, "dense") ||
         !read_expert_layout(model_file_, "experts", 0, expert_layers_))
         return false;
 
@@ -1452,12 +1530,14 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
         return false;
     }
     backend::WeightView view;
+    std::vector<uint8_t> made;
+    const int64_t from = count > 0 ? first : 0, n = count > 0 ? count : rows;   // the rows to load
     const auto dit = dense_rows_.find(name);
-    if (dit == dense_rows_.end()) {
+    if (dit == dense_rows_.end() && meta_tensors_.count(name) == 0) {
         err_ = name + " is not listed in dense.index";
         return false;
     }
-    const DenseRow& dr = dit->second;
+    const DenseRow dr = dit != dense_rows_.end() ? dit->second : DenseRow{};
     if (dr.dst_bytes > 0 && !from_source) {
         QuantFormat fmt = QuantFormat::Unknown;
         int64_t elem_bytes = 0;
@@ -1477,12 +1557,9 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
                    std::to_string(cols) + ")";
             return false;
         }
-        view.data = dr.data;
         view.fmt = fmt;
-        view.rows = rows;
-        view.cols = cols;
         view.row_bytes = static_cast<int64_t>(dr.dst_bytes / static_cast<uint64_t>(rows));
-        view.bytes = static_cast<int64_t>(dr.dst_bytes);
+        view.data = dr.data + from * view.row_bytes;
     } else {
         const auto mit = meta_tensors_.find(name);
         if (mit == meta_tensors_.end()) {
@@ -1495,18 +1572,13 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
                    ") disagrees with requested (" + std::to_string(rows) + " x " + std::to_string(cols) + ")";
             return false;
         }
-        view.data = mt.data;
         view.fmt = mt.fmt;
-        view.rows = rows;
-        view.cols = cols;
         view.row_bytes = mt.row_bytes;
-        view.bytes = static_cast<int64_t>(mt.bytes);
+        view.data = stored(mt, from, n, made);
     }
-    if (count > 0) {
-        view.data = static_cast<const uint8_t*>(view.data) + first * view.row_bytes;
-        view.rows = rows = count;
-        view.bytes = count * view.row_bytes;
-    }
+    rows = view.rows = n;
+    view.cols = cols;
+    view.bytes = n * view.row_bytes;
     if (!backend_ext::linear_format_supported(view.fmt)) {
         err_ = name + ": format " + backend::quant_format_name(view.fmt) + " is not supported by the Qwen4 extension";
         return false;
@@ -1692,6 +1764,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
         L.cpu.gate_up_expert_stride = static_cast<int64_t>(ex.blob_bytes);
         L.cpu.down_expert_stride = static_cast<int64_t>(ex.blob_bytes);
         L.cpu.gated = true;
+        L.cpu.scale_tail = ex.scale_bytes != 0;
         L.cpu.flags = 0;  // ActivationKind::SwiGLU == 0
 
         const bool qsa = (l % gm_.qsa_interval) == (gm_.qsa_interval - 1);
@@ -3883,7 +3956,8 @@ double OldGpuQwen4Runtime::head_speed() {
     p.x = reinterpret_cast<const float*>(d + weights);
     p.out = reinterpret_cast<float*>(d + weights + x);
     double best = 0.0;
-    bool ok = cudaMemcpy(d, w.data, static_cast<size_t>(p.rows * w.row_bytes), cudaMemcpyHostToDevice) == cudaSuccess &&
+    std::vector<uint8_t> made;
+    bool ok = cudaMemcpy(d, stored(w, 0, p.rows, made), static_cast<size_t>(p.rows * w.row_bytes), cudaMemcpyHostToDevice) == cudaSuccess &&
               cudaMemset(d + weights, 0, x) == cudaSuccess;
     for (int round = 0; ok && round < 12; ++round) {   // the first ones wake the card's clocks
         constexpr int kTimes = 16;
@@ -3920,8 +3994,9 @@ double OldGpuQwen4Runtime::product_speed() {
     la.rows = static_cast<int>(kPieceRows);
     la.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     double best = 0.0;
+    std::vector<uint8_t> made;
     bool ok = ext_.prompt_products(device_, pa).ok() && cudaMemset(d, 0, weights + x) == cudaSuccess &&
-              cudaMemcpy(d, w.data, static_cast<size_t>(w.bytes), cudaMemcpyHostToDevice) == cudaSuccess;
+              cudaMemcpy(d, stored(w, 0, w.rows, made), static_cast<size_t>(w.bytes), cudaMemcpyHostToDevice) == cudaSuccess;
     backend_ext::cuda::prompt_arithmetic(true);
     for (int round = 0; ok && round < 12; ++round) {   // the first ones wake the card's clocks
         constexpr int kTimes = 8;

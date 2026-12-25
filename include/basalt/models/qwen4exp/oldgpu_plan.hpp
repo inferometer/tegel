@@ -47,6 +47,8 @@ struct ExpertsLayoutSummary {
     uint64_t expert_count() const;
 };
 
+/// Whether a comment line begins an experts.layout this runtime reads: v5, or v6, whose NVFP4 blobs end in their scales.
+bool experts_header(const std::string& line);
 /// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not 0..n-1,
 /// types are unknown, or the totals disagree.
 bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err);
@@ -82,9 +84,7 @@ struct PackSurvey {
     bool has_ple_table = false;
     bool has_dense_section = true;
     bool has_vision_pack = false;
-    bool has_drafter_pack = false;   ///< pack carries MTP/DFlash2/DMTP sections
     bool has_hc8_section = false;
-    bool has_hc_fp8_section = false; ///< pack carries Blackwell hc_fp8 rows (not supported by old-GPU v1)
 
     /// Bytes of active dense weights (dense section + the gguf tensors read in their own form) the cards load.
     uint64_t dense_load_bytes() const;
@@ -107,7 +107,6 @@ struct PlanOptions {
     bool split = false;               ///< the layers are divided over the cards, and the dense weights with them
     bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
-    bool allow_drafter_pack = false;  ///< if false, a pack carrying drafter sections is refused
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t host_ram_bytes = 0;      ///< optional known host RAM (0: not checked)
 };

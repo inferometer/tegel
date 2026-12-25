@@ -2,6 +2,7 @@
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/row_experts.hpp"
 
 #include <algorithm>
 #include <array>
@@ -175,7 +176,13 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     m.ld_dst = 2 * F;
     p->context->run(m, stream);
 
-    mmq::swiglu_clamped_quantize(gu, nullptr, p->activations, down_type, args.n_items, F, 0.0f, stream, nullptr, true);
+    mmq::ClampedTails scales;
+    scales.ptrs = reinterpret_cast<const uint8_t* const*>(args.gate_up);
+    scales.tail_off = mmq::matrix_bytes(gu_type, 2 * F, N) + mmq::matrix_bytes(down_type, N, F);
+    scales.bounds = args.bounds;
+    scales.n = args.n_experts;
+    mmq::swiglu_clamped_quantize(gu, nullptr, p->activations, down_type, args.n_items, F, 0.0f, stream,
+                                 basalt::oldgpu::scale_tail(gu_type, down_type) != 0 ? &scales : nullptr, true);
     m.type = down_type;
     m.w_rows = N;
     m.w_cols = F;

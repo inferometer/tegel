@@ -150,6 +150,8 @@ uint64_t ExpertsLayoutSummary::expert_count() const {
     return static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(n_expert);
 }
 
+bool experts_header(const std::string& line) { return line.find("experts v5") != std::string::npos || line.find("experts v6") != std::string::npos; }
+
 bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err) {
     out = ExpertsLayoutSummary{};
     err.clear();
@@ -162,7 +164,7 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
         const std::string line = trim(raw);
         if (line.empty()) continue;
         if (line[0] == '#') {
-            if (line.find("experts v5") != std::string::npos) {
+            if (experts_header(line)) {
                 header = true;
                 uint64_t n_expert = 0;
                 if (!header_number(line, "n_expert", n_expert) || n_expert == 0 || n_expert > 65536) {
@@ -176,7 +178,7 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
             continue;
         }
         if (!header) {
-            err = "experts.layout has a layer line before the '# experts v5' header";
+            err = "experts.layout has a layer line before the '# experts v6' header";
             return false;
         }
         std::istringstream ls(line);
@@ -256,16 +258,6 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         add_refusal(global_refusals,
                     "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 path (start without a "
                     "drafter; drafter ops are a later phase)");
-    }
-    if (pack.has_drafter_pack && !options.allow_drafter_pack) {
-        add_refusal(global_refusals,
-                    "pack carries an MTP/DFlash2/DMTP drafter section, which old-GPU Qwen4 v1 cannot run; convert a "
-                    "pack without the drafter sections or wait for the drafter phase");
-    }
-    if (pack.has_hc_fp8_section) {
-        add_refusal(global_refusals,
-                    "pack carries Blackwell hc_fp8 hyper-connection rows (meta.hc_fp8); old-GPU Qwen4 v1 needs the "
-                    "BF16 hyper-connection matrices of a compat-bf16 pack");
     }
     if (pack.geo.has_ple && !pack.has_ple_table) {
         add_refusal(global_refusals,
@@ -356,12 +348,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
             for (QuantFormat f : pack.gguf_formats) {
                 check_format(survey, f, TensorRole::Dense, "gguf dense projections (gguf_formats)", card);
             }
-            for (int64_t l = 0; l < pack.experts_layout.n_layers; ++l) {
-                check_format(survey, pack.experts_layout.gate_up_fmt[static_cast<size_t>(l)], TensorRole::ExpertGateUp,
-                             "routed expert gate/up (experts.layout)", card);
-                check_format(survey, pack.experts_layout.down_fmt[static_cast<size_t>(l)], TensorRole::ExpertDown,
-                             "routed expert down (experts.layout)", card);
-            }
+            // the runtime judges the routed experts' formats: the backend's codec has no part in them
             // KV format advertised by the backend codec.
             if (kv_format && (*kv_format == backend::KvFormat::F16 || *kv_format == backend::KvFormat::INT8)) {
                 const backend::KvFormatCaps kv_caps = backend::device_kv_format_caps(*survey.device);
