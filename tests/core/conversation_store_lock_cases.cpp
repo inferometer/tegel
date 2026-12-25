@@ -21,7 +21,7 @@ void put_failure_keeps_stored(const std::string& dir, uint64_t id) {
         CHECK(st.open(dir, id, 1ull << 30, err));
         CHECK(st.put(SavedConversation(img), 1ull << 30));
         st.flush();
-        CHECK(st.stats().files == 1 && st.holds(ids, {}, 0));
+        CHECK(st.stats().files == 1 && st.holds(ids, {}, true));
         const std::vector<std::string> names = files_of(dir, 0);
         CHECK(names.size() == 1);
         if (names.empty()) return;
@@ -33,10 +33,10 @@ void put_failure_keeps_stored(const std::string& dir, uint64_t id) {
         CHECK(basalt::platform::make_dirs(blocker));
         CHECK(st.put(SavedConversation(img), 1ull << 30));
         st.flush();
-        CHECK(st.stats().files == 1 && basalt::platform::file_size(path, sz) && st.holds(ids, {}, 0));
+        CHECK(st.stats().files == 1 && basalt::platform::file_size(path, sz) && st.holds(ids, {}, true));
         SavedConversation got;
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
-        const auto m = st.best(p.data(), p.size(), {}, 0);
+        const auto m = st.best(p.data(), p.size(), {}, true);
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, img.kv));
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(std::u8string(blocker.begin(), blocker.end())), ec);
@@ -47,11 +47,11 @@ void put_failure_keeps_stored(const std::string& dir, uint64_t id) {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         basalt::platform::unlock_file(held);
         st.flush();
-        CHECK(st.stats().files == 1 && st.holds(ids, {}, 0));
+        CHECK(st.stats().files == 1 && st.holds(ids, {}, true));
     }
     {   // after a restart the snapshot is there as before
         Store st;
-        CHECK(st.open(dir, id, 1ull << 30, err) && st.stats().files == 1 && st.holds(ids, {}, 0));
+        CHECK(st.open(dir, id, 1ull << 30, err) && st.stats().files == 1 && st.holds(ids, {}, true));
     }
     remove_dir(dir);
 }
@@ -134,7 +134,7 @@ void dir_lock_fail_closed(const std::string& dir, uint64_t id) {
         CHECK(st.open(dir, id, 1ull << 30, err));   // retry on the same object
         CHECK(st.stats().files == 1 && !basalt::platform::file_size(dir + "/marker.tmp", sz));
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
-        const auto m = st.best(p.data(), p.size(), {}, 0);
+        const auto m = st.best(p.data(), p.size(), {}, true);
         SavedConversation got;
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, x.kv));
         // clear() under a held directory lock drops nothing; after release it drops the conversation
@@ -154,10 +154,10 @@ void permanent_blockers_after_open(const std::string& dir, uint64_t id) {
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
     const SavedConversation img = image(ids, {});
     const auto stored = [&](Store& st) {
-        CHECK(st.stats().files == 1 && st.holds(ids, {}, 0));
+        CHECK(st.stats().files == 1 && st.holds(ids, {}, true));
         SavedConversation got;
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
-        const auto m = st.best(p.data(), p.size(), {}, 0);
+        const auto m = st.best(p.data(), p.size(), {}, true);
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, img.kv));
     };
     // the writer lock: .shared/writer replaced by a directory once a job is queued
@@ -187,7 +187,7 @@ void permanent_blockers_after_open(const std::string& dir, uint64_t id) {
         fresh.live.ids[0] ^= 0x5eed;   // a plain-vector copy: a distinct conversation, same shape
         CHECK(st.put(SavedConversation(fresh), 1ull << 30));
         st.flush();
-        CHECK(st.stats().files == 2 && st.holds(fresh.live.ids, {}, 0));
+        CHECK(st.stats().files == 2 && st.holds(fresh.live.ids, {}, true));
     }
     remove_dir(dir);
     // the directory lock: .shared/lock unlinked and replaced by a directory after the store opened
@@ -221,16 +221,16 @@ void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id) {
         Store a, b;
         CHECK(b.open(dir, id, 1ull << 30, err) && b.put(image(ids, {}), 1ull << 30));
         b.flush();
-        CHECK(a.open(dir, id, 1ull << 30, err) && a.holds(ids, {}, 0));
+        CHECK(a.open(dir, id, 1ull << 30, err) && a.holds(ids, {}, true));
         CHECK(b.put(image(other, {}), 1ull << 30));
         b.flush();
         CHECK(a.put(image(mine, {}), 1ull << 30));   // its write looks at what the other store placed
         a.flush();
-        CHECK(a.holds(other, {}, 0));
+        CHECK(a.holds(other, {}, true));
         CHECK(ConversationStoreFixture::read_buffers(a) == 0);   // no load has run
         const std::vector<int32_t> p = prompt_at(other, other.size());
         SavedConversation got;
-        CHECK(a.load(a.best(p.data(), p.size(), {}, 0), got, err));
+        CHECK(a.load(a.best(p.data(), p.size(), {}, true), got, err));
         CHECK(ConversationStoreFixture::read_buffers(a) > 0);
     }
     remove_dir(dir);
