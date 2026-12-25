@@ -764,31 +764,37 @@ void test_engine_has_the_oracle_bits() {
         p.down_fmt = down_fmt;
         p.gate_up_weights = gu.data();
         p.down_weights = down.data();
-        std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f), ff(static_cast<size_t>(n_ff));
-        for (int s = 0; s < rows * top_k; ++s) {
-            if (ids[s] < 0) continue;
-            const uint8_t* g = gu.data() + ids[s] * 2 * n_ff * gb;
-            const float* xr = x.data() + s / top_k * n_embd;
-            for (int f = 0; f < n_ff; ++f)
-                ff[static_cast<size_t>(f)] = expert_math::silu(common::cpu_detail::dot_row(gu_fmt, g + f * gb, n_embd, xr)) *
-                                             common::cpu_detail::dot_row(gu_fmt, g + (n_ff + f) * gb, n_embd, xr);
-            for (int d = 0; d < n_embd; ++d)
-                want[static_cast<size_t>(s * n_embd + d)] =
-                    common::cpu_detail::dot_row(down_fmt, down.data() + (ids[s] * n_embd + d) * db, n_ff, ff.data());
-        }
-        for (const int threads : {1, 0}) {
-            std::vector<float> got(want.size(), 7.0f);
-            CpuExpertArgs a;
-            a.plan = &p;
-            a.x = x.data();
-            a.slot_out = got.data();
-            a.rows = rows;
-            a.ids = ids;
-            a.top_k = top_k;
-            a.n_threads = threads;
-            check(common::run_cpu_expert(a, "test").ok(), "engine run ok");
-            check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
-                  (std::string(quant_format_name(gu_fmt)) + " engine output has the oracle's bits").c_str());
+        for (const bool capped : {false, true}) {
+            if (capped) p.gate_softcap = 4.0f, p.up_softcap = 25.0f;
+            std::vector<float> want(static_cast<size_t>(rows * top_k * n_embd), 7.0f), ff(static_cast<size_t>(n_ff));
+            for (int s = 0; s < rows * top_k; ++s) {
+                if (ids[s] < 0) continue;
+                const uint8_t* g = gu.data() + ids[s] * 2 * n_ff * gb;
+                const float* xr = x.data() + s / top_k * n_embd;
+                for (int f = 0; f < n_ff; ++f) {
+                    const float gate = common::cpu_detail::dot_row(gu_fmt, g + f * gb, n_embd, xr);
+                    const float up = common::cpu_detail::dot_row(gu_fmt, g + (n_ff + f) * gb, n_embd, xr);
+                    ff[static_cast<size_t>(f)] = capped ? expert_math::swiglu_softcapped(gate, up, p.gate_softcap, p.up_softcap)
+                                                        : expert_math::silu(gate) * up;
+                }
+                for (int d = 0; d < n_embd; ++d)
+                    want[static_cast<size_t>(s * n_embd + d)] =
+                        common::cpu_detail::dot_row(down_fmt, down.data() + (ids[s] * n_embd + d) * db, n_ff, ff.data());
+            }
+            for (const int threads : {1, 0}) {
+                std::vector<float> got(want.size(), 7.0f);
+                CpuExpertArgs a;
+                a.plan = &p;
+                a.x = x.data();
+                a.slot_out = got.data();
+                a.rows = rows;
+                a.ids = ids;
+                a.top_k = top_k;
+                a.n_threads = threads;
+                check(common::run_cpu_expert(a, "test").ok(), "engine run ok");
+                check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+                      (std::string(quant_format_name(gu_fmt)) + " engine output has the oracle's bits").c_str());
+            }
         }
     }
 }

@@ -64,19 +64,22 @@ void ExpertCard::close() {
 
 bool ExpertCard::ready(HostPart& h, std::string& err) { return good(cudaEventSynchronize(h.copied), "an expert copy", err); }
 
-bool ExpertCard::fill(const std::vector<const uint8_t*>& from, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64_t n_expert, std::string& err) {
     const int64_t n = static_cast<int64_t>(from.size());
     if (n == 0) return true;
-    if (!cache_.open(n, n_layers, n_expert, static_cast<int64_t>(s_.blob_bytes), err, s_.stream)) return false;
+    std::vector<int64_t> places;
+    for (const Resident& e : from) places.push_back(static_cast<int64_t>(e.size.bytes + e.size.zeros));
+    if (!cache_.open_sized(places, n_layers, n_expert, err, s_.stream)) return false;   // zeroed
     for (int64_t at = 0; at < n; at += kPartExperts) {
         HostPart& h = host_[next_host_++ % kHostParts];
         const int64_t m = std::min<int64_t>(kPartExperts, n - at);
         std::vector<CopyCrew::Piece> pieces;
-        for (int64_t i = 0; i < m; ++i) pieces.push_back({h.mem + static_cast<size_t>(i) * s_.blob_bytes, from[static_cast<size_t>(at + i)], s_.blob_bytes});
+        const auto of = [&](int64_t i) -> const Resident& { return from[static_cast<size_t>(at + i)]; };
+        for (int64_t i = 0; i < m; ++i) pieces.push_back({h.mem + static_cast<size_t>(i) * s_.blob_bytes, of(i).from, of(i).size.bytes});
         if (!ready(h, err)) return false;
         crew_.copy(pieces);
         for (int64_t i = 0; i < m; ++i)
-            if (!cache_.fill_slot(static_cast<int32_t>(at + i), h.mem + static_cast<size_t>(i) * s_.blob_bytes, copy_, err)) return false;
+            if (!cache_.fill_slot(static_cast<int32_t>(at + i), h.mem + static_cast<size_t>(i) * s_.blob_bytes, copy_, err, static_cast<int64_t>(of(i).size.bytes))) return false;
         if (!good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     }
     return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err);
@@ -94,10 +97,12 @@ bool ExpertCard::time_link(double& speed, std::string& err) {
     return true;
 }
 
-bool ExpertCard::send(const std::vector<Source>& experts, std::string& err) {
+bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string& err) {
+    if (size.bytes + size.zeros > s_.blob_bytes) return err = "an expert larger than its room in the upload buffer", false;
     if (experts.size() > static_cast<size_t>(kPartExperts) || ahead_ >= parts()) return err = "the experts' upload buffer is full", false;
     Part& p = ring_[(next_ + static_cast<unsigned>(ahead_)) % ring_.size()];
     p.experts.clear();
+    p.size = size;
     std::vector<const uint8_t*> from;
     std::vector<CopyCrew::Piece> pieces;
     HostPart& h = host_[next_host_ % kHostParts];
@@ -106,7 +111,7 @@ bool ExpertCard::send(const std::vector<Source>& experts, std::string& err) {
         from.push_back(experts[i].from);
         if (experts[i].pinned) continue;
         from.back() = h.mem + i * s_.blob_bytes;
-        pieces.push_back({h.mem + i * s_.blob_bytes, experts[i].from, s_.blob_bytes});
+        pieces.push_back({h.mem + i * s_.blob_bytes, experts[i].from, size.bytes});
     }
     if (!pieces.empty()) {
         ++next_host_;
@@ -115,7 +120,9 @@ bool ExpertCard::send(const std::vector<Source>& experts, std::string& err) {
     }
     if (!good(cudaStreamWaitEvent(copy_, p.read, 0), "an expert copy", err)) return false;
     for (size_t i = 0; i < from.size(); ++i)
-        if (!good(cudaMemcpyAsync(p.dev + i * s_.blob_bytes, from[i], s_.blob_bytes, cudaMemcpyHostToDevice, copy_), "an expert copy", err)) return false;
+        if (!good(cudaMemcpyAsync(p.dev + i * s_.blob_bytes, from[i], size.bytes, cudaMemcpyHostToDevice, copy_), "an expert copy", err) ||
+            (size.zeros > 0 && !good(cudaMemsetAsync(p.dev + i * s_.blob_bytes + size.bytes, 0, size.zeros, copy_), "an expert copy", err)))
+            return false;
     if (!pieces.empty() && !good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     ++ahead_;
     return good(cudaEventRecord(p.copied, copy_), "an expert copy", err);
@@ -132,8 +139,8 @@ bool ExpertCard::done(const Part& p, const std::vector<Stay>& stay, std::string&
     if (stay.empty()) return true;
     if (!good(cudaStreamWaitEvent(stay_, p.read, 0), "an expert's place", err)) return false;
     for (const Stay& e : stay)
-        if ((e.keep != nullptr && !good(cudaMemcpyAsync(e.keep, place(e.place), s_.blob_bytes, cudaMemcpyDeviceToHost, stay_), "an expert's way back", err)) ||
-            !good(cudaMemcpyAsync(place(e.place), p.blob(e.at), s_.blob_bytes, cudaMemcpyDeviceToDevice, stay_), "an expert's place", err))
+        if ((e.keep != nullptr && !good(cudaMemcpyAsync(e.keep, place(e.place), e.keep_bytes, cudaMemcpyDeviceToHost, stay_), "an expert's way back", err)) ||
+            !good(cudaMemcpyAsync(place(e.place), p.blob(e.at), p.size.bytes + p.size.zeros, cudaMemcpyDeviceToDevice, stay_), "an expert's place", err))
             return false;
     return good(cudaEventRecord(p.read, stay_), "an expert's place", err);
 }

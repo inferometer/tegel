@@ -391,6 +391,10 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_TEGEL_OLDGPU)
+  include(src/oldgpu/oldgpu.cmake)
+endif()
+
 if(BASALT_MODEL_ERNIE55)
   include(src/models/ernie55/ernie55.cmake)
 endif()
