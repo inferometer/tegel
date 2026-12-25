@@ -505,9 +505,15 @@ void test_planner_refusals() {
         g_none_fmt = QuantFormat::IQ4_XS;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
         g_none_fmt = QuantFormat::Unknown;
-        check(!p.supported && contains(p.reason, "weight format IQ4_XS for routed expert gate/up") &&
+        check(p.supported, "an expert format the codec does not know is left to the runtime");
+    }
+    {
+        g_none_fmt = QuantFormat::Q6_K;
+        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        g_none_fmt = QuantFormat::Unknown;
+        check(!p.supported && contains(p.reason, "weight format Q6_K for output head") &&
                   contains(p.reason, "unsupported by this backend"),
-              "unsupported IQ4_XS expert format refused with role");
+              "unsupported Q6_K head format refused with role");
     }
     {
         g_repack_fmt = QuantFormat::BF16;
