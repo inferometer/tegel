@@ -234,7 +234,7 @@ struct ggml_cuda_device_info {
 
 const ggml_cuda_device_info & ggml_cuda_info();
 
-// Whether the current device takes the tiles' `dots` form: an sm_75 one without tensor cores.
+// Whether the current device takes the tiles of mmq_dots: an sm_75 one without tensor cores.
 bool ggml_cuda_takes_dots();
 
 struct ggml_cuda_pool {
