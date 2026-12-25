@@ -1,0 +1,425 @@
+// src/models/inkling2/oldgpu/kernels_parity.cpp - the older cards' attention and layer steps against sums in double on the
+// host, on every visible card, and the rows of a call against the same rows one by one, to the bit.
+#include "models/inkling2/oldgpu/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace basalt::models::inkling2::oldgpu;
+
+constexpr int kEmbd = 2304, kHeads = 24, kKv = 8, kRel = 16, kExtent = 1024, kRank = 64, kKvRow = kKv * kHeadDim;
+constexpr float kEps = 1e-6f, kClip = 22.627417f;
+
+int failures = 0;
+void good(cudaError_t e) {
+    if (e != cudaSuccess) std::printf("CUDA: %s\n", cudaGetErrorString(e)), std::exit(1);
+}
+
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n;
+    explicit Dev(size_t count) : n(count) { good(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T))); }
+    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { good(cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice)); }
+    Dev(const Dev&) = delete;
+    ~Dev() { cudaFree(p); }
+    std::vector<T> host() const {
+        std::vector<T> v(n);
+        good(cudaDeviceSynchronize());
+        good(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return v;
+    }
+};
+using Floats = std::vector<float>;
+
+std::mt19937 rng(11);
+Floats normal(size_t n, float s = 1.0f, float mean = 0.0f) {
+    std::normal_distribution<float> d(mean, s);
+    Floats v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+}
+float half(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 31 ? NAN : e ? std::ldexp(1024.0f + m, e - 25) : std::ldexp(static_cast<float>(m), -24);
+    return h & 0x8000 ? -v : v;
+}
+
+void check(const std::string& what, const Floats& got, const std::vector<double>& ref, double tol) {
+    double worst = 0, rel = 0;
+    bool finite = true;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = std::fabs(got[i] - ref[i]);
+        finite &= std::isfinite(got[i]);
+        worst = std::max(worst, d), rel = std::max(rel, d / std::max(std::fabs(ref[i]), 1e-3));
+    }
+    const bool ok = finite && worst <= tol && !ref.empty();
+    failures += !ok;
+    std::printf("  %s %-52s max abs %.2e  max rel %.2e  (room %.1e)%s\n", ok ? "ok  " : "FAIL", what.c_str(), worst, rel, tol, finite ? "" : "  not finite");
+}
+void same(const std::string& what, const Floats& a, const Floats& b) {
+    size_t differ = a.size() == b.size() ? 0 : 1;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) differ += std::memcmp(&a[i], &b[i], 4) != 0;
+    failures += differ != 0;
+    std::printf("  %s %-52s %zu of %zu values differ\n", differ ? "FAIL" : "ok  ", (what + ", rows alone").c_str(), differ, a.size());
+}
+Floats join(std::vector<Floats> v) {
+    Floats out;
+    for (const Floats& x : v) out.insert(out.end(), x.begin(), x.end());
+    return out;
+}
+
+double norm_of(const float* x, int n) {
+    double s = 0;
+    for (int i = 0; i < n; ++i) s += static_cast<double>(x[i]) * x[i];
+    return s;
+}
+double rms(const float* x, int n) { return std::sqrt(norm_of(x, n) / n + kEps); }
+
+void test_rows() {
+    const int rows = 5;
+    const Floats x = normal(rows * kEmbd, 3.0f), w = normal(kEmbd, 0.3f, 1.0f), m = normal(kEmbd * 128, 0.05f);
+    Dev<float> dx(x), dw(w), dm(m), y(rows * kEmbd), y1(rows * kEmbd), p(rows * 128), p1(rows * 128);
+    norm_rows(dx.p, dw.p, rows, kEmbd, kEps, y.p, nullptr);
+    f32_rows(dm.p, dx.p, p.p, kEmbd, 128, rows, nullptr);
+    for (int r = 0; r < rows; ++r) norm_rows(dx.p + r * kEmbd, dw.p, 1, kEmbd, kEps, y1.p + r * kEmbd, nullptr), f32_rows(dm.p, dx.p + r * kEmbd, p1.p + r * 128, kEmbd, 128, 1, nullptr);
+    std::vector<double> ry(rows * kEmbd), rp(rows * 128, 0.0);
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = &x[r * kEmbd];
+        for (int i = 0; i < kEmbd; ++i) ry[r * kEmbd + i] = xr[i] / rms(xr, kEmbd) * w[i];
+        for (int o = 0; o < 128; ++o)
+            for (int i = 0; i < kEmbd; ++i) rp[r * 128 + o] += static_cast<double>(m[o * kEmbd + i]) * xr[i];
+    }
+    check("norm", y.host(), ry, 5e-6), same("norm", y.host(), y1.host());
+    check("router product", p.host(), rp, 5e-5), same("router product", p.host(), p1.host());
+
+    Floats l = normal(4096, 40.0f);
+    Dev<float> dl(l), g(l), a(normal(4096));
+    const Floats before = a.host();
+    softcap(dl.p, 30.0f, 4096, nullptr);
+    gate_rows(a.p, g.p, 4096, nullptr);
+    std::vector<double> rl, ra;
+    for (size_t i = 0; i < l.size(); ++i) rl.push_back(30.0 * std::tanh(l[i] / 30.0)), ra.push_back(before[i] / (1.0 + std::exp(-static_cast<double>(l[i]))));
+    check("softcap", dl.host(), rl, 1e-5), check("gate", a.host(), ra, 1e-6);
+}
+
+void test_clip(int dim, float limit, float alpha, float floor, int64_t pos) {
+    const int rows = 6, n = kHeads * dim;
+    Floats x = normal(rows * n);
+    for (int r = 0; r < rows; ++r)   // some within the limit, some past it
+        for (int i = 0; i < n; ++i) x[r * n + i] *= (r % 2 ? 3.0f : 0.2f) * limit / std::sqrt(static_cast<float>(dim));
+    const Floats s = normal(n, 0.3f, 1.0f);
+    Dev<float> y(x), y1(x), ds(s);
+    const Clip c{ds.p, dim, kHeads, limit, alpha, floor};
+    clip_rows(y.p, c, pos, rows, y.p, nullptr);
+    for (int r = 0; r < rows; ++r) clip_rows(y1.p + r * n, c, pos + r, 1, y1.p + r * n, nullptr);
+    std::vector<double> ref(rows * n);
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < kHeads; ++h) {
+            double ss = 0;
+            for (int i = 0; i < dim; ++i) {
+                const double v = static_cast<double>(x[r * n + h * dim + i]) * s[h * dim + i];
+                ref[r * n + h * dim + i] = v, ss += v * v;
+            }
+            const double tau = floor > 0 ? 1.0 + static_cast<double>(alpha) * std::log(std::max(1.0, (pos + r + 1.0) / floor)) : 1.0;
+            for (int i = 0; i < dim; ++i) ref[r * n + h * dim + i] *= std::min(1.0, limit / (std::sqrt(ss) + 1e-6)) * tau;
+        }
+    const std::string what = "clip of " + std::to_string(dim) + (floor > 0 ? " with tau, position " + std::to_string(pos) : "");
+    check(what, y.host(), ref, 2e-5 * limit), same(what, y.host(), y1.host());
+}
+
+/// The convolution of one row, moving `state` [n][3].
+void host_conv(const float* x, const Floats& w, const float* taps, int heads, std::vector<double>& state, int n, double* out) {
+    const double scale = 1.0 / std::sqrt(taps ? 9.0 : 5.0);
+    for (int c = 0; c < n; ++c) {
+        double* s = &state[c * 3];
+        double y = s[0] * w[4 * c] + s[1] * w[4 * c + 1] + s[2] * w[4 * c + 2] + static_cast<double>(x[c]) * w[4 * c + 3];
+        if (taps) {
+            const float* t = taps + c / (n / heads) * 4;
+            y += static_cast<double>(x[c]) * t[0] + s[2] * t[1] + s[1] * t[2] + s[0] * t[3];
+        }
+        out[c] = (x[c] + y) * scale;
+        s[0] = s[1], s[1] = s[2], s[2] = x[c];
+    }
+}
+
+void test_conv(bool fresh) {
+    const std::vector<int> calls = {1, 7, 1, 2, 3, 40};
+    int rows = 0;
+    for (const int n : calls) rows += n;
+    const Floats x = normal(rows * kEmbd), w = normal(kEmbd * 4, 0.4f), st = normal(kEmbd * 3), o = normal(rows * kEmbd);
+    Dev<float> dx(x), dw(w), s(st), s1(st), y(o), y1(o);
+    int at = 0;
+    for (const int n : calls) conv_rows(dx.p + at * kEmbd, dw.p, s.p, n, kEmbd, fresh, y.p + at * kEmbd, nullptr), at += n;
+    for (int r = 0; r < rows; ++r) conv_rows(dx.p + r * kEmbd, dw.p, s1.p, 1, kEmbd, fresh, y1.p + r * kEmbd, nullptr);
+    std::vector<double> state(st.begin(), st.end()), ref(rows * kEmbd);
+    for (int r = 0; r < rows; ++r) {
+        host_conv(&x[r * kEmbd], w, nullptr, 1, state, kEmbd, &ref[r * kEmbd]);
+        if (!fresh)
+            for (int c = 0; c < kEmbd; ++c) ref[r * kEmbd + c] += o[r * kEmbd + c];
+    }
+    const std::string what = std::string("convolution") + (fresh ? "" : ", added");
+    check(what, y.host(), ref, 5e-6), same(what, join({y.host(), s.host()}), join({y1.host(), s1.host()}));
+    check(what + ", its state", s.host(), state, 0.0);
+}
+
+struct Cache {
+    Attend a;
+    int cells;
+    Dev<uint16_t> k, v, ks, vs;
+    Dev<int8_t> kc, vc;
+    Cache(int cells, int window, int ring, bool q8)
+        : cells(cells), k(q8 ? 1 : cells * kKvRow), v(k.n), ks(q8 ? cells * kKvRow / 32 : 1), vs(ks.n), kc(q8 ? cells * kKvRow : 1), vc(kc.n) {
+        good(cudaMemset(k.p, 0xff, k.n * 2)), good(cudaMemset(v.p, 0xff, v.n * 2));   // not a number until written
+        good(cudaMemset(ks.p, 0x7f, ks.n * 2)), good(cudaMemset(vs.p, 0x7f, vs.n * 2));
+        good(cudaMemset(kc.p, 1, kc.n)), good(cudaMemset(vc.p, 1, vc.n));
+        a.n_head = kHeads, a.kv_heads = kKv, a.window = window, a.ring = ring;
+        if (q8) a.kq = {kc.p, ks.p}, a.vq = {vc.p, vs.p};
+        else a.k = k.p, a.v = v.p;
+    }
+    Floats read(bool values) const {
+        Floats out;
+        if (a.k) {
+            for (const uint16_t h : (values ? v : k).host()) out.push_back(half(h));
+        } else {
+            const std::vector<int8_t> c = (values ? vc : kc).host();
+            const std::vector<uint16_t> s = (values ? vs : ks).host();
+            for (size_t i = 0; i < c.size(); ++i) out.push_back(c[i] * half(s[i / 32]));
+        }
+        return out;
+    }
+};
+
+void test_store(bool taps, bool q8) {
+    const std::vector<int> calls = {1, 9, 1, 30};
+    const int rows = 41, ring = 64;
+    const int64_t pos = 50;   // the rows cross the ring's end
+    const Floats k = normal(rows * kKvRow, 2.5f), v = normal(rows * kKvRow), kw = normal(kKvRow * 4, 0.4f), vw = normal(kKvRow * 4, 0.4f), st = normal(kKvRow * 3),
+                 kt = normal(rows * kKv * 4, 0.3f), vt = normal(rows * kKv * 4, 0.3f);
+    Dev<float> dk(k), dv(v), dkw(kw), dvw(vw), dkt(kt), dvt(vt), ks(st), vs(st), ks1(st), vs1(st);
+    Cache c(ring, ring, ring, q8), c1(ring, ring, ring, q8);
+    const auto store = [&](Cache& to, float* kst, float* vst, int at, int n) {
+        KvStore s;
+        s.k = dk.p + at * kKvRow, s.v = dv.p + at * kKvRow, s.k_conv = dkw.p, s.v_conv = dvw.p, s.k_state = kst, s.v_state = vst;
+        if (taps) s.k_taps = dkt.p + at * kKv * 4, s.v_taps = dvt.p + at * kKv * 4;
+        s.limit = kClip, s.eps = kEps;
+        store_kv(s, to.a, pos + at, n, nullptr);
+    };
+    int at = 0;
+    for (const int n : calls) store(c, ks.p, vs.p, at, n), at += n;
+    for (int r = 0; r < rows; ++r) store(c1, ks1.p, vs1.p, r, 1);
+    std::vector<double> sk(st.begin(), st.end()), sv = sk, y(kKvRow), rk(ring * kKvRow, 0.0), rv = rk;
+    Floats gk = c.read(false), gv = c.read(true);
+    const Floats both = join({gk, gv, ks.host(), vs.host()}), both1 = join({c1.read(false), c1.read(true), ks1.host(), vs1.host()});
+    for (int r = 0; r < rows; ++r)
+        for (const bool values : {false, true}) {
+            host_conv(&(values ? v : k)[r * kKvRow], values ? vw : kw, taps ? &(values ? vt : kt)[r * kKv * 4] : nullptr, kKv, values ? sv : sk, kKvRow, y.data());
+            for (int h = 0; h < kKv; ++h) {
+                double ss = 0;
+                for (int i = 0; i < kHeadDim; ++i) ss += y[h * kHeadDim + i] * y[h * kHeadDim + i];
+                const double f = values ? 1.0 / std::sqrt(ss / kHeadDim + kEps) : std::min(1.0, kClip / (std::sqrt(ss) + 1e-6));
+                for (int i = 0; i < kHeadDim; ++i) (values ? rv : rk)[(pos + r) % ring * kKvRow + h * kHeadDim + i] = y[h * kHeadDim + i] * f;
+            }
+        }
+    for (int cell = 0; cell < ring; ++cell)   // cells no row has reached
+        if (const int64_t p = cell + ((pos - cell + ring - 1) / ring) * ring; p >= pos + rows)
+            for (int i = 0; i < kKvRow; ++i) gk[cell * kKvRow + i] = gv[cell * kKvRow + i] = 0.0f;
+    const std::string what = std::string("keys and values") + (taps ? ", taps" : "") + (q8 ? ", INT8" : ", FP16");
+    if (q8) {   // each value within half a step of its 32, the step rounded to FP16: both as shares of that room
+        for (auto [got, ref] : {std::pair{&gk, &rk}, std::pair{&gv, &rv}})
+            for (size_t b = 0; b < ref->size(); b += 32) {
+                double top = 1e-9;
+                for (size_t i = b; i < b + 32; ++i) top = std::max(top, std::fabs((*ref)[i]));
+                const double room = top * (0.5 / 127 + 1.0 / 2048);
+                for (size_t i = b; i < b + 32; ++i) (*got)[i] = static_cast<float>(((*got)[i] - (*ref)[i]) / room), (*ref)[i] = 0.0;
+            }
+    }
+    check(what + ": keys", gk, rk, q8 ? 1.01 : 8e-3), check(what + ": values", gv, rv, q8 ? 1.01 : 4e-3), same(what, both, both1);
+}
+
+void test_mix(int n_state, int n_query) {
+    const int rows = 5;
+    std::vector<Floats> s;
+    std::vector<std::unique_ptr<Dev<float>>> ds, out, out1;
+    const Floats q = normal(n_query * kEmbd);
+    Dev<float> dq(q);
+    Mix m;
+    m.n_state = n_state, m.n_query = n_query, m.query = dq.p;
+    for (int k = 0; k < n_state; ++k) {
+        s.push_back(normal(rows * kEmbd, 0.5f + static_cast<float>(k), 0.1f * static_cast<float>(k)));
+        ds.push_back(std::make_unique<Dev<float>>(s.back()));
+        m.state[k] = ds.back()->p;
+    }
+    for (int j = 0; j < n_query; ++j) out.push_back(std::make_unique<Dev<float>>(rows * kEmbd)), out1.push_back(std::make_unique<Dev<float>>(rows * kEmbd)), m.out[j] = out.back()->p;
+    mix_rows(m, rows, kEmbd, kEps, nullptr);
+    for (int r = 0; r < rows; ++r) {
+        Mix o = m;
+        for (int k = 0; k < n_state; ++k) o.state[k] += r * kEmbd;
+        for (int j = 0; j < n_query; ++j) o.out[j] = out1[static_cast<size_t>(j)]->p + r * kEmbd;
+        mix_rows(o, 1, kEmbd, kEps, nullptr);
+    }
+    std::vector<double> ref;
+    for (int j = 0; j < n_query; ++j)
+        for (int r = 0; r < rows; ++r) {
+            std::vector<double> e, inv;
+            double sum = 0;
+            for (int k = 0; k < n_state; ++k) {
+                const float* x = &s[static_cast<size_t>(k)][r * kEmbd];
+                double d = 0;
+                for (int i = 0; i < kEmbd; ++i) d += static_cast<double>(x[i]) * q[j * kEmbd + i];
+                inv.push_back(1.0 / rms(x, kEmbd));
+                e.push_back(std::exp(d * inv.back() / std::sqrt(static_cast<double>(kEmbd))));
+                sum += e.back();
+            }
+            for (int i = 0; i < kEmbd; ++i) {
+                double y = 0;
+                for (int k = 0; k < n_state; ++k) y += e[static_cast<size_t>(k)] / sum * inv[static_cast<size_t>(k)] * s[static_cast<size_t>(k)][r * kEmbd + i];
+                ref.push_back(y);
+            }
+        }
+    std::vector<Floats> got, alone;
+    for (int j = 0; j < n_query; ++j) got.push_back(out[static_cast<size_t>(j)]->host()), alone.push_back(out1[static_cast<size_t>(j)]->host());
+    const std::string what = "depth mix of " + std::to_string(n_state) + " for " + std::to_string(n_query);
+    check(what, join(got), ref, 2e-5), same(what, join(got), join(alone));
+}
+
+void test_control(int count) {
+    const int rows = 6;
+    const size_t n = static_cast<size_t>(rows) * kEmbd;
+    const Floats cur = normal(count * n), msg = normal(count * n, 2.0f), down = normal(count * kRank * 2 * kEmbd, 0.02f), gain = normal(count * kRank * kEmbd, 0.2f),
+                 forget = normal(count * kRank * kEmbd, 0.2f);
+    Dev<float> dc(cur), dm(msg), dd(down), dg(gain), df(forget), work(count * rows * kRank), y(count * n), y1(count * n);
+    const auto run = [&](float* out, int r, int m) {
+        Control c[4];
+        for (int j = 0; j < count; ++j) {
+            const size_t at = j * n + r * kEmbd;
+            c[j] = {dc.p + at, dm.p + at, dd.p + j * kRank * 2 * kEmbd, dg.p + j * kRank * kEmbd, df.p + j * kRank * kEmbd, out + at};
+        }
+        control_rows(c, count, m, kEmbd, kRank, kEps, work.p, nullptr);
+    };
+    run(y.p, 0, rows);
+    for (int r = 0; r < rows; ++r) run(y1.p, r, 1);
+    std::vector<double> ref;
+    for (int j = 0; j < count; ++j)
+        for (int r = 0; r < rows; ++r) {
+            const float *c = &cur[j * n + r * kEmbd], *m = &msg[j * n + r * kEmbd];
+            const double ic = 1.0 / rms(c, kEmbd), im = 1.0 / rms(m, kEmbd);
+            std::vector<double> z(kRank, 0.0);
+            for (int o = 0; o < kRank; ++o)
+                for (int i = 0; i < kEmbd; ++i) {
+                    const float* w = &down[(j * kRank + o) * 2 * kEmbd];
+                    z[static_cast<size_t>(o)] += w[i] * ic * c[i] + w[kEmbd + i] * im * m[i];
+                }
+            for (int o = 0; o < kEmbd; ++o) {
+                double g = 0, f = 0;
+                for (int i = 0; i < kRank; ++i) g += gain[(j * kEmbd + o) * kRank + i] * z[static_cast<size_t>(i)], f += forget[(j * kEmbd + o) * kRank + i] * z[static_cast<size_t>(i)];
+                ref.push_back((1.0 - std::tanh(f)) * c[o] + std::tanh(g) * m[o]);
+            }
+        }
+    const std::string what = "controllers, " + std::to_string(count) + " at once";
+    check(what, y.host(), ref, 5e-5), same(what, y.host(), y1.host());
+}
+
+/// Rows [pos, pos + rows) over a cache every cell of which holds its position's key and value.
+void test_attend(int64_t pos, int rows, int window, bool q8) {
+    const int ring = window > 0 ? window + 512 : 0, cells = window > 0 ? ring : static_cast<int>(pos) + rows;
+    Cache c(cells, window, ring, q8);
+    const int64_t first = window > 0 ? std::max<int64_t>(0, pos + rows - ring) : 0;
+    const int filled = static_cast<int>(pos + rows - first);
+    {
+        const Floats k = normal(static_cast<size_t>(filled) * kKvRow, 1.2f), v = normal(k.size()), id(kKvRow * 4, 0.0f), none(kKvRow * 3, 0.0f);
+        Dev<float> dk(k), dv(v), w(id), s1(none), s2(none);
+        store_kv({dk.p, dv.p, w.p, w.p, nullptr, nullptr, s1.p, s2.p, kClip, kEps}, c.a, first, filled, nullptr);
+        good(cudaDeviceSynchronize());
+    }
+    const Floats hk = c.read(false), hv = c.read(true);
+    const size_t n = static_cast<size_t>(rows) * kHeads;
+    const Floats q = normal(n * kHeadDim, 1.2f), r = normal(n * kRel, 1.5f), sink = normal(n, 2.0f, 1.0f), gate = normal(n * kHeadDim), table = normal(kExtent * kRel, 0.3f);
+    Dev<float> dq(q), dr(r), ds(sink), dg(gate), dt(table), y(n * kHeadDim), y1(n * kHeadDim), work(attend_work_floats(8, kHeads));
+    const auto run = [&](float* out, int at, int m, bool prompt) {
+        const size_t h = static_cast<size_t>(at) * kHeads;
+        attend(c.a, dq.p + h * kHeadDim, {dr.p + h * kRel, dt.p, kRel, kExtent}, ds.p + h, dg.p + h * kHeadDim, pos + at, m, out + h * kHeadDim, work.p, prompt, nullptr);
+    };
+    std::vector<int> checked;
+    for (int t = 0; t < rows; t += std::max(1, rows / 6)) checked.push_back(t);
+    if (checked.back() != rows - 1) checked.push_back(rows - 1);
+    std::vector<double> ref;
+    for (const int t : checked)
+        for (int h = 0; h < kHeads; ++h) {
+            const size_t th = static_cast<size_t>(t) * kHeads + static_cast<size_t>(h);
+            const int64_t p = pos + t, lo = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
+            std::vector<double> l;
+            double top = sink[th], sum = 0;
+            for (int64_t j = lo; j <= p; ++j) {
+                const float* k = &hk[static_cast<size_t>(ring > 0 ? j % ring : j) * kKvRow + static_cast<size_t>(h / kPerGroup) * kHeadDim];
+                double d = 0;
+                for (int i = 0; i < kHeadDim; ++i) d += static_cast<double>(q[th * kHeadDim + i]) * k[i];
+                d /= std::sqrt(static_cast<double>(kHeadDim));
+                if (p - j < kExtent)
+                    for (int i = 0; i < kRel; ++i) d += static_cast<double>(table[static_cast<size_t>(p - j) * kRel + i]) * r[th * kRel + i];
+                l.push_back(d), top = std::max(top, d);
+            }
+            std::vector<double> o(kHeadDim, 0.0);
+            for (int64_t j = lo; j <= p; ++j) {
+                const float* v = &hv[static_cast<size_t>(ring > 0 ? j % ring : j) * kKvRow + static_cast<size_t>(h / kPerGroup) * kHeadDim];
+                const double w = std::exp(l[static_cast<size_t>(j - lo)] - top);
+                sum += w;
+                for (int i = 0; i < kHeadDim; ++i) o[static_cast<size_t>(i)] += w * v[i];
+            }
+            sum += std::exp(sink[th] - top);
+            for (int i = 0; i < kHeadDim; ++i) ref.push_back(o[static_cast<size_t>(i)] / sum / (1.0 + std::exp(-static_cast<double>(gate[th * kHeadDim + i]))));
+        }
+    const auto picked = [&](const Dev<float>& d) {
+        const Floats all = d.host();
+        Floats some;
+        for (const int t : checked) some.insert(some.end(), all.begin() + t * kHeads * kHeadDim, all.begin() + (t + 1) * kHeads * kHeadDim);
+        return some;
+    };
+    const std::string what = std::string(window > 0 ? "window" : "full") + (q8 ? ", INT8" : ", FP16") + ", " + std::to_string(rows) + " rows at " + std::to_string(pos);
+    if (rows <= 64) {
+        for (int t = 0; t < rows; t += 8) run(y.p, t, std::min(8, rows - t), false);
+        for (int t = 0; t < rows; ++t) run(y1.p, t, 1, false);
+        check("attention, " + what, picked(y), ref, 2e-5), same("attention, " + what, y.host(), y1.host());
+    }
+    run(y.p, 0, rows, true);   // the tensor cores round queries, weights and values to FP16
+    check("prompt attention, " + what, picked(y), ref, 7.5e-3);
+}
+
+}  // namespace
+
+int main() {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no CUDA card\n"), 77;
+    for (int d = 0; d < cards; ++d) {
+        good(cudaSetDevice(d));
+        cudaDeviceProp p;
+        good(cudaGetDeviceProperties(&p, d));
+        std::printf("%s\n", p.name);
+        test_rows();
+        test_clip(kHeadDim, kClip, 0.0f, 0.0f, 0);
+        for (const int64_t pos : {8188, 100000}) test_clip(kHeadDim, kClip, 0.1f, 8192.0f, pos), test_clip(kRel, 8.0f, 0.1f, 8192.0f, pos);
+        for (const bool fresh : {true, false}) test_conv(fresh);
+        for (const bool taps : {false, true})
+            for (const bool q8 : {false, true}) test_store(taps, q8);
+        for (int n = 1; n <= 5; ++n) test_mix(n, 1);
+        test_mix(2, 3), test_mix(4, 3), test_mix(2, 4);
+        for (const int n : {1, 3}) test_control(n);
+        for (const bool q8 : {false, true}) {
+            test_attend(0, 5, 0, q8), test_attend(0, 5, 1024, q8), test_attend(1020, 9, 1024, q8), test_attend(1500, 40, 1024, q8), test_attend(5000, 9, 0, q8);
+            test_attend(0, 512, 1024, q8), test_attend(1400, 512, 1024, q8), test_attend(3000, 512, 0, q8);
+        }
+    }
+    std::printf("%s\n", failures == 0 ? "all ok" : (std::to_string(failures) + " checks FAILED").c_str());
+    return failures == 0 ? 0 : 1;
+}

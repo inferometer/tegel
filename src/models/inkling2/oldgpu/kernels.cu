@@ -44,25 +44,6 @@ __global__ void softcap_kernel(float* x, float cap, int64_t n) {
     if (i < n) x[i] = tanhf(x[i] * (1.0f / cap)) * cap;
 }
 
-// a thread n / 256 values of a row, the host's rows read straight over the link
-__global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
-                               const float* __restrict__ w, int k, int n, float* __restrict__ out) {
-    constexpr int kMax = 16;
-    const size_t r = blockIdx.x;
-    const float* from[kMax];
-    float wj[kMax];
-    for (int j = 0; j < k; ++j) {
-        const size_t p = r * k + j;
-        from[j] = (off[p] ? host : e) + p * n;
-        wj[j] = w[p];
-    }
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float s = 0.0f;
-        for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
-        out[r * n + i] = s;
-    }
-}
-
 // ---- norms and clips -------------------------------------------------------------------------------------------------
 
 constexpr int NORM_THREADS = 256;
@@ -352,11 +333,6 @@ void gate_rows(float* x, const float* gate, int64_t n, cudaStream_t st) {
 void softcap(float* x, float cap, int64_t n, cudaStream_t st) {
     softcap_kernel<<<blocks(n, 256), 256, 0, st>>>(x, cap, n);
     check("softcap");
-}
-void combine_rows(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k, int n, float* out, cudaStream_t st) {
-    if (k > 16) throw std::runtime_error("inkling2 combine: too many experts a row");
-    combine_kernel<<<rows, 256, 0, st>>>(e, host, off, w, k, n, out);
-    check("combine");
 }
 void norm_rows(const float* x, const float* w, int rows, int n, float eps, float* y, cudaStream_t st) {
     norm_kernel<<<rows, NORM_THREADS, 0, st>>>(x, w, y, n, eps);

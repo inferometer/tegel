@@ -92,10 +92,6 @@ void control_rows(const Control* c, int count, int rows, int n, int rank, float 
 /// y [rows][n_out] = x [rows][n_in] W^T in FP32.
 void f32_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t st);
 
-/// out[r] = sum_j w[r][j] pair[r * k + j] over rows of n values, slot by slot; a pair lies on the card (e) or, where off is
-/// set, in mapped host memory (host), at the same index.
-void combine_rows(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k, int n, float* out, cudaStream_t st);
-
 /// x = cap * tanh(x / cap), n values.
 void softcap(float* x, float cap, int64_t n, cudaStream_t st);
 

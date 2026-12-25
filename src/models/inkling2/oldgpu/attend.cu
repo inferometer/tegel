@@ -513,10 +513,10 @@ __device__ __forceinline__ uint32_t half2_bits(float lo, float hi) {
 // attn_mma_kernel's shape: MMA_WARPS warps of 16 query rows, row r of the block token r / 3 and head r % 3 of the
 // group (MMA_TOKENS tokens; the last row of the last warp is unused), keys MMA_KEYS at a time.
 constexpr int MMA_WARPS = 4, MMA_KEYS = 32, MMA_TOKENS = 16 * MMA_WARPS / AT_PER;
-constexpr int MMA_KROW = AT_DIM + 8;                                // a key or value row in shared memory, halves
+[[maybe_unused]] constexpr int MMA_KROW = AT_DIM + 8;                                // a key or value row in shared memory, halves
 constexpr int MMA_BIAS = MMA_KEYS + 8;                              // a warp's distances a tile (5 tokens + keys)
-constexpr int MMA_TROW = 16 + 8;                                    // a row of the bias table, halves
-constexpr int MMA_SLICE = 16 * (MMA_WARPS - 1) / AT_PER + MMA_BIAS;  // the block's distances a tile
+[[maybe_unused]] constexpr int MMA_TROW = 16 + 8;                                    // a row of the bias table, halves
+[[maybe_unused]] constexpr int MMA_SLICE = 16 * (MMA_WARPS - 1) / AT_PER + MMA_BIAS;  // the block's distances a tile
 static_assert(16 * MMA_WARPS / AT_PER * AT_PER >= 16 * MMA_WARPS - 2, "attn_mma_kernel: at most 2 unused rows");
 
 // The unsplit path on the tensor cores, the way kernels.cu's attn_flash128_kernel goes: the queries (scaled to log2
