@@ -199,7 +199,7 @@ void attention(int device) {
     }
     expect(alone, "attention: the same bits row by row");
     as_first_card("attention", all);
-    if (!core::device_tensor_cores(device)) return;
+    if (!basalt::core::device_tensor_cores(device)) return;
     attend_prompt(dq.p, kv_heads, pos0, rows, kv.p, out.p, nullptr);
     const Floats many = out.host();
     below(row_error(many, want, qw), 4e-3, "attention: on the tensor cores");
