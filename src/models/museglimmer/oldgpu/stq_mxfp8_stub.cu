@@ -1,9 +1,9 @@
-// src/oldgpu/stubs/museglimmer_stq_mxfp8_stub.cu - old-GPU profile replacement for stq_prompt_mxfp8.cu.
+// src/models/museglimmer/oldgpu/stq_mxfp8_stub.cu - old-GPU profile replacement for stq_prompt_mxfp8.cu.
 //
 // The Muse Glimmer MXFP8 prompt path uses the Blackwell block-scaled MXFP8 MMA (mxf8f6f4), which ptxas rejects on
 // Pascal through Ampere. The old-GPU profile defaults the prompt mode to the FP16 path (guarded in stq_prompt.cu);
 // prepare_device is a no-op and any explicit MXFP8-mode call throws rather than starting an absent kernel.
-#include "../../models/museglimmer/kernels/stq_prompt_internal.cuh"
+#include "../kernels/stq_prompt_internal.cuh"
 
 #include <stdexcept>
 

@@ -1,5 +1,7 @@
 # Install Basalt from a release
 
+For a GTX 10, RTX 20 or RTX 30 card there is no release archive: [build from source](../README.md#from-a-clone-to-a-chat).
+
 This walkthrough uses one Blackwell GPU and an x64 computer. For an Arm64 computer use the [Arm64 guide](arm64.md).
 Use a terminal on Linux or PowerShell on Windows. Run one command at a time and stop at the first error.
 

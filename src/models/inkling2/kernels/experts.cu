@@ -208,6 +208,9 @@ void down_one(const ExpertCall& e, const Finish& f, bool fin, cudaStream_t s) {
 }
 
 void check_call(const ExpertCall& e, const char* what) {
+#if defined(BASALT_TEGEL_OLDGPU)   // the tile kernels are empty below sm_90 (expert_tile.cuh)
+    throw std::runtime_error(std::string("inkling2 ") + what + " is unavailable in an old-GPU build (needs sm_90 and FP8/FP4 conversions)");
+#endif
     const bk::NativeExpertLayout& L = e.L;
     const bool fmt = (L.gu_type == xt::kNvfp4 || L.gu_type == xt::kMxfp8) && L.d_type == L.gu_type && L.up_type == L.gu_type;
     if (!fmt || L.n_embd != kWidth || L.n_ff != kFf || e.n_expert > xt::kMaxGroups || e.pairs <= 0 || e.pairs > kMaxPairs)

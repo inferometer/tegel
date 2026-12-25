@@ -56,24 +56,27 @@ int main() {
 
     // two sizes: layers 0 and 2 small, 1 and 3 large
     const std::vector<int32_t> size = {0, 1, 0, 1};
-    ExpertHeat z;
-    z.open(L, E, S, ranked, size);
-    std::vector<int32_t> place(S);
-    for (int i = 0; i < S; ++i) place[static_cast<size_t>(i)] = size[static_cast<size_t>(ranked[static_cast<size_t>(i)].first)];
-    for (int t = 0; t < 100000; ++t) {
-        const int l = static_cast<int>(rng() % L), e = static_cast<int>((rng() % E) * (rng() % E) / E);
-        z.use(l, e, z.use_weight(0));
-        z.advance(1);
-        double cold = 1e300;
-        for (int i = 0; i < L * E; ++i)
-            if (const int32_t s = z.slot_of(i / E, i % E); s != ExpertHeat::kNone) {
-                check(place[static_cast<size_t>(s)] >= size[static_cast<size_t>(i / E)], "an expert's place holds it");
-                if (place[static_cast<size_t>(s)] >= size[static_cast<size_t>(l)]) cold = std::min(cold, z.heat(i / E, i % E));
-            }
-        const bool resident = z.slot_of(l, e) != ExpertHeat::kNone;
-        const double mine = z.heat(l, e);
-        check((z.take(l, e) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
-              "the coldest place large enough gives way");
+    for (const bool own : {false, true}) {   // own: no expert in a larger place
+        ExpertHeat z;
+        z.open(L, E, S, ranked, size, ExpertHeat::kHalfLife, ExpertHeat::kNone, own);
+        std::vector<int32_t> place(S);
+        for (int i = 0; i < S; ++i) place[static_cast<size_t>(i)] = size[static_cast<size_t>(ranked[static_cast<size_t>(i)].first)];
+        const auto takes = [&](int32_t at, int32_t of) { return own ? at == of : at >= of; };
+        for (int t = 0; t < 100000; ++t) {
+            const int l = static_cast<int>(rng() % L), e = static_cast<int>((rng() % E) * (rng() % E) / E);
+            z.use(l, e, z.use_weight(0));
+            z.advance(1);
+            double cold = 1e300;
+            for (int i = 0; i < L * E; ++i)
+                if (const int32_t s = z.slot_of(i / E, i % E); s != ExpertHeat::kNone) {
+                    check(takes(place[static_cast<size_t>(s)], size[static_cast<size_t>(i / E)]), "an expert's place holds it");
+                    if (takes(place[static_cast<size_t>(s)], size[static_cast<size_t>(l)])) cold = std::min(cold, z.heat(i / E, i % E));
+                }
+            const bool resident = z.slot_of(l, e) != ExpertHeat::kNone;
+            const double mine = z.heat(l, e);
+            check((z.take(l, e) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
+                  "the coldest place large enough gives way");
+        }
     }
     // a chunk's layers in order: only those up to the running one give up places
     ExpertHeat c;

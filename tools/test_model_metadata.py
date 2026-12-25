@@ -29,11 +29,16 @@ def engine_names():
     return set(registry())
 
 
+def upstream_part(text):
+    """`text` without what only a build for older cards compiles: the metadata describes the Blackwell build."""
+    return re.sub(r"^#if defined\(BASALT_TEGEL_OLDGPU\)\n(?:(?!#if|#else|#endif).*\n)*(?=#else|#endif)", "", text, flags=re.M)
+
+
 def adapters():
     """architecture id -> (path, text) of its adapter.cpp (an adapter names its ids in `arch()`)."""
     found = {}
     for path in sorted((ROOT / "src/models").glob("*/adapter.cpp")):
-        text = path.read_text(encoding="utf-8")
+        text = upstream_part(path.read_text(encoding="utf-8"))
         line = re.search(r"const char\* arch\(\) const override \{([^}]*)\}", text)
         assert line, path
         names = re.findall(r'"([^"]+)"', line.group(1))

@@ -29,6 +29,10 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- `tool_choice: "none"` keeps the tool declarations in the prompt, so the conversation's prefix stays reusable, and asks
+  the model at the end of the history to answer without them.
+- A call the model writes when the request declares no tools, or with `tool_choice: "none"`, comes back as text in the
+  answer or the thinking, not as `tool_calls`.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
@@ -38,6 +42,9 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
+  kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
+  wins and becomes the pin; a request with no session identity uses the current date each render.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.

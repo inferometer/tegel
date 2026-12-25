@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
     const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    if (basalt::test::card_below(9, 0, "the 8-bit hyper-connection read")) return 77;
     const int64_t TM = 27798;   // one chunk of a long prompt
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);

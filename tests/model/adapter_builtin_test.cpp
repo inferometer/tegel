@@ -272,7 +272,11 @@ int main(int argc, char** argv) {
     };
     const std::vector<KvExpect> kv_expect = {
         {"qwen4exp", {"fp16", "int8", "nvfp4", "k8v4", "k8v5"}, {"k8v5"}},
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"qwen35", {"fp16"}, {}},
+#else
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
+#endif
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
@@ -411,8 +415,10 @@ int main(int argc, char** argv) {
         check(shaped, "docs: the `kv` row reads as `Model: values` groups and `Model default` entries");
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
-            if (arch == "mistral5") {   // the row lists the upstream build's formats, its text this one's
-                check(row.find("an old-GPU build takes `fp16` alone") != std::string::npos, "docs: the `kv` row names mistral5's format on an old-GPU build");
+            // the row lists the upstream build's formats, its text this one's
+            if (arch == "mistral5" || arch == "qwen35") {
+                const char* text = arch == "qwen35" ? "An old-GPU build keeps Qwen3.8-27B in `fp16` alone" : "an old-GPU build takes `fp16` alone";
+                check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }
 #endif

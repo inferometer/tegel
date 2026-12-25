@@ -6,29 +6,27 @@
 # this arch test is standalone (same convention as tests/backend/arch/ampere/run_host_tests.sh).
 # Usage:
 #   tests/backend/arch/pascal/run_host_tests.sh [legacy]
-# Environment overrides: BUILD_ROOT (default /tmp/opencode/infero-t7-legacy-build), CXX, CC.
+# Environment overrides: BUILD_ROOT (the build folder), CUDA_12_9_ROOT (the toolkit), CXX, CC.
 # No GPU is used: only CPU compilation/configuration and host-only test execution (device_index = -1).
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 profile="${1:-legacy}"
-build_dir="${BUILD_ROOT:-/tmp/opencode/infero-t7-${profile}-build}"
+build_dir="${BUILD_ROOT:-${TMPDIR:-/tmp}/tegel-backend-legacy}"
 
 if [[ "${profile}" != "legacy" ]]; then
   echo "Pascal/Volta backends are legacy-profile only (CUDA 12.9 sm_60/61/70/72); got profile '${profile}'" >&2
   exit 2
 fi
 
-cuda_root="/home/shogo/opt/cuda-12.9"
-cxx_default="/home/shogo/opt/gcc-13-local/bin/g++-13"
-cc_default="/home/shogo/opt/gcc-13-local/bin/gcc-13"
+cuda_root="${CUDA_12_9_ROOT:-$HOME/opt/cuda-12.9}"
+cxx="$(command -v "${CXX:-g++-13}" || echo g++-13)"
+cc="$(command -v "${CC:-gcc-13}" || echo gcc-13)"
 cuda_compiler="${cuda_root}/bin/nvcc"
 config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}"
-         -DCMAKE_C_COMPILER="${cc_default}" -DCMAKE_CXX_COMPILER="${cxx_default}"
-         -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
+         -DCMAKE_C_COMPILER="${cc}" -DCMAKE_CXX_COMPILER="${cxx}"
+         -DCMAKE_CUDA_HOST_COMPILER="${cxx}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
          -DBUILD_TESTING=ON )
-
-cxx="${CXX:-${cxx_default}}"
 
 # Always (re)configure: CMake's CONFIGURE_DEPENDS glob must pick up newly added arch sources before
 # builtin_backends.inc is read below (a cached build dir may predate the pascal/volta directories).

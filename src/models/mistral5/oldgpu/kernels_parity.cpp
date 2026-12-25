@@ -111,7 +111,10 @@ void q8_products() {
         Matrix m;
         m.type = kQ8, m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
         Dense d;
-        expect(d.open(rows, n_in, true, err), "the dense products' buffers " + err);
+        Dense::Room room;
+        room.rows = rows;
+        room.need(kQ8, n_in);
+        expect(d.open(room, err), "the dense products' buffers " + err);
         d.load(m);
         const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
         for (const bool cores : {false, true}) {
@@ -266,7 +269,9 @@ void routed_experts() {
         pairs[static_cast<size_t>(ids[static_cast<size_t>(r)])].push_back(r);
     }
     basalt::oldgpu::ExpertModel::Host on_host;
-    on_host.base = w.data(), on_host.stride = blob, on_host.count = experts, on_host.place = ids.data(), on_host.x = x.data(), on_host.out = host.data(), on_host.rows = rows;
+    std::vector<const uint8_t*> blobs;
+    for (int e = 0; e < experts; ++e) blobs.push_back(w.data() + static_cast<size_t>(e) * blob);
+    on_host.blobs = blobs.data(), on_host.ids = ids.data(), on_host.x = x.data(), on_host.out = host.data(), on_host.rows = rows;
     expect(model.on_cpu(on_host, err), "the tier's host experts " + err);
     std::vector<basalt::oldgpu::ExpertProduct::Work> work;
     for (int e = 0; e < experts; ++e) work.push_back({dw.p + static_cast<size_t>(e) * blob, &pairs[static_cast<size_t>(e)]});

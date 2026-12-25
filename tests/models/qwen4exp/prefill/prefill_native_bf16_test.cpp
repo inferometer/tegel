@@ -3,6 +3,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -79,7 +80,8 @@ int main() {
     run(0, T, N, N + 4, 0, 0, 5);
     run(3, 1, N, N, 0, 0, 1);
     run(3, 5, N, N, 1, 0, 2);
-    run(3, 5, N, N, 0, 1, 5);
+    // cuBLAS's algorithms for older cards take no output off a 16-byte boundary (the engine's buffer is on one)
+    if (!basalt::test::card_below(12, 0, "the misaligned buffer's part of this test")) run(3, 5, N, N, 0, 1, 5);
     run(0, T, N - 1, N + 1, 0, 0, 4);
     check(cudaFree(dx));
     check(cudaFree(dw));
