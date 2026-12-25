@@ -131,7 +131,8 @@ bool HostMlps::send_ahead(int i, int rows, bool card, double now, std::string& e
             at += pace.between;
             if (other.holds == j) continue;   // the card's
             if (p.holds == j) break;          // what this place has comes first
-            if (at >= std::max(now, link_free_) + link_byte_ * bytes) {
+            // a copy that comes a little late is waited for (few()): that costs less than leaving the place empty
+            if (at + pace.cpu * bytes / 4 >= std::max(now, link_free_) + link_byte_ * bytes) {
                 if (!bring(j, place, err)) return false;
                 p.wanted = true;
                 break;
