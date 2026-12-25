@@ -13,7 +13,7 @@ from pathlib import Path
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, Event
-from serve.markup import ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
+from serve.markup import RepeatedText, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -219,6 +219,28 @@ class Retry(unittest.TestCase):
                 with self.subTest(lead=lead, stop=stop, retry=retry[:5]):
                     engine, text, calls, done, _ = self.run_reply([lead + opened, retry], stream_tools=False, sampling=stop)
                     self.assertEqual((len(engine.prompts), text), (2, want))
+
+    def test_a_retry_that_repeats_the_sent_text_sends_it_once(self):
+        dead, sent = "<tool_call>\nnot a call\n</tool_call>", "Let me look.\n\n"
+        for (again, want, calls), stop in itertools.product(((sent + CALL, sent.rstrip("\n"), ["bash"]),
+                                                             (sent + "RETRY", sent + "RETRY", []),
+                                                             ("Let me see. " + CALL, sent + " see. ", ["bash"]),
+                                                             ("RETRY", sent + "RETRY", [])),
+                                                            ({}, {"stop": ["\n\nHuman:"]})):
+            for stream in (False, True):
+                with self.subTest(again=again[:20], stop=stop, stream=stream):
+                    engine, text, got, done, _ = self.run_reply([sent + dead, again], stream_tools=stream, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text.rstrip(), got), (2, want.rstrip(), calls))
+
+    def test_text_without_blanks_is_compared_by_character(self):
+        again = RepeatedText("ファイルを読みます。")
+        out = [ev.text for c in "ファイルを開きます。" for ev in again.push([], [Event("content", c)])[1]]
+        self.assertEqual("".join(out), "開きます。")
+
+    def test_blanks_alone_are_no_repeat(self):
+        again = RepeatedText("Let me look.")
+        self.assertEqual(again.push([], [Event("content", "\n")]), ([], []))
+        self.assertEqual(again.end(), ([], [Event("content", "\n")]))
 
     def test_a_call_left_open_after_a_good_one_leaves_no_markup(self):
         for lead, stream, stop in itertools.product(("", "x\n\n"), (False, True), ({}, {"stop": ["ZZZ"]})):

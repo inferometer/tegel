@@ -13,7 +13,7 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRef
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.prompt import CLIP_KEY, CTX_SLACK, LIMIT_KEY, REPLY_KEY, PromptText
-from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
+from serve.markup import TOOL_RETRY_MIN_ROOM, RepeatedText, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUOTE_CONTINUE_MAX, RATE_SAMPLES, READ_FIGURES, ServiceCore, WRAP_SOFT_MAX,
@@ -91,6 +91,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
         retry_call = bool(declared) and not force and not hold.armed and hasattr(parser, "call_retry_prompt")
         markup_retried = None                          # the retry's report for the done line
+        again = RepeatedText("")                       # after a retry: its text that the client already has
         parser_done = False                            # the retry finished the parser early
         deferred_evs = []                              # final parser events held until logprobs flush
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
@@ -376,11 +377,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     # belongs to that next call even if this one fell back to text.
                                     if retry_call and evs and state0 == parser.state == "call" and lp is not None:
                                         held += len(lp["token"])
-                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
-                                        if defer:
-                                            rejected.append(("logprobs", item))
-                                        else:
-                                            yield "logprobs", item
+                                    items = lp_channels.token(lp, state0, parser.state, evs, held_chars=held)
+                                else:
+                                    items = []
+                                items, evs = again.push(items, evs)
+                                for item in items:
+                                    if defer:
+                                        rejected.append(("logprobs", item))
+                                    else:
+                                        yield "logprobs", item
                                 if defer:
                                     rejected.extend(("event", ev) for ev in evs)
                                     evs = []
@@ -587,6 +592,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         discarded = [ev for channel, ev in rejected if channel == "event"]
                                         rejected.clear()
                                         retry_evs, dropped = prose, "".join(ev.text or "" for ev in discarded + deferred_evs)
+                                        hold.unsend("".join(ev.text or "" for ev in discarded + ([] if cut_off else deferred_evs)
+                                                            if ev.kind == "content"))
                                     else:
                                         retry_evs = deferred_evs + hold.split(dead[0])
                                         dropped = hold.drop()
@@ -599,7 +606,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         lp_channels.frame.clear()
                                     for ev in retry_evs:
                                         yield "event", ev
-                                    deferred_evs = []
+                                    deferred_evs, again = [], RepeatedText(hold.reply_text())
                                     hold.armed = False          # one retry: its own reply goes out as it is written
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
                                     print(f"[server] the reply ended in tool-call markup that is no call ({kind}"
@@ -656,11 +663,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             thinking_n += parser.state == "reasoning"
                             state0 = parser.state
                             evs = cut(parser.feed(detok.push(t)))
+                            items = []
+                            if lp_channels is not None:       # written by the server: no entry of its own
+                                items = lp_channels.token(None, state0, parser.state, evs, held_chars=len(hold.text))
+                            items, evs = again.push(items, evs)
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
-                            if lp_channels is not None:       # written by the server: no entry of its own
-                                for item in lp_channels.token(None, state0, parser.state, evs, held_chars=len(hold.text)):
-                                    yield "logprobs", item
+                            for item in items:
+                                yield "logprobs", item
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
@@ -738,12 +748,18 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
-            for item in lp_channels.finish(last_evs, dropped_call=in_call):
-                yield "logprobs", item
-        for ev in last_evs:
+            items = lp_channels.finish(last_evs, dropped_call=in_call)
+        else:
+            items = []
+        items, last_evs = again.push(items, last_evs)
+        if stops is not None and stops.hit is None and stops.held:     # the held tail was not a stop string
+            more, evs = again.push([], [Event("content", stops.flush())])
+            items, last_evs = items + more, last_evs + evs
+        more, evs = again.end()
+        for item in items + more:
+            yield "logprobs", item
+        for ev in last_evs + evs:
             yield "event", ev
-        if stops is not None and stops.hit is None and stops.held:
-            yield "event", Event("content", stops.flush())     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
