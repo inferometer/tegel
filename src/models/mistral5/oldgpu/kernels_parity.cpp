@@ -7,6 +7,8 @@
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/rows.hpp"
 
+#include "basalt/artifact/dequant.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -168,9 +170,20 @@ void dense_products() {
         mx::Mxfp8 m{dw.p, n_out, n_in, 0};
         expect(mx::mxfp8_top(w.data(), m) && m.top == 120, "mxfp8 scale range");
         const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
+        // the matrix as two, their outputs side by side
+        const auto halves = [&](auto first, int64_t row, auto product) {
+            auto rest = first;
+            first.n_out = 96, rest.n_out = n_out - 96, rest.w += 96 * row;
+            cudaMemset(out.p, 0, out.n * sizeof(float));
+            product(first, out.p), product(rest, out.p + 96);
+            return out.host();
+        };
         mx::mxfp8_rows(nullptr, m, dx.p, out.p, rows, err);
-        double e = row_error(out.host(), want, n_out);
+        const std::vector<float> few = out.host();
+        double e = row_error(few, want, n_out);
         expect(err.empty() && e < 2e-6, "mxfp8 rows" + shape + " error " + num(e));
+        expect(halves(m, mx::mxfp8_row_bytes(n_in), [&](const mx::Mxfp8& p, float* to) { mx::mxfp8_rows(nullptr, p, dx.p, to, rows, err, n_out); }) == few,
+               "mxfp8 rows: two halves side by side");
         mx::mxfp8_batch(nullptr, m, dx.p, out.p, rows, scratch.p, err);
         const std::vector<float> batch = out.host();
         e = row_error(batch, want, n_out);
@@ -181,6 +194,8 @@ void dense_products() {
             alone &= same(one.host(), 0, batch, static_cast<size_t>(r) * n_out, n_out);
         }
         expect(alone, "mxfp8 batch: a row alone has the same bits");
+        expect(halves(m, mx::mxfp8_row_bytes(n_in), [&](const mx::Mxfp8& p, float* to) { mx::mxfp8_batch(nullptr, p, dx.p, to, rows, scratch.p, err, n_out); }) == batch,
+               "mxfp8 batch: two halves side by side");
 
         std::vector<uint16_t> bw(static_cast<size_t>(n_out) * n_in);
         const std::vector<float> f = normal(bw.size(), 0.02f);
@@ -209,12 +224,16 @@ void dense_products() {
         expect(err.empty() && e < 2e-6, "bf16 rows" + shape + " error " + num(e));
         mx::bf16_rows(nullptr, bm, dx.p + 5 * n_in, one.p, 1, err);
         expect(same(one.host(), 0, bb, static_cast<size_t>(5) * n_out, n_out), "bf16 rows: a row alone has the same bits");
+        expect(halves(bm, n_in, [&](const mx::Bf16& p, float* to) { mx::bf16_rows(nullptr, p, dx.p, to, rows, err, n_out); }) == bb,
+               "bf16 rows: two halves side by side");
         mx::bf16_batch(nullptr, bm, dx.p, out.p, rows, scratch.p, err);
         const std::vector<float> bt = out.host();
         e = row_error(bt, want, n_out);
         expect(err.empty() && e < 5e-4, "bf16 batch" + shape + " error " + num(e));
         mx::bf16_batch(nullptr, bm, dx.p + static_cast<size_t>(130) * n_in, one.p, 1, scratch.p, err);
         expect(same(one.host(), 0, bt, static_cast<size_t>(130) * n_out, n_out), "bf16 batch: a row alone has the same bits");
+        expect(halves(bm, n_in, [&](const mx::Bf16& p, float* to) { mx::bf16_batch(nullptr, p, dx.p, to, rows, scratch.p, err, n_out); }) == bt,
+               "bf16 batch: two halves side by side");
     }
 }
 
@@ -514,6 +533,33 @@ void expert_sum() {
     cudaFreeHost(host);
 }
 
+void token_rows() {
+    const int rows = 3, width = 3072;
+    for (const bool q8 : {true, false}) {
+        std::vector<uint8_t> coded(static_cast<size_t>(rows) * (q8 ? width / 32 * 34 : width * 2));
+        for (uint8_t& b : coded) b = static_cast<uint8_t>(rng());
+        std::vector<float> want(static_cast<size_t>(rows) * width);
+        if (q8)
+            for (size_t b = 0; b < want.size() / 32; ++b) {
+                coded[b * 34 + 1] &= 0xbf;   // a finite scale
+                basalt::dequantize_q8_0(&coded[b * 34], &want[b * 32]);
+            }
+        else
+            for (size_t i = 0; i < want.size(); ++i) {
+                coded[i * 2 + 1] &= 0xbf;
+                want[i] = basalt::bf16_to_fp32(basalt::read_u16(&coded[i * 2]));
+            }
+        Dev<uint8_t> d(coded);
+        Dev<float> out(want.size() * kStreams);
+        oldgpu::embed_coded(d.p, q8, rows, width, out.p, nullptr);
+        const std::vector<float> got = out.host();
+        bool equal = true;
+        for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
+            for (size_t s = 0; s < static_cast<size_t>(kStreams); ++s) equal &= same(got, (r * kStreams + s) * width, want, r * width, width);
+        expect(equal, std::string("token rows in ") + (q8 ? "Q8_0" : "BF16") + " have the host's bits in every stream");
+    }
+}
+
 void layernorm_rows() {
     const int rows = 6, width = 3072;
     const std::vector<float> x = normal(static_cast<size_t>(rows) * width, 3.0f), a = normal(width), b = normal(width);
@@ -546,7 +592,8 @@ int main() {
         routed_experts();
         sparse_attention();
         recurrence();
-    expert_sum();
+        expert_sum();
+        token_rows();
         layernorm_rows();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));

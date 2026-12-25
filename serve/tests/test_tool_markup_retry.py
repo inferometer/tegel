@@ -22,6 +22,10 @@ TOOLS = [{"name": "bash", "parameters": {"properties": {"command": {"type": "str
 CALL = ("<tool_call>\n<function=bash>\n<parameter=command>\ncd /tmp && ls -la\n</parameter>\n</function>\n"
         "</tool_call>")
 STRAY = ("the reply text is:\n```\n```python\ncode\n```\n<tool_call>...\n```\nso the call is read.\n\n" + CALL)
+DSML = "\uff5cDSML\uff5c"
+DSML_BLOCK = (f"<tool_call><{DSML}tool_calls>\n<{DSML}invoke name=\"bash\">\n"
+              f"<{DSML}parameter name=\"command\" string=\"true\">ls</{DSML}parameter>\n"
+              f"</{DSML}invoke>\n</{DSML}tool_calls>")
 
 
 class Tail(unittest.TestCase):
@@ -31,7 +35,13 @@ class Tail(unittest.TestCase):
                            ("answer\n\n" + CALL + "\nmore", None),
                            ("answer\n\n<tool_call>\n<function=bash>\n", (8, "cut_off")),
                            (STRAY, (83, "unreadable")),          # four fence marks: even, so not "fence"
-                           ("x\n```\n" + CALL, (6, "fence"))):   # one fence mark: the reply left a fence open
+                           ("x\n```\n" + CALL, (6, "fence")),   # one fence mark: the reply left a fence open
+                           ("I will inspect." + DSML_BLOCK, (15, "cut_off")),
+                           ("I will inspect." + DSML_BLOCK + "</tool_call>", (15, "unreadable")),
+                           ("I wrote `" + DSML_BLOCK + "`", None),
+                           ("I wrote ``" + DSML_BLOCK + "``", None),
+                           ("I wrote `` `x` " + DSML_BLOCK + "``", None),
+                           ("I wrote ``x`` " + DSML_BLOCK, (14, "cut_off"))):
             with self.subTest(text=text[:34]):
                 self.assertEqual(dead_markup_tail(text), want)
         self.assertEqual(markup_names(STRAY), ["bash"])
@@ -63,9 +73,73 @@ class Hold(unittest.TestCase):
         self.assertEqual(len(hold.push([Event("content", CALL)])), 1)
         self.assertEqual(hold.held, [])
 
+    def test_midline_dsml_is_held_and_prose_mention_goes_out(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                hold = ToolMarkupHold(armed=True)
+                reply = "I will inspect." + DSML_BLOCK
+                pieces = ["I will inspect.", "<tool_call>"] + list(DSML_BLOCK[len("<tool_call>"):]) if chunked else [reply]
+                out = []
+                for p in pieces:
+                    out += hold.push([Event("content", p)])
+                self.assertEqual("".join(e.text or "" for e in out), "I will inspect.")
+                self.assertEqual(hold.text, DSML_BLOCK)
+                self.assertEqual(dead_markup_tail(hold.text), (0, "cut_off"))
+
+        for prose in ("Use <tool_call> to call a tool.",
+                      "I wrote `" + DSML_BLOCK + "` as an example.",
+                      "I wrote ``" + DSML_BLOCK + "`` as an example."):
+            for chunked in (False, True):
+                with self.subTest(prose=prose[:24], chunked=chunked):
+                    hold = ToolMarkupHold(armed=True)
+                    head, sep, tail = prose.partition("<tool_call>")
+                    pieces = [head, sep] + list(tail) if chunked else [prose]
+                    out = []
+                    for p in pieces:
+                        out += hold.push([Event("content", p)])
+                    out += hold.release()
+                    self.assertEqual("".join(e.text or "" for e in out), prose)
+                    self.assertIsNone(dead_markup_tail(prose))
+
+    def test_every_split_inside_tool_call_opener(self):
+        reply = "I will inspect." + DSML_BLOCK
+        start = len("I will inspect.")
+        for cut in range(start + 1, start + len("<tool_call>")):
+            with self.subTest(kind="dsml", cut=cut):
+                hold = ToolMarkupHold(armed=True)
+                out = hold.push([Event("content", reply[:cut])]) + hold.push([Event("content", reply[cut:])])
+                self.assertEqual("".join(e.text or "" for e in out), "I will inspect.")
+                self.assertEqual(hold.text, DSML_BLOCK)
+                self.assertEqual(dead_markup_tail(hold.text), (0, "cut_off"))
+
+        prose = "Use <tool_call> to call a tool."
+        pstart = len("Use ")
+        for cut in range(pstart + 1, pstart + len("<tool_call>")):
+            with self.subTest(kind="prose", cut=cut):
+                hold = ToolMarkupHold(armed=True)
+                out = hold.push([Event("content", prose[:cut])]) + hold.push([Event("content", prose[cut:])])
+                out += hold.release()
+                self.assertEqual("".join(e.text or "" for e in out), prose)
+                self.assertEqual(hold.held, [])
+
+        # Double-backtick delimiter split across chunks still keeps the literal example visible.
+        lit = "I wrote ``" + DSML_BLOCK + "``"
+        hold = ToolMarkupHold(armed=True)
+        out = hold.push([Event("content", lit[:9])]) + hold.push([Event("content", lit[9:])])
+        self.assertEqual("".join(e.text or "" for e in out), lit)
+        self.assertEqual(hold.held, [])
+        self.assertIsNone(dead_markup_tail(lit))
+
+        # A false-alarm prefix followed by a real DSML opener still holds the real opener.
+        mixed = "Check <toolx" + DSML_BLOCK
+        hold = ToolMarkupHold(armed=True)
+        out = hold.push([Event("content", mixed[:11])]) + hold.push([Event("content", mixed[11:])])
+        self.assertEqual("".join(e.text or "" for e in out), "Check <toolx")
+        self.assertEqual(hold.text, DSML_BLOCK)
+
 
 class Retry(unittest.TestCase):
-    def run_reply(self, scripts, max_tokens=2000, tools=None, stream_tools=True):
+    def run_reply(self, scripts, max_tokens=2000, tools=None, stream_tools=True, sampling=None):
         class Rec(MockEngine):
             def __init__(self, tok, sc):
                 super().__init__(tok, sc, max_context=200000)
@@ -79,7 +153,8 @@ class Retry(unittest.TestCase):
         engine = Rec(tok, scripts)
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         evs, done = [], None
-        for kind, x in svc.run(tok.encode("hi"), False, tools if tools is not None else TOOLS, max_tokens, {},
+        for kind, x in svc.run(tok.encode("hi"), False, tools if tools is not None else TOOLS, max_tokens,
+                               dict(sampling or {}),
                                threading.Event(), stream_tools=stream_tools):
             if kind == "event":
                 evs.append(x)
@@ -110,6 +185,64 @@ class Retry(unittest.TestCase):
         self.assertIn(done["tool_markup_retry"]["reason"], ("fence", "unreadable"))
         self.assertLess(done["tool_markup_retry"]["chars"], len(CALL) + 40)
         self.assertTrue(text.rstrip().endswith("second part of the answer."))   # the dead block is gone
+
+    def test_a_reply_that_ends_with_the_tag_as_a_word_is_whole(self):
+        for tail, stream in itertools.product(("", "\n", " "), (False, True)):
+            with self.subTest(tail=tail, stream=stream):
+                reply = "Qwen opens a tool call with <tool_call>" + tail
+                engine, text, calls, done, _ = self.run_reply([reply, "RETRY TEXT"], stream_tools=stream)
+                self.assertEqual((len(engine.prompts), text.rstrip(), calls), (1, reply.rstrip(), []))
+                self.assertNotIn("tool_markup_retry", done)
+
+    def test_a_call_left_open_after_prose_leaves_no_markup(self):
+        for lead, body in itertools.product(("Let me look.\n\n", "Let me look.\n", "Let me look. "),
+                                            ("ls", "ls\n</parameter>\n</function>")):
+            with self.subTest(lead=lead, body=body):
+                reply = lead + "<tool_call>\n<function=bash>\n<parameter=command>\n" + body
+                engine, text, calls, done, _ = self.run_reply([reply, CALL], stream_tools=False)
+                self.assertEqual((len(engine.prompts), text.rstrip(), calls), (2, "Let me look.", ["bash"]))
+                self.assertEqual(done["tool_markup_retry"]["chars"], len(reply) - len(lead))
+
+    def test_a_stop_string_changes_nothing_about_a_call_left_open(self):
+        # the text a stop string's first letters hold back goes out before the call, not with it
+        opened = "<tool_call>\n<function=bash>\n<parameter=command>\nls"
+        for stop in ("ZZZ", ".X", "k.\n\nHuman:", "<tool_call>X", "ls"):
+            with self.subTest(stop=stop):
+                engine, text, calls, done, _ = self.run_reply(["Let me look.\n\n" + opened, CALL], stream_tools=False,
+                                                              sampling={"stop": [stop]})
+                self.assertEqual((len(engine.prompts), text.rstrip(), calls), (2, "Let me look.", ["bash"]))
+                self.assertEqual(done["tool_markup_retry"]["chars"], len(opened))
+
+    def test_a_retry_in_plain_text_keeps_the_line_break(self):
+        opened = "<tool_call>\n<function=bash>\n<parameter=command>\nls"
+        for lead, stop in itertools.product(("Let me look.\n\n", "Let me look.\n", "Let me look. ", ""), ({}, {"stop": ["\n\nHuman:"]})):
+            for retry, want in (("RETRY TEXT", lead + "RETRY TEXT"), (CALL, lead.rstrip("\n"))):
+                with self.subTest(lead=lead, stop=stop, retry=retry[:5]):
+                    engine, text, calls, done, _ = self.run_reply([lead + opened, retry], stream_tools=False, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text), (2, want))
+
+    def test_a_call_left_open_after_a_good_one_leaves_no_markup(self):
+        for lead, stream, stop in itertools.product(("", "x\n\n"), (False, True), ({}, {"stop": ["ZZZ"]})):
+            for opened in ("<tool_call>", "<tool_call>\n", "<tool_call>\n<function=bash>\n<parameter=command>\nls"):
+                with self.subTest(lead=lead, stream=stream, stop=stop, opened=opened):
+                    engine, text, calls, done, _ = self.run_reply([lead + CALL + "\n" + opened, "RETRY TEXT"],
+                                                                  stream_tools=stream, sampling=stop)
+                    self.assertEqual((len(engine.prompts), text.strip(), calls), (1, lead.strip(), ["bash"]))
+                    if "<function=" in opened and not stream:
+                        self.assertEqual(done["unread_tool_markup"],
+                                         {"reason": "cut_off", "chars": len(opened), "names": ["bash"]})
+
+    def test_the_tag_as_a_word_after_a_call_stays(self):
+        for stream in (False, True):
+            engine, text, calls, done, _ = self.run_reply([CALL + "\nThat was a <tool_call>"], stream_tools=stream)
+            self.assertEqual((text, calls), ("That was a <tool_call>", ["bash"]))
+
+    def test_a_stop_string_that_begins_like_the_closer_leaks_nothing(self):
+        for stop in ("</tool_call>X", "\n\nHuman:"):
+            with self.subTest(stop=stop):
+                engine, text, calls, done, _ = self.run_reply(["x\n```\n" + CALL, "RETRY TEXT"], sampling={"stop": [stop]})
+                self.assertEqual((len(engine.prompts), text), (2, "x\n```\nRETRY TEXT"))
+                self.assertEqual(done["tool_markup_retry"]["chars"], len(CALL))
 
     def test_an_ordinary_call_is_untouched(self):
         engine, text, calls, done, _ = self.run_reply([CALL])
@@ -147,6 +280,74 @@ class Retry(unittest.TestCase):
         self.assertEqual(len(engine.prompts), 1)
         self.assertIn("unread_tool_markup", done)
         self.assertIn(done["unread_tool_markup"]["reason"], ("fence", "unreadable"))
+
+    def test_qwen4_dsml_after_prose_or_newline_is_retried_with_or_without_closer(self):
+        from serve.models.qwen4 import MARK, Qwen4
+
+        # Extend ByteTokenizer with Qwen4's marked control tokens so the full Service path sees real tokens.
+        class MarkedTok(ByteTokenizer):
+            def __init__(self):
+                super().__init__()
+                tags = list(Qwen4().marked_controls) + list(ByteTokenizer.SPECIALS)
+                self._marks = {tag: 300 + i for i, tag in enumerate(dict.fromkeys(tags))}
+                self._rev = {v: k for k, v in self._marks.items()}
+
+            def encode(self, text, parse_special=False):
+                if not parse_special:
+                    return super().encode(text, parse_special=False)
+                out, i = [], 0
+                while i < len(text):
+                    hit = next((m for m in self._marks if text.startswith(m, i)), None)
+                    if hit is not None:
+                        out.append(self._marks[hit])
+                        i += len(hit)
+                    else:
+                        out.extend(super().encode(text[i], parse_special=False))
+                        i += 1
+                return out
+
+            def decode(self, ids):
+                out, run = [], []
+                for tid in ids:
+                    if tid in self._rev:
+                        if run:
+                            out.append(super().decode(run))
+                            run.clear()
+                        out.append(self._rev[tid])
+                    else:
+                        run.append(tid)
+                if run:
+                    out.append(super().decode(run))
+                return "".join(out)
+
+        mtok = MarkedTok()
+        dsml = (f'<tool_call><{DSML}tool_calls>\n<{DSML}invoke name="bash">\n'
+                f'<{DSML}parameter name="command" string="true">ls</{DSML}parameter>\n'
+                f'</{DSML}invoke>\n</{DSML}tool_calls>')
+        for sep in ("\n", ""):
+            for close in (False, True):
+                with self.subTest(sep=sep, close=close):
+                    bad = "I will inspect." + sep + dsml + ("</tool_call>" if close else "")
+                    engine = MockEngine(mtok, [bad, "Done."], max_context=200000)
+                    calls_made = []
+                    orig = engine.generate
+                    def rec(ids, *a, **k):
+                        calls_made.append(list(ids))
+                        yield from orig(ids, *a, **k)
+                    engine.generate = rec
+                    svc = Service(engine, mtok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                                  dialect=Qwen4())
+                    evs, done = [], None
+                    for kind, x in svc.run(mtok.encode("hi"), False, TOOLS, 2000, {}, threading.Event()):
+                        if kind == "event":
+                            evs.append(x)
+                        elif kind == "done":
+                            done = x
+                    text = "".join(e.text or "" for e in evs if e.kind == "content")
+                    self.assertEqual(len(calls_made), 2)
+                    self.assertNotIn("DSML", text)
+                    self.assertIn("Done.", text)
+                    self.assertEqual(done["tool_markup_retry"]["reason"], "unreadable" if close else "cut_off")
 
 
 if __name__ == "__main__":

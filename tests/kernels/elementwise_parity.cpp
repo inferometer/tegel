@@ -15,6 +15,7 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -97,6 +98,7 @@ int main(int argc, char** argv) {
         std::printf("  %-44s %s (%d of %d non-negative)\n", "the fixture's ssm_a is negative",
                     positive ? "*** NO ***" : "yes", positive, n);
         if (positive) ++bad;
+        basalt::test::failed_checks(bad);
 
         float *d_a = nullptr, *d_dt = nullptr, *d_sa = nullptr, *d_g = nullptr;
         check(cudaMalloc(&d_a, n * 4), "a");

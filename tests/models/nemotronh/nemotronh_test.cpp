@@ -1,19 +1,11 @@
 // tests/models/nemotronh/nemotronh_test.cpp - host tests for the Nemotron-H / Cascade 3 adapter, metadata/geometry
-// parsing, converter tensor/expert mapping, T0 stage-plan semantics (route_flags, NoPE, ReLU^2, Mamba-2) and the clean
-// loader refusal. CPU only; builds a tiny synthetic .basalt pack and metadata-only GGUF fixtures.
-#include "basalt/backend/device.hpp"
-#include "basalt/backend/plan.hpp"
-#include "basalt/backend/stages/attention.hpp"
-#include "basalt/backend/stages/mixer.hpp"
-#include "basalt/backend/stages/moe.hpp"
+// parsing, converter tensor/expert mapping and the loader's refusals. CPU only; builds a tiny synthetic .basalt pack and metadata-only GGUF fixtures.
 #include "basalt/core/loader.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 #include "models/nemotronh/adapter.hpp"
 #include "models/nemotronh/meta.hpp"
-#include "models/nemotronh/model.hpp"
 #include "models/nemotronh/pack.hpp"
-#include "models/nemotronh/plan.hpp"
 #include "pretok_cased.hpp"
 #include "../../core/gguf_fixture.hpp"
 
@@ -27,8 +19,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#if BASALT_NEMOTRONH_BACKEND_TEST
-#include "basalt/backend/cuda/arch.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "models/nemotronh/oldgpu/model.hpp"
 #endif
 
 using namespace basalt;
@@ -42,14 +34,6 @@ void check(bool ok, const char* what) {
     if (!ok) ++failures;
 }
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
-backend::WeightPlan plan_shape(int64_t rows, int64_t cols, backend::QuantFormat fmt) {
-    backend::WeightPlan w;
-    w.source_fmt = fmt;
-    w.device_fmt = fmt;
-    w.rows = rows;
-    w.cols = cols;
-    return w;
-}
 
 // ---- tiny .basalt container writer (v3 one-file layout) ------------------------------------------------
 struct Section {
@@ -444,50 +428,6 @@ int main() {
                   "expert blob [up|down] is 2176 + 2176 bytes of Q8_0");
             check(p.experts_range.bytes == 4352ull * kExpert, "experts section = n_expert blobs");
 
-            backend::RouterPlan rp;
-            fill_router_plan(g, reinterpret_cast<const float*>(0x1000), rp);
-            check(rp.route_flags == backend::kRouteBiasSelectionOnly, "RouterPlan.route_flags = kRouteBiasSelectionOnly");
-            check(rp.score == backend::RouterScore::Sigmoid && rp.normalize && rp.routed_scale == 2.5f &&
-                      rp.top_k == kUsed && rp.n_expert == kExpert && rp.n_embd == kH && rp.softcap == 0.0f &&
-                      rp.bias == reinterpret_cast<const float*>(0x1000),
-                  "router sigmoid, normalize, scale 2.5, top-2 of 4, selection bias pointer");
-            backend::AttentionPlan ap;
-            fill_attention_plan(g, ap);
-            check(ap.shape.rope.rot_dim == 0 && ap.shape.rope.theta == 0.0f && ap.shape.n_head == kHead &&
-                      ap.shape.n_kv == kKv && ap.shape.head_dim == kHeadDim &&
-                      std::fabs(ap.shape.scale - 0.25f) < 1e-6f && !ap.shape.gated_output &&
-                      ap.q_norm == nullptr && ap.k_norm == nullptr,
-                  "attention plan is NoPE (rot_dim 0, theta 0), GQA 2/1 x 16, scale 1/sqrt(16), ungated output");
-            const auto* fake_experts = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x4000));
-            backend::MoePlan mp;
-            fill_moe_plan(g, &p.experts[2], nullptr, mp, fake_experts);
-            check(mp.relu2 && mp.gated == false && mp.act == backend::ActivationKind::ReLU2 && mp.gelu == false &&
-                      mp.experts.gated == false && mp.experts.gate_up.data == nullptr &&
-                      mp.experts.up.rows == kFF && mp.experts.up.cols == kH &&
-                      mp.experts.down.rows == kH && mp.experts.down.cols == kFF &&
-                      mp.experts.up.fmt == backend::QuantFormat::Q8_0 && mp.experts.down_fmt == backend::QuantFormat::Q8_0 &&
-                      mp.experts.up.data == fake_experts + p.experts[2].offset &&
-                      mp.experts.down.data == fake_experts + p.experts[2].offset + p.experts[2].up_bytes &&
-                      mp.experts.up_expert_stride == static_cast<int64_t>(p.experts[2].blob_bytes) &&
-                      mp.experts.down_expert_stride == static_cast<int64_t>(p.experts[2].blob_bytes),
-                  "MoE plan is ungated ReLU^2 with host-backed [up|down] expert views");
-            check((mp.experts.flags & backend::kExpertLayerFlagHostBacked) != 0,
-                  "MoE experts carry kExpertLayerFlagHostBacked for the tier/CPU path");
-            check(mp.has_shared && !mp.shared.gated && mp.shared.act == backend::ActivationKind::ReLU2 &&
-                      mp.shared.up.rows == kFF && mp.shared.up.cols == kH &&
-                      mp.shared.down.rows == kH && mp.shared.down.cols == kFF,
-                  "shared expert plan is gateless ReLU^2");
-            check(mp.router.route_flags == backend::kRouteBiasSelectionOnly, "MoE plan router keeps selection-only bias flag");
-            backend::MixerPlan mm;
-            fill_mamba_plan(g, mm);
-            check(mm.shape.kind == backend::MixerKind::Mamba && mm.shape.n_head == kHeads &&
-                      mm.shape.head_dim == kSsmHeadDim && mm.shape.conv_width == kConv && mm.shape.state_size == kState &&
-                      mm.shape.inner_size == kInner && mm.shape.group_count == kGroups &&
-                      mm.shape.time_step_rank == kHeads && mm.shape.gated &&
-                      mm.state_bytes == g.mamba_layer_state_bytes() &&
-                      mm.state_bytes == ((3 * kConvDim) + kHeads * kSsmHeadDim * kState) * 4 &&
-                      mm.flags == backend::kMixerFlagNoDtClamp && mm.norm_eps == g.rms_eps,
-                  "Mamba plan geometry/state_bytes/flags/norm_eps populated for prepare_mixer");
         }
     }
     // refusal cases on mutated packs
@@ -540,34 +480,33 @@ int main() {
                 check(ad->tokenizer_spec().vocab_key == "tokenizer.ggml.tokens" &&
                           ad->tokenizer_spec().chat_format == "nemotronh", "tokenizer spec");
                 const auto gm = ad->gpu_modes();
-                check(gm.peer == 0 && gm.split == 0 && gm.tensor == 0 && ad->max_slots() == 1,
-                      "single card and one slot");
+#if defined(BASALT_TEGEL_OLDGPU)
+                check(gm.peer == 0 && gm.split == 2 && gm.tensor == 0 && ad->max_slots() == 1, "one card or a split over two, one slot");
+#else
+                check(gm.peer == 0 && gm.split == 0 && gm.tensor == 0 && ad->max_slots() == 1, "one card, one slot");
+#endif
                 const auto kf = ad->kv_formats();
                 check(kf.size() == 1 && std::string(kf[0].name) == "fp16", "--kv fp16 only");
                 const auto tf = ad->tool_form();
                 check(tf.call_open == "<tool_call>\n" && tf.fn_open == "<function=" && tf.param_open == "<parameter=",
                       "Qwen-family <tool_call><function=...> tool form");
-                // finish_flags: kv validation and routing flags with top-k read from the pack
+                // finish_flags: kv validation
                 auto o = ad->make_options();
                 o->model = pack_path;
                 o->kv = "int8";
                 check(ad->finish_flags(*o).value_or(0) == 2, "an unsupported --kv is refused");
-                auto o2 = ad->make_options();
-                o2->model = pack_path;
-                o2->kv = "fp16";
-                o2->route.tail_skip = 1;
-                check(!ad->finish_flags(*o2) && o2->lossy.size() == 1 &&
-                          o2->lossy[0].effect == "--route-tail-skip 1 drops low-ranked missed experts",
-                      "routing flags take the pack's top-k=2");
+                o->kv = "fp16";
+                check(!ad->finish_flags(*o), "--kv fp16 is taken");
                 // adapter validate/describe via a pack virtual view (GgufFile over meta.gguf_kv needs full metadata;
                 // here validate_meta is exercised by the metadata tests above and pack parser).
             }
         }
+#if defined(BASALT_TEGEL_OLDGPU)
         // pre-device flag refusals (no CUDA contact in host tests)
         {
             model::LoadRequest req;
             req.paths = {pack_path};
-            NemotronModel m;
+            models::nemotronh::oldgpu::Model m;
             core::LoadPlan reads;
             std::vector<std::unique_ptr<model::ModelSession>> sessions;
             check(m.plan(model::LoadRequest{}, reads, sessions).status == model::Status::Error,
@@ -575,23 +514,19 @@ int main() {
             model::LoadRequest vis = req;
             vis.vision = true;
             check(m.plan(vis, reads, sessions).status == model::Status::Error, "--vision is refused (text-only model)");
-            model::LoadRequest kv = req;
-            kv.kv = "int8";
-            check(m.plan(kv, reads, sessions).status == model::Status::Error, "non-fp16 KV is refused");
             model::LoadRequest dr = req;
             dr.draft = true;
             check(m.plan(dr, reads, sessions).status == model::Status::Error, "drafting is refused (no MTP)");
-            model::LoadRequest multi = req;
-            multi.gpus.cards.resize(2);
-            check(m.plan(multi, reads, sessions).status == model::Status::Refused, "two cards are refused (single card)");
             model::LoadRequest slots = req;
             slots.sessions = 2;
             check(m.plan(slots, reads, sessions).status == model::Status::Refused, "two slots are refused (one slot)");
+            check(m.plan(req, reads, sessions).status == model::Status::NotImplemented, "sizes the kernels do not have are refused");
         }
+#endif
     }
 
 
-    // ---------------- real Cascade 3 geometry: plan descriptors match the converter/backend prepare shapes
+    // ---------------- real Cascade 3 geometry
     {
         Geometry c3;
         c3.source_arch = kGgufArchMoe;
@@ -638,155 +573,6 @@ int main() {
         c3el.down_bytes = c3el.up_bytes;
         c3el.blob_bytes = c3el.up_bytes + c3el.down_bytes;
         check(c3el.blob_bytes == 5612544, "Cascade 3 Q4_0 expert blob is 5,612,544 B ([up|down])");
-        const auto* c3base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x10000000));
-        MambaWeights mw;
-        mw.qkv = plan_shape(10304, 2688, backend::QuantFormat::Q8_0);
-        mw.conv = plan_shape(6144, 4, backend::QuantFormat::F32);
-        mw.out = plan_shape(2688, 4096, backend::QuantFormat::Q8_0);
-        mw.norm = plan_shape(1, 4096, backend::QuantFormat::F32);
-        mw.dt_bias = mw.ssm_a = mw.ssm_d = mw.conv_bias = mw.ssm_norm =
-            reinterpret_cast<const float*>(static_cast<uintptr_t>(0x3000));
-        backend::MixerPlan mm;
-        fill_mamba_plan(c3, mw, mm);
-        check(mm.shape.n_embd == 2688 && mm.shape.n_head == 64 && mm.shape.head_dim == 64 &&
-                  mm.shape.inner_size == 4096 && mm.shape.state_size == 128 && mm.shape.group_count == 8 &&
-                  mm.shape.time_step_rank == 64 && mm.shape.conv_width == 4 &&
-                  mm.state_bytes == 2170880 && mm.flags == backend::kMixerFlagNoDtClamp &&
-                  mm.qkv.rows == 10304 && mm.qkv.cols == 2688 && mm.qkv.source_fmt == backend::QuantFormat::Q8_0 &&
-                  mm.conv.rows == 6144 && mm.conv.cols == 4 && mm.conv.source_fmt == backend::QuantFormat::F32 &&
-                  mm.out.rows == 2688 && mm.out.cols == 4096 && mm.norm.rows == 1 && mm.norm.cols == 4096 &&
-                  mm.dt_bias != nullptr && mm.ssm_a != nullptr && mm.ssm_d != nullptr && mm.ssm_norm != nullptr,
-              "Cascade 3 Mamba plan carries all weight slots (in_proj 10304x2688, conv 6144x4, out 2688x4096, norm 1x4096)");
-        backend::MoePlan cmp;
-        MoeWeights cmw;
-        cmw.router = plan_shape(128, 2688, backend::QuantFormat::F32);
-        cmw.bias = reinterpret_cast<const float*>(static_cast<uintptr_t>(0x4000));
-        cmw.shared_up = plan_shape(3712, 2688, backend::QuantFormat::Q8_0);
-        cmw.shared_down = plan_shape(2688, 3712, backend::QuantFormat::Q8_0);
-        fill_moe_plan(c3, &c3el, cmw, cmp, c3base);
-        check(cmp.n_ff == 1856 && cmp.n_expert == 128 && cmp.top_k == 6 &&
-                  cmp.router.router.rows == 128 && cmp.router.router.cols == 2688 &&
-                  cmp.router.route_flags == backend::kRouteBiasSelectionOnly &&
-                  cmp.router.score == backend::RouterScore::Sigmoid && cmp.router.normalize &&
-                  cmp.router.routed_scale == 2.5f &&
-                  !cmp.gated && cmp.act == backend::ActivationKind::ReLU2 && cmp.relu2 &&
-                  cmp.experts.up.rows == 1856 && cmp.experts.up.cols == 2688 &&
-                  cmp.experts.down.rows == 2688 && cmp.experts.down.cols == 1856 &&
-                  cmp.experts.up_expert_stride == 5612544 && cmp.experts.down_expert_stride == 5612544 &&
-                  (cmp.experts.flags & backend::kExpertLayerFlagHostBacked) != 0 &&
-                  cmp.has_shared && !cmp.shared.gated && cmp.shared.act == backend::ActivationKind::ReLU2 &&
-                  cmp.shared.up.rows == 3712 && cmp.shared.up.cols == 2688 &&
-                  cmp.shared.down.rows == 2688 && cmp.shared.down.cols == 3712,
-              "Cascade 3 MoE plan: 128 experts top-6, selection-only bias, ReLU2, host-backed [up|down], shared 3712");
-        check(moe_scratch_bytes(c3, 1) == 38400, "Cascade 3 MoE scratch for 1 row = 38,400 B");
-        check(mamba_scratch_bytes(c3, 1) == 82176, "Cascade 3 Mamba scratch for 1 row = 82,176 B");
-        check(attention_scratch_bytes(c3, 1) == 34816, "Cascade 3 attention scratch for 1 row = 34,816 B");
-        const SessionLayout sl = session_layout(c3, 8192, 256);
-        check(sl.hidden_bytes == 256ull * 2688 * 4 &&
-                  sl.mamba_state_bytes == 23ull * 2170880 &&
-                  sl.kv_layer_elems == 8192ull * 2 * 128 &&
-                  sl.kv_bytes == 2ull * 6 * 8192ull * 256 * 2 &&
-                  sl.stage_scratch_bytes == mamba_scratch_bytes(c3, 256) &&
-                  sl.stage_scratch_bytes > 20ull * 1024 * 1024 &&
-                  sl.sample_scratch_bytes == 131072ull * 4 && sl.logits_bytes == 131072ull * 4,
-              "Cascade 3 session layout: 49,930,240 B Mamba state, 48 MB fp16 KV at 8k, one-row logits/sample scratch");
-
-#if BASALT_NEMOTRONH_BACKEND_TEST
-        // Prepare the same Cascade 3 shapes against every compiled old-GPU backend prepare rule (host-only device).
-        int tested_backends = 0;
-        for (const backend::Backend* ab : backend::builtin_backends()) {
-            if (ab == nullptr) continue;
-            const std::string bn = ab->name != nullptr ? ab->name : "?";
-            backend::cuda::CudaArch arch = backend::cuda::CudaArch::Sm86;
-            if (bn == "cuda-pascal") arch = backend::cuda::CudaArch::Sm61;
-            else if (bn == "cuda-volta") arch = backend::cuda::CudaArch::Sm70;
-            else if (bn == "cuda-turing") arch = backend::cuda::CudaArch::Sm75;
-            else if (bn == "cuda-ampere") arch = backend::cuda::CudaArch::Sm86;
-            backend::DeviceCaps caps = backend::cuda::cuda_caps_for(arch);
-            caps.device_index = -1;
-            caps.name = "host-only " + bn;
-            std::unique_ptr<backend::Device> dev;
-            const backend::Result dr = backend::create_device(*ab, caps, dev);
-            check(dr.ok() && dev != nullptr, ("host-only Device for prepare checks: " + bn).c_str());
-            if (dev == nullptr) continue;
-            ++tested_backends;
-            auto fw = [](int64_t rows, int64_t cols, backend::QuantFormat fmt) {
-                backend::WeightPlan w;
-                int elems = 0, bytes = 0;
-                backend::quant_block_geometry(fmt, elems, bytes);
-                w.source_fmt = fmt;
-                w.device_fmt = fmt;
-                w.data = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x700000));
-                w.rows = rows;
-                w.cols = cols;
-                w.row_bytes = (cols + elems - 1) / elems * bytes;
-                w.backend_tag = 1u << 16;  // kWeightFlagDeviceResident contract
-                return w;
-            };
-            auto dummy_f = []() { return reinterpret_cast<const float*>(static_cast<uintptr_t>(0x800000)); };
-            mw.qkv = fw(10304, 2688, backend::QuantFormat::Q8_0);
-            mw.conv = fw(6144, 4, backend::QuantFormat::F32);
-            mw.out = fw(2688, 4096, backend::QuantFormat::Q8_0);
-            mw.norm = fw(1, 4096, backend::QuantFormat::F32);
-            fill_mamba_plan(c3, mw, mm);
-            mm.ops = &dev->ops().mixer;
-            backend::StagePlan spm;
-            spm.mixer = &mm;
-            const backend::Result mr = backend::prepare_stage_plan(*dev, spm, backend::CapturePolicy{}, backend::Stream{});
-            check(mr.ok(), ("Cascade 3 Mamba plan prepares against " + bn + " prepare_mixer").c_str());
-            if (!mr.ok()) std::printf("  mixer prepare (%s): %s\n", bn.c_str(), mr.message.c_str());
-            check(mm.state_bytes == 2170880 && (mm.flags & backend::kMixerFlagNoDtClamp) != 0,
-                  "prepare_mixer keeps state_bytes 2,170,880 and kMixerFlagNoDtClamp");
-
-            AttentionWeights aw;
-            aw.q = fw(4096, 2688, backend::QuantFormat::Q8_0);
-            aw.k = fw(256, 2688, backend::QuantFormat::Q8_0);
-            aw.v = fw(256, 2688, backend::QuantFormat::Q8_0);
-            aw.o = fw(2688, 4096, backend::QuantFormat::Q8_0);
-            backend::AttentionPlan ap;
-            fill_attention_plan(c3, aw, ap);
-            ap.ops = &dev->ops().attention;
-            backend::StagePlan spa;
-            spa.attention = &ap;
-            const backend::Result ar = backend::prepare_stage_plan(*dev, spa, backend::CapturePolicy{}, backend::Stream{});
-            check(ar.ok(), ("Cascade 3 attention plan prepares against " + bn + " prepare_attention (NoPE rot_dim 0)").c_str());
-            if (!ar.ok()) std::printf("  attention prepare (%s): %s\n", bn.c_str(), ar.message.c_str());
-
-            MoeWeights pmw;
-            pmw.router = fw(128, 2688, backend::QuantFormat::F32);
-            pmw.bias = dummy_f();
-            pmw.shared_up = fw(3712, 2688, backend::QuantFormat::Q8_0);
-            pmw.shared_down = fw(2688, 3712, backend::QuantFormat::Q8_0);
-            backend::MoePlan pmp;
-            fill_moe_plan(c3, &c3el, pmw, pmp, c3base);
-            pmp.ops = &dev->ops().moe;
-            backend::StagePlan spmo;
-            spmo.moe = &pmp;
-            const backend::Result mor = backend::prepare_stage_plan(*dev, spmo, backend::CapturePolicy{}, backend::Stream{});
-            check(mor.ok(), ("Cascade 3 MoE plan prepares against " + bn + " prepare_moe (host-backed Q4_0 experts)").c_str());
-            if (!mor.ok()) std::printf("  moe prepare (%s): %s\n", bn.c_str(), mor.message.c_str());
-            check(pmp.gated == false && pmp.experts.gated == false && pmp.experts.up.fmt == backend::QuantFormat::Q4_0 &&
-                      (pmp.experts.flags & backend::kExpertLayerFlagHostBacked) != 0 && pmp.experts.up.data != nullptr &&
-                      pmp.experts.down.data != nullptr,
-                  "prepare_moe accepts ungated host-backed Cascade 3 expert views");
-            check(pmp.shared.gated == false && pmp.shared.act == backend::ActivationKind::ReLU2,
-                  "prepare_moe keeps the ungated ReLU2 shared expert");
-
-            backend::HeadPlan hp;
-            fill_head_plan(c3, fw(131072, 2688, backend::QuantFormat::Q8_0), dummy_f(), hp);
-            hp.ops = &dev->ops().head;
-            backend::SamplePlan spl;
-            fill_sample_plan(c3, spl);
-            spl.ops = &dev->ops().sample;
-            backend::StagePlan sph;
-            sph.head = &hp;
-            sph.sample = &spl;
-            const backend::Result hr = backend::prepare_stage_plan(*dev, sph, backend::CapturePolicy{}, backend::Stream{});
-            check(hr.ok(), ("Cascade 3 head (131072x2688) and sample plan prepare against " + bn + " prepare_head").c_str());
-            if (!hr.ok()) std::printf("  head prepare (%s): %s\n", bn.c_str(), hr.message.c_str());
-        }
-        check(tested_backends > 0, "at least one compiled old-GPU backend prepared the Cascade 3 plans");
-#endif
     }
 
     std::filesystem::remove_all(dir);

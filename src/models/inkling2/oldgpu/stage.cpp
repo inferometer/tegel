@@ -208,7 +208,7 @@ bool Stage::buffers(std::string& err) {
         !take(p.v, P * kv, what, err) || !take(p.k_taps, P * taps, what, err) || !take(p.v_taps, P * taps, what, err) || !take(o.q, 2 * (qd + kv + taps) + heads * (g_.rel + 1), what, err))
         return false;
     o.gate = o.q + qd, o.rel = o.gate + qd, o.sink = o.rel + heads * g_.rel, o.k = o.sink + heads, o.k_taps = o.k + kv;
-    dense_room_.rows = s_.chunk;
+    dense_room_.rows = s_.chunk, dense_room_.half_cores = chunk_way_ == Way::Cores;
     return take(ffn_in_, R * E, what, err) && take(ffn_out_, R * E, what, err) && take(logit_, R * g_.n_expert, what, err) && take(weights_, R * k, what, err) &&
            take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
            take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
@@ -396,9 +396,9 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
     return true;
 }
 
-bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Conv& tail, std::string& err) {
+bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
-    const bool off_card = s_.helper >= 0 || rows <= kFewRows;   // a longer chunk's experts all run on the card
+    const bool off_card = s_.helper >= 0 || !cores;   // a long read's experts all run on the card
     for (int r = 0; r < rows; r += kPiece) {
         const int m = std::min(kPiece, rows - r);
         const size_t at = static_cast<size_t>(r) * E;
@@ -420,7 +420,7 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Con
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
-    c.layer = v.layer, c.rows = rows, c.prompt = prompt;
+    c.layer = v.layer, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = ffn_in_, c.host_x = x_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
@@ -428,11 +428,10 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, const Con
     return true;
 }
 
-bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, std::string& err) try {
+bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, err)) return false;
-    const bool cores = prompt && rows > kFewRows;   // the tensor-core products, whose sums round otherwise than a row's
+    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
     blocks_.clear(), bank_.clear();
     std::fill(std::begin(used_), std::end(used_), false);
     cur_ = fresh();
@@ -462,7 +461,7 @@ bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, 
         for (int r = 0; r < rows; r += kPiece)
             if (!attention(w, v, to, std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, cores, rows <= kPiece ? &tail : nullptr, err)) return false;
         if (w.boundary) blocks_.push_back(std::exchange(cur_, to));
-        if (!moe(w, v, rows, prompt, tail, err)) return false;
+        if (!moe(w, v, rows, prompt, cores, tail, err)) return false;
     }
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);

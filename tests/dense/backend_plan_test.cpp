@@ -4,7 +4,7 @@
 // plan construction holding the selected device's OpTable pointers, prepare_stage_plan validation/capture policy,
 // plan-wide all-or-nothing extension GDN dispatch (missing/partial/mismatched-convention refusals in auto and force),
 // matched qwen35 extension v2 conventions, geometry-derived scratch spans, mixed-device plan_multi_device, CPU expert
-// bridge dispatch through OpTable::cpu, sampler parameter fallback rules and the environment mode parser.
+// bridge dispatch through OpTable::cpu and the environment mode parser.
 // No GPU execution: devices use DeviceCaps::device_index = -1 (host-safe); run via tests/dense/run_host_tests.sh.
 #include "dense/backend_plan.hpp"
 
@@ -199,7 +199,7 @@ const void* test_ext_hook(const char* arch, uint32_t version) {
     return nullptr;
 }
 
-void test_env_and_sampler_rules() {
+void test_env_rules() {
     check(backend_mode_from_env(nullptr) == BackendMode::Auto, "env null -> auto");
     check(backend_mode_from_env("") == BackendMode::Auto, "env empty -> auto");
     check(backend_mode_from_env("auto") == BackendMode::Auto, "env auto -> auto");
@@ -209,31 +209,6 @@ void test_env_and_sampler_rules() {
     check(backend_mode_from_env("force") == BackendMode::Force && backend_mode_from_env("1") == BackendMode::Force &&
               backend_mode_from_env("on") == BackendMode::Force,
           "env force spellings");
-
-    kernels::SamplerParams sp;
-    std::string why;
-    check(sample_params_supported(sp, &why), "default sampler params supported");
-    sp.xtc_prob = 0.1f;
-    check(!sample_params_supported(sp, &why) && contains(why, "xtc"), "xtc unsupported with reason");
-    sp = kernels::SamplerParams{};
-    sp.think_temperature = 0.7f;
-    check(!sample_params_supported(sp, &why), "thinking temperature unsupported");
-    sp = kernels::SamplerParams{};
-    sp.penalty_freq = 0.2f;
-    check(!sample_params_supported(sp, &why), "frequency penalty unsupported");
-    sp = kernels::SamplerParams{};
-    sp.penalty_repeat = 1.1f;
-    sp.penalty_last_n = 32;
-    check(sample_params_supported(sp, &why), "repetition penalty supported");
-    sp = kernels::SamplerParams{};
-    int32_t offs[2] = {0, 1};
-    sp.row_offsets = offs;
-    check(!sample_params_supported(sp, &why), "row_offsets unsupported");
-    sp = kernels::SamplerParams{};
-    sp.draw_drafts = true;   // every request without a seed
-    check(sample_params_supported(sp, &why), "a request that allows drawn drafts and has none supported");
-    sp.n_drawn = 1;
-    check(!sample_params_supported(sp, &why), "draft sampling unsupported");
 }
 
 void test_gdn_requires_extension_auto_and_force() {
@@ -343,8 +318,6 @@ void test_ampere_extension_path() {
                   "ffn plan holds ops, pre-norm outside, residual enabled");
             check(plans.has_head && plans.head.ops == &dev->ops().head && plans.head.norm_w == w.out_norm,
                   "head plan holds device head ops/norm");
-            check(plans.has_sample && plans.sample.ops == &dev->ops().sample && plans.sample.n_vocab == g.n_vocab,
-                  "sample plan holds device sample ops");
             check(plans.multi_device_homogeneous && contains(plans.device_summary, "cuda-ampere"),
                   "single-card multi-device plan summary");
         }
@@ -430,7 +403,7 @@ void test_layer_split_card_plans() {
     using namespace basalt::models::qwen35::backend_ext;
     check(register_extensions().ok(), "register extension for split card plan test");
 
-    // Main card [0, 1): only layer 0 planned, head+sample on the layer-0 card.
+    // Main card [0, 1): only layer 0 planned, the head on the layer-0 card.
     {
         Options o = make_options();
         o.layer_begin = 0;
@@ -446,10 +419,10 @@ void test_layer_split_card_plans() {
                   "main split card plans only its layer 0 intact");
             check(!plans.layers[1].has_attention && !plans.layers[1].has_ffn && !plans.layers[2].has_mixer,
                   "main split card leaves later layers unplanned");
-            check(plans.has_head && plans.has_sample, "main split card owns head and sampler");
+            check(plans.has_head, "main split card owns the head");
         }
     }
-    // Peer card [1, 3): attention layer 1 and GDN layer 2 planned, no head/sample.
+    // Peer card [1, 3): attention layer 1 and GDN layer 2 planned, no head.
     {
         Options o = make_options();
         o.layer_begin = 1;
@@ -466,7 +439,7 @@ void test_layer_split_card_plans() {
                   "peer split card plans layer 1 attention+ffn");
             check(plans.layers[2].has_mixer && plans.layers[2].has_ffn && !plans.layers[2].has_attention,
                   "peer split card plans layer 2 mixer+ffn");
-            check(!plans.has_head && !plans.has_sample, "peer split card has no head/sample plans");
+            check(!plans.has_head, "peer split card has no head plan");
         }
     }
     // A split card refuses when the extension lacks the cross-card hand-off callbacks.
@@ -867,7 +840,7 @@ void test_mixed_device_and_fake_backend() {
     check(contains(plans.device_summary, "RTX 3070") && contains(plans.device_summary, "RTX 2070 SUPER"),
           "multi-device summary names both cards");
     check(plans.layers[1].attention.ops == &dev86->ops().attention, "plans hold selected card's ops pointer");
-    check(backend::test::fake_counters.prepare >= 4, "prepare hook called for layers/head/sample");
+    check(backend::test::fake_counters.prepare >= 4, "prepare hook called for layers and head");
     check(backend::test::fake_counters.open == 2, "open hook called per card device");
 
     // A mixed card missing a required stage refuses with the failing stage/card message.
@@ -1247,7 +1220,7 @@ void test_ampere_plan_auto_extension() {
 }  // namespace
 
 int main() {
-    test_env_and_sampler_rules();
+    test_env_rules();
     test_backend_startup_skip_policy();
     test_scratch_layout_helpers();
     test_extension_gdn_plan_validation();

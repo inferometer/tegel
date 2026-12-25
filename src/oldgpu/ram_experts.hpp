@@ -20,13 +20,12 @@ class RamPlaces {
 public:
     using Expert = std::pair<int32_t, int32_t>;   ///< (layer, expert)
 
-    /// A place for each of the first experts of `order` that `room` bytes hold beside `spares` empty ones for each class of
-    /// sizes, all in the order of the file. `bytes`: an expert's, by layer. Returns the bytes of all places.
+    /// A place for each of the first experts of `order` that `room` bytes hold beside `spares` empty ones for each size, all in the order of the file. `bytes`: an expert's, by layer. Returns the bytes of all places.
     uint64_t open(const std::vector<uint64_t>& bytes, int64_t n_expert, const std::vector<Expert>& order, uint64_t room, int spares) {
         *this = {};
         bytes_ = bytes, n_expert_ = n_expert;
         place_.assign(bytes.size() * static_cast<size_t>(n_expert), kNone);
-        const std::vector<uint64_t> classes = classes_of(bytes);
+        const std::vector<uint64_t> sizes = sizes_of(bytes);
         uint64_t at = 0;
         const uint64_t spare = spare_bytes(bytes, spares);
         for (const Expert& e : order) {
@@ -43,7 +42,7 @@ public:
             at_.push_back(at), size_.push_back(bytes[static_cast<size_t>(e.first)]);
             at += size_.back();
         }
-        for (const uint64_t n : classes)
+        for (const uint64_t n : sizes)
             for (int i = 0; i < spares; ++i, at += n) {
                 empty_.push_back(static_cast<int32_t>(at_.size()));
                 at_.push_back(at), size_.push_back(n);
@@ -54,8 +53,8 @@ public:
 
     /// The bytes of open()'s empty places.
     static uint64_t spare_bytes(const std::vector<uint64_t>& bytes, int spares) {
-        const std::vector<uint64_t> c = classes_of(bytes);
-        return static_cast<uint64_t>(spares) * std::accumulate(c.begin(), c.end(), uint64_t{0});
+        const std::vector<uint64_t> n = sizes_of(bytes);
+        return static_cast<uint64_t>(spares) * std::accumulate(n.begin(), n.end(), uint64_t{0});
     }
 
     static constexpr uint64_t kNowhere = ~uint64_t{0};
@@ -105,13 +104,11 @@ public:
 
 private:
     static constexpr int32_t kNone = -1;
-    /// The largest of each class of sizes, which has those at most a fifth smaller too.
-    static std::vector<uint64_t> classes_of(std::vector<uint64_t> sizes) {
-        std::vector<uint64_t> c;
-        std::sort(sizes.rbegin(), sizes.rend());
-        for (const uint64_t n : sizes)
-            if (c.empty() || n * 5 < c.back() * 4) c.push_back(n);
-        return c;
+    /// Each size once: a spare of another would leave its own size without when the places change hands.
+    static std::vector<uint64_t> sizes_of(std::vector<uint64_t> n) {
+        std::sort(n.rbegin(), n.rend());
+        n.erase(std::unique(n.begin(), n.end()), n.end());
+        return n;
     }
     /// Nobody has one before open(), nor after memory that was refused.
     int32_t place_of(int64_t layer, int64_t expert) const {
@@ -137,7 +134,7 @@ public:
         int64_t n_expert = 0;
         std::vector<RamPlaces::Expert> order;   ///< who is held, the most wanted first
         uint64_t room = 0;
-        int spares = 0;                    ///< places kept empty for each class of sizes, for experts on their way
+        int spares = 0;                    ///< places kept empty for each size, for experts on their way
         bool whole = false;                ///< all of `order` or nobody
     };
     RamExperts() = default;
@@ -155,7 +152,7 @@ public:
     const std::string& refused() const { return pin_.refused; }
 
     /// The expert's bytes here, or nullptr.
-    const uint8_t* find(int64_t layer, int64_t expert) const { return in_ram(places_.at(layer, expert)); }
+    uint8_t* find(int64_t layer, int64_t expert) const { return in_ram(places_.at(layer, expert)); }
     /// The expert's place is empty from now on: nothing reads it any more.
     void leave(int64_t layer, int64_t expert) { places_.leave(layer, expert); }
     /// A place for the expert, which the caller fills, or nullptr when no empty one is large enough.

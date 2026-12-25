@@ -4,11 +4,10 @@
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "basalt/backend/device.hpp"
-#include "backend/common/expert_math.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
-#include "oldgpu/row_dot.cuh"
+#include "oldgpu/row_tile.cuh"
 
 #include <cuda_runtime.h>
 
@@ -126,7 +125,6 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     }
     const int i = block * kProductRows + tid / row::kRowThreads;
     int r = i;
-    if (p.post == RowPost::ExpertPair) r = i / 2 + (i & 1) * (p.rows / 2);
     if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
     const bool live = i < p.rows;
     product_dot<Ahead>(p, x, live ? r : 0, s);
@@ -161,11 +159,6 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
             case RowPost::ScaledSilu:
                 if (lead) out[r] = math::silu(s[k] * p.scale);
                 break;
-            case RowPost::ExpertPair: {
-                const float up = __shfl_down_sync(0xFFFFFFFFu, s[k], row::kRowThreads);
-                if (lead && (i & 1) == 0) out[r] = backend::expert_math::silu(s[k]) * up;
-                break;
-            }
             case RowPost::HcMix: {
                 const float v = lead ? p.aux[k * p.aux_stride + r] : 0.0f, g = math::sigmoid(s[k]);
                 float sum = 0.0f;
@@ -458,7 +451,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         const bool needs_aux = p.post == RowPost::GdnConv || p.post == RowPost::HcMix || p.post == RowPost::SwiGlu;
         if (needs_aux && p.aux == nullptr) return err("row_products: missing second input");
         if (p.post == RowPost::GdnConv && p.state == nullptr) return err("row_products: missing convolution history");
-        if ((p.post == RowPost::HcMix && p.rows % 4 != 0) || (p.post == RowPost::ExpertPair && p.rows % 2 != 0))
+        if (p.post == RowPost::HcMix && p.rows % 4 != 0)
             return err("row_products: rows do not divide");
         lanes[i] = false;
         if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {

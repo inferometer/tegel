@@ -20,11 +20,6 @@ __device__ __forceinline__ float warp_sum(float x) {
     for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, WARP);
     return x;
 }
-__device__ __forceinline__ float warp_max(float x) {
-#pragma unroll
-    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, WARP));
-    return x;
-}
 __device__ __forceinline__ float4 ld4(const float* p, size_t i) { return *reinterpret_cast<const float4*>(p + i); }
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 
@@ -144,8 +139,6 @@ void conv_state(const float* x, float* state, int rows, int n, cudaStream_t st) 
 struct KvArgs {
     KvStore s;
     uint16_t* cache[2];
-    int8_t* codes[2];
-    uint16_t* scales[2];
     long long pos;
     int kv_heads, ring, rows;
     Clip clip[2];
@@ -177,13 +170,7 @@ __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
     const float val = which ? y * (1.0f / sqrtf(ss / (float) kHeadDim + a.s.eps)) : y * fminf(a.s.limit / (sqrtf(ss) + 1e-6f), 1.0f);
     const long long p = a.pos + row;
     const size_t at = (size_t) (a.ring > 0 ? p % a.ring : p) * n + c;
-    if (!a.codes[which]) {
-        reinterpret_cast<half*>(a.cache[which])[at] = __float2half(val);
-        return;
-    }
-    const float delta = warp_max(fabsf(val)) / 127.0f, inv = delta > 0.0f ? 1.0f / delta : 0.0f;
-    if (lane == 0) reinterpret_cast<half*>(a.scales[which])[at / 32] = __float2half(delta);
-    a.codes[which][at] = (int8_t) fminf(fmaxf(rintf(val * inv), -127.0f), 127.0f);
+    reinterpret_cast<half*>(a.cache[which])[at] = __float2half(val);
 }
 
 // ---- the depth mix ---------------------------------------------------------------------------------------------------
@@ -422,8 +409,6 @@ void store_kv(const KvStore& s, const Attend& to, const Clip (&clips)[2], int64_
     KvArgs a{};
     a.s = s, a.pos = pos, a.kv_heads = to.kv_heads, a.ring = to.ring, a.rows = rows;
     a.cache[0] = const_cast<uint16_t*>(to.k), a.cache[1] = const_cast<uint16_t*>(to.v);
-    a.codes[0] = const_cast<int8_t*>(to.kq.codes), a.codes[1] = const_cast<int8_t*>(to.vq.codes);
-    a.scales[0] = const_cast<uint16_t*>(to.kq.scales), a.scales[1] = const_cast<uint16_t*>(to.vq.scales);
     unsigned heads = 2 * static_cast<unsigned>(to.kv_heads);
     for (int k = 0; k < 2; ++k) {
         if (clips[k].dim > kHeadDim) throw std::runtime_error("inkling2 clip: a wider head than a key's");

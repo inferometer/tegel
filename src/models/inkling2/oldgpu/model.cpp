@@ -90,15 +90,9 @@ bool Model::reset() {
     return stage_->reset(err_);
 }
 
-/// What a chunk of a long prompt leaves is never few rows: their arithmetic is another.
-int Model::next_rows(int64_t left) const {
-    if (left <= chunk_) return static_cast<int>(left);
-    return left - chunk_ > Stage::kFewRows ? chunk_ : chunk_ - Stage::kFewRows;
-}
-
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!stage_->forward(tokens, n, pos_, prompt, err_)) return false;
+    if (!stage_->forward(tokens, n, pos_, prompt, prompt && long_read_, err_)) return false;
     pos_ += n;
     last_rows_ = n;
     return true;

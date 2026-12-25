@@ -2,8 +2,10 @@
 #include "model/conversation_session.hpp"
 
 #include "basalt/core/conversation_memory.hpp"
+#include "basalt/kernels/logprobs.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -28,7 +30,9 @@ public:
     int64_t max_context() const override { return 100; }
     int64_t position() const override { return pos_; }
     bool reset() override { return pos_ = 0, true; }
-    int feed_rows() const override { return 3; }
+    int feed_rows() const override { return rows; }
+    int checkpoint_rows() const override { return apart; }
+    int rows = 3, apart = 1;
     void reading(int64_t tokens) override { left_ = tokens; }
     int64_t unread() const { return left_; }
     bool feed(const int32_t* t, int n, bool prompt) override {
@@ -108,6 +112,41 @@ static void windows() {
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
 }
 
+/// A setting the session cannot draw with is named before the window, and the next request draws.
+static void refusals() {
+    Counting c;
+    const auto s = make_conversation_session(c, "none");
+    basalt::kernels::SamplerParams p;
+    p.think_temperature = 0.4f;
+    check(s->sampling_refusal(p).starts_with("thinking_temperature"), "a thinking temperature is refused by name");
+    p = {};
+    p.think_temperature = 0.4f, p.tfs_z = p.typical_p = p.top_a = p.xtc_prob = 0.5f, p.dyna_high = p.dyna_low + 1.0f, p.smooth_factor = 0.5f;
+    for (int named = 0; named < 7; ++named) {
+        const std::string why = s->sampling_refusal(p), field = why.substr(0, why.find_first_of(",:"));
+        check(!field.empty() && (s->info_words() + ",").find(field + ",") != std::string::npos, "the INFO line names each field that is refused");
+        if (field == "thinking_temperature") p.think_temperature = -1.0f;
+        else if (field == "tfs") p.tfs_z = 0.0f;
+        else if (field == "typical") p.typical_p = 0.0f;
+        else if (field == "top_a") p.top_a = 0.0f;
+        else if (field == "xtc_probability") p.xtc_prob = 0.0f;
+        else if (field == "dynatemp_min") p.dyna_high = p.dyna_low;
+        else p.smooth_factor = 0.0f;
+    }
+    p.penalty_last_n = 64;
+    p.penalty_freq = p.penalty_present = 0.5f;
+    check(s->sampling_refusal(p).empty(), "the penalties are drawn with");
+    const int32_t token = 9, history[2] = {0, 1};
+    int32_t next = -1;
+    DecodeRequest d;
+    d.tokens = &token;
+    d.n_tokens = 1;
+    d.next_token = &next;
+    d.sampling = &p;
+    d.history = history;
+    d.history_len = 2;
+    check(s->decode_window(d).ok() && next >= 0, "the next request draws");
+}
+
 /// Finds the likeliest tokens itself, three more than asked for, and counts the rows of logits it hands out.
 class Listing final : public Counting {
 public:
@@ -126,7 +165,7 @@ public:
         for (int v = 0; v < kVocab; ++v) out[(size_t) v] = value(row, tokens_[(size_t) row], v);
         return true;
     }
-    bool shortlist(int row, int n, ShortList& out) override {
+    bool shortlist(int row, int n, float temperature, ShortList& out) override {
         out = {};
         if (!finds) return true;
         ++lists;
@@ -137,6 +176,9 @@ public:
         ids.resize((size_t) std::min(n + 3, kVocab));
         std::sort(ids.begin(), ids.end());
         for (const int32_t v : ids) out.ids.push_back(v), out.logits.push_back(at(v));
+        if (temperature <= 0.0f) return true;
+        out.sums.push_back({});
+        for (int v = 0; v < kVocab; ++v) out.sums[0].weight += std::exp((double) at(v) / temperature);
         return true;
     }
 
@@ -152,6 +194,8 @@ static void short_lists() {
     std::vector<int32_t> history;
     for (int i = 0; i < 4 * 6; ++i) history.push_back(i * 7 % Listing::kVocab);
     int32_t picks[2][4] = {};
+    std::vector<float> chances[2];
+    for (auto& l : chances) l.resize(4 * basalt::kernels::kLogprobStride);
     basalt::kernels::SamplerParams p;
     DecodeRequest d;
     d.tokens = tokens.data();
@@ -165,14 +209,19 @@ static void short_lists() {
             d.row_tokens = picks[finds ? 0 : 1];
             if (d.pos + 4 > c.max_context()) s->running_restored(0, nullptr), d.pos = 0;
             check(s->decode_window(d).ok() && c.whole_rows == (finds ? 0 : 4) && c.lists == (finds ? 4 : 0), what);
+            check(s->row_logprobs(0, 4, d.row_tokens, 5, chances[finds ? 0 : 1].data()).ok(), "logprobs of the drawn rows");
         }
         check(std::equal(picks[0], picks[0] + 4, picks[1]), what);
+        check(chances[0] == chances[1], "logprobs come from the whole row, however its token was drawn");
     };
     for (uint64_t seed = 0; seed < 200; ++seed) {
         p = {};
         p.seed = seed, p.top_k = 1 + (int) (seed % 40), p.temperature = 0.5f + (float) (seed % 7) * 0.2f;
         d.history = nullptr, d.history_len = 0;
         same("a sampled row takes a short list");
+        p.top_k = 0, p.top_p = 0.9f, p.temperature *= 0.5f;
+        same("without a top_k too, which takes its sum");
+        p.top_k = 1 + (int) (seed % 40), p.top_p = 1.0f, p.temperature *= 2.0f;
         p.penalty_last_n = 5, p.penalty_present = 1.5f, p.penalty_repeat = 1.2f;
         d.history = history.data(), d.history_len = 6;
         same("with penalties too");
@@ -349,6 +398,15 @@ static void checkpoints() {
     got.clear();
     r.kept = [&](int64_t at) { return got.push_back(at), plain.position() == at; };
     check(t->prefill_chunk(r).ok() && got == want, "a conversation that sets nothing aside stops at them");
+    for (const int rows : {3, 4, 6, 12}) {
+        Counting chunked;
+        chunked.rows = rows, chunked.apart = 12;
+        const auto u = make_conversation_session(chunked, "none");
+        r.keep = {4, 13, 20};
+        got.clear();
+        r.kept = [&](int64_t at) { return got.push_back(at), chunked.position() == at; };
+        check(u->prefill_chunk(r).ok() && got == std::vector<int64_t>({12, 24}), "with checkpoint_rows() the chunk size moves no checkpoint");
+    }
 }
 
 #if defined(__linux__)
@@ -390,12 +448,13 @@ static void refused_memory() {
 #endif
 
 int main() {
+    refusals();
     short_lists();
     Counting c;
     const auto s = make_conversation_session(c, "none");
     const std::vector<int32_t> tokens = {10, 11, 12, 13, 14, 15, 16, 17};
     check(s->prefill_row_logits(), "the session says it hands out logits");
-    check(s->info_words().ends_with(" experts_vram_bytes=5 experts_ram_bytes=7 experts_file_bytes=0 trunk_host_bytes=3"),
+    check(s->info_words().find(" experts_vram_bytes=5 experts_ram_bytes=7 experts_file_bytes=0 trunk_host_bytes=3 ") != std::string::npos,
           "the session says where the weights are");
     for (int from = 0; from <= 8; ++from) {
         std::vector<int> rows;

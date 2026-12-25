@@ -1,7 +1,9 @@
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
 #include "session_internal.hpp"
-// TEGEL-BEGIN: backend sample/state dispatch helpers (T5)
+
+#include "model/host_sampler.hpp"
+// TEGEL-BEGIN: backend state dispatch helpers (T5)
 #include "backend_run.hpp"
 // TEGEL-END
 
@@ -68,7 +70,8 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     // A tree whose every node extends its predecessor is the ordinary causal window.
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
-    if (Result d = draw(T); !d.ok()) return d;
+    const bool on_host = m_.backend_active();
+    if (!on_host) draw(T);
     const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
                            sampling_.draw_drafts && st_.dtree_out != nullptr;
     kernels::TreeVerifyOut h_tv{};
@@ -79,8 +82,12 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
-    cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
+    if (!on_host) cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
+    else if (cudaMemcpyAsync(h_logits_, st_.logits, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess)
+        return fail(m_.o.arch + ": the logits copy failed");
     if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (on_host)
+        if (Result d = host_draw(nullptr, nullptr, h_picks_[0]); !d.ok()) return d;
     if (use_tree) {
         int path[kWindow];
         int32_t out_tok[kWindow];
@@ -293,10 +300,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
     const model::DecodeRequest& r = v.reqs[i];
     const int T = r.n_tokens;
-    if (Result d = draw(T, v.stream); !d.ok()) {
-        err = d.message;
-        return nullptr;
-    }
+    draw(T, v.stream);
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
     if (batch_use_tree_) {
         batch_use_tree_ = false;
@@ -379,11 +383,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 
 Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
-#if defined(BASALT_TEGEL_OLDGPU)
-    if (m_.backend_active())
-        return fail(m_.o.arch + ": backend stage-op path does not implement masked redraw/resample_row yet "
-                               "(the upstream sampler kernel has no old-GPU profile cubins)");
-#endif
+    if (m_.backend_active()) return row == 0 ? host_draw(allow_mask, bias, token) : fail("resample_row: row out of range");
     std::string e;
     kernels::SamplerParams sp = sampling_;
     sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
@@ -394,11 +394,11 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (n <= 0 || row0 < 0 || row0 + n > kWindow) return fail("row_logprobs: rows out of range");
-#if defined(BASALT_TEGEL_OLDGPU)
-    if (m_.backend_active())
-        return fail(m_.o.arch + ": backend stage-op path does not implement row_logprobs yet "
-                               "(the upstream row_logprobs kernel has no old-GPU profile cubins)");
-#endif
+    if (m_.backend_active()) {
+        if (n != 1 || row0 != 0) return fail("row_logprobs: rows out of range");
+        model::logprobs_host(h_logits_, (int) g_.n_vocab, picks[0], top, out);
+        return {};
+    }
     std::string e;
     if (!lp_buffers(e)) return fail(e);
     float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab);
@@ -442,7 +442,8 @@ std::string Session::info_words() const {
     const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
     return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
            " host_vision_bytes=" + std::to_string(host_vision) +
-           " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
+           " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "") +
+           (m_.backend_active() ? model::kHostSamplerLacks : "");
 }
 
 // The last window's accepted rows go into the recurrent state once the next call says where it starts.
@@ -611,13 +612,14 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     if (r.sampling != nullptr) sampling_ = *r.sampling;
     sampling_.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
+    if (m_.backend_active()) {   // drawn on the host (host_draw)
+        h_history_.assign(r.history, r.history + history_len_);
+        return true;
+    }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
     st_.dgreedy = (m_.w.dflash.sel_u_scale != nullptr) || !sampled || !sampling_.draw_drafts;
-    // The wide-sampler reserve is an upstream-sampler resource (CUB query in kernels/sampler.cu, whose old-GPU target
-    // lacks sm60..75 cubins).  The backend SampleOps path sizes its own scratch in draw() instead.
-    if (backend_detail::upstream_dense_startup_needed(m_.backend_active()) && sampled && !narrow &&
-        !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
+    if (sampled && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
         err = "out of device memory for the sampler";
         return false;
     }
@@ -658,71 +660,25 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-Result Session::draw(int T, cudaStream_t stream) {
-    // TEGEL-BEGIN: backend SampleOps for the supported sampler subset; upstream sampler otherwise (T5)
-    if (m_.backend_active() && m_.backend != nullptr) {
-        std::string why;
-        if (backend_detail::sample_params_supported(sampling_, &why)) {
-            backend_detail::ModelPlans& plans = *m_.backend;
-            backend::Device& dev = *plans.device;
-            if (plans.has_sample && plans.sample.ops != nullptr && plans.sample.ops->draw != nullptr) {
-                backend::SamplePlan plan = plans.sample;
-                plan.greedy = sampling_.greedy;
-                plan.top_k = sampling_.top_k;
-                plan.top_p = sampling_.top_p;
-                plan.min_p = sampling_.min_p;
-                plan.temperature = sampling_.temperature;
-                plan.repetition_penalty = sampling_.penalty_repeat;
-                plan.penalty_last_n = sampling_.penalty_last_n;
-                plan.seed = sampling_.seed;
-                plan.logit_bias = sampling_.logit_bias;
-                plan.allow_mask = sampling_.allow_mask;
-                plan.grammar = nullptr;
-                backend::SampleArgs args;
-                args.logits = st_.logits;
-                args.tokens = st_.picks;
-                args.rows = T;
-                args.history = history_len_ > 0 ? d_hist_ : nullptr;
-                args.history_len = history_len_;
-                args.row_seeds = sampling_.row_seeds;
-                args.row_counters = sampling_.row_counters;
-                args.top_ids = sampling_.top_ids;
-                args.n_top = sampling_.top_ids != nullptr ? sampling_.n_top : 0;
-                // T4 sample wrapper asks for scratch whenever top_k > 0 / top_p < 1 even in greedy mode; size it from
-                // the T4 documented contract align(rows * n_vocab * 4).
-                const size_t need = ((size_t) T * (size_t) g_.n_vocab * sizeof(float) + 255) & ~(size_t) 255;
-                if (need > be_sample_scratch_bytes_) {
-                    void* buf = nullptr;
-                    if (cudaMalloc(&buf, need) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        return fail(m_.o.arch + ": out of device memory for the backend sampler scratch");
-                    }
-                    if (be_sample_scratch_) cudaFree(be_sample_scratch_);
-                    be_sample_scratch_ = static_cast<float*>(buf);
-                    be_sample_scratch_bytes_ = need;
-                }
-                args.scratch = backend::Scratch{be_sample_scratch_, be_sample_scratch_bytes_};
-                args.stream = backend_detail::backend_stream(stream);
-                backend::Result r = plan.ops->draw(dev, plan, args);
-                if (!r.ok()) return fail(m_.o.arch + ": backend sample: " + r.message);
-                return {};
-            }
-        }
-        // Unsupported sampler parameters/features: keep the shared upstream sampler (documented fallback).
-    }
-    // TEGEL-END
-#if defined(BASALT_TEGEL_OLDGPU)
-    if (m_.backend_active()) {
-        std::string why;
-        if (!backend_detail::sample_params_supported(sampling_, &why) || why.empty())
-            why = why.empty() ? "sample stage unavailable on the backend device" : why;
-        return fail(m_.o.arch + ": backend stage-op path cannot draw with these sampler parameters (" + why +
-                    "); the upstream sampler kernel has no old-GPU profile cubins");
-    }
-#endif
+void Session::draw(int T, cudaStream_t stream) {
     kernels::sample_tokens(st_.logits, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
                            st_.picks, stream);
-    return {};
 }
+
+// TEGEL-BEGIN: the backend path's windows hold one row, drawn on the host from h_logits_ by the shared host sampler
+std::string Session::sampling_refusal(const kernels::SamplerParams& p) const {
+    return m_.backend_active() ? model::host_sampler_refusal(p) : std::string();
+}
+
+Result Session::host_draw(const uint32_t* allow_mask, const float* bias, int32_t& token) const {
+    model::HostDraw d;
+    d.bias = bias != nullptr ? bias : h_bias_.empty() ? nullptr : h_bias_.data();
+    d.allow_mask = allow_mask;
+    d.history = h_history_.empty() ? nullptr : h_history_.data();
+    d.history_len = (int) h_history_.size();
+    std::string e;
+    return model::sample_host(h_logits_, (int) g_.n_vocab, sampling_, d, token, e) ? Result{} : fail(m_.o.arch + ": " + e);
+}
+// TEGEL-END
 
 }  // namespace basalt::dense

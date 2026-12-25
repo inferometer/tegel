@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/file.hpp"
+#include "../../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -132,6 +133,7 @@ int main() {
     std::string err;
     check(disk.init(dir, 1, n_blocks, s, err, ring_blocks, 1024), "kv_disk init");
     check(disk.register_layer(0, hkq, hvq, hks, hvs, err), "kv_disk register_layer");
+    basalt::test::failed_checks(g_fail);
 
     int32_t* ident = dalloc<int32_t>(4);
     const int32_t id_h[4] = {0, 1, 2, 3};
