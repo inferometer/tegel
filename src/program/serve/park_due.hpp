@@ -3,6 +3,7 @@
 // about the wait's length is one place that a CPU test can call: the runtime's ladder needs a loaded model to reach.
 #pragma once
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -28,11 +29,12 @@ inline double park_due_after(const std::vector<std::pair<double, int>>& idle, do
 inline int park_wait_ms_for(double due) { return due <= 0.0 ? 0 : (int) (due * 1000.0) + 50; }
 
 /// When the disk tier saves what a crash would lose: once per pause of the user, not once per turn, since every save writes
-/// the turn's checkpoint and the unfinished block again. One that was refused is tried again after twice as long. Times are
-/// seconds on any one clock.
+/// the turn's checkpoint and the unfinished block again. One that was refused is tried again after twice as long, an hour at
+/// most. Times are seconds on any one clock.
 class QuietSave {
 public:
     static constexpr double kWait = 300.0;   // longer than a user usually takes to read an answer and write the next turn
+    static constexpr double kMost = 3600.0;
     /// A request came: the pause after it counts from the next quiet().
     void request() { pending_ = true, since_ = -1.0, wait_ = kWait; }
     /// The server has nothing to do.
@@ -43,7 +45,9 @@ public:
         return now - since_ >= wait_ ? 0.0 : wait_ - (now - since_);
     }
     void saved() { pending_ = false; }
-    void refused(double now) { since_ = now, wait_ *= 2.0; }
+    void refused(double now) { since_ = now, wait_ = std::min(2.0 * wait_, kMost); }
+    /// A line ended it: after another pause.
+    void stopped(double now) { since_ = now; }
 
 private:
     bool pending_ = false;

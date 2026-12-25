@@ -230,7 +230,8 @@ Flow Runtime::dispatch() {
             while (!got && save_due() == 0.0) {
                 const BusyScope busy_scope("spill to disk");
                 const Spilled s = spill_to_disk(false, 1, true);
-                if (s.written == 0 && s.refused) quiet_save.refused(now());
+                if (s.stopped) quiet_save.stopped(now());
+                else if (s.written == 0 && s.refused) quiet_save.refused(now());
                 else if (s.written == 0) quiet_save.saved();
                 got = try_next_line(line);
             }

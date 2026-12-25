@@ -10,23 +10,37 @@ SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit
     Spilled out;
     size_t& written = out.written;
     const std::function<bool()> stop = yields ? std::function<bool()>([this] { return line_waits(); }) : nullptr;
+    // without the RAM for a conversation's lists the others are still written
+    const auto guarded = [&](const auto& step) {
+        bool no_ram = false;
+        std::string e;
+        if (basalt::core::copy_where_memory([&] { return step(), true; }, no_ram, e)) return;
+        out.refused = true;
+        basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
+    };
     if (at_exit)
-        while (conversations->size() > 0) {
-            basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) continue;
-            disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
-            if (disk.put(std::move(s), disk_queue_cap())) ++written;
-            else out.refused = true;
-        }
+        for (size_t i = conversations->size(); i-- > 0;)
+            guarded([&] {
+                basalt::core::SavedConversation s = conversations->take(i);
+                if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) return;
+                disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
+                std::string e;
+                const bool queued = s.bytes() <= disk_queue_cap() || !s.stage_images.empty();
+                if (queued ? disk.put(std::move(s), disk_queue_cap())
+                           : disk.write(basalt::core::conversation_image_source(s), e, [] { basalt::core::progress_beat(); })) ++written;
+                else out.refused = true;
+                if (!e.empty()) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
+            });
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20), disk_floor);
     const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
-        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-        // RAM does not admit the image: written from the session, with no image of it in RAM; the writer's queue
-        // holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
-        if (session().streams_cells() && !capture_admit(snapshot, floor)) {
+        uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
+        for (const ConvCheckpoint& c : cks) snapshot += c.bytes();
+        // RAM or the writer's queue does not admit the image: written from the session, with no image of it in RAM; the
+        // queue holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
+        if (session().streams_cells() && (snapshot > disk_queue_cap() || !capture_admit(snapshot, floor))) {
             const auto t0 = Clock::now();
             std::string se;
             bool refused_before = false;
@@ -37,8 +51,7 @@ SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit
                 return;
             }
             if (stored) {
-                // between requests the caller goes on while one was written: only what it will not find to write again
-                if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
+                ++written;
                 if (!at_exit)
                     basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
                                       "(written from the session in %.0f ms)", ids.size(),
@@ -63,17 +76,25 @@ SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
-        set_active(0);
-        spill(live, live_imgs, checks, cvec_cached);
-    }
-    for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
+    const auto save = [&](int b, double since, double& noted, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                          const std::vector<ConvCheckpoint>& cks, bool cvec) {
+        guarded([&] {
+            if ((!at_exit && noted == since) || disk_has(ids, imgs, cks, cvec)) return;
+            const size_t before = written;
+            set_active(b);
+            spill(ids, imgs, cks, cvec);
+            if (written > before) noted = since;
+        });
+    };
+    if (live_ok && !live.empty() && !slot0_cached) save(0, solo_idle_busy, solo_disk_noted, live, live_imgs, checks, cvec_cached);
+    for (int b = 0; b < (int) bs.size() && written < limit && !(stop && stop()); ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        set_active(b);
-        spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
+        if (sl.cached && !sl.active && !sl.partial) save(b, sl.idle_busy, sl.disk_noted, sl.ids, sl.imgs, sl.checks, sl.cvec);
     }
     set_active(active);
+    out.stopped = stop && stop();
+    if (out.stopped && out.refused)
+        basalt::log::info("basalt serve", "conversation cache: a request came before the save to disk was done; the next pause goes on with it");
     if (at_exit) disk.flush();
     // the disk tier's figures leave the engine on report_conversations()'s line and nowhere else: a conversation
     // this wrote from the session is otherwise counted in the store and absent from every figure outside it.

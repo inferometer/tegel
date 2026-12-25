@@ -99,6 +99,10 @@ int main() {
         check(s.due(10300.0) == 2 * QuietSave::kWait, "a refused save stays due, after a pause", f(s.due(10300.0)));
         s.refused(10900.0);
         check(s.due(10900.0) == 4 * QuietSave::kWait, "and the pauses grow", f(s.due(10900.0)));
+        s.stopped(11000.0);
+        check(s.due(11000.0) == 4 * QuietSave::kWait, "one that a line ended waits no longer than before", f(s.due(11000.0)));
+        for (int i = 0; i < 40; ++i) s.refused(20000.0);
+        check(s.due(20000.0) == QuietSave::kMost, "an hour at most", f(s.due(20000.0)));
         s.saved();
         check(s.due(99999.0) < 0.0, "a save ends it", f(s.due(99999.0)));
         s.request();
