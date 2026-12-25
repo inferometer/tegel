@@ -37,6 +37,11 @@ inline bool geometry(QuantFormat fmt, int& elems, int& bytes) {
         case QuantFormat::IQ3_XXS: elems = 256; bytes = 98; return true;
         case QuantFormat::IQ3_S: elems = 256; bytes = 110; return true;
         case QuantFormat::Q2_0: elems = 64; bytes = 18; return true;
+        case QuantFormat::IQ1_S: elems = 256; bytes = 50; return true;
+        case QuantFormat::IQ1_M: elems = 256; bytes = 56; return true;
+        case QuantFormat::MXFP4: elems = 32; bytes = 17; return true;
+        case QuantFormat::NVFP4: elems = 64; bytes = 36; return true;
+        case QuantFormat::MXFP8: elems = 128; bytes = 132; return true;
         default: return false;
     }
 }
