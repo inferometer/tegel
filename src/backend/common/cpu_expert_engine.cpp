@@ -140,13 +140,14 @@ public:
     ExpertThreadPool(const ExpertThreadPool&) = delete;
     ExpertThreadPool& operator=(const ExpertThreadPool&) = delete;
 
-    void run(int n_threads, int64_t total, int64_t chunk, void (*fn)(void*, int64_t, int64_t), void* ctx) {
-        if (total <= 0) return;
+    /// `beside`: what the caller does meanwhile.
+    void run(int n_threads, int64_t total, int64_t chunk, void (*fn)(void*, int64_t, int64_t), void* ctx, const std::function<void()>* beside) {
         if (chunk <= 0) chunk = 1;
         int use = n_threads < 1 ? 1 : n_threads;
         if (use > n_workers_) use = n_workers_;
         Job job(total, chunk, fn, ctx);
         if (use <= 1) {
+            if (beside != nullptr) (*beside)();
             work_loop(&job);
             return;
         }
@@ -160,6 +161,7 @@ public:
             gen_.fetch_add(1);
         }
         cv_.notify_all();
+        if (beside != nullptr) (*beside)();
         const auto done = [this] { return pending_.load() == 0; };
         if (!spin_until(done)) {
             std::unique_lock<std::mutex> lk(mu_);
@@ -225,10 +227,10 @@ ExpertThreadPool& thread_pool() {
 }
 
 template <typename Fn>
-void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn) {
-    if (total <= 0) return;
+void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn, const std::function<void()>* beside = nullptr) {
     if (chunk <= 0) chunk = 1;
-    if (n_threads <= 1) {
+    if (n_threads <= 1 || total <= 0) {
+        if (beside != nullptr) (*beside)();
         for (int64_t b = 0; b < total; b += chunk) fn(b, std::min(b + chunk, total));
         return;
     }
@@ -236,7 +238,7 @@ void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn) {
     void (*thunk)(void*, int64_t, int64_t) = [](void* ctx, int64_t b, int64_t e) {
         (*static_cast<Fn*>(ctx))(b, e);
     };
-    thread_pool().run(n_threads, total, chunk, thunk, fp);
+    thread_pool().run(n_threads, total, chunk, thunk, fp, beside);
 }
 
 // ---- format dispatch --------------------------------------------------------------------------------------------
@@ -609,7 +611,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         const RowTask* list = tasks.data();
         parallel_for(n_threads, static_cast<int64_t>(tasks.size()), 1, [&ctx, list](int64_t b, int64_t e) {
             for (int64_t i = b; i < e; ++i) run_task(ctx, list[i]);
-        });
+        }, row_base == 0 ? args.beside : nullptr);
 
         if (args.slot_out != nullptr) continue;
         // Weighted reduction over k in fixed ascending order, overwriting out[row][d].
