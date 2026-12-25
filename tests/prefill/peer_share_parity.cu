@@ -419,6 +419,7 @@ int main() {
                     const basalt::core::OnDevice od(helper);
                     ck(cudaMalloc(&lent, bytes), "lent memory");
                     cudaMemset(lent, 0x7f, bytes);
+                    ck(cudaDeviceSynchronize(), "fill the lent memory");   // cudaMemset returns before the card is done
                 }
                 if (!share.lend(lent, bytes, err)) throw std::runtime_error(err);
                 if (share.stage_capacity() != 4 * bufs) ++fail;
