@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "basalt/spec/draft_policy.hpp"
@@ -325,7 +326,7 @@ public:
     int64_t max_context() const override { return o_.max_context; }
     int64_t position() const override { return position_; }
     bool reset() override;
-    int feed_rows() const override { return static_cast<int>(chunk_rows_); }
+    int feed_rows() const override { return static_cast<int>(usual_rows_); }
     int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
@@ -520,8 +521,10 @@ private:
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
     static constexpr int kCpuRows = backend_ext::kFewRows;           // feeds up to this may leave experts to the CPU
     int64_t reading_ = 0;      // tokens the feeds read together
+    bool fp32_attention_ = false;   // another card of the run lacks the prompt attention's tensor cores
     bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
-    int64_t chunk_rows_ = 1;
+    int64_t chunk_rows_ = 1;   // the most a chunk may hold
+    int64_t usual_rows_ = 1;   // what one takes of a longer prompt
     int64_t piece_rows_ = 1;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
@@ -1726,6 +1729,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_attn_plan.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
             L.qsa_attn_plan.gated_output = true;
             L.qsa_attn_plan.eps = eps_;
+            L.qsa_attn_plan.fp32 = fp32_attention_;
         } else {
             L.gdn_slot = n_gdn_++;
             GdnPlan& g = L.gdn;
@@ -3658,7 +3662,8 @@ bool OldGpuQwen4Runtime::note_tokens(const int32_t* tokens, int n) {
 }
 
 /// The draft layer's `n` cells from `cell` on: R holds the stack each starts from, `next` the token each pairs it with. With
-/// `id`, also the last one's draft and its chance; its stack is then the last row of d_R.
+/// `id`, also the last one's draft and its chance; its stack is then the last row of d_R.  Drafts never change the output, so
+/// a cell's arithmetic may go by the rows computed with it.
 bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t cell, int n, int32_t* id, float* chance) {
     Mtp& m = *mtp_;
     LayerRuntime& L = layers_.back();
@@ -3960,10 +3965,8 @@ bool OldGpuQwen4Runtime::reset() {
     return true;
 }
 
-/// All that is left, or a piece less than fits: a few rows in a chunk of their own would have their experts uploaded again.
-int OldGpuQwen4Runtime::next_rows(int64_t left) const {
-    return static_cast<int>(left <= chunk_rows_ ? left : std::max(chunk_rows_ - piece_rows_, piece_rows_));
-}
+/// All that is left when it fits: a few rows in a chunk of their own would have their experts uploaded again.
+int OldGpuQwen4Runtime::next_rows(int64_t left) const { return static_cast<int>(left <= chunk_rows_ ? left : usual_rows_); }
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
@@ -4105,18 +4108,24 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const core::OnDevice on(next->dev_index_);
         if (e == cudaSuccess) e = core::gpu_mem_info(&there, &total);
         if (e != cudaSuccess) return fail(1, "cannot read the cards' free memory");
+        const auto cores = [](const OldGpuQwen4Runtime& r) {
+            return 10 * r.device_.caps().cc_major + r.device_.caps().cc_minor >= backend_ext::cuda::kTensorCoreCc;
+        };
+        fp32_attention_ = next->fp32_attention_ = cores(*this) != cores(*next);   // the layers' bits do not go by the cut
         const int64_t head_rows = split_head(*next);
         hi_ = next->lo_ = split_layer(here, there);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
         if (!next->load_plans()) return fail(1, next->err_);
     }
     if (!load_plans()) return fail(1, err_);
+    usual_rows_ = std::min(kChunkRows, chunk_rows_);
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
+        usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);
         if (!next->allocate_host_tables()) return fail(1, next->err_);
     }
     if (!allocate_host_tables()) return fail(1, err_);
-    basalt::log::info("basalt generate", "prompt chunks of up to %lld rows", static_cast<long long>(feed_rows()));
+    basalt::log::info("basalt generate", "prompt chunks of %lld rows", static_cast<long long>(feed_rows()));
     next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
     return generate();
