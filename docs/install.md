@@ -1,6 +1,6 @@
 # Install Basalt from a release
 
-For a GTX 10, RTX 20 or RTX 30 card there is no release archive: [build from source](../README.md#from-a-clone-to-a-chat).
+For a GTX 10, RTX 20 or RTX 30 card there is no release archive: [build from source](../README.md#quickstart).
 
 This walkthrough uses one Blackwell GPU and an x64 computer. For an Arm64 computer use the [Arm64 guide](arm64.md).
 Use a terminal on Linux or PowerShell on Windows. Run one command at a time and stop at the first error.
@@ -64,5 +64,5 @@ weights are ready. Refresh until `loaded` is true. If the server exits, look for
 For a missing pack, check the filename inside `models` against the path in the JSON file.
 
 Set your OpenAI-compatible client's base URL to `http://127.0.0.1:8080/v1` and model to `qwen4`.
-Or send the [sample request](../README.md#quick-start) from a second terminal. Stop the server with Ctrl+C
+Or send the [sample request](../README.md#4-chat) from a second terminal. Stop the server with Ctrl+C
 in the first terminal. Next time, reopen the same folder and run only the start command in step 3.
