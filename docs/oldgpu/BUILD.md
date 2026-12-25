@@ -4,6 +4,11 @@ Fork-owned build documentation for the two release profiles. Toolchain
 installation (g++-13, CUDA 12.9 glibc math header patch) is in
 [TOOLCHAIN.md](TOOLCHAIN.md). Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
 
+This page is the developers' record of how the build was brought up. To build and run a model, follow the
+[README](../../README.md): it has the cards, drivers, toolkits, build steps and measured speeds. Models run on
+GTX 10, RTX 20 and RTX 30 cards today, on the old-GPU runtimes in `src/oldgpu` and `src/models/<model>`. The commands
+below name the toolkits as `$HOME/opt/cuda-12.9` and `$HOME/opt/cuda-13.0`; put your own paths in.
+
 ## Profiles and arch lists
 
 | `TEGEL_PROFILE` | resolved from | `CMAKE_CUDA_ARCHITECTURES` | per-arch backend libs | notes |
@@ -148,9 +153,9 @@ Notes for T0/T2/T4/T6/T7:
 
 ## Scoped build and toolchain proof (T1 validation)
 
-Full upstream Basalt kernels are not expected to compile for sm_60..86 yet; T1 validated the
-toolchain/CMake with host CPU targets, the host-only backend libs, the cublas bridge compile and
-a real CUDA fatbin probe. Both profiles succeed:
+This section is from before the full program built for sm_60..86, which it does now
+([full build](#old-gpu-full-build-wave-3-agent-buildfix)). T1 validated the toolchain/CMake with host
+CPU targets, the host-only backend libs, the cublas bridge compile and a real CUDA fatbin probe. Both profiles succeed:
 
 ```sh
 # legacy (CUDA 12.9 + g++-13)
@@ -323,15 +328,10 @@ uv sync --group test && .venv/bin/python -m pytest -q
   old-GPU model path that calls an upstream kernel direct will get a CUDA "no kernel image"
   error unless routed through a backend/T5/T6/T7 path; no such kernel is silently stubbed without
   an explicit refusal in the callers listed above.
-- The old-GPU full binary links, but model prompt/decode execution for the Blackwell-heavy models
-  is not yet ported: stubbed prompt GEMMs, `window_gemm`, GDN/QSA/hyper-connection kernels and
-  TMA attention paths refuse at runtime with a clear message. This is a build-unblock deliverable;
-  real old-GPU inference needs T5/T6/T7 backend wiring and GPU parity runs (C3/C13/C15).
+- The upstream prompt and decode kernels for Blackwell stay stubbed: prompt GEMMs, `window_gemm`,
+  GDN/QSA/hyper-connection kernels and TMA attention paths refuse at runtime with a clear message. The
+  models of the README's table do not use them on old cards: they run on the old-GPU runtimes.
 - `region_copy.cu` chooses smaller launch batches rather than a device-buffer descriptor: this
   avoids adding stream-ordering / capture lifetime hazards to the checkpoint copy path; ~290
   regions still take only 2 launches.
-- `fused_gr`/dense BF16 fallbacks run on sm_80/86 where upstream code supports them; on Pascal
-  (`sm_60/61`) `fused_gr` uses BF16 MMA (sm_80+), so Pascal inference still requires T7's backend.
-- The old-GPU profile still compiles upstream CUDA targets for the sm_80/86 subset while the
-  runtime `core` covers every profile arch; full old-card runtime support depends on T5/T6/T7
-  backend migration and GPU parity runs.
+- Upstream's `fused_gr` uses BF16 MMA (sm_80+), so it does not run on Pascal (`sm_60/61`).

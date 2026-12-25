@@ -55,16 +55,16 @@ Default location (`models/tiny-qwen35/`):
 Generate (CPU only; needs numpy and regex):
 
 ```sh
-python3 tools/convert/make_tiny_qwen35_pack.py --force
+.venv/bin/python tools/convert/make_tiny_qwen35_pack.py --force
 ```
 
 Dry-run and verify the generated pack (CPU only):
 
 ```sh
-python3 tools/convert/convert.py \
+.venv/bin/python tools/convert/convert.py \
   --gguf models/tiny-qwen35/tiny-qwen35.gguf \
   --dry-run --out /tmp/tiny-qwen35-dry.basalt
-python3 tools/convert/convert.py \
+.venv/bin/python tools/convert/convert.py \
   --verify models/tiny-qwen35/tiny-qwen35.basalt \
   --gguf models/tiny-qwen35/tiny-qwen35.gguf
 ```
