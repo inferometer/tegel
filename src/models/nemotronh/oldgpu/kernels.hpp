@@ -61,7 +61,7 @@ void attend(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t
 void attend_prompt(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, float* out, void* stream);
 /// The card's compute capability, 86 for 8.6; attend_prompt needs kTensorCores.
 int compute_capability(int device);
-constexpr int kTensorCores = 70;
+constexpr int kTensorCores = 75;
 
 // ---- between the products ---------------------------------------------------------------------------------------------
 
