@@ -1129,7 +1129,7 @@ bool OldGpuQwen4Runtime::read_expert_layout(const core::ModelFile& file, const s
             err_ = section + ".layout: unknown expert type in layer " + std::to_string(layer);
             return false;
         }
-        if (!basalt::oldgpu::row_format(gu_type) || !basalt::oldgpu::row_format(down_type)) {
+        if (!basalt::oldgpu::row_formats(gu_type, down_type, true)) {
             err_ = section + ".layout: no FP32 product for the expert types of layer " + std::to_string(layer) + " (" +
                    backend::quant_format_name(row.gu_fmt) + ", " + backend::quant_format_name(row.down_fmt) + ")";
             return false;

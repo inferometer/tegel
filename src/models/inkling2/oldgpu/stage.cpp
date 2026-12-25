@@ -223,9 +223,10 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
     for (int i = 0; i < g_.n_layers; ++i) {
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
-        const uint64_t up = basalt::oldgpu::row_format(p.gu_type) ? prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd) : 0;
-        const uint64_t down = basalt::oldgpu::row_format(p.d_type) ? prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp) : 0;
-        if (up == 0 || down == 0 || p.blob_bytes != 2 * up + down)
+        const bool known = basalt::oldgpu::row_formats(p.gu_type, p.d_type, true);
+        const uint64_t up = known ? prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd) : 0;
+        const uint64_t down = known ? prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp) : 0;
+        if (!known || p.blob_bytes != 2 * up + down + basalt::oldgpu::scale_tail(p.gu_type, p.d_type))
             return err = "layer " + std::to_string(i) + "'s experts have types " + std::to_string(p.gu_type) + " and " + std::to_string(p.d_type) + ", or another size than theirs", false;
         shape.layers.push_back({p.gu_type, p.d_type, p.offset, p.blob_bytes, up, 2 * up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp)});
     }
