@@ -345,7 +345,7 @@ public:
     }
     bool sets_aside() const override { return keeps_before_; }
     void aside() override { aside_next_ = true; }
-    void aside_state(core::RunningState& s) const override { state_of(s, d_ple_before_, d_gdn_state_before_, d_index_before_); }
+    void aside_state(core::RunningState& s) const override { state_of(s, true); }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     int64_t pooled_cells() const override { return gm_.idx_block; }
     uint64_t weights_in_file() const override {
@@ -610,7 +610,7 @@ private:
     bool aside_next_ = false;            // the next chunk ends at such a checkpoint
     /// The recurrent state's memory with the PLE history, the GDN states and the indexers' open blocks at these places; no
     /// `index`: the layers' own.
-    void state_of(core::RunningState& s, float* ple, float* gdn, float* index) const;
+    void state_of(core::RunningState& s, bool aside) const;
     bool window_open_ = false;           // the chunk under way is such a window
     int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
     float* d_gdn_state_before_ = nullptr;
@@ -3960,9 +3960,12 @@ bool OldGpuQwen4Runtime::keep_rows(int kept) {
 /// The recurrent state in device memory, layer by layer: its bytes are the same wherever the cards divide the layers, so
 /// a stored conversation outlives another division. The K/V cells and the indexer's complete blocks go by position, so they stay valid
 /// below any position the state is taken back to.
-void OldGpuQwen4Runtime::running_state(core::RunningState& s) const { state_of(s, ple_hist_dev_, d_gdn_state_all_, nullptr); }
+void OldGpuQwen4Runtime::running_state(core::RunningState& s) const { state_of(s, false); }
 
-void OldGpuQwen4Runtime::state_of(core::RunningState& s, float* ple, float* gdn, float* index) const {
+/// `aside`: as the copies set aside hold it, on every card; a card may have no copy of a kind.
+void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
+    float* const ple = aside ? d_ple_before_ : ple_hist_dev_;
+    float* const gdn = aside ? d_gdn_state_before_ : d_gdn_state_all_;
     s = core::RunningState{};
     s.stream = stream_;
     if (has_ple_) s.regions.push_back({ple, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
@@ -3970,11 +3973,11 @@ void OldGpuQwen4Runtime::state_of(core::RunningState& s, float* ple, float* gdn,
         if (L.gdn_slot >= 0) s.regions.push_back({gdn_state(L, gdn), static_cast<size_t>(gdn_state_bytes_)});
         if (!L.is_qsa) continue;   // the open block's keys, then the dead key
         const int64_t floats = gm_.idx_block * gm_.idx_key_dim;
-        s.regions.push_back({index != nullptr ? index + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
+        s.regions.push_back({aside ? d_index_before_ + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
     }
     if (next_ == nullptr) return;
     core::RunningState there;
-    if (index != nullptr) next_->aside_state(there);
+    if (aside) next_->aside_state(there);
     else next_->running_state(there);
     s.peer_regions = std::move(there.regions);
     s.peer_stream = there.stream;
