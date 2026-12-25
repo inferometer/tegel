@@ -50,15 +50,18 @@ int main() {
         check(cudaStreamSynchronize(reader) == cudaSuccess, "readers");
         for (int k = 0; k < kEach; ++k) {
             const uint8_t* b = back + static_cast<size_t>(k) * kPlace;
-            check(f.landed(*f.find(l, (l + k) % kExperts)), "what a reader has seen has landed");
+            check(f.landed(*f.find(l, (l + k) % kExperts)) && f.rest_us(*f.find(l, (l + k) % kExperts)) == 0.0, "what a reader has seen has landed");
             check(std::equal(b, b + kBytes, ram + (l + k) % kExperts * kBytes), "an expert's bytes");
             check(std::all_of(b + kBytes, b + kPlace, [](uint8_t v) { return v == 0; }), "zeros behind it");
         }
         f.forget(l);
         check(f.find(l, l % kExperts) == nullptr, "a finished layer's are forgotten");
     }
-    check(f.send(kLayers, 0, card, ram, kBytes, 0) == cudaSuccess && f.settle() == cudaSuccess, "settle");
-    check(cudaStreamQuery(up) == cudaSuccess && f.find(kLayers, 0) == nullptr, "nothing is under way once settled");
+    check(f.send(kLayers, 0, card, ram, kBytes, 0) == cudaSuccess && f.send(kLayers, 1, card + kPlace, ram, kBytes, 0) == cudaSuccess, "send");
+    f.drop(kLayers, 0);
+    check(f.find(kLayers, 0) == nullptr && f.find(kLayers, 1) != nullptr, "only the dropped one is gone");
+    check(f.settle() == cudaSuccess, "settle");
+    check(cudaStreamQuery(up) == cudaSuccess && f.find(kLayers, 1) == nullptr, "nothing is under way once settled");
     f.close();
     (void) cudaStreamDestroy(up), (void) cudaStreamDestroy(reader);
     (void) cudaFree(card), (void) cudaFreeHost(ram), (void) cudaFreeHost(back);

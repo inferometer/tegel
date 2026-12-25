@@ -44,12 +44,16 @@ public:
         return best;
     }
 
+    /// Whether the CPU, with `on_cpu` of the layer's experts already, ends sooner with one more than the card with one that
+    /// lands in `rest`.
+    bool sooner_on_cpu(int64_t layer, int on_cpu, double rest) const { return (on_cpu + 1) * cpu_us_[at(layer)] < rest + kCardUs; }
+
     /// How many experts the link can bring for the layer after `layer` by the time that one routes, with `on_cpu` of this
-    /// layer's experts yet to be computed.  None after the last layer.
+    /// layer's experts yet to be computed: whole ones, for a late one holds that layer up.  None after the last layer.
     int ahead(int64_t layer, int on_cpu, double busy) const {
         if (!link() || at(layer + 1) >= link_us_.size() || link_us_[at(layer + 1)] <= 0.0) return 0;
         const double window = std::max(on_cpu * cpu_us_[at(layer)], busy) + stages_us_[at(layer + 1)];
-        return std::clamp(static_cast<int>((window - busy) / link_us_[at(layer + 1)] + 0.5), 0, kMostAhead);
+        return std::clamp(static_cast<int>((window - busy) / link_us_[at(layer + 1)]), 0, kMostAhead);
     }
 
     /// The CPU computed `experts` of the layer's in `us`; its other stages took `us`.

@@ -38,11 +38,15 @@ int main() {
     check(s.to_card(1, 6, 0.0) <= before + 1, "one slow run does not turn the division over");
 
     // the next layer's experts have the time of its other stages, and of this layer's CPU part
-    for (int i = 0; i < 100; ++i) s.stages_took(2, 4 * kLink);
-    check(s.ahead(1, 0, 0.0) == 4, "as many as cross meanwhile");
+    for (int i = 0; i < 100; ++i) s.stages_took(2, 4.8 * kLink);
+    check(s.ahead(1, 0, 0.0) == 4, "as many as cross meanwhile, and none that would be late");
     check(s.ahead(1, 3, 0.0) > 4, "more while the CPU works");
     check(s.ahead(1, 0, 1e4) == 4, "what is under way for this layer puts both off");
     check(s.ahead(1, 1000, 0.0) == MissShare::kMostAhead, "never more than the most");
+
+    // an expert on its way goes back to the CPU when that ends the layer sooner
+    check(s.sooner_on_cpu(2, 0, kCpu) && !s.sooner_on_cpu(2, 0, kCpu - 1.5 * MissShare::kCardUs), "the CPU alone against the rest of the way");
+    check(!s.sooner_on_cpu(2, 1, kCpu) && s.sooner_on_cpu(2, 1, 2 * kCpu), "a CPU with work of its own takes longer");
 
     check(s.ahead(2, 5, 0.0) == 0, "no layer follows the last");
     const int kept = s.to_card(2, 6, 0.0);

@@ -21,6 +21,7 @@ public:
         int32_t expert;
         const uint8_t* blob;    ///< where it lands
         int event;
+        std::chrono::steady_clock::time_point due;   ///< when it lands at the link's usual speed
     };
 
     /// `stream` carries the copies; `link_us`: what one of each layer's experts takes.
@@ -50,10 +51,10 @@ public:
         cudaError_t e = cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream_);
         if (e == cudaSuccess && zeros > 0) e = cudaMemsetAsync(to + bytes, 0, zeros, stream_);
         if (e == cudaSuccess) e = cudaEventRecord(landed_[static_cast<size_t>(next())], stream_);
-        flights_.push_back({layer, expert, to, next()});
-        ++sends_;
         free_at_ = std::max(free_at_, Clock::now()) + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::micro>(
                                                           link_us_[static_cast<size_t>(layer)]));
+        flights_.push_back({layer, expert, to, next(), free_at_});
+        ++sends_;
         return e;
     }
 
@@ -63,8 +64,13 @@ public:
         return nullptr;
     }
     bool landed(const Flight& f) const { return cudaEventQuery(landed_[static_cast<size_t>(f.event)]) == cudaSuccess; }
+    double rest_us(const Flight& f) const { return landed(f) ? 0.0 : until(f.due); }
     /// `reader`'s later work waits until it has landed.
     cudaError_t before(cudaStream_t reader, const Flight& f) const { return cudaStreamWaitEvent(reader, landed_[static_cast<size_t>(f.event)], 0); }
+    /// The CPU computes it after all.  Its copy still ends in its place, which nobody reads.
+    void drop(int64_t layer, int32_t expert) {
+        std::erase_if(flights_, [&](const Flight& f) { return f.layer == layer && f.expert == expert; });
+    }
     /// Layers up to this one are done with theirs.
     void forget(int64_t layer) {
         std::erase_if(flights_, [&](const Flight& f) { return f.layer <= layer; });
@@ -76,10 +82,11 @@ public:
     }
 
     /// How long the link still has to do, by its usual speed.
-    double busy_us() const { return std::max(0.0, std::chrono::duration<double, std::micro>(free_at_ - Clock::now()).count()); }
+    double busy_us() const { return until(free_at_); }
 
 private:
     using Clock = std::chrono::steady_clock;
+    static double until(Clock::time_point t) { return std::max(0.0, std::chrono::duration<double, std::micro>(t - Clock::now()).count()); }
     cudaStream_t stream_ = nullptr;
     std::vector<double> link_us_;
     std::vector<cudaEvent_t> landed_;
