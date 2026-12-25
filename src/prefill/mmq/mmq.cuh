@@ -206,8 +206,10 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_nbytes_shared_x(const
 #include "mmq_vec_dot.cuh"
 #include "mmq_dp4a.cuh"
 
-// A card without int8 tensor cores takes the dots of mmq_dp4a.cuh, two tiles an SM.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+// A card without int8 tensor cores takes the dots of mmq_dp4a.cuh, two tiles an SM: every one before sm_75, and an sm_75 one that
+// has none (core::device_tensor_cores). For the latter the library mmq_dots compiles the instances again with MMQ_DOTS, in
+// modules of their own: no other card loads them.
+#if defined(MMQ_DOTS) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750)
 static constexpr bool mmq_on_dp4a = true;
 #else
 static constexpr bool mmq_on_dp4a = false;
@@ -1057,7 +1059,7 @@ static int64_t mmq_tile_cost(const mmq_args & args, const ggml_cuda_mmq_config &
 }
 
 template <ggml_type type, bool fallback>
-void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+static void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id    = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
@@ -1138,7 +1140,8 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     }
 }
 
-template <ggml_type type>
+// `dots`: the instance of mmq_dots.
+template <ggml_type type, bool dots>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     if (args.nrows_x % 128 == 0) {
         constexpr bool fallback = false;
@@ -1184,7 +1187,7 @@ static void mul_mat_q_load_J(const size_t smpbo, bool pointer_weights, bool wide
     }
 }
 
-template <ggml_type type>
+template <ggml_type type, bool dots>
 void mul_mat_q_load(int64_t nrows_x, bool pointer_weights, bool wide) {
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8>(smpbo, pointer_weights, wide);
@@ -1192,30 +1195,35 @@ void mul_mat_q_load(int64_t nrows_x, bool pointer_weights, bool wide) {
 }
 
 // explicit instantiations live in instances/
-#define MMQ_INSTANCES(prefix, type) \
-    prefix template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream); \
-    prefix template void mul_mat_q_load<type>(int64_t nrows_x, bool pointer_weights, bool wide)
-#define DECL_MMQ_CASE(type) MMQ_INSTANCES(, type)
+#define MMQ_INSTANCES(prefix, type, dots) \
+    prefix template void mul_mat_q_case<type, dots>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream); \
+    prefix template void mul_mat_q_load<type, dots>(int64_t nrows_x, bool pointer_weights, bool wide)
+#if defined(MMQ_DOTS)
+#define DECL_MMQ_CASE(type) MMQ_INSTANCES(, type, true)
+#else
+#define DECL_MMQ_CASE(type) MMQ_INSTANCES(, type, false)
+#endif
+#define MMQ_ELSEWHERE(type) MMQ_INSTANCES(extern, type, false); MMQ_INSTANCES(extern, type, true)
 
-MMQ_INSTANCES(extern, GGML_TYPE_Q2_0);
-MMQ_INSTANCES(extern, GGML_TYPE_Q8_0);
-MMQ_INSTANCES(extern, GGML_TYPE_Q4_0);
-MMQ_INSTANCES(extern, GGML_TYPE_Q4_1);
-MMQ_INSTANCES(extern, GGML_TYPE_Q5_0);
-MMQ_INSTANCES(extern, GGML_TYPE_Q5_1);
-MMQ_INSTANCES(extern, GGML_TYPE_Q2_K);
-MMQ_INSTANCES(extern, GGML_TYPE_Q3_K);
-MMQ_INSTANCES(extern, GGML_TYPE_Q4_K);
-MMQ_INSTANCES(extern, GGML_TYPE_Q5_K);
-MMQ_INSTANCES(extern, GGML_TYPE_Q6_K);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ1_S);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ1_M);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ2_XXS);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ2_XS);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ2_S);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ3_XXS);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ3_S);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ4_NL);
-MMQ_INSTANCES(extern, GGML_TYPE_MXFP4);
-MMQ_INSTANCES(extern, GGML_TYPE_IQ4_XS);
-MMQ_INSTANCES(extern, GGML_TYPE_NVFP4);
+MMQ_ELSEWHERE(GGML_TYPE_Q2_0);
+MMQ_ELSEWHERE(GGML_TYPE_Q8_0);
+MMQ_ELSEWHERE(GGML_TYPE_Q4_0);
+MMQ_ELSEWHERE(GGML_TYPE_Q4_1);
+MMQ_ELSEWHERE(GGML_TYPE_Q5_0);
+MMQ_ELSEWHERE(GGML_TYPE_Q5_1);
+MMQ_ELSEWHERE(GGML_TYPE_Q2_K);
+MMQ_ELSEWHERE(GGML_TYPE_Q3_K);
+MMQ_ELSEWHERE(GGML_TYPE_Q4_K);
+MMQ_ELSEWHERE(GGML_TYPE_Q5_K);
+MMQ_ELSEWHERE(GGML_TYPE_Q6_K);
+MMQ_ELSEWHERE(GGML_TYPE_IQ1_S);
+MMQ_ELSEWHERE(GGML_TYPE_IQ1_M);
+MMQ_ELSEWHERE(GGML_TYPE_IQ2_XXS);
+MMQ_ELSEWHERE(GGML_TYPE_IQ2_XS);
+MMQ_ELSEWHERE(GGML_TYPE_IQ2_S);
+MMQ_ELSEWHERE(GGML_TYPE_IQ3_XXS);
+MMQ_ELSEWHERE(GGML_TYPE_IQ3_S);
+MMQ_ELSEWHERE(GGML_TYPE_IQ4_NL);
+MMQ_ELSEWHERE(GGML_TYPE_MXFP4);
+MMQ_ELSEWHERE(GGML_TYPE_IQ4_XS);
+MMQ_ELSEWHERE(GGML_TYPE_NVFP4);

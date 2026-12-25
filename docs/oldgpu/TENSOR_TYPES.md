@@ -31,20 +31,28 @@ They need less memory instead.
 `oldgpu::row_product` (`src/oldgpu/row_product.hpp`) multiplies 1 to 64 rows of activations with a packed matrix in FP32,
 for generation. The bits are the same for any number of rows, on every card, and on the CPU. `prefill::mmq`
 (`include/basalt/prefill/moe_mmq.hpp`) does long prompt chunks on the integer tensor cores of RTX 20 and RTX 30 and with byte
-dot products on GTX 10. The shared expert tier (`row_experts`) runs routed experts in the K, classic and IQ1 to IQ4 types
+dot products on GTX 10 and GTX 16. The shared expert tier (`row_experts`) runs routed experts in the K, classic and IQ1 to IQ4 types
 and in MXFP4; Qwen4 and Flash-Next generate with it too, also in F32, F16 and BF16. All of them read the weights as the pack
 stores them. A model has to call them: the tables above and below say which do.
 
-GTX 16 cards run the code of RTX 20 but have no tensor cores. On a GTX 1660 SUPER the results are right (the kernel tests pass, with
-the RTX cards' bits where a test fixes them), but prompts are read slowly: 512 rows times an IQ4_XS matrix of 4096 x 4096 take
-8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations; the GTX 1660 SUPER at commit
-6ee00e193), and the other types take as long.
+GTX 16 cards (TU116 and TU117) count as sm_75 like RTX 20 but have no tensor cores. They run the tensor core instructions with the
+right bits, only many times slower. So Tegel reads long prompts on them by the arithmetic of a GTX 10, with byte dot products and
+FP32 attention, and says so in the log ("CUDA0 has no tensor cores"). Measured on a GTX 1660 SUPER (6 GB, 130 W):
+
+| | With the code of RTX 20 (6ee00e193) | As a GTX 10 (ebe81a749) |
+|---|---|---|
+| 512 rows times an IQ4_XS matrix of 4096 x 4096, 8-bit activations | 8.2 ms | 2.0 ms |
+| Qwen4-35B-A3B UD-IQ4_XS, reading 2,047 tokens | 163 tok/s | 624 tok/s |
+| the same, reading 15,999 tokens | 156 tok/s | 624 tok/s |
+
+`oldgpu_types_bench` gives the first row; an RTX 2070 takes 0.72 ms there. The others are means of two cold runs with a context of
+17,000 and K/V in FP16, programs with sha256 5260317a318d and a98fe4fe3ce4.
 
 | Type | A few rows | Prompt chunks |
 |---|---|---|
 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
 | Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, Q2_0 | yes | yes |
-| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
+| Q2_K | yes | RTX 20, RTX 30 and GTX 16, with 8-bit activations only |
 | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | yes, through shared memory (`row_block.cuh`, `row_grid.cuh`) | yes |
 | NVFP4, MXFP4 | yes, through shared memory (`row_fp4.cuh`) | yes |
 | MXFP8 | yes | no: FP32 rows, or the FP16 tensor cores in NemoChonk's dense layers |
@@ -119,7 +127,7 @@ decoder.
   length: the kernel tests compute each expert type on the card and compare it with the CPU.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
   n-gram table of Qwen4's UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
-- "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
+- "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10 and GTX 16,
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
 
@@ -178,9 +186,14 @@ pack at hand has such experts.
 ## Same output on every card?
 
 For Qwen4 and Flash-Next, up to 64 prompt tokens read at once and every generated token give the same bits on all cards.
-Longer prompts are read with rounded activations: RTX 20 and RTX 30 agree, a GTX 10 differs slightly from them, because
-its prompt attention has no tensor cores to use. In a split of a GTX 10 and an RTX both cards leave them out, so the
-output does not depend on which card has which layer.
+Longer prompts are read with rounded activations: RTX 20 and RTX 30 agree, a GTX 10 or GTX 16 differs slightly from them,
+because its prompt attention has no tensor cores to use. In a split of such a card and an RTX both cards leave them out, so
+the output does not depend on which card has which layer.
+
+GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
+logits after 4,000 prompt tokens. To check a GTX 16, compare it with a GTX 10, not with an RTX card. A pack with Q2_K matrices is
+the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10, whose blocks have too little shared
+memory for that tile (read from the code, not run).
 
 ## NVFP4 and FP8
 

@@ -197,6 +197,17 @@ void with_type(ggml_type t, F&& f) {
     }
 }
 
+/// f(type, dots) as constants: the tiles of type t for the current device.
+template <class F>
+void with_tiles(ggml_type t, F&& f) {
+    with_type(t, [&](auto type) {
+#if defined(MMQ_HAS_DOTS)
+        if (ggml_cuda_takes_dots()) return f(type, std::true_type{});
+#endif
+        f(type, std::false_type{});
+    });
+}
+
 }  // namespace
 
 bool built() { return true; }
@@ -348,7 +359,7 @@ void Context::run(const Product& p, void* stream) {
                         p.max_rows, opt, (const char* const*) p.w_ptrs, (const int*) p.xq_low};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
-    with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
+    with_tiles(t, [&](auto c, auto dots) { mul_mat_q_case<decltype(c)::value, decltype(dots)::value>(ctx, a, s); });
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
@@ -375,7 +386,7 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 
 void load(int t, int64_t w_rows, bool pointer_weights, bool wide) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
-    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights, wide); });
+    with_tiles((ggml_type) t, [&](auto c, auto dots) { mul_mat_q_load<decltype(c)::value, decltype(dots)::value>(w_rows, pointer_weights, wide); });
 }
 
 void gather_native(const void* gate, const void* up, size_t gate_bytes, const void* down, size_t d_bytes,

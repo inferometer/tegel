@@ -276,7 +276,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
         !dense_.run(stream_, l.v, x, value, rows, cores, err, true))
         return false;
     kv_store(key, value, kv, pos0, rows, cells, stream_);
-    if (cores && s_.least_cc >= kTensorCores) {
+    if (cores && s_.half_cores) {
         attend_prompt(proj_, kv, pos0, rows, cells, mix_, stream_);
     } else {
         for (int r = 0; r < rows; r += attend_rows_)

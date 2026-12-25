@@ -43,7 +43,8 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
 - Up to 64 tokens, and every generated token, are computed in FP32. Their bits are the same on every card, wherever the layers are cut,
   however many MLPs are in host memory, and with or without drafting.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
-  MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 card takes part, no card uses the FP16 cores.
+  MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
+  card uses the FP16 cores.
 
 ## Drafting
 
@@ -71,6 +72,18 @@ with the same `41,23` and a context of 16,384, 6 MLPs of the RTX 3070 went to ho
 CPU computes those for every token. The server wrote about 1 tok/s, with drafting, 64 tokens after a prompt of 1,381. Other work kept the
 CPU (Ryzen 5 3600XT) busy meanwhile; a timing on an idle PC is still to come. Two cards, or a smaller quant that leaves fewer MLPs in host
 memory, are the better choice.
+
+The small Qwen3.5 models fit a card of 6 GB. On a GTX 1660 SUPER (130 W, PCIe 3.0 x16), context 17,000, without drafting, no MLP in host memory,
+commit ebe81a749, tok/s, mean of two cold runs, 128 tokens written:
+
+| | Reading 2,047 | Writing after it | Reading 15,999 | Writing after it |
+| --- | --- | --- | --- | --- |
+| Qwen3.5-4B UD-Q4_K_XL | 769 | 75 | 604 | 68 |
+| Qwen3.5-9B UD-IQ3_XXS | 503 | 35 | 428 | 34 |
+| Qwen3.5-9B IQ4_XS | 526 | 39 | 445 | 37 |
+
+With a context of 32,768 the two smaller packs still fit that card whole. All three start with 65,536, the 9B ones with 8 and 20 of their 32
+MLPs in host memory (not timed). With 131,072 none starts, and the error says how much memory is missing.
 
 ## Not there yet
 

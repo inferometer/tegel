@@ -3,6 +3,7 @@
 
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -37,7 +38,6 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kQwen35Reserve.mib)) << 20;
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
     std::vector<int64_t> free;
-    bool cores = true;
     for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
         Stage::Setup s;
         s.pack = &pack_;
@@ -47,11 +47,11 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.threads = req.pool_workers;
         setups.push_back(s);
         const core::OnDevice on(s.device);
-        cores = cores && basalt::oldgpu::attention::has_cores();
         size_t f = 0, all = 0;
         if (const cudaError_t e = cudaMemGetInfo(&f, &all); e != cudaSuccess) return err_ = std::string("free memory: ") + cudaGetErrorString(e), false;
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
+    const bool cores = core::devices_tensor_cores({setups.front().device, setups.back().device});
     for (Stage::Setup& s : setups) s.half_cores = cores;
     /// The bytes setup i leaves free on its card, below 0 when it does not fit.
     const auto left = [&](size_t i, int64_t& out) {

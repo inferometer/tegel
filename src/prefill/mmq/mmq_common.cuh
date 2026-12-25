@@ -223,12 +223,16 @@ struct ggml_cuda_device_info {
         int    nsm;        // number of streaming multiprocessors
         size_t smpbo;      // max. shared memory per block (with opt-in)
         int    warp_size;
+        int    cc;         // compute capability, 75 for 7.5
     };
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
 };
 
 const ggml_cuda_device_info & ggml_cuda_info();
+
+// Whether the current device takes the tiles of mmq_dots: an sm_75 one without tensor cores.
+bool ggml_cuda_takes_dots();
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;

@@ -1,6 +1,7 @@
 // src/models/nemotronh/oldgpu/model.cpp - see model.hpp.
 #include "models/nemotronh/oldgpu/model.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -61,6 +62,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const bool split = req.gpus.cards.size() > 1;
     s.least_cc = compute_capability(s.device);
     if (split) s.least_cc = std::min(s.least_cc, compute_capability(req.gpus.cards[1].device));
+    s.half_cores = core::devices_tensor_cores({s.device, split ? req.gpus.cards[1].device : s.device});
     if (split) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
