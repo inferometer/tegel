@@ -61,7 +61,8 @@ public:
         pos_ = position;
         return true;
     }
-    bool drafts() const override { return true; }
+    bool drafter = true;
+    bool drafts() const override { return drafter; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override {
         for (made = 0; made < n && (made == 0 || need(made, n)); ++made) {
             ids[made] = anchor + 1 + made;
@@ -110,6 +111,15 @@ static void windows() {
           "as many drafts as a window has room for");
     const auto need = [](const float* conf, int j, int) { return conf[j] > 0.8f; };
     check(s->draft_begin(7, 2, 3).ok() && s->draft_end(ids, chance, 3, n, need).ok() && n == 2, "the caller stops the drafts by their chance");
+
+    // windows without a draft layer: the engine fills them with its own proposals (lookup in the conversation)
+    c.drafter = false;
+    d.pos = 2;
+    d.n_tokens = 4;
+    check(s->copy_drafts() && s->decode_window(d).ok() && c.position() == 6, "a window of the engine's drafts decodes");
+    check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
+          "no drafter: the window's rows stay until the engine says which it keeps");
+    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
 }
 
 /// A setting the session cannot draw with is named before the window, and the next request draws.

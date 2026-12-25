@@ -238,6 +238,8 @@ public:
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
+    /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
+    bool lookup_drafts() const { return o_.serve && o_.suffix_draft > 0; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
@@ -1309,8 +1311,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "the old-GPU Qwen4 runtime drafts with the model's own draft layer only: --mtp FILE";
         return false;
     }
-    if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty()) {
-        err_ = "--spec needs a drafter: --mtp FILE";
+    if (o_.spec > 1 && o_.spec_oracle.empty() && o_.mtp.empty() && !lookup_drafts()) {
+        err_ = "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -4473,7 +4475,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         return code;
     };
     if (!validate_request()) return fail(2, err_);
-    if (o_.spec_oracle.empty() && !o_.mtp.empty() && o_.spec == 0) o_.spec = kRowTokens;
+    if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
     keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
     if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
