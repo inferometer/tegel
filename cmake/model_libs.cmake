@@ -391,6 +391,10 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_TEGEL_OLDGPU)
+  include(src/oldgpu/oldgpu.cmake)
+endif()
+
 if(BASALT_MODEL_ERNIE55)
   include(src/models/ernie55/ernie55.cmake)
 endif()
@@ -556,6 +560,10 @@ target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runt
 set_target_properties(model_qwen35 PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
 if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+if(BASALT_TEGEL_OLDGPU)
+  target_sources(model_qwen35 PRIVATE src/models/qwen35/oldgpu/model.cpp src/models/qwen35/oldgpu/stage.cpp)
+  target_link_libraries(model_qwen35 PUBLIC tegel_oldgpu)
 endif()
 # TEGEL-END
 if(BUILD_TESTING)

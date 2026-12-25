@@ -642,4 +642,43 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     return {};
 }
 
+Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads) {
+    constexpr int kRowsATask = 64;
+    if (x == nullptr || y == nullptr || rows <= 0 || gate.n_out != up.n_out || gate.n_in != up.n_in || down.n_in != up.n_out) return error("cpu_swiglu: a bad call");
+    for (const CpuMatrix* m : {&gate, &up, &down})
+        if (m->w == nullptr || !cpu_detail::format_supported(m->fmt) || cpu_detail::format_row_bytes(m->fmt, m->n_in) <= 0) return refused("cpu_swiglu: an unsupported matrix");
+    n_threads = n_threads <= 0 ? default_threads() : std::min(n_threads, default_threads());
+    /// `v`'s room for n floats, at the start of a cache line.
+    const auto lined = [](std::vector<float>& v, size_t n) {
+        v.resize(std::max(v.size(), n + 16));
+        return reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(v.data()) + 63) / 64 * 64);
+    };
+    static thread_local std::vector<float> hidden;
+    float* h = lined(hidden, static_cast<size_t>(rows) * static_cast<size_t>(up.n_out));
+    /// Outputs [b, e) of every row; `ld` apart in `out`.
+    const auto product = [rows](const CpuMatrix& m, const float* in, float* out, size_t ld, int64_t b, int64_t e) {
+        const int64_t row_bytes = cpu_detail::format_row_bytes(m.fmt, m.n_in);
+        thread_local std::vector<const float*> from;
+        thread_local std::vector<float*> to;
+        from.resize(static_cast<size_t>(rows)), to.resize(static_cast<size_t>(rows));
+        for (size_t t = 0; t < static_cast<size_t>(rows); ++t) from[t] = in + t * static_cast<size_t>(m.n_in), to[t] = out + t * ld;
+        expert_rows(m.fmt, m.w + b * row_bytes, row_bytes, m.n_in, from.data(), rows, to.data(), static_cast<int>(e - b));
+    };
+    parallel_for(n_threads, up.n_out, kRowsATask, [&, h](int64_t b, int64_t e) {
+        thread_local std::vector<float> gate_out;
+        const int n = static_cast<int>(e - b);
+        float* g = lined(gate_out, static_cast<size_t>(rows) * kRowsATask);
+        product(gate, x, g, kRowsATask, b, e);
+        product(up, x, h + b, static_cast<size_t>(up.n_out), b, e);
+        for (int t = 0; t < rows; ++t) {
+            float* u = h + static_cast<size_t>(t) * static_cast<size_t>(up.n_out) + b;
+            const float* gt = g + static_cast<size_t>(t) * kRowsATask;
+            if (cpu_expert_avx2_available()) cpu_expert_swiglu_avx2(gt, u, u, n);
+            else for (int i = 0; i < n; ++i) u[i] = expert_math::silu(gt[i]) * u[i];
+        }
+    });
+    parallel_for(n_threads, down.n_out, kRowsATask, [&, h](int64_t b, int64_t e) { product(down, h, y + b, static_cast<size_t>(down.n_out), b, e); });
+    return {};
+}
+
 }  // namespace basalt::backend::common
