@@ -226,7 +226,7 @@ public:
     bool keep(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
     /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
-    bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_); }
+    bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_, lookup_measured_); }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
@@ -565,6 +565,7 @@ private:
     // A prompt read leaves its state at a checkpoint in the same copies.
     bool windows_ = false;
     bool keeps_before_ = false;          // the copies are there
+    bool lookup_measured_ = false;       // this model on this number of cards has a card run of lookup windows
     bool aside_next_ = false;            // the next chunk ends at such a checkpoint
     /// The recurrent state's memory with the PLE history, the GDN states and the indexers' open blocks at these places; no
     /// `index`: the layers' own.
@@ -4801,6 +4802,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: %s", why.c_str());
         return code;
     };
+    // Lookup windows are the default on the setups whose card runs gave plain decode's text, a gain on repeated text and
+    // no loss beyond 1 % on new text: Qwen4 on one card (GTX 1080, RTX 2080 Ti, RTX 3070) and Flash-Next on two (RTX 3070 +
+    // RTX 2070 SUPER). Qwen4 on two cards and Flash-Next on one have no such run
+    lookup_measured_ = (shape_of(gm_) == kFlashShape) == (next != nullptr);
     if (!validate_request()) return fail(2, err_);
     if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
