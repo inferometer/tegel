@@ -24,6 +24,9 @@ namespace basalt::models::mistral5::oldgpu {
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
 using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
 
+/// Every expert is as large as its two matrices' types say and lies inside the section.
+bool check_experts(const Pack& p, std::string& err);
+
 class Stage {
 public:
     struct Setup {

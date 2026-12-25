@@ -142,7 +142,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "mistral5: one slot only on this card"};
     if (req.vision) return {model::Status::NotImplemented, "mistral5: this card's runtime reads no images"};
-    if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
+    if (!open_pack(req.paths.front(), pack_, err_) || !check_experts(pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
     desc_.n_layers = static_cast<int64_t>(g.blocks.size());

@@ -26,20 +26,35 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 /// Tokens. Replays of a code and a chat session: 106 and 83 of 280 experts missed a token, 126 and 107 with 300.
 constexpr double kUseHalfLife = 80;
 
+uint64_t quantized_bytes(int type, int64_t rows, int64_t cols) {
+    int elems = 0, bytes = 0;
+    if (!backend::quant_block_geometry(backend::quant_format_from_type(static_cast<uint16_t>(type)), elems, bytes) || cols % elems != 0) return 0;
+    return static_cast<uint64_t>(rows * (cols / elems * bytes));
+}
+
 /// `n` of the pack's MoE layers.
 basalt::oldgpu::ExpertShape expert_shape(const Geometry& g, const ExpertLayer* layers, int n) {
     basalt::oldgpu::ExpertShape s;
     s.n_in = g.n_latent, s.n_ff = g.n_ff_exp, s.n_expert = g.n_expert, s.n_used = g.n_used;
     for (int i = 0; i < n; ++i) {
-        int elems = 1, bytes = 0;
-        backend::quant_block_geometry(backend::quant_format_from_type(static_cast<uint16_t>(layers[i].gu_type)), elems, bytes);
-        const size_t down_at = static_cast<size_t>(g.n_ff_exp) * static_cast<size_t>(g.n_latent / elems * bytes);
+        const size_t down_at = quantized_bytes(layers[i].gu_type, g.n_ff_exp, g.n_latent);
         s.layers.push_back({layers[i].gu_type, layers[i].d_type, layers[i].offset, static_cast<size_t>(layers[i].blob_bytes), 0, down_at, 0});
     }
     return s;
 }
 
 }  // namespace
+
+bool check_experts(const Pack& p, std::string& err) {
+    const Geometry& g = p.geo;
+    for (const ExpertLayer& l : p.experts) {
+        const uint64_t up = quantized_bytes(l.gu_type, g.n_ff_exp, g.n_latent), down = quantized_bytes(l.d_type, g.n_latent, g.n_ff_exp);
+        const uint64_t all = l.blob_bytes * static_cast<uint64_t>(g.n_expert);
+        if (up == 0 || down == 0 || l.blob_bytes != up + down || all > p.experts_range.bytes || l.offset > p.experts_range.bytes - all)
+            return err = "experts.layout: experts of types " + std::to_string(l.gu_type) + " and " + std::to_string(l.d_type) + " do not fit their place", false;
+    }
+    return true;
+}
 
 Stage::~Stage() {
     if (stream_ == nullptr) return;
