@@ -2360,6 +2360,7 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
 
 /// This card's layers over the rows in d_R_, then the next card's.
 bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
+    ahead_layer_ = -1;   // a chunk that failed may have left it
     if (!uploads_.collect(false, err_)) return false;
     if (n_qsa_ > 0) {
         if (!fill_and_upload_chunk_meta(rows, pos0)) return false;
