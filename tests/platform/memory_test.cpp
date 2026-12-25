@@ -850,7 +850,7 @@ int memlock_limit_cases() {
             const uint64_t bytes = 64 * MiB;
             const std::string refusal = basalt::platform::lock_refusal(bytes);   // asked twice: the first may lock nothing
             const bool foretold = refusal.empty() == c.want_ok && basalt::platform::lock_refusal(bytes) == refusal &&
-                                  basalt::platform::lock_refusal(4 * MiB).empty();
+                                  basalt::platform::lock_refusal(4 * MiB).empty() && (c.want_ok || refusal == "8 MiB");
             std::printf("memlock %-28s -> refusal foretold: '%s'%s\n", c.name, refusal.c_str(), foretold ? "" : "   <-- WRONG");
             void* p = std::malloc(bytes);
             std::memset(p, 1, bytes);
@@ -859,9 +859,18 @@ int memlock_limit_cases() {
                         (unsigned long long) (r.locked_bytes >> 20), r.note.c_str());
             std::fflush(stdout);
             const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
-                                        : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
+                                        : (r.locked_bytes < bytes && r.at_limit && r.note.find("ulimit -l") != std::string::npos &&
                                            r.note.find("LimitMEMLOCK") != std::string::npos);
-            _exit(good && foretold ? 0 : 1);
+            // beside other locks the limit refuses less than it is, and one below 1 MiB has a size too
+            bool beside = true;
+            if (!c.want_ok) {
+                beside = mlock(p, 6 * MiB) == 0 && basalt::platform::lock_refusal(4 * MiB) == "8 MiB";
+                rl.rlim_cur = rl.rlim_max = 64 << 10;
+                beside = beside && setrlimit(RLIMIT_MEMLOCK, &rl) == 0 && basalt::platform::lock_refusal(4 * MiB) == "64 KiB";
+                std::printf("memlock %-28s -> beside other locks and with 64 KiB: %s\n", c.name, beside ? "ok" : "WRONG");
+                std::fflush(stdout);
+            }
+            _exit(good && foretold && beside ? 0 : 1);
         }
         int st = 0;
         waitpid(pid, &st, 0);
