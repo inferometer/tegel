@@ -325,7 +325,7 @@ public:
     int64_t max_context() const override { return o_.max_context; }
     int64_t position() const override { return position_; }
     bool reset() override;
-    int feed_rows() const override { return static_cast<int>(chunk_rows_); }
+    int feed_rows() const override { return static_cast<int>(usual_rows_); }
     int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
@@ -521,7 +521,8 @@ private:
     static constexpr int kCpuRows = backend_ext::kFewRows;           // feeds up to this may leave experts to the CPU
     int64_t reading_ = 0;      // tokens the feeds read together
     bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
-    int64_t chunk_rows_ = 1;
+    int64_t chunk_rows_ = 1;   // the most a chunk may hold
+    int64_t usual_rows_ = 1;   // what one takes of a longer prompt
     int64_t piece_rows_ = 1;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
@@ -3955,10 +3956,8 @@ bool OldGpuQwen4Runtime::reset() {
     return true;
 }
 
-/// All that is left, or a piece less than fits: a few rows in a chunk of their own would have their experts uploaded again.
-int OldGpuQwen4Runtime::next_rows(int64_t left) const {
-    return static_cast<int>(left <= chunk_rows_ ? left : std::max(chunk_rows_ - piece_rows_, piece_rows_));
-}
+/// All that is left when it fits: a few rows in a chunk of their own would have their experts uploaded again.
+int OldGpuQwen4Runtime::next_rows(int64_t left) const { return static_cast<int>(left <= chunk_rows_ ? left : usual_rows_); }
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
@@ -4106,12 +4105,14 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         if (!next->load_plans()) return fail(1, next->err_);
     }
     if (!load_plans()) return fail(1, err_);
+    usual_rows_ = std::min(kChunkRows, chunk_rows_);
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
+        usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);
         if (!next->allocate_host_tables()) return fail(1, next->err_);
     }
     if (!allocate_host_tables()) return fail(1, err_);
-    basalt::log::info("basalt generate", "prompt chunks of up to %lld rows", static_cast<long long>(feed_rows()));
+    basalt::log::info("basalt generate", "prompt chunks of %lld rows", static_cast<long long>(feed_rows()));
     next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
     return generate();
