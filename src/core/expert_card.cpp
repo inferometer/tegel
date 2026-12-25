@@ -21,7 +21,7 @@ bool ExpertCard::open(const Setup& s, std::string& err) {
     s_ = s;
     if (!good(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
         !good(cudaStreamCreateWithFlags(&stay_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
-        !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), static_cast<size_t>(s.parts) * part_bytes(s.blob_bytes)), "the experts' upload buffer", err))
+        !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), ring_bytes(s.parts, s.blob_bytes)), "the experts' upload buffer", err))
         return false;
     ring_.resize(static_cast<size_t>(s.parts));
     for (size_t i = 0; i < ring_.size(); ++i) {

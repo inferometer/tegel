@@ -461,13 +461,21 @@ int main() {
         CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+        CHECK(!gdn_peer_cc_supported(0, 0) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+#if defined(BASALT_TEGEL_OLDGPU)
+        // a build for older cards covers sm_75, sm_80 and sm_86 in every profile, and no newer card
+        constexpr int kCovered[][2] = {{7, 5}, {8, 0}, {8, 6}}, kNewer[][2] = {{8, 9}, {12, 0}};
+        for (const auto& [major, minor] : kCovered)
+            CHECK(gdn_peer_cc_supported(major, minor) && basalt::core::cuda_cc_peer_compiled(major, minor));
+        for (const auto& [major, minor] : kNewer)
+            CHECK(!gdn_peer_cc_supported(major, minor) && !basalt::core::cuda_cc_peer_compiled(major, minor));
+#else
         // the GDN split only on a peer of this build's compute capability
         CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
         CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
-        CHECK(!gdn_peer_cc_supported(0, 0));
         // compiled peer cubins follow PEER_ADA / PEER_AMPERE build options
         CHECK(basalt::core::cuda_cc_peer_compiled(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
-        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5));
 #ifdef BASALT_PEER_ADA
         CHECK(basalt::core::cuda_cc_peer_compiled(8, 9));
 #else
@@ -477,6 +485,7 @@ int main() {
         CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && basalt::core::cuda_cc_peer_compiled(8, 0));
 #else
         CHECK(!basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
+#endif
 #endif
         constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
         using basalt::models::qwen4exp::engine_local::peer_keep_bytes;

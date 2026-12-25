@@ -361,7 +361,7 @@ Result prepare_mixer(Device& device, MixerPlan& p) {
         } else if (p.state_bytes < need_state) {
             return stage_err("mixer", "state_bytes too small (need " + std::to_string(need_state) + ")");
         }
-        // Mamba-2 never clamps dt at a time_step_min floor (Cascade 3 has ~19% of dt below 0.001).
+        // Mamba-2 never clamps dt at a time_step_min floor.
         p.flags |= kMixerFlagNoDtClamp;
         return {};
     }

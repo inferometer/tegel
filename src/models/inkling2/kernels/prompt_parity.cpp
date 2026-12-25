@@ -20,6 +20,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -149,7 +150,7 @@ void test_dense() {
             std::printf("  controller down at %d rows: tiles %.1f us, one warp %.1f us\n", R, t_tiles, t_warp);
             cudaFree(h3);
         }
-        {   // fused rms_norm_q8_planes_prompt and attn_gate_q8_planes_prompt vs unfused through prefill::q8
+        if (!basalt::test::card_below(9, 0, "the window products' part of this test")) {   // fused rms_norm_q8_planes_prompt and attn_gate_q8_planes_prompt vs unfused through prefill::q8
             namespace q8 = basalt::prefill::q8;
             const int Rq = 2048;
             constexpr int OCols = kHeads * kHeadDim;
@@ -329,6 +330,7 @@ void test_dense() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 0, "the decode kernels this test compares with")) return 77;
     bool attn_only = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--attention-only") attn_only = true;

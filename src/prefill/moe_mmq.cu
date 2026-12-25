@@ -260,6 +260,8 @@ size_t read_past_bytes(int t, int64_t cols) {
     return per > 1 ? (size_t) ((per - blocks % per) % per) * ggml_type_size((ggml_type) t) : 0;
 }
 
+bool keeps_sums(int t) { return t != kMxfp8 && mmq_get_q8_1_ds_layout((ggml_type) t) != MMQ_Q8_1_DS_LAYOUT_D4; }
+
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
     if (up_type == gate_type) return matrix_bytes(gate_type, 2 * n_ff, n_embd);
     if (gate_type == kMxfp8 || up_type == kMxfp8) {
@@ -280,6 +282,8 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
 }
 
 int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
+
+int activation_layout(int t) { return t == kMxfp8 ? -1 : (int) mmq_get_q8_1_ds_layout((ggml_type) t); }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
               void* xq_low) {

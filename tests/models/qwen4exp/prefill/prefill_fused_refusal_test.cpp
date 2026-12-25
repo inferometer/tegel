@@ -16,6 +16,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "models/qwen4exp/prefill/run.hpp"
 #include "models/qwen4exp/prefill/experts.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -142,4 +143,7 @@ struct PrefillFusedRefusalTest {
 
 }  // namespace basalt::prefill
 
-int main() { return basalt::prefill::PrefillFusedRefusalTest::run(); }
+int main() {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP4 product")) return 77;
+    return basalt::prefill::PrefillFusedRefusalTest::run();
+}

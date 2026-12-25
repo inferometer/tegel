@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(256) moe_experts_kernel(MoeDev d) {
         const float route_w = wrow[k];
         for (int f = warp; f < d.n_ff; f += nwarps) {
             if (!d.gated) {
-                // Ungated expert (e.g. Nemotron-H ReLU2): h = activation_single(up); no gate matrix is read.
+                // Ungated expert (e.g. ReLU2): h = activation_single(up); no gate matrix is read.
                 const uint8_t* urow = d.up.data + static_cast<int64_t>(e) * d.up.expert_stride +
                                       static_cast<int64_t>(f) * d.up.row_bytes;
                 float uv = warp_dot_mat_row(d.up, urow, d.n_embd, xrow, lane);

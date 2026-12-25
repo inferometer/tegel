@@ -2,6 +2,7 @@
 // (batched sessions) must give each row the same bits as the same rows in windows of 16 or fewer.  Single matrices, the groups
 // a layer runs together, and the BF16 residual add.
 #include "basalt/kernels/window_gemm.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -132,6 +133,7 @@ void run(const char* name, std::vector<int64_t> rows, int64_t K, bool add_bf16, 
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(9, 0, "the window products")) return 77;
     for (int T : {20, 24, 32}) {
         run("gate_shexp 512 x2048", {512}, 2048, false, T);
         run("down_shexp 2048 x512", {2048}, 512, false, T);

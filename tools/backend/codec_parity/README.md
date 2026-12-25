@@ -23,10 +23,10 @@ CMake host test (auto-registered by `cmake/backend_targets.cmake` as `backend_ba
 
 ```sh
 /usr/bin/cmake -S . -B build-legacy -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER=/home/shogo/opt/cuda-12.9/bin/nvcc \
-  -DCMAKE_C_COMPILER=/home/shogo/opt/gcc-13-local/bin/gcc-13 \
-  -DCMAKE_CXX_COMPILER=/home/shogo/opt/gcc-13-local/bin/g++-13 \
-  -DCMAKE_CUDA_HOST_COMPILER=/home/shogo/opt/gcc-13-local/bin/g++-13 \
+  -DCMAKE_CUDA_COMPILER=$HOME/opt/cuda-12.9/bin/nvcc \
+  -DCMAKE_C_COMPILER=gcc-13 \
+  -DCMAKE_CXX_COMPILER=g++-13 \
+  -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
   -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON
 ninja -C build-legacy backend_backend_codec_test
 (cd build-legacy && /usr/bin/ctest --output-on-failure -R backend_backend_codec_test)
@@ -36,7 +36,7 @@ Standalone host build (no CMake/GPU):
 
 ```sh
 tools/backend/codec_parity/run_parity.sh
-CXX=/home/shogo/opt/gcc-13-local/bin/g++-13 SAN=1 tools/backend/codec_parity/run_parity.sh
+CXX=g++-13 SAN=1 tools/backend/codec_parity/run_parity.sh
 ```
 
 Regenerate the independent vectors after editing `gen_vectors.py`:
@@ -49,7 +49,7 @@ Regenerate `iq_vectors.hpp` (CPU only, needs `ggml_quants.c` compiled as C):
 
 ```sh
 /usr/bin/gcc-13 -std=c11 -O2 -I include -I src/kernels/cpu/ggml -c   src/kernels/cpu/ggml/ggml_quants.c -o /tmp/ggml_quants.o
-/home/shogo/opt/gcc-13-local/bin/g++-13 -std=c++20 -O2 -I include   tools/backend/codec_parity/gen_iq_vectors.cpp /tmp/ggml_quants.o -lm   -o /tmp/gen_iq_vectors && /tmp/gen_iq_vectors > tools/backend/codec_parity/iq_vectors.hpp
+g++-13 -std=c++20 -O2 -I include   tools/backend/codec_parity/gen_iq_vectors.cpp /tmp/ggml_quants.o -lm   -o /tmp/gen_iq_vectors && /tmp/gen_iq_vectors > tools/backend/codec_parity/iq_vectors.hpp
 ```
 
 ## Integration for T4/T6/T7

@@ -427,6 +427,13 @@ target_link_libraries(between_requests_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(between_requests_test)
 basalt_cpu_test(NAME between_requests_test COMMAND between_requests_test)
 set_tests_properties(between_requests_test PROPERTIES TIMEOUT 60)
+# the floor Runtime::capture_admit_shedding names when it sheds parked conversations (CPU only)
+add_executable(park_shed_floor_test tests/program/park_shed_floor_test.cpp)
+target_include_directories(park_shed_floor_test PRIVATE src/program/serve include)
+target_link_libraries(park_shed_floor_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(park_shed_floor_test)
+basalt_cpu_test(NAME park_shed_floor_test COMMAND park_shed_floor_test)
+set_tests_properties(park_shed_floor_test PROPERTIES TIMEOUT 60)
 # Request::respell_prompt against the cells the admission backed (CPU only)
 add_executable(respell_bound_test tests/program/respell_bound_test.cpp)
 target_include_directories(respell_bound_test PRIVATE src/program/serve include)
@@ -441,6 +448,13 @@ target_link_libraries(prepare_image_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(prepare_image_test)
 basalt_cpu_test(NAME prepare_image_test COMMAND prepare_image_test)
 set_tests_properties(prepare_image_test PROPERTIES TIMEOUT 60)
+# the stage a stall report names in a lone request's prompt read and decode windows (CPU only)
+add_executable(decode_stage_test tests/program/decode_stage_test.cpp)
+target_include_directories(decode_stage_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(decode_stage_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(decode_stage_test)
+basalt_cpu_test(NAME decode_stage_test COMMAND decode_stage_test)
+set_tests_properties(decode_stage_test PROPERTIES TIMEOUT 60)
 # which idle conversations go to the disk tier, and how often (CPU only)
 add_executable(spill_test tests/program/spill_test.cpp)
 target_include_directories(spill_test PRIVATE src/program/serve src include ${CMAKE_BINARY_DIR}/generated)
@@ -455,6 +469,12 @@ target_link_libraries(partial_owner_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(partial_owner_test)
 basalt_cpu_test(NAME partial_owner_test COMMAND partial_owner_test)
 set_tests_properties(partial_owner_test PROPERTIES TIMEOUT 60)
+add_executable(resume_yield_test tests/program/resume_yield_test.cpp)
+target_include_directories(resume_yield_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(resume_yield_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(resume_yield_test)
+basalt_cpu_test(NAME resume_yield_test COMMAND resume_yield_test)
+set_tests_properties(resume_yield_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
@@ -470,8 +490,11 @@ add_executable(grammar_tests
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_guard_forms_test.cpp
   tests/program/grammar_guard_drafts_test.cpp
+  tests/program/grammar_guard_calls_test.cpp
+  tests/program/grammar_guard_replies_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
+  tests/program/grammar_schema_pattern_test.cpp
   tests/program/grammar_llama_parser_test.cpp
   tests/program/grammar_llama_state_test.cpp
   tests/program/grammar_llama_accept_test.cpp
@@ -481,10 +504,14 @@ add_executable(grammar_tests
   tests/program/grammar_llama_schema_cases_b.cpp
   tests/program/grammar_llama_schema_cases_c.cpp)
 target_include_directories(grammar_tests PRIVATE src/program/grammar)
+target_compile_definitions(grammar_tests PRIVATE BASALT_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
+# The llama_schema cases check that unsupported patterns fall back to a string. Also check the diagnostic.
+basalt_cpu_test(NAME grammar_pattern_warning COMMAND grammar_tests --filter llama_schema)
+set_tests_properties(grammar_pattern_warning PROPERTIES PASS_REGULAR_EXPRESSION "basalt grammar: warning: unsupported JSON Schema pattern")
 
 add_executable(script_guard_test tests/program/script_guard_test.cpp)
 target_link_libraries(script_guard_test PRIVATE grammar warnings)

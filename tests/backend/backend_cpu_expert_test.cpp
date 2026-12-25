@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -920,6 +921,32 @@ void test_slot_outputs() {
         }
     check(sum_ok, "weighted slot outputs add up to out");
     check(kept, "a skipped slot is not written");
+
+    // what the caller does beside the workers runs once, also where no slot is left to compute, and changes no output
+    const int32_t none[] = {-1, -1, -1, -1, -1, -1};
+    for (const int threads : {1, 4})
+        for (const int32_t* const which : {ids, none}) {
+            int runs = 0;
+            const std::function<void()> beside = [&runs] { ++runs; };
+            std::vector<float> got(slots.size(), 7.0f);
+            CpuExpertArgs b = a;
+            b.n_threads = threads;
+            b.ids = which;
+            b.slot_out = got.data();
+            b.beside = &beside;
+            check(common::run_cpu_expert(b, "test").ok() && runs == 1, "the caller's part runs once");
+            check(got == (which == ids ? slots : std::vector<float>(slots.size(), 7.0f)), "the caller's part changes no output");
+            const std::function<void()> throws = [] { throw 1; };
+            bool caught = false;
+            b.beside = &throws;
+            try {
+                (void) common::run_cpu_expert(b, "test");
+            } catch (int) {
+                caught = true;
+            }
+            b.beside = nullptr;
+            check(caught && common::run_cpu_expert(b, "test").ok(), "what the caller's part throws arrives, and the workers go on");
+        }
 
     // the same experts, each wherever it lies
     const size_t gu_bytes = gu.size() / 4, down_bytes = down.size() / 4;

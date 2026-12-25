@@ -1,6 +1,6 @@
 // src/backend/arch/ampere/kernels/mixer_kernels.cu - generic Gated DeltaNet (GDN) mixer stage for Ampere sm80/86.
 //
-// Contract (documented for T5/Qwen4/Qwen35; mirrors upstream include/basalt/models/qwen4exp/kernels/gdn.hpp):
+// Contract (the models' own GDN kernels keep the same one):
 //   qkv weight: [channels][n_embd], channels = (2*h_k + h_v) * S, layout q (h_k heads) | k (h_k heads) | v (h_v)
 //   conv weight: [channels][4] in ggml-native layout (row c, tap 0..3); SiLU applied after conv1d
 //   q/k: gdn_l2_norm over S (x / sqrt(sum(x^2)+1e-6)); q additionally scaled by 1/sqrt(S)

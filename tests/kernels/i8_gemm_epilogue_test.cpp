@@ -10,6 +10,7 @@
 // sweep over 12288 rows on the 128 x 256 tiles, per epilogue; a fit of the time a tile against its K stages splits it
 // into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine.
 #include "basalt/prefill/i8_gemm.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -418,6 +419,7 @@ int run_bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(9, 0, "the int8 prompt product")) return 77;
     int stress = 100;
     bool bench = false, stress_given = false, bad_args = false;
     for (int i = 1; i < argc; ++i) {

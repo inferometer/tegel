@@ -58,6 +58,8 @@ public:
     bool open(const Setup& s, std::string& err);
     void close();
     static size_t part_bytes(size_t blob_bytes) { return kPartExperts * blob_bytes; }
+    /// A ring's, with room for the kernels' last loads behind it.
+    static size_t ring_bytes(int parts, size_t blob_bytes) { return static_cast<size_t>(parts) * part_bytes(blob_bytes) + ExpertCache::kReadPast; }
 
     /// One place for each of `from`, as large as it and filled with it, any host memory.
     struct Resident {

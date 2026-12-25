@@ -13,6 +13,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -106,6 +107,7 @@ int main() {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (basalt::test::card_below(9, 0, "the experts' tile products")) return 77;
     const size_t mat_gu = (size_t) F * (H / 128) * 132, mat_d = (size_t) H * (F / 128) * 132;
     const size_t blob = 2 * mat_gu + mat_d;
     std::printf("MXFP8 expert tiles: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);

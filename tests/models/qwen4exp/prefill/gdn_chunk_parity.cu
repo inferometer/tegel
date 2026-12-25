@@ -12,6 +12,7 @@
 //   gdn_chunk_parity [seed]          the checks
 //   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -502,6 +503,7 @@ void bench(int64_t T) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(9, 0, "the prompt recurrence")) return 77;
     bool do_bench = false;
     uint64_t seed = 0x5EED;
     for (int i = 1; i < argc; ++i) {

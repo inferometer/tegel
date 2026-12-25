@@ -68,7 +68,7 @@ bool check(QuantFormat f, int n_out, int n_in) {
     const size_t ld = static_cast<size_t>(n_out) + 3;   // the rows of out stand apart
     const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4);
     size_t wrong = 0, values = 0;
-    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 13, 64})
+    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 64})
         for (const int first : {0, kRows - rows}) {
             std::vector<float> got(ld * static_cast<size_t>(rows));
             std::string err;
@@ -99,7 +99,7 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return std::printf("no CUDA device: skipped\n"), 77;
     bool ok = true;
     for (const QuantFormat f : {QuantFormat::Q3_K, QuantFormat::Q4_0, QuantFormat::Q2_K, QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1,
-                                QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0,
+                                QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
                                 QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::NVFP4, QuantFormat::MXFP4, QuantFormat::MXFP8}) {

@@ -1,4 +1,4 @@
-// src/oldgpu/stubs/qwen4exp_peer_tiles_stub.cu - old-GPU profile replacement for dec_moe_peer_t_m{0,1}.cu.
+// src/models/qwen4exp/oldgpu/peer_tiles_stub.cu - old-GPU profile replacement for dec_moe_peer_t_m{0,1}.cu.
 //
 // The peer window kernel on tensor-core experts needs Blackwell/Ada E2M1/E4M3 hardware conversions; ptxas rejects
 // it on Pascal through Ampere. The kernel pointers are null and dec_moe_peer_tile_ok() in dec_moe_host.cuh turns
