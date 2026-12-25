@@ -224,8 +224,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
 - **`src/kernels/cuda/dense_ops_rows.cuh`**: `gdn_gating_proj_kernel` has a cluster-free
   `GP_S = 1` path under `BASALT_TEGEL_OLDGPU` (no `__cluster_dims__` / `cg::this_cluster`);
   same K order and arithmetic, deterministic.
-- **Stubbed Blackwell/TMA/cluster prompt and model targets** (`src/oldgpu/stubs/`, selected in
-  CMake only for old-GPU profiles; original sources are kept unchanged for upstream builds):
+- **Stubbed Blackwell/TMA/cluster prompt and model targets** (`src/oldgpu/stubs/`, a model's own in `src/models/<model>/oldgpu/`,
+  selected in CMake only for old-GPU profiles; original sources are kept unchanged for upstream builds):
   - prompt GEMM targets: `prefill_fp8` (`prefill_fp8_stub.cu`), `prefill_q8`
     (`prefill_q8_stub.cu`), `prefill_fp4` (`prefill_fp4_stub.cu`), `prefill_mxfp8`
     (`prefill_mxfp8_stub.cu`), `prefill_i8` (`prefill_i8_stub.cu`), `fp8_tma`
@@ -236,11 +236,11 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
   - `kernels`: `gdn_window_stub.cu` (`dec_gdn_rec_supported` false; `dec_gdn_rec*` refuse),
     `gdn_prompt_stub.cu` (`gdn_prompt_supported` false; `gdn_work_bytes` exact; recurrence
     refuses). `gdn_commit.cu` remains the real implementation.
-  - `qwen4exp`: `qwen4exp_prompt_attn_stub.cu` (replaces `qsa_prompt_attn.cu`,
+  - `qwen4exp`: `prompt_attn_stub.cu` (replaces `qsa_prompt_attn.cu`,
     `qsa_dec_attn.cu`, `qsa_prompt_union.cu`; capability queries return false, launches refuse),
-    `qwen4exp_peer_tiles_stub.cu` (null tile kernels; `dec_moe_peer_tile_ok()` sees null and
-    returns false), `qwen4exp_hc_fp8_mix_stub.cu` (`hc_fp8_mix_has` false), and the fused
-    hyper-connection read (`qwen4exp_hc_fused_stub.cu` + `qwen4exp_hc_fused_a3b_stub.cu`;
+    `peer_tiles_stub.cu` (null tile kernels; `dec_moe_peer_tile_ok()` sees null and
+    returns false), `hc_fp8_mix_stub.cu` (`hc_fp8_mix_has` false), and the fused
+    hyper-connection read (`hc_fused_stub.cu` + `hc_fused_a3b_stub.cu`;
     `hc8_enabled`/`hc8_only`/`hc_fused_supported` false, `hc8_register` nullptr so model loading
     keeps BF16 matrices and callers take the `fused_gr` BF16 fallback). `hc8_gr.cu` and
     `mid_chain.cu` have small guarded old-GPU branches returning false/refusing;
@@ -248,7 +248,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
     `hc_read_f8` prompt forms so no FP8 MMA is emitted. `qwen4exp_kernel_stack.hpp` generation
     tolerates the host-only stub archives (`cmake/check_kernel_stack.cmake` skips archives with no
     kernels; still requires at least one kernel archive).
-  - `museglimmer`: `museglimmer_stq_mxfp8_stub.cu` (`prepare_device` no-op, MXFP8 calls throw),
+  - `kernels`: `moe_tile_stub.cu` (`tile_layout_ok` false; the tile launches refuse).
+  - `museglimmer`: `stq_mxfp8_stub.cu` (`prepare_device` no-op, MXFP8 calls throw),
     default prompt mode is `Fp16` under old-GPU (`stq_prompt.cu`) and `attn_prompt.cu` is a
     refusing stub (TMA/mbarrier).
   - `mistral5`: `sdsa.cu` old-GPU branch refuses (Blackwell FP8 block-scaled MMA); `ops.cu`
