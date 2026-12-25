@@ -18,6 +18,7 @@
 
 #ifdef BASALT_IQ1S_GPU
 #include "basalt/kernels/iq_kernels.hpp"
+#include "../common/failed_checks.hpp"
 #include <cuda_runtime.h>
 #endif
 
@@ -751,6 +752,7 @@ int main(int argc, char** argv) {
     if (!cpu_only) {
         cudaStream_t s;
         ck(cudaStreamCreate(&s), "stream");
+        basalt::test::failed_checks(g_fail);
         gpu_mmvq(s);
         gpu_pair(19, 19, bench, s);
         gpu_pair(16, 16, bench, s);

@@ -122,10 +122,12 @@ Files added/changed by T1:
   (Arch GPU tests under `tests/backend/arch/**` are left to their owning task/CMake hook.)
 - GPU tests (label `gpu`) cover upstream's kernels too, and many of those need a newer card than the one they run on.
   A test whose very first kernel launch finds no code for the card counts as skipped (77, `tests/common/missing_kernel.cpp`,
-  linked into every test program). A missing kernel after that, one an old-GPU build refuses, and any other nonzero exit
-  is a failure. A test that needs a newer card asks `card_below()` (`tests/common/card_below.hpp`) at its start, one that
-  needs it for a part asks before that part; a test on two cards asks for each.
-- A test of what the old cards run is registered with `basalt_gpu_test(MUST_RUN NAME ...)`: a missing kernel always fails
+  linked into every test program), unless a check before it failed: a test with CPU checks before its first launch notes
+  their failures with `failed_checks()` (`tests/common/failed_checks.hpp`). A missing kernel after that, one an old-GPU
+  build refuses, and any other nonzero exit is a failure. A test that needs a newer card asks `card_below()`
+  (`tests/common/card_below.hpp`) at its start, one that needs it for a part asks before that part; a test on two cards
+  asks for each.
+- A test that passes on the old cards is registered with `basalt_gpu_test(MUST_RUN NAME ...)`: a missing kernel always fails
   it. The engine's own programs never carry the check, so a test that drives them cannot be skipped for a kernel either.
 
 The T0 drafter capability/arm descriptors and KV ZHA opt-in contract (D0) are documented in
@@ -293,6 +295,18 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
   under the legacy toolchain. The full all-model legacy link was attempted (`ninja -C build-legacy
   basalt`) and reached 122/711 targets with no compile errors before being stopped to hand off
   the session; it had not finished linking when this report was written.
+
+### Before a release
+
+Build both profiles from a clean checkout with the configure commands above: all models, and without
+`-DCMAKE_CUDA_ARCHITECTURES`. A narrowed list proves only itself: while every legacy build was made with `61-real`
+alone, a kernel file that did not compile for sm_70 went unseen. `tegel_arch_coverage` builds `basalt` and checks that it
+holds code for every card of the profile:
+
+```sh
+cmake --build build-legacy --target tegel_arch_coverage && mv bin/basalt basalt-legacy   # both profiles link bin/basalt
+cmake --build build-modern --target tegel_arch_coverage && mv bin/basalt basalt-modern
+```
 
 ### Compromises / known gaps (old-GPU profile)
 

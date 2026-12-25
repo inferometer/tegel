@@ -4,6 +4,7 @@
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "../common/failed_checks.hpp"
 
 #include <numeric>
 
@@ -122,6 +123,7 @@ int check_gateless(cudaStream_t s) {
                     capped, (long long) (NT * GF), differ ? "MISMATCH" : "bitwise equal");
         if (r > 2e-2 || differ) ++failures;
     }
+    basalt::test::failed_checks(failures);
     // (c) the GPU: one group holding the NT entries, then each entry alone
     {
         constexpr int group = 8;
