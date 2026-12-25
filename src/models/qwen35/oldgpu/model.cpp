@@ -28,6 +28,16 @@ std::string gib(uint64_t b) {
     return t;
 }
 
+/// How fast a card reads a prompt, for comparing two. Per clock of a multiprocessor an RTX 30 card does 1.6 times an RTX 20's
+/// integer products (RTX 3070 against RTX 2070 SUPER, 28 to 35 against 16 to 18 T/s).
+double speed(int device) {
+    int units = 0, clock = 0, major = 0;
+    if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || cudaDeviceGetAttribute(&clock, cudaDevAttrClockRate, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || units <= 0 || clock <= 0)
+        return 1.0;
+    return units * static_cast<double>(clock) * (major >= 8 ? 1.6 : 1.0);
+}
+
 }  // namespace
 
 Model::~Model() { cudaFreeHost(rows_h_); }
@@ -37,6 +47,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kQwen35Reserve.mib)) << 20;
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
     std::vector<int64_t> free;
+    bool cores = true;
     for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
         Stage::Setup s;
         s.pack = &pack_;
@@ -46,10 +57,12 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.threads = req.pool_workers;
         setups.push_back(s);
         const core::OnDevice on(s.device);
+        cores = cores && basalt::oldgpu::attention::has_cores();
         size_t f = 0, all = 0;
         if (const cudaError_t e = cudaMemGetInfo(&f, &all); e != cudaSuccess) return err_ = std::string("free memory: ") + cudaGetErrorString(e), false;
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
+    for (Stage::Setup& s : setups) s.attention_cores = cores;
     /// The bytes setup i leaves free on its card, below 0 when it does not fit.
     const auto left = [&](size_t i, int64_t& out) {
         const uint64_t need = Stage::need(setups[i], err_);
@@ -58,19 +71,29 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     };
     if (setups.size() > 1) {
         const auto cut = [&](int at) { setups[0].last = setups[1].first = at; };
-        if (req.gpus.given.size() == 2) {
-            cut(std::clamp(static_cast<int>(std::lround(req.gpus.given[0] * layers)), 1, layers - 1));
-        } else {   // as much left on one card as on the other
+        const double v0 = speed(setups[0].device), v1 = speed(setups[1].device);
+        const bool given = req.gpus.given.size() == 2;
+        const int wanted = std::clamp(static_cast<int>(std::lround((given ? req.gpus.given[0] : v0 / (v0 + v1)) * layers)), 1, layers - 1);
+        cut(wanted);
+        if (!given) {   // the cut both cards hold that is nearest to it; else the one that lacks as much on one card as on the other
+            int64_t a = 0, b = 0;
             int lo = 1, hi = layers - 1;
             while (lo < hi) {
                 const int mid = (lo + hi) / 2;
-                int64_t a = 0, b = 0;
                 cut(mid);
                 if (!left(0, a) || !left(1, b)) return false;
                 if (a > b) lo = mid + 1;
                 else hi = mid;
             }
-            cut(lo);
+            const int even = lo, step = wanted < even ? -1 : 1;
+            int at = even;
+            for (bool fits = true; fits && at != wanted;) {
+                cut(at + step);
+                if (!left(0, a) || !left(1, b)) return false;
+                fits = a >= 0 && b >= 0;
+                if (fits) at += step;
+            }
+            cut(at);
         }
     }
     // the fewest MLPs in host memory with which each card holds the rest
@@ -142,6 +165,7 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (split()) (void) behind_.settle(dropped);
+    err_.clear();
     pos_ = 0, fed_rows_ = 0;
     for (const auto& s : stages_)
         if (!s->reset(err_)) return false;
@@ -174,9 +198,9 @@ bool Model::read(const float* in, int rows, int64_t pos, std::string& err) {
     Stage& s = last();
     const float* tokens = in + static_cast<size_t>(rows) * static_cast<size_t>(pack_.geo.n_embd);
     const int pending = window_ > 1 ? static_cast<int>(pos - s.followed()) : 0;   // the position before the chunk's
-    if (pending > 0 && !s.follow(tokens, 1, false, err)) return false;
-    if (!s.take(in, rows, err) || !s.forward(rows, pos, true, err)) return false;
-    if (window_ > 1 && rows > 1 && !s.follow(tokens + pack_.geo.n_embd, rows - 1, true, err)) return false;
+    if (pending > 0 && !s.follow(tokens, 1, Stage::Rows::window, err)) return false;
+    if (!s.take(in, rows, err) || !s.forward(rows, pos, how_, err)) return false;
+    if (window_ > 1 && rows > 1 && !s.follow(tokens + pack_.geo.n_embd, rows - 1, how_, err)) return false;
     return s.drain(err);
 }
 
@@ -189,10 +213,11 @@ bool Model::catch_up(int32_t token) {
     for (int i = 0; i + 1 < rows; ++i) next[i] = window_tokens_[s.followed() + 1 + i - fed_pos_];
     next[rows - 1] = token;
     few_h_.resize(static_cast<size_t>(rows) * static_cast<size_t>(pack_.geo.n_embd));
-    return embed(next, rows, few_h_.data()) && s.follow(few_h_.data(), rows, false, err_);
+    return embed(next, rows, few_h_.data()) && s.follow(few_h_.data(), rows, Stage::Rows::window, err_);
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
+    err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && !settle()) return false;
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
@@ -202,19 +227,19 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     Stage& s = *stages_.front();
     if (!s.drain(err_) || !embed(tokens, n, rows_h_)) return false;   // the last chunk may still read rows_h_
     if (split()) {
-        if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, prompt, err_)) return false;
+        if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, prompt ? how_ : Stage::Rows::window, err_)) return false;
         float* across = behind_.buffer(err_);
         if (across == nullptr || !s.give(across, n, err_)) return false;
         if (prompt) {
             if (drafting) std::copy_n(rows_h_, values, across + values);
             behind_.queue(n, pos_);
-        } else if (!last().take(across, n, err_) || !last().forward(n, pos_, false, err_)) {
+        } else if (!last().take(across, n, err_) || !last().forward(n, pos_, Stage::Rows::window, err_)) {
             return false;
         }
     } else if (prompt) {
         if (drafting) std::copy_n(rows_h_, values, rows_h_ + values);
         if (!read(rows_h_, n, pos_, err_)) return false;
-    } else if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, false, err_)) {
+    } else if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, Stage::Rows::window, err_)) {
         return false;
     }
     if (!prompt) {
@@ -239,6 +264,7 @@ bool Model::likeliest(int row, int32_t& token) {
 }
 
 bool Model::keep(int64_t position) {
+    err_.clear();
     if (position == pos_) return true;
     const int64_t rows = position - fed_pos_;
     if (fed_prompt_ || rows < 1 || rows >= fed_rows_) return err_ = "a position outside the last window", false;
@@ -250,6 +276,7 @@ bool Model::keep(int64_t position) {
 
 bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) {
     made = 0;
+    err_.clear();
     if (!settle()) return false;
     Stage& s = last();
     n = static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1));
@@ -275,6 +302,13 @@ void Model::running_state(core::RunningState& s) const {
     last().running_state(s.peer_regions);
     s.peer_stream = last().stream();
     s.peer_device = last().device();
+}
+
+model::WeightPlaces Model::weight_places() const {
+    model::WeightPlaces w;
+    for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
+    if (const TensorInfo* t = pack_.find("token_embd.weight")) w.trunk_host += tensor_payload_bytes(*t);
+    return w;
 }
 
 std::vector<model::ModelSession::CardKv> Model::card_kv() const {

@@ -30,10 +30,12 @@ struct Shape {
 void store(const Shape& s, const Cache& c, const float* k, const float* v, const float* k_norm, int64_t pos0, int rows, cudaStream_t st);
 /// Queries qg [rows][heads][512], a head's query and then its gate: q [rows][heads][256] normed and turned.
 void queries(const Shape& s, const float* qg, const float* q_norm, int64_t pos0, int rows, float* q, cudaStream_t st);
+/// Whether the current card has the FP16 tensor cores attend() uses: RTX 20 and later.
+bool has_cores();
 /// Bytes of attend's scratch for a cache of `cells`.
 size_t scratch_bytes(const Shape& s, int64_t cells);
-/// out [rows][heads][256] = softmax(q k / 16) v over cells 0 .. pos0 + r, times sigmoid(gate). `cores`: on the FP16 tensor
-/// cores of a card that has them, with other rounding than a few rows'.
+/// out [rows][heads][256] = softmax(q k / 16) v over cells 0 .. pos0 + r, times sigmoid(gate). `cores`: on FP16 tensor cores
+/// (has_cores()), which round otherwise. Either way a row has the same bits beside any others.
 void attend(const Shape& s, const Cache& c, const float* q, const float* qg, int64_t pos0, int rows, bool cores, void* scratch, float* out, cudaStream_t st);
 
 }  // namespace basalt::oldgpu::attention

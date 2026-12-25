@@ -270,4 +270,15 @@ std::vector<model::ModelSession::CardKv> Model::card_kv() const {
     return v;
 }
 
+model::WeightPlaces Model::weight_places() const {
+    model::WeightPlaces w;
+    for (const Stage* s : stages_) {
+        w.experts_vram += static_cast<uint64_t>(s->experts().bytes());
+        w.experts_ram += s->experts().held_bytes();
+        w.experts_file += s->experts().in_file_bytes();
+    }
+    if (const TensorRef* t = pack_.find("token_embd")) w.trunk_host = t->bytes;
+    return w;
+}
+
 }  // namespace basalt::models::mistral5::oldgpu

@@ -31,7 +31,7 @@ Stage::~Stage() {
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
-    for (void* p : owned_) backend::WeightMemory::instance().free(p);
+    cudaFree(arena_);
     for (void* p : owned_host_) cudaFreeHost(p);
     cudaStreamDestroy(stream_);
 }
@@ -40,11 +40,12 @@ Stage::~Stage() {
 
 template <class T>
 bool Stage::room(T*& p, size_t count, const char* what, std::string& err) {
-    if (counting_) return counted_ += count * sizeof(T) + backend::WeightMemory::kAlign, true;
-    void* v = nullptr;
-    if (!good(backend::WeightMemory::instance().alloc(&v, count * sizeof(T)), what, err)) return false;
-    owned_.push_back(v);
-    p = static_cast<T*>(v);
+    constexpr size_t kAlign = backend::WeightMemory::kAlign;
+    const size_t at = used_;
+    used_ += (count * sizeof(T) + kAlign - 1) / kAlign * kAlign;
+    if (counting_) return true;
+    if (used_ > arena_bytes_) return err = std::string(what) + ": past the memory planned for the stage", false;
+    p = reinterpret_cast<T*>(arena_ + at);
     return true;
 }
 
@@ -126,6 +127,7 @@ bool Stage::load(std::string& err) {
         const int at = i - s_.first, all = s_.last - s_.first;
         if (at * s_.hosted / all != (at + 1) * s_.hosted / all) l.hosted = at * s_.hosted / all;
         if (!mlp_weights(p, l, l.hosted < 0, err)) return false;
+        share_with_cpu(l.mlp);
         if (l.hosted >= 0) {
             host_place_ = std::max(host_place_, basalt::oldgpu::HostMlps::bytes(l.mlp));
             if (!counting_ && !host_.add(l.mlp, err)) return false;
@@ -171,7 +173,7 @@ bool Stage::buffers(std::string& err) {
     attend_scratch_ = scratch;
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk;
-    counted_ += counting_ ? dense_room_.bytes() : 0;
+    beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
     if (last()) {
         const size_t vocab = static_cast<size_t>(g.n_vocab);
@@ -183,7 +185,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     }
     if (host_place_ > 0) {
-        counted_ += counting_ ? 2 * host_place_ : 0;
+        beside_ += 2 * (host_place_ + backend::WeightMemory::kPage);
         if (!host_room(mlp_h_, W * E, err)) return false;
     }
     if (counting_) return true;
@@ -201,11 +203,16 @@ bool Stage::buffers(std::string& err) {
     return good(cudaMemcpy(turns_, turns.data(), turns.size() * 4, cudaMemcpyHostToDevice), what, err);
 }
 
+/// The arena's bytes: the driver's whole pages, and room for the kernels' last loads, which may run past a piece.
+size_t Stage::arena_need() const {
+    constexpr size_t kPage = backend::WeightMemory::kPage;
+    return (used_ + backend::WeightMemory::kReadPast + kPage - 1) / kPage * kPage;
+}
+
 uint64_t Stage::need(const Setup& s, std::string& err) {
     Stage t;
     t.counting_ = true;
-    if (!t.open(s, err)) return 0;
-    return t.counted_ + backend::WeightMemory::kBlock;
+    return t.open(s, err) ? t.arena_need() + t.beside_ : 0;
 }
 
 bool Stage::open(const Setup& s, std::string& err) {
@@ -216,8 +223,14 @@ bool Stage::open(const Setup& s, std::string& err) {
     gdn_ = {g.gdn_k_heads, g.gdn_v_heads, g.eps};
     attn_.heads = g.n_head, attn_.kv_heads = g.n_kv, attn_.eps = g.eps, attn_.rot = g.rope.rot;
     if (counting_) return load(err) && buffers(err);
+    Stage plan;
+    plan.counting_ = true;
+    if (!plan.open(s, err)) return false;
+    arena_bytes_ = plan.arena_need();
     const core::OnDevice on(s.device);
-    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !load(err) || !buffers(err)) return false;
+    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
+        !good(cudaMalloc(reinterpret_cast<void**>(&arena_), arena_bytes_), "the layers' memory", err) || !load(err) || !buffers(err))
+        return false;
     const auto ready = [&](Layer& l) {
         for (Matrix* m : {&l.qkv, &l.z, &l.ab, &l.out, &l.q, &l.k, &l.v, &l.o})
             if (m->w != nullptr) dense_.load(*m);
@@ -286,12 +299,12 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
     if (out == nullptr) return true;
     if (!dense_.run(stream_, l.q, normed_, qg, rows, cores, err, true)) return false;
     attention_ops::queries(attn_, qg, l.q_norm, pos0, rows, q, stream_);
-    attention_ops::attend(attn_, cache, q, qg, pos0, rows, cores, attend_scratch_, o, stream_);
+    attention_ops::attend(attn_, cache, q, qg, pos0, rows, cores && s_.attention_cores, attend_scratch_, o, stream_);
     return dense_.run(stream_, l.o, o, out, rows, cores, err);
 }
 
 bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& err) {
-    if (l.hosted >= 0 && rows <= s_.window) {
+    if (l.hosted >= 0 && !cores && rows <= s_.window) {
         const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4;
         return good(cudaMemcpyAsync(mlp_h_, normed_, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
                host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err) &&
@@ -306,11 +319,12 @@ bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& e
     return dense_.run(stream_, m.down, up, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
     const dense::Geometry& g = s_.pack->geo;
-    if (rows < 1 || rows > s_.chunk || (!prompt && rows > s_.window) || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    const bool cores = prompt && rows > attention_ops::kFewRows, window = !prompt && windows();
+    if (rows < 1 || rows > s_.chunk || (how == Rows::window && rows > s_.window) || pos0 + rows > s_.context)
+        return err = "rows outside the stage's chunk or context", false;
+    const bool cores = how == Rows::long_prompt, window = how == Rows::window && windows();
     const size_t E = static_cast<size_t>(g.n_embd);
     bool any = false;
     for (const Layer& l : layers_) {
@@ -347,7 +361,7 @@ bool Stage::keep(int rows, std::string& err) try {
         gdn::scan(gdn_, l.gdn, h_log_ + log * C, ab_log_ + log * 2 * HV, state(l, now_ ^ 1), state(l, now_), rows, nullptr, stream_);
     }
     if (carried_ == nullptr) return true;
-    forward_rows_ = rows;
+    forward_rows_ = rows, followed_ = std::min(followed_, forward_pos_ + rows - 1);
     return good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
 } catch (const std::exception& e) {
     err = e.what();
@@ -388,7 +402,8 @@ bool Stage::draft_rows(float* hidden, const float* next, int64_t cell0, int rows
     add_norm(hidden, nullptr, hidden_norm_, rows, E, g.eps, joined + E, stream_, 2 * E);
     if (!dense_.run(stream_, fc_, joined, draft_x_, rows, cores, err)) return false;
     add_norm(draft_x_, nullptr, draft_.attn_norm, rows, E, g.eps, normed_, stream_);
-    if (!attention(draft_, answer ? draft_update_ : nullptr, rows, cell0, cores, err) || !answer) return err.empty();
+    if (!attention(draft_, answer ? draft_update_ : nullptr, rows, cell0, cores, err)) return false;
+    if (!answer) return true;
     const size_t tail = static_cast<size_t>(rows - 1) * static_cast<size_t>(E);   // only the last row answers
     add_norm(draft_x_ + tail, draft_update_ + tail, draft_.ffn_norm, 1, E, g.eps, normed_, stream_);
     if (!mlp(draft_, draft_update_, 1, cores, err)) return false;
@@ -396,7 +411,7 @@ bool Stage::draft_rows(float* hidden, const float* next, int64_t cell0, int rows
     return true;
 }
 
-bool Stage::follow(const float* next, int rows, bool prompt, std::string& err) try {
+bool Stage::follow(const float* next, int rows, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
     const size_t E = static_cast<size_t>(s_.pack->geo.n_embd);
     const bool held = followed_ >= forward_pos_ && followed_ + rows <= forward_pos_ + forward_rows_;
@@ -405,7 +420,7 @@ bool Stage::follow(const float* next, int rows, bool prompt, std::string& err) t
     for (int r = 0; r < rows; r += kPiece) {
         const int n = std::min(kPiece, rows - r);
         const size_t at = static_cast<size_t>(r) * E;
-        if (!draft_rows(hidden + at, next + at, followed_ + r, n, !prompt, prompt && rows > attention_ops::kFewRows, err)) return false;
+        if (!draft_rows(hidden + at, next + at, followed_ + r, n, how == Rows::window, how == Rows::long_prompt, err)) return false;
     }
     followed_ += rows;
     return true;

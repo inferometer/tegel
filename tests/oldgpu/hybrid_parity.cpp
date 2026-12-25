@@ -228,10 +228,13 @@ void attend(int rows, int64_t pos0) {
     expect_same_on_cards(few, name);
     for (int r = 0, w = 1; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), false);
     expect(out.host() == few, name + ": the same bits in calls of 1 to 5 rows");
-    if (rows <= attention::kFewRows) return;
+    if (!attention::has_cores()) return;
     run(0, rows, true);
-    expect_near(out.host(), want, 2e-3, name + ", a prompt's");
-    expect_same_on_cards(out.host(), name + ", a prompt's");
+    const Floats prompt = out.host();
+    expect_near(prompt, want, 2e-3, name + ", a prompt's");
+    expect_same_on_cards(prompt, name + ", a prompt's");
+    for (int r = 0, w = 37; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), true);
+    expect(out.host() == prompt, name + ", a prompt's: the same bits in calls of 37 and of 1 to 5 rows");
 }
 
 void joins() {
@@ -264,9 +267,63 @@ void joins() {
     expect_near(chance.host(), logs, 1e-5, "likeliest, the chance");
 }
 
+/// Microseconds a call of each kernel at Qwen3.8-27B's sizes, for a window's rows and a chunk's.
+void bench() {
+    const auto n = [](int64_t v) { return static_cast<size_t>(v); };
+    cudaEvent_t a, b;
+    cudaEventCreate(&a), cudaEventCreate(&b);
+    const auto time = [&](auto&& call) {
+        constexpr int kTimes = 20;
+        call();
+        cudaEventRecord(a);
+        for (int i = 0; i < kTimes; ++i) call();
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        return ms * 1000 / kTimes;
+    };
+    constexpr int kRows[] = {1, 4, 512}, kMost = 512, E = 5120, kDepth = 8192;
+    const auto line = [&](const char* name, auto&& call) {
+        std::printf("  %-34s", name);
+        for (const int rows : kRows) std::printf("  %4d rows %8.1f us", rows, time([&] { call(rows); }));
+        std::printf("\n");
+        std::fflush(stdout);
+    };
+    {
+        const gdn::Shape s{16, 48, 1e-6f};
+        const int C = s.channels(), V = s.width(), HV = s.v_heads;
+        Dev<float> raw(normal(n(kMost) * n(C))), h(raw.n), z(normal(n(kMost) * n(V))), o(z.n), ab(normal(n(kMost) * n(2 * HV))), history(s.history_floats()), state(s.state_floats());
+        Dev<float> taps(normal(n(C) * 4, 0.2f, 0.5f)), dt(normal(n(HV), -3.0f)), ssm_a(normal(n(HV), -4.0f)), norm(normal(gdn::kDim, 1.0f, 0.1f));
+        const gdn::Weights w{taps.p, dt.p, ssm_a.p, norm.p};
+        line("gated delta net, the inputs", [&](int rows) { gdn::inputs(s, w, raw.p, history.p, rows, h.p, nullptr); });
+        line("gated delta net, the scan", [&](int rows) { gdn::scan(s, w, h.p, ab.p, state.p, state.p, rows, o.p, nullptr); });
+        line("gated delta net, the close", [&](int rows) { gdn::close(s, w, z.p, rows, o.p, nullptr); });
+    }
+    {
+        Dev<float> turn(n(kDepth + kMost) * 64), norm(normal(attention::kDim, 1.0f, 0.1f));
+        attention::Shape s;
+        s.heads = 24, s.kv_heads = 4, s.eps = 1e-6f, s.turn = turn.p, s.rot = 64;
+        const int64_t cells = kDepth + kMost;
+        const size_t width = n(s.heads) * attention::kDim;
+        Dev<uint16_t> k(attention::Cache::values(s.kv_heads, cells)), v(k.n);
+        const attention::Cache c{k.p, v.p, cells};
+        Dev<uint8_t> scratch(attention::scratch_bytes(s, cells));
+        Dev<float> qg(normal(n(kMost) * width * 2)), q(n(kMost) * width), out(q.n), kv(normal(n(kMost) * n(s.kv_heads) * attention::kDim));
+        line("attention, the cells", [&](int rows) { attention::store(s, c, kv.p, kv.p, norm.p, kDepth, rows, nullptr); });
+        line("attention, the queries", [&](int rows) { attention::queries(s, qg.p, norm.p, kDepth, rows, q.p, nullptr); });
+        line("attention after 8192 cells", [&](int rows) { attention::attend(s, c, q.p, qg.p, kDepth, rows, rows > attention::kFewRows, scratch.p, out.p, nullptr); });
+    }
+    Dev<float> x(normal(n(kMost) * E)), u(x.n), w(normal(E)), gate(normal(n(kMost) * 17408)), up(gate.n);
+    line("add and norm", [&](int rows) { basalt::oldgpu::add_norm(x.p, u.p, w.p, rows, E, 1e-6f, up.p, nullptr); });
+    line("SwiGLU", [&](int rows) { basalt::oldgpu::swiglu(gate.p, up.p, static_cast<int64_t>(rows) * 17408, nullptr); });
+    cudaEventDestroy(a), cudaEventDestroy(b);
+}
+
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    const bool timed = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
     for (int c = 0; c < cards; ++c) {
@@ -275,6 +332,10 @@ int main() try {
         cudaGetDeviceProperties(&p, c);
         std::printf("%s\n", p.name);
         rng.seed(11);
+        if (timed) {
+            bench();
+            continue;
+        }
         joins();
         recurrent();
         attend(7, 0);

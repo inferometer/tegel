@@ -39,6 +39,7 @@ public:
     ModelSession::ExpertCounts expert_counts() const override { return {}; }
     std::vector<ModelSession::CardExperts> card_experts() const override { return {}; }
     std::vector<ModelSession::CardKv> card_kv() const override { return {}; }
+    basalt::model::WeightPlaces weight_places() const override { return {.experts_vram = 5, .experts_ram = 7, .experts_file = 0, .trunk_host = 3}; }
     const std::string& error() const override { return error_; }
     int window_rows() const override { return 4; }
     bool keep(int64_t position) override {
@@ -102,6 +103,8 @@ int main() {
     const auto s = make_conversation_session(c, "none");
     const std::vector<int32_t> tokens = {10, 11, 12, 13, 14, 15, 16, 17};
     check(s->prefill_row_logits(), "the session says it hands out logits");
+    check(s->info_words().ends_with(" experts_vram_bytes=5 experts_ram_bytes=7 experts_file_bytes=0 trunk_host_bytes=3"),
+          "the session says where the weights are");
     for (int from = 0; from <= 8; ++from) {
         std::vector<int> rows;
         bool right = true;

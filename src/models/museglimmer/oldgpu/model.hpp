@@ -43,6 +43,7 @@ private:
     model::ModelSession::ExpertCounts expert_counts() const override { return {}; }
     std::vector<model::ModelSession::CardExperts> card_experts() const override { return {}; }
     std::vector<model::ModelSession::CardKv> card_kv() const override;
+    model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
     /// Where the first card ends, and how many of its layers keep their MLP in host memory.

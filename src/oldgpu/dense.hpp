@@ -26,6 +26,7 @@ struct Matrix {
     int top = 0;         ///< the largest exponent, for the FP16 products of BF16 and MXFP8
     bool int8 = false;   ///< the int8 products take it (Dense::load)
     size_t tail = 0;     ///< zeros behind the last row
+    bool on_cpu = false; ///< the CPU may compute its few rows: Q8_0 and FP8 rows then keep the CPU's order of sums on the card too
 };
 /// The bytes of [n_out][n_in] in `type`; 0 for a type or a width without products here.
 uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in);

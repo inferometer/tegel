@@ -3,6 +3,7 @@
 // are those of the batched ops.  Plain sm_60+ CUDA; every launch is a pure enqueue on the caller's stream.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
+#include "basalt/backend/device.hpp"
 #include "backend/common/expert_math.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
@@ -38,6 +39,7 @@ constexpr int kProductThreads = 128;
 constexpr int kProductRows = kProductThreads / row::kRowThreads;   ///< rows of a block
 constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
 constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
+constexpr int kFewRowsNarrowLoads = 128;                            ///< the same where a narrow load costs as much as a wide one
 constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
 constexpr int kConvTaps = 4;
 
@@ -77,9 +79,9 @@ __device__ __forceinline__ void product_dot(const RowProduct& p, const float* co
     }
 }
 
-bool by_lanes(const RowProduct& p) {
+bool by_lanes(const RowProduct& p, int few_rows) {
     using enum QuantFormat;
-    return (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.rows <= kFewRows && p.cols >= kLongRow &&
+    return (p.post == RowPost::Plain || p.post == RowPost::ScaledSilu) && p.rows <= few_rows && p.cols >= kLongRow &&
            (p.fmt == F32 || p.fmt == F16 || p.fmt == BF16 || p.fmt == Q8_0);
 }
 
@@ -100,11 +102,14 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 template <int V, bool Ahead>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
-    if (p.post == RowPost::SwiGlu) {
+    if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
         const int i = block * kProductThreads + tid;
         if (i >= p.rows) return;
 #pragma unroll
-        for (int k = 0; k < V; ++k) p.out[k * p.out_stride + i] = math::silu(p.x[k * p.x_stride + i]) * p.aux[k * p.aux_stride + i];
+        for (int k = 0; k < V; ++k) {
+            const float v = p.x[k * p.x_stride + i];
+            p.out[k * p.out_stride + i] = p.post == RowPost::Copy ? v : math::silu(v) * p.aux[k * p.aux_stride + i];
+        }
         return;
     }
     const float* x[V];
@@ -438,11 +443,12 @@ Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
 
 }  // namespace
 
-Result row_products_op(backend::Device&, const RowProductsArgs& args) {
+Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
     bool lanes[kRowProducts];
+    const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
         if (p.rows <= 0 || p.x == nullptr || p.out == nullptr) return err("row_products: invalid product");
@@ -454,7 +460,8 @@ Result row_products_op(backend::Device&, const RowProductsArgs& args) {
         if (p.post == RowPost::GdnConv && p.state == nullptr) return err("row_products: missing convolution history");
         if ((p.post == RowPost::HcMix && p.rows % 4 != 0) || (p.post == RowPost::ExpertPair && p.rows % 2 != 0))
             return err("row_products: rows do not divide");
-        if (p.post == RowPost::SwiGlu) {
+        lanes[i] = false;
+        if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
             if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
@@ -464,11 +471,11 @@ Result row_products_op(backend::Device&, const RowProductsArgs& args) {
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");
-            const int n = by_lanes(p) ? kLaneRows : kProductRows;
+            lanes[i] = by_lanes(p, few_rows);
+            const int n = lanes[i] ? kLaneRows : kProductRows;
             widest = std::max(widest, p.cols);
             blocks += (p.rows + n - 1) / n;
         }
-        lanes[i] = by_lanes(p);
         end[i] = blocks;
     }
     constexpr int kFew = 20;   // what one token's layer needs at most

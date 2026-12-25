@@ -24,7 +24,7 @@ public:
         c_.reading(r.n_tokens);
         for (int at = 0; at < r.n_tokens;) {
             if (r.stop && r.stop()) break;
-            const int n = std::min(c_.feed_rows(), r.n_tokens - at);
+            const int n = c_.next_rows(r.n_tokens - at);
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
             if (r.row_logits && at + n > r.logits_from && !c_.settle()) return {Status::Error, c_.error()};
             for (int row = std::max(0, r.logits_from - at); r.row_logits && row < n; ++row) {
@@ -132,7 +132,12 @@ public:
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
     std::vector<CardExperts> experts_by_card() const override { return c_.card_experts(); }
     std::vector<CardKv> kv_by_card() const override { return c_.card_kv(); }
-    std::string info_words() const override { return "kv=" + kv_; }
+    std::string info_words() const override {
+        const WeightPlaces w = c_.weight_places();
+        return "kv=" + kv_ + " chunk=" + std::to_string(c_.feed_rows()) + " experts_vram_bytes=" + std::to_string(w.experts_vram) +
+               " experts_ram_bytes=" + std::to_string(w.experts_ram) + " experts_file_bytes=" + std::to_string(w.experts_file) +
+               " trunk_host_bytes=" + std::to_string(w.trunk_host);
+    }
 
 private:
     static kernels::SamplerParams greedy() {

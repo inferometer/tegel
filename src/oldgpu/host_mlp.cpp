@@ -3,6 +3,7 @@
 
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "oldgpu/row_product.hpp"
 
 #include <cstring>
 
@@ -42,11 +43,24 @@ HostMlps::~HostMlps() {
     for (const Held& h : mlps_) cudaFreeHost(h.host);
 }
 
+void share_with_cpu(Mlp& m) {
+    for (Matrix* x : {&m.gate, &m.up, &m.down}) x->on_cpu = row_product_takes(static_cast<backend::QuantFormat>(x->type), x->n_in);
+}
+
 size_t HostMlps::bytes(const Mlp& m) {
     return lay_out(m, [](const Matrix&, size_t, size_t) {});
 }
 
+uint64_t HostMlps::held() const {
+    uint64_t n = 0;
+    for (const Held& h : mlps_) n += h.bytes;
+    return n;
+}
+
 bool HostMlps::add(const Mlp& m, std::string& err) {
+    for (const Matrix* x : {&m.gate, &m.up, &m.down})
+        if (!x->on_cpu)
+            return err = "an MLP with a matrix of type " + std::to_string(x->type) + " cannot stay in host memory: the card has no rows with the CPU's bits", false;
     Held h;
     h.m = m, h.bytes = bytes(m);
     if (!good(cudaHostAlloc(reinterpret_cast<void**>(&h.host), h.bytes, cudaHostAllocDefault), err)) return false;

@@ -76,7 +76,10 @@ public:
     int64_t total() const { return s_.n_layers == 0 ? 0 : static_cast<int64_t>(s_.n_layers) * s_.geo->n_expert; }
     int64_t bytes() const { return slots_ * static_cast<int64_t>(blob_bytes_); }
     const std::vector<std::unique_ptr<ExpertSide>>& sides() const { return sides_; }
-    uint64_t held_bytes() const { return static_cast<uint64_t>(places_) * blob_bytes_; }
+    /// Of the experts in RAM, without the places kept free for uploads.
+    uint64_t held_bytes() const { return (static_cast<uint64_t>(places_) - spare_.size()) * blob_bytes_; }
+    /// Of the experts read from the mapped file.
+    uint64_t in_file_bytes() const { return static_cast<uint64_t>(in_file_) * blob_bytes_; }
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
 

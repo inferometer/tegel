@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <stdexcept>
 #include <string>
 
@@ -12,6 +13,7 @@ namespace {
 
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr int kPartKeys = 256;   ///< cells of a part
+constexpr int kStep = 128;       ///< of them, scored before their values are read
 constexpr int kAtOnce = 8;       ///< rows whose parts the scratch holds
 
 /// A head's softmax over a part's cells: the largest score, the sum of exp(score - largest) and the values' sum.
@@ -90,75 +92,147 @@ __device__ __forceinline__ void warp_scatter_sum(float* v, int lane) {
     }
 }
 
-/// A block kPartKeys cells of a key/value head against the heads it serves in J rows, which share the reads. Nothing in a
-/// row's arithmetic depends on J or on the rows beside it: cells past a row's own weigh exactly zero.
-template <int J>
+/// S slots' scores of the cells `at` to at + 3, whose keys' values 8 lane to 8 lane + 7 are k: slots From on, a few at a time.
+template <int S, int From = 0>
+__device__ __forceinline__ void scores(const float4 (&q)[S][2][32], const float (&k)[4][8], int at, int lane, float (&p)[S][kStep]) {
+    if constexpr (From < S) {
+        constexpr int kFew = S - From > 4 ? 8 : 4, kSlots = S - From < kFew ? S - From : kFew, kValues = 4 * kFew;
+        float v[kValues] = {};
+#pragma unroll
+        for (int h = 0; h < kSlots; ++h) {
+            const float4 x = q[From + h][0][lane], y = q[From + h][1][lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float sum = fmaf(x.w, k[c][3], fmaf(x.z, k[c][2], fmaf(x.y, k[c][1], x.x * k[c][0])));
+                v[4 * h + c] = fmaf(y.w, k[c][7], fmaf(y.z, k[c][6], fmaf(y.y, k[c][5], fmaf(y.x, k[c][4], sum))));
+            }
+        }
+        warp_scatter_sum<kValues>(v, lane);
+        const int i = lane * kValues / 32;
+        if (lane % (32 / kValues) == 0 && i / 4 < kSlots) p[From + i / 4][at + i % 4] = v[0] * (1.0f / 16.0f);
+        scores<S, From + kFew>(q, k, at, lane, p);
+    }
+}
+
+/// A lane's eight values of four cells, fetched and then widened: the next cells' reads are under way while these are used.
+struct Cells {
+    uint4 raw[4];
+    __device__ __forceinline__ void fetch(const uint4* from, int lane, int first, int end) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) raw[i] = from[static_cast<size_t>(min(first + i, end - 1)) * (kDim / 8) + lane];
+    }
+    __device__ __forceinline__ void widen(float (&v)[4][8]) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w[4] = {raw[i].x, raw[i].y, raw[i].z, raw[i].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&w[j]));
+                v[i][2 * j] = x.x, v[i][2 * j + 1] = x.y;
+            }
+        }
+    }
+};
+
+/// A block kPartKeys cells of a key/value head against J rows of the at most K heads it serves, which share the reads. A row has
+/// two warps of its own, whatever J is, and cells past its own weigh exactly zero, so its bits do not depend on the others.
+template <int J, int K>
 __global__ void attend_kernel(Shape s, Cache c, const float* __restrict__ q, int64_t pos0, int rows, int parts, Part* __restrict__ out) {
-    constexpr int Q = J * kMaxPer;
-    __shared__ float4 sq[Q][kDim / 4];
-    __shared__ __align__(16) float p[kPartKeys][Q];
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31, g = blockIdx.y, r0 = blockIdx.z * J, per = s.heads / s.kv_heads;
+    constexpr int S = J * K, kWarps = 2 * J;
+    __shared__ float4 sq[S][2][32];   // the queries, and at the end the second warps' sums
+    __shared__ __align__(16) float p[S][kStep];
+    __shared__ float fade[S];
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31, row = warp >> 1, half = warp & 1;
+    const int g = blockIdx.y, r0 = blockIdx.z * J, per = s.heads / s.kv_heads, live = min(J, rows - r0);
     const int64_t k0 = static_cast<int64_t>(blockIdx.x) * kPartKeys;
-    const int live = min(J, rows - r0), n = static_cast<int>(min(pos0 + r0 + live - k0, static_cast<int64_t>(kPartKeys)));
+    const int n = static_cast<int>(min(pos0 + r0 + live - k0, static_cast<int64_t>(kPartKeys)));
     if (n <= 0) return;
-    for (int i = t; i < Q * kDim / 4; i += kThreads) {
-        const int slot = i / (kDim / 4), r = slot / kMaxPer, h = slot % kMaxPer;
-        sq[slot][i % (kDim / 4)] = r < live && h < per ? reinterpret_cast<const float4*>(q + (static_cast<size_t>(r0 + r) * s.heads + g * per + h) * kDim)[i % (kDim / 4)]
-                                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int i = 0; i < K; ++i) {
+        const int j = i * 32 * kWarps + t, slot = j / (kDim / 4), at = j % (kDim / 4), r = slot / K, h = slot % K;
+        sq[slot][at & 1][at >> 1] = r < live && h < per ? reinterpret_cast<const float4*>(q + (static_cast<size_t>(r0 + r) * s.heads + g * per + h) * kDim)[at]
+                                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
-    const uint16_t *ck = c.k + (g * c.cells + k0) * kDim, *cv = c.v + (g * c.cells + k0) * kDim;
-    // scores: a warp a cell, lane l its values 8l .. 8l + 7
-    for (int i = warp; i < n; i += kWarps) {
-        const uint4 raw = reinterpret_cast<const uint4*>(ck + static_cast<size_t>(i) * kDim)[lane];
-        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-        const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]), d = __half22float2(h2[2]), e = __half22float2(h2[3]);
-        float v[Q];
+    const uint4* keys = reinterpret_cast<const uint4*>(c.k + (g * c.cells + k0) * kDim);
+    const uint4* values = reinterpret_cast<const uint4*>(c.v + (g * c.cells + k0) * kDim);
+    float o[K][8] = {}, top[K / 2], sum[K / 2] = {};
 #pragma unroll
-        for (int h = 0; h < Q; ++h) {
-            const float4 x = sq[h][2 * lane], y = sq[h][2 * lane + 1];
-            v[h] = fmaf(x.w, b.y, fmaf(x.z, b.x, fmaf(x.y, a.y, x.x * a.x)));
-            v[h] = fmaf(y.w, e.y, fmaf(y.z, e.x, fmaf(y.y, d.y, fmaf(y.x, d.x, v[h]))));
+    for (int i = 0; i < K / 2; ++i) top[i] = -FLT_MAX;
+    Cells next;
+    for (int from = 0; from < n; from += kStep) {
+        const int now = min(n - from, kStep), end = from + now;
+        next.fetch(keys, lane, from + 4 * warp, end);
+        for (int i = 4 * warp; i < now; i += 4 * kWarps) {
+            float k[4][8];
+            next.widen(k);
+            if (i + 4 * kWarps < now) next.fetch(keys, lane, from + i + 4 * kWarps, end);
+            scores<S>(sq, k, i, lane, p);
         }
-        warp_scatter_sum<Q>(v, lane);
-        if (lane % (32 / Q) == 0) p[i][lane / (32 / Q)] = v[0] * (1.0f / 16.0f);
+        __syncthreads();
+        next.fetch(values, lane, from + 4 * half, end);
+        // softmax: half of the row's heads a warp, four cells a lane
+        const int own = static_cast<int>(max(min(pos0 + r0 + row + 1 - k0 - from, static_cast<int64_t>(now)), static_cast<int64_t>(0)));
+#pragma unroll
+        for (int i = 0; i < K / 2; ++i) {
+            float (&at)[kStep] = p[row * K + 2 * i + half];
+            float high = top[i], more = 0.0f;
+#pragma unroll
+            for (int j = lane; j < kStep; j += 32)
+                if (j < own) high = fmaxf(high, at[j]);
+            high = warp_max(high);
+#pragma unroll
+            for (int j = lane; j < kStep; j += 32) {
+                const float e = j < own ? __expf(at[j] - high) : 0.0f;
+                at[j] = e, more += e;
+            }
+            const float f = __expf(top[i] - high);
+            sum[i] = fmaf(sum[i], f, warp_sum(more)), top[i] = high;
+            if (lane == 0) fade[row * K + 2 * i + half] = f;
+        }
+        __syncthreads();
+        // values: every other four cells a warp, eight values a lane
+#pragma unroll
+        for (int h = 0; h < K; ++h) {
+            const float f = fade[row * K + h];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[h][j] *= f;
+        }
+        for (int i = 4 * half; i < now; i += 8) {
+            float v[4][8];
+            next.widen(v);
+            if (i + 8 < now) next.fetch(values, lane, from + i + 8, end);
+#pragma unroll
+            for (int h = 0; h < K; ++h) {
+                const float4 w = *reinterpret_cast<const float4*>(&p[row * K + h][i]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[h][j] = fmaf(w.w, v[3][j], fmaf(w.z, v[2][j], fmaf(w.y, v[1][j], fmaf(w.x, v[0][j], o[h][j]))));
+            }
+        }
+        __syncthreads();
+    }
+    if (half == 1) {
+#pragma unroll
+        for (int h = 0; h < K; ++h) {
+            sq[row * K + h][0][lane] = make_float4(o[h][0], o[h][1], o[h][2], o[h][3]);
+            sq[row * K + h][1][lane] = make_float4(o[h][4], o[h][5], o[h][6], o[h][7]);
+        }
     }
     __syncthreads();
-    // softmax: a warp a slot, a lane eight cells
-    const auto part = [&](int r, int h) -> Part& { return out[(static_cast<size_t>(r0 + r) * s.heads + g * per + h) * parts + blockIdx.x]; };
+    if (row >= live) return;
+    const auto part = [&](int h) -> Part& { return out[(static_cast<size_t>(r0 + row) * s.heads + g * per + h) * parts + blockIdx.x]; };
 #pragma unroll
-    for (int slot = warp; slot < Q; slot += kWarps) {
-        const int r = slot / kMaxPer, h = slot % kMaxPer, own = static_cast<int>(min(pos0 + r0 + r + 1 - k0, static_cast<int64_t>(n)));
-        float top = -INFINITY, sum = 0.0f;
+    for (int i = 0; i < K / 2; ++i)
+        if (lane == 0 && 2 * i + half < per) part(2 * i + half).top = top[i], part(2 * i + half).sum = sum[i];
+    if (half == 1) return;
 #pragma unroll
-        for (int i = lane; i < kPartKeys; i += 32)
-            if (i < own) top = fmaxf(top, p[i][slot]);
-        top = warp_max(top);
-#pragma unroll
-        for (int i = lane; i < kPartKeys; i += 32) {
-            const float e = i < own ? __expf(p[i][slot] - top) : 0.0f;
-            if (i < n) p[i][slot] = e;
-            sum += e;
-        }
-        sum = warp_sum(sum);
-        if (lane == 0 && r < live && h < per) part(r, h).top = top, part(r, h).sum = sum;
+    for (int h = 0; h < K; ++h) {
+        if (h >= per) break;
+        const float4 x = sq[row * K + h][0][lane], y = sq[row * K + h][1][lane];
+        float* to = part(h).o + 8 * lane;
+        to[0] = o[h][0] + x.x, to[1] = o[h][1] + x.y, to[2] = o[h][2] + x.z, to[3] = o[h][3] + x.w;
+        to[4] = o[h][4] + y.x, to[5] = o[h][5] + y.y, to[6] = o[h][6] + y.z, to[7] = o[h][7] + y.w;
     }
-    __syncthreads();
-    // values: thread t value t of every slot
-    float o[Q];
-#pragma unroll
-    for (int h = 0; h < Q; ++h) o[h] = 0.0f;
-    for (int i = 0; i < n; ++i) {
-        const float v = __half2float(__ushort_as_half(cv[static_cast<size_t>(i) * kDim + t]));
-#pragma unroll
-        for (int h = 0; h < Q; h += 4) {
-            const float4 w = *reinterpret_cast<const float4*>(&p[i][h]);
-            o[h] = fmaf(w.x, v, o[h]), o[h + 1] = fmaf(w.y, v, o[h + 1]), o[h + 2] = fmaf(w.z, v, o[h + 2]), o[h + 3] = fmaf(w.w, v, o[h + 3]);
-        }
-    }
-#pragma unroll
-    for (int h = 0; h < Q; ++h)
-        if (h / kMaxPer < live && h % kMaxPer < per) part(h / kMaxPer, h % kMaxPer).o[t] = o[h];
 }
 
 /// A block a head of a row: its parts in order, then the gate.
@@ -167,7 +241,7 @@ __global__ void merge_kernel(const Part* __restrict__ in, const float* __restric
     const size_t i = static_cast<size_t>(blockIdx.y) * heads + blockIdx.x;
     const Part* p = in + i * parts;
     const int used = static_cast<int>((pos0 + blockIdx.y) / kPartKeys) + 1;
-    float top = -INFINITY, sum = 0.0f, o = 0.0f;
+    float top = -FLT_MAX, sum = 0.0f, o = 0.0f;
     for (int c = 0; c < used; ++c) top = fmaxf(top, p[c].top);
     for (int c = 0; c < used; ++c) {
         const float f = __expf(p[c].top - top);
@@ -197,7 +271,7 @@ size_t scratch_bytes(const Shape& s, int64_t cells) { return static_cast<size_t>
 
 void attend(const Shape& s, const Cache& c, const float* q, const float* qg, int64_t pos0, int rows, bool cores, void* scratch, float* out, cudaStream_t st) {
     if (s.heads % s.kv_heads != 0 || s.heads / s.kv_heads > kMaxPer) throw std::runtime_error("attention: too many query heads a key/value head");
-    if (cores && rows > kFewRows && has_cores()) {
+    if (cores) {
         attend_cores(s, c, q, qg, pos0, rows, out, st);
         return check("attend");
     }
@@ -206,10 +280,12 @@ void attend(const Shape& s, const Cache& c, const float* q, const float* qg, int
     for (int r = 0; r < rows; r += kAtOnce, pos0 += kAtOnce, q += kAtOnce * width, qg += 2 * kAtOnce * width, out += kAtOnce * width) {
         const int now = std::min(kAtOnce, rows - r), n = parts_of(pos0 + now);
         const auto run = [&](auto kernel, int j) {
-            kernel<<<dim3(static_cast<unsigned>(n), static_cast<unsigned>(s.kv_heads), static_cast<unsigned>((now + j - 1) / j)), kThreads, 0, st>>>(s, c, q, pos0, now, n, parts);
+            kernel<<<dim3(static_cast<unsigned>(n), static_cast<unsigned>(s.kv_heads), static_cast<unsigned>((now + j - 1) / j)), static_cast<unsigned>(64 * j), 0, st>>>(s, c, q, pos0, now, n, parts);
         };
-        if (now == 1) run(attend_kernel<1>, 1);
-        else run(attend_kernel<2>, 2);
+        const int per = s.heads / s.kv_heads;
+        if (per <= 4) now == 1 ? run(attend_kernel<1, 4>, 1) : now == 2 ? run(attend_kernel<2, 4>, 2) : run(attend_kernel<4, 4>, 4);
+        else if (per <= 6) now == 1 ? run(attend_kernel<1, 6>, 1) : now == 2 ? run(attend_kernel<2, 6>, 2) : run(attend_kernel<4, 6>, 4);
+        else now == 1 ? run(attend_kernel<1, 8>, 1) : run(attend_kernel<2, 8>, 2);
         merge_kernel<<<dim3(static_cast<unsigned>(s.heads), static_cast<unsigned>(now)), kThreads, 0, st>>>(parts, qg, s.heads, n, pos0, out);
     }
     check("attend");

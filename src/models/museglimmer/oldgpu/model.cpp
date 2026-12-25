@@ -253,4 +253,11 @@ std::vector<model::ModelSession::CardKv> Model::card_kv() const {
     return v;
 }
 
+model::WeightPlaces Model::weight_places() const {
+    model::WeightPlaces w;
+    for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
+    if (const TensorRef* t = pack_.find("token_embd.weight")) w.trunk_host += t->bytes;
+    return w;
+}
+
 }  // namespace basalt::models::museglimmer::oldgpu

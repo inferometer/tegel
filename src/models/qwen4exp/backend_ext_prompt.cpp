@@ -37,11 +37,18 @@ std::array<std::unique_ptr<Products>, 16>& all_products() {
     return all;
 }
 
-Products* products_here() {
+/// The current device's place in the tables here, or -1.
+int device_here() {
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) return nullptr;
-    return all_products()[static_cast<size_t>(device)].get();
+    return cudaGetDevice(&device) == cudaSuccess && device < 16 ? device : -1;
 }
+
+Products* products_here() {
+    const int device = device_here();
+    return device < 0 ? nullptr : all_products()[static_cast<size_t>(device)].get();
+}
+
+std::array<bool, 16> in_prompt_arithmetic{};
 
 Result failed(cudaError_t e, const char* what) {
     return backend::error(std::string("qwen4exp extension: ") + what + ": " + cudaGetErrorString(e));
@@ -86,9 +93,18 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     return {};
 }
 
+void prompt_arithmetic(bool on) {
+    if (const int device = device_here(); device >= 0) in_prompt_arithmetic[static_cast<size_t>(device)] = on;
+}
+
+bool prompt_arithmetic() {
+    const int device = device_here();
+    return device >= 0 && in_prompt_arithmetic[static_cast<size_t>(device)];
+}
+
 bool prompt_covers(const detail::MatView& w, int64_t rows) {
-    const Products* p = products_here();
-    return p != nullptr && rows > kFewRows && rows <= p->size.rows && mmq::q8_bytes(rows, w.cols) <= p->activation_bytes &&
+    const Products* p = prompt_arithmetic() ? products_here() : nullptr;
+    return p != nullptr && rows <= p->size.rows && mmq::q8_bytes(rows, w.cols) <= p->activation_bytes &&
            packed(w.fmt, w.cols) &&
            w.row_bytes == math::row_bytes(w.fmt, w.cols) && mmq::fits(static_cast<int>(w.fmt), w.rows);
 }

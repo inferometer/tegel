@@ -14,6 +14,14 @@
 
 namespace basalt::model {
 
+/// Where a loaded model's weights are, in bytes of its file.
+struct WeightPlaces {
+    uint64_t experts_vram = 0;
+    uint64_t experts_ram = 0;    ///< held in RAM, copies of experts that are on a card included
+    uint64_t experts_file = 0;   ///< read from the mapped file
+    uint64_t trunk_host = 0;     ///< of the other weights, what no card holds; a lookup table is not among them
+};
+
 /// Every call makes the devices it uses current itself. A call that returns false leaves its reason in error().
 class Conversation {
 public:
@@ -25,6 +33,8 @@ public:
     virtual bool reset() = 0;
     /// The most tokens one feed() takes.
     virtual int feed_rows() const = 0;
+    /// How many of the `left` prompt tokens still to read the next feed() takes.
+    virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
     /// that the output does not depend on feed_rows().
     virtual void reading(int64_t tokens) { (void) tokens; }
@@ -59,6 +69,7 @@ public:
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
+    virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;
 };
 

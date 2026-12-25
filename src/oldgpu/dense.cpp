@@ -111,10 +111,11 @@ void Dense::load(Matrix& m) const {
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
     if (!same_x) coded_ = nullptr;
     if (ld_out == 0) ld_out = m.n_out;
-    if (ld_out != m.n_out && rows > 1 && (on_half(m.type) || (m.type == kQ8 && !(cores && m.int8))))
+    const bool lanes = m.on_cpu && !cores;
+    if (!lanes && ld_out != m.n_out && rows > 1 && (on_half(m.type) || (m.type == kQ8 && !(cores && m.int8))))
         return err = "rows of out apart: not for the products of type " + std::to_string(m.type), false;
-    if (!on_half(m.type) && !(cores && m.int8)) {
-        if (m.type == kQ8) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err);
+    if (lanes || (!on_half(m.type) && !(cores && m.int8))) {
+        if (m.type == kQ8 && !m.on_cpu) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err);
         return row_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, x, out, ld_out, rows, err);
     }
     if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err);
