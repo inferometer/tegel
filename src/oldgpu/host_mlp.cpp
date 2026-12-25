@@ -13,7 +13,6 @@ namespace basalt::oldgpu {
 namespace {
 
 constexpr size_t kAlign = 256;
-constexpr double kSlow = 2.5;   ///< the CPU's time for an MLP's few rows over the link's from which the link takes them all
 
 bool good(cudaError_t e, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -147,15 +146,15 @@ bool HostMlps::few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::str
     if (rows < 1 || rows > kFew) return err = "the MLPs in host memory: " + std::to_string(rows) + " rows are not a few", false;
     const double now = now_s();
     const Held& h = mlps_[static_cast<size_t>(i)];
-    // While the CPU computes one MLP the link fills both places at most, so a CPU that needs three copies' time gains nothing
-    // and loses to the memory both read (kSlow, measured): then every MLP crosses, as for a chunk. Its time sinks slowly
-    // there, and below the limit the CPU shows it anew.
-    if (Pace& pace = pace_[rows]; pace.cpu > kSlow * link_byte_) {
-        pace.cpu -= pace.cpu / 1024;
-        if (pace.cpu > kSlow * link_byte_) return card = true, on_card(i, s, m, err);
-        pace.cpu = 0;
+    if (i <= walk_at_ || rows != walk_rows_) {   // a new walk
+        if (walk_at_ >= 0) walked(walk_rows_, now - walk_from_);
+        walk_from_ = now, walk_rows_ = rows;
     }
+    walk_at_ = i;
     card = false;
+    const Way way = trial_[rows].way;
+    if (way == kCpu) return true;
+    if (way == kLink) return card = true, on_card(i, s, m, err);
     for (Place& p : places_) {
         if (p.holds != i) continue;
         // there already, or nearer than the CPU's own time for it
@@ -170,6 +169,29 @@ bool HostMlps::few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::str
     if (!send_ahead(i, rows, card, now, err)) return false;
     if (card) last_ = i, last_rows_ = rows, left_ = now_s();
     return true;
+}
+
+void HostMlps::walked(int rows, double s) {
+    Trial& t = trial_[rows];
+    if (t.left == 0) {
+        if (++t.settled < kEvery) return;
+        t = Trial{kCpu, t.best};   // the trial again, every way timed anew
+        return;
+    }
+    if (t.left < kWalks) t.least[t.way] = t.least[t.way] == 0 ? s : std::min(t.least[t.way], s);
+    if (--t.left > 0) return;
+    // the next way; the link alone only where a copy takes no longer than the CPU: otherwise both together beat it
+    Way next = static_cast<Way>(t.way + 1);
+    if (next == kLink && pace_[rows].cpu < link_byte_) next = kWays;
+    if (next < kWays) {
+        t.way = next, t.left = kWalks;
+        return;
+    }
+    Way best = t.best;   // what it had stays unless another way is 3 % quicker
+    if (t.least[best] == 0) best = kCpu;
+    for (const Way w : {kCpu, kBoth, kLink})
+        if (t.least[w] > 0 && t.least[w] < 0.97 * t.least[best]) best = w;
+    t.way = t.best = best, t.settled = 0;
 }
 
 bool HostMlps::on_card(int i, cudaStream_t s, Mlp& m, std::string& err) {
