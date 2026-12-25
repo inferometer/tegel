@@ -5,7 +5,10 @@
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/pack_form.hpp"
 #include "random_blocks.hpp"
+
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cuda_runtime.h>
 
@@ -155,6 +158,14 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    const std::vector<float> factors = normal(n_out);
+    Dev<float> each(factors);
+    Matrix scaled = m;
+    scaled.scale = 0.37f, scaled.scales = each.p;
+    ran = d.run(nullptr, scaled, dx.p, out.p, rows, false, err);
+    std::vector<float> want_scaled = few;
+    for (size_t i = 0; i < few.size(); ++i) want_scaled[i] = few[i] * 0.37f * factors[i % n_out];
+    expect(ran && out.host() == want_scaled, std::string(t.name) + "     with a scale, and one for each output");
     if (m.type != basalt::oldgpu::kMxfp8) return;
     Dense beside;   // a card without tensor cores takes part
     room.half_cores = false;
@@ -183,6 +194,7 @@ void host_mlps() {
             x->type = static_cast<int>(t.f), x->n_out = at == 2 ? E : F, x->n_in = at == 2 ? F : E;
             kept.push_back(weights(t, x->n_out, x->n_in));
             x->w = kept.back().data();
+            x->scale = 1.0f - 0.3f * static_cast<float>(at);
             room.need(x->type, x->n_in);
             ++at;
         }
@@ -207,6 +219,39 @@ void host_mlps() {
                                                                                           kTypes[(i + 2) % n].name + ": the CPU's bits are the card's " + err);
             else if (out.host() != y) expect(false, std::string("an MLP of ") + kTypes[i].name + " streamed again");
         }
+}
+
+/// Matrices in the forms of newer cards' packs: the blocks they become hold the same values.
+void forms() {
+    constexpr int64_t rows = 256, cols = 768;
+    const auto e4m3 = [](uint8_t c) {   // no code is NaN
+        const int e = (c >> 3) & 15, m = c & 7;
+        const double v = e == 0 ? std::ldexp(m, -9) : std::ldexp(8 + m, e - 10);
+        return c & 128 ? -v : v;
+    };
+    for (const QuantFormat f : {NVFP4_PLANES, F8_E4M3, I8}) {
+        std::vector<uint8_t> from(f == NVFP4_PLANES ? rows * cols / 64 * 36 : rows * cols);
+        for (uint8_t& b : from) b = static_cast<uint8_t>(rng()), b = f != I8 && (b & 127) == 127 ? 1 : b;
+        const int type = static_cast<int>(f), blocks = basalt::oldgpu::block_type(type), elems = lowbit::block_elems(static_cast<QuantFormat>(blocks)),
+                  bytes = lowbit::block_bytes(static_cast<QuantFormat>(blocks));
+        bool same = basalt::oldgpu::has_blocks(type, rows, cols);
+        std::vector<uint8_t> to(matrix_bytes(blocks, rows, cols));
+        basalt::oldgpu::to_blocks(type, from.data(), rows, cols, to.data());
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c) {
+                const size_t i = static_cast<size_t>(r * cols + c);
+                double want = f == I8 ? static_cast<int8_t>(from[i]) : f == F8_E4M3 ? e4m3(from[i]) : 0.0;
+                if (f == NVFP4_PLANES) {
+                    constexpr double kE2m1[] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+                    const int code = from[i / 2] >> (4 * (i % 2)) & 15;
+                    const uint8_t scale = from[basalt::kernels::nvfp4p::scale_offset(rows, cols) + static_cast<size_t>(basalt::kernels::nvfp4p::scale_index(r, c / 16, cols))];
+                    want = kE2m1[code & 7] * (code & 8 ? -1 : 1) * e4m3(scale & 127);
+                }
+                const uint8_t* block = to.data() + (static_cast<size_t>(r) * cols + c) / elems * bytes;
+                same = same && lowbit::decode_elem(static_cast<QuantFormat>(blocks), block, static_cast<int>(c % elems)) == want;
+            }
+        expect(same, std::string("type ") + std::to_string(type) + " as blocks of type " + std::to_string(blocks) + ": the same values");
+    }
 }
 
 /// One line a type: the weights' GB/s for 1, 2 and 4 rows, and a chunk's products in 1e12 multiplications a second.
@@ -251,6 +296,7 @@ int main(int argc, char** argv) {
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
     const bool timed = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    if (!timed) forms();
     for (int c = 0; c < cards; ++c) {
         cudaSetDevice(c);
         cudaDeviceProp p;

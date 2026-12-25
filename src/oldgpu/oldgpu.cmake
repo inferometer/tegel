@@ -1,6 +1,6 @@
 # src/oldgpu/oldgpu.cmake - what the models share on cards without FP8 tensor cores: dense products, hybrid layers and the
 # tier of routed experts. A model brings its own kernels and an ExpertModel.
-add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp
+add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp
   src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu
   src/oldgpu/row_experts.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp
   src/oldgpu/mxfp4_columns.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu)
