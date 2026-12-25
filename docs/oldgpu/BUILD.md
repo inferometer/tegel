@@ -3,6 +3,7 @@
 Fork-owned build documentation for the two release profiles. Toolchain
 installation (g++-13, CUDA 12.9 glibc math header patch) is in
 [TOOLCHAIN.md](TOOLCHAIN.md). Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
+How much VRAM, RAM and disk each model needs, and what a PC with 16 GB of RAM can expect: [MEMORY.md](MEMORY.md).
 
 ## Profiles and arch lists
 

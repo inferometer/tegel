@@ -1,0 +1,65 @@
+# What each model needs
+
+For a PC with one card of 6 or 8 GB and 16 to 64 GB of RAM. The start checks the machine before it loads anything and logs
+what goes where. On one card, Qwen4-35B-A3B and Qwen3.8-Flash-Next refuse a context that does not fit and name the longest that does.
+
+| Model and pack | Disk | Free VRAM, context 8,192 / 32,768 | Longest context on 6 / 8 GB | Free RAM for every expert |
+|---|---|---|---|---|
+| Qwen4-35B-A3B, IQ4_XS | 40.8 GiB | 2.7 / 3.2 GiB | 142,336 / 233,472 | 21 GiB |
+| Qwen3.8-Flash-Next, IQ3_XXS | 72.7 GiB | 4.5 / 5.1 GiB | 48,128 / 124,928 | 45 GiB |
+| NemoChonk Nano 95B, Q8_0 pack | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 185,344 | 50 GiB |
+
+Calculated from the packs, the first two by the start check itself: fp16 K/V in VRAM, the default VRAM reserve included, and for the
+longest context 5.5 GiB of free VRAM (6 GB) and 7.4 (8 GB; NemoChonk 7.2). `--kv int8` (Qwen4 and Flash-Next) reaches about 1.8
+times the context, and a K/V in RAM more than that ([LONG_CONTEXT.md](LONG_CONTEXT.md)). VRAM beyond the need holds experts, and each
+GiB of them makes a token faster.
+
+The most used experts lie on the card, the next in RAM, and the others are read from the SSD when they are needed. Experts change
+places as the conversation does. The output is the same wherever an expert lies.
+
+## Qwen4-35B-A3B on a PC with 16 GB of RAM
+
+It runs, and how fast depends on the SSD. All 16.3 GiB of experts lie in RAM when about 21 GiB are free at the start; a 16 GB PC has
+about 13. Then a server first sets RAM aside for its conversations, and as many experts as fit in the rest are held. With 11 GB
+for the program, an 8 GB card has 4.3 GiB of the experts, the RAM 8.2, and 3.8 GiB stay on the SSD.
+
+- **A prompt or turn of more than 64 tokens** reads those 3.8 GiB, and again after every 8,192 tokens of it. At 1,000 MB/s that
+  takes 4 seconds, at 200 MB/s 20 (calculated). A longer turn costs no more until 8,192 tokens, so one long message is cheaper
+  than several short ones.
+- **A generated token** reads about 15 MB of experts, and 16 rows of 4 KB of the n-gram table, unless RAM still has them. The
+  rows are few, but every token waits for them: what counts is how quickly the SSD answers.
+
+Measured with the program limited to 11 GB on a PC with an RTX 2070 and a Fanxiang S501Q 1TB (NVMe): the IQ4_XS pack, one prompt
+of 1,999 tokens, 128 generated, `--max-context 8192`. Other programs were compiling beside it, so these runs show a range and
+are no benchmark:
+
+| Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| Prompt, tokens a second | 429 | 66 | 482 | 66 | 165 | 201 | 74 |
+| Generated tokens a second | 7.5 | 8.9 | 9.8 | 2.5 | 1.6 | 1.8 | 2.4 |
+
+The drive makes the difference. It read at over 1,000 MB/s at some times and at about 100 at others, also when no other program
+read from it; why is not known. The same PC with all experts in RAM generated 51 to 56 tokens a second, and 8 to 9 when the
+n-gram rows had to come from the SSD while it was slow.
+
+A long context takes RAM as well: at `--max-context 131072` the K/V may lie there with 2.5 GiB ([LONG_CONTEXT.md](LONG_CONTEXT.md)), and
+the SSD then has 6.8 GiB of the experts. A prompt of 100,000 tokens was read at 175 tokens a second that way, and an answer
+came at 0.9. Leave `--max-context` at what you use.
+
+## Getting the most of little RAM
+
+- Keep the pack on the fastest SSD, never on a hard disk or a network drive. Reading does not wear an SSD
+  ([SSD_WEAR.md](SSD_WEAR.md)).
+- Close programs that hold RAM before the start: what is free then decides how many experts are held.
+- Under WSL2, Linux gets half of the PC's RAM unless `%UserProfile%\.wslconfig` says otherwise (`[wsl2]`, `memory=26GB` on a 32 GB
+  PC). The pack belongs in the Linux file system, not under `/mnt/c`.
+
+| Message or symptom | What to change |
+|---|---|
+| "a context of N tokens takes ..." | `--max-context` as the message says, `--kv int8`, or `--kv-resident 20480` |
+| "... GiB come from the SSD for every prompt or turn ..." | less RAM in use elsewhere, a smaller `--max-context`; `--ram-reserve-mib` (default 2048) sets what stays free |
+| "this file system reads the pack through the page cache only" | the pack on a local drive with a file system that allows direct reads |
+| another program needs the RAM | `--resident-budget-gib N`: at most N GiB of experts are page-locked; `--mmap-experts`: none. The page cache holds others while RAM is free |
+| "RAM has no room for experts beside the reserve" | close programs first: every prompt would read all experts from the SSD |
+| "page-locking more was refused" | nothing where RAM has room: the experts are read through the page cache, a little slower |
+| the desktop stutters while a model is loaded | `--vram-reserve-mib 700`: 300 MiB stay free without it, 700 on Windows and WSL2 |
