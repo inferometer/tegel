@@ -10,6 +10,7 @@ An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inklin
 - **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
   **No model run with a second card has been done yet**: only the kernels were tested.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
+- 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
 
 `--max-context` is 32,768 unless given. The KV cache is fp16.
 
