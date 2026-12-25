@@ -23,7 +23,7 @@ python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-Q3_K_XL.gguf --out Qwen3.
   the drafter. The faster card gets more layers, as far as both cards hold theirs; `--gpu-share` sets the cut by hand. While the second card reads one
   chunk of a prompt, the first already works on the next.
 - **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU computes them; for a
-  prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in MXFP8 or BF16 cannot stay there.
+  prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
 - The log line `card N: layers A to B, M of their MLPs in host memory` says what was chosen. No flag is needed.
 
 `--max-context` is 16,384 unless given. The KV cache is fp16 and takes 64 KiB a position over the 16 attention layers.

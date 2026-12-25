@@ -39,12 +39,20 @@ inline std::vector<uint8_t> random_rows(QuantFormat f, int64_t rows, int64_t col
             case QuantFormat::Q6_K: put(208, 0.00002f * s); break;
             case QuantFormat::Q4_1: put(0, 0.004f * s), put(2, -0.03f * u(rng)); break;
             case QuantFormat::Q5_1: put(0, 0.002f * s), put(2, -0.031f * u(rng)); break;
-            case QuantFormat::IQ1_M:   // the scale's nibbles lie on top of the last four words
-                for (size_t i = 0; i < 4; ++i) {
-                    uint8_t& top = w[b + 49 + 2 * i];
-                    top = static_cast<uint8_t>((top & 0x0fu) | (basalt::kernels::f16_from_f32(0.002f * s) >> (4 * i) & 0x0fu) << 4);
-                }
+            case QuantFormat::IQ1_M: {   // the scale's nibbles lie at the top of the last four words
+                const uint32_t h = basalt::kernels::f16_from_f32(0.002f * s);
+                for (int i = 0; i < 4; ++i) w[b + 49 + 2 * static_cast<size_t>(i)] = static_cast<uint8_t>((w[b + 49 + 2 * static_cast<size_t>(i)] & 0x0F) | (((h >> (4 * i)) & 15u) << 4));
                 break;
+            }
+            case QuantFormat::NVFP4:
+            case QuantFormat::MXFP4:
+            case QuantFormat::MXFP8: {   // scales by a byte each, codes that are numbers
+                const size_t scales = f == QuantFormat::MXFP4 ? 1 : 4;
+                for (size_t i = 0; i < scales; ++i) w[b + i] = static_cast<uint8_t>(f == QuantFormat::NVFP4 ? 1 + rng() % 126 : 112 + rng() % 10);
+                if (f == QuantFormat::MXFP8)
+                    for (size_t i = scales; i < bytes; ++i) w[b + i] = (w[b + i] & 127) == 127 ? 0 : w[b + i];
+                break;
+            }
             default: put(0, 0.002f * s); break;
         }
     }

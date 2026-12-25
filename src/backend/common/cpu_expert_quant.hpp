@@ -5,8 +5,8 @@
 // The decoder formulas follow the canonical scalar oracle include/basalt/artifact/dequant.hpp (MIT, Basalt) and the
 // ggml reference dequantizers in src/kernels/cpu/ggml/ggml_quants.c (MIT, llama.cpp commit 3cf03257f2, Copyright
 // (c) 2023-2026 The ggml authors). They mirror the per-arch quant_math.hpp format support exactly so behavior does
-// not change with the backend family; the SIMD kernels in cpu_expert_avx2.cpp address the quant types named in
-// the task (Q4_0, Q8_0, Q4_K, IQ4_XS) and every other supported format stays on this scalar path.
+// not change with the backend family.  The AVX2 rows (cpu_expert_avx2.cpp, cpu_expert_rows_*.cpp) give the same bits; the
+// formats without one, and rows that are not whole blocks, stay on this scalar path.
 #pragma once
 
 #include "basalt/backend/types.hpp"
@@ -401,6 +401,8 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
         case QuantFormat::IQ2_S:
         case QuantFormat::IQ3_XXS:
         case QuantFormat::IQ3_S:
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
             return basalt::backend::lowbit::decode_elem(fmt, blk, idx);
         case QuantFormat::NVFP4: {
             const int s = idx >> 4;
@@ -427,17 +429,30 @@ inline float decode_elem(QuantFormat fmt, const uint8_t* blk, int idx) {
 
 // Scalar row dot product (the correctness reference and fallback for non-SIMD formats), in the lane and reduction order
 // of expert_math.hpp.
-inline float dot_row(QuantFormat fmt, const uint8_t* row, int64_t cols, const float* x) {
-    int elems = 0, bytes = 0;
-    if (!format_geometry(fmt, elems, bytes)) return 0.0f;
+template <typename Weight>
+inline float dot_weights(const Weight& weight, int64_t cols, const float* x) {
     float lane[expert_math::kLanes] = {};
-    for (int64_t j = 0; j < cols; ++j) {
-        const float w = decode_elem(fmt, row + (j / elems) * bytes, static_cast<int>(j % elems));
-        lane[j % expert_math::kLanes] = std::fma(w, x[j], lane[j % expert_math::kLanes]);
-    }
+    for (int64_t j = 0; j < cols; ++j)
+        lane[j % expert_math::kLanes] = std::fma(weight(j), x[j], lane[j % expert_math::kLanes]);
     for (int off = expert_math::kLanes / 2; off > 0; off /= 2)
         for (int l = 0; l < off; ++l) lane[l] += lane[l + off];
     return lane[0];
+}
+
+inline float dot_row(QuantFormat fmt, const uint8_t* row, int64_t cols, const float* x) {
+    int elems = 0, bytes = 0;
+    if (!format_geometry(fmt, elems, bytes)) return 0.0f;
+    return dot_weights([&](int64_t j) { return decode_elem(fmt, row + (j / elems) * bytes, static_cast<int>(j % elems)); },
+                       cols, x);
+}
+
+/// Row r of an MXFP4 matrix stored by column.
+inline float dot_by_column(const uint8_t* m, const expert_math::ByColumn& at, int r, const float* x) {
+    return dot_weights([&](int64_t j) {
+        const int c = static_cast<int>(j);
+        const uint8_t code = static_cast<uint8_t>((m[at.code(r, c)] >> at.shift(r)) & 0x0F);
+        return e2m1_doubled(code) * e8m0_half(m[at.scale(r, c)]);
+    }, at.cols, x);
 }
 
 // ---- activations (no clamp/softcap fields exist in CpuExpertPlan) ------------------------------------------------

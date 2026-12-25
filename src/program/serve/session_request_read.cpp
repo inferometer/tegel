@@ -396,6 +396,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 pr.next_tokens = ids32.data() + end;
                 pr.next_n = gs.next_n;
             }
+            // two checkpoints hold the root and the turn's own, so none on the way would stay
+            if (runtime_.check_every > 0 && runtime_.o.prompt_cache > 2 && ck_to >= 0 && ck_to == turn_at) {
+                pr.keep = read_checkpoints(at, end, runtime_.check_every);
+                pr.kept = [this](int64_t pos) { return rt_.checkpoint_at(pos, ConvCheckpoint::kPeriodic, ids); };
+            }
             basalt::model::PrefillYield give_way;
             pr.chunk_rows = (int) resumed_chunk;
             if (can_yield) {

@@ -5,6 +5,7 @@
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "random_blocks.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,16 +25,15 @@ namespace lowbit = basalt::backend::lowbit;
 struct Type {
     QuantFormat f;
     const char* name;
-    int scales[2];       ///< where a block keeps its FP16 scale and minimum (-1: none)
     double coarse;       ///< the error 8-bit activations may leave, over a row's largest value
 };
 using enum QuantFormat;
 const Type kTypes[] = {
-    {Q2_K, "Q2_K", {80, 82}, 3e-2},  {Q3_K, "Q3_K", {108, -1}, 2e-2}, {Q4_K, "Q4_K", {0, 2}, 2e-2},     {Q5_K, "Q5_K", {0, 2}, 2e-2},
-    {Q6_K, "Q6_K", {208, -1}, 2e-2}, {Q8_0, "Q8_0", {0, -1}, 1e-3},   {Q5_0, "Q5_0", {0, -1}, 2e-2},    {Q5_1, "Q5_1", {0, 2}, 2e-2},
-    {Q4_0, "Q4_0", {0, -1}, 2e-2},   {Q4_1, "Q4_1", {0, 2}, 2e-2},    {Q2_0, "Q2_0", {0, -1}, 2e-2},    {IQ2_XXS, "IQ2_XXS", {0, -1}, 2e-2},
-    {IQ2_XS, "IQ2_XS", {0, -1}, 2e-2}, {IQ2_S, "IQ2_S", {0, -1}, 2e-2}, {IQ3_XXS, "IQ3_XXS", {0, -1}, 2e-2}, {IQ3_S, "IQ3_S", {0, -1}, 2e-2},
-    {IQ4_NL, "IQ4_NL", {0, -1}, 2e-2}, {IQ4_XS, "IQ4_XS", {0, -1}, 2e-2},
+    {Q2_K, "Q2_K", 3e-2},    {Q3_K, "Q3_K", 2e-2},      {Q4_K, "Q4_K", 2e-2},       {Q5_K, "Q5_K", 2e-2},     {Q6_K, "Q6_K", 2e-2},
+    {Q8_0, "Q8_0", 1e-3},    {Q5_0, "Q5_0", 2e-2},      {Q5_1, "Q5_1", 2e-2},       {Q4_0, "Q4_0", 2e-2},     {Q4_1, "Q4_1", 2e-2},
+    {Q2_0, "Q2_0", 2e-2},    {IQ1_S, "IQ1_S", 2e-2},    {IQ1_M, "IQ1_M", 2e-2},     {IQ2_XXS, "IQ2_XXS", 2e-2}, {IQ2_XS, "IQ2_XS", 2e-2},
+    {IQ2_S, "IQ2_S", 2e-2},  {IQ3_XXS, "IQ3_XXS", 2e-2}, {IQ3_S, "IQ3_S", 2e-2},    {IQ4_NL, "IQ4_NL", 2e-2}, {IQ4_XS, "IQ4_XS", 2e-2},
+    {NVFP4, "NVFP4", 2e-2},  {MXFP4, "MXFP4", 2e-2},    {MXFP8, "MXFP8", 5e-3},
 };
 
 int failures = 0;
@@ -61,20 +61,9 @@ struct Dev {
 
 std::mt19937 rng(7);
 
-/// Random codes with scales a model could have.
 std::vector<uint8_t> weights(const Type& t, int n_out, int n_in) {
-    std::vector<uint8_t> w(matrix_bytes(static_cast<int>(t.f), n_out, n_in));
-    for (size_t i = 0; i + 4 <= w.size(); i += 4) {
-        const uint32_t v = rng();
-        std::memcpy(w.data() + i, &v, 4);
-    }
-    const size_t block = static_cast<size_t>(lowbit::block_bytes(t.f));
-    for (size_t b = 0; b < w.size(); b += block)
-        for (const int at : t.scales)
-            if (at >= 0) {
-                const uint16_t h = static_cast<uint16_t>(((3 + rng() % 4) << 10) | (rng() & 1023u) | (at == t.scales[0] ? 0u : (rng() & 1u) << 15));
-                std::memcpy(w.data() + b + at, &h, 2);
-            }
+    std::vector<uint8_t> w = oldgpu_test::random_rows(t.f, n_out, n_in, rng());
+    w.resize(matrix_bytes(static_cast<int>(t.f), n_out, n_in));
     return w;
 }
 
@@ -103,6 +92,7 @@ void parity(const Type& t, int n_in) {
     }
     Matrix m;
     m.type = static_cast<int>(t.f), m.n_out = n_out, m.n_in = n_in, m.tail = matrix_tail(m.type, n_in);
+    expect(basalt::oldgpu::find_top(w.data(), m), std::string(t.name) + "     the weights' range");
     w.resize(w.size() + m.tail, 0);
     Dev<uint8_t> dw(w);
     Dev<float> dx(x), out(want.size());
@@ -139,7 +129,7 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), few.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a row has the same bits among 1, 2, 3, 4, 64 and 67");
-    if (matrix_bytes(m.type, 1, 256) > 0 && m.type != basalt::oldgpu::kQ8) {   // the matrix as two, their outputs side by side
+    if (matrix_bytes(m.type, 1, 256) > 0 && m.type != basalt::oldgpu::kQ8 && m.type != basalt::oldgpu::kMxfp8) {   // the matrix as two, their outputs side by side
         Matrix half = m;
         half.n_out = n_out / 2;
         cudaMemset(out.p, 0, out.n * sizeof(float));
@@ -222,6 +212,7 @@ void bench(const Type& t, bool chunks) {
     Dev<float> dx(normal(static_cast<size_t>(rows) * n_in)), out(static_cast<size_t>(rows) * n_out);
     Matrix m;
     m.type = static_cast<int>(t.f), m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
+    basalt::oldgpu::find_top(w.data(), m);
     Dense d;
     Dense::Room room;
     room.rows = rows;

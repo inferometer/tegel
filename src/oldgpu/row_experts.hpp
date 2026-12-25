@@ -1,0 +1,39 @@
+// src/oldgpu/row_experts.hpp - routed experts whose matrices are rows of any type, a type for each side of a layer: in FP32
+// with the CPU experts' bits, and for a long prompt chunk on the integer products, each product's input rounded to 8 bits.
+#pragma once
+
+#include "backend/common/mx_gemm.hpp"
+#include "oldgpu/expert_product.hpp"
+
+namespace basalt::oldgpu {
+
+/// Between the products. A gated expert: silu(gate) * up, or with both caps c tanh(gate / c) sigmoid(gate) * c' tanh(up / c').
+/// An ungated one: max(up, 0)^2, or with up_softcap max(c' tanh(up / c'), 0)^2. A cap of 0 is none.
+struct ExpertActivation {
+    float gate_softcap = 0.0f, up_softcap = 0.0f;
+};
+
+class RowExperts final : public ExpertModel {
+public:
+    /// `who` begins the messages.
+    RowExperts(ExpertShape shape, ExpertActivation act, const char* who) : act_(act), who_(who) { shape_ = std::move(shape); }
+    bool rounds() const override;
+    uint64_t bytes(int most, int total, bool rounded) const override;
+    std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const override;
+    bool on_cpu(const Host& h, std::string& err) const override;
+
+private:
+    ExpertActivation act_;
+    const char* who_;
+};
+
+/// Whether row_experts reads rows of this ggml type.
+bool row_format(int type);
+/// One layer's experts in FP32: h[i] = the activation of items[i].blob's gate and up rows times x[items[i].row], then
+/// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats.
+bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items,
+                 const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
+/// x = max(cap tanh(x / cap), 0)^2, or max(x, 0)^2 with cap 0, n values.
+bool relu2_values(cudaStream_t s, float* x, int64_t n, float cap, std::string& err);
+
+}  // namespace basalt::oldgpu

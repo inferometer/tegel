@@ -714,6 +714,24 @@ void interrupted_write(const std::string& dir, uint64_t id) {
         CHECK(st.write(source(x), err, [&] { ++moved; }) && moved > 0);
         remove_dir(dir);
     }
+    {   // one that is stopped leaves the files it finished, and the next one does not write them again
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(st.write(source(x), err));
+        const uint64_t whole = st.stats().written_bytes;
+        const size_t blocks = files_of(dir, 'b').size();
+        remove_dir(dir);
+        Store again;
+        CHECK(again.open(dir, id, 1ull << 30, err));
+        size_t left = 0;
+        CHECK(!again.write(source(x), err, {}, [&] { return files_of(dir, 'b').size() + 1 >= blocks; }));
+        left = files_of(dir, 'b').size();
+        CHECK(blocks > 1 && left > 0 && again.stats().files == 0);
+        const uint64_t before = again.stats().written_bytes;
+        CHECK(again.write(source(x), err) && again.stats().files == 1 && files_of(dir, 'b').size() == blocks);
+        CHECK(again.stats().written_bytes - before < whole);
+        remove_dir(dir);
+    }
     // the same conversation queued while such a write fails partway: it writes every block file it refers to, the
     // ones the failed write had begun too
     for (int upto = 0; upto < 120; upto += 3) {

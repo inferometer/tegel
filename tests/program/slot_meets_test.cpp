@@ -42,7 +42,7 @@ struct TestRuntime final : Runtime {
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool slot0_solo() const override { return false; }
     void enc_command(const std::string&) override {}
-    size_t spill_to_disk(bool, size_t) override { return 0; }
+    Spilled spill_to_disk(bool, size_t, bool) override { return {}; }
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
     basalt::model::ModelSession& slot_session(int) override { return sess; }
