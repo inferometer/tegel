@@ -124,13 +124,14 @@ int main() {
 
     // An old-GPU server without the draft layer: lookup windows only when asked for.
     {
-        const auto windows = [](bool suffix_given, int suffix, bool spec_given, int spec, bool reproducible, bool serve = true) {
+        const auto windows = [](bool suffix_given, int suffix, bool spec_given, int spec, bool reproducible, bool serve = true,
+                                bool measured = false) {
             Options o;
             o.serve = serve;
             o.reproducible = reproducible;
             if (suffix_given) o.suffix_draft = suffix, o.suffix_draft_given = true;
             if (spec_given) o.spec = spec, o.spec_given = true;
-            return cli::oldgpu_lookup_windows(o);
+            return cli::oldgpu_lookup_windows(o, measured);
         };
         const bool ok = !windows(false, 0, false, 0, false)        // nothing given
                         && windows(true, 3, false, 0, false)       // --suffix-draft 3
@@ -139,7 +140,11 @@ int main() {
                         && windows(false, 0, true, 4, false)       // --spec 4
                         && !windows(true, 0, true, 4, false)       // --spec 4 --suffix-draft 0
                         && !windows(true, 3, false, 0, true)       // --reproducible
-                        && !windows(true, 3, false, 0, false, false);   // basalt generate
+                        && !windows(true, 3, false, 0, false, false)    // basalt generate
+                        // a setup with a card run: on with nothing given, off as before by each flag
+                        && windows(false, 0, false, 0, false, true, true) && !windows(true, 0, false, 0, false, true, true)
+                        && !windows(false, 0, true, 1, false, true, true) && !windows(false, 0, false, 0, true, true, true)
+                        && !windows(false, 0, false, 0, false, false, true);
         if (!ok) {
             std::fprintf(stderr, "FAIL lookup windows of an old-GPU server\n");
             ++fail;

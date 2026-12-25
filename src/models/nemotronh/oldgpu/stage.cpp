@@ -6,6 +6,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/routing.hpp"
 
 #include <algorithm>
@@ -151,10 +152,7 @@ bool Stage::buffers(std::string& err) {
         !take(history_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.conv_floats()), "the recurrent state", err) ||
         (n_attn_ > 0 && !take(kv_, kv_bytes_ / 2, "the KV cache", err)))
         return false;
-    if (!(take(x_, R * E, what, err) && take(h_, R * E, what, err) && take(upd_, R * E, what, err) && take(routed_, R * E, what, err) &&
-          take(weights_, R * k, what, err) && take(ids_, R * k, what, err) && take(pairs_, R * k * E, what, err) &&
-          take(rlog_, R * static_cast<size_t>(g_.n_expert), what, err) &&
-          take(proj_, P * std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)}), what, err) &&
+    if (!(take(proj_, P * std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)}), what, err) &&
           take(in_, P * std::max(cols, 2 * kv), what, err) && take(steps_, P * static_cast<size_t>(shape_.heads) * 2, what, err) &&
           take(mix_, P * std::max(inner, q), what, err)))
         return false;
@@ -170,6 +168,29 @@ bool Stage::buffers(std::string& err) {
     if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
     // the CPU computes experts for a few rows only
     return take_host(ids_h_, R * k, err) && take_host(off_h_, R * k, err) && take_host(h_h_, F * E, err) && take_host(pairs_h_, F * k * E, err);
+}
+
+Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
+    const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
+    ChunkRows c;
+    c.rows = rows;
+    basalt::oldgpu::ChunkBuffers part(at);
+    part(c.x, R * E), part(c.h, R * E), part(c.upd, R * E), part(c.routed, R * E);
+    part(c.weights, R * k), part(c.pairs, R * k * E), part(c.rlog, R * static_cast<size_t>(g_.n_expert)), part(c.ids, R * k);
+    c.bytes = part.bytes();
+    return c;
+}
+
+void Stage::use_rows(const ChunkRows& c) {
+    x_ = c.x, h_ = c.h, upd_ = c.upd, routed_ = c.routed, weights_ = c.weights, pairs_ = c.pairs, rlog_ = c.rlog, ids_ = c.ids;
+    rows_ = c.rows;
+}
+
+bool Stage::ready(int rows, std::string& err) {
+    if (!lends_ || (rows > kPiece) == (rows_ > kPiece)) return true;
+    if (!drain(err) || !experts_.ready(rows, err)) return false;
+    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
+    return true;
 }
 
 bool Stage::open_experts(std::string& err) {
@@ -192,13 +213,27 @@ bool Stage::open_experts(std::string& err) {
     e.all_layers = s_.last == g_.n_layers;
     e.log = "basalt nemotronh";
     e.max_rows = s_.chunk;
+    e.later_bytes = static_cast<uint64_t>(n_mamba_) * static_cast<uint64_t>(shape_.scan_floats() + shape_.conv_floats()) * 4;   // the server's own copy of the state, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.stream = stream_;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
-    return experts_.open(e, err);
+    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
+    // The count leaves out what the driver rounds each of the tier's allocations up to.
+    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
+    size_t room = 0, all = 0;
+    if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
+    RoutedExperts::Setup lending = e;
+    lending.own_rows = kPiece, lending.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
+    lends_ = s_.chunk > kPiece && n_moe_ > 0 &&
+             chunk_rows(nullptr, kPiece).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(lending, 0) + e.later_bytes + kRounding +
+                 s_.keep_free <= room;
+    const int own = lends_ ? kPiece : s_.chunk;
+    if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
+    use_rows(chunk_rows(own_rows_, own));
+    return experts_.open(lends_ ? lending : e, err);
 }
 
 bool Stage::open(const Setup& s, std::string& err) {
@@ -248,7 +283,7 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
 
 bool Stage::take_rows(const float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
-    return good(cudaMemcpyAsync(x_, host, static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyHostToDevice, stream_), "the rows", err);
+    return ready(rows, err) && good(cudaMemcpyAsync(x_, host, static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyHostToDevice, stream_), "the rows", err);
 }
 bool Stage::give_rows(float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
@@ -314,7 +349,7 @@ bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
 
 bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
-    if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
+    if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
     if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;

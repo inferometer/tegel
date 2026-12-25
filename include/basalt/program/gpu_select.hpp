@@ -100,6 +100,11 @@ std::string check_gpu_modes(const GpuChoice& choice, const std::string& model, c
 std::string check_before_sm80(const GpuChoice& choice, const std::string& model, const std::vector<std::string>& others,
                               const std::vector<GpuCard>& visible);
 
+/// For a model with kernels for the architectures `archs` (61 for sm_61): empty when each chosen card runs one of them, else the
+/// refusal. A build with a narrowed CMAKE_CUDA_ARCHITECTURES lacks some of its profile's cards.
+std::string check_kernel_archs(const GpuChoice& choice, const std::string& model, const std::vector<int>& archs,
+                               const std::vector<GpuCard>& visible);
+
 /// The visible cards: CUDA_VISIBLE_DEVICES when set (integers read as nvidia-smi numbers), else every card the NVIDIA
 /// management library lists, with what that library says about each. `known` false: neither was available.
 std::vector<GpuCard> visible_gpus(bool& known);

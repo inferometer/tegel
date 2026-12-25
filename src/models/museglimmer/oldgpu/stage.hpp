@@ -12,6 +12,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -44,9 +46,9 @@ public:
         p = static_cast<T*>(v);
         return true;
     }
-    /// A tensor of `pack`: `n` values of F32 or BF16; a matrix as stored, or the `part`-th of `parts` blocks of n_in columns of one.
-    /// find() leaves the matrix in `file`.
-    bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err);
+    /// A tensor of `pack`: `n` values of F32 or BF16, `plus` added to each; a matrix (one in a newer card's form by rows()), or the `part`-th of
+    /// `parts` blocks of n_in columns of one. find() leaves the matrix in `file`.
+    bool f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err, float plus = 0.0f);
     bool matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err,
                 int part = 0, int parts = 1);
     bool find(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int parts = 1);
@@ -117,6 +119,8 @@ public:
     bool likeliest(int i, int32_t& token, std::string& err);
     bool logits(int i, float* host, std::string& err);
     bool drain(std::string& err);
+    /// The rows of a hosted MLP that the CPU and the link divide: a decode window's.
+    int few_rows() const { return std::clamp(s_.window, 1, basalt::oldgpu::HostMlps::kFew); }
 
     /// The cells of the sliding-window layers, which later rows overwrite.
     void rings(std::vector<core::DeviceRegion>& r) const;

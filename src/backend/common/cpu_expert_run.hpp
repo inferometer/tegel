@@ -3,6 +3,8 @@
 
 #include "basalt/backend/stages/cpu.hpp"
 
+#include <functional>
+
 namespace basalt::backend::common {
 
 /// Runs one CpuExpertArgs call over host-resident expert blobs. `backend_tag` only prefixes error messages so each
@@ -22,6 +24,11 @@ Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatri
 /// The threads that compute experts when none are asked for: one for each of `cores` physical cores, or under a quota (in CPUs,
 /// 0: none) as many as fit it beside the caller. A group that has spent its quota stands still until the next period.
 int cpu_pool_threads(int cores, double quota);
+
+/// task(i) for every i below `n`, each once, on the threads that compute experts (`n_threads` of them, 0: the default);
+/// returns when all are done.  They are taken in the order of their numbers, so the longest go first.  A task neither
+/// calls the pool again (its threads are held until all are done) nor throws.
+void run_cpu_tasks(int n_threads, int n, const std::function<void(int)>& task);
 
 /// Whether the CPU has vector rows for matrices `cols` values wide in `fmt`. The log says it once a type and width when it has
 /// not: a runtime asks while it loads, for every matrix the CPU may compute.

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import CONTROL_BODY_MAX, POST_ONLY_PATHS, Server, make_handler, serve  # noqa: E402
-from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
+from serve.handler_body import NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
                             host_names_for, key_matches, origin_allowed, page_origin)
 from serve.service import Service  # noqa: E402
@@ -507,11 +507,11 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertNotIn("\n[server] forged", log)
         # flooding distinct unknown tool names never grows hosted_tools_noted unboundedly
-        extra = [{"type": f"custom_unknown_{i}"} for i in range(HOSTED_TOOLS_NOTED_MAX + 20)]
+        extra = [{"type": f"custom_unknown_{i}"} for i in range(NOTED_MAX + 20)]
         code, _, _ = self.req("POST", "/v1/responses", {"model": "basalt", "input": "hi", "tools": extra},
                               {"Content-Type": "application/json"})
         self.assertEqual(code, 200)
-        self.assertLessEqual(len(self.svc.hosted_tools_noted), HOSTED_TOOLS_NOTED_MAX)
+        self.assertLessEqual(len(self.svc.hosted_tools_noted), NOTED_MAX)
         # known hosted tools are still logged even after unknown cap is reached
         code, _, log = self.req("POST", "/v1/responses",
                                 {"model": "basalt", "input": "hi", "tools": [{"type": "web_search"}]},

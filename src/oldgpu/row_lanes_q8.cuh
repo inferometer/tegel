@@ -1,4 +1,4 @@
-// src/oldgpu/row_lanes_q8.cuh - the dot product of a Q8_0 row before sm_70 with one lane to a thread.
+// src/oldgpu/row_lanes_q8.cuh - the dot products of a Q8_0 row before sm_70 with one lane to a thread.
 //
 // row_tile.cuh's dot() gives a warp four rows.  A matrix of few rows then keeps few threads busy, each waiting for its reads.
 // Here a warp has one row, so four times the threads wait at once.  dot_lanes() does the same with a read for each code,
@@ -37,33 +37,44 @@ private:
     }
 };
 
-/// w . x on thread 0 of the warp, with dot()'s bits; cols a multiple of 256.  A span loads while the one before it is summed.
-template <bool Round>
-ROW_FN float dot_lanes_q8(const uint8_t* w, const float* x, int cols) {
+/// w . x of V tokens on thread 0 of the warp, each with dot()'s bits; cols a multiple of 256.  A span loads while the one
+/// before it is summed, and a weight is decoded once for all tokens.
+template <bool Round, int V>
+ROW_FN void dot_lanes_q8(const uint8_t* w, const float* const (&x)[V], int cols, float (&a)[V]) {
     const int l = threadIdx.x & 31;
     LaneSpanQ8 next;
-    float ahead[8], a = 0.0f;
+    float ahead[V][8];
+#pragma unroll
+    for (int k = 0; k < V; ++k) a[k] = 0.0f;
     const auto load = [&](int at) {
         next.load(w + at / 32 * 34, l);
 #pragma unroll
-        for (int g = 0; g < 8; ++g) ahead[g] = cached(x + at + 32 * g + l);
+        for (int k = 0; k < V; ++k)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) ahead[k][g] = cached(x[k] + at + 32 * g + l);
     };
     load(0);
     for (int at = 0; at < cols; at += LaneSpanQ8::kElems) {
         LaneSpanQ8 s = next;
-        float xs[8];
+        float xs[V][8];
 #pragma unroll
-        for (int g = 0; g < 8; ++g) xs[g] = ahead[g];
+        for (int k = 0; k < V; ++k)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) xs[k][g] = ahead[k][g];
         if (at + LaneSpanQ8::kElems < cols) load(at + LaneSpanQ8::kElems);
         uint32_t scales[4];
         s.share(l, scales);
 #pragma unroll
-        for (int g = 0; g < 8; ++g)
-            a = fmaf(stored<Round>(half(scales[g >> 1] >> (16 * (g & 1))) * byte_s(g & 1 ? s.odd : s.even, g >> 1)), xs[g], a);
+        for (int g = 0; g < 8; ++g) {
+            const float v = stored<Round>(half(scales[g >> 1] >> (16 * (g & 1))) * byte_s(g & 1 ? s.odd : s.even, g >> 1));
+#pragma unroll
+            for (int k = 0; k < V; ++k) a[k] = fmaf(v, xs[k][g], a[k]);
+        }
     }
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
-    return a;
+    for (int k = 0; k < V; ++k)
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a[k] += __shfl_down_sync(0xFFFFFFFFu, a[k], off);
 }
 
 }  // namespace basalt::oldgpu::row

@@ -7,7 +7,9 @@ Protocol (one line each):
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
     `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last fields: the run's decode windows, then its net
-    prompt-read ms); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    prompt-read ms); `STOP` ends it early. `limit=N limit_end=ID limit_start=ID` (INFO limit=1)
+    ends it after N tokens unless one was the end or the first was not the start (-1: any). With `logprobs=K` each
+    `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
@@ -22,7 +24,8 @@ Protocol (one line each):
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
-    `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
+    `PT <n> <max_new>` before the first PP line; `LIMIT <n>` then lowers the request's limit. `clip=1` cuts
+    max_new to the room the context leaves after the prompt.
     A held prompt or an id continuation also carries `clip=1` when its cap can follow a longer spelling in the cache.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
@@ -80,7 +83,7 @@ from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import CLIP_KEY, REPLY_KEY
+from serve.prompt import CLIP_KEY, LIMIT_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
@@ -155,6 +158,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
+
+    @property
+    def takes_limit(self) -> bool:
+        """The engine ends a pass on the thinking budget's token by itself (LIMIT_KEY)."""
+        return self.info.get("limit") == 1
 
     @cached_property
     def _run(self) -> EngineRun:
@@ -758,6 +766,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
         penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
         keys = " clip=1" if sampling.get(CLIP_KEY) else ""
+        if LIMIT_KEY in sampling:
+            keys += " limit={} limit_end={} limit_start={}".format(*sampling[LIMIT_KEY])
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"

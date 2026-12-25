@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/pack_form.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -54,7 +55,7 @@ template <class T>
 bool Stage::host_room(T*& p, size_t count, std::string& err) {
     if (counting_) return true;
     void* v = nullptr;
-    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocDefault), "page-locked memory", err)) return false;
+    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped), "page-locked memory", err)) return false;
     owned_host_.push_back(v);
     p = static_cast<T*>(v);
     return true;
@@ -323,14 +324,19 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
 }
 
 bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& err) {
-    if (l.hosted >= 0 && !cores && rows <= s_.window) {
-        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4;
-        return good(cudaMemcpyAsync(mlp_h_, normed_, bytes, cudaMemcpyDeviceToHost, stream_), "an MLP's rows", err) && drain(err) &&
-               host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err) &&
-               good(cudaMemcpyAsync(out, mlp_h_, bytes, cudaMemcpyHostToDevice, stream_), "an MLP's rows", err);
-    }
     Mlp m = l.mlp;
-    if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) return false;
+    if (l.hosted >= 0 && !cores && rows <= s_.window) {
+        bool card = false;
+        if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
+        if (!card) {   // kernels move the rows: a copy would wait behind the MLP on the link
+            basalt::oldgpu::move_rows(normed_, mlp_h_, nullptr, rows, s_.pack->geo.n_embd, stream_);
+            if (!drain(err) || !host_.run(l.hosted, mlp_h_, mlp_h_, rows, s_.threads, err)) return false;
+            basalt::oldgpu::move_rows(mlp_h_, out, nullptr, rows, s_.pack->geo.n_embd, stream_);
+            return true;
+        }
+    } else if (l.hosted >= 0 && !host_.on_card(l.hosted, stream_, m, err)) {
+        return false;
+    }
     const int64_t values = static_cast<int64_t>(rows) * m.up.n_out;
     float *up = work_, *gate = work_ + values;
     if (!dense_.run(stream_, m.up, normed_, up, rows, cores, err) || !dense_.run(stream_, m.gate, normed_, gate, rows, cores, err, true)) return false;

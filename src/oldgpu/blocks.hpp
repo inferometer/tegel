@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace basalt::oldgpu {
 
@@ -18,5 +19,8 @@ void scale_rows(float* x, int rows, int n, int64_t ld, float by, const float* of
 void swiglu(const float* gate, float* up, int64_t count, cudaStream_t st);
 /// Per row of n logits the place of the largest, the lowest among equals, and the logarithm of its softmax value.
 void likeliest(const float* logits, int rows, int n, int32_t* best, float* log_chance, cudaStream_t st);
+
+/// The architectures this build has the kernels of these runtimes for, as the compiler lists them (61 for sm_61).
+std::vector<int> kernel_archs();
 
 }  // namespace basalt::oldgpu

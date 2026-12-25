@@ -18,14 +18,21 @@ uv tool run --from huggingface-hub hf download ggml-org/Inkling-2-Mini-GGUF Inkl
 Both files together take 35.3 GB of disk; the GGUF can go afterwards. Leave `--compat-bf16` out: with it the output head is stored as
 BF16 and takes more VRAM. More about the types: [tensor types](TENSOR_TYPES.md).
 
+The public `Inkling-2-Mini-NVFP4-MX8.basalt` of the [model's page](../models/inkling2.md) (19.6 GB) loads as it is, without its drafter.
+It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has not been measured.
+
 ## Cards
 
 - **One card:** everything lies on it but the token embedding and the experts that do not fit, which stay in RAM. While tokens
   are generated the CPU computes those; for a prompt of more than 64 tokens they are copied to the card chunk by chunk (4,096 tokens).
+  In a chunk of fewer than 512 tokens the CPU computes the experts that few rows use, with the card's integer products and the
+  same bits, while the others are copied: on a GTX 1080 (PCIe 3.0 x8, Ryzen 5 2600) a cold prompt of 99 to 399 tokens was read
+  19 to 23 % sooner (1,528 to 1,175 ms at 99 tokens, 2,798 to 2,277 ms at 399; commit 8dc8f5ae7 against 9a91f20fa, two runs each),
+  one of 699 or 1,999 tokens as before. Not measured on other cards.
 - **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
-  Another 244 MiB of each card are left for a copy of the conversation's state. Only the server takes them, and only on the first card.
+  Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
 `--max-context` is 32,768 unless given. The KV cache is fp16.
 
@@ -34,13 +41,13 @@ The model has run on these cards:
 | Cards | Longest prompt, tokens |
 |---|---|
 | One RTX 2080 Ti | 8,200 |
+| One RTX 2070 SUPER | 8,200 |
+| RTX 3070, with an RTX 2070 SUPER for experts | 8,200 |
 | One RTX 3060 | 8,200 |
 | Two RTX 3060, the second for experts | 8,200 |
 | One GTX 1080 | 3,319 |
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
-
-Two different cards together have not been run.
 
 ## Output
 
@@ -48,7 +55,7 @@ Two different cards together have not been run.
   and on the CPU.
 - A longer prompt rounds the activations for the integer products and uses FP16 tensor cores for attention. All its tokens are computed that
   way. When a GTX 10 card takes part, attention is FP32 on every card.
-- Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first three rows of the
+- Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
 ## Speed

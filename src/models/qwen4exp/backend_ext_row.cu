@@ -57,25 +57,26 @@ bool by_lanes(const RowProduct& p, int few_rows) {
 constexpr int kLaneRowsQ8 = 4096;     ///< Q8_0 rows of a product up to which one lane to a thread is faster before sm_70
 constexpr int kManyRows = 12288;      ///< rows from which long Q6_K rows gain from a kernel of their own there
 
-/// Launches one token's products before sm_70 by a kernel with one decoder where that is faster: long Q8_0 rows alone, and an
-/// output matrix of Q6_K.  False for others.  A thread of row_products_kernel has the registers of the format that needs the
+/// Launches products before sm_70 by a kernel with one decoder where that is faster: long Q8_0 rows alone, of any number of
+/// tokens, and one token's output matrix of Q6_K.  False for others.  A thread of row_products_kernel has the registers of the format that needs the
 /// most, so four of its blocks run on a processor at once.  Of a kernel with one decoder up to sixteen do, whose Q6_K rows are
 /// then too many for its cache: `shared`, a processor's shared memory, holds them to four.
 bool launch_one_format(const RowProductsArgs& args, size_t shared) {
     using enum QuantFormat;
     if (args.count > kFewProducts) return false;
     const bool q8 = args.products[0].fmt == Q8_0;
-    int end[kFewProducts], blocks = 0;
+    int end[kFewProducts], blocks = 0, most = 1;
     bool by_lane[kFewProducts];
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
-        if (p.tokens != 1 || (p.post != RowPost::Plain && p.post != RowPost::ScaledSilu)) return false;
+        if ((p.tokens != 1 && !q8) || (p.post != RowPost::Plain && p.post != RowPost::ScaledSilu)) return false;
+        most = std::max(most, p.tokens);
         const bool lanes = p.fmt == Q8_0 && p.rows <= kLaneRowsQ8 && p.cols >= kLongRow && p.cols % oldgpu::row::LaneSpanQ8::kElems == 0;
         if (q8 ? !lanes : p.fmt != Q6_K || p.as_bf16 || p.rows < kManyRows || p.cols <= kShortRow) return false;
         const int n = q8 ? kLaneRows : kProductRows;
         end[i] = blocks += (p.rows + n - 1) / n, by_lane[i] = q8;
     }
-    launch_products(q8 ? row_products_fn_lanes_q8() : row_products_fn_long_q6(), args, end, by_lane, q8 ? 0 : shared / 4);
+    launch_products(q8 ? row_products_fn_lanes_q8(most) : row_products_fn_long_q6(), args, end, by_lane, q8 ? 0 : shared / 4);
     return true;
 }
 

@@ -54,7 +54,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
-            std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
+            std::min<int64_t>(room, sl.limit.of(sl.max_new) - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
         const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
         if (series > 0) {
             w.T = series + 1;
@@ -82,7 +82,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
-        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.limit.of(sl.max_new) - sl.produced - 1));
         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
         int max_extend_kept = 0;
         if (allow_extend) {
@@ -179,9 +179,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
+    int64_t max_new = 0;
+    const auto limit_seen = [&](int last) { max_new = sl.limit.seen(out_.data(), 0, last, sl.produced).of(sl.max_new); };
+    limit_seen(a);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {
-        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
+        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, max_new - sl.produced),
                                                      std::max<int64_t>(1, ctx - sl.p - 1));
         std::string why;
         if (!sl.script_guard.check_window(
@@ -192,6 +195,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                     return r.ok();
                 }))
             return failed(why.empty() ? "the script filter draw failed" : why);
+        limit_seen(a);
     }
     if (sl.guard != nullptr && sl.guard->on()) {
         std::shared_ptr<const std::vector<float>> g_sb;
@@ -221,7 +225,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 ++scan_rows;
                 const int32_t y = out_[(size_t) i];
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
+                if (eos || sl.stop || sl.produced + scan_rows >= max_new || sl.p + scan_rows + 2 > ctx) break;
             }
             // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
             // allowed at all the slot ends after the valid picks before it, as an error
@@ -253,19 +257,23 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             }
             out_[(size_t) miss] = y;
             emit_a = a = miss;
+            limit_seen(a);
             ++sl.grammar_resamples;
             // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
             // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
             const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
             if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
-                sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
+                sl.produced + (miss + 1) >= max_new || sl.p + (miss + 1) + 2 > ctx)
                 break;
             a = miss + 1;
             while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
             emit_a = a;
+            limit_seen(a);
             scan_from = miss + 1;
         }
     }
+    sl.limit = sl.limit.seen(out_.data(), 0, emit_a, sl.produced);   // the picks are final
+    max_new = sl.limit.of(sl.max_new);
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
@@ -289,7 +297,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-        fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+        fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
@@ -321,7 +329,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.sfx_skip_k = k;
         } else if (w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
                    series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
-                                    std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data())) {
+                                    std::min<int64_t>(ctx - sl.p, max_new - sl.produced), sl.sbuf.data())) {
             w.want = 0;
         }
     }
