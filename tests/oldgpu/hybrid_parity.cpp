@@ -256,6 +256,33 @@ void attend(int rows, int64_t pos0) {
     expect_same_on_cards(few, name);
     for (int r = 0, w = 1; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), false);
     expect(out.host() == few, name + ": the same bits in calls of 1 to 5 rows");
+    /// A card's share when cards divide the heads: one key/value head with a cache of its own, and its query heads.
+    const auto shares = [&](bool cores, const Floats& whole) {
+        /// Of rows of `count` heads of `unit` values each, `some` heads from `first`.
+        const auto of = [&](const Floats& from, int count, int unit, int first, int some) {
+            Floats part;
+            for (size_t row = 0; row < from.size() / n(count * unit); ++row)
+                part.insert(part.end(), from.begin() + static_cast<int64_t>((row * n(count) + n(first)) * n(unit)), from.begin() + static_cast<int64_t>((row * n(count) + n(first + some)) * n(unit)));
+            return part;
+        };
+        const std::vector<uint16_t> all_k = ck.host(), all_v = cv.host();
+        bool same = true;
+        for (int h = 0; h < kv; ++h) {
+            attention::Shape part = s;
+            part.heads = per, part.kv_heads = 1;
+            Dev<float> p_k(of(k, kv, D, h, 1)), p_v(of(v, kv, D, h, 1)), p_qg(of(qg, heads, 2 * D, h * per, per)), p_q(n(static_cast<int64_t>(rows) * per * D)), p_out(p_q.n);
+            Dev<uint16_t> p_ck(attention::Cache::values(1, cells)), p_cv(attention::Cache::values(1, cells));
+            const attention::Cache pc{p_ck.p, p_cv.p, cells};
+            attention::store(part, pc, p_k.p, p_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
+            attention::queries(part, p_qg.p, d_qn.p, pos0, rows, p_q.p, nullptr);
+            attention::attend(part, pc, p_q.p, p_qg.p, pos0, rows, cores, scratch.p, p_out.p, nullptr);
+            const size_t head = attention::Cache::values(1, cells);
+            same = same && p_out.host() == of(whole, heads, D, h * per, per) && std::memcmp(p_ck.host().data(), all_k.data() + n(h) * head, head * 2) == 0 &&
+                   std::memcmp(p_cv.host().data(), all_v.data() + n(h) * head, head * 2) == 0;
+        }
+        return same;
+    };
+    expect(shares(false, few), name + ": a share of the heads alone has the bits it has among all");
     if (!attention::has_cores()) return;
     run(0, rows, true);
     const Floats prompt = out.host();
@@ -263,6 +290,7 @@ void attend(int rows, int64_t pos0) {
     expect_same_on_cards(prompt, name + ", a prompt's");
     for (int r = 0, w = 37; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), true);
     expect(out.host() == prompt, name + ", a prompt's: the same bits in calls of 37 and of 1 to 5 rows");
+    expect(shares(true, prompt), name + ", a prompt's: a share of the heads alone has the bits it has among all");
 }
 
 void joins() {
