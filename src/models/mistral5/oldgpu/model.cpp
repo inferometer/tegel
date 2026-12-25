@@ -226,13 +226,26 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = 0;
+    pos_ = last_rows_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
+    last_rows_ = 0;
+    if (!advance(tokens, n, prompt)) {
+        // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
+        std::string dropped;
+        if (second_) (void) second_->settle(dropped);
+        return false;
+    }
+    pos_ += n;
+    last_rows_ = n;
+    return true;
+}
+
+bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
     const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
@@ -243,8 +256,6 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (prompt) second_->queue(n, pos_, cores);
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
-    pos_ += n;
-    last_rows_ = n;
     return true;
 }
 
