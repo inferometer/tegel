@@ -10,7 +10,7 @@
 //     upstream semantics asks for this extension; when it is absent or its declared conventions do not cover the
 //     model, the adapter refuses the migrated path (in auto mode the model falls back to its upstream kernels).
 //     The generic T4 mixer is NEVER used as a silent convention fallback for qwen35 GDN, including under
-//     INFERRUM_DENSE_BACKEND=force.
+//     TEGEL_DENSE_BACKEND=force.
 //   * Glue operations between stages: token-embedding row gather (BF16 table -> FP32 rows), weighted RMSNorm
 //     (pre-norm before attention/mixer/ffn; upstream offsets already folded) and residual add `acc += src`.
 //     T0 has no generic Elementwise/Norm/Embedding ops yet; the dense adapter calls each glue op when present and

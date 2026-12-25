@@ -65,7 +65,7 @@ def page_routes(router, shared):
             svc = router.shown()
             args = (getattr(svc.engine, "spawn", None) or (None, []))[1]
             build = router.build() or {}
-            engine = {"name": "inferrum", "backend": "cuda", **{k: build[k] for k in ("version", "commit") if build.get(k)}}
+            engine = {"name": "tegel", "backend": "cuda", **{k: build[k] for k in ("version", "commit") if build.get(k)}}
             if flag_value(args, "--mtp"):
                 engine.update(spec_decoding=True, spec_method="mtp")
             model = {"served_ids": [svc.model], "format": "other"}

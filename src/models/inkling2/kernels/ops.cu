@@ -3,7 +3,7 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/prefetch.hpp"  // INFERRUM
+#include "basalt/kernels/prefetch.hpp"  // TEGEL
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
 
@@ -503,9 +503,9 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
             const uint64_t i = o / bytes, ro = o - i * bytes;
             const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
-            // INFERRUM-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
+            // TEGEL-BEGIN: bulk prefetch is sm_90+; old profiles use ordinary L2 hints
             basalt::kernels::bulk_prefetch_l2(src, take);
-            // INFERRUM-END
+            // TEGEL-END
             last = src + take - 16;
             o += take;
         }

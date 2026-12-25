@@ -98,8 +98,9 @@ int main() {
         CHECK(parse_gpu_mode("peer", m, err) && m == GpuMode::Peer);
         CHECK(parse_gpu_mode(" split ", m, err) && m == GpuMode::Split);
         CHECK(parse_gpu_mode("tensor", m, err) && m == GpuMode::Tensor);
-        CHECK(!parse_gpu_mode("auto", m, err));
-        CHECK_STR(err, "gpu-mode \"auto\": expected peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK(parse_gpu_mode("auto", m, err) && m == GpuMode::Auto);
+        CHECK(!parse_gpu_mode("fast", m, err));
+        CHECK_STR(err, "gpu-mode \"fast\": expected peer, split, tensor or auto; see docs/configuration/gpus.md");
         CHECK(!parse_gpu_mode("Peer", m, err));
     }
     // A 5090 and a 5060 Ti, in nvidia-smi order.
@@ -158,7 +159,7 @@ int main() {
         CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
         CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
         CHECK_STR(pick("all", v).error, "gpu all names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
-        CHECK_STR(pick("0,1", v, "auto").error, "gpu-mode \"auto\": expected peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0,1", v, "fast").error, "gpu-mode \"fast\": expected peer, split, tensor or auto; see docs/configuration/gpus.md");
         CHECK_STR(pick("0", v, "peer").error, "gpu-mode peer: gpu names one card (gpu \"0\"); a mode needs two or more");
         CHECK_STR(pick("", v, "split").error, "gpu-mode split: gpu names one card (gpu \"0\"); a mode needs two or more");
         CHECK_STR(pick("1", v, "tensor").error, "gpu-mode tensor: gpu names one card (gpu \"1\"); a mode needs two or more");

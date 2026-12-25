@@ -98,8 +98,8 @@ that a flipped byte is refused.
 
 ```sh
 python3 tools/convert/convert.py \
-  --gguf /mnt/models/inferrum-models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
-  --out /mnt/models/inferrum-models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.basalt \
+  --gguf /mnt/models/tegel-models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --out /mnt/models/tegel-models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.basalt \
   --name "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"
 python3 tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf
 ```

@@ -22,7 +22,7 @@ int main() {
           "Q8_0 rows not a multiple of 32 are refused");
     check(linear_type_error(w, kTypeNvfp4Planes, 17408, 5120).empty(), "NVFP4_PLANES of 128-row blocks runs");
     check(linear_type_error(w, kTypeF8, 6144, 5120).empty(), "F8_E4M3 with 256-value rows runs");
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
     check(linear_type_error(w, kTypeQ2_K, 17408, 5120).empty(), "old-GPU build accepts Q2_K dense");
     check(linear_type_error(w, kTypeQ3_K, 17408, 5120).empty(), "old-GPU build accepts Q3_K dense");
     check(linear_type_error(w, kTypeQ4_K, 17408, 5120).empty(), "old-GPU build accepts Q4_K dense");

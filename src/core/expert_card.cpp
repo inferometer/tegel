@@ -1,0 +1,142 @@
+// src/core/expert_card.cpp - see expert_card.hpp.
+#include "basalt/core/expert_card.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+namespace basalt::core {
+
+namespace {
+
+bool good(cudaError_t e, const char* what, std::string& err) {
+    if (e == cudaSuccess) return true;
+    err = std::string(what) + ": " + cudaGetErrorString(e);
+    return false;
+}
+
+}  // namespace
+
+bool ExpertCard::open(const Setup& s, std::string& err) {
+    s_ = s;
+    if (!good(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
+        !good(cudaStreamCreateWithFlags(&stay_, cudaStreamNonBlocking), "the experts' copy stream", err) ||
+        !good(cudaMalloc(reinterpret_cast<void**>(&ring_mem_), static_cast<size_t>(s.parts) * part_bytes(s.blob_bytes)), "the experts' upload buffer", err))
+        return false;
+    ring_.resize(static_cast<size_t>(s.parts));
+    for (size_t i = 0; i < ring_.size(); ++i) {
+        Part& p = ring_[i];
+        p.dev = ring_mem_ + i * part_bytes(s.blob_bytes);
+        p.stride = s.blob_bytes;
+        if (!good(cudaEventCreateWithFlags(&p.copied, cudaEventDisableTiming), "an event", err) ||
+            !good(cudaEventCreateWithFlags(&p.read, cudaEventDisableTiming), "an event", err))
+            return false;
+    }
+    for (HostPart& h : host_)
+        if (!good(cudaHostAlloc(reinterpret_cast<void**>(&h.mem), part_bytes(s.blob_bytes), cudaHostAllocDefault), "the experts' staging memory", err) ||
+            !good(cudaEventCreateWithFlags(&h.copied, cudaEventDisableTiming), "an event", err))
+            return false;
+    crew_.open(kCopyHelpers);
+    return true;
+}
+
+void ExpertCard::close() {
+    uploads_.close();
+    crew_.close();
+    for (cudaStream_t c : {copy_, stay_})
+        if (c != nullptr) cudaStreamSynchronize(c);
+    for (Part& p : ring_) {
+        if (p.copied != nullptr) cudaEventDestroy(p.copied);
+        if (p.read != nullptr) cudaEventDestroy(p.read);
+    }
+    ring_.clear();
+    if (ring_mem_ != nullptr) cudaFree(ring_mem_);
+    ring_mem_ = nullptr;
+    for (HostPart& h : host_) {
+        cudaFreeHost(h.mem);
+        if (h.copied != nullptr) cudaEventDestroy(h.copied);
+        h = {};
+    }
+    for (cudaStream_t* c : {&copy_, &stay_})
+        if (*c != nullptr) cudaStreamDestroy(std::exchange(*c, nullptr));
+    cache_.close();
+}
+
+bool ExpertCard::ready(HostPart& h, std::string& err) { return good(cudaEventSynchronize(h.copied), "an expert copy", err); }
+
+bool ExpertCard::fill(const std::vector<const uint8_t*>& from, int64_t n_layers, int64_t n_expert, std::string& err) {
+    const int64_t n = static_cast<int64_t>(from.size());
+    if (n == 0) return true;
+    if (!cache_.open(n, n_layers, n_expert, static_cast<int64_t>(s_.blob_bytes), err, s_.stream)) return false;
+    for (int64_t at = 0; at < n; at += kPartExperts) {
+        HostPart& h = host_[next_host_++ % kHostParts];
+        const int64_t m = std::min<int64_t>(kPartExperts, n - at);
+        std::vector<CopyCrew::Piece> pieces;
+        for (int64_t i = 0; i < m; ++i) pieces.push_back({h.mem + static_cast<size_t>(i) * s_.blob_bytes, from[static_cast<size_t>(at + i)], s_.blob_bytes});
+        if (!ready(h, err)) return false;
+        crew_.copy(pieces);
+        for (int64_t i = 0; i < m; ++i)
+            if (!cache_.fill_slot(static_cast<int32_t>(at + i), h.mem + static_cast<size_t>(i) * s_.blob_bytes, copy_, err)) return false;
+        if (!good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
+    }
+    return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err);
+}
+
+bool ExpertCard::time_link(double& speed, std::string& err) {
+    constexpr int kTimes = 4;
+    const size_t n = part_bytes(s_.blob_bytes);
+    if (!good(cudaStreamSynchronize(copy_), "timing the link", err)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kTimes; ++i)
+        if (!good(cudaMemcpyAsync(ring_[0].dev, host_[0].mem, n, cudaMemcpyHostToDevice, copy_), "timing the link", err)) return false;
+    if (!good(cudaStreamSynchronize(copy_), "timing the link", err)) return false;
+    speed = kTimes * static_cast<double>(n) / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool ExpertCard::send(const std::vector<Source>& experts, std::string& err) {
+    if (experts.size() > static_cast<size_t>(kPartExperts) || ahead_ >= parts()) return err = "the experts' upload buffer is full", false;
+    Part& p = ring_[(next_ + static_cast<unsigned>(ahead_)) % ring_.size()];
+    p.experts.clear();
+    std::vector<const uint8_t*> from;
+    std::vector<CopyCrew::Piece> pieces;
+    HostPart& h = host_[next_host_ % kHostParts];
+    for (size_t i = 0; i < experts.size(); ++i) {
+        p.experts.push_back(experts[i].expert);
+        from.push_back(experts[i].from);
+        if (experts[i].pinned) continue;
+        from.back() = h.mem + i * s_.blob_bytes;
+        pieces.push_back({h.mem + i * s_.blob_bytes, experts[i].from, s_.blob_bytes});
+    }
+    if (!pieces.empty()) {
+        ++next_host_;
+        if (!ready(h, err)) return false;
+        crew_.copy(pieces);
+    }
+    if (!good(cudaStreamWaitEvent(copy_, p.read, 0), "an expert copy", err)) return false;
+    for (size_t i = 0; i < from.size(); ++i)
+        if (!good(cudaMemcpyAsync(p.dev + i * s_.blob_bytes, from[i], s_.blob_bytes, cudaMemcpyHostToDevice, copy_), "an expert copy", err)) return false;
+    if (!pieces.empty() && !good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
+    ++ahead_;
+    return good(cudaEventRecord(p.copied, copy_), "an expert copy", err);
+}
+
+ExpertCard::Part& ExpertCard::take() {
+    --ahead_;
+    return ring_[next_++ % ring_.size()];
+}
+bool ExpertCard::wait(const Part& p, std::string& err) { return good(cudaStreamWaitEvent(s_.stream, p.copied, 0), "an expert copy", err); }
+bool ExpertCard::done(const Part& p, std::string& err) { return good(cudaEventRecord(p.read, s_.stream), "the experts' kernels", err); }
+bool ExpertCard::done(const Part& p, const std::vector<Stay>& stay, std::string& err) {
+    if (!done(p, err)) return false;
+    if (stay.empty()) return true;
+    if (!good(cudaStreamWaitEvent(stay_, p.read, 0), "an expert's place", err)) return false;
+    for (const Stay& e : stay)
+        if ((e.keep != nullptr && !good(cudaMemcpyAsync(e.keep, place(e.place), s_.blob_bytes, cudaMemcpyDeviceToHost, stay_), "an expert's way back", err)) ||
+            !good(cudaMemcpyAsync(place(e.place), p.blob(e.at), s_.blob_bytes, cudaMemcpyDeviceToDevice, stay_), "an expert's place", err))
+            return false;
+    return good(cudaEventRecord(p.read, stay_), "an expert's place", err);
+}
+bool ExpertCard::settled(std::string& err) { return good(cudaStreamSynchronize(stay_), "the experts' places", err); }
+
+}  // namespace basalt::core

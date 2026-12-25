@@ -7,7 +7,7 @@
 // compile to F2F on Pascal) but half arithmetic is deliberately avoided: GP104's half ALU is slow and Pascal's fast
 // half path (GP100/P100) is not assumed; accumulations stay FP32.
 //
-// Adapted from the Inferrum Ampere backend's kernels/cvt_ampere.cuh (T4, fork-owned), itself derived from:
+// Adapted from the Tegel Ampere backend's kernels/cvt_ampere.cuh (T4, fork-owned), itself derived from:
 //   * 2TimesMeta/basalt-sm86-port patches/basalt-sm86-upstream-main.patch (MIT):
 //       narrow_bf16.cuh  exact software E4M3->bf16 and bf16x2 multiply fallback;
 //       fp4_cvt.cuh      software E2M1 magnitude table and E4M3 conversion fallback.

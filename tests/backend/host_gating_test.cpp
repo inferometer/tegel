@@ -204,7 +204,7 @@ void test_arch_traits_and_caps_mapping() {
             DeviceCaps caps;
             std::string err;
             CHECK(cuda_caps_from_props(make_props(0, "RTX 4090", 8, 9), caps, &err).status == Status::Refused);
-            CHECK(has(err, "sm_89") && has(err, "Ada") && has(err, "not an Inferrum target") && has(err, profile_name(prof)));
+            CHECK(has(err, "sm_89") && has(err, "Ada") && has(err, "not a Tegel target") && has(err, profile_name(prof)));
             CHECK(has(err, profile_arch_names(prof)));
             CHECK(has(err, "RTX 4090"));
             CHECK(cuda_caps_from_props(make_props(0, "", 9, 0), caps, &err).status == Status::Refused);
@@ -212,11 +212,11 @@ void test_arch_traits_and_caps_mapping() {
             CHECK(cuda_caps_from_props(make_props(0, "", 10, 0), caps, &err).status == Status::Refused);
             CHECK(has(err, "sm_100") && has(err, "Blackwell datacenter"));
             CHECK(cuda_caps_from_props(make_props(0, "RTX 5090", 12, 0), caps, &err).status == Status::Refused);
-            CHECK(has(err, "sm_120") && has(err, "Blackwell") && has(err, "not supported by Inferrum old-GPU builds"));
+            CHECK(has(err, "sm_120") && has(err, "Blackwell") && has(err, "not supported by Tegel old-GPU builds"));
             CHECK(cuda_caps_from_props(make_props(0, "", 12, 1), caps, &err).status == Status::Refused);
             CHECK(has(err, "sm_121") && has(err, "Blackwell"));
             CHECK(cuda_caps_from_props(make_props(0, "", 5, 2), caps, &err).status == Status::Refused);
-            CHECK(has(err, "sm_52") && has(err, "not a supported Inferrum CUDA target"));
+            CHECK(has(err, "sm_52") && has(err, "not a supported Tegel CUDA target"));
             CHECK(cuda_caps_from_props(make_props(0, "", 0, 0), caps, &err).status == Status::Refused);
             CHECK(has(err, "unknown compute capability"));
             // out is cleared even when pre-populated

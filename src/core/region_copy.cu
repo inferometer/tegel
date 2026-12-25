@@ -6,10 +6,10 @@
 namespace basalt::core {
 namespace {
 
-// INFERRUM-BEGIN: pre-sm_70 kernel parameter space is capped at 4096 bytes (CUDA 12+ allows 32 KiB only from
+// TEGEL-BEGIN: pre-sm_70 kernel parameter space is capped at 4096 bytes (CUDA 12+ allows 32 KiB only from
 // sm_70).  Old-GPU profiles carry sm_60/61 so a region entry (24 bytes) uses 160 regions plus the count to keep
 // Batch under the cap; the upstream single-CC profile keeps the original 256-region batches.
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 constexpr int kLaunchRegions = 160;   // regions one launch takes (its arguments by value, under 4 KiB)
 #else
 constexpr int kLaunchRegions = 256;   // regions one launch takes (its arguments by value)
@@ -33,11 +33,11 @@ struct SpanBatch {
     uint64_t bytes[kLaunchSpans] = {};
 };
 
-#if defined(BASALT_INFERRUM_OLDGPU)
+#if defined(BASALT_TEGEL_OLDGPU)
 static_assert(sizeof(Batch) <= 4096, "by-value kernel parameter must fit the pre-sm_70 4096-byte parameter space");
 #endif
 static_assert(sizeof(SpanBatch) <= 4096, "by-value kernel parameter must fit the pre-sm_70 4096-byte parameter space");
-// INFERRUM-END
+// TEGEL-END
 
 __device__ inline void copy_span_stage(uint8_t* __restrict__ to, const uint8_t* __restrict__ from, uint64_t n,
                                        uint64_t bx, uint64_t gx) {

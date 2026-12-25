@@ -33,9 +33,9 @@ namespace basalt::dense {
 // many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
 constexpr int kWindow = 32;   // rows one session's decode window holds
-// INFERRUM-BEGIN: smaller prompt chunk on a layer split, so both cards' prompt scratch fits 8 GiB cards (T2)
+// TEGEL-BEGIN: smaller prompt chunk on a layer split, so both cards' prompt scratch fits 8 GiB cards (T2)
 constexpr int kSplitChunk = 512;   // tokens a layer-split prompt chunk reads at once
-// INFERRUM-END
+// TEGEL-END
 /// The rows a batch window of `sessions` sessions holds (model::batch_window_rows): every session's window side by side, at
 /// most kBatch, in whole groups of the window products.
 constexpr int window_rows(int sessions) {
@@ -168,19 +168,19 @@ struct Options {
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
-    // INFERRUM-BEGIN: layer-split prompt chunk rows (0: dense kChunk; layer split sets kSplitChunk) (T2)
+    // TEGEL-BEGIN: layer-split prompt chunk rows (0: dense kChunk; layer split sets kSplitChunk) (T2)
     int prompt_chunk = 0;
-    // INFERRUM-END
+    // TEGEL-END
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
-    // INFERRUM-BEGIN: backend stage-op migration (T5).  Per-card process-owned backend devices (matched to a Model's
+    // TEGEL-BEGIN: backend stage-op migration (T5).  Per-card process-owned backend devices (matched to a Model's
     // CUDA ordinal by DeviceCaps::device_index; a single entry with index < 0 matches any card, for host tests).
     std::vector<backend::Device*> backend_devices;
     /// Legacy compatibility field: ignored by the dense adapter.  Upstream-convention GDN (qwen35) now always
     /// requires a registered dense extension with matching declared conventions, including under
-    /// INFERRUM_DENSE_BACKEND=force; the generic T4 MixerOps is never run as a mismatched GDN fallback.
+    /// TEGEL_DENSE_BACKEND=force; the generic T4 MixerOps is never run as a mismatched GDN fallback.
     bool backend_allow_generic_mixer = false;
-    // INFERRUM-END
+    // TEGEL-END
 };
 
 class Model;

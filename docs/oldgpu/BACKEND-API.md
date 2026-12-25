@@ -1,4 +1,4 @@
-# Inferrum backend T0 drafter / ZHA API (D0)
+# Tegel backend T0 drafter / ZHA API (D0)
 
 This note documents the T0 host boundary additions for D0 (API-only: no kernels, model config or
 backend arch wiring). Stage ABI version is `kStageApiVersion = 2`; the appended fields/values keep
@@ -83,7 +83,7 @@ no GPU kernels. Model adapter pack-section detection and arm-list population are
   before launch (stream-synchronizing; graph capture unsupported); `ZhaLayer::owner_generation`
   makes `ZhaOps::attend` refuse stale/foreign/modified layers after release; `release()`
   synchronizes the allocation device before freeing. Host test `backend_zha_test` and GPU test
-  `inferrum_zha_gpu_test` exist; details, exact memory/PCIe formulas, validation results, API
+  `tegel_zha_gpu_test` exist; details, exact memory/PCIe formulas, validation results, API
   additions and Z2-Z6 remaining work are in [ZHA.md](ZHA.md). Model adapters are not wired yet; no
   generic codec/attention path accepts `--kv zha` today.
 
@@ -269,7 +269,7 @@ and the new fields are appended to existing tables).
   `IQ1_S/IQ1_M` remain the only `scalar_repack_fallback_format` formats. Host tests:
   `tests/backend/backend_lowbit_decode_test.cpp` (byte-exact vs `codec::dequantize_block` and IQ
   vectors) and updated codec/arch suite expectations.
-- `src/models/qwen35/meta.hpp` accepts the preserved low-bit types on `BASALT_INFERRUM_OLDGPU` with
+- `src/models/qwen35/meta.hpp` accepts the preserved low-bit types on `BASALT_TEGEL_OLDGPU` with
   whole-block column checks; upstream non-old-GPU builds still refuse them.
 - `src/models/qwen35/backend_ext_kernels.cu` decodes any registered low-bit GDN projection format
   in its GEMM kernel via `backend::lowbit::decode_elem` (Q8_0 keeps a fast path). The scalar
@@ -285,7 +285,7 @@ and the new fields are appended to existing tables).
 - `src/dense/backend_plan.hpp` builds one `ModelPlans` per card over its `[layer_begin, layer_end)`
   range (head/sample owned by the card holding layer 0), rejects split cards whose extension lacks
   the hand-off callbacks, and allows multi-card only for `GpuMode::Split` (peer/tensor fall back in
-  auto mode and are refused in `INFERRUM_DENSE_BACKEND=force`). `src/dense/backend_run.hpp` runs
+  auto mode and are refused in `TEGEL_DENSE_BACKEND=force`). `src/dense/backend_run.hpp` runs
   the peer window/chunk graph first on the mapped hand-off, then the main graph, including middle
   cards of a 3+ card chain.
 - `src/models/qwen35/loaded.cpp` opens one backend `Device` per card (mixed-arch supported) and

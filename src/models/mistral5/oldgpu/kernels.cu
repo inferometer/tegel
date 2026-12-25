@@ -1,6 +1,8 @@
 // src/models/mistral5/oldgpu/kernels.cu - see kernels.hpp.
 #include "models/mistral5/oldgpu/kernels.hpp"
 
+#include "models/mistral5/oldgpu/attend_part.hpp"
+
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -13,7 +15,7 @@ namespace {
 
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr int kHeads = kSdsaMaxHeads, kIdxHeads = 4;
-constexpr int kChunk = 256;   ///< keys a block takes
+constexpr int kChunk = kAttendKeys;   ///< keys a block takes
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -92,15 +94,15 @@ __device__ __forceinline__ uint32_t fp8_round(const float (&v)[4], float& scale)
 }
 
 /// Block per row: warp 0 the key's layernorm and codes, warps 1.. a query head each. Lane l holds values 4l..4l+3.
-__global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
-                                   const float* __restrict__ kn, const float* __restrict__ kb, float eps, int heads,
+__global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ k, int64_t ld_k,
+                                   const float* __restrict__ w, int64_t ld_w, const float* __restrict__ kn, const float* __restrict__ kb, float eps, int heads,
                                    float head_scale, uint8_t* __restrict__ idx, float* __restrict__ qf,
                                    float* __restrict__ qw) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t r = blockIdx.x;
     float v[4], scale;
     if (warp == 0) {
-        const float* x = kw + r * ld_kw;
+        const float* x = k + r * ld_k;
         float s = 0.f, var = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = x[4 * lane + i], s += v[i];
@@ -119,7 +121,7 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] = q[h * kIdxDim + 4 * lane + i];
     reinterpret_cast<float4*>(qf + h * kIdxDim)[lane] = e4m3x4(fp8_round(v, scale));
-    if (lane == 0) qw[h] = kw[r * ld_kw + kIdxDim + (warp - 1)] * scale * head_scale;
+    if (lane == 0) qw[h] = w[r * ld_w + (warp - 1)] * scale * head_scale;
 }
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
@@ -167,17 +169,11 @@ __global__ void idx_scores_kernel(const float* __restrict__ qf, const float* __r
 
 // ---- attention --------------------------------------------------------------------------------------------------------
 
-/// One chunk's softmax state: per head the largest score, the sum of exp(score - largest) and the values' sum.
-struct Part {
-    float m[kHeads], l[kHeads];
-    float o[kHeads][kSdsaHeadDim];
-};
-
 __device__ __forceinline__ int64_t key_at(const int32_t* sel, int64_t i) { return sel ? sel[i] : i; }
 
 __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                               const int32_t* __restrict__ sel, int top_k, float scale, const uint16_t* __restrict__ kv,
-                              int chunks, Part* __restrict__ parts) {
+                              int chunks, AttendPart* __restrict__ parts) {
     __shared__ float4 sq[kHeads][kSdsaHeadDim / 4];
     __shared__ __align__(16) float p[kChunk][kHeads];
     __shared__ int32_t at[kChunk];
@@ -257,20 +253,20 @@ __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const i
             o[4 * g + 3] = fmaf(w.w, v, o[4 * g + 3]);
         }
     }
-    Part& out = parts[r * chunks + blockIdx.x];
+    AttendPart& out = parts[r * chunks + blockIdx.x];
     if (t < kHeads) out.m[t] = sm[t], out.l[t] = sl[t];
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) out.o[h][t] = o[h];
 }
 
 /// A block a (head, row): the chunks' states in order.
-__global__ void merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks, const Part* __restrict__ parts,
+__global__ void merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks, const AttendPart* __restrict__ parts,
                              float* __restrict__ out) {
     const int h = blockIdx.x, t = threadIdx.x;
     const size_t r = blockIdx.y;
     const int64_t n = min(static_cast<int64_t>(pos[r]) + 1, static_cast<int64_t>(top_k));
     const int used = static_cast<int>((n + kChunk - 1) / kChunk);
-    const Part* p = parts + r * chunks;
+    const AttendPart* p = parts + r * chunks;
     float top = -INFINITY, l = 0.0f, o = 0.0f;
     for (int c = 0; c < used; ++c) top = fmaxf(top, p[c].m[h]);
     for (int c = 0; c < used; ++c) {
@@ -375,6 +371,11 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
     for (int i = 0, c = t; c < width; ++i, c += kThreads) out[r * width + c] = s[i] * inv * norm[c];
 }
 
+__global__ void move_rows_kernel(const float* __restrict__ from, float* __restrict__ to, const int32_t* __restrict__ dst, int width) {
+    const size_t r = blockIdx.x, d = dst ? dst[r] : r;
+    for (int c = threadIdx.x; c < width; c += kThreads) to[d * width + c] = from[r * width + c];
+}
+
 int chunks_of(int64_t keys) { return static_cast<int>((keys + kChunk - 1) / kChunk); }
 
 }  // namespace
@@ -385,33 +386,37 @@ void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows
     check("kv_store");
 }
 
-void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
-                 int64_t pos0, int rows, int heads, float head_scale, const Cache& c, float* qf, float* qw, void* stream) {
+void idx_prepare(const float* q, const float* k, int64_t ld_k, const float* w, int64_t ld_w, const float* k_norm,
+                 const float* k_bias, float eps, int64_t pos0, int rows, int heads, float head_scale, const Cache& c, float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
     idx_prepare_kernel<<<rows, (1 + heads) * 32, 0, (cudaStream_t) stream>>>(
-        q, kw, ld_kw, k_norm, k_bias, eps, heads, head_scale, c.idx + static_cast<size_t>(pos0) * kIdxRowBytes, qf, qw);
+        q, k, ld_k, w, ld_w, k_norm, k_bias, eps, heads, head_scale, c.idx + static_cast<size_t>(pos0) * kIdxRowBytes, qf, qw);
     check("idx_prepare");
 }
 
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int64_t keys, const Cache& c, float* scores,
-                int64_t ld, void* stream) {
+                int64_t ld, bool prompt, void* stream) {
     if (rows <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned x = static_cast<unsigned>(chunks_of(keys));
-    if (rows == 1) idx_scores_kernel<1><<<dim3(x, 1), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
+    static const bool cores = has_prompt_attend();
+    if (prompt && cores) prompt_scores(qf, qw, pos, rows, keys, c.idx, scores, ld, stream);
+    else if (rows == 1) idx_scores_kernel<1><<<dim3(x, 1), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     else idx_scores_kernel<8><<<dim3(x, (rows + 7) / 8), kThreads, 0, s>>>(qf, qw, pos, rows, keys, c.idx, scores, ld);
     check("idx_scores");
 }
 
-size_t attend_scratch_bytes(int rows, int64_t keys) { return static_cast<size_t>(rows) * chunks_of(keys) * sizeof(Part); }
+size_t attend_scratch_bytes(int rows, int64_t keys) { return static_cast<size_t>(rows) * chunks_of(keys) * sizeof(AttendPart); }
 
 void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
-            const Cache& c, int64_t keys, void* scratch, float* out, void* stream) {
+            const Cache& c, int64_t keys, void* scratch, float* out, bool prompt, void* stream) {
     if (rows <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const int chunks = chunks_of(std::min<int64_t>(keys, top_k));
-    Part* parts = static_cast<Part*>(scratch);
-    attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
+    AttendPart* parts = static_cast<AttendPart*>(scratch);
+    static const bool cores = has_prompt_attend();
+    if (prompt && cores) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
+    else attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
     merge_kernel<<<dim3(kHeads, rows), kThreads, 0, s>>>(pos, top_k, chunks, parts, out);
     check("attend");
 }
@@ -437,6 +442,12 @@ void latent_combine_split(const float* e, const float* host, const uint8_t* off,
     if (width > 4 * kThreads) throw std::runtime_error("mistral5 latent_combine: too wide");
     combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void move_rows(const float* from, float* to, const int32_t* dst, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    move_rows_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(from, to, dst, width);
+    check("move_rows");
 }
 
 }  // namespace basalt::models::mistral5::oldgpu

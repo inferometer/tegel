@@ -3,9 +3,9 @@
 // Three settings mean the same in the server, the engine and basalt-bench:
 //   gpu         unset: the first visible card alone (one warning names the others when there are any);
 //               A,B,...: exactly these cards, in this order, the first is the main card; all: every visible card, in order;
-//   gpu-mode    peer, split or tensor: what the cards do together. Required with two or more cards, refused with one;
+//   gpu-mode    peer, split, tensor or auto: what the cards do together. Required with two or more cards, refused with one;
 //   gpu-share   one positive number per card, in the order of gpu: their relative shares. Refused with one card.
-// Nothing is picked for the user: a setting the run cannot honour is refused with the reason (architecture/multi-gpu.md).
+// Nothing is picked for the user unless asked for (gpu-mode auto, for a model that knows which mode fits): a setting the run cannot honour is refused with the reason (architecture/multi-gpu.md).
 // Cards are numbered as nvidia-smi numbers them; under CUDA_VISIBLE_DEVICES the numbers count within that list. The
 // choice is made before any CUDA call and narrows CUDA_VISIBLE_DEVICES to the chosen cards, main first, so the engine
 // always runs on device 0 with the rest after it. The decisions are pure functions over a card table.
@@ -27,9 +27,9 @@ struct GpuCard {
     uint64_t vram = 0;              ///< bytes; 0 when unknown
 };
 
-/// What the cards do together: One is a single card (no gpu-mode).
-enum class GpuMode { One, Peer, Split, Tensor };
-/// "" for One, else "peer", "split" or "tensor".
+/// What the cards do together: One is a single card (no gpu-mode); Auto leaves peer or split to the model.
+enum class GpuMode { One, Peer, Split, Tensor, Auto };
+/// "" for One, else "peer", "split", "tensor" or "auto".
 const char* gpu_mode_name(GpuMode m);
 
 /// The `gpu` setting as written.
@@ -43,7 +43,7 @@ struct GpuSpec {
 /// Parses "", "all" or "A,B,..."; false with `err` naming what is wrong.
 bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err);
 
-/// Parses "" (One) or "peer", "split" or "tensor"; false with `err` for anything else.
+/// Parses "" (One) or "peer", "split", "tensor" or "auto"; false with `err` for anything else.
 bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
 /// Memory a planned start counts as free on one card, by its --gpu number (--plan-reclaim-mib).
@@ -87,6 +87,7 @@ struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
     bool split_main_first = false;  ///< its split fills the main card first (GpuCards::main_first)
+    bool chooses = false;           ///< it runs auto: peer or split, by what fits
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

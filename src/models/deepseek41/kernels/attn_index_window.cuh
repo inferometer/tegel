@@ -235,8 +235,8 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
 }
 
 // Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position.
-#if defined(BASALT_INFERRUM_OLDGPU)
-// INFERRUM-BEGIN: old-GPU profiles have no thread-block clusters. Same launch geometry; block 0 runs all
+#if defined(BASALT_TEGEL_OLDGPU)
+// TEGEL-BEGIN: old-GPU profiles have no thread-block clusters. Same launch geometry; block 0 runs all
 // kIdxDim rows over its 16 warps (same warp_sum and the same block_sum over 512 threads as the cluster's rank 0).
 __global__ void __launch_bounds__(32 * kKeyRows)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
@@ -319,7 +319,7 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
     }
 }
 
-#endif  // BASALT_INFERRUM_OLDGPU
-// INFERRUM-END
+#endif  // BASALT_TEGEL_OLDGPU
+// TEGEL-END
 }  // namespace
 }  // namespace basalt::models::deepseek41

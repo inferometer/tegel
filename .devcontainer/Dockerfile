@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
-# Inferrum dev container: Ubuntu 24.04 + distro g++-13, CMake, Ninja, Python 3 with numpy.
+# Tegel dev container: Ubuntu 24.04 + distro g++-13, CMake, Ninja, Python 3 with numpy.
 #
 # CUDA 12.9 (legacy profile) and CUDA 13.0 (modern profile) are not baked into the image:
 # they are read-only host bind mounts at /opt/cuda-12.9 and /opt/cuda-13.0 (see
 # .devcontainer/devcontainer.json and tools/oldgpu/container.sh). tools/oldgpu/setup-cuda-overlays.sh
-# creates lightweight clean-header overlay toolkit roots under /opt/inferrum/toolkits, so the
+# creates lightweight clean-header overlay toolkit roots under /opt/tegel/toolkits, so the
 # container does not depend on a host-patched crt/math_functions.h.
 FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
 
@@ -32,6 +32,6 @@ RUN set -eux; \
     python3 -c 'import numpy, pytest; print("numpy", numpy.__version__, "pytest", pytest.__version__)'
 
 # Writable location for the clean-header CUDA overlay roots created at container start.
-RUN mkdir -p /opt/inferrum/toolkits \
-    && chown vscode:vscode /opt/inferrum/toolkits
-ENV INFERRUM_TOOLKIT_OVERLAY_DIR=/opt/inferrum/toolkits
+RUN mkdir -p /opt/tegel/toolkits \
+    && chown vscode:vscode /opt/tegel/toolkits
+ENV TEGEL_TOOLKIT_OVERLAY_DIR=/opt/tegel/toolkits

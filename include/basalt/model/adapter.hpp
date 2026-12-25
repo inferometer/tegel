@@ -11,9 +11,9 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
-// INFERRUM-BEGIN: backend boundary requirements hook
+// TEGEL-BEGIN: backend boundary requirements hook
 #include "basalt/backend/plan.hpp"
-// INFERRUM-END
+// TEGEL-END
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -630,10 +630,10 @@ public:
     virtual ModelDesc describe(const GgufFile& meta) const = 0;
     /// The model a start runs, before its plan; null for a model with its own start (run()).
     virtual std::unique_ptr<LoadedModel> make_model() const { return nullptr; }
-    // INFERRUM-BEGIN: backend capability requirements (stage mask + capture policy) used for plan-time gating;
+    // TEGEL-BEGIN: backend capability requirements (stage mask + capture policy) used for plan-time gating;
     // default leaves upstream adapters unchanged (no explicit requirements).
     virtual backend::Requirements backend_requirements() const { return {}; }
-    // INFERRUM-END
+    // TEGEL-END
     /// The start: the model's plan, the bytes it queued announced as the start's total and placed in one pass, its attach;
     /// then the load bar ends.
     Result start(const LoadRequest& req, Started& out) const;

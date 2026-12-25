@@ -239,8 +239,12 @@ int main(int argc, char** argv) {
     }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();
+#if defined(BASALT_TEGEL_OLDGPU)
+        check(gm.peer == 2 && gm.split == 2 && gm.tensor == 0, "mistral5 on old GPUs: one helper card, or a split over two");
+#else
         check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
               "mistral5 peer takes the main card and five peers, no split");
+#endif
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
@@ -276,7 +280,11 @@ int main(int argc, char** argv) {
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},
         {"glm5next", {}, {}},
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"mistral5", {"fp16"}, {}},
+#else
         {"mistral5", {"fp8", "int8"}, {}},
+#endif
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"nemotronh", {"fp16"}, {}},
     };
@@ -402,6 +410,12 @@ int main(int argc, char** argv) {
         }
         check(shaped, "docs: the `kv` row reads as `Model: values` groups and `Model default` entries");
         for (const auto& [arch, supported] : kv_declared) {
+#if defined(BASALT_TEGEL_OLDGPU)
+            if (arch == "mistral5") {   // the row lists the upstream build's formats, its text this one's
+                check(row.find("an old-GPU build takes `fp16` alone") != std::string::npos, "docs: the `kv` row names mistral5's format on an old-GPU build");
+                continue;
+            }
+#endif
             if (supported.empty()) {
                 check(doc_supported.count(arch) == 0, (std::string("docs: ") + arch + " takes no --kv and the row names no values for it").c_str());
                 continue;
