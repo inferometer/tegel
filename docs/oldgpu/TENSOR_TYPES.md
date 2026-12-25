@@ -110,14 +110,28 @@ decoder.
 | Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, in answers up to 64 tokens |
 | Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
-| IQ1_S, IQ1_M | refused | | refused | |
+| IQ1_S, IQ1_M | fast | fast | refused | yes |
 | NVFP4, MXFP8 | refused | | refused | |
 
 - "Refused" means that the program stops at the start and names the type. Every type that loads runs with messages of any
   length: the kernel tests compute each expert type on the card and compare it with the CPU.
+- The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
+  n-gram table of UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
+
+UD-IQ1_S on an RTX 3070 against llama.cpp (14e7c7a) on the CPU, with the same GGUF and 2,000 tokens of one text:
+
+| Read | Rows compared | Mean KL | Median | Largest | Same top token |
+|---|---|---|---|---|---|
+| one token at a time | 2,000 | 0.0105 | 0.0045 | 0.44 | 1,911 |
+| in chunks of 100 | 20 | 0.0112 | 0.0055 | 0.051 | 20 |
+
+Read in messages of 7 or of 40 tokens, the logits after each message have the bits of the reading by single tokens (336 rows).
+The loss a token is 1.411 with llama.cpp and 1.412 here. llama.cpp's CPU path rounds the inputs of every quantized matrix to 8 bits,
+the reading by single tokens here does not, so part of the KL is that rounding. The weights are the same: 177 million IQ1_S and
+IQ1_M values of the file, every 97th row, are decoded to ggml's bits.
 
 ## Models on the shared expert tier
 
@@ -146,6 +160,7 @@ its own size only.
 | Pack | Experts | Other quantized matrices |
 |---|---|---|
 | Qwen4-35B-A3B UD-IQ4_XS | IQ4_XS, Q4_K, a few Q5_K | Q8_0, Q6_K, Q5_K, BF16 |
+| Qwen4-35B-A3B UD-IQ1_S | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, a few Q4_K | Q4_K, Q5_K, Q8_0, BF16 |
 | Qwen4-35B-A3B GSQ-RCO-Q3_K, one question of 36 tokens on an RTX 2070 SUPER | Q3_K, Q2_K, a few Q2_0 and Q5_K | Q8_0, Q4_K, BF16 |
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
@@ -169,6 +184,8 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
+- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is
+  probably also the least accurate; that has not been measured, and its speed not either.
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. An IQ3 build only when the RAM is too
   small for that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is
   expected (inferred from the kernels' times; no timed run yet).
