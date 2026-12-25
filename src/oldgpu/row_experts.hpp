@@ -6,6 +6,7 @@
 #include "backend/common/mx_gemm.hpp"
 #include "oldgpu/down_by_column.hpp"
 #include "oldgpu/expert_product.hpp"
+#include "oldgpu/row_types.hpp"
 
 namespace basalt::oldgpu {
 
@@ -36,8 +37,6 @@ private:
 };
 
 constexpr int kItemsInLaunch = 64;   ///< items that travel in a launch's arguments
-/// Whether row_experts reads experts of these ggml types. NVFP4 goes with itself only, in gated experts.
-bool row_formats(int up_type, int down_type, bool gated);
 /// Bytes behind an expert's down rows: NVFP4 experts have their scales {gate, up, down, 0} there, in FP32.
 size_t scale_tail(int up_type, int down_type);
 /// One layer's experts in FP32: h[i] = the activation of items[i].blob's gate and up rows times x[items[i].row], then

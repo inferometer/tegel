@@ -720,10 +720,16 @@ struct ExpertShape {
     QuantFormat gu, down;
     int N, F;
 };
-/// `some`, and every type an expert may have for which `reads` holds, on both sides.
-std::vector<ExpertShape> with_every_type(std::vector<ExpertShape> some, const std::function<bool(QuantFormat)>& reads) {
-    for (int type = 0; type < 256; ++type)
-        if (const QuantFormat f = backend::quant_format_from_type(static_cast<uint16_t>(type)); oldgpu::row_formats(type, type, true) && reads(f)) some.push_back({f, f, 2048, 512});
+/// `some`, and every type an expert may have for which `reads` holds, on both sides; prints which `what` runs.
+std::vector<ExpertShape> with_every_type(std::vector<ExpertShape> some, const char* what, const std::function<bool(QuantFormat)>& reads) {
+    std::string in, not_in;
+    for (int type = 0; type < 256; ++type) {
+        if (!oldgpu::experts_refused(type, type, true).empty()) continue;
+        const QuantFormat f = backend::quant_format_from_type(static_cast<uint16_t>(type));
+        (reads(f) ? in : not_in) += std::string(" ") + backend::quant_format_name(f);
+        if (reads(f)) some.push_back({f, f, 2048, 512});
+    }
+    std::printf("  %s, types:%s; not:%s\n", what, in.c_str(), not_in.empty() ? " none" : not_in.c_str());
     return some;
 }
 /// The bytes behind an expert's down rows; `to` gets NVFP4's scales there.
@@ -744,7 +750,7 @@ void test_routed_experts() {
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::F16, QuantFormat::F32, 2048, 512}, {QuantFormat::F32, QuantFormat::F16, 2048, 512},
         {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
-        [](QuantFormat) { return true; });
+        "card experts", [](QuantFormat) { return true; });
     const int rows = 3, top_k = 4, n_expert = 6;
     for (const ExpertShape& sh : shapes) {
         const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
@@ -797,15 +803,23 @@ void test_routed_experts() {
         check(finite, name + " expert outputs are finite");
         check(std::memcmp(got.data(), slots.data(), slots.size() * 4) == 0, name + " card expert has the CPU's bits");
 
-        // the same items as runs that share a blob
+        // more items than travel in a launch: one by one, and as runs that share a blob
         {
+            std::vector<int32_t> every(static_cast<size_t>(rows * n_expert));
+            for (size_t i = 0; i < every.size(); ++i) every[i] = static_cast<int32_t>(i) % n_expert;
+            std::vector<float> pairs(every.size() * static_cast<size_t>(sh.N)), want;
+            ca.slot_out = pairs.data(), ca.ids = every.data(), ca.top_k = n_expert;
+            check(backend::common::run_cpu_expert(ca, "test").ok(), "cpu experts run");
             std::vector<backend::mx::Item> shared;
             backend::mx::Runs runs;
-            runs.n4 = 17, runs.n2 = 2, runs.n1 = 3;   // more items than travel in a launch
+            runs.n4 = 17, runs.n2 = 2, runs.n1 = 3;
             int e = 0;
             for (int r = 0; r < runs.n4 + runs.n2 + runs.n1; ++r) {
-                for (int j = 0, len = r < runs.n4 ? 4 : r < runs.n4 + runs.n2 ? 2 : 1; j < len; ++j)
+                for (int j = 0, len = r < runs.n4 ? 4 : r < runs.n4 + runs.n2 ? 2 : 1; j < len; ++j) {
                     shared.push_back({dblobs + e * step, j % rows, static_cast<int32_t>(shared.size())});
+                    const auto at = pairs.begin() + static_cast<int64_t>((j % rows) * n_expert + e) * sh.N;
+                    want.insert(want.end(), at, at + sh.N);
+                }
                 e = (e + 1) % n_expert;
             }
             backend::mx::Runs single;
@@ -814,7 +828,8 @@ void test_routed_experts() {
             float *one = dev_zero<float>(rn), *many = dev_zero<float>(rn);
             row_experts(sh.gu, sh.down, sh.N, sh.F, shared, single, dx, one);
             row_experts(sh.gu, sh.down, sh.N, sh.F, shared, runs, dx, many);
-            same("routed experts in runs", fetch(many, rn), fetch(one, rn));
+            const auto bits = [&](float* got) { return std::memcmp(fetch(got, rn).data(), want.data(), rn * sizeof(float)) == 0; };
+            check(bits(one) && bits(many), name + " card experts have the CPU's bits in " + std::to_string(shared.size()) + " items, alone and in runs");
         }
 
         const float* host_slots = dev(slots);
@@ -990,7 +1005,7 @@ void test_prompt_products() {
         {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
-        [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}); });   // the others run as in test_routed_experts
+        "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}); });   // the others run as in test_routed_experts
     for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;
         const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;

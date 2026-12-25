@@ -259,8 +259,11 @@ std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounde
     for (const ExpertLayer& l : shape_.layers) {
         backend::common::cpu_rows_fast(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in);
         backend::common::cpu_rows_fast(backend::quant_format_from_type(static_cast<uint16_t>(l.down_type)), shape_.n_ff);
-        if (!Products::mxfp4(shape_, l, act_) && (!row_formats(l.up_type, l.down_type, shape_.gated) || !reads(l.up_type, shape_.n_in) || !reads(l.down_type, shape_.n_ff)))
-            return err = std::string(who_) + ": experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " in this size have no product on this card", nullptr;
+        if (!Products::mxfp4(shape_, l, act_)) {
+            if (err = experts_refused(l.up_type, l.down_type, shape_.gated); !err.empty()) return err = std::string(who_) + ": experts' " + err, nullptr;
+            if (!reads(l.up_type, shape_.n_in) || !reads(l.down_type, shape_.n_ff))
+                return err = std::string(who_) + ": experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " in this size have no product on this card", nullptr;
+        }
         const size_t one = static_cast<size_t>(shape_.n_ff * backend::common::cpu_detail::format_row_bytes(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in));
         if (l.up_at != (shape_.gated ? one : 0) || l.down_at != l.up_at + one) return err = std::string(who_) + ": an expert's matrices do not follow one another", nullptr;
         if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;

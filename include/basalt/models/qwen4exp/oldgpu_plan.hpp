@@ -30,8 +30,8 @@
 namespace basalt::models::qwen4exp::oldgpu {
 
 /// Parsed `experts.layout` section (v5: `# experts v5: layer gu_type d_type offset blob_bytes (n_expert N, total B)`
-/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  Supports the layout
-/// the Qwen4 converter writes; unknown/older formats are refused with the offending line.
+/// then one `layer gu_type d_type offset blob_bytes` line per layer; types are GGUF type ids).  In v6 an NVFP4 blob ends
+/// in its scales; v7 adds the type of the up rows, v8 lines for experts of one layer with types of their own.
 struct ExpertsLayoutSummary {
     int64_t n_layers = 0;
     int64_t n_expert = 0;
@@ -39,6 +39,7 @@ struct ExpertsLayoutSummary {
     std::vector<backend::QuantFormat> gate_up_fmt;
     std::vector<backend::QuantFormat> down_fmt;
     std::vector<uint64_t> blob_bytes;
+    std::vector<uint64_t> offsets;   ///< of each layer in the section, each at the end of the one before
 
     /// True when every layer has the same expert formats and blob size (the local UD-IQ4_XS pack: IQ4_XS / Q4_K,
     /// 1,703,936 B).
@@ -47,11 +48,9 @@ struct ExpertsLayoutSummary {
     uint64_t expert_count() const;
 };
 
-/// Whether a comment line begins an experts.layout this runtime reads: v5, or v6, whose NVFP4 blobs end in their scales.
-bool experts_header(const std::string& line);
-/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not 0..n-1,
-/// types are unknown, or the totals disagree.
-bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err);
+/// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not `first`, `first` + 1
+/// and so on, types are unknown, the totals disagree, or the experts of one layer or their gate and up rows differ in type.
+bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first = 0);
 
 /// Format roles and byte census of a Qwen4 pack needed by the old-GPU planner.  Populated from a `.basalt`
 /// pack's meta/sections by the loader gate; synthetic values are used by host tests.

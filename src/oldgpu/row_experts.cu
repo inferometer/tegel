@@ -158,22 +158,7 @@ bool launched(const char* what, std::string& err) {
     return e == cudaSuccess;
 }
 
-bool row_format(int type) {
-    switch (backend::quant_format_from_type(static_cast<uint16_t>(type))) {
-#define KNOWN(F) case QuantFormat::F:
-        OLDGPU_ROW_FORMATS(KNOWN)
-#undef KNOWN
-        return true;
-        default: return false;
-    }
-}
-
 }  // namespace
-
-bool row_formats(int up_type, int down_type, bool gated) {
-    if (up_type == kNvfp4 || down_type == kNvfp4) return gated && up_type == down_type;
-    return row_format(up_type) && row_format(down_type);
-}
 
 size_t scale_tail(int up_type, int down_type) { return up_type == kNvfp4 && down_type == kNvfp4 ? 4 * sizeof(float) : 0; }
 
@@ -181,7 +166,7 @@ bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, Exp
                  mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
     const int n = runs.items();
     if (n <= 0) return true;
-    if (!row_formats(l.up_type, l.down_type, e.gated)) return err = "experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " have no FP32 product", false;
+    if (err = experts_refused(l.up_type, l.down_type, e.gated); !err.empty()) return false;
     Step p{};
     p.act = act;
     if (n <= kItemsInLaunch) {

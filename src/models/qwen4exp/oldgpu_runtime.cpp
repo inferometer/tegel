@@ -1176,99 +1176,30 @@ bool OldGpuQwen4Runtime::read_dense_index(const core::ModelFile& file, const pla
     return true;
 }
 
-/// The layout of an experts section (v5 and v6: a line per layer: layer gu_type down_type offset blob_bytes), whose layers are `first` on.
+/// The layout of an experts section, whose layers are `first` on.
 bool OldGpuQwen4Runtime::read_expert_layout(const core::ModelFile& file, const std::string& section, int64_t first,
                                             std::vector<ExpertLayoutRow>& out) {
     const uint64_t bytes = file.find(section) != nullptr ? file.find(section)->bytes : 0;
-    std::vector<uint8_t> layout_bytes;
-    if (!file.read(section + ".layout", layout_bytes, err_)) return false;
-    std::istringstream in(std::string(layout_bytes.begin(), layout_bytes.end()));
-    std::string line;
-    bool header = false;
-    int64_t expected_layer = first;
-    uint64_t expected_offset = 0;
-    const int64_t end = first + static_cast<int64_t>(out.size());
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        if (line[0] == '#') {
-            if (experts_header(line)) header = true;
-            continue;
-        }
-        if (!header) {
-            err_ = section + ".layout: data line before the '# experts v6' header";
-            return false;
-        }
-        std::istringstream ls(line);
-        int64_t layer = -1;
-        int gu_type = -1, down_type = -1;
-        uint64_t off = 0, blob = 0;
-        if (!(ls >> layer >> gu_type >> down_type >> off >> blob)) {
-            err_ = section + ".layout: malformed line: " + line;
-            return false;
-        }
-        std::string extra;
-        if (ls >> extra) {
-            err_ = section + ".layout: unsupported extra field in line: " + line;
-            return false;
-        }
-        if (layer != expected_layer || layer >= end) {
-            err_ = section + ".layout: layer " + std::to_string(layer) + " out of order (expected " +
-                   std::to_string(expected_layer) + ")";
-            return false;
-        }
-        if (gu_type < 0 || gu_type > 65535 || down_type < 0 || down_type > 65535) {
-            err_ = section + ".layout: unsupported type id in layer " + std::to_string(layer);
-            return false;
-        }
-        ExpertLayoutRow row;
-        row.gu_fmt = backend::quant_format_from_type(static_cast<uint16_t>(gu_type));
-        row.down_fmt = backend::quant_format_from_type(static_cast<uint16_t>(down_type));
-        if (row.gu_fmt == QuantFormat::Unknown || row.down_fmt == QuantFormat::Unknown) {
-            err_ = section + ".layout: unknown expert type in layer " + std::to_string(layer);
-            return false;
-        }
-        if (!basalt::oldgpu::row_formats(gu_type, down_type, true)) {
-            err_ = section + ".layout: no FP32 product for the expert types of layer " + std::to_string(layer) + " (" +
-                   backend::quant_format_name(row.gu_fmt) + ", " + backend::quant_format_name(row.down_fmt) + ")";
-            return false;
-        }
+    std::vector<uint8_t> text;
+    if (!file.read(section + ".layout", text, err_)) return false;
+    ExpertsLayoutSummary layout;
+    const auto refuse = [&](const std::string& why) { return err_ = file.path() + ": " + section + ": " + why, false; };
+    if (!parse_experts_layout(std::string(text.begin(), text.end()), layout, err_, first)) return refuse(err_);
+    if (layout.n_layers != static_cast<int64_t>(out.size()) || layout.n_expert != gm_.n_expert || layout.total_bytes != bytes)
+        return refuse(std::to_string(layout.n_layers) + " layers of " + std::to_string(layout.n_expert) + " experts in " + std::to_string(layout.total_bytes) +
+                      " bytes, but the model has " + std::to_string(out.size()) + " of " + std::to_string(gm_.n_expert) + " and the section " + std::to_string(bytes) + " bytes");
+    for (size_t l = 0; l < out.size(); ++l) {
+        ExpertLayoutRow& row = out[l];
+        row.gu_fmt = layout.gate_up_fmt[l], row.down_fmt = layout.down_fmt[l], row.offset = layout.offsets[l], row.blob_bytes = layout.blob_bytes[l];
+        const int gu_type = static_cast<int>(row.gu_fmt), down_type = static_cast<int>(row.down_fmt);
+        if (const std::string why = basalt::oldgpu::experts_refused(gu_type, down_type, true); !why.empty()) return refuse(why);
         int64_t gu_row_bytes = 0, down_row_bytes = 0;
-        if (!row_bytes_for_format(row.gu_fmt, gm_.n_embd, gu_row_bytes, err_)) return false;
-        if (!row_bytes_for_format(row.down_fmt, gm_.n_ff, down_row_bytes, err_)) return false;
+        if (!row_bytes_for_format(row.gu_fmt, gm_.n_embd, gu_row_bytes, err_) || !row_bytes_for_format(row.down_fmt, gm_.n_ff, down_row_bytes, err_)) return false;
         row.gu_bytes = static_cast<uint64_t>(2 * gm_.n_ff) * static_cast<uint64_t>(gu_row_bytes);
         row.down_bytes = static_cast<uint64_t>(gm_.n_embd) * static_cast<uint64_t>(down_row_bytes);
         row.scale_bytes = basalt::oldgpu::scale_tail(gu_type, down_type);
-        if (const uint64_t want = row.gu_bytes + row.down_bytes + row.scale_bytes; want != blob) {
-            err_ = section + ".layout: layer " + std::to_string(layer) + " blob " + std::to_string(blob) +
-                   " disagrees with its matrices' bytes " + std::to_string(want);
-            return false;
-        }
-        if (off != expected_offset) {
-            err_ = section + ".layout: layer " + std::to_string(layer) + " offset " + std::to_string(off) +
-                   " disagrees with cumulative offset " + std::to_string(expected_offset);
-            return false;
-        }
-        const uint64_t layer_total = blob * static_cast<uint64_t>(gm_.n_expert);
-        if (off > bytes || layer_total > bytes - off) {
-            err_ = section + ".layout: layer " + std::to_string(layer) + " runs past the section";
-            return false;
-        }
-        row.offset = off;
-        row.blob_bytes = blob;
-        out[static_cast<size_t>(layer - first)] = row;
-        expected_offset += layer_total;
-        ++expected_layer;
-    }
-    if (!header || expected_layer != end) {
-        err_ = section + ".layout: expected " + std::to_string(out.size()) + " layer lines, found " +
-               std::to_string(expected_layer - first);
-        return false;
-    }
-    if (expected_offset != bytes) {
-        err_ = section + ".layout: accounted bytes " + std::to_string(expected_offset) +
-               " disagree with the section " + std::to_string(bytes);
-        return false;
+        if (const uint64_t want = row.gu_bytes + row.down_bytes + row.scale_bytes; want != row.blob_bytes)
+            return refuse("an expert of layer " + std::to_string(first + static_cast<int64_t>(l)) + " has " + std::to_string(row.blob_bytes) + " bytes, its matrices take " + std::to_string(want));
     }
     return true;
 }
