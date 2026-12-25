@@ -35,9 +35,10 @@ void ggml_cuda_func_load(const void * symbol) {
         }
         return (Load) p;
     }();
+    if (load == nullptr) return;   // a driver before CUDA 12.4 has no such call: the kernel loads at its first launch
     cudaFunction_t f = nullptr;
     CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
-    if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
+    if (load((CUfunction) f) != CUDA_SUCCESS)
         GGML_ABORT("cannot load a kernel (cuFuncLoad)");
 }
 

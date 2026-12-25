@@ -13,6 +13,8 @@
 
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
+#include "basalt/kernels/cpu/cpu_quota.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -88,7 +90,13 @@ const std::vector<int>& pool_cores() {
     return cores;
 }
 
-int default_threads() { return static_cast<int>(pool_cores().size()); }
+int default_threads() {
+    static const int n = cpu_pool_threads(static_cast<int>(pool_cores().size()), kernels::cpu::cgroup_cpu_quota());
+    return n;
+}
+
+/// The threads of a call that asks for n, or for the default with 0.
+int threads_for(int n) { return n > 0 ? std::min(n, static_cast<int>(pool_cores().size())) : default_threads(); }
 
 // ---- persistent worker pool (created lazily on the first multi-threaded call) -----------------------------------
 
@@ -119,16 +127,10 @@ bool spin_until(Pred done) {
 
 class ExpertThreadPool {
 public:
-    /// One worker pinned to each core.  The caller only waits: the OS may have it on any core, and a second thread there
-    /// would hold the whole run up.
-    explicit ExpertThreadPool(const std::vector<int>& cores) : n_workers_(static_cast<int>(cores.size())) {
-        threads_.reserve(static_cast<size_t>(n_workers_));
-        for (int i = 0; i < n_workers_; ++i) {
-            threads_.emplace_back([this, i] { worker(i); });
-            const int cpu = cores[static_cast<size_t>(i)];
-            if (cpu >= 0) (void) platform::pin_thread_to_cpus(threads_.back(), {cpu});
-        }
-    }
+    /// At most one worker pinned to each core, started by the first call that asks for so many: an idle one polls too, and
+    /// takes CPU time for it.  The caller only waits: the OS may have it on any core, and a second thread there would hold the
+    /// whole run up.
+    explicit ExpertThreadPool(const std::vector<int>& cores) : cores_(cores) { threads_.reserve(cores_.size()); }
 
     ~ExpertThreadPool() {
         {
@@ -148,8 +150,7 @@ public:
     /// `beside`: what the caller does meanwhile.
     void run(int n_threads, int64_t total, int64_t chunk, void (*fn)(void*, int64_t, int64_t), void* ctx, const std::function<void()>* beside) {
         if (chunk <= 0) chunk = 1;
-        int use = n_threads < 1 ? 1 : n_threads;
-        if (use > n_workers_) use = n_workers_;
+        const int use = std::min(n_threads, static_cast<int>(cores_.size()));
         Job job(total, chunk, fn, ctx);
         if (use <= 1) {
             if (beside != nullptr) (*beside)();
@@ -157,12 +158,13 @@ public:
             return;
         }
         std::lock_guard<std::mutex> serial(run_mu_);
+        while (static_cast<int>(threads_.size()) < use) start_worker();
         {
             // Every worker answers every job, so job_ and active_workers_ hold still while one is pending.
             std::lock_guard<std::mutex> lk(mu_);
             job_ = &job;
             active_workers_ = use;
-            pending_.store(n_workers_);
+            pending_.store(static_cast<int>(threads_.size()));
             gen_.fetch_add(1);
         }
         cv_.notify_all();
@@ -201,8 +203,14 @@ private:
         }
     }
 
-    void worker(int id) {
-        uint64_t seen = 0;
+    /// Between jobs only: the new worker answers from the next one on.
+    void start_worker() {
+        const size_t id = threads_.size();
+        threads_.emplace_back([this, id, seen = gen_.load()] { worker(static_cast<int>(id), seen); });
+        if (cores_[id] >= 0) (void) platform::pin_thread_to_cpus(threads_.back(), {cores_[id]});
+    }
+
+    void worker(int id, uint64_t seen) {
         for (;;) {
             const auto posted = [this, &seen] { return gen_.load() != seen; };
             if (!spin_until(posted)) {
@@ -219,7 +227,7 @@ private:
         }
     }
 
-    int n_workers_ = 0;
+    const std::vector<int> cores_;
     std::mutex run_mu_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -571,9 +579,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (plan->scale_tail && plan->blobs == nullptr && down_stride < down_expert_bytes + 16)
         return fail("the experts' stride leaves no place for their scales");
 
-    int n_threads = args.n_threads > 0 ? args.n_threads : default_threads();
-    if (n_threads < 1) n_threads = 1;
-    if (n_threads > default_threads()) n_threads = default_threads();
+    const int n_threads = threads_for(args.n_threads);
 
     const int64_t per_row_scratch =
         static_cast<int64_t>(top_k) * (static_cast<int64_t>(n_ff) + static_cast<int64_t>(n_embd)) * 4;
@@ -724,12 +730,16 @@ bool cpu_rows_fast(QuantFormat fmt, int cols) {
     return false;
 }
 
+int cpu_pool_threads(int cores, double quota) {
+    return kernels::cpu::auto_pool_workers(cores, 0, 0, false, quota, kernels::cpu::PoolAffinity::All);
+}
+
 Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads) {
     constexpr int kRowsATask = 64;
     if (x == nullptr || y == nullptr || rows <= 0 || gate.n_out != up.n_out || gate.n_in != up.n_in || down.n_in != up.n_out) return error("cpu_swiglu: a bad call");
     for (const CpuMatrix* m : {&gate, &up, &down})
         if (m->w == nullptr || !cpu_detail::format_supported(m->fmt) || cpu_detail::format_row_bytes(m->fmt, m->n_in) <= 0) return refused("cpu_swiglu: an unsupported matrix");
-    n_threads = n_threads <= 0 ? default_threads() : std::min(n_threads, default_threads());
+    n_threads = threads_for(n_threads);
     /// `v`'s room for n floats, at the start of a cache line.
     const auto lined = [](std::vector<float>& v, size_t n) {
         v.resize(std::max(v.size(), n + 16));

@@ -23,7 +23,8 @@ int main() {
     std::string err;
     constexpr int kCols = 2560;
     using enum QuantFormat;
-    for (const QuantFormat fmt : {F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0}) {
+    for (const QuantFormat fmt : {F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0,
+                                Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1, MXFP4}) {
         int elems = 1, bytes = fmt == F32 ? 4 : 2;
         const bool blocks = fmt != F32 && fmt != F16 && fmt != BF16;
         if (blocks) check(lowbit::geometry(fmt, elems, bytes), "has a geometry", fmt);

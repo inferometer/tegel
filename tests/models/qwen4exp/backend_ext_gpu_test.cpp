@@ -716,30 +716,45 @@ void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vect
     check(oldgpu::row_experts(stream, shape, l, {}, items.data(), dev(items), runs, x, h, out, err), "row experts " + err);
 }
 
+struct ExpertShape {
+    QuantFormat gu, down;
+    int N, F;
+};
+/// `some`, and every type an expert may have for which `reads` holds, on both sides.
+std::vector<ExpertShape> with_every_type(std::vector<ExpertShape> some, const std::function<bool(QuantFormat)>& reads) {
+    for (int type = 0; type < 256; ++type)
+        if (const QuantFormat f = backend::quant_format_from_type(static_cast<uint16_t>(type)); oldgpu::row_formats(type, type, true) && reads(f)) some.push_back({f, f, 2048, 512});
+    return some;
+}
+/// The bytes behind an expert's down rows; `to` gets NVFP4's scales there.
+size_t expert_tail(const ExpertShape& sh, int e, uint8_t* to) {
+    const size_t n = oldgpu::scale_tail(static_cast<int>(sh.gu), static_cast<int>(sh.down));
+    const float scales[4] = {0.0011f * static_cast<float>(e + 1), 0.02f, 0.3f / static_cast<float>(e + 1), 0.0f};
+    if (to != nullptr) std::memcpy(to, scales, n);
+    return n;
+}
+std::vector<uint8_t> expert_rows(QuantFormat f, int64_t rows, int64_t cols) {
+    return oldgpu_test::lowbit::block_elems(f) == 1 ? mat(f, rows, cols)->raw : oldgpu_test::random_rows(f, rows, cols, static_cast<unsigned>(rng()));
+}
+
 /// A card runs an expert to the bits of the CPU engine, so a sum may mix both; it does not depend on where each ran.
 void test_routed_experts() {
-    struct Shape {
-        QuantFormat gu, down;
-        int N, F;
-    };
-    const Shape shapes[] = {{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512},
-                            {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
-                            {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640},
-                            {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
-                            {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640},
-                            {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
-                            {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 512},
-                            {QuantFormat::BF16, QuantFormat::BF16, 2048, 512},
-                            {QuantFormat::F16, QuantFormat::F32, 2048, 512},
-                            {QuantFormat::F32, QuantFormat::F16, 2048, 512}};
+    const std::vector<ExpertShape> shapes = with_every_type({{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::F16, QuantFormat::F32, 2048, 512}, {QuantFormat::F32, QuantFormat::F16, 2048, 512},
+        {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
+        [](QuantFormat) { return true; });
     const int rows = 3, top_k = 4, n_expert = 6;
-    for (const Shape& sh : shapes) {
-        const int64_t gb = math::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = math::row_bytes(sh.down, sh.F) * sh.N;
-        std::vector<uint8_t> blobs(static_cast<size_t>((gb + db) * n_expert));
+    for (const ExpertShape& sh : shapes) {
+        const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
+        const int64_t step = gb + db + static_cast<int64_t>(expert_tail(sh, 0, nullptr));
+        std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
         for (int e = 0; e < n_expert; ++e) {
-            const auto g = mat(sh.gu, 2 * sh.F, sh.N), d = mat(sh.down, sh.N, sh.F);
-            std::memcpy(blobs.data() + e * (gb + db), g->raw.data(), static_cast<size_t>(gb));
-            std::memcpy(blobs.data() + e * (gb + db) + gb, d->raw.data(), static_cast<size_t>(db));
+            const auto g = expert_rows(sh.gu, 2 * sh.F, sh.N), d = expert_rows(sh.down, sh.N, sh.F);
+            std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
+            std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
+            expert_tail(sh, e, blobs.data() + e * step + gb + db);
         }
         const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N));
         std::vector<int32_t> ids(rows * top_k);
@@ -754,7 +769,8 @@ void test_routed_experts() {
         cp.down_fmt = sh.down;
         cp.gate_up_weights = blobs.data();
         cp.down_weights = blobs.data() + gb;
-        cp.gate_up_expert_stride = cp.down_expert_stride = gb + db;
+        cp.gate_up_expert_stride = cp.down_expert_stride = step;
+        cp.scale_tail = step != gb + db;
         cp.gated = true;
         std::vector<float> slots(ids.size() * static_cast<size_t>(sh.N));
         backend::CpuExpertArgs ca;
@@ -768,7 +784,7 @@ void test_routed_experts() {
 
         const uint8_t* dblobs = dev(blobs);
         std::vector<backend::mx::Item> items;
-        for (int i = 0; i < rows * top_k; ++i) items.push_back({dblobs + ids[static_cast<size_t>(i)] * (gb + db), i / top_k, i});
+        for (int i = 0; i < rows * top_k; ++i) items.push_back({dblobs + ids[static_cast<size_t>(i)] * step, i / top_k, i});
         float* card = dev_zero<float>(slots.size());
         const float* dx = dev(x);
         backend::mx::Runs alone;
@@ -789,7 +805,7 @@ void test_routed_experts() {
             int e = 0;
             for (int r = 0; r < runs.n4 + runs.n2 + runs.n1; ++r) {
                 for (int j = 0, len = r < runs.n4 ? 4 : r < runs.n4 + runs.n2 ? 2 : 1; j < len; ++j)
-                    shared.push_back({dblobs + e * (gb + db), j % rows, static_cast<int32_t>(shared.size())});
+                    shared.push_back({dblobs + e * step, j % rows, static_cast<int32_t>(shared.size())});
                 e = (e + 1) % n_expert;
             }
             backend::mx::Runs single;
@@ -970,32 +986,23 @@ void test_prompt_products() {
         free_all();
     }
     test_prompt_hc();
-    struct Shape {
-        QuantFormat gu, down;
-        int N, F;
-    };
-    for (const Shape& sh : {Shape{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, Shape{QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
-                            Shape{QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
-                            Shape{QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, Shape{QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
-                            Shape{QuantFormat::NVFP4, QuantFormat::NVFP4, 2048, 512}, Shape{QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}}) {
+    const std::vector<ExpertShape> shapes = with_every_type({{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
+        [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}); });   // the others run as in test_routed_experts
+    for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;
         const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
-        const int64_t step = gb + db + 256;   // zeros after each down matrix, or its scales
+        const int64_t step = gb + db + 256;   // zeros after each down matrix
         std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
         for (int e = 0; e < n_expert; ++e) {
-            if (sh.gu == QuantFormat::NVFP4) {
-                const auto g = oldgpu_test::random_rows(sh.gu, 2 * sh.F, sh.N, rng()), d = oldgpu_test::random_rows(sh.down, sh.N, sh.F, rng());
-                const float scales[4] = {0.0011f * static_cast<float>(e + 1), 0.02f, 0.3f / static_cast<float>(e + 1), 0.0f};
-                std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
-                std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
-                std::memcpy(blobs.data() + e * step + gb + db, scales, sizeof scales);
-                continue;
-            }
-            const auto g = mat(sh.gu, 2 * sh.F, sh.N), d = mat(sh.down, sh.N, sh.F);
-            std::memcpy(blobs.data() + e * step, g->raw.data(), static_cast<size_t>(gb));
-            std::memcpy(blobs.data() + e * step + gb, d->raw.data(), static_cast<size_t>(db));
+            const auto g = expert_rows(sh.gu, 2 * sh.F, sh.N), d = expert_rows(sh.down, sh.N, sh.F);
+            std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
+            std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
+            expert_tail(sh, e, blobs.data() + e * step + gb + db);
         }
-        const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N));
+        const std::vector<float> x = randn(static_cast<size_t>(rows * sh.N), 0.05f);   // Q4_K and Q5_K hold the sum of 32 hidden values in FP16
         std::vector<int32_t> ids(rows * top_k);
         for (int r = 0; r < rows; ++r) {   // one expert with a single row, one with none
             ids[static_cast<size_t>(2 * r)] = r % 3;

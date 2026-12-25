@@ -179,6 +179,7 @@ bool Stage::buffers(std::string& err) {
     const size_t work = std::max({2 * static_cast<size_t>(g.n_ff), 2 * C + 2 * V + 2 * HV, 4 * q + 2 * kv, 2 * E});
     for (int i = 0; i < (windows() ? 2 : 1); ++i)
         if (!room(gdn_state_[i], N * gdn_.state_floats(), "the recurrent state", err) || !room(gdn_history_[i], N * gdn_.history_floats(), "the recurrent state", err)) return false;
+    beside_ += N * (gdn_.state_floats() + gdn_.history_floats()) * 4 + backend::WeightMemory::kPage;   // the server's copy, which a checkpoint leaves by
     const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context);
     kv_bytes_ = 4 * cells;
     if (!room(kv_k_, cells, "the KV cache", err) || !room(kv_v_, cells, "the KV cache", err)) return false;
