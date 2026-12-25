@@ -1175,10 +1175,10 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
     const dim3 grid(static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile), static_cast<unsigned>(args.rows));
     qsa_select_scores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
-    // Both launches choose the same cells.  The deep one keeps a bit a group, a list of the groups it reads and a list of
-    // the blocks that get cells; rows beyond them, and rows without room for the maxima, take the other one.
-    const int64_t block = plan.shape.idx_block, blocks = std::min(args.max_blocks, args.cells / block + 1);
-    const int64_t groups = (blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, need = args.cap / block + 2;
+    // Both launches choose the same cells, so the host's count picks one and a wrong count costs time only: what the deep
+    // one keeps (a bit a group, a list of the groups it reads, a list of the blocks that get cells) is sized by max_blocks
+    // and cap.  Rows beyond that, and rows without room for the maxima, take the other one.
+    const int64_t groups = (args.max_blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, need = args.cap / plan.shape.idx_block + 2;
     const uint64_t scores_bytes = (static_cast<uint64_t>(args.rows) * static_cast<uint64_t>(args.max_blocks) * 4ull + 255ull) & ~255ull;
     const bool room = args.scratch.data != nullptr && args.scratch.bytes >= qsa_select_scratch_bytes(args.rows, args.max_blocks);
     if (args.cells >= kDeepCells && room && groups <= 32 * kGroupWords && 2 * need <= kLiveGroups && need <= kTopkHeld &&
