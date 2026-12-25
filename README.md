@@ -28,7 +28,8 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
 
-K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM.
+K/V in FP16. Qwen4: context 17,000, the pack made by the steps below. Flash-Next: context 8,192, 256 tokens written, 48 GB of
+free RAM, started without the expert profile that an installed Tegel loads by itself.
 
 ### From a clone to a chat
 
