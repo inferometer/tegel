@@ -10,7 +10,6 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 
 namespace basalt::models::inkling2::oldgpu {
 namespace {
