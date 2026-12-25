@@ -1,4 +1,5 @@
-"""OpenAI `logit_bias`: a {token id: bias} map added to the logits before sampling, checked before any streaming."""
+"""OpenAI `logit_bias`: a {token id: bias} map added to the logits before sampling, checked before any streaming.
+`ignore_eos` is such a map too: it bans the tokens that end a reply."""
 from __future__ import annotations
 
 import math
@@ -42,8 +43,19 @@ def engine_key(bias: dict[int, float] | None) -> str:
     return " logit_bias=" + ",".join(f"{i}:{b:.9g}" for i, b in sorted(bias.items()))
 
 
-def checked(req: dict, engine) -> dict[int, float]:
-    """The request's bias, refused when this engine cannot apply it.  The engine reports its vocabulary size as
+def ignores_eos(req: dict, grammar) -> bool:
+    """The request's `ignore_eos`: no end token ends the reply. A grammar needs them where its text is complete."""
+    value = req.get("ignore_eos")
+    if value is not None and not isinstance(value, bool):
+        raise ValueError(f"ignore_eos: expected true or false, not {value!r}")
+    if value and grammar is not None:
+        raise ValueError("ignore_eos: not possible with a grammar (tools, a JSON response_format, grammar or "
+                         "grammar_schema): the reply ends where the grammar does")
+    return bool(value)
+
+
+def checked(req: dict, engine, banned=()) -> dict[int, float]:
+    """The request's bias with the `banned` ids (ignore_eos) at -100, refused when this engine cannot apply it.  The engine reports its vocabulary size as
     INFO logit_bias=N (absent from a started engine: no support).  An engine that has not started (lazy load) or has
     no `info` (the mock) is not judged."""
     info = getattr(engine, "info", None)
@@ -51,8 +63,10 @@ def checked(req: dict, engine) -> dict[int, float]:
     vocab = info.get("logit_bias") if started else None
     known = isinstance(vocab, int) and vocab > 1
     bias = normalize(req.get("logit_bias"), vocab if known else None)
+    field = "logit_bias" if bias else "ignore_eos"
+    bias.update(dict.fromkeys(banned, -100.0))
     if bias and started and not known:
-        raise ValueError("logit_bias: this engine build cannot apply token biases")
+        raise ValueError(f"{field}: this engine build cannot apply token biases")
     if bias and getattr(engine, "batch", 0) and not (isinstance(info, dict) and info.get("slot_bias")):
-        raise ValueError("logit_bias: not supported beside other slots on this model")
+        raise ValueError(f"{field}: not supported beside other slots on this model")
     return bias

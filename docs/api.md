@@ -52,6 +52,9 @@ check that both pages still render.
   after a call that is finished: an open call is then dropped. A call that lacks only its closing `</tool_call>` when the model
   ends the reply is complete, streaming or not, if it has every parameter its tool requires and its file quotes no opening that it
   leaves open; what follows its `</function>` is not part of it.
+- `ignore_eos: true` on `/v1/chat/completions` and `/v1/completions` never chooses an end token: the reply runs to `max_tokens`
+  or the context, or to a `stop` string. With a grammar (tools or a JSON format with `grammar` on, or `grammar` itself) it returns HTTP 400.
+- A field that a generation route (`/v1/…`) does not know is ignored, and named once in the server's log.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.

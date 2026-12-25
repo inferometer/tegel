@@ -29,11 +29,11 @@ from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
-from serve.handler_body import BadBody, body_reading
+from serve.handler_body import BadBody, _once, body_reading
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
-from serve.api.openapi import docs_page, spec as openapi_spec
+from serve.api.openapi import docs_page, spec as openapi_spec, unknown_fields
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
@@ -790,6 +790,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                unknown = _once(self.svc.__dict__.setdefault("fields_noted", {}).setdefault(path, set()),
+                                unknown_fields(path, req))
+                if unknown:
+                    print(f"[server] warning: {path} ignores fields it does not know: {', '.join(unknown)}", flush=True)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
