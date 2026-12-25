@@ -50,7 +50,7 @@ which also loads code onto the cards, and single reads came out 17 to 24 % slowe
 553 tok/s.
 
 The rows with 1,911 prompt tokens: through the server with a context of 32,768, 600 tokens written; on the GTX 1080 Ti the mean of four
-runs. In the PC with the RTX 3070 and the RTX 2070 SUPER, other programs used 1 to 2.2 of the 12 CPU threads during these runs.
+runs. In the PC with the RTX 3070 and the RTX 2070 SUPER, other programs used 1 to 2.3 of the 12 CPU threads during these runs.
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
 
