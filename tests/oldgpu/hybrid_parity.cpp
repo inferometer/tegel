@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -46,7 +48,22 @@ struct Dev {
     }
 };
 
-std::mt19937 rng(11);
+/// The first card's values under each name; a later card's are the same bits. The checksum compares cards of different machines.
+std::map<std::string, Floats> seen;
+void expect_same_on_cards(const Floats& got, const std::string& what) {
+    uint64_t sum = 0;
+    for (const float x : got) {
+        uint32_t bits;
+        std::memcpy(&bits, &x, 4);
+        sum = (sum ^ bits) * 0x100000001B3ull;
+    }
+    const auto [at, first] = seen.emplace(what, got);
+    char line[32];
+    std::snprintf(line, sizeof line, " %016llx", static_cast<unsigned long long>(sum));
+    expect(first || got == at->second, what + ": the same bits on every card," + line);
+}
+
+std::mt19937 rng;
 Floats normal(size_t n, float mean = 0.0f, float spread = 1.0f) {
     std::normal_distribution<float> d(mean, spread);
     Floats v(n);
@@ -127,6 +144,8 @@ void recurrent() {
     const Floats y1 = o.host(), s1 = after.host(), l1 = last.host();
     expect_near(y1, y, 3e-5, "gated delta net");
     expect_near(s1, S, 3e-5, "gated delta net, the state after");
+    expect_same_on_cards(y1, "gated delta net");
+    expect_same_on_cards(s1, "gated delta net, the state after");
     expect(std::memcmp(l1.data(), raw.data() + at(rows - 3, C, 0), l1.size() * 4) == 0, "gated delta net, the history after");
     run({1, 2, 9, 1, 4, 3, 1});
     expect(o.host() == y1 && after.host() == s1 && last.host() == l1, "gated delta net: the same bits in calls of 1, 2, 9, 1, 4, 3 and 1 rows");
@@ -157,11 +176,29 @@ void attend(int rows, int64_t pos0) {
         }
         return y;
     };
+    Dev<float> d_turn(turn), d_k(k), d_v(v), d_qg(qg), d_qn(qn), d_kn(kn);
+    Dev<uint16_t> ck(attention::Cache::values(kv, cells)), cv(attention::Cache::values(kv, cells));
+    attention::Shape s;
+    s.heads = heads, s.kv_heads = kv, s.eps = 1e-6f, s.turn = d_turn.p, s.rot = 64;
+    const attention::Cache c{ck.p, cv.p, cells};
+    attention::store(s, c, d_k.p, d_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
+    const std::string name = "attention, " + std::to_string(rows) + " rows from position " + std::to_string(pos0);
+    // The scores are checked against the keys the card holds: a key may round to the FP16 value beside the reference's.
+    const std::vector<uint16_t> held = ck.host();
     std::vector<Doubles> keys;
+    double off = 0;
     for (int64_t i = 0; i < all * kv; ++i) {
         keys.push_back(turned(&k[n(i * D)], kn, i / kv));
-        for (double& x : keys.back()) x = __half2float(__float2half_rn(static_cast<float>(x)));
+        for (int d = 0; d < D; ++d) {
+            double& x = keys.back()[n(d)];
+            const double h = __half2float(__ushort_as_half(held[n((i % kv * cells + i / kv) * D + d)]));
+            off = std::max(off, std::fabs(h - x) - 0x1p-11 * std::max(std::fabs(x), 0x1p-14));   // past half a step
+            x = h;
+        }
     }
+    char line[64];
+    std::snprintf(line, sizeof line, ": the keys are the FP32 values' nearest FP16, off by %.1g", off);
+    expect(off <= 1e-6, name + line);
     Doubles want(n(static_cast<int64_t>(rows) * heads * D));
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < heads; ++h) {
@@ -178,27 +215,23 @@ void attend(int rows, int64_t pos0) {
                 for (int d = 0; d < D; ++d) want[n(i * D + d)] += score[c] / sum * __half2float(__float2half_rn(v[(c * kv + n(h / per)) * D + n(d)]));
             for (int d = 0; d < D; ++d) want[n(i * D + d)] *= sigmoid(qg[n((2 * i + 1) * D + d)]);
         }
-    Dev<float> d_turn(turn), d_k(k), d_v(v), d_qg(qg), d_qn(qn), d_kn(kn), q(want.size()), out(want.size());
-    Dev<uint16_t> ck(attention::Cache::values(kv, cells)), cv(attention::Cache::values(kv, cells));
-    attention::Shape s;
-    s.heads = heads, s.kv_heads = kv, s.eps = 1e-6f, s.turn = d_turn.p, s.rot = 64;
-    const attention::Cache c{ck.p, cv.p, cells};
+    Dev<float> q(want.size()), out(want.size());
     Dev<uint8_t> scratch(attention::scratch_bytes(s, cells));
-    attention::store(s, c, d_k.p, d_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
     const auto run = [&](int from, int count, bool cores) {
         const size_t i = n(static_cast<int64_t>(from) * heads * D);
         attention::queries(s, d_qg.p + 2 * i, d_qn.p, pos0 + from, count, q.p + i, nullptr);
         attention::attend(s, c, q.p + i, d_qg.p + 2 * i, pos0 + from, count, cores, scratch.p, out.p + i, nullptr);
     };
-    const std::string name = "attention, " + std::to_string(rows) + " rows from position " + std::to_string(pos0);
     run(0, rows, false);
     const Floats few = out.host();
     expect_near(few, want, 1e-5, name);
+    expect_same_on_cards(few, name);
     for (int r = 0, w = 1; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), false);
     expect(out.host() == few, name + ": the same bits in calls of 1 to 5 rows");
     if (rows <= attention::kFewRows) return;
     run(0, rows, true);
     expect_near(out.host(), want, 2e-3, name + ", a prompt's");
+    expect_same_on_cards(out.host(), name + ", a prompt's");
 }
 
 void joins() {
@@ -241,6 +274,7 @@ int main() try {
         cudaDeviceProp p;
         cudaGetDeviceProperties(&p, c);
         std::printf("%s\n", p.name);
+        rng.seed(11);
         joins();
         recurrent();
         attend(7, 0);

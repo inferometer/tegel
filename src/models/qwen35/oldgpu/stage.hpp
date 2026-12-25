@@ -110,7 +110,6 @@ private:
     bool room(T*& p, size_t count, const char* what, std::string& err);
     template <class T>
     bool host_room(T*& p, size_t count, std::string& err);
-    const uint8_t* tensor(const std::string& name, uint32_t type, uint64_t bytes, std::string& err);
     bool floats(const std::string& name, int64_t n, const float*& out, std::string& err);
     /// The rows of `names`' matrices of n_in columns, one below another; without `card` where the pack is mapped.
     bool matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card = true);
