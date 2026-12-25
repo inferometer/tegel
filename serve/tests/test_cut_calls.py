@@ -12,6 +12,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.models.inkling2 import END, HEADER, TOOL_JSON, Inkling2Parser
+from serve.models.inkling2 import MARK as INKLING_MARK
 from serve.models.mistral5 import _ARGS, _CALL, ARGS, CALL, EOS, Mistral5, Mistral5Parser
 from serve.models.museglimmer import EOT, MESSAGE, GlimmerParser
 from serve.models.qwen4 import MARK, Qwen4, Qwen4Parser
@@ -227,14 +228,18 @@ class CutCalls(unittest.TestCase):
 
     def test_every_cut_of_muse_and_inkling_calls(self):
         """Under a cap no call goes out, and no streamed call reads as whole JSON, with less than its arguments, also when the file
-        quotes calls in the form of tags; ended by the model, the file is written."""
+        quotes calls in the model's own form; ended by the model, the file is written."""
         def tagged(p, n, a):
             return f'<{p}invoke name="{n}">\n' + "".join(f'<{p}parameter name="{k}">{v}</{p}parameter>\n' for k, v in a.items()) + f"</{p}invoke>"
 
         muse = lambda n, a: "<atem:function_calls>\n" + tagged("atem:", n, a) + "\n</atem:function_calls>"
         xml = lambda n, a: "<tool_call><function_calls>" + tagged("", n, a) + "</function_calls></tool_call>"
-        native = lambda n, a: HEADER + n + TOOL_JSON + json.dumps({"name": n, "args": a}) + END
+        spelled = lambda n, a: HEADER + n + TOOL_JSON + json.dumps({"name": n, "args": a}) + END
+        native = lambda n, a: (INKLING_MARK[HEADER] + n + INKLING_MARK[TOOL_JSON] + json.dumps({"name": n, "args": a})
+                               + INKLING_MARK[END])
         forms = ((xml, native, lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream)),
+                 (spelled, native, lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream)),
+                 (spelled, xml, lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream)),
                  (xml, xml, lambda stream: Inkling2Parser(tools=TOOLS, stream_tools=stream)),
                  (muse, lambda n, a: written(f" to={n}{MESSAGE}{muse(n, a)}{EOT}"),
                   lambda stream: GlimmerParser(False, TOOLS, stream_tools=stream)))

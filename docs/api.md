@@ -43,6 +43,8 @@ check that both pages still render.
   stands, unless other text and the opening of a call follow it: the file may then quote a whole call, and would be cut at its end.
   Such a file, then prose, then a second call in the same reply therefore gives neither call (streaming: the first stays unfinished);
   with nothing but white space between the two calls, both are given.
+  Inkling 2 Mini's markers (`<|end_message|>` and the like) are read as tokens, so a file or an answer may spell them. If the model
+  writes the marker's own token inside a call's JSON, the call ends there, with no arguments (streaming: with unfinished ones).
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
   what was sent cannot be taken back. A call that lacks only its closing `</tool_call>` when the model ends the reply is taken as
