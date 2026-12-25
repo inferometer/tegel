@@ -124,6 +124,7 @@ bool RoutedExperts::hold(std::string& err) {
         const uint64_t keep = core::file_cache_keep(hm.available, reserve, true, want, {static_cast<uint64_t>(n_expert_) * place_bytes_, 0});
         room = core::ram_tier_room(hm, reserve, true, keep);
     }
+    room = std::min(room, s_.most_ram);
     int64_t places = static_cast<int64_t>(std::min(room, want) / place_bytes_);
     // copies of residents, unless another stage has yet to load its experts: from half of the RAM still free, and none that
     // takes the available memory under the floor
@@ -218,7 +219,8 @@ bool RoutedExperts::begin(bool prompt, std::string& err) {
         const int32_t slot = heat_.take(layer, e);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, e), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
-        if (place_[out] < 0 && place_[in] >= 0) {
+        // an expert whose own upload has yet to land is not in the place, and is still where that upload reads it
+        if (place_[out] < 0 && place_[in] >= 0 && holds(slot)) {
             if (!bring_back(slot, out, spare_.back(), err)) return false;
             spare_.pop_back();
             back = true;

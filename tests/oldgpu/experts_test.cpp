@@ -20,12 +20,14 @@ void check(bool ok, const std::string& what) {
     failures += !ok;
 }
 
-/// A pair's "product": its expert's first and last bytes, its row's first, and what follows the expert.
+/// Up to three layers of experts. A pair's "product": its expert's first and last bytes, its row's first, and what follows
+/// the expert.
 class Named final : public ExpertModel {
 public:
-    Named() {
+    explicit Named(size_t layers) {
         shape_.n_in = kWidth, shape_.n_ff = 64, shape_.n_expert = kExperts, shape_.n_used = kUsed;
         for (const auto& [bytes, tail] : {std::pair<size_t, size_t>{1u << 20, 72}, {655396, 0}, {1200004, 256}}) {
+            if (shape_.layers.size() == layers) break;
             shape_.layers.push_back({0, 0, section_, bytes, 0, bytes / 2, tail});
             section_ += kExperts * bytes;
         }
@@ -101,6 +103,12 @@ size_t room() {
 
 /// One run()'s rows and results.
 struct Visit {
+    Visit() = default;
+    Visit(const Visit&) = delete;
+    ~Visit() {
+        for (void* p : {static_cast<void*>(ids), static_cast<void*>(x_h), static_cast<void*>(out_h), static_cast<void*>(off)}) cudaFreeHost(p);
+        cudaFree(x), cudaFree(out);
+    }
     int layer = 0, rows = 0;
     bool prompt = false;
     int32_t* ids = host<int32_t>(kRows * kUsed);
@@ -109,62 +117,50 @@ struct Visit {
     float *x = device<float>(kRows * kWidth), *out = device<float>(kRows * kUsed * kWidth);
 };
 
-void tier(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
-    cudaSetDevice(main_card);
-    cudaStream_t stream;
-    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-    std::mt19937 rng(5);
-    std::string err;
-    Visit visits[2];
-    RoutedExperts::Setup s;
-    s.model = &model, s.blobs = section.data(), s.file.path = path, s.file.offset = 0, s.file.bytes = section.size();
-    s.max_rows = kRows, s.full_chunks = true, s.device = main_card, s.helper = helper, s.stream = stream;
-    for (int e = 0; e < kExperts; ++e)
-        for (int l = 0; l < 3; ++l) s.ranked.emplace_back(l, e);
-    RoutedExperts tier;
-    bool ok = tier.open(s, err);
-    // room for about a fifth of the experts on each card
-    const size_t want = static_cast<size_t>(model.section()) / 5;
-    size_t least = room();
-    void* ballast = nullptr;
-    if (helper >= 0) {
-        cudaSetDevice(helper);
-        const size_t there = room();
-        cudaSetDevice(there > least ? helper : main_card);
-        if (const size_t more = there > least ? there - least : least - there; more > 0) cudaMalloc(&ballast, more);
-        least = std::min(least, there);
+/// A tier over a model's experts, room for `resident` of the first layer's on each card, and the stage around it.
+class Bench {
+public:
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram)
+        : model_(model), section_(section) {
         cudaSetDevice(main_card);
-    }
-    ok = ok && least > want && tier.fill(least - want, err) && tier.hold(err);
-    check(ok && tier.slots() > 0 && tier.slots() < tier.total(), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards " + err);
-
-    std::vector<float> got(kRows * kUsed * kWidth);
-    const auto right = [&](const Visit& v) {
-        if (cudaMemcpy(got.data(), v.out, static_cast<size_t>(v.rows) * kUsed * kWidth * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-        const ExpertLayer& l = model.shape().layers[static_cast<size_t>(v.layer)];
-        const bool rounded = v.prompt && v.rows > 64;
-        for (int p = 0; p < v.rows * kUsed; ++p) {
-            const uint8_t* e = section.data() + l.file_at + static_cast<size_t>(v.ids[p]) * l.bytes;
-            float row[kWidth] = {};
-            std::memcpy(row, e, kPart * 4), std::memcpy(row + kPart, e + l.bytes - kPart * 4, kPart * 4);
-            std::memcpy(row + 2 * kPart, v.x_h + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
-            if (rounded) reinterpret_cast<uint8_t*>(row + kWidth)[-1] = 0x3f;
-            if (std::memcmp(row, (v.off[p] ? v.out_h : got.data()) + static_cast<size_t>(p) * kWidth, sizeof row) != 0) return false;
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+        const int layers = static_cast<int>(model.shape().layers.size());
+        RoutedExperts::Setup s;
+        s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
+        s.max_rows = kRows, s.full_chunks = true, s.device = main_card, s.helper = helper, s.stream = stream;
+        for (int e = 0; e < kExperts; ++e)
+            for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
+        bool ok = tier.open(s, err);
+        const size_t want = static_cast<size_t>(resident * static_cast<double>(model.shape().layers[0].bytes)) + basalt::core::ExpertCache::kReadPast;
+        size_t least = room();
+        if (helper >= 0) {   // as much free memory on both
+            cudaSetDevice(helper);
+            const size_t there = room();
+            cudaSetDevice(there > least ? helper : main_card);
+            if (there != least) cudaMalloc(&ballast_, std::max(there, least) - std::min(there, least));
+            least = std::min(least, there);
+            cudaSetDevice(main_card);
         }
-        return true;
-    };
-    // a forward visits every layer twice, as a looped model does, and its experts come from a window that moves on
-    int64_t again = 0;
-    int step = 0;
-    const auto forward = [&](int rows, bool prompt) {
+        ok = ok && least > want && tier.fill(least - want, err) && tier.hold(err);
+        check(ok && tier.slots() > 0 && tier.slots() < tier.total(), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards " + err);
+    }
+    ~Bench() {
+        tier.close();
+        cudaStreamDestroy(stream);
+        cudaFree(ballast_);
+    }
+
+    /// A forward visits every layer twice, as a looped model does; `pick`: slot j's expert.
+    template <class Pick>
+    bool forward(int rows, bool prompt, const Pick& pick) {
         bool good = tier.begin(prompt, err);
-        for (int l = 0; good && l < 3; ++l) {
+        for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
             int64_t hits[2] = {};
             for (int pass = 0; good && pass < 2; ++pass) {
-                Visit& v = visits[pass];
+                Visit& v = visits_[pass];
                 v.layer = l, v.rows = rows, v.prompt = prompt;
                 for (int r = 0; r < rows; ++r)
-                    for (int j = 0; j < kUsed; ++j) v.ids[r * kUsed + j] = pass ? visits[0].ids[r * kUsed + j] : (step * 9 + j * 5 + static_cast<int>(rng() % 5)) % kExperts;
+                    for (int j = 0; j < kUsed; ++j) v.ids[r * kUsed + j] = pass ? visits_[0].ids[r * kUsed + j] : pick(j);
                 for (int i = 0; i < rows * kWidth; ++i) v.x_h[i] = static_cast<float>(rng() % 1000);
                 cudaMemcpyAsync(v.x, v.x_h, static_cast<size_t>(rows) * kWidth * 4, cudaMemcpyHostToDevice, stream);
                 if (pass > 0) good = tier.settle(err);
@@ -175,23 +171,81 @@ void tier(int main_card, int helper, const Named& model, const std::vector<uint8
                 hits[pass] += tier.hits();
             }
             again += hits[1] - hits[0];
-            good = good && right(visits[0]) && right(visits[1]);
+            good = good && right(visits_[0]) && right(visits_[1]);
         }
         tier.end(rows);
-        ++step;
         return good;
-    };
+    }
+
+    cudaStream_t stream = nullptr;
+    RoutedExperts tier;
+    std::string err;
+    std::mt19937 rng{5};
+    int64_t again = 0;   ///< pairs that hit on the second visit and missed on the first
+
+private:
+    bool right(const Visit& v) {
+        if (cudaMemcpy(got_.data(), v.out, static_cast<size_t>(v.rows) * kUsed * kWidth * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        const ExpertLayer& l = model_.shape().layers[static_cast<size_t>(v.layer)];
+        const bool rounded = v.prompt && v.rows > 64;
+        for (int p = 0; p < v.rows * kUsed; ++p) {
+            const uint8_t* e = section_.data() + l.file_at + static_cast<size_t>(v.ids[p]) * l.bytes;
+            float row[kWidth] = {};
+            std::memcpy(row, e, kPart * 4), std::memcpy(row + kPart, e + l.bytes - kPart * 4, kPart * 4);
+            std::memcpy(row + 2 * kPart, v.x_h + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
+            if (rounded) reinterpret_cast<uint8_t*>(row + kWidth)[-1] = 0x3f;
+            if (std::memcmp(row, (v.off[p] ? v.out_h : got_.data()) + static_cast<size_t>(p) * kWidth, sizeof row) != 0) return false;
+        }
+        return true;
+    }
+
+    const Named& model_;
+    const std::vector<uint8_t>& section_;
+    void* ballast_ = nullptr;
+    Visit visits_[2];
+    std::vector<float> got_ = std::vector<float>(kRows * kUsed * kWidth);
+};
+
+/// Experts from a window that moves on, so that they change places all the time.
+void moving(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t most_ram) {
+    Bench b(0, helper, model, section, path, 27.0, most_ram);
+    int step = 0;
+    const auto forward = [&](int rows, bool prompt) { return b.forward(rows, prompt, [&](int j) { return (step * 9 + j * 5 + static_cast<int>(b.rng() % 5)) % kExperts; }); };
     bool longer = true, shorter = true, single = true;
-    for (int i = 0; i < 6; ++i) longer &= forward(kRows, true);
-    check(longer, "long chunks " + err);
-    for (int i = 0; i < 12; ++i) shorter &= forward(48, true);
-    check(shorter, "short chunks " + err);
-    check(again > 0, "second visits read places that first ones gave away: " + std::to_string(again) + " pairs");
-    for (int i = 0; i < 120; ++i) single &= forward(1, false), step -= i % 10 != 0;
-    check(single, "decoded rows " + err);
-    for (int i = 0; i < 3; ++i) longer &= forward(i % 2 ? 48 : kRows, true);
-    check(longer, "chunks after them " + err);
-    cudaFree(ballast);
+    for (int i = 0; i < 6; ++i, ++step) longer &= forward(kRows, true);
+    check(longer, "long chunks " + b.err);
+    for (int i = 0; i < 12; ++i, ++step) shorter &= forward(48, true);
+    check(shorter, "short chunks " + b.err);
+    check(b.again > 0, "second visits read places that first ones gave away: " + std::to_string(b.again) + " pairs");
+    for (int i = 0; i < 120; ++i) single &= forward(1, false), step += i % 10 == 0;
+    check(single, "decoded rows " + b.err);
+    for (int i = 0; i < 3; ++i, ++step) longer &= forward(i % 2 ? 48 : kRows, true);
+    check(longer, "chunks after them " + b.err);
+}
+
+/// An expert from the file is still on its way into its place when a hotter one takes that place.
+void late_upload(const std::vector<uint8_t>& section, const std::string& path) {
+    const Named model(1);
+    const size_t blob = model.shape().layers[0].bytes;
+    Bench b(0, -1, model, section, path, 8.5, 24 * blob);   // experts 0 .. 7 on the card, 20 more in RAM and room for 4
+    const auto row = [&](std::initializer_list<int> ids) { return b.forward(1, false, [&](int j) { return ids.begin()[j]; }); };
+    bool ok = true;
+    for (int i = 0; i < 6; ++i) ok &= row({1, 2, 3, 4}) && row({5, 6, 7, 1});   // 0 is the coldest
+    constexpr size_t kBusy = size_t{512} << 20;
+    uint8_t *from = host<uint8_t>(kBusy), *to = device<uint8_t>(kBusy);
+    cudaStream_t busy;
+    cudaStreamCreateWithFlags(&busy, cudaStreamNonBlocking);
+    constexpr int kFile = kExperts - 1, kRam = 8;
+    ok &= row({kFile, 1, 2, 3});
+    cudaMemcpyAsync(to, from, kBusy, cudaMemcpyHostToDevice, busy);   // holds the link up
+    ok &= row({kRam, kRam, kRam, 1});   // the file's expert sets out for the place of 0
+    const bool late = !b.tier.sides()[0]->card.holds(0);
+    ok &= row({kFile, kFile, 1, 2});    // and loses it to the other
+    cudaStreamSynchronize(busy);
+    for (int i = 0; i < 6; ++i) ok &= row({kFile, kRam, 0, 1});
+    check(late && ok, std::string("a place taken again before its expert arrived") + (late ? " " : ": the upload was not late ") + b.err);
+    cudaStreamDestroy(busy);
+    cudaFreeHost(from), cudaFree(to);
 }
 
 }  // namespace
@@ -199,7 +253,7 @@ void tier(int main_card, int helper, const Named& model, const std::vector<uint8
 int main() {
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
-    const Named model;
+    const Named model(3);
     std::vector<uint8_t> section(model.section());
     std::mt19937_64 rng(3);
     for (size_t i = 0; i + 8 <= section.size(); i += 8) {
@@ -209,8 +263,11 @@ int main() {
     const std::filesystem::path path = std::filesystem::temp_directory_path() / ("oldgpu_experts_test." + std::to_string(std::random_device{}()));
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(section.data()), static_cast<std::streamsize>(section.size()));
     std::printf("one card\n");
-    tier(0, -1, model, section, path.string());
-    if (cards > 1) std::printf("with a helper\n"), tier(0, 1, model, section, path.string());
+    moving(-1, model, section, path.string(), UINT64_MAX);
+    std::printf("most experts in the file\n");
+    moving(-1, model, section, path.string(), 30u << 20);
+    late_upload(section, path.string());
+    if (cards > 1) std::printf("with a helper\n"), moving(1, model, section, path.string(), UINT64_MAX);
     std::filesystem::remove(path);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
