@@ -46,6 +46,12 @@ public:
     bool logits(int row, float* host, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    /// The caches outside it, one row of FP16 values a position, and the bytes of a row: the full layers' keys and values.
+    struct Cells {
+        uint16_t *k = nullptr, *v = nullptr;
+    };
+    std::vector<Cells> full_cells() const;
+    size_t cell_bytes() const { return static_cast<size_t>(g_.n_head_kv) * static_cast<size_t>(g_.head_dim) * sizeof(uint16_t); }
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     uint64_t kv_bytes() const { return kv_bytes_; }

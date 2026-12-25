@@ -33,6 +33,9 @@ private:
     bool logits(int row, std::vector<float>& out) override;
     void running_state(core::RunningState& s) const override;
     void restored(int64_t position) override { pos_ = position; }
+    std::vector<model::ConversationCells> cells(int64_t positions) const override;
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
+    uint64_t weights_in_file() const override { return stage_->experts().in_file_bytes(); }
     model::ModelSession::ExpertCounts expert_counts() const override { return {stage_->experts().hits(), stage_->experts().lookups()}; }
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override { return {{stage_->device(), stage_->kv_bytes()}}; }

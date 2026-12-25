@@ -260,6 +260,12 @@ bool Stage::reset(std::string& err) {
     return good(cudaMemsetAsync(state_, 0, state_bytes_, stream_), "clearing the state", err);
 }
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const { r.push_back({state_, state_bytes_}); }
+std::vector<Stage::Cells> Stage::full_cells() const {
+    std::vector<Cells> v;
+    for (const Slot& s : slots_)
+        if (s.ring == 0) v.push_back({s.k, s.v});
+    return v;
+}
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
