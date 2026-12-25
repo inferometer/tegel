@@ -36,7 +36,7 @@ struct Card {
 struct RamRoom {
     bool known = false;               ///< the free RAM could be read
     uint64_t experts = 0;             ///< what they may page-lock
-    uint64_t conversations = 0;       ///< set aside before that: a server's checkpoints, and one parked conversation of a full context
+    uint64_t conversations = 0;       ///< set aside before that: a server's checkpoints, and one parked conversation of a full context or what share_ram()'s bound leaves of it
 };
 RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm);
 

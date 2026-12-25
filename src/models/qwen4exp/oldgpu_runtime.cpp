@@ -403,6 +403,8 @@ private:
     bool rank_experts();
     basalt::oldgpu::RamExperts::Setup ram_setup() const;
     uint64_t experts_bytes() const;
+    /// The page cache for the n-gram table's rows.
+    uint64_t file_pages() const { return has_ple_ ? core::kMinFileCacheBytes : 0; }
     bool hold_all();
     bool hold_rest(OldGpuQwen4Runtime* next);
     bool hold_part(uint64_t room);
@@ -2180,16 +2182,16 @@ bool OldGpuQwen4Runtime::hold_all() {
 
 /// After the cards have theirs: what the RAM has room for of the experts off them, divided as the cards need it.
 bool OldGpuQwen4Runtime::hold_rest(OldGpuQwen4Runtime* next) {
-    std::vector<std::pair<OldGpuQwen4Runtime*, uint64_t>> cards;   // with the bytes that are on neither
+    std::vector<std::pair<OldGpuQwen4Runtime*, uint64_t>> cards;   // with the bytes that are on neither, and the spare places'
     uint64_t want = 0;
     for (OldGpuQwen4Runtime* c : {this, next}) {
         if (c == nullptr || c->ram_whole_) continue;
-        uint64_t off = 0;
+        uint64_t off = basalt::oldgpu::RamPlaces::spare_bytes(c->ram_setup().bytes, kUploads);
         for (size_t i = c->in_slot_.size(); i < c->ranked_.size(); ++i) off += c->expert_layers_[static_cast<size_t>(c->ranked_[i].first)].blob_bytes;
         cards.emplace_back(c, off);
         want += off;
     }
-    const uint64_t room = ram_for_experts(o_, gm_).experts;
+    const uint64_t room = basalt::oldgpu::to_lock(ram_for_experts(o_, gm_).experts, want, file_pages());
     for (const auto& [c, off] : cards) {
         const core::OnDevice on(c->dev_index_);
         const uint64_t share = want == 0 ? room : static_cast<uint64_t>(static_cast<double>(room) * (static_cast<double>(off) / static_cast<double>(want)));
@@ -4584,7 +4586,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
     if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
     if (!start()) return fail(1, err_);
-    ram_whole_ = ram_for_experts(o_, gm_).experts >= experts_bytes();
+    ram_whole_ = basalt::oldgpu::to_lock(ram_for_experts(o_, gm_).experts, 0, file_pages()) >= experts_bytes();
     if (next != nullptr) {
         next->ram_whole_ = ram_whole_;
         if (!next->start()) return fail(1, next->err_);
@@ -4792,8 +4794,10 @@ RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm) {
         const int64_t n = o.prompt_cache <= 0 ? 0 : cc::share_ram(usable / 2, hm.capacity(platform::total_physical_memory()).available, state, o.max_context, cells,
                                                                   o.prompt_cache_given ? o.prompt_cache : -1).checkpoints;
         if (n > 0) r.conversations = (cc::pool_checkpoints(static_cast<uint64_t>(o.checkpoint_pool_mib) << 20, state, n, o.batch) + 1) * state;
+        const uint64_t chat = cells + static_cast<uint64_t>(n + 1) * (state + static_cast<uint64_t>(o.max_context) * sizeof(int32_t));
+        const uint64_t most = std::min(usable / 4, hm.capacity(platform::total_physical_memory()).available / 8);   // share_ram()'s bound
         r.conversations += o.conversation_cache_mib_given ? static_cast<uint64_t>(o.conversation_cache_mib) << 20
-                                                          : cells + static_cast<uint64_t>(n + 1) * (state + static_cast<uint64_t>(o.max_context) * sizeof(int32_t));
+                                                          : std::min(chat, most > r.conversations ? most - r.conversations : 0);
     }
     r.experts = core::ram_tier_room(hm, core::plan_reserve(reserve), true, r.conversations);
     if (r.conversations > 0) {   // the checkpoints are locked only with this much beside them
