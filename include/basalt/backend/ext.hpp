@@ -1,10 +1,10 @@
 // include/basalt/backend/ext.hpp - versioned model extension lookup.
 //
-// The generic stage table covers common blocks; hot model-specific paths (e.g. Qwen4 QSA/GDN/hyper-connections or
-// DeepSeek MLA/Engram) stay expressible as model-owned POD extension structs. A model defines its struct (pure function
+// The generic stage table covers common blocks; a model's own hot paths (its attention, mixer or
+// hyper-connections) stay expressible as model-owned POD extension structs. A model defines its struct (pure function
 // pointers, no CUDA types) in include/basalt/models/<model>/backend_ext.hpp and asks for it once at plan time:
 //
-//     const auto* ops = backend::extension_for<models::qwen4exp::backend_ext::Ops>(device, "qwen4exp", 1);
+//     const auto* ops = backend::extension_for<models::<model>::backend_ext::Ops>(device, "<arch>", 1);
 //
 // Each backend registers its per-arch extensions in a static table passed to lookup_extension(); version matching is
 // exact, so an ABI change bumps the model's version constant and old backends return null (the model falls back to its
@@ -21,7 +21,7 @@ namespace basalt::backend {
 
 /// One registered model extension entry in a backend's static table.
 struct ExtensionEntry {
-    const char* model_arch = nullptr; ///< pack architecture string, e.g. "qwen4exp"
+    const char* model_arch = nullptr; ///< the pack's architecture string
     uint32_t version = 0;             ///< exact ABI version the implementation speaks
     const void* abi = nullptr;        ///< pointer to the model-owned POD ops struct (null: no implementation)
 };

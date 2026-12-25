@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -359,7 +360,7 @@ int main() {
     }
 
     // ---- the tensor-core prompt path (KV_MODE 7), same reference
-    {
+    if (!basalt::test::card_below(8, 9, "the tensor-core prompt attention's part of this test")) {
         float* d_at3 = dalloc<float>((size_t) QH * D);
         if (!k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_step, cells, s, d_at3, 1, nullptr)) {
             std::printf("[5/5] prompt tensor-core attention: FAIL (not launched)\n");

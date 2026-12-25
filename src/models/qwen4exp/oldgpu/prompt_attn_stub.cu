@@ -1,4 +1,4 @@
-// src/oldgpu/stubs/qwen4exp_prompt_attn_stub.cu - old-GPU profile replacement for the qwen4exp prompt/decode attention
+// src/models/qwen4exp/oldgpu/prompt_attn_stub.cu - old-GPU profile replacement for the qwen4exp prompt/decode attention
 // target (qsa_prompt_attn.cu, qsa_dec_attn.cu, qsa_prompt_union.cu; src/models/qwen4exp/qwen4exp.cmake).
 //
 // The real kernels use Blackwell/Ada hardware E2M1/E4M3 conversions and mbarrier/TMA (cvt.rn.f16x2.e2m1x2, FP8

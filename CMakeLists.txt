@@ -68,9 +68,37 @@ endfunction()
 function(basalt_cpu_test)
   _basalt_labelled_test(cpu ${ARGN})
 endfunction()
+# TEGEL-BEGIN: in a build for older cards a GPU test whose first kernel has no code for the card counts as skipped, any other
+# missing kernel is a failure (tests/common/missing_kernel.cpp, linked into the test programs; never into the engine's own).
+# basalt_gpu_test(MUST_RUN NAME ...): a test of what the older cards run, where a missing kernel is the mistake it looks for.
+if(BUILD_TESTING AND BASALT_TEGEL_OLDGPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(_check missing_kernel missing_kernel_fails)
+    add_library(${_check} OBJECT tests/common/missing_kernel.cpp)
+    target_include_directories(${_check} PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_options(${_check} INTERFACE -Wl,--wrap=__cudaLaunchKernel -Wl,--wrap=cudaLaunchKernelExC)
+    target_link_libraries(${_check} INTERFACE CUDA::cudart_static)
+  endforeach()
+  target_compile_definitions(missing_kernel_fails PRIVATE TEST_MUST_RUN)
+endif()
 function(basalt_gpu_test)
-  _basalt_labelled_test(gpu ${ARGN})
+  cmake_parse_arguments(_t "MUST_RUN" "NAME" "COMMAND" ${ARGN})
+  set(_args ${ARGN})
+  list(REMOVE_ITEM _args MUST_RUN)
+  _basalt_labelled_test(gpu ${_args})
+  set_tests_properties(${_t_NAME} PROPERTIES SKIP_RETURN_CODE 77)
+  list(GET _t_COMMAND 0 _program)
+  if(TARGET missing_kernel AND TARGET ${_program} AND NOT _program MATCHES "^basalt")
+    get_target_property(_linked ${_program} LINK_LIBRARIES)
+    if(NOT _linked MATCHES "missing_kernel")   # a program of several tests
+      if(_t_MUST_RUN)
+        target_link_libraries(${_program} PRIVATE missing_kernel_fails)
+      else()
+        target_link_libraries(${_program} PRIVATE missing_kernel)
+      endif()
+    endif()
+  endif()
 endfunction()
+# TEGEL-END
 
 # the toolkit libraries (cudart, cuBLAS) come from the CUDA compiler's own toolkit: without a root, FindCUDAToolkit can take
 # them from a distribution package's library root instead (Debian's nvidia-cuda-toolkit), an older cuBLAS beside a newer nvcc

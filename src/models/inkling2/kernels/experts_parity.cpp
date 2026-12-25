@@ -17,6 +17,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -661,6 +662,7 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (basalt::test::card_below(9, 0, "the experts' tile products")) return 77;
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "--bench") {
         bench(40, false);
