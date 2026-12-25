@@ -695,14 +695,6 @@ void check(const char* what) {
 
 }  // namespace
 
-bool has_cores() {
-    int dev = 0, major = 0, minor = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return major * 10 + minor >= 75;
-}
-
 size_t attend_work_floats(int rows, int n_head) {
     return static_cast<size_t>(rows) * static_cast<size_t>(n_head) * (AT_SPLITS + 2) * (AT_DIM + 2);
 }

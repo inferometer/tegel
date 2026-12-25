@@ -1,6 +1,7 @@
 // src/models/inkling2/oldgpu/kernels_parity.cpp - the older cards' attention and layer steps against sums in double on the
 // host, on every visible card, and the rows of a call against the same rows one by one, to the bit.
 #include "models/inkling2/oldgpu/kernels.hpp"
+#include "oldgpu/attend.hpp"
 
 #include <cuda_runtime.h>
 
@@ -439,7 +440,7 @@ void test_attend(int64_t pos, int rows, int window, bool q8) {
     }
     run(y.p, 0, rows, Way::Chunk);
     check("prompt attention, " + what, picked(y), ref, 7.5e-3);
-    if (!has_cores()) return;
+    if (!basalt::oldgpu::attention::has_cores()) return;
     run(y.p, 0, rows, Way::Cores);   // rounds queries, weights and values to FP16
     check("prompt attention on tensor cores, " + what, picked(y), ref, 7.5e-3);
 }

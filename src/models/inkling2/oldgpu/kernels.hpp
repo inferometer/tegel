@@ -42,12 +42,10 @@ size_t attend_work_floats(int rows, int n_head);
 enum class Way {
     Rows,     ///< decoded rows, up to the scratch's
     Chunk,    ///< a prompt's
-    Cores,    ///< a prompt's on FP16 tensor cores
+    Cores,    ///< a prompt's on FP16 tensor cores (oldgpu::attention::has_cores())
 };
 void attend(const Attend& c, const float* q, const RelBias& rel, const float* sinks, const float* gate, int64_t pos, int rows,
             float* out, float* work, Way way, cudaStream_t st);
-/// Whether the current card has the cores for Way::Cores.
-bool has_cores();
 /// x *= sigmoid(gate), n values.
 void gate_rows(float* x, const float* gate, int64_t n, cudaStream_t st);
 

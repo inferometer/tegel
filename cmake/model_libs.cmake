@@ -472,7 +472,7 @@ if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
   if(BUILD_TESTING)
     add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)
-    target_link_libraries(inkling2_oldgpu_parity PRIVATE inkling2_oldgpu)
+    target_link_libraries(inkling2_oldgpu_parity PRIVATE inkling2_oldgpu tegel_oldgpu)
     basalt_gpu_test(NAME inkling2_oldgpu_parity COMMAND inkling2_oldgpu_parity)
     set_tests_properties(inkling2_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()

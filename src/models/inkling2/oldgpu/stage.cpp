@@ -5,6 +5,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
+#include "oldgpu/attend.hpp"
 #include "oldgpu/routing.hpp"
 
 #include <algorithm>
@@ -248,7 +249,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     g_ = s.pack->geo;
     const auto cores = [](int device) {
         const core::OnDevice there(device);
-        return has_cores();
+        return basalt::oldgpu::attention::has_cores();
     };
     chunk_way_ = cores(s.device) && (s.helper < 0 || cores(s.helper)) ? Way::Cores : Way::Chunk;
     const core::OnDevice on(s.device);
