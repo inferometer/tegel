@@ -2578,7 +2578,6 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     const uint64_t pin = ram_whole_ ? 0 : core::pin_mapping_bytes(model_file_.range("experts").bytes);
     const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + pin + core::ExpertCache::kReadPast + state.regions_bytes();
     std::vector<int64_t> slot_bytes;
-    const bool whole = lo_ > 0 || hi_ < gm_.n_layers;   // layers on two cards: their K/V does not grow, its cost there is not measured
     uint64_t used = 0, later = kv_.growth(kv_cells_);   // of the K/V, at the full context
     for (;;) {
         size_t free_b = 0, total_b = 0;
@@ -2594,7 +2593,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
             used += bytes;
             slot_bytes.push_back(static_cast<int64_t>(bytes));
         }
-        if (!whole && later > 0 && later < used && used + later > budget) break;
+        if (later > 0 && later < used && used + later > budget) break;
         // or nothing is left to map, the K/V has room beside every expert, or it needs more than the experts have: all of it now
         bool refused = false;
         if (!kv_.back(kv_cells_, kv_pool_, stream_, refused, err_)) {
