@@ -843,6 +843,24 @@ void test_slot_outputs() {
         }
     check(sum_ok, "weighted slot outputs add up to out");
     check(kept, "a skipped slot is not written");
+
+    // the same experts, each wherever it lies
+    const size_t gu_bytes = gu.size() / 4, down_bytes = down.size() / 4;
+    std::vector<std::vector<uint8_t>> apart(4);
+    const uint8_t* blobs[4] = {};
+    for (size_t e = 4; e-- > 0;) {
+        apart[e].assign(gu.begin() + static_cast<std::ptrdiff_t>(e * gu_bytes), gu.begin() + static_cast<std::ptrdiff_t>((e + 1) * gu_bytes));
+        apart[e].insert(apart[e].end(), down.begin() + static_cast<std::ptrdiff_t>(e * down_bytes), down.begin() + static_cast<std::ptrdiff_t>((e + 1) * down_bytes));
+        blobs[e] = apart[e].data();
+    }
+    p.gate_up_weights = p.down_weights = nullptr;
+    p.blobs = blobs;
+    std::vector<float> scattered(slots.size(), 7.0f);
+    a.slot_out = scattered.data();
+    check(common::run_cpu_expert(a, "test").ok(), "run by address ok");
+    check(scattered == slots, "experts by address have the bits of experts in a row");
+    p.gated = false;
+    check(!common::run_cpu_expert(a, "test").ok(), "an ungated plan by address is refused");
 }
 
 }  // namespace

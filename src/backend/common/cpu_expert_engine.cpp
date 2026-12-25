@@ -368,7 +368,8 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
     }
     if (ctx.fused) {
         const uint8_t* gu =
-            ctx.gu_blob + e * ctx.gu_stride + static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
+            (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.gu_blob + e * ctx.gu_stride) +
+            static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
         const uint8_t* up = gu + ctx.up_matrix_bytes;
         expert_rows(ctx.plan->gate_up_fmt, gu, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
@@ -423,7 +424,8 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
         out_ptrs[static_cast<size_t>(t)] =
             ctx.delta + static_cast<size_t>(slot) * static_cast<size_t>(n_embd) + static_cast<size_t>(task.r0);
     }
-    const uint8_t* down = ctx.down_blob + e * ctx.down_stride +
+    const uint8_t* down = (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + 2 * ctx.up_matrix_bytes
+                                                      : ctx.down_blob + e * ctx.down_stride) +
                           static_cast<int64_t>(task.r0) * ctx.down_row_bytes;
     expert_rows(ctx.plan->down_fmt, down, ctx.down_row_bytes, n_ff, act_ptrs.data(), count, out_ptrs.data(), len);
 }
@@ -456,17 +458,18 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         return fail("invalid plan geometry");
     }
     const bool gated = plan->gated;
-    if (plan->down_weights == nullptr) return fail("host down weights are not populated");
-    const bool split_gated = gated && plan->gate_up_weights == nullptr;
+    if (plan->blobs == nullptr && plan->down_weights == nullptr) return fail("host down weights are not populated");
+    const bool one_blob = plan->blobs != nullptr || plan->gate_up_weights != nullptr;
+    const bool split_gated = gated && !one_blob;
     if (gated) {
-        if (plan->gate_up_weights == nullptr && (plan->gate_weights == nullptr || plan->up_weights == nullptr)) {
+        if (!one_blob && (plan->gate_weights == nullptr || plan->up_weights == nullptr)) {
             return fail("gated plan needs gate_up_weights or gate_weights+up_weights");
         }
     } else {
         if (plan->up_weights == nullptr) {
             return fail("ungated plan needs up_weights (gate_up_weights is not used)");
         }
-        if (plan->gate_up_weights != nullptr || plan->gate_weights != nullptr) {
+        if (one_blob || plan->gate_weights != nullptr) {
             return fail("ungated plan must not carry gate/gate_up weights");
         }
     }
