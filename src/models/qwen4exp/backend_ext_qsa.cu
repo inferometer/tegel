@@ -565,19 +565,26 @@ struct PoolValues<true, N> {
     __device__ __forceinline__ float at(int i) const { return static_cast<float>(static_cast<int8_t>(w[i >> 2] >> (8 * (i & 3)))) * scale; }
 };
 
-/// Element d of physical row `prow` of a pool: read as stored, then as FP32, a non-finite INT8 scale as 0.
+/// Every 32nd element of a pool's row, from the lane's own on: read as stored, then as FP32, a non-finite INT8 scale as 0.
 template <bool Int8>
-struct PoolValue {
-    int32_t code;
-    uint32_t scale;
-    __device__ __forceinline__ void read(const uint16_t* f16, const int8_t* q8, const uint16_t* scales, int64_t prow, int64_t head_dim, int d) {
-        if constexpr (Int8) code = q8[prow * head_dim + d], scale = scales[prow * (head_dim / 64) + d / 64];
-        else code = f16[prow * head_dim + d];
+struct LaneValues {
+    int32_t code[kAttnDims];
+    uint32_t scale[Int8 ? kAttnDims / 2 : 1];   ///< one for 64 elements
+    __device__ __forceinline__ void read(const uint16_t* f16, const int8_t* q8, const uint16_t* scales, int64_t prow, int D, int lane) {
+#pragma unroll
+        for (int u = 0; u < kAttnDims; ++u) {
+            const int64_t i = prow * D + min(lane + 32 * u, D - 1);
+            if constexpr (Int8) code[u] = q8[i];
+            else code[u] = f16[i];
+        }
+        if constexpr (Int8)
+#pragma unroll
+            for (int g = 0; g < kAttnDims / 2; ++g) scale[g] = scales[prow * (D / 64) + min(g, D / 64 - 1)];
     }
-    __device__ __forceinline__ float value() const {
-        if constexpr (!Int8) return __half2float(__ushort_as_half(static_cast<uint16_t>(code)));
-        const float sc = __half2float(__ushort_as_half(static_cast<uint16_t>(scale)));
-        return finite_f32(sc) ? static_cast<float>(code) * sc : 0.0f;
+    __device__ __forceinline__ float at(int u) const {
+        if constexpr (!Int8) return __half2float(__ushort_as_half(static_cast<uint16_t>(code[u])));
+        const float sc = __half2float(__ushort_as_half(static_cast<uint16_t>(scale[Int8 ? u / 2 : 0])));
+        return finite_f32(sc) ? static_cast<float>(code[u]) * sc : 0.0f;
     }
 };
 
@@ -604,13 +611,12 @@ __global__ void qsa_attn_scores_kernel(QsaAttnKernelArgs a) {
     if (cell0 >= heads.width) return;
     const int mine = cell0 + (lane & (kAttnAhead - 1));
     const int32_t prow = mine < heads.width ? pool_row(a, heads.row, heads.kv, mine) : -1;
-    PoolValue<Int8> key[kAttnAhead][kSteps];
+    LaneValues<Int8> key[kAttnAhead];
     float q[kAttnHeads][kSteps], s[32];
 #pragma unroll
     for (int c = 0; c < kAttnAhead; ++c) {
         const int32_t r = max(__shfl_sync(0xFFFFFFFFu, prow, c), 0);   // a cell without a row reads row 0; its score is not used
-#pragma unroll
-        for (int u = 0; u < kSteps; ++u) key[c][u].read(a.k_pool, a.k_q, a.k_scale, r, D, min(lane + 32 * u, D - 1));
+        key[c].read(a.k_pool, a.k_q, a.k_scale, r, D, lane);
     }
 #pragma unroll
     for (int h = 0; h < kAttnHeads; ++h) {
@@ -628,7 +634,7 @@ __global__ void qsa_attn_scores_kernel(QsaAttnKernelArgs a) {
     for (int c = 0; c < kAttnAhead; ++c)
 #pragma unroll
         for (int u = 0; u < kSteps; ++u) {
-            const float k = lane + 32 * u < D ? key[c][u].value() : 0.0f;
+            const float k = lane + 32 * u < D ? key[c].at(u) : 0.0f;
 #pragma unroll
             for (int h = 0; h < kAttnHeads; ++h) s[h * kAttnAhead + c] = fmaf(k, q[h][u], s[h * kAttnAhead + c]);
         }
@@ -744,27 +750,29 @@ __global__ void qsa_attn_few_kernel(QsaAttnKernelArgs a) {
     if (tid < kFewCells) rows_of[tid] = tid < cells ? pool_row(a, row, kv, tid) : -1;
     __syncthreads();
 
-    PoolValue<Int8> key[kAttnAhead][kSteps], val[kAttnAhead][kSteps];
+    LaneValues<Int8> key[kAttnAhead], val[kAttnAhead];
     float q[kSteps];
     int32_t at[kAttnAhead];
 #pragma unroll
     for (int c = 0; c < kAttnAhead; ++c) {
         at[c] = rows_of[c * kWarps + warp];
-#pragma unroll
-        for (int u = 0; u < kSteps; ++u) key[c][u].read(a.k_pool, a.k_q, a.k_scale, max(at[c], 0), D, min(lane + 32 * u, D - 1));
+        if (c * kWarps < cells) key[c].read(a.k_pool, a.k_q, a.k_scale, max(at[c], 0), D, lane);
     }
 #pragma unroll
     for (int u = 0; u < kSteps; ++u) q[u] = a.q[static_cast<int64_t>(head) * D + min(lane + 32 * u, D - 1)];
 #pragma unroll
     for (int c = 0; c < kAttnAhead; ++c) {
+        if (c * kWarps >= cells) {
+            if (lane == 0) weight[c * kWarps + warp] = -INFINITY;
+            continue;
+        }
         float dot = 0.0f;
 #pragma unroll
-        for (int u = 0; u < kSteps; ++u) dot = lane + 32 * u < D ? fmaf(key[c][u].value(), q[u], dot) : dot;
+        for (int u = 0; u < kSteps; ++u) dot = lane + 32 * u < D ? fmaf(key[c].at(u), q[u], dot) : dot;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
         if (lane == 0) weight[c * kWarps + warp] = at[c] >= 0 ? dot * rsqrt_f32(static_cast<float>(D)) : -INFINITY;
-#pragma unroll
-        for (int u = 0; u < kSteps; ++u) val[c][u].read(a.v_pool, a.v_q, a.v_scale, max(at[c], 0), D, min(lane + 32 * u, D - 1));
+        val[c].read(a.v_pool, a.v_q, a.v_scale, max(at[c], 0), D, lane);
     }
     __syncthreads();
     float m = -INFINITY;
@@ -780,9 +788,10 @@ __global__ void qsa_attn_few_kernel(QsaAttnKernelArgs a) {
     float sum[kSteps] = {};
 #pragma unroll
     for (int c = 0; c < kAttnAhead; ++c) {
+        if (c * kWarps >= cells) break;
         const float p = weight[c * kWarps + warp];
 #pragma unroll
-        for (int u = 0; u < kSteps; ++u) sum[u] = fmaf(p, at[c] >= 0 ? val[c][u].value() : 0.0f, sum[u]);
+        for (int u = 0; u < kSteps; ++u) sum[u] = fmaf(p, at[c] >= 0 ? val[c].at(u) : 0.0f, sum[u]);
     }
 #pragma unroll
     for (int u = 0; u < kSteps; ++u) acc[warp][lane + 32 * u] = sum[u];
