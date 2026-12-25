@@ -94,6 +94,32 @@ int main() {
     check(ok, "an expert that stays takes the place, and the one before it is back in host memory");
     c.close();
 
+    {   // a ring with parts in memory lent to it: they carry experts while it has them, and nothing writes there afterwards
+        constexpr int kMore = 3;
+        uint8_t* lent = nullptr;
+        ExpertCard more;
+        ok = cudaMalloc((void**) &lent, kMore * kPart) == cudaSuccess && more.open({device, s, kBlob, kParts, kPart}, err) && more.more_parts(lent, kMore, err);
+        for (const bool with : {false, true, false, true}) {
+            const int parts = with ? kParts + kMore : kParts;
+            ok = ok && more.use_more(with, err) && cudaMemsetAsync(lent, 9, kMore * kPart, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+            for (int r = 0; r < 2; ++r) {
+                for (int p = 0; ok && p < parts; ++p) ok = more.send({{p * 5 + r, pinned + (size_t) (p * 5 + r) * kBlob, true}, {60, loose.data() + 60 * kBlob, false}}, {kBlob, 0}, err);
+                ok = ok && !more.send({}, {}, err);
+                for (int p = 0; ok && p < parts; ++p) {
+                    ExpertCard::Part& q = more.take();
+                    ok = more.wait(q, err) && cudaStreamSynchronize(s) == cudaSuccess && same(q.blob(0), p * 5 + r) && same(q.blob(1), 60) && more.done(q, err);
+                }
+            }
+            for (int p = 0; ok && p < kMore; ++p) {
+                ok = cudaMemcpy(back.data(), lent + (size_t) p * kPart, kBlob, cudaMemcpyDeviceToHost) == cudaSuccess;
+                ok = ok && std::all_of(back.begin(), back.end(), [](uint8_t b) { return b == 9; }) == !with;
+            }
+        }
+        check(ok, "a ring uses the parts lent to it, and only while it has them");
+        more.close();
+        cudaFree(lent);
+    }
+
     // two sizes, the small one with zeros behind it: a part's experts have its size, a place gets the zeros too, and the
     // expert that leaves goes back with its own bytes
     constexpr size_t kSmall = kBlob / 2 + 36, kZeros = 220, kRoom = kBlob + 256;
