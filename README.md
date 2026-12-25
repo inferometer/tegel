@@ -37,12 +37,13 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
 | Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
 | the same | the same | 15,999 | 2,166 | 72.5 | 6ee00e193 |
-| RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 570 | 32.9 | c22827cad |
-| RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 41.4 | c22827cad |
+| RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 497 | 33.2 | b99933a3a |
+| RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 39.4 | b99933a3a |
 
 K/V in FP16. Qwen4: context 17,000, the pack made by the steps below; the GTX 1660 SUPER ran in a container with 19.2 CPUs, the
-Tesla P100 in one with 7.7. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM, started without the expert profile that
-an installed Tegel loads by itself.
+Tesla P100 in one with 7.7. Flash-Next: context 8,192, 256 tokens written, 48 GB of free RAM. Its prompts are the first after a start,
+which also loads code onto the cards, and single reads came out 17 to 24 % slower than the others: the RTX 3070 read at 441 and at
+553 tok/s.
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
 
