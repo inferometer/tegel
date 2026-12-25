@@ -1,0 +1,209 @@
+// tests/models/qwen4exp/oldgpu_history_test.cpp - attention over a history in RAM against the same over pools that are all
+// on the card: a prompt in pieces, decoded rows and a rewind must give the same bits. Exit 77 without a CUDA device.
+#include "basalt/backend/cuda/probe.hpp"
+#include "basalt/backend/device.hpp"
+#include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "models/qwen4exp/backend_ext_internal.hpp"
+#include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "models/qwen4exp/oldgpu_history.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+namespace ext = basalt::models::qwen4exp::backend_ext;
+using basalt::models::qwen4exp::oldgpu::History;
+
+namespace {
+
+int fails = 0, checks = 0;
+std::mt19937 rng(20261225);
+
+void check(bool ok, const std::string& what) {
+    ++checks;
+    if (!ok) std::printf("FAIL: %s\n", what.c_str()), ++fails;
+}
+void cu(cudaError_t e, const char* what) {
+    if (e == cudaSuccess) return;
+    std::printf("CUDA error in %s: %s\n", what, cudaGetErrorString(e));
+    std::exit(1);
+}
+
+struct Memory {
+    std::vector<void*> all;
+    ~Memory() {
+        for (void* p : all) cudaFree(p);
+    }
+    template <class T>
+    T* get(size_t n) {
+        void* p = nullptr;
+        cu(cudaMalloc(&p, n * sizeof(T)), "cudaMalloc");
+        cu(cudaMemset(p, 0, n * sizeof(T)), "cudaMemset");
+        all.push_back(p);
+        return static_cast<T*>(p);
+    }
+};
+template <class T>
+void put(T* to, const std::vector<T>& v) {
+    cu(cudaMemcpy(to, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+}
+
+constexpr int64_t H = 16, KV = 2, D = 256, kPage = 4, kTop = 2048, kCap = kTop + kPage - 1;
+constexpr int kPiece = 512;
+
+/// The cells a row at `pos` selects: all while they fit, else the open block and blocks that the rows around it mostly share.
+void select(int pos, int32_t* ids, int32_t* step) {
+    const int n = pos + 1, width = std::min<int>(n, kCap), whole = n / static_cast<int>(kPage);
+    step[ext::kQsaStepPos] = pos, step[ext::kQsaStepNKv] = n, step[ext::kQsaStepNBid] = whole, step[ext::kQsaStepWidth] = width;
+    if (n <= width) {
+        std::iota(ids, ids + n, 0);
+        return;
+    }
+    std::vector<int32_t> cells;
+    for (int c = whole * static_cast<int>(kPage); c < n; ++c) cells.push_back(c);
+    std::vector<char> taken(static_cast<size_t>(whole), 0);
+    std::mt19937 shared(static_cast<unsigned>(pos / 32));
+    for (int k = 0; static_cast<int>(cells.size()) < width; ++k) {
+        const int b = static_cast<int>((k % 8 < 6 ? shared() : rng()) % static_cast<unsigned>(whole));
+        if (std::exchange(taken[static_cast<size_t>(b)], 1)) continue;
+        for (int c = 0; c < kPage && static_cast<int>(cells.size()) < width; ++c) cells.push_back(b * static_cast<int>(kPage) + c);
+    }
+    std::sort(cells.begin(), cells.end());
+    std::copy(cells.begin(), cells.end(), ids);
+}
+
+void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode mode, int64_t places) {
+    const std::string name = std::string(mode == ext::QsaKvMode::F16 ? "F16" : "INT8") + ", " + std::to_string(places) + " places";
+    const int64_t context = 30000, blocks = (context + kPage - 1) / kPage;
+    Memory m;
+    ext::QsaAttnPlan plan;
+    plan.shape.n_head = H, plan.shape.n_head_kv = KV, plan.shape.head_dim = D, plan.shape.page_size = kPage;
+    plan.kv_mode = mode;
+    int32_t* in_order = m.get<int32_t>(static_cast<size_t>(blocks));
+    std::vector<int32_t> order(static_cast<size_t>(blocks));
+    std::iota(order.begin(), order.end(), 0);
+    put(in_order, order);
+    const size_t values = static_cast<size_t>(blocks * kPage * KV * D);
+    ext::QsaKvPools whole;
+    whole.mode = mode, whole.page_table = in_order;
+    if (mode == ext::QsaKvMode::F16) whole.k_pool = m.get<uint16_t>(values), whole.v_pool = m.get<uint16_t>(values);
+    else whole.k_q = m.get<int8_t>(values), whole.v_q = m.get<int8_t>(values), whole.k_scale = m.get<uint16_t>(values / 64), whole.v_scale = m.get<uint16_t>(values / 64);
+
+    History::Shape s;
+    s.qsa = plan.shape, s.mode = mode, s.cells = context, s.cap = kCap, s.places = places, s.layers = 2;
+    History history;
+    std::string err;
+    if (!history.open(s, in_order, stream, err)) return check(false, name + ": " + err);
+
+    const size_t P = kPiece;
+    float *q = m.get<float>(P * H * D), *qf = m.get<float>(P * H * 2 * D), *k = m.get<float>(P * KV * D), *v = m.get<float>(P * KV * D);
+    float *out[2] = {m.get<float>(P * H * D), m.get<float>(P * H * D)}, *gated[2] = {m.get<float>(P * H * D), m.get<float>(P * H * D)};
+    int32_t *ids = m.get<int32_t>(P * kCap), *steps = m.get<int32_t>(P * ext::kQsaStepCount);
+    const uint64_t sb = ext::qsa_attn_scratch_bytes(kPiece, plan.shape, kCap);
+    uint8_t* scratch = m.get<uint8_t>(sb);
+    std::normal_distribution<float> normal;
+    std::vector<float> random(P * H * 2 * D + 4096);
+    for (float& f : random) f = normal(rng);
+    int64_t cut = 0;
+    const auto rows_at = [&](int pos, int rows, bool prompt, int layer) {
+        const auto some = [&](float* to, size_t n) { cu(cudaMemcpy(to, random.data() + rng() % 4096, n * 4, cudaMemcpyHostToDevice), "upload"); };
+        const size_t R = static_cast<size_t>(rows);
+        some(q, R * H * D), some(qf, R * H * 2 * D), some(k, R * KV * D), some(v, R * KV * D);
+        std::vector<int32_t> hi(R * kCap, -1), hs(R * ext::kQsaStepCount);
+        for (int r = 0; r < rows; ++r) select(pos + r, hi.data() + r * kCap, hs.data() + r * ext::kQsaStepCount);
+        put(ids, hi), put(steps, hs);
+        ext::cuda::prompt_arithmetic(prompt);
+        const auto attend = [&](const ext::QsaKvPools& pools, int from, int to, int way) {
+            ext::QsaAttnArgs a;
+            if (way == 1) a.history = history.history(layer);
+            a.q = q + from * H * D, a.q_full = qf + from * H * 2 * D, a.new_k = k + from * KV * D, a.new_v = v + from * KV * D;
+            a.pools = pools, a.ids = ids + from * kCap, a.steps = steps + from * ext::kQsaStepCount, a.cap = kCap;
+            a.attn = out[way] + from * H * D, a.attn_gated = gated[way] + from * H * D, a.rows = to - from;
+            a.scratch = {scratch, sb}, a.stream = backend::Stream::from_native(stream);
+            const auto r = prompt ? ext::cuda::qsa_prompt_attn_op(device, plan, a) : ext::cuda::qsa_decode_attn_op(device, plan, a);
+            if (!r.ok()) check(false, name + ": " + r.message);
+        };
+        attend(whole, 0, rows, 0);
+        for (int from = 0, to = rows; from < rows; from = to, to = rows) {
+            if (!history.fetch(layer, ids, steps, from, rows, to, err)) return check(false, name + ": " + err);
+            attend(history.card(layer), from, to, 1);
+            ++cut;
+        }
+        std::vector<float> a(R * H * D), b(a);
+        bool ok = true;
+        for (float** o : {out, gated}) {
+            cu(cudaMemcpy(a.data(), o[0], a.size() * 4, cudaMemcpyDeviceToHost), "readback");
+            cu(cudaMemcpy(b.data(), o[1], b.size() * 4, cudaMemcpyDeviceToHost), "readback");
+            ok = ok && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+        }
+        check(ok, name + ": " + std::to_string(rows) + (prompt ? " prompt" : " decoded") + " rows at " + std::to_string(pos));
+    };
+    int pos = 0;
+    for (; pos + kPiece < 22000; pos += kPiece) rows_at(pos, kPiece, true, 1);
+    const int64_t in_prompt = history.fetched(), calls = cut;
+    for (const int n : {75, 40, 9}) rows_at(pos, n, true, 1), pos += n;
+    for (int i = 0; i < 60; ++i) rows_at(pos, 1 + i % 4, false, 1), pos += 1 + i % 4;
+    pos -= 150;   // back to a kept state, its history written over in RAM or not
+    check(history.forget(err), name + ": forget");
+    for (int i = 0; i < 30; ++i) rows_at(pos, 1, false, 1), ++pos;
+    rows_at(pos, 200, true, 1);
+    std::printf("  %s: %lld blocks fetched for %d prompt rows in %lld calls, %lld after\n", name.c_str(), static_cast<long long>(in_prompt), pos / kPiece * kPiece,
+                static_cast<long long>(calls), static_cast<long long>(history.fetched()));
+
+    // what one decoded row's fetch takes with none and with all of its blocks on the card
+    std::vector<int32_t> hi(kCap), hs(ext::kQsaStepCount);
+    select(21000, hi.data(), hs.data());
+    put(ids, hi), put(steps, hs);
+    for (const bool cold : {true, false}) {
+        double us = 0.0;
+        for (int i = 0; i < 30; ++i) {
+            int to = 0;
+            if (cold) check(history.forget(err), name + ": forget");
+            cu(cudaStreamSynchronize(stream), "bench");
+            const auto t0 = std::chrono::steady_clock::now();
+            check(history.fetch(0, ids, steps, 0, 1, to, err), name + ": fetch");
+            cu(cudaStreamSynchronize(stream), "bench");
+            us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 30;
+        }
+        std::printf("  %s: a decoded row's fetch, %s: %.1f us\n", name.c_str(), cold ? "none of its blocks on the card" : "all on the card", us);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    const int ordinal = argc > 1 ? std::atoi(argv[1]) : 0;
+    std::unique_ptr<backend::Device> device;
+    std::string why;
+    if (!backend::cuda::open_cuda_device(ordinal, device, &why).ok()) {
+        std::printf("FAIL: open device %d: %s\n", ordinal, why.c_str());
+        return 1;
+    }
+    cu(cudaSetDevice(ordinal), "cudaSetDevice");
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
+        ext::QsaShape s;
+        s.n_head = H, s.n_head_kv = KV, s.head_dim = D, s.page_size = kPage;
+        conversation(*device, stream, mode, History::least_places(s, kCap));
+        conversation(*device, stream, mode, 5120);
+    }
+    std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+    return fails == 0 ? 0 : 1;
+}
