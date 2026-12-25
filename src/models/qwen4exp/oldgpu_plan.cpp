@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -442,9 +443,16 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     plan.expert_bytes_vram = plan.expert_slots_vram * plan.expert_blob_bytes;
     plan.expert_bytes_host = plan.expert_slots_host * plan.expert_blob_bytes;
     plan.ple_table_bytes_host = pack.ple_table_bytes;
-    // no refusal for want of RAM: what it does not hold is read from the mapped file
+    // no refusal for want of RAM: what it does not hold is read from the mapped file.  The estimate follows the experts that
+    // recorded answers used, with places changing hands as the runtime does it: the share of a token's uses that go to the
+    // file is this power of the file's share of the experts, times what code, which uses the most, gives for each shape
     plan.expert_slots_ram = !options.ram_known ? remaining_experts
                             : plan.expert_blob_bytes == 0 ? 0 : std::min(remaining_experts, options.host_ram_bytes / plan.expert_blob_bytes);
+    if (plan.expert_count > 0) {
+        const double share = static_cast<double>(remaining_experts - plan.expert_slots_ram) / static_cast<double>(plan.expert_count);
+        const double uses = static_cast<double>(pack.geo.n_layers * pack.geo.n_expert_used) * std::pow(share, 1.6) * (pack.geo.n_expert > 256 ? 0.7 : 0.28);
+        plan.file_bytes_per_token = static_cast<uint64_t>(uses * static_cast<double>(plan.expert_blob_bytes));
+    }
 
     bool any_card_refusal = false;
     for (const CardPlan& c : plan.cards) any_card_refusal = any_card_refusal || !c.refusals.empty();
@@ -486,7 +494,8 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         out << "  experts off the cards: " << gib(plan.expert_bytes_host) << ", " << gib(plan.expert_bytes_host - from_file) << " of them held in RAM";
         if (options.ram_known) out << " (room for " << gib(options.host_ram_bytes) << ")";
         if (from_file > 0)
-            out << ", " << gib(from_file) << " read from the SSD when a token needs them: more free RAM, a lower --ram-reserve-mib or a second card makes it faster";
+            out << ", " << gib(from_file) << " read from the SSD when a token needs them, about " << (plan.file_bytes_per_token + 500000) / 1000000
+                << " MB a token in code, less in prose: more free RAM or a second card makes it faster";
         out << "\n";
     }
     for (const std::string& r : global_refusals) out << "  - " << r << "\n";

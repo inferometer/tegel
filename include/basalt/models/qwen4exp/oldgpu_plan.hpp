@@ -147,6 +147,7 @@ struct OldGpuPlan {
     uint64_t expert_slots_vram = 0;
     uint64_t expert_slots_host = 0;   ///< off the cards
     uint64_t expert_slots_ram = 0;    ///< of those, held in RAM; the others are read from the file
+    uint64_t file_bytes_per_token = 0;///< estimated reads of those others for a decoded token
     uint64_t expert_bytes_vram = 0;
     uint64_t expert_bytes_host = 0;
     uint64_t ple_table_bytes_host = 0;

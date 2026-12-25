@@ -672,11 +672,14 @@ void test_small_machines() {
     check(small.supported, "16 GB of RAM start");
     check(small.expert_slots_ram > 5000 && small.expert_slots_ram < small.expert_slots_host && contains(small.reason, "read from the SSD"),
           "RAM holds a part, and the plan says where the rest is read from");
+    check(small.file_bytes_per_token > 15'000'000 && small.file_bytes_per_token < 25'000'000, "about 20 MB a token from the SSD");
     const OldGpuPlan usual = machine("32 GB / 8 GB", 28 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
     check(usual.supported && usual.expert_slots_ram == usual.expert_slots_host && !contains(usual.reason, "read from the SSD"), "32 GB hold every expert");
+    check(usual.file_bytes_per_token == 0, "and nothing is read for a token");
     const OldGpuPlan narrow = machine("32 GB / 6 GB", 28 * kGiB, 5 * kGiB + 500 * kMiB, 32768);
     check(narrow.supported && narrow.expert_slots_vram > 500 && narrow.expert_slots_vram < usual.expert_slots_vram, "6 GB of VRAM hold fewer");
     const OldGpuPlan none = machine("4 GB free / 8 GB", 4 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
+    std::printf("%s", small.reason.c_str());
     check(none.supported && none.expert_slots_ram == 0, "without room in RAM all are read from the file");
 
     // the context
