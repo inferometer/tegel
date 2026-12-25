@@ -32,6 +32,7 @@ struct RowJob {
 bool cpu_expert_rows_classic(QuantFormat fmt, const RowJob& job);
 bool cpu_expert_rows_kq(QuantFormat fmt, const RowJob& job);
 bool cpu_expert_rows_fp(QuantFormat fmt, const RowJob& job);
+bool cpu_expert_rows_iq1(QuantFormat fmt, const RowJob& job);
 
 namespace {
 
@@ -125,10 +126,11 @@ inline void byte_floats(__m256i codes, __m256 offset, Group& g) {
 }
 inline __m256 code_offset(int bias) { return _mm256_set1_ps(8388608.0f + static_cast<float>(bias)); }
 
+inline __m256i load32(const uint8_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); }
+
 /// 32 bytes in element order, put in the order byte_floats and nibble_floats read.
 inline __m256i spread_bytes(const uint8_t* q) {
-    return _mm256_permutevar8x32_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)),
-                                       _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+    return _mm256_permutevar8x32_epi32(load32(q), _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
 }
 
 inline void scale_group(__m256 scale, Group& g) {

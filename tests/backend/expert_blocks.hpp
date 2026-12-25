@@ -28,6 +28,10 @@ inline void set_scales(basalt::backend::QuantFormat fmt, uint8_t* blk, size_t n)
         case F::Q5_1:
         case F::Q4_K:
         case F::Q5_K: half(0, d); half(2, m); break;
+        case F::IQ1_M:   // a nibble at the top of each of the last four 16-bit words
+            for (int i = 0; i < 4; ++i)
+                blk[49 + 2 * i] = static_cast<uint8_t>((blk[49 + 2 * i] & 0x0F) | ((d >> (4 * i) & 0xF) << 4));
+            break;
         case F::NVFP4: break;   // every byte is a finite scale
         case F::MXFP4: blk[0] = kExp[n % 11]; break;   // 255 would overflow
         case F::MXFP8:
