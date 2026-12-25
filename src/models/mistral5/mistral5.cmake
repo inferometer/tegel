@@ -5,7 +5,7 @@ add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/model
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})
-set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
+set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")   # the indexer's block-scaled mma
 if(BASALT_TEGEL_OLDGPU)   # the sparse attention's counterparts for cards without FP8 tensor cores
   target_sources(mistral5_kernels PRIVATE src/models/mistral5/oldgpu/kernels.cu src/models/mistral5/oldgpu/prompt_attend.cu src/models/mistral5/oldgpu/prompt_scan.cu src/models/mistral5/oldgpu/prompt_scores.cu src/models/mistral5/oldgpu/prompt_experts.cpp src/models/mistral5/oldgpu/dense.cpp)
   target_link_libraries(mistral5_kernels PUBLIC basalt_backend_common mmq)
@@ -30,7 +30,7 @@ endif()
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
-  set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
