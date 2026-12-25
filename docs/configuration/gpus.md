@@ -150,7 +150,9 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 An old-GPU build runs Qwen3.8-Flash-Next and Qwen4-35B-A3B on one card or split over two, of any two architectures it covers.
-Without `gpu-share` the cut is where both cards hold the same share of their layers' experts; with it, the share is of the layers.
+Without `gpu-share` a short test of both cards and their links at the start decides: the cut is where the slower card needs the
+least time for a long prompt, as long as neither card then holds much less of its experts than with an even cut. The start prints
+the cut and what it found. With `gpu-share`, the share is of the layers.
 
 An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
 and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`

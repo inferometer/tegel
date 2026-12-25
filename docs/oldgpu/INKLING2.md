@@ -1,0 +1,49 @@
+# Inkling 2 Mini on GTX 10, RTX 20 and RTX 30 cards
+
+An old-GPU build runs Inkling 2 Mini on a runtime of its own, `src/models/inkling2/oldgpu`, with the shared kernels of
+`src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores. Which pack to make: [tensor types](TENSOR_TYPES.md).
+
+## Cards
+
+- **One card:** everything lies on it but the token embedding and the experts that do not fit, which stay in RAM. While tokens
+  are generated the CPU computes those; for a prompt of more than 64 tokens they are copied to the card chunk by chunk (4,096 tokens).
+- **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
+- The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
+
+`--max-context` is 32,768 unless given. The KV cache is fp16.
+
+## Output
+
+- Generated tokens, and prompts that add up to 64 tokens to a conversation, are computed in FP32, with the same bits on the card
+  and on the CPU.
+- A longer prompt rounds the activations for the integer products and uses FP16 tensor cores for attention. All its tokens are computed that
+  way. When a GTX 10 card takes part, attention is FP32 on every card.
+
+## Checked against llama.cpp
+
+The reference is llama.cpp at commit 29b52d398 on the CPU, with the same IQ4_NL GGUF the pack was made from. Its normal CPU
+path rounds the inputs of every quantized product to 8 bits, and its flash attention rounds the queries to FP16. Both were
+replaced in the test program: products of Q8_0, IQ4_NL and FP16 rows in FP32 without rounding, flash attention off.
+Compared were the full logits of the first 64 tokens of one text. The engine, at commit 8fa766c84 on a GTX 1080, read them one at a time.
+
+| Runs compared, 64 tokens | Mean KL | Largest KL | Same top token |
+|---|---|---|---|
+| Engine and exact llama.cpp | 0.00107 | 0.0132 | 64 of 64 |
+| The same, tokens 0 to 36 only | 0.000000006 | 0.00000003 | 37 of 37 |
+| Exact llama.cpp with FP32 and with double sums | 0.00030 | 0.0031 | 63 of 64 |
+| Normal and exact llama.cpp | 0.0047 | 0.067 | 62 of 64 |
+
+The last two rows use llama.cpp's flash attention. Up to token 36 the engine and llama.cpp agree to rounding noise. At token 37
+the difference jumps, and the tokens after it carry it on. The likely cause is one expert out of 128 that wins or loses its place
+by a rounding error; that token's routes were not compared. llama.cpp shows such jumps between two exact runs of its own.
+
+After a 160-token prompt, read with rounded activations, 140 more tokens were compared on each card (exact products, llama.cpp's
+flash attention): mean KL 0.0018 on the GTX 1080, with the same top token in 137 of 140, and 0.0018 on the RTX 3070, 140 of 140, on
+another text.
+
+Not covered: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of more
+than one chunk, the second card.
+
+## Not there yet
+
+One conversation at a time, no images, no drafting, no `--kv` but fp16.

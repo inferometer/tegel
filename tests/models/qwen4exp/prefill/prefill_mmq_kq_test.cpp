@@ -318,8 +318,12 @@ void print_err(const char* what, const Err& e) {
                 e.rmax);
 }
 
-// Q6_K gate/up has no dequant-to-FP16 path (MMQ is its only prefill path), so it is checked against the CPU reference alone
-bool has_f16(const Pair& p) { return p.gu != GGML_TYPE_Q6_K; }
+// Q6_K gate/up has no dequant-to-FP16 path (MMQ is its only prefill path), so it is checked against the CPU reference alone;
+// so is every pair on a card without the kernels of that path
+bool has_f16(const Pair& p) {
+    static const bool below = basalt::test::card_below(8, 0, "the FP16 path's part of this test");
+    return p.gu != GGML_TYPE_Q6_K && !below;
+}
 
 // part 1
 void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
@@ -550,7 +554,7 @@ void bench_pair(const Pair& p, cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (basalt::test::card_below(8, 0, "the FP16 reference of this test")) return 77;
+    if (basalt::test::card_below(6, 1, "the prompt products")) return 77;
     try {
         int n_dev = 0;
         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {

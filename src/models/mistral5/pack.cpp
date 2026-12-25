@@ -11,8 +11,6 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
-
 }  // namespace
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
@@ -152,8 +150,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu <= 0 || dt <= 0 || by == 0) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

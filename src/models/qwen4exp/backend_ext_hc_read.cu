@@ -249,14 +249,21 @@ HcReadKernel read_in_one(const RowHcReadArgs& a) {
     return nullptr;
 }
 
+/// read_in_one() where the card can run it.
+HcReadKernel one_launch(const backend::DeviceCaps& card, const RowHcReadArgs& a) {
+    const HcReadKernel kernel = card.cc_major >= 7 && card.sms * kPerSm > kStreams ? read_in_one(a) : nullptr;
+    return kernel != nullptr && all_start(kernel, card.device_index) ? kernel : nullptr;
+}
+
 }  // namespace
+
+bool row_hc_read_in_one(backend::Device& device, const RowHcReadArgs& a) { return one_launch(device.caps(), a) != nullptr; }
 
 Result row_hc_read_op(backend::Device& device, const RowHcReadArgs& a) {
     if (a.open == nullptr || a.tokens < 1 || a.tokens > kRowTokens) return err("row_hc_read: invalid token count");
     if (Result r = check_hc_open(*a.open, *a.open); !r.ok()) return r;
     const backend::DeviceCaps& card = device.caps();
-    const HcReadKernel kernel = card.cc_major >= 7 && card.sms * kPerSm > kStreams ? read_in_one(a) : nullptr;
-    if (kernel != nullptr && all_start(kernel, card.device_index)) {
+    if (const HcReadKernel kernel = one_launch(card, a); kernel != nullptr) {
         kernel<<<static_cast<unsigned>(card.sms * kPerSm), kThreads, 0, static_cast<cudaStream_t>(a.open->stream.handle)>>>({*a.open, a.down, a.inject, a.up});
         const cudaError_t e = cudaGetLastError();
         return e == cudaSuccess ? Result{} : err(std::string("row_hc_read: ") + cudaGetErrorString(e));

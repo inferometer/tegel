@@ -99,7 +99,7 @@ void parity(const Type& t, int n_in) {
     m.w = dw.p;
     Dense d;
     Dense::Room room;
-    room.rows = rows;
+    room.rows = rows, room.half_cores = true;
     room.need(m.type, n_in);
     std::string err;
     if (!d.open(room, err)) return expect(false, err);
@@ -129,7 +129,7 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), few.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a row has the same bits among 1, 2, 3, 4, 64 and 67");
-    if (matrix_bytes(m.type, 1, 256) > 0 && m.type != basalt::oldgpu::kQ8 && m.type != basalt::oldgpu::kMxfp8) {   // the matrix as two, their outputs side by side
+    if (matrix_bytes(m.type, 1, 256) > 0) {   // the matrix as two, their outputs side by side
         Matrix half = m;
         half.n_out = n_out / 2;
         cudaMemset(out.p, 0, out.n * sizeof(float));
@@ -220,7 +220,7 @@ void bench(const Type& t, bool chunks) {
     basalt::oldgpu::find_top(w.data(), m);
     Dense d;
     Dense::Room room;
-    room.rows = rows;
+    room.rows = rows, room.half_cores = true;
     room.need(m.type, n_in);
     std::string err;
     if (!d.open(room, err)) return expect(false, err);

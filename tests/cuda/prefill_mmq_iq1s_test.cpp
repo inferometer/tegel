@@ -247,6 +247,7 @@ bool mmq_checks(ggml_type t, int64_t w_rows, int64_t w_cols, std::mt19937& rng) 
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(6, 1, "the prompt products")) return 77;
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
     if (!mmq::built() || !mmq::supported(GGML_TYPE_IQ1_S) || !mmq::supported(GGML_TYPE_IQ1_M) || !mmq::supported(GGML_TYPE_IQ2_XXS)) {

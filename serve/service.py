@@ -532,10 +532,18 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         # Prose can precede a fresh call. A client may already be acting on a tool event.
                         buffered = (retry_call and not hold.calls and not thinking_closed and parser.state == "call"
                                     and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
-                        if ((buffered or (hold.armed and parser.state == "content")) and not cancel.is_set()
+                        unclosed = (hold.armed and not hold.calls and parser.state == "call"
+                                    and finish == "stop" and not pass_hit_cap and markup_retried is None)
+                        if ((buffered or unclosed or (hold.armed and parser.state == "content")) and not cancel.is_set()
                                 and not (wrap or opens or ended_thinking or resumed or quoted)
                                 and (stops is None or stops.hit is None)):
-                            deferred_evs = cut(parser.finish())
+                            if not unclosed:
+                                deferred_evs = cut(parser.finish())
+                            if stops is not None and stops.held:    # the pass is over: no stop string follows
+                                deferred_evs += hold.push([Event("content", stops.flush())])
+                            if unclosed:                            # the open call comes after that text
+                                deferred_evs += hold.push_call(parser.finish())
+                            deferred_evs += hold.settle()
                             parser_done = True
                             rewrite = parser.call_retry_prompt if buffered and not hold.calls else None
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
@@ -582,7 +590,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         prompt = ids + raw_ids[:call_start] + extra
                                     else:
                                         prompt = prompt + seg + extra
+                                    gap = parser.call_gap if unclosed and hold.sent else ""
                                     parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
+                                    if gap:                         # the prose before the call goes on: a text keeps the
+                                        parser.buf = gap            # newlines between them, a call drops them again
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     if not rewrite:    # the markup note already closed the thinking block
                                         closed_early, force, budget = True, None, None
@@ -678,13 +689,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 Path(emb).unlink(missing_ok=True)
         yield from rejected
         in_call = not parser_done and parser.state == "call"
+        left_open = ""                                  # a call left open after the calls that went out
+        if in_call and finish != "length" and hold.calls and isinstance(parser, OutputParser):
+            left_open = parser.call_open + parser.buf if parser.scall is None else ""
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
+        elif (finish == "length" or left_open) and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
-        last_evs = last_evs + hold.release()
+        last_evs = last_evs + hold.end()
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
@@ -711,6 +725,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 done["unread_tool_markup"] = {"reason": tail_markup[1],
                                               "chars": len(hold.reply_text()) - tail_markup[0],
                                               "names": markup_names(hold.reply_text()[tail_markup[0]:])[:3]}
+            elif left_open:                                # not in the reply, but the client should know
+                done["unread_tool_markup"] = {"reason": "cut_off", "chars": len(left_open),
+                                              "names": markup_names(left_open)[:3]}
         yield "done", done
 
 

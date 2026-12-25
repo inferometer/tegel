@@ -1006,6 +1006,57 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
     return launch_check("qsa_select topk");
 }
 
+/// The rows' K/V into `pools`.
+Result append_rows(const QsaAttnPlan& plan, const QsaAttnArgs& args, const QsaKvPools& pools, const char* who) {
+    const int64_t rows = args.rows, n_head_kv = plan.shape.n_head_kv, D = plan.shape.head_dim;
+    const cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
+    if (plan.kv_mode == QsaKvMode::F16) {
+        if (rows > std::numeric_limits<int64_t>::max() / n_head_kv ||
+            rows * n_head_kv > std::numeric_limits<int64_t>::max() / D)
+            return err(std::string(who) + ": append work size overflows");
+        const int64_t total = rows * n_head_kv * D;
+        Result e;
+        unsigned blocks = 0;
+        if (!grid_blocks(total, blocks, e, who)) return e;
+        QsaAppendF16Args ka{args.new_k,
+                            args.new_v,
+                            pools.page_table,
+                            args.steps,
+                            const_cast<uint16_t*>(pools.k_pool),
+                            const_cast<uint16_t*>(pools.v_pool),
+                            rows,
+                            n_head_kv,
+                            D,
+                            plan.shape.page_size};
+        qsa_append_f16_kernel<<<blocks, 256, 0, stream>>>(ka);
+        if (Result r = launch_check("qsa attention append f16"); !r.ok()) return r;
+    } else {
+        const int64_t groups = D / 64;
+        if (rows > std::numeric_limits<int64_t>::max() / n_head_kv ||
+            rows * n_head_kv > std::numeric_limits<int64_t>::max() / groups ||
+            rows * n_head_kv * groups > std::numeric_limits<int64_t>::max() / 2)
+            return err(std::string(who) + ": append work size overflows");
+        const int64_t total_blocks = rows * n_head_kv * groups * 2;
+        if (total_blocks > std::numeric_limits<int32_t>::max())
+            return err(std::string(who) + ": append blocks exceed CUDA grid dimension");
+        QsaAppendInt8Args ka{args.new_k,
+                             args.new_v,
+                             pools.page_table,
+                             args.steps,
+                             const_cast<int8_t*>(pools.k_q),
+                             const_cast<int8_t*>(pools.v_q),
+                             const_cast<uint16_t*>(pools.k_scale),
+                             const_cast<uint16_t*>(pools.v_scale),
+                             rows,
+                             n_head_kv,
+                             D,
+                             plan.shape.page_size};
+        qsa_append_int8_kernel<<<static_cast<unsigned>(total_blocks), 64, 0, stream>>>(ka);
+        if (Result r = launch_check("qsa attention append int8"); !r.ok()) return r;
+    }
+    return {};
+}
+
 Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const QsaAttnArgs& args,
                              bool prompt, const char* who) {
     if (args.rows < 0) return err(std::string(who) + ": negative rows");
@@ -1049,50 +1100,9 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     // Append active rows' K/V first; attention reads the updated pools afterwards on the same stream.
-    if (plan.kv_mode == QsaKvMode::F16) {
-        if (rows > std::numeric_limits<int64_t>::max() / n_head_kv ||
-            rows * n_head_kv > std::numeric_limits<int64_t>::max() / D)
-            return err(std::string(who) + ": append work size overflows");
-        const int64_t total = rows * n_head_kv * D;
-        Result e;
-        unsigned blocks = 0;
-        if (!grid_blocks(total, blocks, e, who)) return e;
-        QsaAppendF16Args ka{args.new_k,
-                            args.new_v,
-                            args.pools.page_table,
-                            args.steps,
-                            const_cast<uint16_t*>(args.pools.k_pool),
-                            const_cast<uint16_t*>(args.pools.v_pool),
-                            rows,
-                            n_head_kv,
-                            D,
-                            plan.shape.page_size};
-        qsa_append_f16_kernel<<<blocks, 256, 0, stream>>>(ka);
-        if (Result r = launch_check("qsa attention append f16"); !r.ok()) return r;
-    } else {
-        const int64_t groups = D / 64;
-        if (rows > std::numeric_limits<int64_t>::max() / n_head_kv ||
-            rows * n_head_kv > std::numeric_limits<int64_t>::max() / groups ||
-            rows * n_head_kv * groups > std::numeric_limits<int64_t>::max() / 2)
-            return err(std::string(who) + ": append work size overflows");
-        const int64_t total_blocks = rows * n_head_kv * groups * 2;
-        if (total_blocks > std::numeric_limits<int32_t>::max())
-            return err(std::string(who) + ": append blocks exceed CUDA grid dimension");
-        QsaAppendInt8Args ka{args.new_k,
-                             args.new_v,
-                             args.pools.page_table,
-                             args.steps,
-                             const_cast<int8_t*>(args.pools.k_q),
-                             const_cast<int8_t*>(args.pools.v_q),
-                             const_cast<uint16_t*>(args.pools.k_scale),
-                             const_cast<uint16_t*>(args.pools.v_scale),
-                             rows,
-                             n_head_kv,
-                             D,
-                             plan.shape.page_size};
-        qsa_append_int8_kernel<<<static_cast<unsigned>(total_blocks), 64, 0, stream>>>(ka);
-        if (Result r = launch_check("qsa attention append int8"); !r.ok()) return r;
-    }
+    if (Result r = append_rows(plan, args, args.pools, who); !r.ok()) return r;
+    if (args.history.page_table != nullptr)
+        if (Result r = append_rows(plan, args, args.history, who); !r.ok()) return r;
 
     if (prompt && prompt_arithmetic() && prompt_qsa_covers(plan.shape)) return prompt_qsa(plan, args);
     const int64_t cells = args.cells > 0 ? std::min(args.cells, args.cap) : args.cap, tiles = (cells + kQsaAttnTile - 1) / kQsaAttnTile;

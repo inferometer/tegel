@@ -20,6 +20,7 @@ backend::Result norm_rope_op(backend::Device& device, const NormRopeArgs& args);
 
 // Implemented in backend_ext_hc_read.cu.
 backend::Result row_hc_read_op(backend::Device& device, const RowHcReadArgs& args);
+bool row_hc_read_in_one(backend::Device& device, const RowHcReadArgs& args);   ///< the op takes one launch for it
 
 // One-row op entry points implemented in backend_ext_row.cu.
 backend::Result row_products_op(backend::Device& device, const RowProductsArgs& args);

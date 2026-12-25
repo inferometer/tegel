@@ -18,6 +18,7 @@ namespace basalt::platform {
 struct LockResult {
     bool ok = false;
     uint64_t locked_bytes = 0;   ///< may be less than requested; the rest stays pageable
+    bool at_limit = false;       ///< the locked-memory limit stopped it
     std::string note;            ///< what was done or why it failed, for the startup print
 };
 
@@ -27,6 +28,9 @@ using LockProgress = std::function<void(uint64_t done)>;
 /// Lock [p, p + bytes) into physical memory. Partial success is reported, not hidden. With `progress` the region is
 /// locked in chunks (a prefix stays locked when a later chunk is refused) and `progress` hears each one finish.
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
+
+/// The locked-memory limit when it would refuse lock_resident `bytes` more, or empty: asked of the OS without touching a page.
+std::string lock_refusal(uint64_t bytes);
 
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);

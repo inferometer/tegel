@@ -1,0 +1,52 @@
+// tests/oldgpu/miss_share_test.cpp - what the CPU, the card and the link between them take of the experts a
+// layer misses.
+#include "oldgpu/miss_share.hpp"
+
+#include <algorithm>
+#include <cstdio>
+
+using basalt::oldgpu::MissShare;
+
+static int failed = 0;
+static void check(bool ok, const char* what) {
+    if (!ok) std::printf("FAIL %s\n", what), ++failed;
+}
+
+int main() {
+    constexpr double kCpu = 100.0, kLink = 150.0;   // microseconds an expert
+    const uint64_t bytes = static_cast<uint64_t>(kCpu * MissShare::kCpuRate);
+    MissShare s;
+    s.open({bytes, bytes, bytes}, static_cast<double>(bytes) / kLink);
+    check(s.to_card(0, 0, 0.0) == 0, "nothing missed, nothing sent");
+    check(s.to_card(0, 1, 0.0) == 0, "a single miss stays with the faster CPU");
+    for (const double busy : {0.0, 200.0})
+        for (int m = 1; m <= 40; ++m) {
+            const auto us = [&](int n) { return std::max((m - n) * kCpu, n > 0 ? busy + n * kLink + MissShare::kCardUs : 0.0); };
+            const int n = s.to_card(0, m, busy);
+            check(n >= 0 && n <= m, "a part of the misses");
+            for (int k = 0; k <= m; ++k) check(us(n) <= us(k) + 1e-9, "no other division ends sooner");
+        }
+    check(s.to_card(0, 4, 1e4) == 0, "a link busy for long gets none");
+    // the CPU turns out four times as slow in one layer: the card takes more there, and only there
+    const int before = s.to_card(0, 6, 0.0);
+    for (int i = 0; i < 100; ++i) s.cpu_took(0, 3, 3 * 4 * kCpu);
+    check(s.to_card(0, 6, 0.0) > before, "a slow CPU gives more away");
+    check(s.to_card(0, 1, 0.0) == 1, "even a single miss");
+    check(s.to_card(1, 6, 0.0) == before, "each layer has its own times");
+    // one run held up by something else hardly counts
+    s.cpu_took(1, 1, 1e6);
+    check(s.to_card(1, 6, 0.0) <= before + 1, "one slow run does not turn the division over");
+
+    // the next layer's experts have the time of its other stages, and of this layer's CPU part
+    for (int i = 0; i < 100; ++i) s.stages_took(2, 4 * kLink);
+    check(s.ahead(1, 0, 0.0) == 4, "as many as cross meanwhile");
+    check(s.ahead(1, 3, 0.0) > 4, "more while the CPU works");
+    check(s.ahead(1, 0, 1e4) == 4, "what is under way for this layer puts both off");
+    check(s.ahead(1, 1000, 0.0) == MissShare::kMostAhead, "never more than the most");
+
+    MissShare none;
+    none.open({bytes, bytes}, 0.0);
+    check(none.to_card(0, 10, 0.0) == 0 && none.ahead(0, 10, 0.0) == 0, "without a link the CPU keeps them all");
+    if (failed == 0) std::printf("oldgpu_miss_share_test: ok\n");
+    return failed == 0 ? 0 : 1;
+}

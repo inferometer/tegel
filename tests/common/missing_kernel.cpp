@@ -3,8 +3,10 @@
 //
 // A launch reports a kernel without code for the card only through its return value, which a test may not read: it would go
 // on and compare buffers no kernel wrote. So the test ends there. At the very first launch of the process that is a skip
-// (77): nothing has run. At a later one it is a failure: a test that can run in part asks card_below() before the rest. With
-// TEST_MUST_RUN (the MUST_RUN option of basalt_gpu_test) the first one is a failure too.
+// (77), unless a check before it failed (failed_checks.hpp). At a later one it is a failure: a test that can run in part asks
+// card_below() before the rest. With TEST_MUST_RUN (the MUST_RUN option of basalt_gpu_test) the first one is a failure too.
+#include "failed_checks.hpp"
+
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -32,7 +34,7 @@ std::atomic<long> g_launches{0};
 cudaError_t check(cudaError_t e) {
     const long before = g_launches.fetch_add(1);
     if (e != cudaErrorNoKernelImageForDevice) return e;
-    const bool skip = before == 0 && !kMustRun;
+    const bool skip = before == 0 && !kMustRun && basalt::test::g_failed_checks == 0;
     std::printf("%s: kernel launch %ld: %s\n", skip ? "SKIP" : "FAIL", before + 1, cudaGetErrorString(e));
     std::fflush(stdout);
     _exit(skip ? 77 : 1);

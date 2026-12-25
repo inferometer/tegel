@@ -1,0 +1,129 @@
+// src/models/nemotronh/oldgpu/stage.hpp - a range of the model's layers on one card: its weights, its part of a
+// conversation's state, and the forward over a prompt chunk's rows or one decoded row. Stages hand each other the
+// residual rows.
+#pragma once
+
+#include "basalt/core/checkpoint_regions.hpp"
+#include "models/nemotronh/oldgpu/kernels.hpp"
+#include "models/nemotronh/pack.hpp"
+#include "oldgpu/dense.hpp"
+#include "oldgpu/experts.hpp"
+#include "oldgpu/row_experts.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::models::nemotronh::oldgpu {
+using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
+
+class Stage {
+public:
+    static constexpr int kFewRows = 64;    ///< a prompt of at most this many has the bits of single rows
+    struct Setup {
+        const Pack* pack = nullptr;
+        const uint8_t* file = nullptr;     ///< the pack in host memory
+        int device = 0;
+        int first = 0, last = 0;           ///< layers [first, last)
+        int64_t context = 0;
+        int chunk = 0;                     ///< rows a prompt chunk has at most
+        uint64_t keep_free = 0;
+        int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
+        std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
+    };
+    ~Stage();
+    /// What the runtime lacks for this model; empty when it runs.
+    static std::string refusal(const Geometry& g);
+    bool open(const Setup& s, std::string& err);
+    bool reset(std::string& err);
+
+    /// The rows from their tokens, or as the stage before left them (host memory).
+    bool embed(const int32_t* tokens, int rows, std::string& err);
+    bool take_rows(const float* host, int rows, std::string& err);
+    bool give_rows(float* host, int rows, std::string& err);
+    /// Waits for the queued work.
+    bool drain(std::string& err);
+    /// The layers over `rows` rows from position pos0, moving the state past them.
+    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage).
+    bool logits(int row, float* host, std::string& err);
+
+    void running_state(std::vector<core::DeviceRegion>& r) const;
+    cudaStream_t stream() const { return stream_; }
+    int device() const { return s_.device; }
+    int layers() const { return s_.last - s_.first; }
+    uint64_t kv_bytes() const { return kv_bytes_; }
+    const RoutedExperts& experts() const { return experts_; }
+
+private:
+    static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or the shared expert takes at once
+
+    struct Layer {
+        char kind = 0;                             ///< M, * or E
+        int state = -1;                            ///< its index among this stage's layers of its kind
+        const float* norm = nullptr;
+        Matrix in, out;                            ///< the mixer's projections, or the shared expert's up and down
+        Matrix q, k, v;
+        MambaWeights mamba;
+        const float *router = nullptr, *router_bias = nullptr;
+    };
+
+    template <class T>
+    bool take(T*& p, size_t count, const char* what, std::string& err);
+    template <class T>
+    bool take_host(T*& p, size_t count, std::string& err);
+    /// A tensor's bytes on the card, `tail` zeros behind them.
+    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t tail, std::string& err);
+    bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
+    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
+    bool load(std::string& err);
+    bool buffers(std::string& err);
+    bool open_experts(std::string& err);
+
+    /// `cores`: the products of a long prompt, whose sums round otherwise than a row's; see Dense::run.
+    bool mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
+    bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
+    bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
+    /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
+    bool moe(const Layer& l, int rows, bool prompt, bool cores, std::string& err);
+
+    Setup s_;
+    Geometry g_;
+    MambaShape shape_;
+    cudaStream_t stream_ = nullptr;
+    cudaEvent_t routed_ev_ = nullptr;
+    std::vector<void*> owned_, owned_host_;
+    std::vector<Layer> layers_;
+    int n_mamba_ = 0, n_attn_ = 0, first_moe_ = 0, n_moe_ = 0;
+    const uint8_t* table_ = nullptr;               ///< the token table's Q8_0 rows, in host memory
+    Matrix head_;
+    const float* output_norm_ = nullptr;
+    Dense dense_;
+    std::unique_ptr<basalt::oldgpu::RowExperts> model_;   ///< this stage's experts
+    RoutedExperts experts_;
+
+    // the conversation
+    float *scan_ = nullptr, *history_ = nullptr;
+    uint16_t* kv_ = nullptr;
+    uint64_t kv_bytes_ = 0;
+
+    // a chunk's rows
+    float *x_ = nullptr, *h_ = nullptr, *upd_ = nullptr, *routed_ = nullptr;
+    float *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;
+    int32_t* ids_ = nullptr;
+    // a piece's rows
+    float *proj_ = nullptr, *in_ = nullptr, *steps_ = nullptr, *mix_ = nullptr;
+    void* parts_ = nullptr;
+    int attend_rows_ = 1;                          ///< rows whose parts the scratch holds over the whole context
+    float* logits_ = nullptr;
+    // host memory the card reads or writes
+    float *emb_h_ = nullptr, *h_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
+    int32_t* ids_h_ = nullptr;
+    uint8_t* off_h_ = nullptr;
+};
+
+}  // namespace basalt::models::nemotronh::oldgpu

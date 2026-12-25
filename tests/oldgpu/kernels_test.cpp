@@ -4,6 +4,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -105,7 +106,29 @@ constexpr QuantFormat kTypes[] = {QuantFormat::Q8_0,    QuantFormat::Q4_K,  Quan
                                   QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS,
                                   QuantFormat::IQ3_S,   QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0,
                                   QuantFormat::Q2_K,    QuantFormat::Q3_K,   QuantFormat::Q4_0,   QuantFormat::Q4_1,
-                                  QuantFormat::Q5_0,    QuantFormat::Q5_1};
+                                  QuantFormat::Q5_0,    QuantFormat::Q5_1,   QuantFormat::IQ1_S,  QuantFormat::IQ1_M,
+                                  QuantFormat::MXFP4};
+
+void rows_from_the_host() {
+    const int width = 768;
+    bool equal = true;
+    for (const int rows : {1, 5, 1000}) {
+        const std::vector<float> from = normal(static_cast<size_t>(rows) * width);
+        std::vector<int32_t> to(static_cast<size_t>(rows));
+        std::iota(to.begin(), to.end(), 0);
+        std::shuffle(to.begin(), to.end(), rng);
+        float* host = nullptr;
+        cudaHostAlloc(reinterpret_cast<void**>(&host), from.size() * 4, cudaHostAllocMapped);
+        std::copy(from.begin(), from.end(), host);
+        Dev<int32_t> places(to);
+        Dev<float> out(from.size());
+        land_rows(host, out.p, places.p, rows, width, nullptr);
+        const std::vector<float> got = out.host();
+        for (size_t r = 0; r < to.size(); ++r) equal &= std::memcmp(&got[static_cast<size_t>(to[r]) * width], &from[r * width], width * 4) == 0;
+        cudaFreeHost(host);
+    }
+    check(equal, "1, 5 and 1000 rows from host memory in their places");
+}
 
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
@@ -114,18 +137,30 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int at = f == QuantFormat::Q6_K ? 208 : f == QuantFormat::Q3_K ? 108 : f == QuantFormat::Q2_K ? 80 : 0;
     for (int64_t b = 0; b < static_cast<int64_t>(rows) * (cols / backend::lowbit::block_elems(f)); ++b, to += bytes) {
         for (int i = 0; i < bytes; ++i) to[i] = static_cast<uint8_t>(rng());
+        if (f == QuantFormat::MXFP4) {   // a power of two
+            to[0] = static_cast<uint8_t>(116 + rng() % 6);
+            continue;
+        }
         for (int i = 0; i <= (two ? 1 : 0); ++i) {
             const auto scale = static_cast<uint16_t>(0x2000 + rng() % 0x400);
+            if (f == QuantFormat::IQ1_M) {   // its nibbles lie at the top of the last four words
+                for (int n = 0; n < 4; ++n) to[49 + 2 * n] = static_cast<uint8_t>((to[49 + 2 * n] & 15) | ((scale >> (4 * n)) & 15) << 4);
+                continue;
+            }
             std::memcpy(to + at + 2 * i, &scale, 2);
         }
     }
 }
 
 /// Experts of two types, a card's against the CPU's.
-void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act) {
-    const auto cols = [](QuantFormat f, int narrow, int wide) { return backend::lowbit::block_elems(f) <= 64 ? narrow : wide; };
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11) {
+    // blocks of 32: an odd number of them, so that every other row may begin half a word late
+    const auto cols = [](QuantFormat f, int odd, int narrow, int wide) {
+        const int block = backend::lowbit::block_elems(f);
+        return block <= 32 ? odd : block <= 64 ? narrow : wide;
+    };
     ExpertShape s;
-    s.n_in = cols(up, 576, 768), s.n_ff = cols(down, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
+    s.n_in = cols(up, 1120, 576, 768), s.n_ff = cols(down, 1056, 1088, 512), s.n_expert = 3, s.n_used = 2, s.gated = gated;
     const auto matrix = [](QuantFormat f, int rows, int n) { return static_cast<size_t>(rows) * (n / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f); };
     ExpertLayer l;
     l.up_type = static_cast<int>(up), l.down_type = static_cast<int>(down);
@@ -136,7 +171,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act)
     const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
     std::vector<uint8_t> w(stride * 3);
     for (int e = 0; e < 3; ++e) random_rows(up, &w[e * stride], s.n_ff * (gated ? 2 : 1), s.n_in), random_rows(down, &w[e * stride + l.down_at], s.n_in, s.n_ff);
-    const int rows = 11, pairs = rows * s.n_used;   // runs of every length
+    const int pairs = rows * s.n_used;   // 11 rows: runs of every length
     std::vector<int32_t> ids(pairs);
     std::vector<std::vector<int32_t>> of(3);
     for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
@@ -199,12 +234,14 @@ int main() {
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         router(512, 10), router(128, 6);
         pairs_sum();
+        rows_from_the_host();
         for (const QuantFormat f : kTypes) experts(f, f, true, {}), experts(f, QuantFormat::Q8_0, false, {});
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
         experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f}), experts(QuantFormat::Q4_K, QuantFormat::Q4_K, false, {0.0f, 16.0f});
         refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});
         refused("NVFP4", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
+        experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
