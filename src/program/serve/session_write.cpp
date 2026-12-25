@@ -28,6 +28,12 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
 bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
              basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
+    return basalt::core::copy_where_memory([&] { return capture_image(image, ids, imgs, cks, cvec, e, pool, reuse_restored); }, state_refused, e);
+}
+
+bool SessionRuntime::capture_image(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
+             basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
@@ -362,8 +368,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    if (!basalt::core::copy_where_memory(
-            [&] { return capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true); }, state_refused, err)) {
+    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
         if (!state_refused) return false;
         image = {};
         // not a failure of the request: the conversation is read again if it comes back
@@ -419,8 +424,7 @@ bool SessionRuntime::park_untiered() {
     }
     const size_t warm_bytes = pool.bytes();
     basalt::core::SavedConversation image;
-    const bool captured = basalt::core::copy_where_memory(
-        [&] { return capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr); }, state_refused, err);
+    const bool captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
     const size_t reused = warm_bytes - pool.bytes();
     pool.clear(/*reclaim_heap=*/false);
     if (!captured) {
