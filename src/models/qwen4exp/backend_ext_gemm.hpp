@@ -11,7 +11,7 @@
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 
-/// out[rows][w.rows] = x[rows][w.cols] * W^T in FP32 for every format math::format_supported() lists.
+/// out[rows][w.rows] = x[rows][w.cols] * W^T in FP32 for every format linear_format_supported() names.
 /// A pure enqueue on `stream`.  A row's result does not depend on its place in the batch, nor on `rows`; in the prompt
 /// arithmetic the product may be a prompt product (backend_ext_prompt.hpp).  `before`: the matrix of the gemm() just before,
 /// when it took the same x and rows; what that product made of x is used again where it can be.

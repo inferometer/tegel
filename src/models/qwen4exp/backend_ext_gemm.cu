@@ -5,7 +5,9 @@
 // read once for the warp's rows.  The lane order, the reduction order and each weight's rounding are those of
 // backend/common/expert_math.hpp, so neither grouping reaches the result.  Plain sm_60+ CUDA.
 #include "models/qwen4exp/backend_ext_gemm.hpp"
+#include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "oldgpu/row_product.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -471,21 +473,7 @@ Result for_format(QuantFormat fmt, const char* what, Run run) {
     switch (fmt) {
 #define Q4_FORMAT_CASE(F) \
     case QuantFormat::F: return run.template operator()<QuantFormat::F>();
-        Q4_FORMAT_CASE(F32)
-        Q4_FORMAT_CASE(F16)
-        Q4_FORMAT_CASE(BF16)
-        Q4_FORMAT_CASE(Q8_0)
-        Q4_FORMAT_CASE(Q4_K)
-        Q4_FORMAT_CASE(Q5_K)
-        Q4_FORMAT_CASE(Q6_K)
-        Q4_FORMAT_CASE(IQ2_XXS)
-        Q4_FORMAT_CASE(IQ2_XS)
-        Q4_FORMAT_CASE(IQ2_S)
-        Q4_FORMAT_CASE(IQ3_XXS)
-        Q4_FORMAT_CASE(IQ3_S)
-        Q4_FORMAT_CASE(IQ4_NL)
-        Q4_FORMAT_CASE(IQ4_XS)
-        Q4_FORMAT_CASE(Q2_0)
+        QWEN4_DENSE_FORMATS(Q4_FORMAT_CASE)
 #undef Q4_FORMAT_CASE
         default: return backend::error(std::string("qwen4exp extension: ") + what + ": unsupported weight format");
     }
@@ -506,6 +494,15 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
         return bad("weight rows are not aligned");
     if (prompt_covers(w, rows)) return prompt_product(s, w, x, out, rows, before);
     if (w.as_bf16 && !rounds_to_bf16(w.fmt)) return bad("the weights have no BF16 form");
+    if (rare_dense_format(w.fmt)) {   // the same bits by the kernels every model shares
+        constexpr int64_t kMost = 64;
+        std::string why;
+        for (int64_t t = 0; t < rows; t += kMost)
+            if (!oldgpu::row_product(s, w.fmt, w.data, static_cast<int>(w.rows), static_cast<int>(w.cols), x + t * w.cols, out + t * w.rows, w.rows,
+                                     static_cast<int>(std::min(kMost, rows - t)), why))
+                return bad(why.c_str());
+        return {};
+    }
     return for_format(w.fmt, what, [&]<QuantFormat F>() {
         if constexpr (rounds_to_bf16(F))
             if (w.as_bf16) return launch<F, true>(s, w, x, out, rows, what);

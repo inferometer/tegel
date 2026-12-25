@@ -119,9 +119,10 @@ decoder.
 | IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast | yes |
 | Q5_K | fast | fast | fast | yes |
 | Q6_K, Q8_0 | fast | fast | fast | dense only |
-| Q3_K | fast | fast | refused | yes, in answers up to 64 tokens |
+| Q3_K | fast | fast | fast | experts, in answers up to 64 tokens |
 | Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, in answers up to 64 tokens |
-| Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 | fast | fast | refused | not run |
+| Q4_0, Q4_1, Q5_0, Q5_1 | fast | fast | fast | not run |
+| MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
 | NVFP4 | fast | fast | refused | not run |
@@ -130,6 +131,8 @@ decoder.
 - "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
   type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
   compare it with the CPU.
+- Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started. Flash-Next
+  GSQ-RCO-Q2_0 does, in Q3_K and a little Q4_0 and Q5_0.
 - The public NVFP4 pack for newer cards holds its dense matrices as int8 and FP8 rows, which become Q8_0 and BF16: see the forms
   above.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The

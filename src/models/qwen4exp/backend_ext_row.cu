@@ -8,6 +8,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
+#include "models/qwen4exp/backend_ext_row_post.cuh"
 #include "oldgpu/row_tile.cuh"
 
 #include <cuda_runtime.h>
@@ -35,13 +36,10 @@ Result launch_check(const char* what) {
 
 // ---- products ---------------------------------------------------------------------------------------------------
 
-constexpr int kProductThreads = 128;
-constexpr int kProductRows = kProductThreads / row::kRowThreads;   ///< rows of a block
 constexpr int kLaneRows = kProductThreads / 32;                     ///< the same with one lane to a thread
 constexpr int kFewRows = 512, kLongRow = 2048;                      ///< where one lane to a thread is faster
 constexpr int kFewRowsNarrowLoads = 128;                            ///< the same where a narrow load costs as much as a wide one
 constexpr int kShortRow = 512;                                      ///< up to here the weights are not read ahead
-constexpr int kConvTaps = 4;
 
 template <int P>
 struct ProductsKernelArgs {
@@ -65,21 +63,7 @@ __device__ __forceinline__ void product_dot(const RowProduct& p, const float* co
     switch (p.fmt) {
 #define Q4_FORMAT_CASE(F) \
     case QuantFormat::F: return row::dot<QuantFormat::F, Ahead>(w, x, p.cols, s);
-        Q4_FORMAT_CASE(F32)
-        Q4_FORMAT_CASE(F16)
-        Q4_FORMAT_CASE(BF16)
-        Q4_FORMAT_CASE(Q8_0)
-        Q4_FORMAT_CASE(Q4_K)
-        Q4_FORMAT_CASE(Q5_K)
-        Q4_FORMAT_CASE(Q6_K)
-        Q4_FORMAT_CASE(IQ2_XXS)
-        Q4_FORMAT_CASE(IQ2_XS)
-        Q4_FORMAT_CASE(IQ2_S)
-        Q4_FORMAT_CASE(IQ3_XXS)
-        Q4_FORMAT_CASE(IQ3_S)
-        Q4_FORMAT_CASE(IQ4_NL)
-        Q4_FORMAT_CASE(IQ4_XS)
-        Q4_FORMAT_CASE(Q2_0)
+        QWEN4_DENSE_FORMATS(Q4_FORMAT_CASE)
 #undef Q4_FORMAT_CASE
         default: break;
     }
@@ -103,8 +87,7 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
     }
 }
 
-/// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
-/// rows they join.
+/// Block `block` of a product with V tokens: kProductRows consecutive rows.
 template <int V, bool Ahead>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
     const int tid = threadIdx.x;
@@ -131,53 +114,10 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
         return;
     }
     const int i = block * kProductRows + tid / row::kRowThreads;
-    int r = i;
-    if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
+    const int r = product_row(p, i);
     const bool live = i < p.rows;
     product_dot<Ahead>(p, x, live ? r : 0, s);
-    const int lane = tid & 31;
-    const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
-    if (p.post == RowPost::GdnConv) {
-        if (!lead) return;
-        const float* w = p.aux + r * kConvTaps;
-        const float* h = p.state + r * (kConvTaps - 1);
-        float h0 = h[0], h1 = h[1], h2 = h[2];
-#pragma unroll
-        for (int k = 0; k < V; ++k) {
-            float sum = fmaf(h0, w[0], 0.0f);
-            sum = fmaf(h1, w[1], sum);
-            sum = fmaf(h2, w[2], sum);
-            sum = fmaf(s[k], w[3], sum);
-            h0 = h1, h1 = h2, h2 = s[k];
-            p.out[k * p.out_stride + r] = math::silu(sum);
-            if (p.raw != nullptr) p.raw[k * p.out_stride + r] = s[k];
-        }
-        float* to = (p.state_out != nullptr ? p.state_out : p.state) + r * (kConvTaps - 1);
-        to[0] = h0, to[1] = h1, to[2] = h2;
-        return;
-    }
-#pragma unroll
-    for (int k = 0; k < V; ++k) {
-        float* out = p.out + k * p.out_stride;
-        switch (p.post) {
-            case RowPost::Plain:
-                if (lead) out[r] = s[k];
-                break;
-            case RowPost::ScaledSilu:
-                if (lead) out[r] = math::silu(s[k] * p.scale);
-                break;
-            case RowPost::HcMix: {
-                const float v = lead ? p.aux[k * p.aux_stride + r] : 0.0f, g = math::sigmoid(s[k]);
-                float sum = 0.0f;
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    sum = fmaf(__shfl_down_sync(0xFFFFFFFFu, v, 8 * c), __shfl_down_sync(0xFFFFFFFFu, g, 8 * c), sum);
-                if (live && lane == 0) out[r] = sum * p.scale;
-                break;
-            }
-            default: break;
-        }
-    }
+    finish_row(p, s, r, live);
 }
 
 /// Products of up to V tokens each.
@@ -405,7 +345,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
     int end[kRowProducts], blocks = 0, most = 1, widest = 0;
-    bool lanes[kRowProducts];
+    bool lanes[kRowProducts], rare = false;
     const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
@@ -422,17 +362,21 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
-            if (!math::format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
+            if (!linear_format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))
                 return refused("row_products: unsupported weight format");
             if (p.data == nullptr || p.cols <= 0 || p.cols % 32 != 0 || p.cols % math::block_elems(p.fmt) != 0)
                 return refused("row_products: unsupported matrix shape");
             if (reinterpret_cast<uintptr_t>(p.data) % 16 != 0 || reinterpret_cast<uintptr_t>(p.x) % 16 != 0 ||
                 p.row_bytes != math::row_bytes(p.fmt, p.cols))
                 return err("row_products: misaligned input");
-            lanes[i] = by_lanes(p, few_rows);
-            const int n = lanes[i] ? kLaneRows : kProductRows;
-            widest = std::max(widest, p.cols);
-            blocks += (p.rows + n - 1) / n;
+            if (rare_dense_format(p.fmt)) {   // no block here: launch_rare_products takes it
+                rare = true;
+            } else {
+                lanes[i] = by_lanes(p, few_rows);
+                const int n = lanes[i] ? kLaneRows : kProductRows;
+                widest = std::max(widest, p.cols);
+                blocks += (p.rows + n - 1) / n;
+            }
         }
         end[i] = blocks;
     }
@@ -442,8 +386,9 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         else if (most <= 2) launch_products<2, kRowProducts, Ahead>(args, end, lanes);
         else launch_products<kRowTokens, kRowProducts, Ahead>(args, end, lanes);
     };
+    if (rare) launch_rare_products(args);
     if (widest > kShortRow) launch.template operator()<true>();
-    else launch.template operator()<false>();
+    else if (blocks > 0) launch.template operator()<false>();
     return launch_check("row_products");
 }
 

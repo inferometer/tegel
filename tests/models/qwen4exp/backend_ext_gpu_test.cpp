@@ -116,8 +116,8 @@ std::unique_ptr<Mat> mat(QuantFormat fmt, int64_t rows, int64_t cols, float sd =
         const uint16_t d = kernels::f16_from_f32(0.0007f), mn = kernels::f16_from_f32(0.0005f);
         for (int64_t b = 0; b < rows * cols / elems; ++b) {
             uint8_t* blk = m->raw.data() + b * bytes;
-            std::memcpy(fmt == QuantFormat::Q6_K ? blk + 208 : blk, &d, 2);
-            if (fmt == QuantFormat::Q4_K || fmt == QuantFormat::Q5_K) std::memcpy(blk + 2, &mn, 2);
+            std::memcpy(fmt == QuantFormat::Q6_K ? blk + 208 : fmt == QuantFormat::Q3_K ? blk + 108 : blk, &d, 2);
+            if (fmt == QuantFormat::Q4_K || fmt == QuantFormat::Q5_K || fmt == QuantFormat::Q4_1 || fmt == QuantFormat::Q5_1) std::memcpy(blk + 2, &mn, 2);
         }
     }
     m->h = host::Matrix{fmt, m->raw.data(), rows, cols, 0};
@@ -172,7 +172,8 @@ void test_linear() {
     const QuantFormat fmts[] = {QuantFormat::F32,     QuantFormat::F16,    QuantFormat::BF16,    QuantFormat::Q8_0,
                                 QuantFormat::Q4_K,    QuantFormat::Q5_K,   QuantFormat::Q6_K,    QuantFormat::IQ2_XXS,
                                 QuantFormat::IQ2_XS,  QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
-                                QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::Q2_0};
+                                QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::Q2_0,    QuantFormat::Q3_K,
+                                QuantFormat::Q4_0,    QuantFormat::Q4_1,   QuantFormat::Q5_0,    QuantFormat::Q5_1};
     const int cols = 2048;
     std::vector<std::array<int, 3>> cases;   // format, rows, outputs
     for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + 3 single rows
@@ -1037,7 +1038,8 @@ void test_prompt_products() {
     }
     for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::IQ2_XXS,
                                 QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
-                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0}) {
+                                QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0, QuantFormat::Q3_K, QuantFormat::Q4_0,
+                                QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1}) {
         const auto w = mat(f, outs, cols);
         const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
         std::vector<float> want(static_cast<size_t>(rows * outs));
@@ -1228,16 +1230,11 @@ void products(const std::vector<ext::RowProduct>& p) {
 std::string tokens_name(int T) { return " tokens " + std::to_string(T); }
 
 /// The steps for a few tokens against the batched ops, bit for bit.  Token k reads row (k + 1) % T.
-void test_row_products() {
-    const struct { QuantFormat f; int rows, cols; } shapes[] = {
-        {QuantFormat::F32, 70, 2048},     {QuantFormat::F16, 33, 2048},     {QuantFormat::BF16, 256, 8192},
-        {QuantFormat::BF16, 4, 320},      {QuantFormat::Q8_0, 2048, 4096},  {QuantFormat::Q8_0, 1, 2560},
-        {QuantFormat::Q4_K, 2048, 512},   {QuantFormat::Q5_K, 4096, 2048},  {QuantFormat::Q6_K, 8192, 256},
-        {QuantFormat::IQ2_XXS, 1280, 2560}, {QuantFormat::IQ2_XS, 1280, 2560}, {QuantFormat::IQ2_S, 1280, 2560},
-        {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
-        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640},
-        {QuantFormat::Q8_0, 128, 8192},   {QuantFormat::Q8_0, 256, 8192},   {QuantFormat::Q8_0, 512, 2048},
-        {QuantFormat::Q8_0, 600, 2080}};   // rows of an odd number of blocks, every other one off a word
+struct DenseShape {
+    QuantFormat f;
+    int rows, cols;
+};
+void test_row_products(const std::vector<DenseShape>& shapes) {
     std::vector<std::unique_ptr<Mat>> ms;
     for (const auto& s : shapes) ms.push_back(mat(s.f, s.rows, s.cols));
     const auto linear = [&](const Mat& m, const float* x, int T) {
@@ -1286,6 +1283,20 @@ void test_row_products() {
         check(!ops->row_products(*device, {&odd, 1, bstream()}).ok(), "row_products refuses more tokens than it takes");
     }
     free_all();
+}
+void test_row_products() {
+    test_row_products({
+        {QuantFormat::F32, 70, 2048},     {QuantFormat::F16, 33, 2048},     {QuantFormat::BF16, 256, 8192},
+        {QuantFormat::BF16, 4, 320},      {QuantFormat::Q8_0, 2048, 4096},  {QuantFormat::Q8_0, 1, 2560},
+        {QuantFormat::Q4_K, 2048, 512},   {QuantFormat::Q5_K, 4096, 2048},  {QuantFormat::Q6_K, 8192, 256},
+        {QuantFormat::IQ2_XXS, 1280, 2560}, {QuantFormat::IQ2_XS, 1280, 2560}, {QuantFormat::IQ2_S, 1280, 2560},
+        {QuantFormat::IQ3_XXS, 1280, 2560}, {QuantFormat::IQ3_S, 1280, 2560}, {QuantFormat::IQ4_NL, 2560, 640},
+        {QuantFormat::IQ4_XS, 1024, 2048}, {QuantFormat::Q2_0, 2560, 640},
+        {QuantFormat::Q8_0, 128, 8192},   {QuantFormat::Q8_0, 256, 8192},   {QuantFormat::Q8_0, 512, 2048},
+        {QuantFormat::Q8_0, 600, 2080}});   // rows of an odd number of blocks, every other one off a word
+    // the types with a kernel of their own, one of the others in the same launch
+    test_row_products({{QuantFormat::Q3_K, 2048, 512}, {QuantFormat::Q4_0, 2560, 640}, {QuantFormat::Q4_1, 1280, 2560}, {QuantFormat::Q5_0, 2560, 640},
+                       {QuantFormat::Q5_1, 1024, 2048}, {QuantFormat::Q3_K, 640, 2560}, {QuantFormat::Q5_0, 100, 2080}, {QuantFormat::Q8_0, 2048, 4096}});
 }
 
 /// The read as one launch against its steps, for the two released shapes and one that takes the steps: with and without inject,
@@ -1644,7 +1655,8 @@ void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
 void bench_row_tokens() {
     const struct { QuantFormat f; int rows, cols; } shapes[] = {{QuantFormat::Q6_K, 65536, 2048}, {QuantFormat::Q5_K, 8192, 2048},
                                                                 {QuantFormat::Q8_0, 1024, 8192}, {QuantFormat::Q4_K, 8192, 512},
-                                                                {QuantFormat::BF16, 256, 8192}, {QuantFormat::IQ4_XS, 8192, 2048}};
+                                                                {QuantFormat::BF16, 256, 8192}, {QuantFormat::IQ4_XS, 8192, 2048},
+                                                                {QuantFormat::Q3_K, 8192, 2048}, {QuantFormat::Q4_0, 8192, 2048}, {QuantFormat::Q5_0, 8192, 2048}};
     for (const auto& s : shapes) {
         const auto m = mat(s.f, s.rows, s.cols);
         const float* x = dev(randn(static_cast<size_t>(ext::kRowTokens * s.cols)));
