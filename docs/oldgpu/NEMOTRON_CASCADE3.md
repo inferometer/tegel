@@ -2,7 +2,7 @@
 
 An old-GPU build runs [Nemotron Cascade 3](../models/nemotron-cascade3.md) on a runtime of its own,
 `src/models/nemotronh/oldgpu`, with the shared kernels of `src/oldgpu`. This page says how its output is computed and how it
-compares with llama.cpp.
+compares with llama.cpp. Where to get the model and how to convert it: [the model's page](../models/nemotron-cascade3.md#pack).
 
 ## Output
 
