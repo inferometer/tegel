@@ -650,7 +650,7 @@ private:
         float *d_logits = nullptr, *h_logits = nullptr;
         float* h_tokens = nullptr;
         int32_t *h_ids = nullptr, *d_ids = nullptr;   // each row's own cell, then the cells the last row attends to
-        int64_t window = 0;
+        int64_t window = 0, ring = 0;        // the cells a row attends to, and those the pool holds
         // the main model's rows no cell was made of yet: `rows` of them in `R`, from position `at` on
         const float* R = nullptr;
         int64_t at = 0;
@@ -3596,6 +3596,7 @@ bool OldGpuQwen4Runtime::load_mtp() {
     // the ring keeps the cells one token attends to and those of the chains after it
     m.window = o_.mtp_window > 0 ? std::min(o_.mtp_window, o_.max_context) : o_.max_context;
     const int64_t pages = std::min(kv_pages_, (m.window + 2 * kRowTokens + kQsaPageSize - 1) / kQsaPageSize + 1);
+    m.ring = pages * kQsaPageSize;
     std::vector<int32_t> page_of(static_cast<size_t>(kv_pages_));
     for (int64_t p = 0; p < kv_pages_; ++p) page_of[static_cast<size_t>(p)] = static_cast<int32_t>(p % pages);
     int32_t* d_pages = alloc_dev<int32_t>(page_of.size(), "draft layer page table");
@@ -3865,12 +3866,16 @@ bool OldGpuQwen4Runtime::draft(int32_t anchor, int n, const std::function<bool(i
     return false;
 }
 
-/// Drops the draft layer's cells from `from` on.
+/// Drops the draft layer's cells from `from` on, and with them those whose places in the ring they took.
 void OldGpuQwen4Runtime::forget_cells(int64_t from) {
     if (next_ != nullptr) return next_->forget_cells(from);
     if (mtp_ == nullptr) return;
     std::vector<int32_t>& known = mtp_->known;
-    known.erase(std::lower_bound(known.begin(), known.end(), static_cast<int32_t>(std::max<int64_t>(from, 0))), known.end());
+    const auto end = std::lower_bound(known.begin(), known.end(), static_cast<int32_t>(std::max<int64_t>(from, 0)));
+    if (end == known.end()) return;
+    const auto taken = std::upper_bound(known.begin(), end, static_cast<int32_t>(known.back() - mtp_->ring));
+    known.erase(end, known.end());
+    known.erase(known.begin(), taken);
 }
 
 /// The rows no cell was made of yet are another conversation's, or another position's.
