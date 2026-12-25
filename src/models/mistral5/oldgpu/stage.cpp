@@ -2,7 +2,6 @@
 #include "models/mistral5/oldgpu/stage.hpp"
 
 #include "basalt/backend/types.hpp"
-#include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 
@@ -16,6 +15,7 @@ namespace basalt::models::mistral5::oldgpu {
 namespace {
 
 constexpr int kF32 = 0;
+constexpr size_t kListed = basalt::oldgpu::top_room(basalt::oldgpu::kMostTop);
 
 bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -60,12 +60,13 @@ Stage::~Stage() {
     experts_.close();   // its cards still use the stream and buffers below
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
-    experts_.close();   // its cards' queued work reads and writes the memory below
     cudaStreamSynchronize(stream_);
+    if (beside_ != nullptr) cudaStreamSynchronize(beside_);
     for (void* p : owned_) backend::WeightMemory::instance().free(p);
     for (void* p : owned_host_) cudaFreeHost(p);
-    for (cudaEvent_t e : {routed_ev_, normed_ev_})
+    for (cudaEvent_t e : {routed_ev_, normed_ev_, piece_[0].ready, piece_[0].scanned, piece_[1].ready, piece_[1].scanned})
         if (e != nullptr) cudaEventDestroy(e);
+    if (beside_ != nullptr) cudaStreamDestroy(beside_);
     cudaStreamDestroy(stream_);
 }
 
@@ -235,6 +236,13 @@ bool Stage::buffers(std::string& err) {
           (counting_ || dense_.open(dense_room_, err)) && take(rlog_, R * g_.n_expert, what, err)))
         return false;
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
+    piece_[0].proj = proj_, piece_[0].conv = conv_, piece_[0].ab = ab_, piece_[0].mix = mix_, piece_[0].codes = codes_;
+    // the second piece lies in two buffers no block uses while its mixer runs: the experts' input and output
+    const size_t out = P * static_cast<size_t>(d.out_cols()), ab = P * d.heads * (1 + d.n);
+    if (P * (cc + static_cast<size_t>(d.out_cols())) <= R * E && P * cc + ab + 2 * out <= R * E) {
+        piece_[1].proj = xr_, piece_[1].conv = routed_, piece_[1].ab = routed_ + P * cc;
+        piece_[1].mix = piece_[1].ab + ab, piece_[1].codes = piece_[1].mix + out;
+    }
     if (n_sdsa_ > 0) {
         uint8_t *a = nullptr, *b = nullptr;
         if (!(take(kw_, P * idx_kw_cols_, what, err) && take(xln_, P * E, what, err) && take(iq_, P * iq, what, err) && take(qf_, P * iq, what, err) &&
@@ -245,8 +253,10 @@ bool Stage::buffers(std::string& err) {
             return false;
         top_scratch_ = a, attend_scratch_ = b;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, E, err))) return false;
-    if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
+    if (head_.w && (!take(logits_, static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, E, err) ||
+                    !take(list_.scratch, basalt::oldgpu::kTopScratch, what, err) || !take(list_.card, kListed, what, err) || !take_host(list_.host, kListed, err)))
+        return false;
+    if (s_.first == 0 && !take_host(emb_h_, R * matrix_bytes(kBf16, 1, g_.n_embd), err)) return false;
     if (!take_host(pos_h_, R, err) || !take_host(ids_h_, R * k, err) || !take_host(lat_h_, R * L, err) || !take_host(pairs_h_, R * k * L, err) ||
         !take_host(off_h_, R * k, err))
         return false;
@@ -289,9 +299,10 @@ bool Stage::open(const Setup& s, std::string& err) {
     g_ = s.pack->geo;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
-        !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) ||
-        !good(cudaEventCreateWithFlags(&normed_ev_, cudaEventDisableTiming), "an event", err))
+        !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err))
         return false;
+    for (cudaEvent_t* e : {&routed_ev_, &normed_ev_, &piece_[0].ready, &piece_[0].scanned, &piece_[1].ready, &piece_[1].scanned})
+        if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
     if (!load(err) || !buffers(err)) return false;
     for (Block& b : blocks_) {
         for (Joined* j : {&b.gdp_in, &b.qkv})
@@ -329,16 +340,11 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err)) return false;   // the last chunk may still read emb_h_
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
-        float* to = emb_h_ + static_cast<size_t>(r) * E;
-        if (t->type == kQ8)
-            for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
-        else
-            for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
+        std::memcpy(emb_h_ + static_cast<size_t>(r) * row, s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row, row);
     }
     // no block has written its update yet
-    if (!good(cudaMemcpyAsync(upd_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
-    replicate_streams(upd_, rows, E, streams_, stream_);
+    if (!good(cudaMemcpyAsync(upd_, emb_h_, static_cast<size_t>(rows) * row, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
+    embed_coded(reinterpret_cast<const uint8_t*>(upd_), t->type == kQ8, rows, E, streams_, stream_);
     return true;
 }
 
@@ -372,20 +378,51 @@ bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool cores
     return dense_.run(stream_, b.down, proj_, out, rows, cores, err);
 }
 
+bool Stage::gdp_in(const Block& b, const Piece& p, const float* x, int rows, bool cores, std::string& err) {
+    const GdpShape& d = g_.gdp;
+    const int64_t width = b.gdp_in.n_out;
+    float* conv = conv_state_ + static_cast<size_t>(b.state) * static_cast<size_t>(d.conv - 1) * static_cast<size_t>(d.conv_cols());
+    if (!product(b.gdp_in, x, p.proj, rows, cores, err) ||
+        !dense_.run(stream_, b.gdp_ab, x, p.ab, rows, cores, err, true))
+        return false;
+    gdp_conv_prep(p.proj, width, b.gdp_conv, conv, rows, d, p.conv, nullptr, p.ab, b.gdp_ab.n_out, b.gdp_a_log, b.gdp_dt_bias, stream_);
+    gdp_conv_commit(p.proj, width, 0, conv, 1, rows, d, stream_);
+    return true;
+}
+bool Stage::gdp_out(const Block& b, const Piece& p, float* out, int rows, bool cores, std::string& err) {
+    gdp_gate_norm(p.mix, p.proj + g_.gdp.conv_cols(), b.gdp_in.n_out, b.gdp_norm, g_.rms_eps, rows, g_.gdp, p.conv, p.codes, GdpCodes::Q8_1, stream_);
+    return dense_.run(stream_, b.gdp_out, p.conv, out, rows, cores, err);
+}
+
 bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err) {
     const GdpShape& d = g_.gdp;
-    const int64_t cc = d.conv_cols(), width = b.gdp_in.n_out, abw = static_cast<int64_t>(d.heads) * (1 + d.n);
+    const Piece& p = piece_[0];
     float* state = gdp_state_ + static_cast<size_t>(b.state) * d.heads * kGdpV * kGdpK;
-    float* conv = conv_state_ + static_cast<size_t>(b.state) * (d.conv - 1) * cc;
-    if (!product(b.gdp_in, x, proj_, rows, cores, err) ||
-        !dense_.run(stream_, b.gdp_ab, x, ab_, rows, cores, err, true))
-        return false;
-    gdp_conv_prep(proj_, width, b.gdp_conv, conv, rows, d, conv_, nullptr, ab_, abw, b.gdp_a_log, b.gdp_dt_bias, stream_);
-    gdp_conv_commit(proj_, width, 0, conv, 1, rows, d, stream_);
-    if (cores) prompt_scan(conv_, ab_, abw, state, rows, d, mix_, stream_);
-    else gdp_scan(conv_, ab_, abw, state, state, rows, d, mix_, stream_);
-    gdp_gate_norm(mix_, proj_ + cc, width, b.gdp_norm, g_.rms_eps, rows, d, conv_, codes_, GdpCodes::Q8_1, stream_);
-    return dense_.run(stream_, b.gdp_out, conv_, out, rows, cores, err);
+    if (!gdp_in(b, p, x, rows, cores, err)) return false;
+    if (cores) prompt_scan(p.conv, p.ab, b.gdp_ab.n_out, state, rows, d, p.mix, stream_);
+    else gdp_scan(p.conv, p.ab, b.gdp_ab.n_out, state, state, rows, d, p.mix, stream_);
+    return gdp_out(b, p, out, rows, cores, err);
+}
+
+bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std::string& err) {
+    const size_t E = static_cast<size_t>(g_.n_embd);
+    const char* what = "the recurrence";
+    float* state = gdp_state_ + static_cast<size_t>(b.state) * g_.gdp.heads * kGdpV * kGdpK;
+    const auto end = [&](int r) {
+        const Piece& p = piece_[r / kPiece % 2];
+        return good(cudaStreamWaitEvent(stream_, p.scanned, 0), what, err) &&
+               gdp_out(b, p, out + static_cast<size_t>(r) * E, std::min(kPiece, rows - r), true, err);
+    };
+    for (int r = 0; r < rows; r += kPiece) {
+        const Piece& p = piece_[r / kPiece % 2];
+        const int n = std::min(kPiece, rows - r);
+        if (!gdp_in(b, p, x + static_cast<size_t>(r) * E, n, true, err) || !good(cudaEventRecord(p.ready, stream_), what, err) ||
+            !good(cudaStreamWaitEvent(beside_, p.ready, 0), what, err))
+            return false;
+        prompt_scan(p.conv, p.ab, b.gdp_ab.n_out, state, n, g_.gdp, p.mix, beside_);
+        if (!good(cudaEventRecord(p.scanned, beside_), what, err) || (r > 0 && !end(r - kPiece))) return false;
+    }
+    return end((rows - 1) / kPiece * kPiece);
 }
 
 bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
@@ -424,10 +461,15 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
 bool Stage::route_rows(const Block& b, int rows, bool cores, std::string& err) {
     if (!dense_.run(stream_, b.router, xr_, rlog_, rows, cores, err)) return false;
     route(rlog_, b.router_bias, rows, g_.n_expert, g_.n_used, g_.routed_scale, ids_, weights_, stream_);
-    return dense_.run(stream_, b.lat_down, xr_, lat_, rows, cores, err) &&
-           good(cudaMemcpyAsync(ids_h_, ids_, static_cast<size_t>(rows) * g_.n_used * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) &&
-           good(cudaMemcpyAsync(lat_h_, lat_, static_cast<size_t>(rows) * g_.n_latent * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) &&
-           good(cudaEventRecord(routed_ev_, stream_), "the routes", err);
+    if (!dense_.run(stream_, b.lat_down, xr_, lat_, rows, cores, err)) return false;
+    cudaStream_t s = stream_;
+    if (cores) {   // a long chunk's copy takes as long as the mixer of a few pieces
+        s = beside_;
+        if (!good(cudaEventRecord(routed_ev_, stream_), "the routes", err) || !good(cudaStreamWaitEvent(s, routed_ev_, 0), "the routes", err)) return false;
+    }
+    return good(cudaMemcpyAsync(ids_h_, ids_, static_cast<size_t>(rows) * g_.n_used * 4, cudaMemcpyDeviceToHost, s), "the routes", err) &&
+           good(cudaMemcpyAsync(lat_h_, lat_, static_cast<size_t>(rows) * g_.n_latent * 4, cudaMemcpyDeviceToHost, s), "the routes", err) &&
+           good(cudaEventRecord(routed_ev_, s), "the routes", err);
 }
 
 bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err) {
@@ -449,6 +491,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
     if (!lay_downs(cores, err)) return false;
     chunk_pos_ = pos0;
+    logits_row_ = -1;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
     if (!good(cudaMemcpyAsync(pos_, pos_h_, static_cast<size_t>(rows) * 4, cudaMemcpyHostToDevice, stream_), "the positions", err)) return false;
 
@@ -478,7 +521,8 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
             } else {
                 step({read(b.attn.read, b.attn_norm, xa_)});
             }
-            if (!pieces([&](size_t at, int n, int64_t p) {
+            const bool beside = b.kind == Kind::Gdp && cores && rows > kPiece && piece_[1].proj != nullptr;
+            if (beside ? !gdp_pieces(b, xa_, upd_, rows, err) : !pieces([&](size_t at, int n, int64_t p) {
                     return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, cores, err);
                 }))
                 return false;
@@ -499,20 +543,43 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
     return false;
 }
 
-bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
-    const core::OnDevice on(s_.device);
+/// Starts the output head over a row of the last forward, unless its logits are on the cards.
+bool Stage::head(int row, HeadPart* rest, std::string& err) {
+    if (logits_row_ == row) return true;
     const size_t at = static_cast<size_t>(row) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
     stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
     if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
-                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, normed_ev_, logits_h_, err)))
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, normed_ev_, err)))
         return false;
-    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err) ||
+    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err)) return false;
+    logits_row_ = row;
+    return true;
+}
+
+bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
+    const core::OnDevice on(s_.device);
+    if (!head(row, rest, err) || (rest != nullptr && !rest->give(logits_h_, err)) ||
         !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(head_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
+    return true;
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Stage::shortlist(int row, HeadPart* rest, int n, model::ShortList& out, std::string& err) try {
+    out = {};
+    if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
+    const core::OnDevice on(s_.device);
+    if (!head(row, rest, err) || (rest != nullptr && !rest->list(n, err)) ||
+        !good(list_.queue(logits_, head_.n_out, n, stream_), "the highest logits", err) ||
+        !good(cudaStreamSynchronize(stream_), "the highest logits", err) || (rest != nullptr && !rest->wait(err)))
+        return false;
+    if (!basalt::oldgpu::add_listed(list_.host, n, 0, out) || (rest != nullptr && !rest->add_listed(n, out))) out = {};
     return true;
 } catch (const std::exception& e) {
     err = e.what();

@@ -4,10 +4,10 @@
 // them through OpTable::extension(model_arch, version). The Ampere backend always installs a hook that scans a
 // plan-time registration table, so T5/T6 model extensions can be attached without editing Ampere kernel files:
 //
-//     static const backend::ExtensionEntry kQwen4Ext[] = {
-//         {"qwen4exp", 1, &my_qwen4_ops},
+//     static const backend::ExtensionEntry kModelExt[] = {
+//         {"<arch>", 1, &model_ops},
 //     };
-//     backend::arch::ampere::register_extension_table(kQwen4Ext, 1);
+//     backend::arch::ampere::register_extension_table(kModelExt, 1);
 //
 // Registration is plan-time/startup only (mutex-protected); lookups through the T0 extension_for()/has_extension()
 // helpers work per Device before/after plan creation. Unknown arch/version returns null so models fall back to the

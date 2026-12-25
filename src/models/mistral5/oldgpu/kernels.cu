@@ -52,6 +52,23 @@ __device__ __forceinline__ void warp_scatter_sum(float* v, int lane) {
     }
 }
 
+__global__ void embed_coded_kernel(const uint8_t* __restrict__ coded, bool q8, int width, float* __restrict__ streams) {
+    const size_t r = blockIdx.x;
+    const uint8_t* row = coded + r * (q8 ? width / 32 * 34 : width * 2);
+    float* out = streams + r * kStreams * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v;
+        if (q8) {
+            const uint8_t* b = row + i / 32 * 34;
+            v = static_cast<float>(static_cast<int8_t>(b[2 + i % 32])) * __half2float(*reinterpret_cast<const __half*>(b));
+        } else {
+            v = __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(row)[i]) << 16);
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) out[static_cast<size_t>(s) * width + i] = v;
+    }
+}
+
 // ---- cache rows -------------------------------------------------------------------------------------------------------
 
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
@@ -334,6 +351,12 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
 int chunks_of(int64_t keys) { return static_cast<int>((keys + kChunk - 1) / kChunk); }
 
 }  // namespace
+
+void embed_coded(const uint8_t* coded, bool q8, int rows, int width, float* streams, void* stream) {
+    if (rows <= 0) return;
+    embed_coded_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(coded, q8, width, streams);
+    check("embed_coded");
+}
 
 void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows, const Cache& c, void* stream) {
     if (rows <= 0) return;

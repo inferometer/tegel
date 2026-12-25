@@ -48,8 +48,7 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu
-    src/oldgpu/top_logits.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -57,7 +56,7 @@ if(BASALT_TEGEL_OLDGPU)
     TEGEL_KEEP_PROFILE_ARCHS TRUE)
   target_include_directories(model_qwen4exp_oldgpu_ext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq ${_gpu_runtime_target})
+  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq tegel_oldgpu ${_gpu_runtime_target})
 endif()
 # TEGEL-END
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -267,14 +266,8 @@ if(BUILD_TESTING)
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_gpu_test)
-    basalt_gpu_test(NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
+    basalt_gpu_test(MUST_RUN NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
     set_tests_properties(qwen4exp_backend_ext_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-    # the lists of the highest logits, and the host sampler's picks from them, against the whole rows (exit 77 without a card)
-    add_executable(oldgpu_top_logits_test tests/oldgpu/top_logits_test.cpp)
-    target_include_directories(oldgpu_top_logits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
-    basalt_gpu_test(NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
-    set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
@@ -451,7 +444,7 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
-set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})
 target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target})
@@ -623,23 +616,27 @@ if(BUILD_TESTING)
   # TEGEL-END
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS dense_backend_plan_test)
   basalt_cpu_test(NAME dense_backend_plan_test COMMAND dense_backend_plan_test)
+  add_executable(dense_session_rows_test tests/dense/session_rows_test.cpp)
+  target_include_directories(dense_session_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(dense_session_rows_test PRIVATE dense ${_gpu_runtime_target})
+  basalt_cpu_test(NAME dense_session_rows_test COMMAND dense_session_rows_test)
   endif()  # BASALT_TEGEL_OLDGPU
   # TEGEL-END
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
   add_executable(qwen35_checkpoint_round_trip tests/models/qwen35/checkpoint_round_trip.cpp)
   target_link_libraries(qwen35_checkpoint_round_trip PRIVATE model_qwen35 ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
+  basalt_gpu_test(MUST_RUN NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
   set_tests_properties(qwen35_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # a second card's prompt split leaves the session as a read on one card does (27B pack and two GPUs; skipped without)
   add_executable(qwen35_prompt_split_test tests/models/qwen35/prompt_split_test.cpp)
   target_link_libraries(qwen35_prompt_split_test PRIVATE model_qwen35 ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_prompt_split_test COMMAND qwen35_prompt_split_test)
+  basalt_gpu_test(MUST_RUN NAME qwen35_prompt_split_test COMMAND qwen35_prompt_split_test)
   set_tests_properties(qwen35_prompt_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   # the layer split across two cards gives the main card's output to the bit (27B pack and two GPUs; skipped without)
   add_executable(qwen35_split_test tests/models/qwen35/split_test.cpp)
   target_link_libraries(qwen35_split_test PRIVATE model_qwen35 ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_split_test COMMAND qwen35_split_test)
+  basalt_gpu_test(MUST_RUN NAME qwen35_split_test COMMAND qwen35_split_test)
   set_tests_properties(qwen35_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400)
   # the matrix types and shapes the 27B reads, and the re-convert refusal for a pack older than NVFP4_PLANES (host only)
   add_executable(qwen35_linear_types_test tests/models/qwen35/linear_types_test.cpp)
@@ -650,7 +647,7 @@ if(BUILD_TESTING)
   # argument; skipped without)
   add_executable(qwen35_moe_parity_test tests/models/qwen35/moe_parity_test.cpp)
   target_link_libraries(qwen35_moe_parity_test PRIVATE dense ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_moe_parity_test COMMAND qwen35_moe_parity_test)
+  basalt_gpu_test(MUST_RUN NAME qwen35_moe_parity_test COMMAND qwen35_moe_parity_test)
   set_tests_properties(qwen35_moe_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # where the 27B's layers go on two cards: the cut by the shares over its bytes, and the refusals (host only)
   add_executable(qwen35_split_plan_test tests/models/qwen35/split_plan_test.cpp src/model/multi_gpu.cpp)

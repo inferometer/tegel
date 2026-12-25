@@ -7,29 +7,30 @@
 # libraries through tegel_link_backends), then runs the test both directly and through ctest with device_index = -1
 # (no CUDA runtime/GPU calls).
 # Usage: tests/dense/run_host_tests.sh [modern|legacy]
-# Environment overrides: BUILD_ROOT (default /tmp/opencode/infero-<worktree>-dense-<profile>-build), JOBS.
+# Environment overrides: BUILD_ROOT (the build folder), CUDA_12_9_ROOT or CUDA_13_0_ROOT (the toolkit), CXX, CC, JOBS.
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 profile="${1:-modern}"
-build_dir="${BUILD_ROOT:-/tmp/opencode/infero-$(basename "${repo_dir}")-dense-${profile}-build}"
+build_dir="${BUILD_ROOT:-${TMPDIR:-/tmp}/tegel-dense-${profile}}"
 
 if [[ "${profile}" == "modern" ]]; then
-  cuda_root="/home/shogo/opt/cuda-13.0"
-  cxx_default="/usr/bin/g++"
-  cc_default="/usr/bin/gcc"
+  cuda_root="${CUDA_13_0_ROOT:-$HOME/opt/cuda-13.0}"
+  cxx="$(command -v "${CXX:-g++}" || echo g++)"
+  cc="$(command -v "${CC:-gcc}" || echo gcc)"
   cuda_compiler="${cuda_root}/bin/nvcc"
   archs="75-real;80-real;86-real"
   config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}" -DTEGEL_PROFILE=modern
+           -DCMAKE_C_COMPILER="${cc}" -DCMAKE_CXX_COMPILER="${cxx}" -DCMAKE_CUDA_HOST_COMPILER="${cxx}"
            -DCMAKE_CUDA_ARCHITECTURES="${archs}" -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON )
 elif [[ "${profile}" == "legacy" ]]; then
-  cuda_root="/home/shogo/opt/cuda-12.9"
-  cxx_default="/home/shogo/opt/gcc-13-local/bin/g++-13"
-  cc_default="/home/shogo/opt/gcc-13-local/bin/gcc-13"
+  cuda_root="${CUDA_12_9_ROOT:-$HOME/opt/cuda-12.9}"
+  cxx="$(command -v "${CXX:-g++-13}" || echo g++-13)"
+  cc="$(command -v "${CC:-gcc-13}" || echo gcc-13)"
   cuda_compiler="${cuda_root}/bin/nvcc"
   config=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="${cuda_compiler}"
-           -DCMAKE_C_COMPILER="${cc_default}" -DCMAKE_CXX_COMPILER="${cxx_default}"
-           -DCMAKE_CUDA_HOST_COMPILER="${cxx_default}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
+           -DCMAKE_C_COMPILER="${cc}" -DCMAKE_CXX_COMPILER="${cxx}"
+           -DCMAKE_CUDA_HOST_COMPILER="${cxx}" -DTEGEL_PROFILE=legacy -DBASALT_PYTHON_ENV=OFF
            -DBUILD_TESTING=ON )
 else
   echo "unknown profile '${profile}' (expected modern or legacy)" >&2

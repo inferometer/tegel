@@ -337,6 +337,7 @@ def convert(a) -> None:
         die("--mtp-dense needs --mtp-source")
 
     err = None
+    model = None
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
@@ -375,7 +376,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
-        # Drop every view of the source files so they are unmapped (and deletable) before the process exits.
+        # Close the source handles so the files are deletable before the process exits.
+        if model is not None:
+            model.close()
         model = dense = experts = mtp = None
         gc.collect()
         die(err)
@@ -567,6 +570,8 @@ def convert(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
+        if model is not None:
+            model.close()
     if err is not None:
         model = dense = experts = mtp = job = None
         gc.collect()
@@ -696,6 +701,8 @@ def main():
                     help="qwen35: keep dense projections in old-GPU-decodable quantized GGUF types (K-quants, "
                          "IQ4/IQ2/IQ3, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0, Q8_0) instead of re-encoding them to Q8_0")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-checkpoint-mtp", action="store_true",
+                    help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
                          "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "
@@ -782,6 +789,12 @@ def main():
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.no_checkpoint_mtp:
+        if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
+            ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")
+        model_type = checkpoint_model_type(Path(a.checkpoint))
+        if model_type not in Q4.TEXT_TYPES or model_type in Q4.DENSE_TYPES:
+            ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -941,7 +954,7 @@ def main():
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
+                     "--ple-q, --head-i8, --expert-stats, --no-checkpoint-mtp and the --dense-i8 options)")
         if a.head_i8 and not qwen4:
             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():

@@ -66,12 +66,8 @@ struct Card {
 
 /// Row r's list by ascending index; empty when it was cut short.
 ShortList listed(const std::vector<TopLogit>& all, int r, int n) {
-    const TopLogit* l = all.data() + r * top_room(n);
     ShortList s;
-    if (l->index >= top_room(n)) return s;
-    std::vector<TopLogit> v(l + 1, l + 1 + l->index);
-    std::sort(v.begin(), v.end(), [](const TopLogit& a, const TopLogit& b) { return a.index < b.index; });
-    for (const TopLogit& t : v) s.ids.push_back(t.index), s.logits.push_back(t.value);
+    (void) basalt::oldgpu::add_listed(all.data() + r * top_room(n), n, 0, s);
     return s;
 }
 

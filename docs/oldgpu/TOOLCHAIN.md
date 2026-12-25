@@ -1,6 +1,6 @@
 # Tegel toolchain: canonical dev container
 
-Tegel builds two release artifacts from one tree (DECISIONS.md D8/D9):
+Tegel builds two release artifacts from one tree:
 
 | profile | toolkit | target arches | artifact |
 | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ Run from the repo checkout (any checkout/worktree containing `.devcontainer/` an
 the script mounts its own repo root at `/workspaces/tegel`):
 
 ```sh
-cd $HOME/tegel          # or any Tegel worktree
+cd tegel                # the checkout, or any worktree of it
 tools/oldgpu/container.sh build-image
 tools/oldgpu/container.sh up
 tools/oldgpu/container.sh build legacy /tmp/tegel-build-legacy
@@ -114,7 +114,7 @@ touches `trusting_pascal` or other containers.
 ### 3.2 Equivalent raw Docker commands
 
 ```sh
-cd $HOME/tegel
+cd tegel
 
 docker build -t tegel-devcontainer:ubuntu-24.04 -f .devcontainer/Dockerfile .devcontainer
 
@@ -247,7 +247,7 @@ Run via `tools/oldgpu/container.sh verify` (container `tegel-devcontainer`, imag
 - The NVIDIA container toolkit is not installed on the host: no `nvidia-ctk`,
   `nvidia-container-runtime`, or `nvidia-container-cli`; `/etc/cdi` and `/var/run/cdi` do not exist
   (`docker info` lists CDI spec dirs `/etc/cdi` and `/var/run/cdi`); `/etc/docker/daemon.json` does
-  not exist. The `shogo` user has no non-interactive sudo, so the NVIDIA CDI spec/runtime
+  not exist. Without root, the NVIDIA CDI spec/runtime
   registration cannot be installed and the daemon cannot be reconfigured without a host admin
   action. Do not add `--gpus all` to `devcontainer.json` `runArgs` on this host; container CPU
   builds/tests do not need a GPU.
@@ -276,9 +276,8 @@ docker run --rm \
 Measured output: `NVIDIA GeForce RTX 3070, 8.6` and `NVIDIA GeForce RTX 2070 SUPER, 7.5`. A CUDA
 application inside the container would additionally need the driver's JIT compiler library
 (`libnvidia-ptxjitcompiler.so.*`) and any other driver libs it loads; that runtime path was not
-exercised because the NemoChonk Q8/qbench pipeline owns `127.0.0.1:8085` on this box (no GPU work
-while it runs). Until CDI is configured on the host, actual GPU parity/benchmark runs stay host-side
-after `:8085` frees, or use the explicit `--device`/driver-lib mounts above.
+exercised. Until CDI is configured on the host, GPU parity and benchmark runs stay host-side, or use the
+explicit `--device`/driver-lib mounts above.
 
 ## 6. Host-only notes (superseded)
 

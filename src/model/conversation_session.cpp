@@ -355,7 +355,7 @@ bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const
     if (n == 0) return true;
     ShortList list;
     const bool best = p.greedy && (d.history == nullptr || p.penalty_last_n <= 0);
-    if (!(best ? c.likeliest(row, token) : c.shortlist(row, n, list))) {
+    if ((best && !c.likeliest(row, token)) || (token < 0 && !c.shortlist(row, n, list))) {
         err = c.error();
         return false;
     }

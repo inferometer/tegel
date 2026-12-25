@@ -29,6 +29,10 @@ struct ShortList {
     std::vector<float> logits;
 };
 
+/// Joins the list of the row's next share of tokens, on another card, to that of the shares before.  Below its own lowest
+/// logit either share may have left tokens out, so what lies below the higher of the two goes.
+void join_share(ShortList& l, const ShortList& next);
+
 /// How many of a row's likeliest tokens (ties to the lower id) decide sample_host's pick, or most likely do; 0: it takes
 /// the whole row.
 int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab);
