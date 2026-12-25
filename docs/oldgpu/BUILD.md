@@ -92,7 +92,7 @@ Files added/changed by T1:
 - `tools/backend/arch_probe.cu`: tiny EXCLUDE_FROM_ALL CUDA target compiled for the active
   profile arches (proves all profile arches compile and produces a fatbin for coverage checks).
 - `tools/backend/check_arch_coverage.py`: cuobjdump based ELF/PTX arch coverage checker.
-- `docs/oldgpu/*`: these docs.
+- `docs/oldgpu/*`: these docs. What Tegel writes to an SSD, and what that costs the drive: [SSD_WEAR.md](SSD_WEAR.md).
 
 ### Backend library layout and registration hook
 
@@ -259,7 +259,8 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
     `step_rows_kernel<false>` path. The upstream runtime is not used here: old-GPU builds run the model with
     `src/models/mistral5/oldgpu`.
   - `inkling2`: the cluster `attn_fused_kernel` is excluded under old-GPU; `attention_window`
-    uses the existing split decode attention path.
+    uses the existing split decode attention path. The upstream runtime is not used here either: old-GPU builds run
+    the model with `src/models/inkling2/oldgpu`.
   - `deepseek41`: `index_key_kernel` has a cluster-free fallback with the same launch geometry and
     reduction order; MXFP4 tensor-core indexer kernels are excluded and the `Fp8` indexer path
     refuses on old-GPU (the Fp16 indexer path remains).

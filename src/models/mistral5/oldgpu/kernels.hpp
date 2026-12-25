@@ -17,6 +17,8 @@ struct Cache {
     uint8_t* idx = nullptr;
 };
 
+/// Token rows as the pack stores them, Q8_0 or BF16, into every stream.
+void embed_coded(const uint8_t* coded, bool q8, int rows, int width, float* streams, void* stream);
 /// Keys and values (k, v: 256 values each at row r * ld) into positions pos0 + r.
 void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows, const Cache& c, void* stream);
 /// The indexer's inputs of rows at positions pos0 + r; see mistral5::idx_prepare.

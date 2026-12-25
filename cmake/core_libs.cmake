@@ -78,6 +78,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_mxfp4.cu
     src/prefill/mmq/instances/mmq_iq4_xs.cu
     src/prefill/mmq/instances/mmq_q8_0.cu
+    src/prefill/mmq/instances/mmq_q4_0.cu
+    src/prefill/mmq/instances/mmq_q4_1.cu
     src/prefill/mmq/instances/mmq_q5_0.cu
     src/prefill/mmq/instances/mmq_q5_1.cu
     src/prefill/mmq/instances/mmq_q2_k.cu

@@ -16,11 +16,29 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(model PUBLIC artifact warnings)
+target_link_libraries(model PUBLIC core artifact warnings)
 if(NOT MSVC)   # its sum over the vocabulary compiles to vector code only where a comparison may not trap
   set_source_files_properties(src/model/host_sampler.cpp PROPERTIES COMPILE_OPTIONS -fno-trapping-math)
 endif()
 
+# TEGEL-BEGIN: routed experts in page-locked RAM, for any model on an old GPU
+if(BASALT_TEGEL_OLDGPU)
+  add_library(tegel_ram_experts STATIC src/oldgpu/ram_experts.cpp)
+  target_include_directories(tegel_ram_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(tegel_ram_experts PUBLIC core platform PRIVATE warnings)
+  if(BUILD_TESTING)
+    add_executable(oldgpu_ram_places_test tests/oldgpu/ram_places_test.cpp)
+    target_include_directories(oldgpu_ram_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_ram_places_test PRIVATE warnings)
+    basalt_cpu_test(NAME oldgpu_ram_places_test COMMAND oldgpu_ram_places_test)
+    # brings its own allocation, pin and file reads, so it links none of core's
+    add_executable(oldgpu_ram_experts_test tests/oldgpu/ram_experts_test.cpp src/oldgpu/ram_experts.cpp)
+    target_include_directories(oldgpu_ram_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_ram_experts_test PRIVATE warnings)
+    basalt_cpu_test(NAME oldgpu_ram_experts_test COMMAND oldgpu_ram_experts_test)
+  endif()
+endif()
+# TEGEL-END
 if(BASALT_MODEL_QWEN4EXP)
 # TEGEL-BEGIN: Qwen4 old-GPU portable extension kernels compiled for every profile arch (not the sm80/86
 # upstream subset); linked into model_qwen4exp so every executable that links the model gets the ops table.
@@ -30,8 +48,7 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu
-    src/oldgpu/top_logits.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -39,7 +56,7 @@ if(BASALT_TEGEL_OLDGPU)
     TEGEL_KEEP_PROFILE_ARCHS TRUE)
   target_include_directories(model_qwen4exp_oldgpu_ext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq ${_gpu_runtime_target})
+  target_link_libraries(model_qwen4exp_oldgpu_ext PUBLIC warnings mmq tegel_oldgpu ${_gpu_runtime_target})
 endif()
 # TEGEL-END
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -102,7 +119,7 @@ target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
 # TEGEL-BEGIN: qwen4exp old-GPU extension registration/planner links the old-GPU backend registries
 if(BASALT_TEGEL_OLDGPU)
-  target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext)
+  target_link_libraries(model_qwen4exp PUBLIC model_qwen4exp_oldgpu_ext tegel_oldgpu)
   tegel_link_backends(model_qwen4exp)
 endif()
 # TEGEL-END
@@ -247,16 +264,10 @@ if(BUILD_TESTING)
       src/models/qwen4exp/backend_ext.cpp)
     target_include_directories(qwen4exp_backend_ext_gpu_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-    target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
+    target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext tegel_oldgpu)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_gpu_test)
     basalt_gpu_test(MUST_RUN NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
     set_tests_properties(qwen4exp_backend_ext_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-    # the lists of the highest logits, and the host sampler's picks from them, against the whole rows (exit 77 without a card)
-    add_executable(oldgpu_top_logits_test tests/oldgpu/top_logits_test.cpp)
-    target_include_directories(oldgpu_top_logits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
-    basalt_gpu_test(MUST_RUN NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
-    set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
@@ -411,6 +422,7 @@ endif()
 endif()
 
 if(BASALT_TEGEL_OLDGPU)
+  include(src/oldgpu/row_product.cmake)
   include(src/oldgpu/oldgpu.cmake)
 endif()
 
@@ -444,6 +456,20 @@ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/ink
   src/models/inkling2/cpu_experts.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_inkling2 PUBLIC model tokenizer spec engine_session inkling2_kernels tiers session_core kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
+if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
+  add_library(inkling2_oldgpu STATIC src/models/inkling2/oldgpu/kernels.cu src/models/inkling2/oldgpu/attend.cu)
+  target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
+  set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp)
+  target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
+  if(BUILD_TESTING)
+    add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)
+    target_link_libraries(inkling2_oldgpu_parity PRIVATE inkling2_oldgpu tegel_oldgpu)
+    basalt_gpu_test(NAME inkling2_oldgpu_parity COMMAND inkling2_oldgpu_parity)
+    set_tests_properties(inkling2_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
 if(BUILD_TESTING)
   add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp
                  src/models/inkling2/kernels/kernels_parity_batch.cpp
@@ -562,7 +588,7 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/session.cpp
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
-target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
 # TEGEL-BEGIN: T5 dense stage-op adapter links backend common + per-arch backend libs (resolve_weight/prepare/registries)
 tegel_link_backends(dense)
@@ -579,6 +605,10 @@ target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runt
 set_target_properties(model_qwen35 PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
 if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+endif()
+if(BASALT_TEGEL_OLDGPU)
+  target_sources(model_qwen35 PRIVATE src/models/qwen35/oldgpu/model.cpp src/models/qwen35/oldgpu/stage.cpp)
+  target_link_libraries(model_qwen35 PUBLIC tegel_oldgpu)
 endif()
 # TEGEL-END
 if(BUILD_TESTING)

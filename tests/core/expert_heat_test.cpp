@@ -50,30 +50,35 @@ int main() {
         check(places.size() == S && *places.begin() == 0 && *places.rbegin() == S - 1, "every place has one owner");
         const bool resident = h.slot_of(l, e) != ExpertHeat::kNone;
         const double mine = h.heat(l, e);
+        const int32_t next = h.place_for(l, e, {});
         const int32_t got = h.take(l, e);
+        check(got == next, "an expert is told the place that it then takes");
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the coldest gives way by the margin");
     }
 
     // two sizes: layers 0 and 2 small, 1 and 3 large
     const std::vector<int32_t> size = {0, 1, 0, 1};
-    ExpertHeat z;
-    z.open(L, E, S, ranked, size);
-    std::vector<int32_t> place(S);
-    for (int i = 0; i < S; ++i) place[static_cast<size_t>(i)] = size[static_cast<size_t>(ranked[static_cast<size_t>(i)].first)];
-    for (int t = 0; t < 100000; ++t) {
-        const int l = static_cast<int>(rng() % L), e = static_cast<int>((rng() % E) * (rng() % E) / E);
-        z.use(l, e, z.use_weight(0));
-        z.advance(1);
-        double cold = 1e300;
-        for (int i = 0; i < L * E; ++i)
-            if (const int32_t s = z.slot_of(i / E, i % E); s != ExpertHeat::kNone) {
-                check(place[static_cast<size_t>(s)] >= size[static_cast<size_t>(i / E)], "an expert's place holds it");
-                if (place[static_cast<size_t>(s)] >= size[static_cast<size_t>(l)]) cold = std::min(cold, z.heat(i / E, i % E));
-            }
-        const bool resident = z.slot_of(l, e) != ExpertHeat::kNone;
-        const double mine = z.heat(l, e);
-        check((z.take(l, e) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
-              "the coldest place large enough gives way");
+    for (const bool own : {false, true}) {   // own: no expert in a larger place
+        ExpertHeat z;
+        z.open(L, E, S, ranked, size, ExpertHeat::kHalfLife, ExpertHeat::kNone, own);
+        std::vector<int32_t> place(S);
+        for (int i = 0; i < S; ++i) place[static_cast<size_t>(i)] = size[static_cast<size_t>(ranked[static_cast<size_t>(i)].first)];
+        const auto takes = [&](int32_t at, int32_t of) { return own ? at == of : at >= of; };
+        for (int t = 0; t < 100000; ++t) {
+            const int l = static_cast<int>(rng() % L), e = static_cast<int>((rng() % E) * (rng() % E) / E);
+            z.use(l, e, z.use_weight(0));
+            z.advance(1);
+            double cold = 1e300;
+            for (int i = 0; i < L * E; ++i)
+                if (const int32_t s = z.slot_of(i / E, i % E); s != ExpertHeat::kNone) {
+                    check(takes(place[static_cast<size_t>(s)], size[static_cast<size_t>(i / E)]), "an expert's place holds it");
+                    if (takes(place[static_cast<size_t>(s)], size[static_cast<size_t>(l)])) cold = std::min(cold, z.heat(i / E, i % E));
+                }
+            const bool resident = z.slot_of(l, e) != ExpertHeat::kNone;
+            const double mine = z.heat(l, e);
+            check((z.take(l, e) != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin),
+                  "the coldest place large enough gives way");
+        }
     }
     // a chunk's layers in order: only those up to the running one give up places
     ExpertHeat c;
@@ -110,7 +115,7 @@ int main() {
     check(g.take(0, 4) == 0 && g.slot_of(0, 0) == ExpertHeat::kNone, "the places left go on changing hands");
     check(g.take(0, 0) == ExpertHeat::kNone, "a lent place is not given out");
     g.reclaim();
-    check(g.take(0, 0) == 2 && g.take(0, 2) == 3 && g.slot_of(0, 1) == 1, "misses take the places given back, however cold");
+    check(g.place_for(0, 0, {}) == 2 && g.take(0, 0) == 2 && g.take(0, 2) == 3 && g.slot_of(0, 1) == 1, "misses take the places given back, however cold");
     check(g.take(0, 5) == ExpertHeat::kNone, "then a place changes hands by heat again");
     // two cards' places: an expert asks for one card's, and that card's coldest gives way
     ExpertHeat t;
@@ -123,7 +128,9 @@ int main() {
             if (const int32_t s = t.slot_of(k / E, k % E); s != ExpertHeat::kNone && (s >= S / 3) == (card == 1)) cold = std::min(cold, t.heat(k / E, k % E));
         const bool resident = t.slot_of(l, e) != ExpertHeat::kNone;
         const double mine = t.heat(l, e);
-        const int32_t got = t.take(l, e, {L}, card == 1 ? ExpertHeat::Card::Second : ExpertHeat::Card::First);
+        const ExpertHeat::Card on = card == 1 ? ExpertHeat::Card::Second : ExpertHeat::Card::First;
+        const int32_t next = t.place_for(l, e, {L}, on), got = t.take(l, e, {L}, on);
+        check(got == next, "and it is told before");
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the card's coldest gives way");
         check(got == ExpertHeat::kNone || (got >= S / 3) == (card == 1), "the place is the card's");
     }

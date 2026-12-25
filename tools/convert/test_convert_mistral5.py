@@ -138,6 +138,7 @@ class Synth:
         self.experts_mode = list(experts_mode)
         self.router_exact = router_exact
         self.g = GGUFWriter()
+        self.kinds = {}   # types other than Q8_0, by tensor
         add_meta(self.g)
         self.add_meta_defaults()
 
@@ -152,8 +153,10 @@ class Synth:
         self.add_raw(name, shape, "F32", np.ascontiguousarray(arr, dtype="<f4").tobytes())
 
     def add_q8_mat(self, name, arr, shape):
-        data = S.q8_0(np.asarray(arr, dtype=np.float32).reshape(-1))
-        self.add_raw(name, shape, "Q8_0", data)
+        ty = self.kinds.get(name, "Q8_0")
+        # any bytes will do for another type: they are only copied
+        data = S.q8_0(np.asarray(arr, dtype=np.float32).reshape(-1)) if ty == "Q8_0" else self.rng.bytes(GP.type_bytes(ty, shape[::-1]))
+        self.add_raw(name, shape, ty, data)
         return data
 
     def add_bf16_mat(self, name, arr, shape):
@@ -563,15 +566,49 @@ class Mistral5GGUFTest(unittest.TestCase):
         # verify accepts
         self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
 
-    def test_non_mxfp4_experts_refused_without_compat(self):
-        gguf = self.t / "q8exp.gguf"
-        ExactProj(experts_mode=("mxfp4", "q8")).make().write(gguf)
-        with self.assertRaises(SystemExit) as cm:
-            self.convert(gguf=gguf, compat_bf16=False)
-        msg = str(cm.exception)
-        self.assertIn("Q8_0", msg)
-        self.assertIn("--compat-bf16", msg)
-        self.assertFalse((self.t / "out.basalt").exists())
+    def test_experts_keep_their_types_without_compat(self):
+        s, gguf = self.convert(s=ExactProj(experts_mode=("mxfp4", "q8")).make(), compat_bf16=False)
+        m = ModelFile(str(self.t / "out.basalt"))
+        exp = m.read("experts")
+        blobs = [2 * (FF * LATENT // 32 * n) for n in (17, 34)]
+        lines = [l for l in m.read("experts.layout").decode().splitlines() if not l.startswith("#")]
+        self.assertEqual(lines, [f"0 39 39 0 {blobs[0]}", f"1 8 8 {N_EXPERT * blobs[0]} {blobs[1]}"])
+        at = 0
+        for block, blob in ((1, blobs[0]), (2, blobs[1])):
+            up, down = (s.raw[f"blk.{block}.ffn_{r}_exps.weight"] for r in ("up", "down"))
+            for e in range(N_EXPERT):
+                h = blob // 2
+                self.assertEqual(exp[at:at + blob], up[e * h:(e + 1) * h] + down[e * h:(e + 1) * h])
+                at += blob
+        self.assertEqual(at, len(exp))
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
+
+    def test_joined_matrix_of_several_types_stays_in_parts(self):
+        s = ExactProj()
+        s.kinds = {"blk.0.attn_k.weight": "Q4_0", "blk.0.attn_v.weight": "Q4_0", "blk.1.attn_q.weight": "Q4_0"}
+        s, gguf = self.convert(s=s.make(), compat_bf16=False)
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        blob = m.read("gguf")
+
+        def src(name, n, householder=False):
+            a = np.frombuffer(s.raw[name], np.uint8).reshape(n, -1)
+            return GM._unreorder_rows(a, GDP_HEADS, GDP_N) if householder else a
+
+        b, q = "blk.0.", "blk.1."
+        want = {"blk.0.gdp_in.0": ("Q8_0", [src(b + "attn_q.weight", CONV_Q)]),
+                "blk.0.gdp_in.1": ("Q4_0", [src(b + "attn_k.weight", CONV_K, True), src(b + "attn_v.weight", CONV_V, True)]),
+                "blk.0.gdp_in.2": ("Q8_0", [src(b + "attn_gate.weight", GDP_OUT)]),
+                "blk.2.attn_qkv.0": ("Q4_0", [src(q + "attn_q.weight", Q_ROWS)]),
+                "blk.2.attn_qkv.1": ("Q8_0", [src(q + "attn_k.weight", HEAD_DIM), src(q + "attn_v.weight", HEAD_DIM)])}
+        for name, (ty, parts) in want.items():
+            e = meta["tensors"][name]
+            rows = np.concatenate(parts)
+            self.assertEqual((e["type"], e["shape"]), (ty, [H, len(rows)]), name)
+            np.testing.assert_array_equal(np.frombuffer(blob, np.uint8, e["bytes"], e["offset"]).reshape(len(rows), -1), rows, name)
+        for name in ("blk.0.gdp_in", "blk.2.attn_qkv"):
+            self.assertNotIn(name, meta["tensors"])
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2))
 
     def test_no_compat_refuses_lossy_conversion(self):
         gguf = self.t / "nocompat.gguf"
