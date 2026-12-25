@@ -99,7 +99,11 @@ private:
     bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }
     uint8_t* on_card(int32_t slot) const { ExpertSide& s = side_of(slot); return s.card.place(slot - s.first); }
     /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
-    std::vector<std::vector<Group>> deal(std::vector<Group> coming) const;
+    std::vector<std::vector<Group>> deal(std::vector<Group> coming, int rows) const;
+    /// What else a long chunk's layer brings over a side's link, in experts: the helper's rows, or its results on the main card.
+    double beside_uploads(size_t side, int rows) const {
+        return (side == 0 ? static_cast<double>(landed_) : static_cast<double>(rows)) * s_.model->shape().n_in * 4 / static_cast<double>(place_bytes_);
+    }
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
     bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
     std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
@@ -134,6 +138,7 @@ private:
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
+    size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer
     std::vector<int8_t> sent_;                   ///< by expert of the layer read ahead: the side it is on its way to, or -1
     std::vector<int32_t> ram_ids_, file_ids_;
     std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()
