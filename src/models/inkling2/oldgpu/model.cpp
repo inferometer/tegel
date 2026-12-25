@@ -89,6 +89,12 @@ bool Model::reset() {
     return stage_->reset(err_);
 }
 
+/// What a chunk of a long prompt leaves is never few rows: their arithmetic is another.
+int Model::next_rows(int64_t left) const {
+    if (left <= chunk_) return static_cast<int>(left);
+    return left - chunk_ > Stage::kFewRows ? chunk_ : chunk_ - Stage::kFewRows;
+}
+
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!stage_->forward(tokens, n, pos_, prompt, err_)) return false;
@@ -112,6 +118,14 @@ std::vector<model::ModelSession::CardExperts> Model::card_experts() const {
     std::vector<model::ModelSession::CardExperts> v;
     for (const auto& side : stage_->experts().sides()) v.push_back({side->device(), side->card.places(), static_cast<uint64_t>(side->card.bytes())});
     return v;
+}
+
+model::WeightPlaces Model::weight_places() const {
+    const auto& experts = stage_->experts();
+    model::WeightPlaces w;
+    w.experts_vram = static_cast<uint64_t>(experts.bytes()), w.experts_ram = experts.held_bytes(), w.experts_file = experts.in_file_bytes();
+    if (const TensorRef* t = pack_.find("token_embd.weight")) w.trunk_host = t->bytes;
+    return w;
 }
 
 }  // namespace basalt::models::inkling2::oldgpu

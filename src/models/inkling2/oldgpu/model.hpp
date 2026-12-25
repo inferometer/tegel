@@ -27,6 +27,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    int next_rows(int64_t left) const override;
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return true; }
     bool logits(int row, std::vector<float>& out) override;
@@ -35,6 +36,7 @@ private:
     model::ModelSession::ExpertCounts expert_counts() const override { return {stage_->experts().hits(), stage_->experts().lookups()}; }
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override { return {{stage_->device(), stage_->kv_bytes()}}; }
+    model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time

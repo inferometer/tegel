@@ -24,6 +24,8 @@ using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExper
 
 class Stage {
 public:
+    static constexpr int kFewRows = 64;    ///< a prompt chunk of at most this many has the bits of single rows
+
     struct Setup {
         const Pack* pack = nullptr;
         const uint8_t* file = nullptr;     ///< the pack in host memory
@@ -51,7 +53,6 @@ public:
 
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows the attention takes at once
-    static constexpr int kFewRows = 64;            ///< a prompt chunk of at most this many has the bits of single rows
     static constexpr int kAttendRows = 8;          ///< decoded rows an attention launch takes
     static constexpr int kRows = 6;                ///< chunk buffers: the mixed blocks, the running row, the last pass
     enum Stream { kQ, kK, kV, kFfn, kStreams };
