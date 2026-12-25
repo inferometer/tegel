@@ -55,7 +55,9 @@ public:
     /// The logits of row `row` of the last forward (the last stage).
     bool logits(int row, float* host, std::string& err);
 
-    void running_state(std::vector<core::DeviceRegion>& r) const;
+    void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
+    /// The states of `n` Mamba layers in a row, layer by layer: a saved chat's bytes do not depend on where the cards divide the layers.
+    static void state_regions(float* scan, float* history, int n, const MambaShape& shape, std::vector<core::DeviceRegion>& r);
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
