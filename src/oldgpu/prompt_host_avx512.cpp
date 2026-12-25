@@ -2,7 +2,8 @@
 // value. As in prompt_host_avx2.cpp a vector holds four values of each weight row and meets the same four codes of a row of
 // the feed, so a step's integer dots add up lane by lane, and a lane's sum takes the 32-value steps in the scalar code's
 // order with its fused operations. The byte dot product wants one unsigned factor: signed weights are kept 128 higher, and
-// a step's dots start at -128 times the sum of its codes. Reached behind cpu_avx512_ok().
+// a step's dots start at -128 times the sum of its codes. Reached behind cpu_avx512_ok(). No containers here: the linker may
+// keep this file's copy of an inline function for code that every CPU runs.
 #include "oldgpu/prompt_host_isa.hpp"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -12,7 +13,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <vector>
 
 namespace basalt::oldgpu::prompt_host {
 namespace {
@@ -66,19 +66,6 @@ inline void raised_step(const uint8_t* const* wr, int64_t at, __m512i table, __m
     }
 }
 
-/// Per row of the feed and step what raised weights add to a dot, negated.
-std::vector<int32_t> raised_starts(int64_t steps, const uint8_t* const* rows, int64_t stride, int n) {
-    std::vector<int32_t> starts(static_cast<size_t>(n * steps));
-    for (int i = 0; i < n; ++i)
-        for (int64_t j = 0; j < steps; ++j) {
-            const int8_t* c = reinterpret_cast<const int8_t*>(rows[i] + (j / 4) * stride + 16 + 32 * (j % 4));
-            int sum = 0;
-            for (int k = 0; k < 32; ++k) sum += c[k];
-            starts[static_cast<size_t>(i * steps + j)] = -128 * sum;
-        }
-    return starts;
-}
-
 /// Step j of raised weights for every row of the pass. `starts`: raised_starts of the pass' first row.
 inline void add_raised_step(const __m512i (&value)[kFours], __m512 scale, int64_t j, int64_t steps, const int32_t* starts, const uint8_t* const* rows, int64_t stride, int some, __m512* sums) {
     for (int i = 0; i < some; ++i) {
@@ -125,7 +112,7 @@ void products_iq4_xs_avx512(const uint8_t* w, int64_t w_rows, int64_t cols, cons
     constexpr int64_t kBlock = 136;   // 256 values: scale, 8 six-bit scales (2 + 4 bytes), 128 bytes of codes
     const int64_t blocks = cols / 256, steps = cols / 32;
     const __m512i table = raised_table(scaled_form(backend::QuantFormat::IQ4_NL)->values);
-    const std::vector<int32_t> starts = raised_starts(steps, rows, stride, n);
+    const int32_t* starts = raised_starts(128, steps, rows, stride, n);
     each_pass(w, w_rows, blocks * kBlock, n, out, [&](const uint8_t* const* wr, int at, int some, __m512* sums) {
         for (int64_t b = 0; b < blocks; ++b) {
             __m512i head[4];
@@ -139,7 +126,7 @@ void products_iq4_xs_avx512(const uint8_t* w, int64_t w_rows, int64_t cols, cons
                 const __m512 scale = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(four, two), _mm512_set1_epi32(32))));
                 __m512i value[kFours];
                 raised_step(wr, b * kBlock + 8 + 16 * s, table, value);
-                add_raised_step(value, scale, 8 * b + s, steps, starts.data() + at * steps, rows + at, stride, some, sums);
+                add_raised_step(value, scale, 8 * b + s, steps, starts + at * steps, rows + at, stride, some, sums);
             }
         }
     });
@@ -148,7 +135,7 @@ void products_iq4_xs_avx512(const uint8_t* w, int64_t w_rows, int64_t cols, cons
 void products_scaled_avx512(const ScaledForm& form, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
     const int64_t steps = cols / 32;
     const __m512i table = raised_table(form.values);
-    const std::vector<int32_t> starts = raised_starts(steps, rows, stride, n);
+    const int32_t* starts = raised_starts(128, steps, rows, stride, n);
     each_pass(w, w_rows, steps * form.bytes, n, out, [&](const uint8_t* const* wr, int at, int some, __m512* sums) {
         for (int64_t j = 0; j < steps; ++j) {
             __m512i head[4], value[kFours];
@@ -156,7 +143,7 @@ void products_scaled_avx512(const ScaledForm& form, const uint8_t* w, int64_t w_
             fetch_next(wr, steps * form.bytes, j, form.bytes);
             const __m512 scale = form.exponent ? exponent_scales(_mm512_and_si512(head[0], _mm512_set1_epi32(255))) : halves_ps(head[0], 0);
             raised_step(wr, j * form.bytes + form.head, table, value);
-            add_raised_step(value, scale, j, steps, starts.data() + at * steps, rows + at, stride, some, sums);
+            add_raised_step(value, scale, j, steps, starts + at * steps, rows + at, stride, some, sums);
         }
     });
 }
@@ -221,10 +208,10 @@ void products_mxfp4_columns_avx512(const uint8_t* w, int64_t n_out, int64_t cols
     // byte r of each of four columns to lane r
     const __m512i together = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0), _mm512_set1_epi32(0x01010101)),
                                               _mm512_set1_epi32(0x30201000));
-    std::vector<__m512i> dots(static_cast<size_t>(2 * groups));
-    std::vector<__m512> sums(static_cast<size_t>(2 * groups));
+    auto* dots = static_cast<__m512i*>(lanes_room(2 * n_out));   // by 16 rows: their dots, and their sums
+    auto* sums = reinterpret_cast<__m512*>(dots + 2 * groups);
     for (int i = 0; i < n; ++i) {
-        std::fill(sums.begin(), sums.end(), _mm512_setzero_ps());
+        for (int64_t k = 0; k < 2 * groups; ++k) sums[k] = _mm512_setzero_ps();
         for (int64_t j = 0; j < steps; ++j) {
             const uint8_t* x = rows[i] + (j / 4) * stride;
             const int8_t* c = reinterpret_cast<const int8_t*>(x + 16 + 32 * (j % 4));
@@ -233,7 +220,7 @@ void products_mxfp4_columns_avx512(const uint8_t* w, int64_t n_out, int64_t cols
             if (some == 0) continue;
             int total = 0;
             for (int l = 0; l < 32; ++l) total += c[l];
-            std::fill(dots.begin(), dots.end(), _mm512_set1_epi32(-128 * total));
+            for (int64_t k = 0; k < 2 * groups; ++k) dots[k] = _mm512_set1_epi32(-128 * total);
             while (some != 0) {
                 const uint8_t* q[4];
                 int8_t code[4] = {0, 0, 0, 0};
@@ -249,7 +236,7 @@ void products_mxfp4_columns_avx512(const uint8_t* w, int64_t n_out, int64_t cols
                     __m512i b = _mm512_inserti32x4(_mm512_castsi128_si512(load128(q[0] + 16 * g)), load128(q[1] + 16 * g), 1);
                     b = _mm512_inserti32x4(_mm512_inserti32x4(b, load128(q[2] + 16 * g), 2), load128(q[3] + 16 * g), 3);
                     b = _mm512_permutexvar_epi8(together, b);
-                    __m512i* to = &dots[static_cast<size_t>(2 * g)];
+                    __m512i* to = dots + 2 * g;
                     to[0] = _mm512_dpbusd_epi32(to[0], _mm512_shuffle_epi8(table, _mm512_and_si512(b, low)), four);
                     to[1] = _mm512_dpbusd_epi32(to[1], _mm512_shuffle_epi8(table, _mm512_and_si512(_mm512_srli_epi16(b, 4), low)), four);
                 }
@@ -259,11 +246,10 @@ void products_mxfp4_columns_avx512(const uint8_t* w, int64_t n_out, int64_t cols
             const uint8_t* e = w + j * n_out;   // a row's exponent byte
             for (int64_t k = 0; k < 2 * groups; ++k) {
                 const __m512 scale = exponent_scales(_mm512_cvtepu8_epi32(load128(e + 16 * k)));
-                __m512& sum = sums[static_cast<size_t>(k)];
-                sum = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(dots[static_cast<size_t>(k)]), scale), _mm512_set1_ps(of_row), sum);
+                sums[k] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(dots[k]), scale), _mm512_set1_ps(of_row), sums[k]);
             }
         }
-        for (int64_t k = 0; k < 2 * groups; ++k) _mm512_storeu_ps(out[i] + 16 * k, sums[static_cast<size_t>(k)]);
+        for (int64_t k = 0; k < 2 * groups; ++k) _mm512_storeu_ps(out[i] + 16 * k, sums[k]);
     }
 }
 
