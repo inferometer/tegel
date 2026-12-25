@@ -51,6 +51,9 @@ public:
     virtual int feed_rows() const = 0;
     /// How many of the `left` prompt tokens still to read the next feed() takes.
     virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }
+    /// Checkpoints inside a read are taken at multiples of so many tokens from where it began. A runtime whose feed_rows() follows
+    /// the room on its cards names a multiple of all it may have: how much an edited chat reads again then follows the prompt alone.
+    virtual int checkpoint_rows() const { return 1; }
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
     /// that the output does not depend on feed_rows().
     virtual void reading(int64_t tokens) { (void) tokens; }

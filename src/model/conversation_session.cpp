@@ -45,7 +45,7 @@ public:
             const int n = c_.next_rows(r.n_tokens - at);
             const int64_t end = r.pos + at + n;
             // one copy at a time: a position reached while the last one leaves waits for the next chunk
-            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0;
+            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0 && (at + n) % c_.checkpoint_rows() == 0;
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
             if (here && c_.sets_aside()) c_.aside();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
