@@ -163,7 +163,8 @@ ROW_FN void dot_spans(const uint8_t* w, const float* const (&x)[V], int cols, fl
 /// sm_70 for one activation row where the weights take most of the reads or of the decoding.
 template <QuantFormat F, int V>
 constexpr bool kAsTile = !std::is_base_of_v<SpanGrid, Span<F, kSpan / 32>> &&
-                         !(kBeforeSm70 && V == 1 && (kBlockElems<F> == 1 || F == QuantFormat::IQ4_XS || F == QuantFormat::Q6_K));
+                         !(kBeforeSm70 && V == 1 && (kBlockElems<F> == 1 || F == QuantFormat::IQ4_XS || F == QuantFormat::Q5_K ||
+                                                     F == QuantFormat::Q6_K));
 
 /// sum[k] = w . x[k] over `cols` elements, a multiple of 32 and of the format's block, on thread 0 of each group of eight.
 /// The weights are read and decoded once.  `Ahead`: a span loads while the span before it is summed, which long rows gain

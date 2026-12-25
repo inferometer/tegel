@@ -53,6 +53,12 @@ struct ProductsKernelArgs {
 template <bool Ahead, int V>
 __device__ __forceinline__ void product_dot(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
     const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
+    // One token's Q8_0 rows before sm_70: alone dot()'s tile is the faster form, among all the types of this kernel the slower.
+    if constexpr (row::kBeforeSm70 && V == 1) {
+        if (p.fmt == QuantFormat::Q8_0)
+            return p.as_bf16 ? row::dot_spans<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
+                             : row::dot_spans<QuantFormat::Q8_0, Ahead, false>(w, x, p.cols, s);
+    }
     if (p.as_bf16)
         return p.fmt == QuantFormat::Q8_0 ? row::dot<QuantFormat::Q8_0, Ahead, true>(w, x, p.cols, s)
                                           : row::dot<QuantFormat::Q6_K, Ahead, true>(w, x, p.cols, s);
