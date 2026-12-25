@@ -202,6 +202,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device;
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
+    s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
@@ -298,14 +299,14 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = last_rows_ = 0;
+    pos_ = last_rows_ = decoded_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
-    last_rows_ = 0;
+    last_rows_ = decoded_ = 0;
     if (!advance(tokens, n, prompt)) {
         // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
         std::string dropped;
@@ -314,11 +315,13 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     }
     pos_ += n;
     last_rows_ = n;
+    decoded_ = prompt ? 0 : n;
     return true;
 }
 
 bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
     Stage& s = *first_;
     const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
     if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_)) return false;
@@ -329,6 +332,24 @@ bool Model::advance(const int32_t* tokens, int n, bool prompt) {
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
     return true;
+}
+
+bool Model::keep(int64_t position) {
+    if (position == pos_) return true;
+    const int64_t kept = decoded_ - (pos_ - position);
+    if (position > pos_ || kept < 1)
+        return err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(pos_), false;
+    for (Stage* s : stages_)
+        if (!s->keep(static_cast<int>(kept), err_)) return false;
+    pos_ = position;
+    last_rows_ = decoded_ = static_cast<int>(kept);
+    return true;
+}
+
+double Model::off_card_expert_share() const {
+    int64_t places = 0, all = 0;
+    for (const Stage* s : stages_) places += s->experts().slots(), all += s->experts().total();
+    return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
 }
 
 bool Model::logits(int row, std::vector<float>& out) {

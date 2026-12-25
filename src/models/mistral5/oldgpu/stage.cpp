@@ -271,6 +271,12 @@ bool Stage::buffers(std::string& err) {
                        take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
                        take(idx_, static_cast<size_t>(n_sdsa_) * ctx * kIdxRowBytes, "the indexer's keys", err);
     if (!state) return false;
+    if (s_.window > 1) {
+        const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
+        if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
+              take(rec_conv_, records * cc, "a window's state", err) && take(rec_ab_, records * d.heads * (1 + d.n), "a window's state", err)))
+            return false;
+    }
     kv_bytes_ = static_cast<uint64_t>(n_sdsa_) * ctx * (kKvRowBytes + kIdxRowBytes);
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
@@ -367,6 +373,7 @@ bool Stage::open(const Setup& s, std::string& err) {
 
 bool Stage::reset(std::string& err) {
     const core::OnDevice on(s_.device);
+    decoded_ = 0;
     std::vector<core::DeviceRegion> r;
     running_state(r);
     for (const core::DeviceRegion& x : r)
@@ -429,14 +436,14 @@ bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool cores
     return dense_.run(stream_, b.down, proj_, out, rows, cores, err);
 }
 
-bool Stage::gdp_in(const Block& b, const Piece& p, const float* x, int rows, bool cores, std::string& err) {
+bool Stage::gdp_in(const Block& b, const Piece& p, float* in_copy, const float* x, int rows, bool cores, std::string& err) {
     const GdpShape& d = g_.gdp;
     const int64_t width = b.gdp_in.n_out;
     float* conv = gdp_state_ + state_at_.history_at(b.state);
     if (!product(b.gdp_in, x, p.proj, rows, cores, err) ||
         !dense_.run(stream_, b.gdp_ab, x, p.ab, rows, cores, err, true))
         return false;
-    gdp_conv_prep(p.proj, width, b.gdp_conv, conv, rows, d, p.conv, nullptr, p.ab, b.gdp_ab.n_out, b.gdp_a_log, b.gdp_dt_bias, stream_);
+    gdp_conv_prep(p.proj, width, b.gdp_conv, conv, rows, d, p.conv, in_copy, p.ab, b.gdp_ab.n_out, b.gdp_a_log, b.gdp_dt_bias, stream_);
     gdp_conv_commit(p.proj, width, 0, conv, 1, rows, d, stream_);
     return true;
 }
@@ -449,9 +456,15 @@ bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores
     const GdpShape& d = g_.gdp;
     const Piece& p = piece_[0];
     float* state = gdp_state_ + state_at_.scan_at(b.state);
-    if (!gdp_in(b, p, x, rows, cores, err)) return false;
-    if (cores) prompt_scan(p.conv, p.ab, b.gdp_ab.n_out, state, rows, d, p.mix, stream_);
-    else gdp_scan(p.conv, p.ab, b.gdp_ab.n_out, state, state, rows, d, p.mix, stream_);
+    Piece in = p;
+    float* in_copy = nullptr;
+    if (decoded_ > 1) {   // what the recurrence reads stays where keep() finds it
+        const size_t at = static_cast<size_t>(b.state) * s_.window;
+        in.conv = rec_conv_ + at * d.conv_cols(), in.ab = rec_ab_ + at * b.gdp_ab.n_out, in_copy = rec_in_ + at * d.conv_cols();
+    }
+    if (!gdp_in(b, in, in_copy, x, rows, cores, err)) return false;
+    if (cores) prompt_scan(in.conv, in.ab, b.gdp_ab.n_out, state, rows, d, p.mix, stream_);
+    else gdp_scan(in.conv, in.ab, b.gdp_ab.n_out, state, state, rows, d, p.mix, stream_);
     return gdp_out(b, p, out, rows, cores, err);
 }
 
@@ -467,7 +480,7 @@ bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std
     for (int r = 0; r < rows; r += kPiece) {
         const Piece& p = piece_[r / kPiece % 2];
         const int n = std::min(kPiece, rows - r);
-        if (!gdp_in(b, p, x + static_cast<size_t>(r) * E, n, true, err) || !good(cudaEventRecord(p.ready, stream_), what, err) ||
+        if (!gdp_in(b, p, nullptr, x + static_cast<size_t>(r) * E, n, true, err) || !good(cudaEventRecord(p.ready, stream_), what, err) ||
             !good(cudaStreamWaitEvent(beside_, p.ready, 0), what, err))
             return false;
         prompt_scan(p.conv, p.ab, b.gdp_ab.n_out, state, n, g_.gdp, p.mix, beside_);
@@ -537,9 +550,12 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
 bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
+    if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
     if (!lay_downs(cores, err)) return false;
+    decoded_ = prompt ? 0 : rows;
+    if (decoded_ > 1 && !copy_state(false, err)) return false;
     chunk_pos_ = pos0;
     logits_row_ = -1;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
@@ -588,6 +604,35 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
     if (upd != nullptr) step({});
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Stage::copy_state(bool back, std::string& err) {
+    std::vector<core::DeviceRegion> now;
+    running_state(now);
+    uint8_t* aside = before_;
+    for (const core::DeviceRegion& r : now) {
+        if (!good(cudaMemcpyAsync(back ? r.dev : aside, back ? aside : r.dev, r.bytes, cudaMemcpyDeviceToDevice, stream_), "a window's state", err)) return false;
+        aside += r.bytes;
+    }
+    return true;
+}
+
+bool Stage::keep(int kept, std::string& err) try {
+    if (kept < 1 || kept > decoded_) return err = "rows to keep that the last forward did not decode", false;
+    if (kept == decoded_) return true;
+    decoded_ = kept;
+    const core::OnDevice on(s_.device);
+    const GdpShape& d = g_.gdp;
+    if (!copy_state(true, err)) return false;
+    for (int i = 0; i < n_gdp_; ++i) {   // the kept rows again, from what the recurrence read of them
+        const size_t at = static_cast<size_t>(i) * s_.window;
+        gdp_commit(rec_conv_ + at * d.conv_cols(), rec_ab_ + at * d.heads * (1 + d.n), gdp_state_ + state_at_.scan_at(i), 1, kept, d, stream_);
+        gdp_conv_commit(rec_in_ + at * d.conv_cols(), d.conv_cols(), 0, gdp_state_ + state_at_.history_at(i), 1, kept, d, stream_);
+    }
+    return good(cudaGetLastError(), "a window's state", err);
 } catch (const std::exception& e) {
     err = e.what();
     return false;

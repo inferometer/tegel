@@ -473,6 +473,60 @@ void sparse_attention() {
     expect(same(out1.host(), 0, prompt, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "a prompt's attention: a row alone has the same bits");
 }
 
+/// A decoded window as Stage runs it: its rows' outputs against rows fed one by one, and the state after the first rows
+/// are kept (the copy taken before the window, gdp_commit and gdp_conv_commit over each mixer's records) against the state there.
+void window_state() {
+    GdpShape g;
+    g.heads = 6, g.n = 3;
+    const int layers = 2, rows = 5, ld = g.heads * (1 + g.n), width = g.out_cols(), cc = g.conv_cols();
+    const size_t sf = static_cast<size_t>(g.heads) * kGdpV * kGdpK, cf = static_cast<size_t>(g.conv - 1) * cc, rec = static_cast<size_t>(kRows) * cc;
+    const std::vector<float> proj = normal(static_cast<size_t>(layers) * rows * cc), ab = normal(static_cast<size_t>(layers) * rows * ld);
+    const std::vector<float> w = normal(static_cast<size_t>(cc) * g.conv, 0.5f), a_log = normal(g.heads, 0.3f), dt = normal(g.heads, 0.3f);
+    const std::vector<float> state = normal(layers * sf, 0.1f), history = normal(layers * cf);
+    Dev<float> dp(proj), dw(w), dl(a_log), dd(dt);
+    // one row at a time
+    std::vector<std::vector<float>> states, histories;
+    std::vector<float> alone;
+    {
+        Dev<float> st(state), hs(history), da(ab), conv(static_cast<size_t>(cc)), out(static_cast<size_t>(layers) * rows * width);
+        for (int r = 0; r < rows; ++r) {
+            for (int l = 0; l < layers; ++l) {
+                const float* x = dp.p + (static_cast<size_t>(l) * rows + r) * cc;
+                float* a = da.p + (static_cast<size_t>(l) * rows + r) * ld;
+                gdp_conv_prep(x, cc, dw.p, hs.p + l * cf, 1, g, conv.p, nullptr, a, ld, dl.p, dd.p, nullptr);
+                gdp_conv_commit(x, cc, 0, hs.p + l * cf, 1, 1, g, nullptr);
+                gdp_scan(conv.p, a, ld, st.p + l * sf, st.p + l * sf, 1, g, out.p + (static_cast<size_t>(l) * rows + r) * width, nullptr);
+            }
+            states.push_back(st.host()), histories.push_back(hs.host());
+        }
+        alone = out.host();
+    }
+    // the window, then every number of kept rows
+    Dev<float> st(state), hs(history), before(state), hbefore(history), da(ab), out(static_cast<size_t>(layers) * rows * width);
+    Dev<float> rec_in(layers * rec), rec_conv(layers * rec), rec_ab(static_cast<size_t>(layers) * kRows * ld);
+    for (int l = 0; l < layers; ++l) {
+        const float* x = dp.p + static_cast<size_t>(l) * rows * cc;
+        float* a = rec_ab.p + static_cast<size_t>(l) * kRows * ld;
+        cudaMemcpy(a, da.p + static_cast<size_t>(l) * rows * ld, static_cast<size_t>(rows) * ld * 4, cudaMemcpyDeviceToDevice);
+        gdp_conv_prep(x, cc, dw.p, hs.p + l * cf, rows, g, rec_conv.p + l * rec, rec_in.p + l * rec, a, ld, dl.p, dd.p, nullptr);
+        gdp_conv_commit(x, cc, 0, hs.p + l * cf, 1, rows, g, nullptr);
+        gdp_scan(rec_conv.p + l * rec, a, ld, st.p + l * sf, st.p + l * sf, rows, g, out.p + static_cast<size_t>(l) * rows * width, nullptr);
+    }
+    expect(same(out.host(), 0, alone, 0, alone.size()), "a window's rows have the bits of rows fed one by one");
+    bool kept_same = same(st.host(), 0, states.back(), 0, layers * sf) && same(hs.host(), 0, histories.back(), 0, layers * cf);
+    for (int kept = 1; kept < rows; ++kept) {
+        cudaMemcpy(st.p, before.p, layers * sf * 4, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(hs.p, hbefore.p, layers * cf * 4, cudaMemcpyDeviceToDevice);
+        for (int l = 0; l < layers; ++l) {
+            gdp_commit(rec_conv.p + l * rec, rec_ab.p + static_cast<size_t>(l) * kRows * ld, st.p + l * sf, 1, kept, g, nullptr);
+            gdp_conv_commit(rec_in.p + l * rec, cc, 0, hs.p + l * cf, 1, kept, g, nullptr);
+        }
+        kept_same = kept_same && same(st.host(), 0, states[static_cast<size_t>(kept) - 1], 0, layers * sf) &&
+                    same(hs.host(), 0, histories[static_cast<size_t>(kept) - 1], 0, layers * cf);
+    }
+    expect(kept_same, "the state after 1 to 5 kept rows of a window has the bits of those rows fed one by one");
+}
+
 /// The prompt's recurrence against gdp_scan, both in FP32, and against itself in two calls.
 void recurrence() {
     GdpShape g;
@@ -593,6 +647,7 @@ int main() {
         routed_experts();
         sparse_attention();
         recurrence();
+        window_state();
         expert_sum();
         token_rows();
         layernorm_rows();

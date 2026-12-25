@@ -7,6 +7,7 @@
 #include "basalt/log.hpp"
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/q8_columns.hpp"
+#include "oldgpu/q8_window.hpp"
 #include "oldgpu/row_product.hpp"
 
 #include <algorithm>
@@ -161,6 +162,11 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         return e == cudaSuccess;
     }
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
+        if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows
+            const cudaError_t e = q8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
+            if (e != cudaSuccess) err = std::string("a window's product: ") + cudaGetErrorString(e);
+            return e == cudaSuccess;
+        }
         if (m.type == kQ8 && !m.on_cpu) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err, ld);
         return row_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, x, out, ld_out, rows, err);
     }
