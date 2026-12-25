@@ -34,6 +34,7 @@ THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 _CALL, _ARGS = "\U000F2700", "\U000F2701"  # Detokenizer marks only the control IDs
 _EMBEDDED_CALL = re.compile(_CALL + r"\s*[\w.-]+\s*" + _ARGS)
+_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)', re.DOTALL)      # a JSON string, or the start of one the text ends in
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
 TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
@@ -262,6 +263,16 @@ class Mistral5Parser:
         text = _unmark("".join(reversed(tail)))
         return {"name": name, "arguments": text[-limit:], "truncated": len(text) > limit, "unvalidated": True}
 
+    def open_call(self) -> str:
+        """The call the text ends inside, as the model wrote it. "": none, or its arguments ended, whole or not."""
+        if self.state != "call":
+            return ""
+        if not self.name_done:
+            return CALL + _unmark(self.buf)
+        raw = _unmark("".join(self._args) + self.buf)
+        bare = _STRING.sub("", raw).strip()
+        return CALL + self.call.name + ARGS + raw if not bare or bare[0] == "{" and bare.count("{") > bare.count("}") else ""
+
     def _end_call(self, out: list, cut: bool = False) -> None:
         """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
         is dropped."""
@@ -376,11 +387,15 @@ class Mistral5Parser:
         while self._step(out):
             pass
         if self.state == "call":
+            unfinished = self.open_call()
             if self.name_done:
                 self._args.append(self.buf)
                 self._end_call(out, cut=capped)
             elif not capped:
                 self._emit(out, "content", CALL + self.buf)
+            if unfinished and not capped and self.call_retry_prompt is None:
+                self.call_retry_prompt = (EOS + INST + "Your last tool call was cut off before its end and did not run. Write the "
+                                          "whole call again, or answer directly if no tool is needed." + INST_END)
             self.buf = ""
             self.state = "content"
         if self.buf:

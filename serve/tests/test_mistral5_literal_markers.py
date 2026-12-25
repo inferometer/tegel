@@ -1,5 +1,6 @@
 """A call's arguments may quote the call markers: inside a JSON string they are text, not the start of another call.
 The parser alone, then the whole reply through the server."""
+import itertools
 import json
 import unittest
 
@@ -158,6 +159,25 @@ class RetryRejectedCall(Base):
         self.assertIn(CALL + "time[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS]", prompt)
         self.assertIn("[THINK]" + thought + "[/THINK]Checking. " + EOS + "[INST]", prompt)
         self.assertNotIn(self.bad, prompt)
+
+    def test_a_reply_that_ends_inside_a_call_is_written_again_once(self):
+        opened = CALL + 'get_weather[ARGS]{"city":"Ro } \\"'
+        for note, tail, opts in itertools.product(("", "Look.\n\n", "Go STO"), (opened, CALL + "get_wea", CALL + "get_weather[ARGS]"),
+                                                  ({}, {"stop": ["STOP"]})):
+            for again, text, calls in ((self.good, "", [("get_weather", '{"city":"Rome"}')]), ("Sorry.", "Sorry.", []), (opened, opened, [])):
+                with self.subTest(note=note, tail=tail, opts=opts, again=again):
+                    self.serve(note + tail, again, "never")
+                    self.assertEqual(self.streamed({**self.body, **opts}), ("", note + text, calls, "tool_calls" if calls else "stop"))
+                    self.assertEqual(self.engine.turns, 2)
+                    self.assertIn("[/INST]" + note + EOS + "[INST]", self.prompt())
+                    self.assertNotIn(tail, self.prompt())
+
+    def test_an_open_call_after_a_finished_one_is_dropped(self):
+        for tail, opts in itertools.product(('{"city":"Ro', "", '{"city":{"a":1}'), ({}, {"stop": ["STOP"]})):
+            with self.subTest(tail=tail, opts=opts):
+                self.serve(self.good + CALL + "get_weather[ARGS]" + tail, "never")
+                self.assertEqual(self.streamed({**self.body, **opts}), ("", "", [("get_weather", '{"city":"Rome"}')], "tool_calls"))
+                self.assertEqual(self.engine.turns, 1)
 
     def test_second_rejection_is_text_and_stops(self):
         bad2 = CALL + 'time[ARGS]{"a":"x' + CALL + 'time[ARGS]{}"}'

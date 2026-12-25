@@ -35,7 +35,7 @@ check that both pages still render.
   answer or the thinking, not as `tool_calls`.
 - With `grammar` on (the default) a reply cannot end inside a call that has begun; only `max_tokens` or a stop cuts one off.
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
-  is no call is asked for once more. A client that streams and already has the call's start keeps an unfinished call instead:
+  is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already has the call's start keeps an unfinished call instead:
   what was sent cannot be taken back. A reply is asked for once, and not after a call that is finished: an open call is then
   dropped. A call that lacks only its closing `</tool_call>` is complete, streaming or not; text between the two is dropped.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
