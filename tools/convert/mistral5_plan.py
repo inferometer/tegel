@@ -291,7 +291,7 @@ class Plan:
         return ("stream", src, dst, meth, exact, make)
 
     def _emit(self, name: str, target: str, shape: list[int], src: str):
-        if self._keep_q8(name, shape, [(src, False)]):
+        if self._keep(name, shape, [(src, False)]):
             return
         kind, src, dst, meth, exact, make = self._matrix_like(src, target)
         st = self.model.where[src][1].type_name if isinstance(src, str) and src in self.model.where else src
@@ -300,32 +300,45 @@ class Plan:
         else:
             self._add_stream(name, target, shape, src, st if isinstance(src, str) else src, make, meth, exact)
 
-    def _keep_q8(self, name: str, shape: list[int], parts) -> bool:
-        """Without --compat-bf16, a matrix whose every source is Q8_0 keeps those bytes: `parts` are its (source,
-        rows are in Householder order) from the first row on."""
-        srcs = [src for src, _ in parts]
-        if self.compat or any(self.model.where[x][1].type_name != "Q8_0" for x in srcs):
-            return False
-        if len(parts) == 1 and not parts[0][1] and self.model.abs_range(srcs[0])[2] == type_bytes("Q8_0", shape):
-            self._add_raw(name, "Q8_0", shape, srcs[0], "copied as stored (Q8_0)")
-            return True
+    def _keep(self, name: str, shape: list[int], parts) -> bool:
+        """Without --compat-bf16, a matrix whose every source is quantized keeps those bytes: `parts` are its (source,
+        rows are in Householder order) from the first row on.  Sources of several types lie in `name.0`, `name.1`, ...,
+        neighbours of one type together."""
+        runs = []   # (type, its parts)
+        for src, householder in parts:
+            t = self.model.where[src][1].type_name
+            if self.compat or t not in QUANT_DEQUANT:
+                return False
+            if not runs or runs[-1][0] != t:
+                runs.append((t, []))
+            runs[-1][1].append((src, householder))
         rows, cols = shape
-        row_bytes = type_bytes("Q8_0", [cols])
         given = 0
-        for src in srcs:
-            sh = _esc_shape(self.model.where[src][1].shape)
-            if len(sh) != 2 or sh[0] != cols:
-                raise _err(f"{src}: shape {sh}, expected rows of {cols} values")
-            given += sh[1]
+        for i, (t, of) in enumerate(runs):
+            n = 0
+            for src, _ in of:
+                sh = _esc_shape(self.model.where[src][1].shape)
+                if len(sh) != 2 or sh[0] != cols:
+                    raise _err(f"{src}: shape {sh}, expected rows of {cols} values")
+                n += sh[1]
+            self._keep_run(name if len(runs) == 1 else f"{name}.{i}", t, [n, cols], of)
+            given += n
         if given != rows:
             raise _err(f"{name}: its sources have {given} rows, expected {rows}")
+        return True
+
+    def _keep_run(self, name: str, type_name: str, shape: list[int], parts):
+        srcs = [src for src, _ in parts]
+        if len(parts) == 1 and not parts[0][1]:
+            self._add_raw(name, type_name, shape, srcs[0], f"copied as stored ({type_name})")
+            return
+        row_bytes = type_bytes(type_name, [shape[1]])
         def gen():
             for src, householder in parts:
                 a = np.frombuffer(self.reader.raw(src), dtype=np.uint8).reshape(-1, row_bytes)
                 yield (_unreorder_rows(a, self.geo.gdp_heads, self.geo.gdp_n) if householder else a).tobytes()
         how = " | ".join(("unreordered " if h else "") + src.split(".", 2)[-1] for src, h in parts)
-        self._add_stream(name, "Q8_0", shape, srcs, ["Q8_0"] * len(srcs), gen, f"rows of {how} as stored (Q8_0)", True)
-        return True
+        self._add_stream(name, type_name, shape, srcs, [type_name] * len(srcs), gen, f"rows of {how} as stored ({type_name})", True)
 
     # ------------------------------------------------------------------ item builders
     def _build_items(self):
@@ -406,7 +419,7 @@ class Plan:
                          f"diagonal retention matrix inverted to logits (max_forget {self.max_forget:.9g})", False)
         # gdp_in: concat q, unreordered k, unreordered v, gate
         srcs = [g + "attn_q.weight", g + "attn_k.weight", g + "attn_v.weight", g + "attn_gate.weight"]
-        if not self._keep_q8(b + "gdp_in", [conv_q + conv_k + conv_v + gdp_out, H],
+        if not self._keep(b + "gdp_in", [conv_q + conv_k + conv_v + gdp_out, H],
                              list(zip(srcs, (False, True, True, False)))):
             for x in srcs:
                 self._check(x, self.model.where[x][1].type_name, "MXFP8")
@@ -421,7 +434,7 @@ class Plan:
                              "concat attn_q | unreordered attn_k | unreordered attn_v | attn_gate -> MXFP8 (own scales)", False)
         # gdp_ab: ssm_alpha | unreordered ssm_beta -> BF16
         ab_srcs = [g + "ssm_alpha.weight", g + "ssm_beta.weight"]
-        if not self._keep_q8(b + "gdp_ab", [heads + heads * n, H], list(zip(ab_srcs, (False, True)))):
+        if not self._keep(b + "gdp_ab", [heads + heads * n, H], list(zip(ab_srcs, (False, True)))):
             for x in ab_srcs:
                 self._check(x, self.model.where[x][1].type_name, "BF16")
             st_ab = [self.model.where[x][1].type_name for x in ab_srcs]
@@ -485,7 +498,7 @@ class Plan:
                          f"diagonal retention matrix inverted to logits (max_forget {self.max_forget:.9g})", False)
         # attn_qkv
         srcs = [g + "attn_q.weight", g + "attn_k.weight", g + "attn_v.weight"]
-        if not self._keep_q8(b + "attn_qkv", [q_rows + 2 * geo.head_dim, H], [(x, False) for x in srcs]):
+        if not self._keep(b + "attn_qkv", [q_rows + 2 * geo.head_dim, H], [(x, False) for x in srcs]):
             for x in srcs:
                 self._check(x, self.model.where[x][1].type_name, "MXFP8")
             st = [self.model.where[x][1].type_name for x in srcs]
@@ -499,7 +512,7 @@ class Plan:
         # idx_kw: BF16 of indexer.attn_k | indexer.proj padded to a multiple of 16 rows
         kw_srcs = [g + "indexer.attn_k.weight", g + "indexer.proj.weight"]
         pad_rows = (-(geo.idx_dim + geo.idx_heads)) % 16
-        if self._keep_q8(b + "idx_k", [geo.idx_dim, H], [(kw_srcs[0], False)]):
+        if self._keep(b + "idx_k", [geo.idx_dim, H], [(kw_srcs[0], False)]):
             self._emit_bf16_matrix(b + "idx_w", [geo.idx_heads, H], kw_srcs[1])
         else:
             meta = []
@@ -589,7 +602,7 @@ class Plan:
         self._emit(b + "shexp_down", "MXFP8", [H, geo.expert_ff], g + "ffn_down_shexp.weight")
 
     def _emit_bf16_matrix(self, name: str, shape: list[int], src: str):
-        if self._keep_q8(name, shape, [(src, False)]):
+        if self._keep(name, shape, [(src, False)]):
             return
         t = self.model.where[src][1]
         st = t.type_name
@@ -634,7 +647,7 @@ class Plan:
                 raise _err("token_embd.weight: BF16 byte size mismatch")
             self.items.append(OutItem("token_embd", "BF16", [V, H], "copied as stored (BF16)", nbytes, raw=(p, off, size)))
             self._record("token_embd", "token_embd.weight", st, "BF16", "copied as stored (BF16)", True)
-        elif not self._keep_q8("token_embd", [V, H], [("token_embd.weight", False)]):
+        elif not self._keep("token_embd", [V, H], [("token_embd.weight", False)]):
             meth, exact = self._check("token_embd", st, "BF16")
             def tok_gen():
                 for r0, r1, arr in self.reader_rows("token_embd.weight", 256):
@@ -651,7 +664,7 @@ class Plan:
                 raise _err("output.weight: MXFP8 byte size mismatch")
             self.items.append(OutItem("output", "MXFP8", [V, H], "copied as stored (MXFP8)", nbytes, raw=(p, off, size)))
             self._record("output", "output.weight", st, "MXFP8", "copied as stored (MXFP8)", True)
-        elif not self._keep_q8("output", [V, H], [("output.weight", False)]):
+        elif not self._keep("output", [V, H], [("output.weight", False)]):
             meth, exact = self._check("output", st, "MXFP8")
             def out_gen():
                 for r0, r1, arr in self.reader_rows("output.weight", 256):
@@ -687,49 +700,36 @@ class Plan:
         n_e, latent, ff_exp, top = geo.n_expert, geo.latent, geo.expert_ff, geo.expert_used
         if latent % 32 or ff_exp % 32:
             raise _err(f"MXFP4 experts need latent {latent} and expert FF {ff_exp} multiples of 32")
-        up_per = ff_exp * (latent // 32 * 17)
-        down_per = latent * (ff_exp // 32 * 17)
-        blob = up_per + down_per
-        self.expert_up_per, self.expert_down_per, self.expert_blob = up_per, down_per, blob
         moe_subs = sorted((s for s in geo.sublayers if s.moe >= 0), key=lambda s: s.moe)
         if len(moe_subs) != geo.n_moe:
             raise _err(f"internal: {len(moe_subs)} MoE sublayers, metadata says {geo.n_moe}")
-        self.expert_total = geo.n_moe * n_e * blob
+        self.expert_total = 0
         for s in moe_subs:
-            b = f"blk.{s.gguf}."
-            up_name, down_name = b + "ffn_up_exps.weight", b + "ffn_down_exps.weight"
-            tu, td = self.model.where[up_name][1], self.model.where[down_name][1]
-            for nm, t in ((up_name, tu), (down_name, td)):
-                if t.type_name == "MXFP4":
-                    continue
-                if t.type_name not in READABLE_TYPES:
+            layer = {"layer": s.moe, "block": s.block, "gguf_block": s.gguf}
+            dst, methods, blob = {}, [], 0
+            for role, rows, cols in (("up", ff_exp, latent), ("down", latent, ff_exp)):
+                nm = f"blk.{s.gguf}.ffn_{role}_exps.weight"
+                t = self.model.where[nm][1]
+                kept = t.type_name == "MXFP4" or (not self.compat and t.type_name in QUANT_DEQUANT)
+                if not kept and not (self.compat and t.type_name in READABLE_TYPES):
                     raise _err(f"{nm}: unsupported expert type {t.type_name}")
-                if not self.compat:
-                    raise _err(f"{nm} is {t.type_name}, but the mistral5 loader reads MXFP4 (type 39) experts; "
-                               f"use --compat-bf16 to dequantize and re-encode this layer to MXFP4")
-            # native slices are expected to be up_per / down_per bytes each
-            src_up_per = (tu.expected_bytes() or 0) // n_e
-            src_dn_per = (td.expected_bytes() or 0) // n_e
-            if tu.type_name == "MXFP4" and src_up_per != up_per:
-                raise _err(f"{up_name}: MXFP4 slice is {src_up_per} bytes, expected {up_per}")
-            if td.type_name == "MXFP4" and src_dn_per != down_per:
-                raise _err(f"{down_name}: MXFP4 slice is {src_dn_per} bytes, expected {down_per}")
-            layer = {"layer": s.moe, "block": s.block, "gguf_block": s.gguf,
-                     "up": tu.type_name, "down": td.type_name, "offset": s.moe * n_e * blob, "blob_bytes": blob}
-            self.expert_layers.append(layer)
-            methods = []
-            for role, t, nm in (("up", tu, up_name), ("down", td, down_name)):
-                if t.type_name == "MXFP4":
-                    methods.append(f"{role}: MXFP4 copied bit-exact")
-                else:
-                    methods.append(f"{role}: {t.type_name} dequantized -> MXFP4 (--compat-bf16)")
-            self.expert_records.append({"layer": s.moe, "block": s.block, "up": tu.type_name,
-                                        "down": td.type_name, "dst": "MXFP4", "method": "; ".join(methods)})
+                if t.expected_bytes() != n_e * type_bytes(t.type_name, [rows, cols]):
+                    raise _err(f"{nm}: {t.expected_bytes()} bytes are not {n_e} experts of {rows} x {cols} {t.type_name}")
+                layer[role] = t.type_name
+                dst[role] = t.type_name if kept else "MXFP4"
+                blob += type_bytes(dst[role], [rows, cols])
+                methods.append(f"{role}: {t.type_name} " + ("copied bit-exact" if kept else "dequantized -> MXFP4 (--compat-bf16)"))
+            self.expert_layers.append({**layer, "gu_type": PACK_TYPE_ID[dst["up"]], "d_type": PACK_TYPE_ID[dst["down"]],
+                                       "offset": self.expert_total, "blob_bytes": blob})
+            self.expert_total += n_e * blob
+            self.expert_records.append({"layer": s.moe, "block": s.block, "up": layer["up"], "down": layer["down"],
+                                        "dst": dst["up"] if dst["up"] == dst["down"] else f"{dst['up']} | {dst['down']}",
+                                        "method": "; ".join(methods)})
 
     def experts_layout(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.geo.n_expert}, "
                 f"total {self.expert_total}; blob [up | down], no gate)\n")
-        return (head + "".join(f"{e['layer']} {MXFP4_ID} {MXFP4_ID} {e['offset']} {e['blob_bytes']}\n"
+        return (head + "".join(f"{e['layer']} {e['gu_type']} {e['d_type']} {e['offset']} {e['blob_bytes']}\n"
                                for e in self.expert_layers)).encode("utf-8")
 
     def expert_chunks(self, group: int = 16):
@@ -744,7 +744,7 @@ class Plan:
             up_total = tu.expected_bytes()
             dn_total = td.expected_bytes()
             up_slice, dn_slice = up_total // n_e, dn_total // n_e
-            native = tu.type_name == "MXFP4" and td.type_name == "MXFP4"
+            native = not self.compat or (tu.type_name == "MXFP4" and td.type_name == "MXFP4")
             if native:
                 for e0 in range(0, n_e, group):
                     k = min(group, n_e - e0)
@@ -769,7 +769,7 @@ class Plan:
                 else:
                     vals = _decode_flat(db, td.type_name, f"{down_name}[{e}]").reshape(rows_d, cols_d)
                     dn_bytes = mxfp4_quantize_rows(vals, f"{down_name}[{e}]")
-                if len(up_bytes) != self.expert_up_per or len(dn_bytes) != self.expert_down_per:
+                if len(up_bytes) + len(dn_bytes) != self.expert_layers[s.moe]["blob_bytes"]:
                     raise _err(f"layer {s.moe} expert {e}: re-encoded sizes differ")
                 yield up_bytes + dn_bytes
 
@@ -781,16 +781,9 @@ def type_bytes(type_name: str, shape: list[int]) -> int:
     n = 1
     for d in shape:
         n *= int(d)
-    if type_name == "F32":
-        return 4 * n
-    if type_name == "BF16":
-        return 2 * n
-    if type_name == "Q8_0":
-        if n % 32:
-            raise _err(f"Q8_0 tensor {shape} has {n} values, not whole 32-value blocks")
-        return n // 32 * 34
-    if type_name == "MXFP8":
-        if n % 128:
-            raise _err(f"MXFP8 tensor {shape} has {n} values, not whole 128-value blocks")
-        return n // 128 * 132
-    raise _err(f"unknown pack tensor type {type_name}")
+    if type_name not in PACK_TYPE_ID:
+        raise _err(f"unknown pack tensor type {type_name}")
+    values, size = GGUF_BLOCK[type_name]
+    if shape[-1] % values:
+        raise _err(f"{type_name} tensor {shape}: a row is not whole {values}-value blocks")
+    return n // values * size

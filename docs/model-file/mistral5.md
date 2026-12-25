@@ -120,22 +120,22 @@ llama.cpp's NemoChonk converter bakes release transforms into the GGUF; this con
 - Combined pack tensors are built from their GGUF parts: `gdp_in` (`attn_q | unreordered attn_k | unreordered
   attn_v | attn_gate`), `gdp_ab` (`ssm_alpha | unreordered ssm_beta`), `attn_qkv`, `idx_kw` (indexer keys + weights,
   padded to 16 rows), and the pack's `shexp_*`, `ffn_*`, `gdp_out`, `attn_out`, `idx_q`, `token_embd` and `output`.
-- Pack forms: projections are MXFP8 (type 46, own smallest power-of-two scale per 32 values); routers, latent
-  projections, decay/beta, indexer keys/weights and token embedding are BF16; norms, convolutions, residual ports,
-  router biases and decay terms are F32.
+- Pack forms with `--compat-bf16`: projections are MXFP8 (type 46, own smallest power-of-two scale per 32 values);
+  routers, latent projections, decay/beta, indexer keys/weights and token embedding are BF16; norms, convolutions,
+  residual ports, router biases and decay terms are F32.
 - Routed experts: MXFP4 (ggml type 39) GGUF slices are copied bit-exact into `[up | down]` blobs in `experts`, with
-  `experts.layout` v6 (one line per MoE layer, types `39 39`). A UD quant with mixed per-layer expert types (for
-  example IQ2_S/IQ3_S/Q3_K/Q2_K) keeps its MXFP4 layers bit-exact and dequantizes/re-encodes the others to MXFP4 only
-  with `--compat-bf16` (recorded in `meta.conversions.experts` and `meta.experts.source_types`); without the flag the
-  conversion refuses naming the tensor and type instead of relabelling bytes.
-- Without `--compat-bf16` a dense matrix whose sources are all Q8_0 keeps their bytes (type 8), with its rows reordered
-  and joined as above, and the indexer's keys and weights are two tensors (`idx_k`, `idx_w`): the pack then has the
-  GGUF's own values. The old-GPU backend reads these; the main backend needs
-  the MXFP8 and BF16 forms, so its packs need the flag. The reason to keep them: the release's dense matrices are BF16,
-  and over all rows of its output head and one layer's shared expert the GGUF's Q8_0 values are 0.55 % (rms) from them,
-  the pack made with the flag 2.7 %, because it rounds a second time to three mantissa bits.
-- Any GGUF type change that rounds or dequantizes (K/IQ/Q8_0 dense -> MXFP8/BF16/F32, float -> MXFP8, non-MXFP4
-  experts) requires `--compat-bf16`. Exact forms (F32 copy/transform, F16/BF16 -> F32 widening, BF16 copy, or
+  `experts.layout` v6 (one line per MoE layer with the types of up and down). Other types (IQ2_S, IQ3_S, Q3_K, ...) keep
+  their bytes too, each layer with its own blob size; with `--compat-bf16` those layers are dequantized and re-encoded to
+  MXFP4 (recorded in `meta.conversions.experts` and `meta.experts.source_types`).
+- Without `--compat-bf16` a dense matrix whose sources are all quantized keeps their bytes, with its rows reordered and
+  joined as above: the pack then has the GGUF's own values. Sources of different types stay apart, as `gdp_in.0`,
+  `gdp_in.1`, ... from the first row on, neighbours of one type together; the indexer's keys and weights are two tensors
+  (`idx_k`, `idx_w`). The old-GPU backend reads these; the main backend needs the MXFP8 and BF16 forms, so its packs need
+  the flag. The reason to keep them: the release's dense matrices are BF16, and over all rows of its output head and one
+  layer's shared expert the GGUF's Q8_0 values are 0.55 % (rms) from them, the pack made with the flag 2.7 %, because it
+  rounds a second time to three mantissa bits.
+- Any GGUF type change that rounds or dequantizes (float -> MXFP8, F32 -> BF16 where low bits are set) requires
+  `--compat-bf16`. Exact forms (F32 copy/transform, F16/BF16 -> F32 widening, BF16 copy, or
   F32 -> BF16 when all low 16 bits are zero) do not. Unsupported tensors, `nextn_predict_layers`/MTP blocks, vision
   tensors and a separate `--mmproj` are refused explicitly.
 
