@@ -21,13 +21,14 @@ public:
     /// `layer_bytes`: one expert of each layer.  `link_rate`: bytes a microsecond to the card, 0 leaves all to the CPU.
     void open(const std::vector<uint64_t>& layer_bytes, double link_rate) {
         cpu_us_.clear(), link_us_.clear();
+        link_ = link_rate > 0.0;
         for (const uint64_t bytes : layer_bytes) {
             cpu_us_.push_back(static_cast<double>(bytes) / kCpuRate);
-            link_us_.push_back(link_rate > 0.0 ? static_cast<double>(bytes) / link_rate : 0.0);
+            link_us_.push_back(link_ ? static_cast<double>(bytes) / link_rate : 0.0);
         }
         stages_us_.assign(layer_bytes.size(), kStagesUs);
     }
-    bool link() const { return !link_us_.empty() && link_us_[0] > 0.0; }
+    bool link() const { return link_; }
     const std::vector<double>& link_us() const { return link_us_; }
 
     /// How many of `misses` experts the card takes for the layer to be done soonest, the link being `busy` for that long.
@@ -44,21 +45,24 @@ public:
     }
 
     /// How many experts the link can bring for the layer after `layer` by the time that one routes, with `on_cpu` of this
-    /// layer's experts yet to be computed.
+    /// layer's experts yet to be computed.  None after the last layer.
     int ahead(int64_t layer, int on_cpu, double busy) const {
-        if (!link()) return 0;
+        if (!link() || at(layer + 1) >= link_us_.size() || link_us_[at(layer + 1)] <= 0.0) return 0;
         const double window = std::max(on_cpu * cpu_us_[at(layer)], busy) + stages_us_[at(layer + 1)];
         return std::clamp(static_cast<int>((window - busy) / link_us_[at(layer + 1)] + 0.5), 0, kMostAhead);
     }
 
     /// The CPU computed `experts` of the layer's in `us`; its other stages took `us`.
-    void cpu_took(int64_t layer, int experts, double us) { follow(cpu_us_[at(layer)], us / experts); }
+    void cpu_took(int64_t layer, int experts, double us) {
+        if (experts > 0) follow(cpu_us_[at(layer)], us / experts);
+    }
     void stages_took(int64_t layer, double us) { follow(stages_us_[at(layer)], us); }
 
 private:
     static size_t at(int64_t layer) { return static_cast<size_t>(layer); }
     /// One slow run counts as four times the usual at most.
     static void follow(double& usual, double us) { usual += (std::min(us, 4.0 * usual) - usual) / 8.0; }
+    bool link_ = false;
     std::vector<double> cpu_us_, link_us_, stages_us_;   // an expert's by layer, and a layer's
 };
 

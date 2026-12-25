@@ -44,6 +44,16 @@ int main() {
     check(s.ahead(1, 0, 1e4) == 4, "what is under way for this layer puts both off");
     check(s.ahead(1, 1000, 0.0) == MissShare::kMostAhead, "never more than the most");
 
+    check(s.ahead(2, 5, 0.0) == 0, "no layer follows the last");
+    const int kept = s.to_card(2, 6, 0.0);
+    s.cpu_took(2, 0, 0.0);
+    check(s.to_card(2, 6, 0.0) == kept, "a report of no experts changes nothing");
+
+    MissShare gap;   // layers without experts
+    gap.open({0, bytes, 0}, static_cast<double>(bytes) / kLink);
+    check(gap.link() && gap.to_card(1, 6, 0.0) == before, "a layer without experts leaves the link to the others");
+    check(gap.ahead(0, 0, 0.0) > 0 && gap.ahead(1, 5, 0.0) == 0, "none for a layer without experts");
+
     MissShare none;
     none.open({bytes, bytes}, 0.0);
     check(none.to_card(0, 10, 0.0) == 0 && none.ahead(0, 10, 0.0) == 0, "without a link the CPU keeps them all");
