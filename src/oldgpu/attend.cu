@@ -271,7 +271,7 @@ size_t scratch_bytes(const Shape& s, int64_t cells) { return static_cast<size_t>
 
 void attend(const Shape& s, const Cache& c, const float* q, const float* qg, int64_t pos0, int rows, bool cores, void* scratch, float* out, cudaStream_t st) {
     if (s.heads % s.kv_heads != 0 || s.heads / s.kv_heads > kMaxPer) throw std::runtime_error("attention: too many query heads a key/value head");
-    if (cores && rows > kFewRows && has_cores()) {
+    if (cores) {
         attend_cores(s, c, q, qg, pos0, rows, out, st);
         return check("attend");
     }

@@ -228,10 +228,13 @@ void attend(int rows, int64_t pos0) {
     expect_same_on_cards(few, name);
     for (int r = 0, w = 1; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), false);
     expect(out.host() == few, name + ": the same bits in calls of 1 to 5 rows");
-    if (rows <= attention::kFewRows) return;
+    if (!attention::has_cores()) return;
     run(0, rows, true);
-    expect_near(out.host(), want, 2e-3, name + ", a prompt's");
-    expect_same_on_cards(out.host(), name + ", a prompt's");
+    const Floats prompt = out.host();
+    expect_near(prompt, want, 2e-3, name + ", a prompt's");
+    expect_same_on_cards(prompt, name + ", a prompt's");
+    for (int r = 0, w = 37; r < rows; r += w, w = w % 5 + 1) run(r, std::min(w, rows - r), true);
+    expect(out.host() == prompt, name + ", a prompt's: the same bits in calls of 37 and of 1 to 5 rows");
 }
 
 void joins() {

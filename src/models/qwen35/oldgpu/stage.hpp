@@ -47,6 +47,7 @@ public:
         int window = 1;                      ///< rows of a decoded window at most; over 1 the last stage drafts
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
+        bool attention_cores = false;        ///< every card of the run has FP16 tensor cores, for a long prompt's attention
     };
     Stage() = default;
     ~Stage();
@@ -61,8 +62,10 @@ public:
     bool take(const float* host, int rows, std::string& err);
     bool give(float* host, int rows, std::string& err);
     bool drain(std::string& err);
+    /// How a prompt's rows are computed: as a window's, or, in a long prompt, rounded to 8 and 16 bits for the integer and tensor cores.
+    enum class Rows { window, prompt, long_prompt };
     /// The layers over `rows` rows from position pos0, moving the state past them.
-    bool forward(int rows, int64_t pos0, bool prompt, std::string& err);
+    bool forward(int rows, int64_t pos0, Rows how, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
@@ -75,7 +78,7 @@ public:
     bool logits(int row, bool prompt, float* host, std::string& err);
     /// The drafter's cell c holds the hidden row of position c joined with the token after it: `next` has the embeddings of the
     /// tokens after positions followed() .. followed() + rows - 1, each a row of the last forward or the one before it.
-    bool follow(const float* next, int rows, bool prompt, std::string& err);
+    bool follow(const float* next, int rows, Rows how, std::string& err);
     int64_t followed() const { return followed_; }
     /// The token expected after the last one followed or chained, with its chance.
     bool drafted(int32_t& id, float& chance, std::string& err);
