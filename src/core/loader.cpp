@@ -813,13 +813,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         for (;;) {
             const size_t ti = take(wi, tasks, next);
             if (ti >= tasks.size() || failed.load()) break;
-            if (plan.stopped()) { fail("the load was stopped"); break; }
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
             if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
             const uint64_t out_off = conv_out_bytes(it.conv, t.off);
             const uint64_t out_len = conv_out_bytes(it.conv, t.len);
             const uint64_t pos = it.off + t.off;
+            if (it.host != nullptr && !plan.may_write(it.host + out_off + out_len)) { fail("the load was stopped"); break; }
 
             if (it.from_device >= 0) {   // device memory to host memory or to a device, on the source's stream
                 DevState* ds = dev_state(it.from_device);
