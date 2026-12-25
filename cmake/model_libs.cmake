@@ -261,7 +261,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME qwen4exp_backend_ext_host_test COMMAND qwen4exp_backend_ext_host_test)
   # the Phase 1 CUDA kernels against the host scalar reference, on a visible card (exit 77 without one)
   if(BASALT_TEGEL_OLDGPU)
-    add_executable(qwen4exp_backend_ext_gpu_test tests/models/qwen4exp/backend_ext_gpu_test.cpp tests/models/qwen4exp/ple_gate_reference.cu
+    add_executable(qwen4exp_backend_ext_gpu_test tests/models/qwen4exp/backend_ext_gpu_test.cpp tests/models/qwen4exp/reference_kernels.cu
       src/models/qwen4exp/backend_ext_host.cpp src/models/qwen4exp/backend_ext_qsa_host.cpp
       src/models/qwen4exp/backend_ext.cpp)
     target_include_directories(qwen4exp_backend_ext_gpu_test PRIVATE

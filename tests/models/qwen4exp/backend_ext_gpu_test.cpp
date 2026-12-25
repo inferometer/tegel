@@ -14,7 +14,7 @@
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "oldgpu/row_experts.hpp"
-#include "ple_gate_reference.hpp"
+#include "reference_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -621,7 +621,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
             st[ext::kQsaStepPos] = pos;
             st[ext::kQsaStepNKv] = pos + 1;
             st[ext::kQsaStepNBid] = (pos + 1) / 4;
-            const int width = prompt ? widths[(r * 7 / 3) % 5] : widths[r], step = prompt ? std::min(1 + r % 5, pos / width) : 1;
+            const int width = prompt ? widths[(r * 7 / 3) % 5] : widths[r], step = prompt ? std::min(1 + r % 5, pos / width) : (width == 64 || width == 20 ? 1900 / width : 1);   // these cross the masked page
             st[ext::kQsaStepWidth] = width;
             for (int j = 0; j < width; ++j)
                 ids[static_cast<size_t>(r * cap + j)] = pos - (width - 1 - j) * step;
@@ -690,6 +690,13 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
         }
         same(name + " attention", fetch(da, nq), ga);
         same(name + " gated", fetch(dg, nq), gg);
+        float *ra = dev_zero<float>(nq), *rg = dev_zero<float>(nq);
+        for (int r = 0; r < rows; ++r)
+            ext::attention_reference({d.pools, d.q + r * H * D, d.q_full + r * H * 2 * D, d.ids + r * cap, d.steps + r * ext::kQsaStepCount, ra + r * H * D, rg + r * H * D,
+                                      static_cast<int>(H), static_cast<int>(KV), static_cast<int>(D), static_cast<int>(PS)}, stream);
+        cu(cudaStreamSynchronize(stream), "attention reference");
+        bits(name + " attention", fetch(da, nq), fetch(ra, nq));
+        bits(name + " gated", fetch(dg, nq), fetch(rg, nq));
         ext::QsaAttnArgs o = d;
         o.rows = 1;
         o.ids += (rows - 1) * cap;
@@ -1702,6 +1709,7 @@ int main(int argc, char** argv) {
     test_row_best();
     test_row_moe(QuantFormat::IQ4_XS, QuantFormat::Q4_K), test_row_moe(QuantFormat::BF16, QuantFormat::F16);
     test_row_moe(QuantFormat::F32, QuantFormat::IQ3_S);
+    test_qsa_attention(16, 2, 256, 5, false), test_qsa_attention(24, 2, 256, 5, false);
     bench_row_tokens();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
