@@ -2254,8 +2254,8 @@ bool OldGpuQwen4Runtime::hold_experts() {
     const uint64_t room = platform::host_available_memory(hm) ? core::ram_tier_room(hm, core::plan_reserve(platform::ram_reserve()), true) : 0;
     if (room < bytes) {
         char why[96];
-        std::snprintf(why, sizeof why, "they take %.1f GiB, and %.1f GiB of RAM are free for them", static_cast<double>(bytes) / 1073741824.0,
-                      static_cast<double>(room) / 1073741824.0);
+        std::snprintf(why, sizeof why, "they take %.1f GiB of RAM, and %.1f GiB more would have to be free", static_cast<double>(bytes) / 1073741824.0,
+                      static_cast<double>(bytes - room) / 1073741824.0 + 0.05);
         return in_file(why);
     }
     if (!experts_ram_.allocate(bytes, true, true, false)) return in_file("their RAM was refused");
