@@ -277,6 +277,13 @@ void Model::running_state(core::RunningState& s) const {
     s.peer_device = last().device();
 }
 
+model::WeightPlaces Model::weight_places() const {
+    model::WeightPlaces w;
+    for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
+    if (const TensorInfo* t = pack_.find("token_embd.weight")) w.trunk_host += tensor_payload_bytes(*t);
+    return w;
+}
+
 std::vector<model::ModelSession::CardKv> Model::card_kv() const {
     std::vector<model::ModelSession::CardKv> v;
     for (const auto& s : stages_) v.push_back({s->device(), s->kv_bytes()});

@@ -46,6 +46,12 @@ size_t HostMlps::bytes(const Mlp& m) {
     return lay_out(m, [](const Matrix&, size_t, size_t) {});
 }
 
+uint64_t HostMlps::held() const {
+    uint64_t n = 0;
+    for (const Held& h : mlps_) n += h.bytes;
+    return n;
+}
+
 bool HostMlps::add(const Mlp& m, std::string& err) {
     Held h;
     h.m = m, h.bytes = bytes(m);

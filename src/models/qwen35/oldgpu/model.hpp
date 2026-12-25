@@ -40,6 +40,7 @@ private:
     model::ModelSession::ExpertCounts expert_counts() const override { return {}; }
     std::vector<model::ModelSession::CardExperts> card_experts() const override { return {}; }
     std::vector<model::ModelSession::CardKv> card_kv() const override;
+    model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk.

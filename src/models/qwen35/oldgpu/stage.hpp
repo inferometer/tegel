@@ -87,6 +87,8 @@ public:
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    /// Of the MLPs in host memory.
+    uint64_t hosted_bytes() const { return host_.held(); }
 
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a layer takes at once
