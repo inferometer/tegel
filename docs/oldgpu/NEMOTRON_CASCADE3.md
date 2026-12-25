@@ -48,8 +48,9 @@ One run each on an RTX 2070 SUPER, temperature 0:
 
 - **Chat** (commit 0213c9320): a short question without thinking and a calculation with thinking were answered correctly.
 - **Tool calls** (commit 34ba5b988): one call ended the turn, with `tool_choice` auto and required; a question about two cities gave two calls, and one
-  with `parallel_tool_calls: false`. With the tool's result the answer was right. Before that commit every request with tools
-  repeated its call up to the reply's limit: the tool grammar did not let the model end its turn after the line break it writes.
+  with `parallel_tool_calls: false`. With the tool's result the answer was right. Before that commit the
+  same request repeated its call ten times, up to the reply's limit: the tool grammar, which is on by default, did not let the model end
+  its turn after the line break it writes behind a call.
 
 A continued chat and a cold read of the same text can differ slightly: the last token of each request is computed like a generated
 one, in FP32, and stays in the state. With 2,100 tokens kept from the request before, the last 40 rows
