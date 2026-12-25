@@ -171,6 +171,10 @@ its own size only.
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
 | Muse Glimmer 1.5 GSQ-RCO-IQ3_S with its DFlash 2 drafter | none (dense) | IQ1_S to IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_K, Q8_0, BF16; the drafter Q4_K and BF16 |
 
+On the CPU, the AVX2 rows gave the bits of the scalar decoder on real experts of Q2_K to Q5_K, Q4_0, Q8_0, Q2_0, the IQ2,
+IQ3 and IQ4 types, NVFP4, MXFP4 and MXFP8. Q6_K, Q4_1, Q5_0, Q5_1, IQ1_S and IQ1_M were compared on random blocks only: no
+pack at hand has such experts.
+
 ## Same output on every card?
 
 For Qwen4 and Flash-Next, up to 64 prompt tokens read at once and every generated token give the same bits on all cards.
