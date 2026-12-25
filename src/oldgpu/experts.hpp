@@ -3,12 +3,14 @@
 // a long chunk runs on the card alone, so where an expert runs never shows in the output. The experts off the card are
 // held in page-locked RAM, as many as fit, and half the room left keeps copies of residents; a resident without one goes
 // back to RAM when it is replaced, into the place of the expert that replaced it. A helper card, if there is one, holds the
-// next most used and computes those and its share of a prompt's others.
+// next most used and computes those and its share of a prompt's others. The buffers that only a long chunk needs lie in the
+// last places of each card, whose experts keep their copies in RAM and leave the card for that chunk.
 #pragma once
 
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "oldgpu/expert_side.hpp"
+#include "oldgpu/host_share.hpp"
 #include "oldgpu/miss_share.hpp"
 #include "oldgpu/ram_experts.hpp"
 
@@ -33,6 +35,8 @@ public:
         bool all_layers = false;                             ///< no other stage has yet to load experts
         const char* log = "basalt";
         int max_rows = 0;
+        int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
+        uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
         int device = 0;
@@ -45,7 +49,7 @@ public:
     /// Waits for the cards' work and frees everything. An owner calls it before its stream and the memory it gave run() go.
     void close();
 
-    /// Device bytes open() takes on card `i`: the main card, then the helper.
+    /// Device bytes on card `i`, the main card, then the helper: open()'s, and what long chunks borrow, which fill() finds room for.
     static uint64_t bytes(const Setup& s, size_t i);
     /// The staging buffers; the resident experts come after everything else has its memory (fill).
     bool open(const Setup& s, std::string& err);
@@ -54,6 +58,14 @@ public:
 
     /// Reads the experts off the cards, then the coldest residents, into page-locked RAM, as many as leave the RAM reserve free.
     bool hold(std::string& err);
+
+    /// Before anything of a chunk of `rows` rows, with no work on the stage's streams. A chunk over own_rows rows has its
+    /// buffers in the last places of every card: their experts leave the card, and lent() is the owner's memory. A shorter one,
+    /// or a decoded row, gives the places back, empty, and the experts used next take them.
+    bool ready(int rows, std::string& err);
+    uint8_t* lent() const { return lent_at_; }
+    /// The places that long chunks borrow, on every card.
+    int64_t lendable() const;
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
     /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).
@@ -100,11 +112,21 @@ private:
     /// A side for each card.
     static std::vector<ExpertSide::Setup> sides_of(const Setup& s);
     using Group = ExpertSide::Group;
+    /// What long chunks borrow on card `i`.
+    static uint64_t borrowed(const Setup& s, size_t i);
+    uint8_t* set_apart(int device, uint64_t bytes, std::string& err);
+    /// The place after side i's last.
+    int64_t end_of(size_t i) const { return i + 1 < sides_.size() ? sides_[i + 1]->first : slots_; }
+    /// Whether an expert in the place keeps its copy in RAM, as the place may be lent.
+    bool lendable(int32_t slot) const { return slot >= side_of(slot).lent_from; }
     ExpertSide& side_of(int32_t slot) const { return *sides_[sides_.size() > 1 && slot >= sides_[1]->first ? 1 : 0]; }
     bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }
     uint8_t* on_card(int32_t slot) const { ExpertSide& s = side_of(slot); return s.card.place(slot - s.first); }
     /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
     std::vector<std::vector<Group>> deal(std::vector<Group> coming, int layer, int rows) const;
+    /// Takes out of a long feed's experts off the cards those the CPU computes with the card's integers while the link
+    /// brings the others: the ones with the fewest rows, as many as end with the uploads by the last layers' times.
+    std::vector<Group> beside(std::vector<Group>& coming, int layer, int chunk_rows);
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
@@ -130,6 +152,8 @@ private:
     const ExpertLayer& layout(int layer) const { return s_.model->shape().layers[static_cast<size_t>(layer)]; }
     core::ExpertSize size(int layer) const { return {layout(layer).bytes, layout(layer).tail, s_.model->ram_form(layer)}; }
     core::ExpertSize size_of(size_t key) const { return size(static_cast<int>(key / static_cast<size_t>(n_expert_))); }
+    /// Of the expert in a place, nothing's for an empty one.
+    core::ExpertSize size_in(int32_t slot) const { const size_t k = owner_[static_cast<size_t>(slot)]; return k == kNobody ? core::ExpertSize{} : size_of(k); }
     const uint8_t* in_file(int layer, int expert) const { return s_.blobs + layout(layer).file_at + static_cast<uint64_t>(expert) * layout(layer).bytes; }
     const uint8_t* blob(int layer, int expert) const { return blobs_[key(layer, expert)]; }
     RamPlaces::Expert named(size_t key) const { return {static_cast<int32_t>(key / static_cast<size_t>(n_expert_)), static_cast<int32_t>(key % static_cast<size_t>(n_expert_))}; }
@@ -154,8 +178,17 @@ private:
     core::ExpertHeat heat_;
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
     std::vector<MissShare> share_;               ///< by side
+    /// Of a long feed's experts off the cards. The CPU waits for the card's steps behind the chunk's own kernels, which
+    /// are as long as the chunk has rows: a short turn does not go by the waits of a long chunk, nor the other way.
+    HostShare& host_share(int chunk_rows) { return host_share_[chunk_rows < kAheadRows ? 0 : 1]; }
+    HostShare host_share_[2];
+    int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
+    bool lending_ = false;                       ///< since the last ready()
+    uint8_t* lent_at_ = nullptr;                 ///< the owner's
+    static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them
+    std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card with room for it beside every expert, or for too few experts to lend
     size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer
     std::vector<int8_t> sent_;                   ///< by expert of the layer read ahead: the side it is on its way to, or -1
     std::vector<int32_t> ram_ids_, file_ids_;    ///< the CPU's pairs

@@ -46,7 +46,7 @@ public:
         const float* x = nullptr;                     ///< [rows][n_in]
         float* out = nullptr;                         ///< [n_in] a pair, unweighted: pair p in row p,
         bool packed = false;                          ///< or the i-th pair of the work in row i
-        bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact only)
+        bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact and beside)
     };
     virtual ~ExpertProduct() = default;
     /// A new layer: the work launched before has run, so host tables may be written again.
@@ -55,6 +55,15 @@ public:
     virtual bool exact(cudaStream_t s, const Launch& l, std::string& err) = 0;
     /// A long chunk's, faster and with other rounding; only where ExpertModel::rounds().
     virtual bool rounded(cudaStream_t s, const Launch& l, std::string& err) = 0;
+
+    /// rounded() for experts that lie in host memory, as the file has them or in RAM's form: the CPU computes their products with the
+    /// card's integers while the card and its link do other work, and the card only rounds. The same bits as rounded().
+    /// The pairs of a layer it takes at most; 0: none, as for a type the CPU has no such product for.
+    virtual int beside_pairs(int /*layer*/) const { return 0; }
+    /// Starts on the rows as they are behind the work `s` holds now. l.work's experts in host memory, l.out on the card.
+    virtual bool beside_begin(cudaStream_t /*s*/, const Launch& /*l*/, std::string& /*err*/) { return false; }
+    /// Computes them; `s` then waits for their way into l.out. Adds the CPU's time and the waits for the card's steps.
+    virtual bool beside_end(cudaStream_t /*s*/, double& /*cpu_us*/, double& /*steps_us*/, std::string& /*err*/) { return false; }
 };
 
 class ExpertModel {
@@ -72,8 +81,9 @@ public:
     /// Whether ExpertProduct::exact is faster with the experts in that form.
     virtual bool ram_form_on_card() const { return false; }
     /// The current card's products, every kernel they need loaded. `most`: the pairs of a launch. `total`: the pairs
-    /// between two begin() calls, over at most n_expert experts.
-    virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, std::string& err) const = 0;
+    /// between two begin() calls, over at most n_expert experts. `at`: bytes() of device memory for its buffers, which others
+    /// may write whenever none of its work is queued; null: memory of its own.
+    virtual std::unique_ptr<ExpertProduct> make(int most, int total, bool rounded, uint8_t* at, std::string& err) const = 0;
 
     struct Host {
         int layer = 0;
