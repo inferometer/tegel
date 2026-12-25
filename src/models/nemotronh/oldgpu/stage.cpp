@@ -291,12 +291,13 @@ bool Stage::shared_expert(const Layer& l, const float* x, float* out, int rows, 
     return dense_.run(stream_, l.out, proj_, out, rows, cores, err);
 }
 
-bool Stage::moe(const Layer& l, int rows, bool prompt, bool cores, std::string& err) {
+bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
+    const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
     f32_rows(l.router, g_.n_expert, g_.n_embd, h_, rows, rlog_, stream_);
     basalt::oldgpu::route(rlog_, l.router_bias, rows, g_.n_expert, g_.n_used, g_.expert_scale, ids_, weights_, stream_);
     if (!good(cudaMemcpyAsync(ids_h_, ids_, R * k * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) ||
-        (rows <= kFewRows && !good(cudaMemcpyAsync(h_h_, h_, R * E * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err)) ||
+        (!cores && !good(cudaMemcpyAsync(h_h_, h_, R * E * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err)) ||
         !good(cudaEventRecord(routed_ev_, stream_), "the routes", err))
         return false;
     for (int r = 0; r < rows; r += kPiece)
@@ -312,10 +313,11 @@ bool Stage::moe(const Layer& l, int rows, bool prompt, bool cores, std::string& 
     return true;
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    const bool cores = prompt && rows > kFewRows;
+    const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
+    if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
     if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     const int64_t values = static_cast<int64_t>(rows) * g_.n_embd;
@@ -324,7 +326,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     for (const Layer& l : layers_) {
         rms_norm(x_, l.norm, rows, g_.n_embd, g_.rms_eps, h_, stream_);
         if (l.kind == 'E') {
-            if (!moe(l, rows, prompt, cores, err)) return false;
+            if (!moe(l, rows, how, err)) return false;
             add(x_, upd_, routed_, values, stream_);
             if (!ahead(l.state + 1)) return false;
             continue;

@@ -502,17 +502,6 @@ int main() {
             }
         }
 #if defined(BASALT_TEGEL_OLDGPU)
-        // a prompt's length decides its arithmetic, the stage goes by a chunk's rows: a long prompt gets no chunk of few rows
-        for (const int chunk : {4096, 1024}) {
-            bool held = true;
-            for (int64_t n = 1; n <= 2 * chunk + 130; ++n)
-                for (int64_t left = n; left > 0 && held;) {
-                    const int rows = models::nemotronh::oldgpu::next_chunk(left, chunk);
-                    held = rows >= 1 && rows <= std::min<int64_t>(left, chunk) && (rows > models::nemotronh::oldgpu::Stage::kFewRows) == (n > models::nemotronh::oldgpu::Stage::kFewRows);
-                    left -= rows;
-                }
-            check(held, "every chunk of a prompt over 64 tokens has more than 64 rows");
-        }
         // pre-device flag refusals (no CUDA contact in host tests)
         {
             model::LoadRequest req;

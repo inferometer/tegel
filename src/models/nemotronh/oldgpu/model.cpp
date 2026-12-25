@@ -101,12 +101,13 @@ bool Model::reset() {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, prompt, err_)) return false;
+    const Stage::Rows how = prompt ? how_ : Stage::Rows::decoded;
+    if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, how, err_)) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !first_->give_rows(across, n, err_)) return false;
-        if (prompt) second_->queue(n, pos_);
-        else if (!second_->settle(err_) || !second_->stage.take_rows(across, n, err_) || !second_->stage.forward(n, pos_, false, err_)) return false;
+        if (prompt) second_->queue(n, pos_, how);
+        else if (!second_->settle(err_) || !second_->stage.take_rows(across, n, err_) || !second_->stage.forward(n, pos_, how, err_)) return false;
     }
     pos_ += n;
     last_rows_ = n;
