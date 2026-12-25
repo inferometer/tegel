@@ -91,7 +91,8 @@ values small. These types need the sum of every 32 inputs, and the integer kerne
 Qwen4's prompts use the same kernels without that rule: its Q4_K experts have no caps, and its sums stay far below the limit.
 Recorded in the kernels over 7,255 tokens of C++, Python, Japanese, English prose, a tool's JSON, a diff in a chat and odd
 repeats (UD-IQ4_XS, RTX 3070): at most 174 in the down experts (layer 39) and 51 in the Q5_K matrices. A larger sum would be held
-at 65504, an approximate product without a warning.
+at 65504, an approximate product without a warning. In the dense Qwen3.8-27B (UD-Q3_K_XL, 8,000 tokens of code, Japanese, prose and
+tool output, RTX 2070) the largest sum was 434, before a down matrix of layer 58; prompts with chat marks were not measured.
 
 Experts off the cards lie in page-locked RAM, each in a place of its own size. RAM that is left keeps copies of experts on the
 cards: at most half of it, and none that leaves less than 11 GiB available. What RAM cannot hold is read from the file.
