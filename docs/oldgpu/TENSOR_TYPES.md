@@ -130,8 +130,8 @@ decoder.
 - "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
   type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
   compare it with the CPU.
-- An NVFP4 or MXFP8 pack for newer cards holds its dense matrices as int8 and FP8 rows, which become Q8_0 and BF16: see the
-  forms above.
+- The public NVFP4 pack for newer cards holds its dense matrices as int8 and FP8 rows, which become Q8_0 and BF16: see the forms
+  above.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
   n-gram table of Qwen4's UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
