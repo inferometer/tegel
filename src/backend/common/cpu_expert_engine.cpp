@@ -13,6 +13,7 @@
 
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -243,11 +245,22 @@ void parallel_for(int n_threads, int64_t total, int64_t chunk, Fn fn) {
 
 // ---- format dispatch --------------------------------------------------------------------------------------------
 
+/// Once a type and width: a model with such a matrix runs, but far slower than its size suggests.
+void say_scalar(QuantFormat fmt, int cols) {
+    static std::mutex mu;
+    static std::set<std::pair<int, int>> said;
+    const std::lock_guard<std::mutex> lk(mu);
+    if (!said.emplace(static_cast<int>(fmt), cols).second) return;
+    log::warn("basalt", "the CPU has no vector code for matrices in %s, %d values wide%s: it decodes them one weight at a time, which is very slow",
+              quant_format_name(fmt), cols, cpu_expert_avx2_available() ? "" : " (it lacks AVX2, FMA or F16C)");
+}
+
 void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, int nt,
                  float* const* out, int rows) {
     if (nt <= 0 || rows <= 0) return;
     if (cols > 0 && cpu_expert_avx2_available() && cpu_expert_rows_avx2(fmt, w, row_bytes, cols, act, nt, out, rows))
         return;
+    say_scalar(fmt, cols);
     for (int t = 0; t < nt; ++t) {
         for (int r = 0; r < rows; ++r) {
             const uint8_t* row = w + static_cast<size_t>(r) * static_cast<size_t>(row_bytes);
@@ -259,6 +272,7 @@ void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols,
 void expert_rows_by_column(const uint8_t* m, int n_rows, int cols, const float* const* act, int nt, float* const* out,
                            int r0, int rows) {
     if (cpu_expert_avx2_available() && cpu_expert_rows_by_column_avx2(m, n_rows, cols, act, nt, out, r0, rows)) return;
+    say_scalar(QuantFormat::MXFP4, cols);
     for (int t = 0; t < nt; ++t)
         for (int r = 0; r < rows; ++r) out[t][r] = cpu_detail::dot_by_column(m, {n_rows, cols}, r0 + r, act[t]);
 }
@@ -692,6 +706,13 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
         }
     }
     return {};
+}
+
+bool cpu_rows_fast(QuantFormat fmt, int cols) {
+    // no rows: the kernels only say whether they take the matrix
+    if (cols > 0 && cpu_expert_avx2_available() && cpu_expert_rows_avx2(fmt, nullptr, cpu_detail::format_row_bytes(fmt, cols), cols, nullptr, 0, nullptr, 0)) return true;
+    say_scalar(fmt, cols);
+    return false;
 }
 
 Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatrix& down, const float* x, float* y, int rows, int n_threads) {

@@ -4,9 +4,11 @@
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <set>
 
 namespace basalt::oldgpu {
@@ -163,13 +165,16 @@ bool RowExperts::rounds() const {
         return false;
     if (!mmq::built() || 10 * major + minor < mmq::kLeastCc) return false;
     const int64_t up_rows = static_cast<int64_t>(shape_.n_ff) * (shape_.gated ? 2 : 1);
-    return std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) {
+    const bool taken = std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) {
         // the last up row reads on into the down rows, which only their own type can take; a gated one's up rows follow its gate's
         return mmq::fits(l.up_type, up_rows) && mmq::fits(l.down_type, shape_.n_in) &&
                (mmq::read_past_bytes(l.up_type, shape_.n_in) == 0 || l.up_type == l.down_type) &&
                mmq::read_past_bytes(l.down_type, shape_.n_ff) <= l.tail &&
                (!shape_.gated || l.up_at == mmq::matrix_bytes(l.up_type, shape_.n_ff, shape_.n_in));
     });
+    static std::atomic<bool> said{false};
+    if (!taken && !said.exchange(true)) log::warn(who_, "no int8 product takes all of the experts on this card: a long prompt computes them in FP32, which is slow");
+    return taken;
 }
 
 uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
@@ -180,6 +185,8 @@ uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
 
 std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounded, std::string& err) const {
     for (const ExpertLayer& l : shape_.layers) {
+        backend::common::cpu_rows_fast(backend::quant_format_from_type(static_cast<uint16_t>(l.up_type)), shape_.n_in);
+        backend::common::cpu_rows_fast(backend::quant_format_from_type(static_cast<uint16_t>(l.down_type)), shape_.n_ff);
         if (!Products::mxfp4(shape_, l, act_) && (!row_format(l.up_type) || !row_format(l.down_type)))
             return err = std::string(who_) + ": experts of types " + std::to_string(l.up_type) + " and " + std::to_string(l.down_type) + " have no product on this card", nullptr;
         if (l.up_at % 16 != 0 || l.down_at % 16 != 0) return err = std::string(who_) + ": an expert's matrices are not on 16-byte boundaries", nullptr;
