@@ -93,7 +93,7 @@ Files added/changed by T1:
 - `tools/backend/arch_probe.cu`: tiny EXCLUDE_FROM_ALL CUDA target compiled for the active
   profile arches (proves all profile arches compile and produces a fatbin for coverage checks).
 - `tools/backend/check_arch_coverage.py`: cuobjdump based ELF/PTX arch coverage checker.
-- `docs/oldgpu/*`: these docs.
+- `docs/oldgpu/*`: these docs. What Tegel writes to an SSD, and what that costs the drive: [SSD_WEAR.md](SSD_WEAR.md).
 
 ### Backend library layout and registration hook
 

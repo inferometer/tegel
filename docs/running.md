@@ -249,8 +249,9 @@ more; what stops hurting is the switch.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
-Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
-RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
+Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
+after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
+turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
