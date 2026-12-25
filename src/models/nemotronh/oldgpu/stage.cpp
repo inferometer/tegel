@@ -39,6 +39,7 @@ std::string Stage::refusal(const Geometry& g) {
 }
 
 Stage::~Stage() {
+    experts_.close();
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
