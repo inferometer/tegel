@@ -403,6 +403,43 @@ private:
     std::vector<std::vector<int32_t>> ahead_;       // those experts, by part and place
     size_t ahead_sent_ = 0;                         // the parts of them that are on their way
     bool run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses, int& n_items);
+    /// The (expert, row) pairs the card runs of a layer, in launches, and the rows' sums over them.
+    struct CardItems {
+        struct Call {
+            size_t batch = 0;   // the upload its last experts come from, 0: none so far
+            int from = 0, count = 0;
+            backend::mx::Runs runs;
+            int span = 0, n_spans = 0, bounds = 0, max_rows = 0;   // its share of the experts
+        };
+        struct Sum {   // calls whose outputs d_card_slots_ holds together
+            size_t last_call = 0;
+            int from = 0, count = 0;
+            int span = 0, n_spans = 0;
+            int rows = 0, n_rows = 0;   // the rows it adds to
+        };
+        struct Span {
+            int32_t expert;
+            const uint8_t* blob;
+            const int32_t* slots;   // of the routing: row * top_k + rank
+            int count;
+        };
+        struct Upload {
+            std::vector<int32_t> experts, places;   // the places in its part of the upload buffer, (upload - 1) % layer_parts_
+        };
+        std::vector<Call> calls;
+        std::vector<Sum> sums;
+        std::vector<Span> spans;
+        std::vector<Upload> uploads;   // from the second on; those below first_upload are on their way
+        size_t first_upload = 1;
+        int n_items = 0, n_bounds = 0, n_sums = 0;
+        bool prompt = false;   // in the prompt arithmetic's products
+        std::vector<int32_t> item_of;   // by slot
+    };
+    bool plan_calls(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, bool stream_misses, CardItems& c);
+    void fill_items(int64_t li, int top_k, CardItems& c);
+    void fill_sums(const float* weights, int rows, int top_k, CardItems& c);
+    bool send_items(int rows, const CardItems& c);
+    bool launch_calls(LayerRuntime& L, int rows, const CardItems& c);
 
     // A long chunk's experts as prompt products: each item's row, and for every call its experts' matrices and bounds.
     bool prompt_products_ = false;
@@ -3441,45 +3478,32 @@ bool OldGpuQwen4Runtime::read_on() {
 bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses,
                                           int& n_items) {
     const int64_t li = &L - layers_.data();
-    const int32_t n_slots = rows * top_k;
-    const bool add = long_;
     std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(gm_.n_expert));
-    for (int32_t i = 0; i < n_slots; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
+    for (int32_t i = 0; i < rows * top_k; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
+    CardItems c;
+    if (!plan_calls(li, by_expert, rows, stream_misses, c)) return false;
+    n_items = c.n_items;
+    if (n_items == 0) return true;
+    c.prompt = prompt_products_ && long_ &&
+               backend_ext::cuda::prompt_experts_cover({L.cpu.gate_up_fmt, L.cpu.down_fmt, L.cpu.n_embd, L.cpu.n_ff});
+    c.item_of.resize(static_cast<size_t>(rows * top_k));
+    fill_items(li, top_k, c);
+    if (long_) fill_sums(weights, rows, top_k, c);
+    return send_items(rows, c) && launch_calls(L, rows, c);
+}
 
-    struct Call {
-        size_t batch = 0;   // the upload its last experts come from, 0: none so far
-        int from = 0, count = 0;
-        backend::mx::Runs runs;
-        int span = 0, n_spans = 0, bounds = 0, max_rows = 0;   // its share of the experts
-    };
-    struct Sum {   // calls whose outputs d_card_slots_ holds together
-        size_t last_call = 0;
-        int from = 0, count = 0;
-        int span = 0, n_spans = 0;
-        int rows = 0, n_rows = 0;   // the rows it adds to
-    };
-    struct Span {
-        int32_t expert;
-        const uint8_t* blob;
-        const int32_t* slots;
-        int count;
-    };
-    struct Upload {
-        std::vector<int32_t> experts, places;   // the places in its part of the upload buffer, (upload - 1) % layer_parts_
-    };
+/// The card's experts in the order they run, cut into uploads, launches and sums.
+bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, bool stream_misses, CardItems& c) {
     const bool ahead = std::exchange(ahead_layer_, -1) == li && stream_misses;
     if (stream_misses && !ahead && !open_places(li)) return false;
     const size_t parts = static_cast<size_t>(layer_parts_);
-    const size_t first_upload = 1 + (ahead ? ahead_sent_ : 0);
-    std::vector<Upload> uploads(first_upload);
+    c.first_upload = 1 + (ahead ? ahead_sent_ : 0);
+    c.uploads.resize(c.first_upload);
     std::vector<int32_t> sent(ahead ? by_expert.size() : 0, -1);
-    for (size_t p = 0; p + 1 < first_upload; ++p)
+    for (size_t p = 0; p + 1 < c.first_upload; ++p)
         for (size_t k = 0; k < ahead_[p].size(); ++k) sent[static_cast<size_t>(ahead_[p][k])] = static_cast<int32_t>(p * kStreamBlobs + k);
     ahead_.clear();
-    std::vector<Call> calls;
-    std::vector<Span> spans;
     size_t batch = 0;
-    n_items = 0;
     std::vector<int32_t> order;
     for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e)
         if (!by_expert[static_cast<size_t>(e)].empty()) order.push_back(e);
@@ -3501,126 +3525,138 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
                 batch = static_cast<size_t>(1 + sent[static_cast<size_t>(e)] / kStreamBlobs);
                 place = sent[static_cast<size_t>(e)] % kStreamBlobs;
             } else {
-                if (uploads.size() == first_upload || uploads.back().experts.size() == kStreamBlobs) uploads.emplace_back();
-                batch = uploads.size() - 1;
-                place = static_cast<int32_t>(uploads.back().experts.size());
+                if (c.uploads.size() == c.first_upload || c.uploads.back().experts.size() == kStreamBlobs) c.uploads.emplace_back();
+                batch = c.uploads.size() - 1;
+                place = static_cast<int32_t>(c.uploads.back().experts.size());
             }
-            uploads[batch].experts.push_back(e);
-            uploads[batch].places.push_back(place);
+            c.uploads[batch].experts.push_back(e);
+            c.uploads[batch].places.push_back(place);
             blob = stream_place((batch - 1) % parts, static_cast<size_t>(place));
         } else {
             continue;
         }
         for (size_t i = 0; i < at.size();) {
-            if (calls.empty() || calls.back().batch != batch || calls.back().count == kItemsPerCall) {
-                calls.emplace_back();
-                calls.back().batch = batch;
-                calls.back().from = n_items;
-                calls.back().span = static_cast<int>(spans.size());
+            if (c.calls.empty() || c.calls.back().batch != batch || c.calls.back().count == kItemsPerCall) {
+                c.calls.emplace_back();
+                c.calls.back().batch = batch;
+                c.calls.back().from = c.n_items;
+                c.calls.back().span = static_cast<int>(c.spans.size());
             }
-            Call& c = calls.back();
-            const int take = std::min(static_cast<int>(at.size() - i), kItemsPerCall - c.count);
-            spans.push_back({e, blob, at.data() + i, take});
-            ++c.n_spans;
-            c.count += take;
-            c.max_rows = std::max(c.max_rows, take);
-            n_items += take;
+            CardItems::Call& call = c.calls.back();
+            const int take = std::min(static_cast<int>(at.size() - i), kItemsPerCall - call.count);
+            c.spans.push_back({e, blob, at.data() + i, take});
+            ++call.n_spans;
+            call.count += take;
+            call.max_rows = std::max(call.max_rows, take);
+            c.n_items += take;
             i += static_cast<size_t>(take);
         }
     }
-    if (n_items == 0) return true;
-
-    const bool prompt = prompt_products_ && add &&
-                        backend_ext::cuda::prompt_experts_cover({L.cpu.gate_up_fmt, L.cpu.down_fmt, L.cpu.n_embd, L.cpu.n_ff});
-    std::vector<Sum> sums;
-    for (size_t ci = 0; add && ci < calls.size(); ++ci) {
-        const Call& c = calls[ci];
-        if (sums.empty() || sums.back().count + c.count > kItemsPerSum) {
-            sums.emplace_back();
-            sums.back().from = c.from;
-            sums.back().span = c.span;
+    for (size_t ci = 0; long_ && ci < c.calls.size(); ++ci) {
+        const CardItems::Call& call = c.calls[ci];
+        if (c.sums.empty() || c.sums.back().count + call.count > kItemsPerSum) {
+            c.sums.emplace_back();
+            c.sums.back().from = call.from;
+            c.sums.back().span = call.span;
         }
-        sums.back().last_call = ci;
-        sums.back().count += c.count;
-        sums.back().n_spans += c.n_spans;
+        c.sums.back().last_call = ci;
+        c.sums.back().count += call.count;
+        c.sums.back().n_spans += call.n_spans;
     }
-    int n_bounds = 0, n_sums = 0;
-    std::vector<int32_t> item_of(static_cast<size_t>(n_slots)), row_end(static_cast<size_t>(rows));
-    for (Call& c : calls) {
-        const Span *first = spans.data() + c.span, *last = first + c.n_spans;
-        int item = c.from;
-        if (prompt) {
-            c.bounds = n_bounds;
-            h_bounds_[n_bounds++] = 0;
-            for (const Span* s = first; s < last; ++s) {
-                const size_t k = static_cast<size_t>(s - spans.data());
+    return true;
+}
+
+/// The launches' tables: each item's row and matrices.
+void OldGpuQwen4Runtime::fill_items(int64_t li, int top_k, CardItems& c) {
+    for (CardItems::Call& call : c.calls) {
+        const CardItems::Span *first = c.spans.data() + call.span, *last = first + call.n_spans;
+        int item = call.from;
+        if (c.prompt) {
+            call.bounds = c.n_bounds;
+            h_bounds_[c.n_bounds++] = 0;
+            for (const CardItems::Span* s = first; s < last; ++s) {
+                const size_t k = static_cast<size_t>(s - c.spans.data());
                 h_matrices_[k] = s->blob;
                 h_matrices_[max_spans_ + k] = s->blob + expert_layers_[static_cast<size_t>(li)].gu_bytes;
                 for (int i = 0; i < s->count; ++i) {
                     h_item_rows_[item] = s->slots[i] / top_k;
-                    item_of[static_cast<size_t>(s->slots[i])] = item++;
+                    c.item_of[static_cast<size_t>(s->slots[i])] = item++;
                 }
-                h_bounds_[n_bounds++] = item - c.from;
+                h_bounds_[c.n_bounds++] = item - call.from;
             }
         } else {
             for (int len = 4; len > 0; len /= 2)   // the experts' runs of 4 and 2 rows, then the rest
-                for (const Span* s = first; s < last; ++s) {
+                for (const CardItems::Span* s = first; s < last; ++s) {
                     const int done = len == 4 ? 0 : s->count & ~(2 * len - 1);
                     const int end = s->count & ~(len - 1);
                     for (int i = done; i < end; ++i) {
-                        h_items_[item] = {s->blob, s->slots[i] / top_k, item - c.from};
-                        item_of[static_cast<size_t>(s->slots[i])] = item++;
+                        h_items_[item] = {s->blob, s->slots[i] / top_k, item - call.from};
+                        c.item_of[static_cast<size_t>(s->slots[i])] = item++;
                     }
-                    (len == 4 ? c.runs.n4 : len == 2 ? c.runs.n2 : c.runs.n1) += (end - done) / len;
+                    (len == 4 ? call.runs.n4 : len == 2 ? call.runs.n2 : call.runs.n1) += (end - done) / len;
                 }
         }
     }
-    // each sum's items by row, a row's experts ascending
-    for (size_t k = 0; k < sums.size(); ++k) {
-        Sum& m = sums[k];
-        std::vector<Span> all(spans.begin() + m.span, spans.begin() + m.span + m.n_spans);
-        std::stable_sort(all.begin(), all.end(), [](const Span& a, const Span& b) { return a.expert < b.expert; });
+}
+
+/// The tables of the sums: each one's items by row, a row's experts ascending.
+void OldGpuQwen4Runtime::fill_sums(const float* weights, int rows, int top_k, CardItems& c) {
+    std::vector<int32_t> row_end(static_cast<size_t>(rows));
+    for (size_t k = 0; k < c.sums.size(); ++k) {
+        CardItems::Sum& m = c.sums[k];
+        std::vector<CardItems::Span> all(c.spans.begin() + m.span, c.spans.begin() + m.span + m.n_spans);
+        std::stable_sort(all.begin(), all.end(), [](const CardItems::Span& a, const CardItems::Span& b) { return a.expert < b.expert; });
         std::fill(row_end.begin(), row_end.end(), 0);
-        for (const Span& s : all)
+        for (const CardItems::Span& s : all)
             for (int i = 0; i < s.count; ++i) ++row_end[static_cast<size_t>(s.slots[i] / top_k)];
-        m.rows = n_sums;
+        m.rows = c.n_sums;
         int at = m.from;
         for (int r = 0; r < rows; ++r) {
             const int n = row_end[static_cast<size_t>(r)];
             if (n == 0) continue;
-            h_sum_rows_[n_sums] = r;
-            h_sum_bounds_[n_sums++ + static_cast<int>(k)] = at;   // a sum has one bound more than rows
+            h_sum_rows_[c.n_sums] = r;
+            h_sum_bounds_[c.n_sums++ + static_cast<int>(k)] = at;   // a sum has one bound more than rows
             row_end[static_cast<size_t>(r)] = at;
             at += n;
         }
-        h_sum_bounds_[n_sums + static_cast<int>(k)] = at;
-        m.n_rows = n_sums - m.rows;
-        for (const Span& s : all)
+        h_sum_bounds_[c.n_sums + static_cast<int>(k)] = at;
+        m.n_rows = c.n_sums - m.rows;
+        for (const CardItems::Span& s : all)
             for (int i = 0; i < s.count; ++i) {
                 const size_t slot = static_cast<size_t>(s.slots[i]);
                 const int to = row_end[slot / static_cast<size_t>(top_k)]++;
-                h_route_src_[to] = item_of[slot] - m.from;
+                h_route_src_[to] = c.item_of[slot] - m.from;
                 h_route_w_[to] = weights[slot];
             }
     }
-    if (!add) {
-        for (const Span& s : spans)
-            for (int i = 0; i < s.count; ++i) h_route_src_[s.slots[i]] = item_of[static_cast<size_t>(s.slots[i])];
-    } else if (!send_table(d_route_src_, h_route_src_, static_cast<size_t>(n_items) * sizeof(int32_t), rows, "expert outputs by row") ||
-               !send_table(d_route_w_, h_route_w_, static_cast<size_t>(n_items) * sizeof(float), rows, "routing weights by row") ||
-               !send_table(d_sum_rows_, h_sum_rows_, static_cast<size_t>(n_sums) * sizeof(int32_t), rows, "rows with expert outputs") ||
-               !send_table(d_sum_bounds_, h_sum_bounds_, (static_cast<size_t>(n_sums) + sums.size()) * sizeof(int32_t), rows, "outputs of each row")) {
+}
+
+bool OldGpuQwen4Runtime::send_items(int rows, const CardItems& c) {
+    if (!long_) {
+        for (const CardItems::Span& s : c.spans)
+            for (int i = 0; i < s.count; ++i) h_route_src_[s.slots[i]] = c.item_of[static_cast<size_t>(s.slots[i])];
+    } else if (!send_table(d_route_src_, h_route_src_, static_cast<size_t>(c.n_items) * sizeof(int32_t), rows, "expert outputs by row") ||
+               !send_table(d_route_w_, h_route_w_, static_cast<size_t>(c.n_items) * sizeof(float), rows, "routing weights by row") ||
+               !send_table(d_sum_rows_, h_sum_rows_, static_cast<size_t>(c.n_sums) * sizeof(int32_t), rows, "rows with expert outputs") ||
+               !send_table(d_sum_bounds_, h_sum_bounds_, (static_cast<size_t>(c.n_sums) + c.sums.size()) * sizeof(int32_t), rows, "outputs of each row")) {
         return false;
     }
-    if (prompt) {
-        const size_t bytes = spans.size() * sizeof(void*);
-        if (!send_table(d_item_rows_, h_item_rows_, static_cast<size_t>(n_items) * sizeof(int32_t), rows, "expert item rows") ||
-            !send_table(d_bounds_, h_bounds_, static_cast<size_t>(n_bounds) * sizeof(int32_t), rows, "expert bounds") ||
+    if (c.prompt) {
+        const size_t bytes = c.spans.size() * sizeof(void*);
+        if (!send_table(d_item_rows_, h_item_rows_, static_cast<size_t>(c.n_items) * sizeof(int32_t), rows, "expert item rows") ||
+            !send_table(d_bounds_, h_bounds_, static_cast<size_t>(c.n_bounds) * sizeof(int32_t), rows, "expert bounds") ||
             !send_table(d_matrices_, h_matrices_, bytes, rows, "expert gate/up") ||
             !send_table(d_matrices_ + max_spans_, h_matrices_ + max_spans_, bytes, rows, "expert down"))
             return false;
     }
+    return true;
+}
 
+/// Uploads what is not on the card and runs the launches; each sum follows its last one.
+bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems& c) {
+    const int64_t li = &L - layers_.data();
+    const bool add = long_;
+    const size_t parts = static_cast<size_t>(layer_parts_);
     backend_ext::RoutedExpertsPlan rp;
     rp.gate_up_fmt = L.cpu.gate_up_fmt;
     rp.down_fmt = L.cpu.down_fmt;
@@ -3634,49 +3670,49 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     size_t sum = 0;
-    for (size_t ci = 0; ci < calls.size(); ++ci) {
-        const Call& c = calls[ci];
-        const Upload& t = uploads[c.batch];
-        const size_t part = c.batch > 0 ? (c.batch - 1) % parts : 0;
-        if (c.batch > 0 && (ci == 0 || calls[ci - 1].batch != c.batch)) {
-            if (c.batch >= first_upload && !upload_part(li, t.experts, part)) return false;
+    for (size_t ci = 0; ci < c.calls.size(); ++ci) {
+        const CardItems::Call& call = c.calls[ci];
+        const CardItems::Upload& t = c.uploads[call.batch];
+        const size_t part = call.batch > 0 ? (call.batch - 1) % parts : 0;
+        if (call.batch > 0 && (ci == 0 || c.calls[ci - 1].batch != call.batch)) {
+            if (call.batch >= c.first_upload && !upload_part(li, t.experts, part)) return false;
             if (!queued(cudaStreamWaitEvent(stream_, up_done_[part], 0), "expert upload wait")) return false;
         }
-        float* const out = d_card_slots_ + static_cast<int64_t>(c.from - (add ? sums[sum].from : 0)) * gm_.n_embd;
-        if (prompt) {
+        float* const out = d_card_slots_ + static_cast<int64_t>(call.from - (add ? c.sums[sum].from : 0)) * gm_.n_embd;
+        if (c.prompt) {
             backend_ext::PromptExpertsArgs pa;
             pa.x = d_mixed_;
-            pa.rows = d_item_rows_ + c.from;
-            pa.bounds = d_bounds_ + c.bounds;
-            pa.gate_up = d_matrices_ + c.span;
-            pa.down = d_matrices_ + max_spans_ + c.span;
+            pa.rows = d_item_rows_ + call.from;
+            pa.bounds = d_bounds_ + call.bounds;
+            pa.gate_up = d_matrices_ + call.span;
+            pa.down = d_matrices_ + max_spans_ + call.span;
             pa.out = out;
-            pa.n_experts = c.n_spans;
-            pa.n_items = c.count;
-            pa.max_rows = c.max_rows;
+            pa.n_experts = call.n_spans;
+            pa.n_items = call.count;
+            pa.max_rows = call.max_rows;
             pa.scratch = scratch;
             pa.stream = stream;
             if (!check_result(ext_.prompt_experts(device_, rp, pa), "prompt_experts")) return false;
         } else {
-            if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(expert_layers_[static_cast<size_t>(li)]), {}, h_items_ + c.from, d_items_ + c.from, c.runs,
+            if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(expert_layers_[static_cast<size_t>(li)]), {}, h_items_ + call.from, d_items_ + call.from, call.runs,
                                              d_mixed_, reinterpret_cast<float*>(d_scratch_), out, err_))
                 return false;
         }
-        if (add && ci == sums[sum].last_call) {
+        if (add && ci == c.sums[sum].last_call) {
             backend_ext::RoutedAddArgs aa;
             aa.v = d_card_slots_;
-            aa.rows = d_sum_rows_ + sums[sum].rows;
-            aa.bounds = d_sum_bounds_ + sums[sum].rows + static_cast<int64_t>(sum);
+            aa.rows = d_sum_rows_ + c.sums[sum].rows;
+            aa.bounds = d_sum_bounds_ + c.sums[sum].rows + static_cast<int64_t>(sum);
             aa.items = d_route_src_;
             aa.weights = d_route_w_;
             aa.acc = d_block_out_;
-            aa.n_rows = sums[sum].n_rows;
+            aa.n_rows = c.sums[sum].n_rows;
             aa.n_embd = static_cast<int>(gm_.n_embd);
             aa.stream = stream;
             if (!check_result(ext_.routed_add(device_, aa), "routed_add")) return false;
             ++sum;
         }
-        if (c.batch == 0 || (ci + 1 < calls.size() && calls[ci + 1].batch == c.batch)) continue;
+        if (call.batch == 0 || (ci + 1 < c.calls.size() && c.calls[ci + 1].batch == call.batch)) continue;
         // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
             const int32_t slot = heat_.take(li, t.experts[k], {li, one_sum(rows) ? gm_.n_expert : t.experts.back()});
