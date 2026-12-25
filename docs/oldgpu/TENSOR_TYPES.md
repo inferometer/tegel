@@ -137,7 +137,7 @@ decoder.
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens | one value at a time: slow | fast | BF16, dense only |
 | IQ1_S, IQ1_M | fast | fast | refused | yes |
 | NVFP4 | fast | fast | refused | yes, short texts |
-| MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | not run |
+| MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | yes, 1,000 tokens |
 
 - "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
   type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
