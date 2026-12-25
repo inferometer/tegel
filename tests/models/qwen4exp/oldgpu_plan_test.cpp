@@ -737,7 +737,6 @@ void test_small_machines() {
         HistoryRam r;
         r.kv = static_cast<double>(of), r.room = room, r.experts = static_cast<double>(pack.experts_bytes);
         r.alone = room, r.beside = std::max(0.0, room - r.kv);
-        r.file = static_cast<double>(file_bytes_per_token(pack.geo.n_layers, pack.geo.n_expert, pack.geo.n_expert_used, pack.expert_blob_bytes, 1.0));
         return r;
     };
     HistoryPlace p;
@@ -752,12 +751,19 @@ void test_small_machines() {
     check(history_in_ram(pack, {card(4 * kGiB)}, o, host(2.0 * kGiB, kv), &p) == 0 && p.warn, "not when RAM has no room for it");
     check(history_in_ram(pack, {card(4 * kGiB)}, o, host(static_cast<double>(UINT64_MAX), kv)) == kv, "RAM that cannot be read counts as enough");
 
-    // one that fits goes where a token takes less time: the CPU computes what no card holds, and what RAM lacks is read first
+    // one that fits goes to RAM where a token takes less time and RAM still has room for every expert off the card
     DeviceSurvey good = card(8 * kGiB);
     good.link_bytes = 15.75e9;
     check(history_in_ram(pack, {good}, o, host(40.0 * kGiB, kv), &p) == kv && !p.needs_ram && contains(p.note, "to RAM: in RAM it saves") && !contains(p.note, "SSD"), "with RAM for all: there");
     check(history_in_ram(pack, {good}, o, host(static_cast<double>(pack.experts_bytes), kv), &p) == kv, "the experts on the card need no room in RAM");
-    check(history_in_ram(pack, {good}, o, host(8.0 * kGiB, kv), &p) == 0 && !p.warn && contains(p.note, "for experts from the SSD"), "with little RAM: on the card");
+    check(history_in_ram(pack, {good}, o, host(8.0 * kGiB, kv), &p) == 0 && !p.warn && contains(p.note, "more of the experts to the SSD"), "with little RAM: on the card");
+    uint64_t least = 0;   // the threshold: the experts off the card and the K/V, no more
+    for (uint64_t mib = 8 * 1024; mib <= 24 * 1024 && least == 0; mib += 64)
+        if (history_in_ram(pack, {good}, o, host(static_cast<double>(mib * kMiB), kv)) == kv) least = mib * kMiB;
+    PlanOptions there_o = o;
+    there_o.history_ram_bytes = kv;
+    const uint64_t off = plan_oldgpu(pack, {good}, there_o).expert_bytes_host;
+    check(least >= off + kv - 64 * kMiB && least <= off + kv + 128 * kMiB, "from the RAM on that holds both");
     DeviceSurvey slow = good;
     slow.link_bytes = 4e9;
     check(history_in_ram(pack, {slow}, o, host(40.0 * kGiB, kv), &p) == 0 && contains(p.note, "to VRAM"), "behind a slow link: on the card");

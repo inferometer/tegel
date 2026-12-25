@@ -25,9 +25,6 @@ struct HistoryCard {
 /// need falls off steeply with the share that is held.
 inline double lacking(const HistoryCard& c, double held) { return 0.75 * c.used * std::exp(-7.0 * std::clamp(held / c.experts, 0.0, 1.0)); }
 
-/// The share of a token's expert bytes that come from the file, when it holds `share` of the experts: the least used are there.
-inline double file_share(double share) { return std::pow(std::clamp(share, 0.0, 1.0), 1.6); }
-
 /// The model's part of the choice, in bytes.
 struct HistoryRam {
     double kv = 0;        ///< all cards'
@@ -35,7 +32,6 @@ struct HistoryRam {
     double experts = 0;   ///< all of the model's; 0: RAM holds them wherever the K/V lies
     double beside = 0;    ///< RAM there is for them when the K/V lies there too
     double alone = 0;     ///< when it does not
-    double file = 0;      ///< read for a token when every expert comes from the file
 };
 
 /// The two sides of the choice, in seconds a token.
@@ -43,16 +39,15 @@ struct HistoryChoice {
     bool fits = true;   ///< every card can hold its K/V
     double saved = 0;   ///< by the experts gained when it goes to RAM
     double spent = 0;   ///< there, if every picked block has to be fetched
-    double file = 0;    ///< there, for the experts that RAM then lacks
-    /// The K/V goes to RAM: with a quarter of the time to spare, since both sides are estimates.
-    bool ram() const { return !fits || saved > 1.25 * (spent + file); }
+    double file = 0;    ///< bytes of experts that only the file has then, beyond those it has anyway
+    /// The K/V goes to RAM: with a quarter of the time to spare, since both sides are estimates, and never for more experts in
+    /// the file, whose drive may give 1 GB or 10 MB a second.
+    bool ram() const { return !fits || (file <= 0 && saved > 1.25 * spent); }
 };
 
-/// An expert that a token uses is on a card, or the CPU computes it from RAM, or it comes from the file first.
 inline HistoryChoice weigh_history(const std::vector<HistoryCard>& cards, const HistoryRam& ram = {}) {
     constexpr double kCpu = 21e9;       // bytes of lacking experts that the CPU computes in a second
     constexpr double kLinkUse = 0.83;   // of the link's rate, what copies reach
-    constexpr double kFile = 1e9;       // bytes a second from the file: an NVMe drive gave 1.0 to 1.6 around the page cache
     HistoryChoice h;
     double held = 0, held_there = 0;    // expert bytes on the cards with the K/V beside them, and with it in RAM
     for (const HistoryCard& c : cards) {
@@ -62,8 +57,7 @@ inline HistoryChoice weigh_history(const std::vector<HistoryCard>& cards, const 
         held += std::clamp(c.room - c.kv, 0.0, c.experts);
         held_there += std::clamp(c.room - c.kept, 0.0, c.experts);
     }
-    if (ram.experts > 0)
-        h.file = ram.file * (file_share((ram.experts - held_there - ram.beside) / ram.experts) - file_share((ram.experts - held - ram.alone) / ram.experts)) / kFile;
+    h.file = std::max(0.0, ram.experts - held_there - ram.beside) - std::max(0.0, ram.experts - held - ram.alone);
     return h;
 }
 
@@ -75,8 +69,8 @@ struct HistoryPlace {
     std::string note;        ///< the choice and why, for the start log
 };
 
-/// Where the K/V of `context` tokens goes when --kv-resident does not say it: to RAM where a token takes less time then, or where a
-/// card cannot hold its part. `tested`: the model's output with it in RAM was compared.
+/// Where the K/V of `context` tokens goes when --kv-resident does not say it: to RAM where a token takes less time then and no
+/// more experts are left to the file, or where a card cannot hold its part. `tested`: the model's output with it in RAM was compared.
 inline HistoryPlace choose_history(const std::vector<HistoryCard>& cards, const HistoryRam& ram, long long context, long long kept, bool tested) {
     const HistoryChoice h = weigh_history(cards, ram);
     HistoryPlace p;
@@ -84,9 +78,9 @@ inline HistoryPlace choose_history(const std::vector<HistoryCard>& cards, const 
     char text[240];
     if (h.fits) {
         char file[64] = "";
-        if (h.file > 5e-5) std::snprintf(file, sizeof file, ", %.1f of it for experts from the SSD", 1e3 * h.file);
+        if (h.file > 0) std::snprintf(file, sizeof file, ", and leaves %.2f GiB more of the experts to the SSD", h.file / 1073741824.0);
         std::snprintf(text, sizeof text, "K/V of %lld tokens to %s: in RAM it saves about %.1f ms a token and costs up to %.1f%s (--kv-resident sets it)", context,
-                      p.in_ram ? "RAM" : "VRAM", 1e3 * h.saved, 1e3 * (h.spent + h.file), file);
+                      p.in_ram ? "RAM" : "VRAM", 1e3 * h.saved, 1e3 * h.spent, file);
     } else if (p.in_ram) {
         std::snprintf(text, sizeof text, "K/V of %lld tokens to RAM: VRAM does not hold it", context);
     } else if (tested) {

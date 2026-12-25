@@ -318,7 +318,7 @@ uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>&
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
 // that go to the file is this power of the file's share of the experts, times what code, which uses the most, gives.
 uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share) {
-    const double uses = static_cast<double>(layers * n_expert_used) * file_share(share) * (n_expert > 256 ? 0.53 : 0.28);
+    const double uses = static_cast<double>(layers * n_expert_used) * std::pow(share, 1.6) * (n_expert > 256 ? 0.53 : 0.28);
     return static_cast<uint64_t>(uses * static_cast<double>(expert_bytes));
 }
 

@@ -5079,7 +5079,6 @@ HistoryRam history_ram(const Options& o, const core::ModelGeometry& gm, uint64_t
     r.experts = static_cast<double>(all);
     r.beside = static_cast<double>(ram_for_experts(o, gm, all, kv + kSlack).room);
     r.alone = static_cast<double>(ram_for_experts(o, gm, all).room);
-    r.file = static_cast<double>(file_bytes_per_token(gm.n_layers, gm.n_expert, gm.n_expert_used, all / static_cast<uint64_t>(std::max<int64_t>(gm.n_layers * gm.n_expert, 1)), 1.0));
     return r;
 }
 
