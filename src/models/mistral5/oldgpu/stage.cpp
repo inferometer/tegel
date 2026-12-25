@@ -102,7 +102,15 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
     }
     uint8_t* d = nullptr;
     if (counting_) return (void) take(d, load + tail, name.c_str(), err), s_.file + t->offset;
-    if (!take(d, load + tail, name.c_str(), err) || !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err) ||
+    if (!take(d, load + tail, name.c_str(), err)) return nullptr;
+    const bool scanned = type == kMxfp8 || type == kBf16;   // find_top reads it in host memory
+    if (!scanned) {
+        core::LoadItem item;
+        item.file = plan_.file(s_.pack->experts_range.path);
+        item.off = t->offset, item.bytes = load, item.dev = d, item.device = s_.device;
+        plan_.add(item);
+    }
+    if ((scanned && !good(cudaMemcpy(d, s_.file + t->offset, load, cudaMemcpyHostToDevice), name.c_str(), err)) ||
         (tail > 0 && !good(cudaMemset(d + load, 0, tail), name.c_str(), err)))
         return nullptr;
     return d;
@@ -220,8 +228,8 @@ bool Stage::buffers(std::string& err) {
     for (int i = 0; i < 2; ++i)
         if (largest[i] > 0 && !take(spare_[i], largest[i], "room for a matrix's other form", err)) return false;
     if (counting_) counted_.add(dense_room_.bytes());
-    const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * d.heads * kGdpV * kGdpK, "the recurrent state", err) &&
-                       take(conv_state_, static_cast<size_t>(n_gdp_) * (d.conv - 1) * cc, "the recurrent state", err) &&
+    state_at_ = state_layout(d);
+    const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) &&
                        take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
                        take(idx_, static_cast<size_t>(n_sdsa_) * ctx * kIdxRowBytes, "the indexer's keys", err);
     if (!state) return false;
@@ -303,7 +311,10 @@ bool Stage::open(const Setup& s, std::string& err) {
         return false;
     for (cudaEvent_t* e : {&routed_ev_, &normed_ev_, &piece_[0].ready, &piece_[0].scanned, &piece_[1].ready, &piece_[1].scanned})
         if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
-    if (!load(err) || !buffers(err)) return false;
+    if (!load(err)) return false;
+    if (core::Loader loader; !loader.run(plan_, err)) return false;
+    plan_ = {};
+    if (!buffers(err)) return false;
     for (Block& b : blocks_) {
         for (Joined* j : {&b.gdp_in, &b.qkv})
             for (Matrix& m : j->parts) dense_.load(m);
@@ -324,8 +335,7 @@ bool Stage::reset(std::string& err) {
 
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
     if (n_gdp_ == 0) return;
-    r.push_back({gdp_state_, static_cast<size_t>(n_gdp_) * g_.gdp.heads * kGdpV * kGdpK * 4});
-    r.push_back({conv_state_, static_cast<size_t>(n_gdp_) * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
+    r.push_back({gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float)});
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
@@ -381,7 +391,7 @@ bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool cores
 bool Stage::gdp_in(const Block& b, const Piece& p, const float* x, int rows, bool cores, std::string& err) {
     const GdpShape& d = g_.gdp;
     const int64_t width = b.gdp_in.n_out;
-    float* conv = conv_state_ + static_cast<size_t>(b.state) * static_cast<size_t>(d.conv - 1) * static_cast<size_t>(d.conv_cols());
+    float* conv = gdp_state_ + state_at_.history_at(b.state);
     if (!product(b.gdp_in, x, p.proj, rows, cores, err) ||
         !dense_.run(stream_, b.gdp_ab, x, p.ab, rows, cores, err, true))
         return false;
@@ -397,7 +407,7 @@ bool Stage::gdp_out(const Block& b, const Piece& p, float* out, int rows, bool c
 bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err) {
     const GdpShape& d = g_.gdp;
     const Piece& p = piece_[0];
-    float* state = gdp_state_ + static_cast<size_t>(b.state) * d.heads * kGdpV * kGdpK;
+    float* state = gdp_state_ + state_at_.scan_at(b.state);
     if (!gdp_in(b, p, x, rows, cores, err)) return false;
     if (cores) prompt_scan(p.conv, p.ab, b.gdp_ab.n_out, state, rows, d, p.mix, stream_);
     else gdp_scan(p.conv, p.ab, b.gdp_ab.n_out, state, state, rows, d, p.mix, stream_);
@@ -407,7 +417,7 @@ bool Stage::gdp(const Block& b, const float* x, float* out, int rows, bool cores
 bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     const char* what = "the recurrence";
-    float* state = gdp_state_ + static_cast<size_t>(b.state) * g_.gdp.heads * kGdpV * kGdpK;
+    float* state = gdp_state_ + state_at_.scan_at(b.state);
     const auto end = [&](int r) {
         const Piece& p = piece_[r / kPiece % 2];
         return good(cudaStreamWaitEvent(stream_, p.scanned, 0), what, err) &&
@@ -427,8 +437,7 @@ bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std
 
 bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
     const int64_t q = static_cast<int64_t>(g_.n_head) * g_.head_dim, width = b.qkv.n_out;
-    const Cache c{kv_ + static_cast<size_t>(b.state) * static_cast<size_t>(s_.context) * 2 * kSdsaHeadDim,
-                  idx_ + static_cast<size_t>(b.state) * static_cast<size_t>(s_.context) * kIdxRowBytes};
+    const Cache c = cache(b.state);
     layernorm(x, b.q_norm, b.q_norm_b, rows, g_.n_embd, g_.idx_eps, xln_, stream_);
     const bool apart = b.idx_kw.w == nullptr;
     const int64_t ld_k = apart ? g_.idx_dim : idx_kw_cols_, ld_w = apart ? g_.idx_heads : idx_kw_cols_;

@@ -4,15 +4,24 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <thread>
 
 namespace {
 bool memory = true;               // what the system gives
 uint64_t lockable = ~uint64_t{0}; // what the driver locks at most
 uint64_t bytes_read = 0, given_back = 0;
+bool windows = false;             // its driver is asked before anything is read
+std::atomic<const uint8_t*> through{nullptr};   // the driver, in the first run
+enum class Reads { Fine, Fail, Throw } reads = Reads::Fine;
+int runs = 0;
 int failed = 0;
 void check(bool ok, const char* what) {
     if (ok) return;
@@ -35,8 +44,19 @@ void RamAllocation::reset() {
     data_ = nullptr, bytes_ = capacity_ = 0;
 }
 uint64_t ram_padded(uint64_t bytes) { return (bytes + 4095) / 4096 * 4096; }
-RamPin pin_ram(void*, uint64_t bytes, uint64_t, const std::vector<uint64_t>&, bool, const uint8_t**) {
+std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t>, uint64_t end, uint64_t, uint64_t) {
+    std::vector<uint64_t> cuts;
+    for (uint64_t at = 0; at < end; at += 3 * 4096) cuts.push_back(at);
+    cuts.push_back(end);
+    return cuts;
+}
+RamPin pin_ram(void* base, uint64_t bytes, uint64_t, const std::vector<uint64_t>& cuts, bool, const uint8_t**, const std::function<void(uint64_t)>& slice_done) {
     RamPin p;
+    for (size_t i = 1; slice_done && i < cuts.size() && cuts[i] <= lockable; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        through = static_cast<uint8_t*>(base) + cuts[i];
+        slice_done(cuts[i]);
+    }
     p.registered_bytes = std::min(bytes, lockable);
     if (p.registered_bytes < bytes) p.refused = "out of memory";
     return p;
@@ -47,15 +67,23 @@ Loader::Loader(int) {}
 Loader::~Loader() = default;
 int LoadPlan::file(const std::string&) { return 0; }
 void LoadPlan::add(LoadItem item) { items_.push_back(std::move(item)); }
-bool Loader::run(const LoadPlan& plan, std::string&) {
+bool Loader::run(const LoadPlan& plan, std::string& err) {
+    plan.begin_reads();
+    const bool beside = ++runs == 1 && !windows;
+    if (reads == Reads::Throw) throw std::bad_alloc();
+    if (reads == Reads::Fail) return err = "short read", false;
     for (const LoadItem& i : plan.items()) {
+        if (!plan.may_write(i.host + i.bytes)) return err = "stopped", false;
+        check(!beside || i.host + i.bytes <= through, "nothing is read into memory the driver is not through with");
         for (uint64_t b = 0; b < i.bytes; ++b) i.host[b] = byte_of(i.off + b);
-        bytes_read += i.bytes;
     }
+    for (const LoadItem& i : plan.items()) bytes_read += i.bytes;   // of a run that is not stopped
     return true;
 }
 }  // namespace basalt::core
 bool basalt::platform::drop_mapped_view(const void*, uint64_t, uint64_t, uint64_t bytes) { return given_back += bytes, true; }
+uint64_t basalt::platform::system_page_size() { return 4096; }
+bool basalt::platform::gpu_memory_pages() { return windows; }
 
 int main() {
     using basalt::oldgpu::RamExperts;
@@ -67,7 +95,7 @@ int main() {
     s.room = 1 << 20, s.spares = 1;
     const uint64_t all = 4 * (kSmall + kLarge), spares = kSmall + kLarge;
     const auto open = [&](bool given, uint64_t locked, bool whole) {
-        memory = given, lockable = locked, bytes_read = given_back = 0, s.whole = whole;
+        memory = given, lockable = locked, bytes_read = given_back = 0, runs = 0, s.whole = whole;
         auto r = std::make_unique<RamExperts>();
         std::string err;
         check(r->open(s, err) && err.empty(), "a refusal is no failure");
@@ -93,21 +121,31 @@ int main() {
                r.hand_over({0, 1}, {0, 2}) == nullptr;
     };
 
-    const auto full = open(true, ~uint64_t{0}, false);
-    check(full->bytes() == all + spares && full->refused().empty() && bytes_read == all && given_back == 0 && right(*full, 0, 0) && right(*full, 1, 3), "room for all holds all, each its own bytes");
-    check(change(*full) && full->empty() == 10 && full->enter(1, 1) != nullptr, "their places go on to others");
+    for (const bool asks : {false, true}) {
+        windows = asks;
+        const auto full = open(true, ~uint64_t{0}, false);
+        check(full->bytes() == all + spares && full->refused().empty() && bytes_read == all && given_back == 0 && right(*full, 0, 0) && right(*full, 1, 3), "room for all holds all, each its own bytes");
+        check(change(*full) && full->empty() == 10 && full->enter(1, 1) != nullptr, "their places go on to others");
 
-    for (const bool whole : {false, true}) {
-        check(nobody(*open(false, ~uint64_t{0}, whole)), "memory refused: nobody is held, and experts change sides without a place");
-        check(nobody(*open(true, 0, whole)), "nothing locked: the same");
-        check(nobody(*open(true, spares + kSmall, whole)), "less than one expert and the spares: the same");
+        for (const bool whole : {false, true}) {
+            check(nobody(*open(false, ~uint64_t{0}, whole)), "memory refused: nobody is held, and experts change sides without a place");
+            check(nobody(*open(true, 0, whole)), "nothing locked: the same");
+            check(nobody(*open(true, spares + kSmall, whole)), "less than one expert and the spares: the same");
+        }
+        const auto part = open(true, spares + kLarge + kSmall + 100, false);
+        check(part->started() == 2 && right(*part, 1, 2) && right(*part, 0, 1) && part->find(1, 0) == nullptr && !part->refused().empty(), "a part locked holds the first of the order");
+        check(bytes_read == kLarge + kSmall && part->bytes() == spares + kLarge + kSmall, "and reads no others");
+        check(given_back == all + spares - part->bytes(), "what the driver refused goes back to the system");
+        check(change(*part) && part->empty() == 4, "whose places change hands");
+        check(nobody(*open(true, spares + kLarge + kSmall + 100, true)), "all or nobody: a part is nobody");
     }
-    const auto part = open(true, spares + kLarge + kSmall + 100, false);
-    check(part->started() == 2 && right(*part, 1, 2) && right(*part, 0, 1) && part->find(1, 0) == nullptr && !part->refused().empty(), "a part locked holds the first of the order");
-    check(bytes_read == kLarge + kSmall && part->bytes() == spares + kLarge + kSmall, "and reads no others");
-    check(given_back == basalt::core::ram_padded(all + spares) - lockable, "what the driver refused goes back to the system");
-    check(change(*part) && part->empty() == 4, "whose places change hands");
-    check(nobody(*open(true, spares + kLarge + kSmall + 100, true)), "all or nobody: a part is nobody");
+    memory = true, lockable = ~uint64_t{0}, windows = false;
+    for (const Reads how : {Reads::Fail, Reads::Throw}) {
+        reads = how, runs = 0;
+        RamExperts r;
+        std::string err;
+        check(!r.open(s, err) && !err.empty(), "a read that fails beside the driver is an error with a message");
+    }
 
     RamExperts never;
     check(change(never) && never.enter(0, 0) == nullptr && never.hand_over({0, 0}, {0, 1}) == nullptr, "nobody has a place before open()");

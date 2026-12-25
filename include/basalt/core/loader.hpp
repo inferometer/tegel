@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -91,6 +92,13 @@ public:
     void to_host(const void* dev_base, uint64_t bytes, uint8_t* host);
     /// Runs `step` once every file read of the plan has landed, before its copies from memory; a false fails the run.
     void after_reads(std::function<bool(std::string&)> step);
+    /// Runs `begun` once the run has all the buffers and threads it needs and its file reads start. Before host memory is
+    /// written, `may_write` is asked with the end of the range: it returns when it may be, or false, which fails the run.
+    void watch(std::function<void()> begun, std::function<bool(const uint8_t*)> may_write) {
+        begun_ = std::move(begun), may_write_ = std::move(may_write);
+    }
+    void begin_reads() const { if (begun_) begun_(); }
+    bool may_write(const uint8_t* end) const { return !may_write_ || may_write_(end); }
     const std::vector<File>& files() const { return files_; }
     const std::vector<LoadItem>& items() const { return items_; }
     const std::vector<std::function<bool(std::string&)>>& steps() const { return steps_; }
@@ -111,6 +119,8 @@ private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
     std::vector<std::function<bool(std::string&)>> steps_;
+    std::function<void()> begun_;
+    std::function<bool(const uint8_t*)> may_write_;
 };
 
 class Loader {

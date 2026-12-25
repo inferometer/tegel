@@ -8,6 +8,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -195,6 +196,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         head_rest_ = std::make_unique<HeadPart>();
         if (!head_rest_->open(pack_, map_.data(), helper ? s.helper : s.device, err_)) return fail(err_);
     }
+    if (req.hold_checkpoints) {
+        const core::OnDevice on(s.device);
+        req.hold_checkpoints(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float), context_);
+    }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
@@ -225,13 +230,26 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = 0;
+    pos_ = last_rows_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
+    last_rows_ = 0;
+    if (!advance(tokens, n, prompt)) {
+        // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
+        std::string dropped;
+        if (second_) (void) second_->settle(dropped);
+        return false;
+    }
+    pos_ += n;
+    last_rows_ = n;
+    return true;
+}
+
+bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
     const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
@@ -242,8 +260,6 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (prompt) second_->queue(n, pos_, cores);
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
-    pos_ += n;
-    last_rows_ = n;
     return true;
 }
 
@@ -265,6 +281,28 @@ void Model::running_state(core::RunningState& s) const {
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
     s.peer_device = second_->stage.device();
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    for (const Stage* s : stages_)
+        for (int l = 0; l < s->n_caches(); ++l) {
+            const Cache c = s->cache(l);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 2, kSdsaHeadDim, {{c.kv, kKvRowBytes}, {c.idx, kIdxRowBytes}}));
+        }
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    for (const Stage* s : stages_)
+        if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
+    return false;
+}
+
+uint64_t Model::weights_in_file() const {
+    uint64_t n = 0;
+    for (const Stage* s : stages_) n += s->experts().in_file_bytes();
+    return n;
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {

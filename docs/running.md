@@ -60,8 +60,9 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
-On cards before Blackwell this works for Qwen4-35B-A3B, Qwen3.8-Flash-Next and Inkling 2 Mini. The other models there, NemoChonk
-among them, read a chat again from its start when you come back to it after another one.
+On cards before Blackwell this works for Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and NemoChonk. The other models there read
+a chat again from its start when you come back to it after another one. NemoChonk's experts take most of a PC's RAM: if too little is
+left, the server reads the chat again too, and its log says `parking refused`.
 
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
