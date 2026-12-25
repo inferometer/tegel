@@ -13,7 +13,7 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
-| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | runs on every card, alone or split over two: [its page](QWEN38_27B.md) |
+| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
 NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) convert only with `--compat-bf16`, which rounds the

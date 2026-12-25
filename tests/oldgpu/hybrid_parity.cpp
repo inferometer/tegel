@@ -312,7 +312,7 @@ void bench() {
         Dev<float> qg(normal(n(kMost) * width * 2)), q(n(kMost) * width), out(q.n), kv(normal(n(kMost) * n(s.kv_heads) * attention::kDim));
         line("attention, the cells", [&](int rows) { attention::store(s, c, kv.p, kv.p, norm.p, kDepth, rows, nullptr); });
         line("attention, the queries", [&](int rows) { attention::queries(s, qg.p, norm.p, kDepth, rows, q.p, nullptr); });
-        line("attention after 8192 cells", [&](int rows) { attention::attend(s, c, q.p, qg.p, kDepth, rows, rows > attention::kFewRows, scratch.p, out.p, nullptr); });
+        line("attention after 8192 cells", [&](int rows) { attention::attend(s, c, q.p, qg.p, kDepth, rows, rows > attention::kFewRows && attention::has_cores(), scratch.p, out.p, nullptr); });
     }
     Dev<float> x(normal(n(kMost) * E)), u(x.n), w(normal(E)), gate(normal(n(kMost) * 17408)), up(gate.n);
     line("add and norm", [&](int rows) { basalt::oldgpu::add_norm(x.p, u.p, w.p, rows, E, 1e-6f, up.p, nullptr); });

@@ -155,6 +155,11 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    if (m.type != basalt::oldgpu::kMxfp8) return;
+    Dense beside;   // a card without tensor cores takes part
+    room.half_cores = false;
+    ran = beside.open(room, err) && beside.run(nullptr, m, dx.p, out.p, rows, true, err);
+    expect(ran && out.host() == few, std::string(t.name) + "     a chunk without tensor cores has the bits of rows " + err);
 }
 
 /// MLPs in host memory: the CPU's rows against the card's, and their copies on the card in the order of three chunks.

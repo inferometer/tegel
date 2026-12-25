@@ -47,6 +47,7 @@ public:
         bool half = false;    ///< FP16 rows
         bool codes = false;   ///< 8-bit rows
         bool wide = false;    ///< and their low halves
+        bool half_cores = true;   ///< every card of the run has FP16 tensor cores; else no card uses them for BF16 and MXFP8
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
     };
@@ -66,6 +67,7 @@ private:
     uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *codes_low_ = nullptr;   ///< the rows' codes, and the low bytes of 16-bit ones
     int32_t *same_ = nullptr, *spans_ = nullptr;     ///< 0, 1, ...; {0, n} for every row count n
+    bool half_cores_ = true;
     const float* coded_ = nullptr;                   ///< the rows codes_ holds
     int coded_as_ = -1;                              ///< in which layout
     std::unique_ptr<prefill::mmq::Context> int8_;

@@ -47,7 +47,7 @@ public:
         int window = 1;                      ///< rows of a decoded window at most; over 1 the last stage drafts
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
-        bool attention_cores = false;        ///< every card of the run has FP16 tensor cores, for a long prompt's attention
+        bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
     };
     Stage() = default;
     ~Stage();
