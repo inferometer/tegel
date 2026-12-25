@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
             }) / copies;
         };
         std::printf("%-7s", quant_format_name(f));
-        for (const int n : {1, 2, 4}) {
+        for (const int n : {1, 2, 4, 16}) {
             const double ms = rows(n, n == 1 ? 8 : 4);
             std::printf(" | %d row%s %.3f ms %.0f GB/s", n, n == 1 ? "" : "s", ms, bytes / ms / 1e6);
         }

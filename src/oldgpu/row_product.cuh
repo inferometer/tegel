@@ -4,6 +4,7 @@
 
 #include "oldgpu/row_product.hpp"
 #include "oldgpu/row_tile.cuh"
+#include "oldgpu/row_window.cuh"
 
 namespace basalt::oldgpu::row {
 
@@ -39,10 +40,12 @@ int launch_groups(const RowCall& c, int from) {
     return from + groups * V;
 }
 
-/// `One`: the weight rows a thread takes with a single activation row, `Few`: with two to four, whose reads cost more.
+/// Windows by eights, the rest by fours and less.  `One`: the weight rows a thread takes with a single activation row,
+/// `Few`: with two to four, whose reads cost more.
 template <QuantFormat F, int One, int Few>
 void launch_rows(const RowCall& c) {
-    int at = launch_groups<F, Few, 4, 128 / Few>(c, 0);
+    int at = launch_window<F, 3, 8, 128>(c);
+    at = launch_groups<F, Few, 4, 128 / Few>(c, at);
     at = c.rows - at == 3 ? launch_groups<F, Few, 3, 128 / Few>(c, at) : launch_groups<F, Few, 2, 128 / Few>(c, at);
     launch_groups<F, One, 1, 128 / One>(c, at);
 }

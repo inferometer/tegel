@@ -66,7 +66,7 @@ bool check(QuantFormat f, int n_out, int n_in) {
     const size_t ld = static_cast<size_t>(n_out) + 3;   // the rows of out stand apart
     const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4);
     size_t wrong = 0, values = 0;
-    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 13, 64})
+    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 64})
         for (const int first : {0, kRows - rows}) {
             std::vector<float> got(ld * static_cast<size_t>(rows));
             std::string err;
