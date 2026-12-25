@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -162,6 +163,7 @@ int bench();
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP4 product")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();

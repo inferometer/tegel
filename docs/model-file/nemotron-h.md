@@ -6,8 +6,8 @@ converter keeps every tensor in the type the GGUF stores it in; it adds no quant
 
 ```sh
 python3 tools/convert/convert.py \
-  --gguf /mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.gguf \
-  --out /mnt/models/tegel-models/nemotron-cascade-3/cascade-3-Q4_0-experts-Q8_0.basalt \
+  --gguf models/cascade-3-Q4_0-experts-Q8_0.gguf \
+  --out models/cascade-3-Q4_0-experts-Q8_0.basalt \
   --name "Nemotron-Labs Cascade-3 30B-A3B Q4_0-experts-Q8_0"
 python3 tools/convert/convert.py --verify PACK.basalt --gguf SOURCE.gguf
 ```

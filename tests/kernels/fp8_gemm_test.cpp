@@ -3,6 +3,7 @@
 // each row the same whatever the chunk's length, and a segmented product against separate products.  --bench: TFLOP/s (random data) at the Qwen3.8-27B projection shapes,
 // 2048 rows, and the segmented products.  Exit 77 without a GPU.
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -53,6 +54,7 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 9, "the FP8 product")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     std::mt19937 rng(3);

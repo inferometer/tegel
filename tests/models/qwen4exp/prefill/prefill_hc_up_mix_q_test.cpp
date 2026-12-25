@@ -10,6 +10,7 @@
 //     build/prefill_hc_up_mix_q_test [--no-bench]
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -227,6 +228,7 @@ void check_case(bool f8, int64_t T, bool bench) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(8, 9, "the FP8 hyper-connection mix")) return 77;
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
     int ndev = 0;

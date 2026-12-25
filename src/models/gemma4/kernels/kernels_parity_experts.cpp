@@ -6,6 +6,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -191,6 +192,7 @@ std::vector<float> mx_decode(const MxLayer& m, const uint8_t* dw, const std::vec
 namespace gemma4_kernels_parity_detail {
 
 void experts_mxfp8_checks(std::mt19937& rng) {
+    if (basalt::test::card_below(12, 0, "the MXFP8 experts' part of this test")) return;
     const int E = MxLayer::E, F = MxLayer::F, Fk = MxLayer::Fk, NE = MxLayer::NE, K = MxLayer::K;
     const MxLayer m = mx_layer(rng);
     uint8_t* dw = nullptr;

@@ -2,6 +2,7 @@
 // against the decode-width kernels at the real geometry, plus microbench lines.
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "test_util.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 
@@ -314,6 +315,7 @@ void bench() {
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP4 product")) return 77;
     Verdict v;
     test_gemm(v);
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {

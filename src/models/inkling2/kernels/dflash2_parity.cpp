@@ -10,6 +10,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "../../../../tests/common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -573,6 +574,7 @@ void test_head_screen(bool bench) {
 }
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(9, 0, "the window products")) return 77;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
         std::printf("inkling2_dflash2_parity: no CUDA device, skipping\n");

@@ -1,4 +1,5 @@
 #include "gqa_attn_parity.hpp"
+#include "../common/card_below.hpp"
 
 namespace gqa_attn_parity_test {
 
@@ -478,10 +479,15 @@ void decode_frozen_checks(int& fails) {
         const unsigned long long* frozen = first_bits == 0x3f6d9ae4u ? frozen_msvc : frozen_gnu;
         std::printf("decode hashes: %016llx %016llx %016llx %016llx (dev1 %016llx dev2 %016llx)\n", hash[0], hash[1], hash[2],
                     hash[3], hash_dev, hash_dev2);
-        bool frozen_ok = hash_dev == frozen[3] && hash_dev2 == frozen[3];
-        for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
-        std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
-        if (!frozen_ok) ++fails;
+        const bool same = hash_dev == hash[3] && hash_dev2 == hash[3];
+        std::printf("decode kernel bits, the device's table against the call's: %s\n", same ? "identical" : "DIFFERENT");
+        if (!same) ++fails;
+        if (!basalt::test::card_below(12, 0, "the frozen hashes' part of this test")) {
+            bool frozen_ok = true;
+            for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
+            std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
+            if (!frozen_ok) ++fails;
+        }
     }
 }
 
