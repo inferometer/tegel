@@ -70,8 +70,7 @@ with 11 GB: prompt 1,201 tokens a second, 44.5 generated. With all experts in RA
 So at 16 GB the drive decides the speed. A drive that stays fast, or 32 GB of RAM, helps more than any setting.
 
 A long context takes room from the experts: at 131,072 tokens the K/V has about 2.7 GiB. On one card it takes that from them only as
-the conversation grows. Above 40,960 tokens Qwen4 puts the K/V in RAM by itself when the card cannot hold it or when the engine
-estimates that the experts gained save more time than the fetches cost, and `--kv-resident` sets it by hand
+the conversation grows. RAM holds the K/V when the card cannot, or with `--kv-resident`
 ([LONG_CONTEXT.md](LONG_CONTEXT.md)). In RAM, the SSD had 6.8 GiB of the experts: a prompt
 of 100,000 tokens was read at 175 tokens a second that way, and an answer came at 0.9. Leave `--max-context` at what you use.
 
