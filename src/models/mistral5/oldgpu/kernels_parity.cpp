@@ -2,7 +2,8 @@
 // every visible card, and each row alone against the same row in a batch.
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
-#include "models/mistral5/oldgpu/dense.hpp"
+#include "oldgpu/dense.hpp"
+#include "oldgpu/rows.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 #include "models/mistral5/oldgpu/prompt_experts.hpp"
 
@@ -21,7 +22,7 @@ namespace {
 using namespace basalt::models::mistral5;
 namespace mx = basalt::backend::mx;
 namespace bb = basalt::backend;
-using oldgpu::Dense, oldgpu::Matrix, oldgpu::matrix_bytes, oldgpu::kQ8;
+using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::matrix_bytes, basalt::oldgpu::kQ8;
 
 int failures = 0;
 void expect(bool ok, const std::string& what) {
@@ -277,7 +278,7 @@ void routed_experts() {
     Dev<int32_t> dorder(order);
     Dev<float> tight(static_cast<size_t>(rows) * n_in), back(static_cast<size_t>(rows) * n_in);
     const bool again = pe.run(nullptr, work, dx.p, h.p, tight.p, true, err);
-    oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
+    basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
     expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed results moved back have the same bits");
 }
 

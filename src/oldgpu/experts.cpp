@@ -1,5 +1,5 @@
-// src/models/mistral5/oldgpu/experts.cpp - see experts.hpp.
-#include "models/mistral5/oldgpu/experts.hpp"
+// src/oldgpu/experts.cpp - see experts.hpp.
+#include "oldgpu/experts.hpp"
 
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/mx_gemm.hpp"
@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace basalt::models::mistral5::oldgpu {
+namespace basalt::oldgpu {
 namespace mx = backend::mx;
 using core::ExpertCard;
 
@@ -424,4 +424,4 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     return sides_.size() == 1 || sides_[1]->returned(s_.stream, err);
 }
 
-}  // namespace basalt::models::mistral5::oldgpu
+}  // namespace basalt::oldgpu
