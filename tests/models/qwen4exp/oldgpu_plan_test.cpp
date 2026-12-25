@@ -728,10 +728,10 @@ void test_small_machines() {
               c.link = 12e9;
               return c;
           }()}).ram() ? kv : 0), "one that fits goes by the runtime's rule");
-    DeviceSurvey fast = card(7 * kGiB);   // to RAM by the time it saves
+    DeviceSurvey fast = card(8 * kGiB);   // holds the K/V, which goes to RAM by the time it saves
     fast.link_bytes = 60e9;
     HistoryPlace moved, kept;
-    check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes, &moved) == kv && !moved.warn && contains(moved.note, "to RAM"), "a K/V goes to RAM when the experts fit beside it");
+    check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes, &moved) == kv && !moved.warn && contains(moved.note, "to RAM: in RAM it saves"), "a K/V goes to RAM when the experts fit beside it");
     check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes - 1, &kept) == 0 && !kept.warn && contains(kept.note, "do not fit there beside it"), "and stays when they do not");
     check(history_in_ram(pack, {card(4 * kGiB)}, o, kv) == kv, "one that the card cannot hold goes there without them");
     check(history_in_ram(pack, {card(4 * kGiB)}, o, kv - 1, &kept) == 0 && kept.warn, "a K/V that fits nowhere is warned of");
