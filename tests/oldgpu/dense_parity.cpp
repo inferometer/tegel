@@ -75,8 +75,8 @@ std::vector<float> normal(size_t n) {
     return v;
 }
 
-void parity(const Type& t, int n_in) {
-    constexpr int n_out = 136, rows = 67;
+void parity(const Type& t, int n_in, int n_out) {
+    constexpr int rows = 67;
     std::vector<uint8_t> w = weights(t, n_out, n_in);
     const std::vector<float> x = normal(static_cast<size_t>(rows) * n_in);
     const int elems = lowbit::block_elems(t.f), bytes = lowbit::block_bytes(t.f);
@@ -118,11 +118,22 @@ void parity(const Type& t, int n_in) {
         }
         return worst;
     };
+    // The matrix as two, their outputs side by side: two cards' shares of the output rows, cut in half and elsewhere.
+    const auto divided = [&](int cut, bool cores, const std::vector<float>& whole) {
+        Matrix a = m, b = m;
+        a.n_out = cut, b.n_out = n_out - cut, b.w += matrix_bytes(m.type, cut, n_in);
+        d.load(a), d.load(b);
+        cudaMemset(out.p, 0, out.n * sizeof(float));
+        const bool ran = a.int8 == m.int8 && b.int8 == m.int8 && d.run(nullptr, a, dx.p, out.p, rows, cores, err, false, n_out) &&
+                         d.run(nullptr, b, dx.p, out.p + cut, rows, cores, err, true, n_out);
+        return ran && out.host() == whole;
+    };
+    const std::string shape = std::string(t.name) + " " + std::to_string(n_out) + " x " + std::to_string(n_in);
     char line[160];
     bool ran = d.run(nullptr, m, dx.p, out.p, rows, false, err);
     const std::vector<float> few = out.host();
     double e = error(few);
-    std::snprintf(line, sizeof line, "%-8s %d wide, rows   error %.2g %s", t.name, n_in, e, err.c_str());
+    std::snprintf(line, sizeof line, "%s, rows   error %.2g %s", shape.c_str(), e, err.c_str());
     expect(ran && e < 3e-6, line);
     bool same = true;
     for (const auto& [at, n] : {std::pair{0, 1}, {5, 2}, {30, 3}, {66, 1}, {40, 4}, {2, 64}}) {
@@ -130,15 +141,9 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), few.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a row has the same bits among 1, 2, 3, 4, 64 and 67");
-    if (matrix_bytes(m.type, 1, 256) > 0) {   // the matrix as two, their outputs side by side
-        Matrix half = m;
-        half.n_out = n_out / 2;
-        cudaMemset(out.p, 0, out.n * sizeof(float));
-        ran = d.run(nullptr, half, dx.p, out.p, rows, false, err, false, n_out);
-        half.w += matrix_bytes(m.type, n_out / 2, n_in);
-        ran = ran && d.run(nullptr, half, dx.p, out.p + n_out / 2, rows, false, err, true, n_out);
-        expect(ran && out.host() == few, std::string(t.name) + "     two halves side by side");
-    }
+    const bool blocks = matrix_bytes(m.type, 1, 256) > 0;
+    for (const int cut : {n_out / 2, n_out * 3 / 8})
+        if (blocks) expect(divided(cut, false, few), shape + ": shares of " + std::to_string(cut) + " and " + std::to_string(n_out - cut) + " rows side by side");
     ran = d.run(nullptr, m, dx.p, out.p, rows, true, err);
     const std::vector<float> chunk = out.host();
     e = error(chunk);
@@ -148,7 +153,7 @@ void parity(const Type& t, int n_in) {
         std::memcpy(&bits, &v, 4);
         sum = (sum ^ bits) * 0x100000001B3ull;
     }
-    std::snprintf(line, sizeof line, "%-8s %d wide, chunk  error %.2g%s, bits %016llx %s", t.name, n_in, e, m.int8 ? "" : " (FP32: no tiles)", static_cast<unsigned long long>(sum), err.c_str());
+    std::snprintf(line, sizeof line, "%s, chunk  error %.2g%s, bits %016llx %s", shape.c_str(), e, m.int8 ? "" : " (FP32: no tiles)", static_cast<unsigned long long>(sum), err.c_str());
     expect(ran && e < t.coarse, line);
     same = true;
     for (const auto& [at, n] : {std::pair{0, 1}, {1, 40}, {41, 3}, {44, 23}}) {
@@ -156,16 +161,8 @@ void parity(const Type& t, int n_in) {
         same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
-    if (matrix_bytes(m.type, 1, 256) > 0) {   // a chunk's products as two matrices, on two cards later
-        Matrix half = m;
-        half.n_out = n_out / 2;
-        d.load(half);
-        cudaMemset(out.p, 0, out.n * sizeof(float));
-        ran = half.int8 == m.int8 && d.run(nullptr, half, dx.p, out.p, rows, true, err, false, n_out);
-        half.w += matrix_bytes(m.type, n_out / 2, n_in);
-        ran = ran && d.run(nullptr, half, dx.p, out.p + n_out / 2, rows, true, err, true, n_out);
-        expect(ran && out.host() == chunk, std::string(t.name) + "     a chunk's two halves side by side");
-    }
+    for (const int cut : {n_out / 2, n_out * 3 / 8})
+        if (blocks) expect(divided(cut, true, chunk), shape + ": a chunk's shares of " + std::to_string(cut) + " and " + std::to_string(n_out - cut) + " rows side by side");
     if (m.type != basalt::oldgpu::kMxfp8) return;
     Dense beside;   // a card without tensor cores takes part
     room.half_cores = false;
@@ -317,7 +314,8 @@ int main(int argc, char** argv) {
                 for (const auto& [n_out, n_in] : {std::pair{17408, 5120}, {5120, 17408}, {5120, 5120}, {6144, 5120}}) halves(t, n_out, n_in);
             else
                 for (const int n_in : {1536, 1408})   // whole tiles, and half a one at the end
-                    if (matrix_bytes(static_cast<int>(t.f), 1, n_in) > 0) parity(t, n_in);
+                    for (const int n_out : {136, 256})   // the int8 tiles for any number of rows, and those for a multiple of 128, which a model's matrices take
+                        if (matrix_bytes(static_cast<int>(t.f), 1, n_in) > 0) parity(t, n_in, n_out);
         }
     }
     if (failures) std::printf("%d failed\n", failures);
