@@ -450,6 +450,18 @@ static void checkpoints() {
     r.keep = {40};
     r.kept = [](int64_t) { return false; };
     check(!s->prefill_chunk(r).ok(), "one that is not taken ends the read with an error");
+    for (const int n : {27, 28, 30}) {   // every end wanted, a copy at every second: the last end inside the read has one
+        Aside dense;
+        const auto d = make_conversation_session(dense, "none");
+        r.pos = 0;
+        r.n_tokens = n;
+        r.keep = {3, 6, 9, 12, 15, 18, 21, 24, 27};
+        got.clear();
+        r.kept = [&](int64_t at) { return got.push_back(at), dense.ready(); };
+        check(d->prefill_chunk(r).ok() && got == (n == 27 ? std::vector<int64_t>({6, 12, 18, 24}) : std::vector<int64_t>({3, 9, 15, 21, 27})),
+              "of ends in a row the last inside the read gets its copy");
+    }
+    r.n_tokens = 30;
     Aside broken;
     broken.fail_at = 6;
     const auto b = make_conversation_session(broken, "none");
