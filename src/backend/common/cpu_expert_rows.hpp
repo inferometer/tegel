@@ -223,6 +223,9 @@ inline void dot_row(const Tab& t, const uint8_t* row, int cols, const float* con
         const uint8_t* blk = row + static_cast<size_t>(b) * Dec::kBytes;
         fetch_ahead<Dec>(blk, b);
         const typename Dec::Block k(t, blk);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
         for (int i = 0; i < kGroups; ++i) {
             const size_t at = static_cast<size_t>(b * kGroups + i) * 32;
             Group g;
@@ -249,7 +252,7 @@ inline void all_rows(const Tab& tab, const RowJob& j) {
 
 template <typename Dec, typename Tab>
 bool rows_impl(const Tab& tab, const RowJob& j) {
-    constexpr int kFloats = 32768, kTokens = 32;   // reordered at a time
+    constexpr int kFloats = 16384, kTokens = 32;   // reordered at a time
     if (j.cols % Dec::kElems != 0) return false;
     if constexpr (!kUnpackedOrder<Dec>) {
         all_rows<Dec>(tab, j);
