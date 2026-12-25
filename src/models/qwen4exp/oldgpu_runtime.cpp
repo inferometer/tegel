@@ -230,7 +230,7 @@ public:
     int64_t max_context() const override { return o_.max_context; }
     int64_t position() const override { return position_; }
     bool reset() override;
-    int feed_rows() const override { return static_cast<int>(usual_rows_); }
+    int feed_rows() const override { return static_cast<int>(long_feed() ? long_rows_ : usual_rows_); }
     int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
@@ -438,7 +438,7 @@ private:
     // have a piece more.
     static constexpr int64_t kChunkRows = 8192;
     static constexpr int64_t kSplitChunkRows = 2048;
-    static constexpr int64_t kSplitUploadRows = 4096;   // where the experts' way to the cards sets the pace
+    static constexpr int64_t kSplitUploadRows = 4096;   // for prompts that save enough uploads by them
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
     static constexpr int kCpuRows = backend_ext::kFewRows;           // feeds up to this may leave experts to the CPU
     int64_t reading_ = 0;      // tokens the feeds read together
@@ -446,7 +446,10 @@ private:
     bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
     int64_t chunk_rows_ = 1;   // the most a chunk may hold
     int64_t usual_rows_ = 1;   // what one takes of a longer prompt
-    int64_t split_rows_ = kSplitChunkRows;   // the same on two cards
+    int64_t split_rows_ = kSplitChunkRows;   // the most on two cards
+    int64_t long_rows_ = 1;    // what one takes of a prompt core::longer_chunks_pay() for
+    core::LayerCut cut_;       // the split, with a chunk's times at kSplitChunkRows
+    bool long_feed() const { return core::longer_chunks_pay(cut_, reading_, usual_rows_, long_rows_, kPieceRows); }
     int64_t piece_rows_ = 1;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
@@ -4357,7 +4360,10 @@ bool OldGpuQwen4Runtime::reset() {
 }
 
 /// All that is left when it fits: a few rows in a chunk of their own would have their experts uploaded again.
-int OldGpuQwen4Runtime::next_rows(int64_t left) const { return static_cast<int>(left <= chunk_rows_ ? left : usual_rows_); }
+int OldGpuQwen4Runtime::next_rows(int64_t left) const {
+    const int64_t rows = feed_rows();
+    return static_cast<int>(left <= std::min(chunk_rows_, rows + kPieceRows) ? left : rows);
+}
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
@@ -4495,16 +4501,11 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         const int64_t head_rows = split_head(*next, head_here, head_there);
         const core::CutCard first{static_cast<double>(here), layer_speed(product_speed(), head_here), link_speed()};
         const core::CutCard second{static_cast<double>(there), next->layer_speed(next->product_speed(), head_there), next->link_speed()};
-        const auto cut = [&](int64_t rows) {
-            const double r = static_cast<double>(rows);
-            return split_layer({first.room, first.speed / r, first.link}, {second.room, second.speed / r, second.link});
-        };
-        core::LayerCut at = cut(kSplitChunkRows);
-        if (at.uploads) {
-            split_rows_ = next->split_rows_ = kSplitUploadRows;
-            at = cut(kSplitUploadRows);
-        }
-        hi_ = next->lo_ = at.first;
+        constexpr double kRows = static_cast<double>(kSplitChunkRows);
+        cut_ = split_layer({first.room, first.speed / kRows, first.link}, {second.room, second.speed / kRows, second.link});
+        hi_ = next->lo_ = cut_.first;
+        // the cut, which also says where each expert lies while decoding, does not go by the longer chunks
+        if (core::longer_chunks_pay(cut_, o_.max_context, kSplitChunkRows, kSplitUploadRows, kPieceRows)) split_rows_ = next->split_rows_ = kSplitUploadRows;
         basalt::log::info("basalt generate", "layers below %lld on CUDA%d, the others on CUDA%d (a layer and prompt token takes %.1f and %.1f us, links %.1f and %.1f GB/s)", static_cast<long long>(hi_), dev_index_, next->dev_index_,
                           1.0 / first.speed, 1.0 / second.speed, 1e-3 * first.link, 1e-3 * second.link);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
@@ -4514,14 +4515,21 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
         return fail(2, err_);
     }
     if (!load_plans()) return fail(1, err_);
-    usual_rows_ = std::min(kChunkRows, chunk_rows_);
+    usual_rows_ = long_rows_ = std::min(kChunkRows, chunk_rows_);
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
-        usual_rows_ = std::min(split_rows_, chunk_rows_);
+        usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);
+        long_rows_ = std::min(split_rows_, chunk_rows_);
         if (!next->allocate_host_tables()) return fail(1, next->err_);
     }
     if (!allocate_host_tables()) return fail(1, err_);
-    basalt::log::info("basalt generate", "prompt chunks of %lld rows", static_cast<long long>(feed_rows()));
+    basalt::log::info("basalt generate", "prompt chunks of %lld rows", static_cast<long long>(usual_rows_));
+    for (int64_t tokens = usual_rows_ + kPieceRows + 1; long_rows_ > usual_rows_ && tokens <= o_.max_context; tokens += usual_rows_)
+        if (core::longer_chunks_pay(cut_, tokens, usual_rows_, long_rows_, kPieceRows)) {
+            basalt::log::info("basalt generate", "prompts of %lld tokens or more: chunks of %lld rows (a chunk of %lld takes the layers %.2f s and its experts %.2f s to arrive)", static_cast<long long>(tokens),
+                              static_cast<long long>(long_rows_), static_cast<long long>(kSplitChunkRows), 1e-6 * cut_.computing, 1e-6 * cut_.uploading);
+            break;
+        }
     next_ = std::move(next);
     if (o_.serve) return serve(o_, model_file_, gm_, *this);
     return generate();

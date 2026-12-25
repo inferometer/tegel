@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -18,8 +19,9 @@ struct CutCard {
 };
 
 struct LayerCut {
-    int first = 0;          ///< the second card's first layer
-    bool uploads = false;   ///< a chunk's experts take longer to arrive than to run, so longer chunks would pay
+    int first = 0;            ///< the second card's first layer
+    double computing = 0.0;   ///< time the slower card's layers take for a chunk
+    double uploading = 0.0;   ///< time a chunk's experts take to reach the card that waits longest for them
 };
 
 /// The least part of the experts a card gives up for speed: a cut that costs more of them slows down decoding.
@@ -52,11 +54,27 @@ inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& fi
     for (int cut = from + 1; cut < to; ++cut)
         if (both(cut).share > both(best).share) best = cut;
     const double even = both(best).share;
-    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best, false};
+    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best};
     const double enough = even >= 1.0 ? 1.0 : kCutKeeps * even;
     for (int cut = from; cut < to; ++cut)
         if (const Part p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
-    return {best, both(best).uploading > both(best).computing};
+    return {best, both(best).computing, both(best).uploading};
+}
+
+/// Chunks a prompt of `tokens` makes at `rows` each, when up to `spare` more rows join the last one.
+inline int64_t chunk_count(int64_t tokens, int64_t rows, int64_t spare) {
+    return tokens <= rows + spare ? 1 : (tokens - spare + rows - 1) / rows;
+}
+
+/// Whether two cards read a prompt of `tokens` sooner in chunks of `longer` rows than of `rows`, by the times `cut` gives
+/// a chunk of `rows`.  Every chunk uploads its experts again, so longer chunks save uploads; but one card waits through
+/// the first chunk and the other through the last, the longer the more rows these have.  The times are start-up estimates
+/// that prompts on one card have shown low by up to two times, so the uploads saved must be worth twice that wait.
+inline bool longer_chunks_pay(const LayerCut& cut, int64_t tokens, int64_t rows, int64_t longer, int64_t spare) {
+    if (longer <= rows) return false;
+    constexpr double kMargin = 2.0;
+    const double saved = static_cast<double>(chunk_count(tokens, rows, spare) - chunk_count(tokens, longer, spare));
+    return saved * cut.uploading > kMargin * cut.computing * static_cast<double>(longer - rows) / static_cast<double>(rows);
 }
 
 }  // namespace basalt::core
