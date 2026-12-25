@@ -1836,21 +1836,19 @@ bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next, HistoryPlace pl
         if (r != nullptr) cards.push_back(r);
     uint64_t ram = 0;
     for (const OldGpuQwen4Runtime* r : cards) ram += r->kv_bytes(o_.max_context);
-    const uint64_t room = ram_for_experts(o_, gm_, 0).room;
     if (o_.kv_resident <= 0) {
         if (o_.max_context <= 2 * cells) return true;
         if (next != nullptr) {
             std::vector<HistoryCard> weighed(cards.size());
             for (size_t i = 0; i < cards.size(); ++i)
                 if (!cards[i]->history_card(cells, weighed[i])) return true;
-            const auto all = static_cast<double>(experts_bytes() + next->experts_bytes());
-            place = choose_history(weighed, {static_cast<double>(ram), all, static_cast<double>(room)}, o_.max_context, cells, shape_of(gm_) != kFlashShape);
+            place = choose_history(weighed, history_ram(o_, gm_, experts_bytes() + next->experts_bytes(), ram), o_.max_context, cells, shape_of(gm_) != kFlashShape);
         }
         (place.warn ? basalt::log::warn : basalt::log::info)("basalt generate", "%s", place.note.c_str());
         if (!place.in_ram) return true;
     }
     std::string why;
-    if (ram > room) why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
+    if (const uint64_t room = ram_for_experts(o_, gm_, 0).room; ram > room) why = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(ram) + " of RAM, and " + model::gib(room) + " are free beside the reserve";
     for (size_t i = 0; i < cards.size() && why.empty(); ++i) {
         const core::OnDevice on(cards[i]->dev_index_);
         const uint64_t bytes = cards[i]->kv_bytes(o_.max_context);
@@ -1860,6 +1858,7 @@ bool OldGpuQwen4Runtime::place_history(OldGpuQwen4Runtime* next, HistoryPlace pl
     if (why.empty()) return true;
     for (OldGpuQwen4Runtime* r : cards) r->history_.close(), r->history_cells_ = 0;
     if (o_.kv_resident > 0) return err_ = why + ": a lower --max-context or --kv int8 takes less", false;
+    if (place.needs_ram) return err_ = why + ", and VRAM does not hold it: " + (place.most > 0 ? "--max-context " + std::to_string(place.most) + " is the most there with this --kv" : "a lower --max-context or --kv int8 takes less"), false;
     basalt::log::warn("basalt generate", "%s: the K/V stays in VRAM", why.c_str());
     return true;
 }
@@ -5069,6 +5068,18 @@ RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_
         r.room = std::min(r.room, usable > later ? usable - later : 0);
     }
     r.experts = std::min(r.room, most);
+    return r;
+}
+
+HistoryRam history_ram(const Options& o, const core::ModelGeometry& gm, uint64_t all, uint64_t kv) {
+    constexpr uint64_t kSlack = 256ull << 20;   // what else may take RAM between this and the experts' turn
+    HistoryRam r;
+    r.kv = static_cast<double>(kv);
+    r.room = static_cast<double>(ram_for_experts(o, gm, 0).room);
+    r.experts = static_cast<double>(all);
+    r.beside = static_cast<double>(ram_for_experts(o, gm, all, kv + kSlack).room);
+    r.alone = static_cast<double>(ram_for_experts(o, gm, all).room);
+    r.file = static_cast<double>(file_bytes_per_token(gm.n_layers, gm.n_expert, gm.n_expert_used, all / static_cast<uint64_t>(std::max<int64_t>(gm.n_layers * gm.n_expert, 1)), 1.0));
     return r;
 }
 

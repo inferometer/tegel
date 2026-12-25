@@ -23,9 +23,9 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
-#include "models/qwen4exp/oldgpu_history_rule.hpp"
 // TEGEL-BEGIN: old-GPU Qwen4 capability/format/memory gate (model-owned extension planner)
 #if defined(BASALT_TEGEL_OLDGPU)
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "basalt/backend/cuda/probe.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/ext.hpp"
@@ -305,11 +305,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.context = o.max_context;
             popts.kv_resident = o.kv_resident;
             popts.history_moves = shape_of(gm) != kFlashShape;
-            oldgpu::HistoryPlace history;
-            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::ram_for_experts(o, gm, 0).room, &history);
-            popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
+            oldgpu::HistoryPlace history;
+            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::history_ram(o, gm, survey.experts_bytes, oldgpu::history_bytes(survey.geo, popts)), &history);
+            popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes);
             popts.ram_known = ram.known;
             popts.host_ram_bytes = ram.experts;
@@ -317,6 +317,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.conversation_ram_bytes = ram.conversations;
             const oldgpu::OldGpuPlan plan = oldgpu::plan_oldgpu(survey, card_surveys, popts);
             if (!plan.supported) {
+                if (history.warn) basalt::log::warn("basalt generate", "%s", history.note.c_str());
                 basalt::log::error("basalt generate", "%s", plan.reason.c_str());
                 return 2;
             }

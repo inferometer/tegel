@@ -89,6 +89,7 @@ struct PackSurvey {
     /// Bytes of active dense weights (dense section + the gguf tensors read in their own form) the cards load.
     uint64_t dense_load_bytes() const;
     uint64_t gguf_dense_bytes() const;
+    uint64_t largest_expert_bytes() const;
 };
 
 /// One target card's backend view.  `device` is the process-opened backend::Device (backend::cuda::open_cuda_device
@@ -103,6 +104,7 @@ struct DeviceSurvey {
 };
 
 struct HistoryPlace;   // oldgpu_history_rule.hpp
+struct HistoryRam;
 
 struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
@@ -149,10 +151,11 @@ RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t conte
 /// The longest context whose run fits `room` bytes, a multiple of 1024 tokens, at most the model's; 0: none does.
 int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room, int64_t resident = 0);
 
-/// The RAM that a long context's K/V takes, by --kv-resident or choose_history(); 0: it stays on the cards. `room`: the RAM there is
-/// for it and the experts. On one card the runtime does as this says; two are taken for equal, and it asks again when it has cut the
-/// layers. `place`: the choice and its note, when there was one.
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room, HistoryPlace* place = nullptr);
+/// The bytes of the K/V of `options.context` tokens.
+uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options);
+/// The RAM that a long context's K/V takes, by --kv-resident or choose_history(); 0: it stays on the cards. On one card the runtime
+/// does as this says; two are taken for equal, and it asks again when it has cut the layers. `place`: the choice, when there was one.
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, const HistoryRam& ram, HistoryPlace* place = nullptr);
 
 /// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
 /// on a card nor in RAM.

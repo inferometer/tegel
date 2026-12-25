@@ -731,30 +731,59 @@ void test_small_machines() {
         d.link_bytes = 12e9;
         return d;
     };
-    const uint64_t kv = 131072ull * 20480;
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, 20 * kGiB) == kv, "a K/V that the card cannot hold goes to RAM");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, 2 * kGiB) == 0, "not when RAM has no room for it");
-    check(history_in_ram(pack, {card(7 * kGiB)}, o, 40 * kGiB) == (weigh_history({[&] {
-              HistoryCard c;
-              c.room = 7.0 * kGiB - static_cast<double>(o.vram_reserve_bytes) - 1.0 * kGiB - static_cast<double>(pack.dense_load_bytes());
-              c.kv = static_cast<double>(kv), c.kept = 20480.0 * 20480, c.picked = 20480.0 * (pack.geo.idx_top_k + pack.geo.idx_block - 1);
-              c.experts = 10240.0 * static_cast<double>(pack.expert_blob_bytes), c.used = 40.0 * pack.geo.n_expert_used * static_cast<double>(pack.expert_blob_bytes);
-              c.link = 12e9;
-              return c;
-          }()}).ram() ? kv : 0), "one that fits goes by the runtime's rule");
-    DeviceSurvey fast = card(8 * kGiB);   // holds the K/V, which goes to RAM by the time it saves
-    fast.link_bytes = 60e9;
-    HistoryPlace moved, kept;
-    check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes, &moved) == kv && !moved.warn && contains(moved.note, "to RAM: in RAM it saves"), "a K/V goes to RAM when the experts fit beside it");
-    check(history_in_ram(pack, {fast}, o, kv + pack.experts_bytes - 1, &kept) == 0 && !kept.warn && contains(kept.note, "do not fit there beside it"), "and stays when they do not");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, kv) == kv, "one that the card cannot hold goes there without them");
-    check(history_in_ram(pack, {card(4 * kGiB)}, o, kv - 1, &kept) == 0 && kept.warn, "a K/V that fits nowhere is warned of");
-    check(history_in_ram(pack, {fast}, o, UINT64_MAX) == kv && history_in_ram(pack, {card(4 * kGiB)}, o, UINT64_MAX) == kv, "RAM that cannot be read counts as enough");
+    const uint64_t kv = history_bytes(pack.geo, o);
+    check(kv == 131072ull * 20480, "the K/V of 128K tokens");
+    const auto host = [&](double room, uint64_t of) {
+        HistoryRam r;
+        r.kv = static_cast<double>(of), r.room = room, r.experts = static_cast<double>(pack.experts_bytes);
+        r.alone = room, r.beside = std::max(0.0, room - r.kv);
+        r.file = static_cast<double>(file_bytes_per_token(pack.geo.n_layers, pack.geo.n_expert, pack.geo.n_expert_used, pack.expert_blob_bytes, 1.0));
+        return r;
+    };
+    HistoryPlace p;
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(20.0 * kGiB, kv), &p) == kv && p.needs_ram, "a K/V that the card cannot hold goes to RAM");
+    const DeviceSurvey tight = card(6 * kGiB + 512 * kMiB);
+    check(history_in_ram(pack, {tight}, o, host(20.0 * kGiB, kv), &p) == kv && p.needs_ram && p.most > 2 * shape::kHistoryCells && p.most < o.context, "a card just too small for it");
+    PlanOptions most = o;
+    most.context = p.most;
+    const bool holds = plan_oldgpu(pack, {tight}, most).supported;
+    most.context += 1024;
+    check(holds && !plan_oldgpu(pack, {tight}, most).supported, "holds the context it names and no longer one");
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(2.0 * kGiB, kv), &p) == 0 && p.warn, "not when RAM has no room for it");
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, host(static_cast<double>(UINT64_MAX), kv)) == kv, "RAM that cannot be read counts as enough");
+
+    // one that fits goes where a token takes less time: the CPU computes what no card holds, and what RAM lacks is read first
+    DeviceSurvey good = card(8 * kGiB);
+    good.link_bytes = 15.75e9;
+    check(history_in_ram(pack, {good}, o, host(40.0 * kGiB, kv), &p) == kv && !p.needs_ram && contains(p.note, "to RAM: in RAM it saves") && !contains(p.note, "SSD"), "with RAM for all: there");
+    check(history_in_ram(pack, {good}, o, host(static_cast<double>(pack.experts_bytes), kv), &p) == kv, "the experts on the card need no room in RAM");
+    check(history_in_ram(pack, {good}, o, host(8.0 * kGiB, kv), &p) == 0 && !p.warn && contains(p.note, "for experts from the SSD"), "with little RAM: on the card");
+    DeviceSurvey slow = good;
+    slow.link_bytes = 4e9;
+    check(history_in_ram(pack, {slow}, o, host(40.0 * kGiB, kv), &p) == 0 && contains(p.note, "to VRAM"), "behind a slow link: on the card");
+
+    // what the rule leaves on the card the plan accepts, a draft layer beside it or not
+    int refused = 0, on_card = 0;
+    for (const uint64_t drafter : {uint64_t{0}, uint64_t{627068249}})
+        for (const bool int8 : {false, true})
+            for (uint64_t mib = 5120; mib <= 11264; mib += 128)
+                for (int64_t context = 45056; context <= 1048576; context += context < 262144 ? 1024 : 8192) {
+                    PlanOptions c = o;
+                    c.context = context, c.drafter_bytes = drafter, c.copies_state = drafter > 0, c.kv = int8 ? "int8" : "fp16";
+                    DeviceSurvey d = card(mib * kMiB);
+                    d.link_bytes = 3e9;
+                    c.history_ram_bytes = history_in_ram(pack, {d}, c, host(static_cast<double>(UINT64_MAX), history_bytes(pack.geo, c)));
+                    if (c.history_ram_bytes > 0) continue;
+                    ++on_card;
+                    refused += plan_oldgpu(pack, {d}, c).supported ? 0 : 1;
+                }
+    check(on_card > 1000 && refused == 0, "the plan refuses none that the rule leaves on the card");
+
     PlanOptions given = o;
     given.kv_resident = 40960;
-    check(history_in_ram(pack, {card(7 * kGiB)}, given, 0) == kv, "--kv-resident says so");
+    check(history_in_ram(pack, {card(7 * kGiB)}, given, host(0, kv)) == kv, "--kv-resident says so");
     given.kv_resident = 0, given.history_moves = false;
-    check(history_in_ram(pack, {card(4 * kGiB)}, given, 20 * kGiB) == 0, "a model it is untested for keeps its K/V on the card");
+    check(history_in_ram(pack, {card(4 * kGiB)}, given, host(20.0 * kGiB, kv)) == 0, "a model it is untested for keeps its K/V on the card");
     const OldGpuPlan here = plan_oldgpu(pack, {card(7 * kGiB)}, o);
     o.history_ram_bytes = kv;
     const OldGpuPlan there = plan_oldgpu(pack, {card(7 * kGiB)}, o);

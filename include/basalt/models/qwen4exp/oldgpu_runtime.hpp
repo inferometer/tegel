@@ -29,6 +29,7 @@ struct Ops;
 namespace oldgpu {
 
 struct HistoryPlace;   // oldgpu_history_rule.hpp
+struct HistoryRam;
 
 struct Card {
     backend::Device* device = nullptr;
@@ -47,6 +48,8 @@ struct RamRoom {
 };
 /// `all`: the bytes of all experts; when they fit, conversations get what they leave. `history`: a K/V that will take RAM before them and has not yet.
 RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_t all, uint64_t history = 0);
+/// The RAM that choose_history() weighs, as it is now: for a K/V of `kv` bytes beside experts of `all`.
+HistoryRam history_ram(const Options& o, const core::ModelGeometry& gm, uint64_t all, uint64_t kv);
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).

@@ -277,29 +277,40 @@ int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int
     });
 }
 
-uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room, HistoryPlace* place) {
+uint64_t history_bytes(const backend_ext::Geometry& g, const PlanOptions& options) {
+    return g.qsa_interval > 0 ? static_cast<uint64_t>(g.n_layers / g.qsa_interval * options.context) * cell_bytes(g, options.kv == "int8") : 0;
+}
+
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, const HistoryRam& ram, HistoryPlace* place) {
     const backend_ext::Geometry& g = pack.geo;
     const int64_t kept = std::max(options.kv_resident, shape::kHistoryCells);
     if (kept >= options.context || cards.empty() || g.qsa_interval <= 0) return 0;
-    const uint64_t cell = cell_bytes(g, options.kv == "int8") * static_cast<uint64_t>(g.n_layers / g.qsa_interval);
-    const uint64_t all = static_cast<uint64_t>(options.context) * cell;
+    const uint64_t all = history_bytes(g, options);
     if (options.kv_resident > 0) return all;   // or the start fails
     if (options.context <= 2 * kept) return 0;
-    const double shares = options.split ? static_cast<double>(cards.size()) : 1.0;
+    const int64_t shares = options.split ? static_cast<int64_t>(cards.size()) : 1, layers = g.n_layers / shares;
+    const bool int8 = options.kv == "int8";
+    const uint64_t blob = pack.largest_expert_bytes();
+    const auto kv = [&](int64_t cells) { return static_cast<double>(static_cast<uint64_t>(layers / g.qsa_interval * cells) * cell_bytes(g, int8)); };
+    // what plan_oldgpu() counts beside the K/V, so that what it would refuse does not fit here either
+    const double run = static_cast<double>(run_bytes(g, layers, options.context, int8, options.copies_state, blob, kept).total()) - kv(kept);
     std::vector<HistoryCard> weighed;
-    for (const DeviceSurvey& d : cards) {
+    for (size_t i = 0; i < static_cast<size_t>(shares); ++i) {
+        const bool last = i + 1 == static_cast<size_t>(shares);
         HistoryCard c;
-        c.room = static_cast<double>(d.free_bytes) - static_cast<double>(options.vram_reserve_bytes) - 1073741824.0 - static_cast<double>(pack.dense_load_bytes()) / shares;
-        const double blob = static_cast<double>(pack.expert_blob_bytes * static_cast<uint64_t>(g.n_layers)) / shares;
-        c.experts = blob * static_cast<double>(g.n_expert);
-        c.used = blob * static_cast<double>(g.n_expert_used);
-        const auto kv = [&](int64_t cells) { return static_cast<double>(cell) * static_cast<double>(cells) / shares; };
+        c.room = static_cast<double>(cards[i].free_bytes) - static_cast<double>(options.vram_reserve_bytes + (last ? options.drafter_bytes : 0)) -
+                 static_cast<double>(pack.dense_load_bytes()) / static_cast<double>(shares) - run;
         c.kv = kv(options.context), c.kept = kv(kept), c.picked = kv(std::min<int64_t>(options.context, g.idx_top_k + g.idx_block - 1));
-        c.link = d.link_bytes;
+        c.experts = static_cast<double>(pack.experts_bytes) / static_cast<double>(shares);
+        c.used = c.experts * static_cast<double>(g.n_expert_used) / static_cast<double>(std::max<int64_t>(g.n_expert, 1));
+        c.link = cards[i].link_bytes;
         weighed.push_back(c);
-        if (!options.split) break;
     }
-    const HistoryPlace p = choose_history(weighed, {static_cast<double>(all), static_cast<double>(pack.experts_bytes), static_cast<double>(room)}, options.context, kept, options.history_moves);
+    HistoryPlace p = choose_history(weighed, ram, options.context, kept, options.history_moves);
+    if (const HistoryCard& c = weighed.front(); !options.split && c.kv > c.room) {
+        p.needs_ram = true;
+        p.most = longest_context(g, layers, int8, options.copies_state, blob, static_cast<uint64_t>(std::max(0.0, c.room + run)));
+    }
     if (place != nullptr) *place = p;
     return p.in_ram ? all : 0;
 }
@@ -307,7 +318,7 @@ uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>&
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
 // that go to the file is this power of the file's share of the experts, times what code, which uses the most, gives.
 uint64_t file_bytes_per_token(int64_t layers, int64_t n_expert, int64_t n_expert_used, uint64_t expert_bytes, double share) {
-    const double uses = static_cast<double>(layers * n_expert_used) * std::pow(share, 1.6) * (n_expert > 256 ? 0.53 : 0.28);
+    const double uses = static_cast<double>(layers * n_expert_used) * file_share(share) * (n_expert > 256 ? 0.53 : 0.28);
     return static_cast<uint64_t>(uses * static_cast<double>(expert_bytes));
 }
 
@@ -317,6 +328,10 @@ uint64_t PackSurvey::gguf_dense_bytes() const {
 }
 
 uint64_t PackSurvey::dense_load_bytes() const { return dense_bytes + gguf_dense_bytes(); }
+
+uint64_t PackSurvey::largest_expert_bytes() const {
+    return experts_layout.blob_bytes.empty() ? expert_blob_bytes : *std::max_element(experts_layout.blob_bytes.begin(), experts_layout.blob_bytes.end());
+}
 
 OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options) {
     OldGpuPlan plan;
@@ -464,9 +479,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                                   ? card.vram_budget_bytes - card.dense_required_bytes
                                   : 0;
         const int64_t layers = options.split ? pack.geo.n_layers / static_cast<int64_t>(cards.size()) : pack.geo.n_layers;
-        const uint64_t largest = pack.experts_layout.blob_bytes.empty()
-                                     ? plan.expert_blob_bytes
-                                     : *std::max_element(pack.experts_layout.blob_bytes.begin(), pack.experts_layout.blob_bytes.end());
+        const uint64_t largest = pack.largest_expert_bytes();
         const int64_t resident = options.history_ram_bytes > 0 ? std::max(options.kv_resident, shape::kHistoryCells) : 0;
         if (options.context > 0) card.run = run_bytes(pack.geo, layers, options.context, options.kv == "int8", options.copies_state, largest, resident);
         need_all += card.dense_required_bytes + card.run.total();
