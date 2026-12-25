@@ -1409,8 +1409,8 @@ Result qsa_prompt_attn_op(backend::Device& d, const QsaAttnPlan& plan, const Qsa
 }
 
 void load_qsa_kernels(QsaKvMode mode) {
-    oldgpu::load_kernels(qsa_index_append_kernel, qsa_select_scores_kernel<kScoreRows>, qsa_select_topk_kernel, qsa_select_maxima_kernel,
-                         qsa_select_deep_kernel);
+    oldgpu::load_kernels(norm_rope_kernel, qsa_index_append_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>,
+                         qsa_select_topk_kernel, qsa_select_maxima_kernel, qsa_select_deep_kernel);
     mode == QsaKvMode::INT8 ? oldgpu::load_kernels(qsa_append_int8_kernel) : oldgpu::load_kernels(qsa_append_f16_kernel);
 }
 

@@ -68,7 +68,7 @@ bool packed(QuantFormat f, int64_t cols) {
 }
 
 /// Loads the kernels a prompt chunk launches on this card.
-void load_prompt(const Products& p, int cc) {
+void load_prompt(const Products& p) {
     const PromptProductsArgs& a = p.size;
     std::set<std::tuple<int, bool, bool>> done;   // the tiles go by the format and by whether the rows are a multiple of 128
     const auto tiles = [&](QuantFormat f, int64_t rows, bool experts) {
@@ -91,7 +91,7 @@ void load_prompt(const Products& p, int cc) {
     }
     load_block_kernels();
     load_qsa_kernels(a.kv_mode);
-    load_prompt_qsa(a.kv_mode, cc >= kTensorCoreCc && !a.fp32);
+    load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32);
 }
 
 }  // namespace
@@ -124,7 +124,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
-    if (!args.matrices.empty()) load_prompt(*p, 10 * major + minor);
+    if (!args.matrices.empty()) load_prompt(*p);
     here = std::move(p);
     return {};
 }
