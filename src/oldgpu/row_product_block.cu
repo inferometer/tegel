@@ -2,6 +2,8 @@
 #include "oldgpu/row_fp4.cuh"
 #include "oldgpu/row_grid.cuh"
 #include "oldgpu/row_product.hpp"
+#include "oldgpu/row_spans_fp.cuh"
+#include "oldgpu/row_window.cuh"
 
 namespace basalt::oldgpu {
 namespace {
@@ -25,12 +27,13 @@ bool ampere() {
     return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 8;
 }
 
-/// Two weight rows a thread share its reads of the activations.  With a single row of activations that pays on the older
-/// cards only, and only in a matrix of enough rows to keep all threads busy.
+/// Windows by eights, the rest by fours and less.  Two weight rows a thread share its reads of the activations.  With a
+/// single row of activations that pays on the older cards only, and only in a matrix of enough rows to keep all threads busy.
 template <QuantFormat F>
 bool launch(const RowCall& c) {
     constexpr int T = 128;   // small blocks, so that a matrix of few rows spreads over the card
-    int at = launch_groups<F, 2, 4, T>(c, 0);
+    int at = row::launch_window<F, 3, 8, 128>(c);
+    at = launch_groups<F, 2, 4, T>(c, at);
     at = launch_groups<F, 2, 3, T>(c, at);
     at = launch_groups<F, 2, 2, T>(c, at);
     if (c.n_out >= 4096 && !ampere()) at = launch_groups<F, 2, 1, T>(c, at);

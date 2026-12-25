@@ -29,6 +29,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    void reading(int64_t tokens) override { long_ = tokens > Stage::kFewRows; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     bool logits(int row, std::vector<float>& out) override;
@@ -60,7 +61,7 @@ private:
 
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
 
-    /// A chunk's rows between the cards.
+    /// A chunk's rows between the cards: the residual, then the next layer's input.
     struct Crossing {
         float* rows = nullptr;
         cudaEvent_t given = nullptr, taken = nullptr;
@@ -70,6 +71,8 @@ private:
     platform::MappedFile map_;
     int64_t context_ = 0;
     int window_ = 1, chunk_ = 0;
+    bool long_ = false;                           ///< the prompt tokens read together take the prompt arithmetic
+    bool half_cores_ = false;                     ///< every card has FP16 tensor cores
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<Drafter> drafter_;
     Crossing crossing_[2];
