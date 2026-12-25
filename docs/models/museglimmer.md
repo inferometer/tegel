@@ -157,11 +157,22 @@ bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --g
   computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
-- **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32, with the same bits on every card and for the
-  CPU's MLPs. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
+- **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
+  every card and on the CPU. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores. How the model is spread over cards and host memory changes
   no bit.
 - **Limits.** One request at a time, FP16 keys and values, no images or video.
+
+What has run with the whole model, the 15.1 GB pack of the command above, all of it on builds from before the release and with
+4,096 tokens of context:
+
+- **GTX 1080** (8 GB, 35 of the 52 MLPs in host memory): the server with the drafter answered a question with three facts
+  correctly and wrote 256 tokens of code. Over 24 decoded tokens the logits have a mean KL divergence of 9e-6 to
+  llama.cpp's, over its ten most likely tokens.
+- **RTX 3070 with an RTX 2070 SUPER**: only the command line. A 3,172-token prompt gave the same logits, bit for bit, with two
+  different cuts and on the RTX 3070 alone with 25 MLPs in host memory. The drafter ran on one short prompt.
+- **Not tested:** the command above, which is the server on two cards; speed on two cards; a GeForce 10 card together with an
+  RTX card; whether both kinds of card give the same logits; longer contexts; conversations of many turns.
 
 ## Chat
 
