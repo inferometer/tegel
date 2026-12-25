@@ -160,7 +160,8 @@ and holds the hottest experts, and the second card holds and computes more of th
 each card runs a block of layers. Two cards need the mode named, as for every model. The main card's
 layers, context and buffers must fit it for `peer`, which a long `--max-context` can prevent; that start is refused with the
 sizes. `gpu-mode auto` computes them before the load and takes `peer` when they fit, else `split`. Prefer `peer`: on an RTX 3070 with an
-RTX 2070 SUPER a cold 65,535-token prompt read at 1,613 tok/s and decoded at 37.5, against 1,407 and 34.0 split.
+RTX 2070 SUPER a cold 65,535-token prompt read at 1,613 tok/s and decoded at 37.5, against 1,407 and 34.0 split (UD-Q4_K_XL converted
+with `--compat-bf16`, K/V in FP16, 128 tokens written, one run each, commit 6edb67c17).
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
