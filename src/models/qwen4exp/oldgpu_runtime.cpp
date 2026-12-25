@@ -136,7 +136,7 @@ struct ExpertLayoutRow {
 
 /// `f` on a thread of its own, or here where the system starts no more of them.
 template <class F>
-void run_beside(std::thread& t, const F& f) {
+void on_thread(std::thread& t, const F& f) {
     try {
         t = std::thread(f);
     } catch (const std::system_error&) {
@@ -157,7 +157,7 @@ bool in_parts(int rows, std::string& err, const Part& part) {
                                           errs[static_cast<size_t>(p)]);
     };
     std::vector<std::thread> others(static_cast<size_t>(parts));
-    for (int p = 1; p < parts; ++p) run_beside(others[static_cast<size_t>(p)], [&run, p] { run(p); });
+    for (int p = 1; p < parts; ++p) on_thread(others[static_cast<size_t>(p)], [&run, p] { run(p); });
     run(0);
     for (std::thread& t : others)
         if (t.joinable()) t.join();
@@ -2475,7 +2475,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
         err_ = n.err_;
         return false;
     }
-    run_beside(n.behind_, [&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
+    on_thread(n.behind_, [&n, rows, pos0, prompt] { n.behind_ok_ = n.take_over(rows, pos0, prompt); });
     return true;
 }
 
