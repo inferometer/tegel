@@ -38,6 +38,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/copy_crew.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/expert_uploads.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
