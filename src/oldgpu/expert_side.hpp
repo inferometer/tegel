@@ -3,10 +3,8 @@
 // go back there.
 #pragma once
 
-#include "backend/common/mx_gemm.hpp"
 #include "basalt/core/expert_card.hpp"
-#include "models/mistral5/oldgpu/prompt_experts.hpp"
-#include "models/mistral5/pack.hpp"
+#include "oldgpu/expert_product.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,18 +15,16 @@
 #include <vector>
 
 namespace basalt::oldgpu {
-using models::mistral5::Geometry, models::mistral5::ExpertLayer, models::mistral5::oldgpu::PromptExperts;
 
 class ExpertSide {
 public:
     struct Setup {
-        const Geometry* geo = nullptr;
+        const ExpertModel* model = nullptr;
         int max_rows = 0;
         int device = 0;
         cudaStream_t stream = nullptr;           ///< the main card's; a helper makes its own
         bool helper = false;
-        bool int8 = false;                       ///< long chunks run on the int8 cores
-        size_t blob_bytes = 0;
+        bool rounds = false;                     ///< long chunks take the rounded products
         int parts = 0;                           ///< of the upload ring
     };
     struct Group {                               ///< an expert's pairs
@@ -37,8 +33,8 @@ public:
     };
     /// A layer's rows and where its pairs' results go, on the main card and in page-locked memory every card reads.
     struct Rows {
-        int rows = 0;
-        bool rounded = false;                    ///< on the int8 cores
+        int layer = 0, rows = 0;
+        bool rounded = false;
         const float *x = nullptr, *host_x = nullptr;
         float *out = nullptr, *host_out = nullptr;
     };
@@ -63,17 +59,14 @@ public:
     double link = 1.0;                           ///< its share of the uploads, by its link's speed
 
 private:
-    /// Pairs a launch takes, the hidden rows' buffer: any expert's of a chunk, and many experts' of a short one.
-    static int most_items(const Setup& s) { return std::min(std::max(4096, s.max_rows), s.max_rows * s.geo->n_used); }
-
-    backend::mx::Runs append(const std::vector<Group>& g, size_t from, size_t to, const std::vector<const uint8_t*>& blobs);
+    /// Pairs a launch takes: any expert's of a chunk, and many experts' of a short one.
+    static int most_pairs(const Setup& s) { return std::min(std::max(4096, s.max_rows), s.max_rows * s.model->shape().n_used); }
+    /// An expert's room in the upload ring, one stride for every layer.
+    static size_t room(const Setup& s) { return (s.model->shape().largest(true) + 255) / 256 * 256; }
 
     Setup s_;
-    int n_in_ = 0, n_ff_ = 0, k_ = 0;
-    backend::mx::Item *items_h_ = nullptr, *items_d_ = nullptr;
-    int n_items_ = 0;
-    float* hidden_ = nullptr;
-    std::unique_ptr<PromptExperts> int8_;
+    int n_in_ = 0;
+    std::unique_ptr<ExpertProduct> product_;
     // a helper's
     float *x_ = nullptr, *out_ = nullptr;
     int32_t* pair_of_ = nullptr;                 ///< page-locked, by launched pair in order

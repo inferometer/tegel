@@ -5,7 +5,7 @@
 //   * a row dot keeps 32 FP32 lanes (lane l takes elements l, l + 32, ... with one FMA each) and adds them pairwise at
 //     distance 16, 8, 4, 2, 1;
 //   * a weight is rounded as in lowbit_decode.hpp (K-quants with a minimum use one FMA);
-//   * SiLU and the capped squared ReLU are the polynomials below, built from FMAs only.
+//   * SiLU, the capped squared ReLU and the soft-capped SwiGLU are the polynomials below, built from FMAs only.
 #pragma once
 
 #include <cmath>
@@ -61,8 +61,8 @@ EXPERT_HD inline float pow2(int32_t n) {
 #endif
 }
 
-/// x / (1 + exp(-x)), the exponent clamped to the normal range.
-EXPERT_HD inline float silu(float x) {
+/// 1 + exp(-x), the exponent clamped to the normal range.
+EXPERT_HD inline float one_plus_exp_neg(float x) {
     float y = -x;
     y = y < kExpLo ? kExpLo : y;
     y = y > kExpHi ? kExpHi : y;
@@ -73,12 +73,13 @@ EXPERT_HD inline float silu(float x) {
 #endif
     float r = fma32(n, -kLn2Hi, y);
     r = fma32(n, -kLn2Lo, r);
-    return x / fma32(exp_poly(r), pow2(static_cast<int32_t>(n)), 1.0f);
+    return fma32(exp_poly(r), pow2(static_cast<int32_t>(n)), 1.0f);
 }
+/// x / (1 + exp(-x)).
+EXPERT_HD inline float silu(float x) { return x / one_plus_exp_neg(x); }
 
-/// max(cap * tanh(x / cap), 0)^2.  tanh(y) = m / (m + 2) with m = exp(2y) - 1, which keeps small y exact.
-EXPERT_HD inline float relu2_capped(float x, float cap) {
-    if (!(x > 0.0f)) return 0.0f;
+/// cap * tanh(x / cap) for x >= 0.  tanh(y) = m / (m + 2) with m = exp(2y) - 1, which keeps small y exact.
+EXPERT_HD inline float softcap_positive(float x, float cap) {
     float y = 2.0f * (x / cap);
     y = y > kTanhHi ? kTanhHi : y;
 #if defined(__CUDA_ARCH__)
@@ -90,8 +91,32 @@ EXPERT_HD inline float relu2_capped(float x, float cap) {
     r = fma32(n, -kLn2Lo, r);
     const float scale = pow2(static_cast<int32_t>(n));
     const float m = fma32(exp_slope(r) * r, scale, scale - 1.0f);
-    const float v = cap * (m / (m + 2.0f));
+    return cap * (m / (m + 2.0f));
+}
+/// max(cap * tanh(x / cap), 0)^2.
+EXPERT_HD inline float relu2_capped(float x, float cap) {
+    if (!(x > 0.0f)) return 0.0f;
+    const float v = softcap_positive(x, cap);
     return v * v;
 }
+/// cap * tanh(x / cap).
+EXPERT_HD inline float softcap(float x, float cap) { return x < 0.0f ? -softcap_positive(-x, cap) : softcap_positive(x, cap); }
+/// softcap(g) / (1 + exp(-g)) * softcap(u): SwiGLU with a cap on each factor.
+EXPERT_HD inline float swiglu_softcapped(float g, float u, float gate_cap, float up_cap) {
+    return softcap(g, gate_cap) / one_plus_exp_neg(g) * softcap(u, up_cap);
+}
+
+/// Where an MXFP4 matrix stored by column has its bytes, as many as by row; rows and cols are multiples of 32.  The
+/// scale bytes come first, a run of all rows for each 32 columns.  Then every lane has its columns one after another,
+/// l, l + 32, ...: a column's codes, 16 bytes for 32 rows, the first 16 rows in the low nibbles.
+struct ByColumn {
+    int rows = 0, cols = 0;
+    EXPERT_HD int64_t scale(int r, int c) const { return static_cast<int64_t>(c / 32) * rows + r; }
+    EXPERT_HD int64_t code(int r, int c) const {
+        const int64_t blocks = cols / 32;
+        return blocks * rows + (c % 32 * blocks + c / 32) * (rows / 2) + r / 32 * 16 + r % 16;
+    }
+    EXPERT_HD static int shift(int r) { return (r & 16) >> 2; }   ///< of the nibble in its byte
+};
 
 }  // namespace basalt::backend::expert_math
