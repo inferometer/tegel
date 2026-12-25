@@ -4743,6 +4743,7 @@ int OldGpuQwen4Runtime::generate() {
         return true;
     };
     reading(n_prompt);
+    coming({prompt.data(), static_cast<size_t>(n_prompt)});
     for (int64_t p0 = 0; p0 < n_prompt;) {
         const int rows = next_rows(n_prompt - p0);
         if (!feed(prompt.data() + p0, rows, true)) {
@@ -4752,6 +4753,7 @@ int OldGpuQwen4Runtime::generate() {
         }
         p0 += rows;
     }
+    coming({});
     const int prompt_row = last_rows_ - 1;
     int32_t next = -1;
     if (!likeliest(prompt_row, next)) {
