@@ -147,7 +147,14 @@ endif()
 # TEGEL-END
 add_library(kernels STATIC ${_kernels_sources})
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
-add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
+# TEGEL-BEGIN: old-GPU profiles replace the FP8/FP4 tile experts with a refusing stub
+if(BASALT_TEGEL_OLDGPU)
+  set(_moe_tile_src src/oldgpu/stubs/moe_tile_stub.cu)
+else()
+  set(_moe_tile_src src/kernels/cuda/moe_tile.cu)
+endif()
+# TEGEL-END
+add_library(kernels_tile STATIC ${_moe_tile_src} src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
