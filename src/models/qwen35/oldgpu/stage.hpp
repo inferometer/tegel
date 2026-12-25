@@ -119,6 +119,7 @@ private:
     bool mlp_weights(const std::string& p, Layer& l, bool card, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
+    size_t arena_need() const;
 
     // a piece's rows from normed_ to `out`; `cores`: see Dense::run
     bool recurrent(const Layer& l, float* out, int rows, bool window, bool cores, std::string& err);
@@ -133,10 +134,12 @@ private:
     bool last() const { return s_.last == s_.pack->geo.n_layers; }
 
     Setup s_;
-    bool counting_ = false;                  ///< room() counts and gives nothing (need)
-    uint64_t counted_ = 0;
+    bool counting_ = false;                  ///< room() counts and gives nothing
+    uint8_t* arena_ = nullptr;               ///< every weight and buffer room() gives
+    size_t arena_bytes_ = 0, used_ = 0;
+    uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
     cudaStream_t stream_ = nullptr;
-    std::vector<void*> owned_, owned_host_;
+    std::vector<void*> owned_host_;
     std::vector<Layer> layers_;
     int n_recurrent_ = 0, n_attention_ = 0;  ///< the drafter's layer among the latter
     basalt::oldgpu::gdn::Shape gdn_;

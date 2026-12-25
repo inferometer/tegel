@@ -31,7 +31,7 @@ Stage::~Stage() {
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
-    for (void* p : owned_) backend::WeightMemory::instance().free(p);
+    cudaFree(arena_);
     for (void* p : owned_host_) cudaFreeHost(p);
     cudaStreamDestroy(stream_);
 }
@@ -40,11 +40,12 @@ Stage::~Stage() {
 
 template <class T>
 bool Stage::room(T*& p, size_t count, const char* what, std::string& err) {
-    if (counting_) return counted_ += count * sizeof(T) + backend::WeightMemory::kAlign, true;
-    void* v = nullptr;
-    if (!good(backend::WeightMemory::instance().alloc(&v, count * sizeof(T)), what, err)) return false;
-    owned_.push_back(v);
-    p = static_cast<T*>(v);
+    constexpr size_t kAlign = backend::WeightMemory::kAlign;
+    const size_t at = used_;
+    used_ += (count * sizeof(T) + kAlign - 1) / kAlign * kAlign;
+    if (counting_) return true;
+    if (used_ > arena_bytes_) return err = std::string(what) + ": past the memory planned for the stage", false;
+    p = reinterpret_cast<T*>(arena_ + at);
     return true;
 }
 
@@ -171,7 +172,7 @@ bool Stage::buffers(std::string& err) {
     attend_scratch_ = scratch;
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk;
-    counted_ += counting_ ? dense_room_.bytes() : 0;
+    beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
     if (last()) {
         const size_t vocab = static_cast<size_t>(g.n_vocab);
@@ -183,7 +184,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     }
     if (host_place_ > 0) {
-        counted_ += counting_ ? 2 * host_place_ : 0;
+        beside_ += 2 * (host_place_ + backend::WeightMemory::kPage);
         if (!host_room(mlp_h_, W * E, err)) return false;
     }
     if (counting_) return true;
@@ -201,11 +202,16 @@ bool Stage::buffers(std::string& err) {
     return good(cudaMemcpy(turns_, turns.data(), turns.size() * 4, cudaMemcpyHostToDevice), what, err);
 }
 
+/// The arena's bytes: the driver's whole pages, and room for the kernels' last loads, which may run past a piece.
+size_t Stage::arena_need() const {
+    constexpr size_t kPage = backend::WeightMemory::kPage;
+    return (used_ + backend::WeightMemory::kReadPast + kPage - 1) / kPage * kPage;
+}
+
 uint64_t Stage::need(const Setup& s, std::string& err) {
     Stage t;
     t.counting_ = true;
-    if (!t.open(s, err)) return 0;
-    return t.counted_ + backend::WeightMemory::kBlock;
+    return t.open(s, err) ? t.arena_need() + t.beside_ : 0;
 }
 
 bool Stage::open(const Setup& s, std::string& err) {
@@ -216,8 +222,14 @@ bool Stage::open(const Setup& s, std::string& err) {
     gdn_ = {g.gdn_k_heads, g.gdn_v_heads, g.eps};
     attn_.heads = g.n_head, attn_.kv_heads = g.n_kv, attn_.eps = g.eps, attn_.rot = g.rope.rot;
     if (counting_) return load(err) && buffers(err);
+    Stage plan;
+    plan.counting_ = true;
+    if (!plan.open(s, err)) return false;
+    arena_bytes_ = plan.arena_need();
     const core::OnDevice on(s.device);
-    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !load(err) || !buffers(err)) return false;
+    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
+        !good(cudaMalloc(reinterpret_cast<void**>(&arena_), arena_bytes_), "the layers' memory", err) || !load(err) || !buffers(err))
+        return false;
     const auto ready = [&](Layer& l) {
         for (Matrix* m : {&l.qkv, &l.z, &l.ab, &l.out, &l.q, &l.k, &l.v, &l.o})
             if (m->w != nullptr) dense_.load(*m);

@@ -20,7 +20,7 @@ python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-Q3_K_XL.gguf --out Qwen3.
 ## Cards
 
 - **Two cards:** `--gpu 0,1 --gpu-mode split`. The first card holds the first layers and the second the rest with the output head and
-  the drafter. The cut leaves both cards the same free memory; `--gpu-share` sets it by hand. While the second card reads one
+  the drafter. The faster card gets more layers, as far as both cards hold theirs; `--gpu-share` sets the cut by hand. While the second card reads one
   chunk of a prompt, the first already works on the next.
 - **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU computes them; for a
   prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512).
