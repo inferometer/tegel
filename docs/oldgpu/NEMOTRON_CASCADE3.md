@@ -1,0 +1,43 @@
+# Nemotron Cascade 3 on GTX 10, RTX 20 and RTX 30 cards
+
+An old-GPU build runs [Nemotron Cascade 3](../models/nemotron-cascade3.md) on a runtime of its own,
+`src/models/nemotronh/oldgpu`, with the shared kernels of `src/oldgpu`. This page says how its output is computed and how it
+compares with llama.cpp.
+
+## Output
+
+- Generated tokens, and prompts that add up to 64 tokens to a conversation, are computed in FP32. Their bits do not depend on how the
+  tokens are divided into calls or on whether the card or the CPU computes an expert.
+- A longer prompt rounds the activations for the integer products, to 16 bits before the Q8_0 matrices and to 8 bits before the
+  experts, and uses FP16 tensor cores for attention. All its tokens are computed that way, whatever the chunk size.
+- Attention uses the tensor cores only when every card of the run has them (RTX 20 and later).
+
+## Checked against llama.cpp
+
+The reference is llama.cpp at commit 29b52d398 on the CPU, with the GGUF the pack was made from (Q8_0 matrices, Q4_0 experts).
+llama.cpp's CPU path rounds the inputs of every quantized matrix to 8 bits. For the exact reference the Q8_0 matrices, all but the token
+table, were unpacked to FP32 in the GGUF, so that their inputs are not rounded. The experts were left in Q4_0: their inputs are
+still rounded.
+
+Compared were the full logits of one text on an RTX 2070 SUPER, engine commit 816fcc27b with an added dump of the layers' outputs:
+
+| Engine against | Tokens | Mean KL | Median | Largest | Same top token |
+|---|---|---|---|---|---|
+| FP32 matrices | 298, read as one prompt | 0.0026 | 0.0006 | 0.082 | 293 of 298 |
+| FP32 matrices | 62, read one at a time | 0.0038 | 0.0017 | 0.032 | 60 of 62 |
+| the GGUF as it is | 298, read as one prompt | 0.041 | 0.020 | 0.52 | 266 of 298 |
+
+The output of each of the 52 layers was compared for the first 8 tokens, by its relative error (root mean square):
+
+- With FP32 matrices the first layer, a Mamba-2 layer, agrees to four decimals for all 8 tokens. The first difference comes with
+  the first expert layer, 0.001 to 0.006, where llama.cpp rounds.
+- With the GGUF as it is, the first layer already differs by 0.006 to 0.010. Rounding the inputs in a double-precision
+  recomputation of that layer gives the same size.
+- The error jumps in single rows where one expert of the six differs: 9 of 184 choices. In 8 of them the sixth and the seventh score lie closer
+  together than the scores of the two programs.
+
+Not covered: other texts, anything past token 300, prompts of more than one chunk, llama.cpp's CUDA path, and logits from a GTX 10
+or RTX 30 card or from two cards.
+
+The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
+RTX 3070.
