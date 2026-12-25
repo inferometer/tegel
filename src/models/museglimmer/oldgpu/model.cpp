@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
 #include <utility>
 
 namespace basalt::models::museglimmer::oldgpu {
@@ -22,6 +25,13 @@ std::string gib(uint64_t b) {
     char t[32];
     std::snprintf(t, sizeof t, "%.2f GiB", static_cast<double>(b) / kGiB);
     return t;
+}
+
+/// Whether two cards are of one kind, and so equally fast.
+bool alike(int a, int b) {
+    cudaDeviceProp p, q;
+    return cudaGetDeviceProperties(&p, a) == cudaSuccess && cudaGetDeviceProperties(&q, b) == cudaSuccess && std::strcmp(p.name, q.name) == 0 &&
+           p.multiProcessorCount == q.multiProcessorCount && p.memoryBusWidth == q.memoryBusWidth;
 }
 
 bool free_bytes(int device, uint64_t& bytes, std::string& err) {
@@ -90,10 +100,17 @@ bool Model::choose(const model::LoadRequest& req, Cut& cut) {
     const bool wanted = req.draft && pack_.geo.draft.layers > 0, split = cards.size() > 1;
     int most = split ? layers - 1 : layers, least = split ? 1 : layers;
     if (split && req.gpus.given.size() == 2) most = least = std::clamp(static_cast<int>(req.gpus.given[0] * layers + 0.5), 1, layers - 1);
+    // The first card takes all it has room for. Two of a kind share evenly: they take turns with a token wherever the cut is,
+    // but read a prompt at the same time.
+    const int from = split && least < most && alike(cards[0].device, cards[1].device) ? layers / 2 : most;
+    std::vector<int> firsts(static_cast<size_t>(most - least + 1));   // the cuts, best first
+    std::iota(firsts.rbegin(), firsts.rend(), least);
+    std::stable_sort(firsts.begin(), firsts.end(), [&](int a, int b) { return std::abs(a - from) < std::abs(b - from); });
     for (const bool draft : {true, false}) {
         if (draft && !wanted) continue;
         for (int hosted = 0; hosted <= most; ++hosted)
-            for (int first = most; first >= std::max(least, hosted); --first) {
+            for (const int first : firsts) {
+                if (first < hosted) continue;
                 bool yes = false;
                 if (!fits({first, hosted, draft}, yes)) return false;
                 if (!yes) continue;
