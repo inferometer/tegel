@@ -62,7 +62,7 @@ bool Memory::cells(SegKv& kv, int64_t cap, size_t width, std::string& err) {
     return counting || (good(cudaMemset(k, 0, 2 * n), "the KV cache", err) && good(cudaMemset(v, 0, 2 * n), "the KV cache", err));
 }
 
-bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err) {
+bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n, const float*& out, std::string& err, float plus) {
     const TensorRef* t = pack.find(name);
     const bool halves = t != nullptr && t->type == basalt::oldgpu::kBf16;
     if (t == nullptr || (t->type != kF32 && !halves) || t->bytes != static_cast<uint64_t>(n) * (halves ? 2 : 4))
@@ -71,9 +71,23 @@ bool Memory::f32(const Pack& pack, const uint8_t* file, const std::string& name,
     if (!take(d, static_cast<size_t>(n), name, err)) return false;
     out = d;
     if (counting) return true;
-    std::vector<float> wide(halves ? static_cast<size_t>(n) : 0);
-    for (size_t i = 0; i < wide.size(); ++i) wide[i] = bf16_to_fp32(read_u16(file + t->offset + 2 * i));
-    return good(cudaMemcpy(d, halves ? static_cast<const void*>(wide.data()) : file + t->offset, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
+    std::vector<float> wide(static_cast<size_t>(n));
+    if (!halves) std::memcpy(wide.data(), file + t->offset, wide.size() * 4);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = (halves ? bf16_to_fp32(read_u16(file + t->offset + 2 * i)) : wide[i]) + plus;
+    return good(cudaMemcpy(d, wide.data(), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
+}
+
+/// The NVFP4 release's own layout: a layer's norms hold w of the factor 1 + w, and the pairs that rotate lie 64 values apart.
+/// A GGUF holds the factor, and the pairs side by side.
+static bool as_released(const Pack& p) { return p.find("blk.0.attn_qgkv.weight") != nullptr; }
+
+static bool newer_form(const TensorRef* t) { return t != nullptr && basalt::oldgpu::block_type(t->type) != t->type; }
+
+/// The rows of the embedding or the head: NVFP4 planes fill the vocabulary's up to whole tiles.
+static int64_t vocab_rows(const Pack& pack, const std::string& name) {
+    const TensorRef* t = pack.find(name + ".weight");
+    const uint64_t n = static_cast<uint64_t>(pack.geo.n_vocab);
+    return static_cast<int64_t>(newer_form(t) && t->shape.size() == 2 && t->shape[1] > n && t->shape[1] - n < 128 ? t->shape[1] : n);
 }
 
 /// A matrix in a newer card's form and the FP32 scale beside it.
@@ -119,6 +133,7 @@ bool Memory::find(const Pack& pack, const uint8_t* file, const std::string& name
 }
 
 bool Memory::matrix(const Pack& pack, const uint8_t* file, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int part, int parts) {
+    if (parts == 1 && newer_form(pack.find(name))) return rows(pack, file, name.substr(0, name.rfind('.')), n_out, 0, n_out, n_in, true, out, err);
     if (!find(pack, file, name, n_out, n_in, out, err, parts)) return false;
     const size_t held = matrix_bytes(out.type, n_out, n_in);
     const uint8_t* from = out.w;
@@ -167,6 +182,7 @@ Stage::~Stage() {
 bool Stage::load(std::string& err) {
     const Pack& p = *s_.pack;
     const int64_t E = g_.n_embd, q = static_cast<int64_t>(g_.n_head) * g_.hd, kv = static_cast<int64_t>(g_.n_kv) * g_.hd;
+    const float centered = as_released(p) ? 1.0f : 0.0f;
     for (int i = s_.first; i < s_.last; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         const int at = i - s_.first;
@@ -174,9 +190,9 @@ bool Stage::load(std::string& err) {
         l.sh = g_.shape(i);
         if (at * s_.hosted / layers() != (at + 1) * s_.hosted / layers()) l.hosted = at * s_.hosted / layers();
         const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to, bool card = true) {
-            const TensorRef* t = p.find(b + name + ".weight");
-            if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return mem_.rows(p, s_.file, b + name, n_out, 0, n_out, n_in, card, to, err);
-            return card ? mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err) : mem_.find(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
+            if (card) return mem_.matrix(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
+            if (newer_form(p.find(b + name + ".weight"))) return mem_.rows(p, s_.file, b + name, n_out, 0, n_out, n_in, false, to, err);
+            return mem_.find(p, s_.file, b + name + ".weight", n_out, n_in, to, err);
         };
         const auto mlp = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return m(name, n_out, n_in, to, l.hosted < 0); };
         const auto attention = [&] {
@@ -184,7 +200,7 @@ bool Stage::load(std::string& err) {
             const auto part = [&](int64_t first, int64_t n_out, Matrix& to) { return mem_.rows(p, s_.file, b + "attn_qgkv", 2 * (q + kv), first, n_out, E, true, to, err); };
             return part(0, q, l.q) && part(q, q, l.gate) && part(2 * q, kv, l.k) && part(2 * q + kv, kv, l.v);
         };
-        const auto n = [&](const char* name, const float*& to) { return mem_.f32(p, s_.file, b + name + ".weight", E, to, err); };
+        const auto n = [&](const char* name, const float*& to) { return mem_.f32(p, s_.file, b + name + ".weight", E, to, err, centered); };
         if (!attention() || !m("attn_output", E, q, l.o) || !mlp("ffn_gate", g_.n_ff, E, l.mlp.gate) || !mlp("ffn_up", g_.n_ff, E, l.mlp.up) ||
             !mlp("ffn_down", E, g_.n_ff, l.mlp.down) || !n("attn_norm", l.attn_norm) || !n("post_attention_norm", l.post_attn) ||
             !n("ffn_norm", l.ffn_norm) || !n("post_ffw_norm", l.post_ffw))
@@ -198,9 +214,9 @@ bool Stage::load(std::string& err) {
         layers_.push_back(l);
     }
     const bool ends = s_.last == g_.n_layers;
-    return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err) &&
-           (!ends || (p.find("output.scale") != nullptr ? mem_.rows(p, s_.file, "output", g_.n_vocab, 0, g_.n_vocab, E, true, head_, err)
-                                                        : mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err)));
+    return mem_.f32(p, s_.file, ends ? "output_norm.weight" : "blk." + std::to_string(s_.last) + ".attn_norm.weight", E, next_norm_, err, ends ? 0.0f : centered) &&
+           (!ends || (newer_form(p.find("output.weight")) ? mem_.rows(p, s_.file, "output", vocab_rows(p, "output"), 0, g_.n_vocab, E, true, head_, err)
+                                                          : mem_.matrix(p, s_.file, "output.weight", g_.n_vocab, E, head_, err)));
 }
 
 bool Stage::buffers(std::string& err) {
@@ -271,7 +287,7 @@ bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err) {
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
     float scale = 1.0f;
-    if (t != nullptr && basalt::oldgpu::block_type(t->type) != t->type) return find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) != nullptr;
+    if (newer_form(t)) return find_form(pack, file, "token_embd", vocab_rows(pack, "token_embd"), g.n_embd, scale, err) != nullptr;
     if (t != nullptr && t->type == basalt::oldgpu::kBf16 && t->bytes == basalt::oldgpu::form_bytes(t->type, g.n_vocab, g.n_embd)) return true;
     return err = "this card's runtime reads token_embd.weight in BF16, or in NVFP4 planes, FP8 or int8 rows with one FP32 scale", false;
 }
@@ -280,15 +296,16 @@ bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens
     const TensorRef* t = pack.find("token_embd.weight");
     const Geometry& g = pack.geo;
     const size_t E = static_cast<size_t>(g.n_embd);
-    if (basalt::oldgpu::block_type(t->type) != t->type) {
+    if (newer_form(t)) {
         float scale = 1.0f;
-        if (find_form(pack, file, "token_embd", g.n_vocab, g.n_embd, scale, err) == nullptr) return false;
+        const int64_t held = vocab_rows(pack, "token_embd");
+        if (find_form(pack, file, "token_embd", held, g.n_embd, scale, err) == nullptr) return false;
         const auto type = static_cast<backend::QuantFormat>(basalt::oldgpu::block_type(t->type));
         const size_t values = static_cast<size_t>(backend::lowbit::block_elems(type)), bytes = static_cast<size_t>(backend::lowbit::block_bytes(type));
         std::vector<uint8_t> blocks(E / values * bytes);
         for (int r = 0; r < rows; ++r) {
             if (tokens[r] < 0 || tokens[r] >= g.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-            basalt::oldgpu::to_blocks(t->type, file + t->offset, g.n_vocab, g.n_embd, tokens[r], 1, blocks.data());
+            basalt::oldgpu::to_blocks(t->type, file + t->offset, held, g.n_embd, tokens[r], 1, blocks.data());
             for (size_t i = 0; i < E; ++i) out[static_cast<size_t>(r) * E + i] = scale * backend::lowbit::decode_elem(type, blocks.data() + i / values * bytes, static_cast<int>(i % values));
         }
         return true;
@@ -340,7 +357,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
     Prepare p;
     p.q = q_, p.k = k_, p.v = v_, p.q_out = q_;
     p.q_scale = g_.q_scale / std::sqrt(static_cast<float>(g_.hd)), p.eps = g_.rms_eps;
-    p.pos0 = pos0, p.rope = rope_, p.adjacent = true, p.sh = l.sh, p.kv = l.kv;
+    p.pos0 = pos0, p.rope = rope_, p.adjacent = !as_released(*s_.pack), p.sh = l.sh, p.kv = l.kv;
     prepare(p, rows, stream_);
     Attend a;
     a.q = q_, a.pos0 = pos0, a.gate = gate_, a.sh = l.sh, a.kv = l.kv, a.out = gate_;
