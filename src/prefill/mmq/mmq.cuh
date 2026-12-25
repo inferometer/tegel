@@ -215,6 +215,14 @@ static constexpr bool mmq_arch_dp4a = false;
 #endif
 template <bool dots>
 static constexpr bool mmq_on_dp4a = dots || mmq_arch_dp4a;
+// Whether this build has the `dots` form: only one with sm_75 in its list does.
+static constexpr bool mmq_dots_built = [] {
+#if defined(BASALT_TEGEL_OLDGPU)
+    for (const int arch : {__CUDA_ARCH_LIST__})
+        if (arch == 750) return true;
+#endif
+    return false;
+}();
 static constexpr __host__ __device__ int mmq_blocks_per_sm(ggml_type type, int J, bool fallback, bool dots) {
     return dots || mmq_arch_dp4a ? 2 : ggml_cuda_mmq_get_occupancy(type, J, fallback);
 }
@@ -1140,9 +1148,9 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 template <class F>
 static void mmq_with_form(const int64_t nrows_x, F && f) {
     const auto with_dots = [&](auto fallback) {
-#if defined(BASALT_TEGEL_OLDGPU)
-        if (ggml_cuda_takes_dots()) return f(fallback, std::true_type{});
-#endif
+        if constexpr (mmq_dots_built) {
+            if (ggml_cuda_takes_dots()) return f(fallback, std::true_type{});
+        }
         f(fallback, std::false_type{});
     };
     nrows_x % 128 == 0 ? with_dots(std::false_type{}) : with_dots(std::true_type{});
