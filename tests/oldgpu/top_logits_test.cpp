@@ -91,7 +91,7 @@ void test_lists(Card& card) {
                 const TopLogit* head = got.data() + r * top_room(n);
                 const long long from = std::count_if(x, x + cols, [&](float v) { return v >= head->value; });
                 check(head->index == from && from >= std::min(n, cols), what + ": as many values as there are from the lowest on");
-                if (r == 0 && cols > 100000) check(head->index < top_room(n), what + ": a usual row has room");
+                if (r == 0 && n <= basalt::oldgpu::most_top(cols)) check(head->index < top_room(n), what + ": a usual row has room");
                 const ShortList s = listed(got, r, n);
                 bool same = true;
                 for (size_t i = 0; i < s.ids.size(); ++i)

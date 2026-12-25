@@ -2442,9 +2442,10 @@ bool OldGpuQwen4Runtime::hand_on(int rows, int64_t pos0, bool prompt, bool aside
         err_ = std::string("R to the next card: ") + cuda_text(e);
         return false;
     }
-    if (n.run_stage(rows, pos0, prompt)) return true;
-    err_ = n.err_;
-    return false;
+    const bool ok = n.run_stage(rows, pos0, prompt);
+    n.beside_ = nullptr;   // a stage that failed early may have left it
+    if (!ok) err_ = n.err_;
+    return ok;
 }
 
 bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool aside) {
@@ -2536,8 +2537,11 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
     out = {};
     const core::OnDevice on(dev_index_);
     if (!compute_logits(row)) return false;
-    if (n > kMostTop || n_vocab_ > basalt::oldgpu::kTopCols) return true;
+    int most = basalt::oldgpu::most_top(static_cast<int>(head_rows_));
+    if (head_peer_ != nullptr) most = std::min(most, basalt::oldgpu::most_top(static_cast<int>(head_peer_->head_rows_)));
+    if (n > most) return true;
     if (top_listed_ < n) {
+        top_listed_ = 0;
         if (!find_top(logits_rows_, n)) return false;
         if (head_peer_ != nullptr) {
             const core::OnDevice there(head_peer_->dev_index_);

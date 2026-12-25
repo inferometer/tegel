@@ -3,23 +3,18 @@
 
 #include "backend/common/lowbit_decode.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/platform/compiler.hpp"
 
 namespace basalt::models::qwen4exp {
 namespace {
 
 using backend::QuantFormat;
 
-#if defined(__GNUC__) || defined(__clang__)
-#define BASALT_ROW_INLINE __attribute__((always_inline)) inline
-#else
-#define BASALT_ROW_INLINE __forceinline
-#endif
-
 using namespace backend::lowbit;
 
 /// A block of `elems` elements.  The formats of the usual tables have loops that compile to vector code.
 template <QuantFormat F>
-BASALT_ROW_INLINE void decode_block(const uint8_t* blk, int elems, float* dst) {
+BASALT_FORCEINLINE void decode_block(const uint8_t* blk, int elems, float* dst) {
     if constexpr (F == QuantFormat::Q8_0) {
         const float d = fp16_to_f32(ld16(blk));
         for (int i = 0; i < 32; ++i) dst[i] = static_cast<float>(static_cast<int8_t>(blk[2 + i])) * d;
@@ -61,14 +56,12 @@ BASALT_ROW_INLINE void decode_block(const uint8_t* blk, int elems, float* dst) {
 }
 
 template <QuantFormat F>
-BASALT_ROW_INLINE void decode_as(const uint8_t* src, int64_t blocks, int elems, int bytes, float* dst) {
+BASALT_FORCEINLINE void decode_as(const uint8_t* src, int64_t blocks, int elems, int bytes, float* dst) {
     for (int64_t b = 0; b < blocks; ++b) decode_block<F>(src + b * bytes, elems, dst + b * elems);
 }
 
 /// Built for AVX2 beside the plain code: a token's rows are decoded while the card has nothing to do.
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
-__attribute__((target_clones("avx2", "default"), flatten))
-#endif
+BASALT_ALSO_AVX2
 bool decode_blocks(QuantFormat fmt, const uint8_t* src, int64_t blocks, int elems, int bytes, float* dst) {
     switch (fmt) {
 #define BASALT_ROW_FORMAT(F) case QuantFormat::F: decode_as<QuantFormat::F>(src, blocks, elems, bytes, dst); return true;

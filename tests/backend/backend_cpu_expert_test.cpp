@@ -936,6 +936,16 @@ void test_slot_outputs() {
             b.beside = &beside;
             check(common::run_cpu_expert(b, "test").ok() && runs == 1, "the caller's part runs once");
             check(got == (which == ids ? slots : std::vector<float>(slots.size(), 7.0f)), "the caller's part changes no output");
+            const std::function<void()> throws = [] { throw 1; };
+            bool caught = false;
+            b.beside = &throws;
+            try {
+                (void) common::run_cpu_expert(b, "test");
+            } catch (int) {
+                caught = true;
+            }
+            b.beside = nullptr;
+            check(caught && common::run_cpu_expert(b, "test").ok(), "what the caller's part throws arrives, and the workers go on");
         }
 
     // the same experts, each wherever it lies

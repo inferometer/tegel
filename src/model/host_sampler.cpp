@@ -1,6 +1,8 @@
 // src/model/host_sampler.cpp - see host_sampler.hpp.
 #include "model/host_sampler.hpp"
 
+#include "basalt/platform/compiler.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -118,9 +120,7 @@ private:
 }  // namespace
 
 /// A million or more operations a draw, hence the build for AVX2 beside the plain one.
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
-__attribute__((target_clones("avx2", "default")))
-#endif
+BASALT_ALSO_AVX2
 double softmax_sum(const float* l, int n, double top, double temperature) {
     double lane[kLanes] = {}, w[kBlock];
     for (int from = 0; from < n; from += kBlock) {
