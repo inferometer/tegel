@@ -13,6 +13,10 @@ Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-conte
 experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of
 49.6.
 
+A GTX 1080 (8 GB, PCIe 3.0 x8) with the same context starts with 3,188 experts instead of 1,441. With 2,047 prompt tokens and 256
+generated, two runs each, 5d60ae043 reads 771 tokens a second and writes 48.0; 09262db76 read 718 and wrote 41.3. Part of that comes from
+faster kernels: with a context of 17,000 the two write 48.2 and 45.6.
+
 The engine can keep the whole K/V in page-locked RAM instead. The card then holds the block index (1.3 and 1.5 KB a token) and, for
 every attention layer, the blocks of cells it read lately: 20,480 cells, 0.4 and 0.5 GiB together. A token's attention reads at most
 2,051 cells of a layer, which the index picks. The card fetches those it lacks before the attention runs. The arithmetic is the same,
