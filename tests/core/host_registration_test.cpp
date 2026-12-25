@@ -104,6 +104,15 @@ int main() {
         unpin_ram(host, sliced);
         ck(cudaGetLastError());
         ck(cudaHostUnregister(host + 2 * chunk));  // remains owned by the fixture
+        // one that the driver refuses costs that slice alone
+        ck(cudaHostRegister(host + chunk, chunk, cudaHostRegisterPortable));
+        std::vector<uint64_t> heard;
+        const RamPin apart = pin_ram(host, 3 * chunk, 0, {0, chunk, 2 * chunk, 3 * chunk}, false, nullptr, [&](uint64_t end) { heard.push_back(end); });
+        require(apart.slice_starts == std::vector<uint64_t>{0, 2 * chunk} && apart.registered_bytes == 3 * chunk && apart.refused.empty() &&
+                heard == std::vector<uint64_t>{chunk, 2 * chunk, 3 * chunk}, "slices one by one, past a refused one");
+        unpin_ram(host, apart);
+        ck(cudaGetLastError());
+        ck(cudaHostUnregister(host + chunk));
         ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
         ck(cudaHostUnregister(host));             // every range taken by pin_ram was released
     }

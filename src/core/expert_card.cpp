@@ -1,6 +1,8 @@
 // src/core/expert_card.cpp - see expert_card.hpp.
 #include "basalt/core/expert_card.hpp"
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <utility>
@@ -70,7 +72,9 @@ bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64
     std::vector<int64_t> places;
     for (const Resident& e : from) places.push_back(static_cast<int64_t>(e.size.bytes + e.size.zeros));
     if (!cache_.open_sized(places, n_layers, n_expert, err, copy_)) return false;   // zeroed before what follows on that stream
-    for (size_t at = 0; at < from.size();) {
+    constexpr size_t kReadAhead = 64;   // experts of the file on their way to memory, so the drive has a full queue
+    for (size_t at = 0, asked = 0; at < from.size();) {
+        for (; asked < std::min(from.size(), at + kReadAhead); ++asked) platform::advise_willneed(from[asked].from, from[asked].size.bytes);
         HostPart& h = host_[next_host_++ % kHostParts];
         std::vector<CopyCrew::Piece> pieces;
         for (size_t used = 0; at + pieces.size() < from.size() && used + stride(from[at + pieces.size()].size) <= s_.part_bytes;) {

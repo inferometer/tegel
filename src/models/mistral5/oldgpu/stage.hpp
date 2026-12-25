@@ -5,6 +5,7 @@
 
 #include "models/mistral5/oldgpu/head_part.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
+#include "models/mistral5/oldgpu/state_layout.hpp"
 #include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
@@ -14,6 +15,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/loader.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +29,11 @@ using basalt::oldgpu::find_top, basalt::oldgpu::has_columns, basalt::oldgpu::lay
 
 /// Every expert is as large as its two matrices' types say and lies inside the section.
 bool check_experts(const Pack& p, std::string& err);
+
+/// How a stage and a checkpoint lay out the state of the recurrent blocks.
+inline StateLayout state_layout(const GdpShape& d) {
+    return {static_cast<size_t>(d.heads) * kGdpV * kGdpK, static_cast<size_t>(d.conv - 1) * static_cast<size_t>(d.conv_cols())};
+}
 
 class Stage {
 public:
@@ -76,6 +83,12 @@ public:
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    /// A sparse-attention layer's cache, 0 to n_caches() - 1.
+    Cache cache(int layer) const {
+        const size_t rows = static_cast<size_t>(layer) * static_cast<size_t>(s_.context);
+        return {kv_ + rows * 2 * kSdsaHeadDim, idx_ + rows * kIdxRowBytes};
+    }
+    int n_caches() const { return n_sdsa_; }
     const RoutedExperts& experts() const { return experts_; }
 
 private:
@@ -148,9 +161,6 @@ private:
     /// What comes before the recurrence, and after it. `in_copy`: null, or where the convolution's inputs stay.
     bool gdp_in(const Block& b, const Piece& p, float* in_copy, const float* x, int rows, bool cores, std::string& err);
     bool gdp_out(const Block& b, const Piece& p, float* out, int rows, bool cores, std::string& err);
-    /// Mixer `i`'s scan state and convolution history.
-    float* scan_state(int i) const { return gdp_state_ + static_cast<size_t>(i) * g_.gdp.heads * kGdpV * kGdpK; }
-    float* history(int i) const { return conv_state_ + static_cast<size_t>(i) * static_cast<size_t>(g_.gdp.conv - 1) * static_cast<size_t>(g_.gdp.conv_cols()); }
     /// Copies the recurrent state to `before_`, or back.
     bool copy_state(bool back, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
@@ -165,6 +175,7 @@ private:
     cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
     cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
+    core::LoadPlan plan_;                ///< load()'s tensors on their way to the card, until open() runs it
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
     int idx_kw_cols_ = 0;                ///< floats a row of idx_kw, or of idx_k and idx_w, has
@@ -178,7 +189,8 @@ private:
     RoutedExperts experts_;
 
     // the conversation
-    float *gdp_state_ = nullptr, *conv_state_ = nullptr;
+    float* gdp_state_ = nullptr;
+    StateLayout state_at_;
     uint16_t* kv_ = nullptr;
     uint8_t* idx_ = nullptr;
     uint64_t kv_bytes_ = 0;

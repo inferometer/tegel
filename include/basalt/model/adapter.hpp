@@ -129,6 +129,9 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    /// A server's: locks the RAM of a conversation's checkpoints, `state` bytes each, at this context. A model whose experts
+    /// take the RAM that is left calls it before it sizes them.
+    std::function<void(uint64_t state, int64_t context)> hold_checkpoints;
 };
 
 struct DecodeRequest {
