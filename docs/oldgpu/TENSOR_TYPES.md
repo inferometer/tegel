@@ -30,8 +30,8 @@ reason to use them yet.
 | Q8_0 | fast | fast | fast |
 | Q5_K, Q6_K | fast | fast | fast |
 | Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | not supported | not supported | fast |
-| MXFP4 | not supported | not supported | fast |
-| NVFP4, MXFP8 | not supported | not supported | **slow**: scalar code |
+| NVFP4, MXFP4 | not supported | not supported | fast |
+| MXFP8 | not supported | not supported | **slow**: scalar code |
 | IQ1_S, IQ1_M | not supported | not supported | not supported |
 
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,

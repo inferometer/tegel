@@ -31,6 +31,7 @@ struct RowJob {
 /// blocks.
 bool cpu_expert_rows_classic(QuantFormat fmt, const RowJob& job);
 bool cpu_expert_rows_kq(QuantFormat fmt, const RowJob& job);
+bool cpu_expert_rows_fp(QuantFormat fmt, const RowJob& job);
 
 namespace {
 
