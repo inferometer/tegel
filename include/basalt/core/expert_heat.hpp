@@ -59,6 +59,8 @@ public:
     }
 
     int32_t slot_of(int64_t layer, int64_t expert) const { return slot_.empty() ? kNone : slot_[key(layer, expert)]; }
+    /// Whether an expert has this place, or is on its way there.
+    bool taken(int64_t place) const { return owner_[static_cast<size_t>(place)] != kNobody; }
     double heat(int64_t layer, int64_t expert) const { return heat_[key(layer, expert)] / weight_; }
 
     /// What one use by the token `ahead` places after the last `advance` adds.

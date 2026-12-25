@@ -134,6 +134,7 @@ int main() {
     u.open(2, 4, 4, {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 3}}, {}, ExpertHeat::kHalfLife, 2);
     u.lend(2);
     check(u.slot_of(0, 0) == 0 && u.slot_of(1, 0) == 1 && u.slot_of(0, 1) == ExpertHeat::kNone, "the second card's places are lent");
+    check(u.taken(1) && !u.taken(2) && !u.taken(3), "a lent place holds no expert");
     u.use(0, 3, 9 * u.use_weight(0));
     check(u.take(0, 3, {}, Card::Second) == ExpertHeat::kNone, "a card without places takes no expert");
     u.reclaim();

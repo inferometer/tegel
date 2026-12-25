@@ -3981,7 +3981,12 @@ model::ModelSession::ExpertCounts OldGpuQwen4Runtime::expert_counts() const {
 }
 
 std::vector<model::ModelSession::CardExperts> OldGpuQwen4Runtime::card_experts() const {
-    std::vector<model::ModelSession::CardExperts> all = {{dev_index_, tier_.slots(), static_cast<uint64_t>(tier_.bytes())}};
+    std::vector<model::ModelSession::CardExperts> all = {{.device = dev_index_}};
+    for (int64_t s = 0; s < tier_.slots(); ++s) {   // places lent to a long chunk, or empty after it, hold none
+        if (!heat_.taken(s)) continue;
+        ++all[0].slots;
+        all[0].bytes += static_cast<uint64_t>(tier_.bytes_of(s + 1) - tier_.bytes_of(s));
+    }
     if (next_ != nullptr) all.push_back(next_->card_experts().front());
     return all;
 }
