@@ -40,7 +40,7 @@ for src in "${common_sources[@]}"; do
   common_objs+=("${obj}")
 done
 
-for test in registry caps plan ext drafter cpu_expert; do
+for test in registry caps plan ext drafter cpu_expert cpu_expert_rows; do
   src="${repo_dir}/tests/backend/backend_${test}_test.cpp"
   bin="${build_dir}/backend_${test}_test"
   "${cxx}" "${cxxflags[@]}" -I "${repo_dir}/tests/backend" "${src}" "${common_objs[@]}" -o "${bin}"
