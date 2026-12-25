@@ -59,6 +59,19 @@ class PassCounts(unittest.TestCase):
                 self.assertEqual((svc.prom.drafts_offered, svc.prom.drafts_accepted), (22, 16))
                 self.assertEqual(svc.engine.last["drafts_offered"], 8)
 
+    def test_the_read_figures_are_the_first_passes(self):
+        """The second pass reads the closed thinking's end (here 22 tokens), not the prompt."""
+        first = dict(FIRST, reused=0, prompt_ms=1900.0, prompt_read=1980, read_ms=1850.0, read_n=1980)
+        second = dict(SECOND, reused=1995, prompt_ms=500.0, prompt_read=22, read_ms=496.0, read_n=22)
+        for finish in ("stop", "cancel"):
+            with self.subTest(finish=finish):
+                svc = self.service(first, dict(second, finish=finish))
+                t = self.complete(svc)
+                self.assertEqual((t["cache_n"], t["prompt_ms"], t["read_ms"]), (0, 1900.0, 1850.0))
+                self.assertEqual(t["read_per_second"], round(1980 / 1.85, 1))
+                self.assertEqual(t["prompt_n"], len(QwenCase.tok.encode(QwenCase.opener, parse_special=True)))
+                self.assertEqual(svc.engine.last["read_n"], 22)      # the engine's own last pass stays as it is
+
     def test_zeros_count_and_next_request_starts_empty(self):
         zero = dict(SECOND, drafts_offered=0, drafts_accepted=0, decode_ms=0, windows=0)
         svc = self.service(FIRST, zero, SECOND, SECOND)

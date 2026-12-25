@@ -309,6 +309,14 @@ cmake --build build-legacy --target tegel_arch_coverage && mv bin/basalt basalt-
 cmake --build build-modern --target tegel_arch_coverage && mv bin/basalt basalt-modern
 ```
 
+Run the Python tests with pytest from the repository root. `python -m unittest` skips three modules that hold plain test
+functions (`serve/tests/test_signal_isolation.py`, `tools/test_model_metadata.py`, `tools/test_release_manifest.py`), and
+the server's own environment has no pytest:
+
+```sh
+uv sync --group test && .venv/bin/python -m pytest -q
+```
+
 ### Compromises / known gaps (old-GPU profile)
 
 - Upstream CUDA targets are compiled for the sm_80/86 subset of the profile (`core` carries sm_60..

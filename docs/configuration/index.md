@@ -213,7 +213,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 
 ## Drafting
 
-Unless `relaxed-drafting` is on, output is exactly plain decoding's.
+`spec` 0 (`--spec 0`) turns speculative drafting off. Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |

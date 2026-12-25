@@ -714,7 +714,10 @@ void test_routed_experts() {
                             {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
                             {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640},
                             {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
-                            {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 512}};
+                            {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 512},
+                            {QuantFormat::BF16, QuantFormat::BF16, 2048, 512},
+                            {QuantFormat::F16, QuantFormat::F32, 2048, 512},
+                            {QuantFormat::F32, QuantFormat::F16, 2048, 512}};
     const int rows = 3, top_k = 4, n_expert = 6;
     for (const Shape& sh : shapes) {
         const int64_t gb = math::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = math::row_bytes(sh.down, sh.F) * sh.N;
