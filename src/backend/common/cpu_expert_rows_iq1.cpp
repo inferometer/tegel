@@ -77,7 +77,6 @@ struct IQ1_SDec {
 
 struct IQ1_MDec {
     static constexpr int kElems = 256, kBytes = 56;
-    static constexpr bool kRolled = true;
     struct Block : BlockScale, Indices {
         Block(const Iq1Codes&, const uint8_t* blk)
             : BlockScale(scale(u64(blk + 48))), Indices(load32(blk), high(load16(blk + 32))) {}
