@@ -6,7 +6,7 @@ An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on 
 
 ## Pack
 
-A llama.cpp GGUF of the model converts without a change to its weights when they are in Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1 or IQ2 to
+A llama.cpp GGUF of the model converts without a change to its weights when they are in Q8_0, Q2_K to Q6_K, Q4_0 to Q5_1 or IQ1 to
 IQ4. In the toolkit's folder, after the build of the [README](../../README.md) with `qwen35` in `BASALT_MODELS` (its example builds
 two other models), or with every model:
 
@@ -19,8 +19,9 @@ bin/basalt serve models/Qwen3.8-27B-UD-Q3_K_XL.basalt --gpu 0,1 --gpu-mode split
 
 The GGUF has 13.1 GB and the pack 15.2 GB, so 28.3 GB of disk while both are there. The pack does not need the GGUF.
 
-`--preserve-dense-quants` keeps every projection in the type the GGUF has, except IQ1_S and IQ1_M. Those are decoded and stored as
-Q8_0, so the pack gets much larger than the GGUF. A GGUF with Q2_0 tensors does not convert yet. `--compat-bf16` rounds the token
+`--preserve-dense-quants` keeps every projection in the type the GGUF has. A GGUF with Q2_0 tensors does not convert yet. A pack that an
+earlier converter made from a GGUF with IQ1_S or IQ1_M matrices, such as UD-IQ3_XXS and UD-Q2_K_XL, holds them as Q8_0: convert it again,
+and it gets about 1 GB smaller. `--compat-bf16` rounds the token
 embedding and the 48-row a and b projections to BF16. The MTP layer comes along when the GGUF has it, and it drafts. Which types run
 fast: [tensor types](TENSOR_TYPES.md). The NVFP4 packs of the [model's page](../models/qwen38-27b.md) do not load here.
 
@@ -36,13 +37,16 @@ fast: [tensor types](TENSOR_TYPES.md). The NVFP4 packs of the [model's page](../
 `--max-context` is 16,384 unless given. The KV cache is fp16 and takes 64 KiB a position over the 16 attention layers.
 
 **For long sessions take a smaller quant.** The context that two 8 GB cards (RTX 3070 and RTX 2070 SUPER) hold before MLPs go to host memory and
-writing gets slow, calculated from the free memory of one server start and the sizes of the GGUFs, not yet run:
+writing gets slow, calculated from the free memory of one server start and the sizes of the packs, not yet run:
 
-| GGUF of unsloth/Qwen3.8-27B-GGUF | Size | Context |
-| --- | --- | --- |
-| UD-Q3_K_XL | 13.1 GB | about 22K tokens |
-| UD-IQ3_XXS | 10.9 GB | about 55K |
-| UD-Q2_K_XL | 9.9 GB | about 69K |
+| GGUF of unsloth/Qwen3.8-27B-GGUF | GGUF | Pack | Context |
+| --- | --- | --- | --- |
+| UD-Q3_K_XL | 13.1 GB | 15.2 GB | about 22K tokens |
+| UD-IQ3_XXS | 10.9 GB | 13.1 GB | about 54K |
+| UD-Q2_K_XL | 9.9 GB | 12.1 GB | about 69K |
+
+The smaller ones are for more context. They should hardly write faster (calculated), because RTX 20 cards read the IQ2 and IQ3 types at 60 to 80 %
+of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 
 ## Output
 
