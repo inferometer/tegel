@@ -36,7 +36,7 @@ ROW_FN float odd_multiple(float d, uint32_t f19) { return d * fmaf(32.0f, __uint
 /// How a type's rows are read.  256 values take kBytes, values 32 g + first(l) + (0 to 3) and those kStep further are v of
 /// thread l of four: at(b, d, table, g, l, v) with the 256 values' bytes at b, an even address in shared memory (with
 /// kWords, b + 2 lies on a word's), d = unit_of(b), and the kEntries of the type's table, entry(i) for each.
-/// kStep is 4, 8 or 16.
+/// kStep is 4, 8 or 16.  kAhead is the number of spans a row is read ahead: types that are decoded fast wait for the memory.
 template <QuantFormat F>
 struct Packed;
 
@@ -99,12 +99,16 @@ ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* cons
     int start[M];   // of the thread's rows, modulo 16
 #pragma unroll
     for (int m = 0; m < M; ++m) start[m] = static_cast<int>(reinterpret_cast<uintptr_t>(at(kBlockGroups * m + (lane >> 2))) & 15);
-    uint4 next[kLoads];
-    load(next, 0);
-    for (int s = 0, off = 0; s < n_in; s += kSpan) {
-        store(next, off);
+    // the words of the next spans, which are on their way or wait to be stored
+    constexpr int kAhead = Type::kAhead;
+    uint4 next[kAhead][kLoads];
+#pragma unroll
+    for (int n = 0; n < kAhead; ++n)
+        if (n * kSpan < n_in) load(next[n], n * Type::kBytes);
+    const auto sum_span = [&](uint4 (&q)[kLoads], int s, int off) {
+        store(q, off);
         __syncwarp();
-        if (s + kSpan < n_in) load(next, off + Type::kBytes);
+        if (s + kAhead * kSpan < n_in) load(q, off + kAhead * Type::kBytes);
         const uint8_t* b[M];
         float d[M];
 #pragma unroll
@@ -134,9 +138,11 @@ ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* cons
                 }
             }
         }
-        off += Type::kBytes;
         __syncwarp();   // the blocks are read before the next are stored
-    }
+    };
+    for (int s = 0, off = 0; s < n_in;)
+#pragma unroll
+        for (int n = 0; n < kAhead && s < n_in; ++n, s += kSpan, off += Type::kBytes) sum_span(next[n], s, off);
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll

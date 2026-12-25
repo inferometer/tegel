@@ -12,7 +12,7 @@ ROW_FN uint32_t e2m1_bytes(uint32_t c, uint32_t other) { return permuted(0xC3C2C
 
 template <>
 struct Packed<QuantFormat::NVFP4> {
-    static constexpr int kBytes = 144, kEntries = 1, kStep = 8;
+    static constexpr int kBytes = 144, kEntries = 1, kStep = 8, kAhead = 2;
     static constexpr bool kWords = false;
     ROW_FN static int first(int l) { return 16 * (l >> 1) + 4 * (l & 1); }
     ROW_FN static uint16_t entry(int) { return 0; }

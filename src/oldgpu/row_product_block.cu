@@ -19,8 +19,10 @@ int launch_groups(const RowCall& c, int from) {
     return from + groups * V;
 }
 /// `One`: the weight rows a thread takes with a single activation row; with more it takes two, which share their reads.
-template <QuantFormat F, int One, int T = 128>
+/// Small blocks of threads, so that a matrix of few rows keeps every part of the card busy.
+template <QuantFormat F, int One>
 bool launch(const RowCall& c) {
+    constexpr int T = 128;
     int at = launch_groups<F, 2, 4, T>(c, 0);
     at = launch_groups<F, 2, 3, T>(c, at);
     at = launch_groups<F, 2, 2, T>(c, at);
@@ -40,7 +42,7 @@ bool row_product_block(QuantFormat fmt, const RowCall& c) {
         case IQ2_S: return launch<IQ2_S, 1>(c);
         case IQ3_XXS: return launch<IQ3_XXS, 1>(c);
         case IQ3_S: return launch<IQ3_S, 1>(c);
-        case NVFP4: return launch<NVFP4, 2, 256>(c);
+        case NVFP4: return launch<NVFP4, 2>(c);
         default: return false;
     }
 }
