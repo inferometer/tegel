@@ -26,6 +26,7 @@
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
+#include "oldgpu/top_logits.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "program/cli/tokens.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -82,6 +83,9 @@ using backend::QuantFormat;
 using backend::TensorRole;
 using backend::WeightPlan;
 using namespace backend_ext;
+using basalt::oldgpu::kMostTop;
+using basalt::oldgpu::top_room;
+using basalt::oldgpu::TopLogit;
 
 const char* cuda_text(cudaError_t e) {
     const char* s = cudaGetErrorString(e);
@@ -277,6 +281,7 @@ bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int6
             err = std::string("unsupported row format ") + backend::quant_format_name(fmt);
             return false;
     }
+    bool shortlist(int row, int n, model::ShortList& out) override;
 }
 
 bool row_bytes_for_format(QuantFormat fmt, int64_t cols, int64_t& row_bytes, std::string& err) {
@@ -504,6 +509,8 @@ private:
     int64_t ple_conv_kernel_ = 4;
     int64_t ple_dilation_ = 3;
     int64_t ple_history_rows_ = 9;
+    TopLogit *d_top_ = nullptr, *h_top_ = nullptr;   // their top_logits lists over top_listed_ values, 0: none
+    int top_listed_ = 0;
 
     // Rope/scaling
     basalt::kernels::RopeScaling rope_scaling_;
@@ -767,6 +774,7 @@ private:
     int64_t split_head(OldGpuQwen4Runtime& next);
     bool find_best(const float* logits, int rows, int64_t cols);
     bool best_found(int rows);
+    bool find_top(int rows, int n);
     bool gather_ple_rows(const std::vector<int32_t>& seq, int rows, int64_t pos0);
     bool fill_and_upload_chunk_meta(int rows, int64_t pos0);
 };
@@ -1905,6 +1913,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     h_bounds_ = alloc_host<int32_t>(2 * max_spans_, "pinned expert bounds");
     h_matrices_ = alloc_host<const void*>(2 * max_spans_, "pinned expert matrices");
     d_sum_rows_ = alloc_dev<int32_t>(R * K, "rows with expert outputs");
+    d_top_ = alloc_dev<TopLogit>(kRowTokens * top_room(kMostTop), "highest logits");
     d_sum_bounds_ = alloc_dev<int32_t>(R * K + max_spans_, "outputs of each row");
     h_sum_rows_ = alloc_host<int32_t>(R * K, "pinned rows with expert outputs");
     h_sum_bounds_ = alloc_host<int32_t>(R * K + max_spans_, "pinned outputs of each row");
@@ -1944,9 +1953,10 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     d_head_mixed_ = alloc_dev<float>(kRowTokens * N, "head mixed");
     d_router_logits_ = alloc_dev<float>(R * static_cast<size_t>(gm_.n_expert), "router logits");
     d_logits_ = alloc_dev<float>(kRowTokens * static_cast<size_t>(std::max<int64_t>(head_rows_, 1)), "logits");
+    scratch = std::max<uint64_t>(scratch, kRowTokens * basalt::oldgpu::kTopScratch * sizeof(float));
     d_best_ = alloc_dev<backend_ext::RowBest>(kRowTokens, "likeliest tokens");
     if (!d_hc_lo_ || !d_hc_rs_ || !d_hc_inject_ || !d_hc_inject2_ || !d_head_mixed_ || !d_router_logits_ ||
-        !d_logits_ || !d_best_)
+        !d_logits_ || !d_best_ || !d_top_)
         return false;
 
     if (n_qsa_ > 0) {
@@ -1985,6 +1995,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     scratch = std::max(scratch, backend_ext::shared_expert_scratch_bytes(piece_rows_, sff));
     scratch = std::max(scratch, backend_ext::routed_experts_scratch_bytes(kItemsPerCall, gm_.n_ff));
     if (n_qsa_ > 0) {
+    h_top_ = alloc_host<TopLogit>(kRowTokens * top_room(kMostTop), "pinned highest logits");
         scratch = std::max(scratch, backend_ext::qsa_select_scratch_bytes(piece_rows_, max_blocks_));
         for (const LayerRuntime& L : layers_)
             if (L.is_qsa) scratch = std::max(scratch, backend_ext::qsa_attn_scratch_bytes(piece_rows_, L.qsa_attn_plan.shape, cap_));
@@ -2033,7 +2044,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
             return false;
         }
     }
-    if (!h_best_ || !h_R_ || !h_emb_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
+    if (!h_best_ || !h_top_ || !h_R_ || !h_emb_ || !h_mixed_ || !h_host_slots_ || !h_route_w_ || !h_route_src_ || !h_items_ ||
         !h_router_logits_ || !h_logits_)
         return false;
     if (has_ple_) {
@@ -2448,6 +2459,46 @@ bool OldGpuQwen4Runtime::rope(float* x, const int32_t* pos, int64_t rows, int64_
     ra.head_dim = static_cast<int>(width);
     ra.n_rot = static_cast<int>(gm_.n_rot);
     ra.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
+bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
+    if (next_ != nullptr) {
+        if (!settle()) return false;
+        next_->stage_t0_ = std::chrono::steady_clock::now();
+        if (next_->shortlist(row, n, out)) return true;
+        err_ = next_->err_;
+        return false;
+    }
+    out = {};
+    const core::OnDevice on(dev_index_);
+    if (!compute_logits(row)) return false;
+    if (n > kMostTop || n_vocab_ > basalt::oldgpu::kTopCols) return true;
+    if (top_listed_ < n) {
+        if (!find_top(logits_rows_, n)) return false;
+        if (head_peer_ != nullptr) {
+            const core::OnDevice there(head_peer_->dev_index_);
+            if (!head_peer_->find_top(logits_rows_, n) || !head_peer_->sync_stream("highest logits")) {
+                err_ = head_peer_->err_;
+                return false;
+            }
+        }
+        if (!sync_stream("highest logits")) return false;
+        top_listed_ = n;
+    }
+    std::vector<TopLogit> all;
+    const int room = top_room(top_listed_);
+    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)}) {
+        if (card == nullptr) continue;
+        const TopLogit* list = card->h_top_ + (row - logits_from_) * room;
+        if (list->index >= room) return true;   // cut short: the whole row is needed
+        for (int i = 1; i <= list->index; ++i) all.push_back({list[i].value, list[i].index + static_cast<int32_t>(card->head_from_)});
+    }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
+    for (const auto& [value, id] : all) {
+        out.ids.push_back(id);
+        out.logits.push_back(value);
+    }
+    return true;
+}
+
     return check_result(ext_.rope(device_, ra), what);
 }
 
@@ -3316,7 +3367,7 @@ bool OldGpuQwen4Runtime::compute_logits(int row) {
     }
     const bool few = last_rows_ <= kRowTokens;
     const int from = few ? 0 : row, rows = few ? last_rows_ : 1;
-    logits_rows_ = 0;
+    logits_rows_ = top_listed_ = 0;
     logits_on_host_ = false;
     if (!row_hc_read(d_R_ + static_cast<int64_t>(from) * gm_.hc * gm_.n_embd, out_hc_, d_head_mixed_, nullptr, rows)) return false;
     OldGpuQwen4Runtime* const peer = head_peer_;
@@ -3441,6 +3492,14 @@ int64_t OldGpuQwen4Runtime::split_head(OldGpuQwen4Runtime& next) {
 }
 
 /// Loads the draft layer: a pack of its own whose block follows the model's last.
+/// The highest `n` of this card's logits of each row, on their way to h_top_.
+bool OldGpuQwen4Runtime::find_top(int rows, int n) {
+    const cudaError_t e = basalt::oldgpu::top_logits(d_logits_, rows, static_cast<int>(head_rows_), n, d_top_, reinterpret_cast<float*>(d_scratch_), stream_);
+    if (e != cudaSuccess) err_ = std::string("highest logits: ") + cuda_text(e);
+    return e == cudaSuccess && copy_d2h_async(h_top_, d_top_, static_cast<size_t>(rows * top_room(n)) * sizeof(TopLogit),
+                                              "highest logits D2H");
+}
+
 bool OldGpuQwen4Runtime::load_mtp() {
     mtp_ = std::make_unique<Mtp>();
     Mtp& m = *mtp_;
@@ -4119,7 +4178,8 @@ int OldGpuQwen4Runtime::generate() {
     const auto sample = [&](int row, int32_t& token) {
         if (sampling.greedy) return likeliest(row, token);
         sampling.counter = produced.size();
-        return logits(row, row_logits) && model::sample_host(row_logits.data(), static_cast<int>(n_vocab_), sampling, {}, token, err_);
+        if (!model::draw_short(*this, row, sampling, {}, token, err_)) return false;
+        return token >= 0 || (logits(row, row_logits) && model::sample_host(row_logits.data(), static_cast<int>(n_vocab_), sampling, {}, token, err_));
     };
     if (!sample(prompt_row, next)) {
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: sample: %s", err_.c_str());

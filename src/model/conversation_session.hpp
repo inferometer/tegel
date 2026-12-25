@@ -6,6 +6,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_stream.hpp"
 #include "basalt/model/adapter.hpp"
+#include "model/host_sampler.hpp"
 
 #include <array>
 #include <cstdint>
@@ -49,6 +50,8 @@ public:
     /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without
     /// the logits on the host; -1 where it does not.
     virtual bool likeliest(int row, int32_t& token) { (void) row; token = -1; return true; }
+    /// The same for its `n` likeliest tokens, with or without others beside them; an empty list where it does not find them.
+    virtual bool shortlist(int row, int n, ShortList& out) { (void) row; (void) n; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
@@ -91,6 +94,9 @@ public:
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
     virtual const std::string& error() const = 0;
 };
+
+/// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.
+bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
 
 /// A session over `c`, which outlives it. `kv`: the KV format's name for the start line.
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv);

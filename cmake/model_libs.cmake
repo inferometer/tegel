@@ -30,7 +30,8 @@ if(BASALT_INFERRUM_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu
+    src/oldgpu/top_logits.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -244,6 +245,12 @@ if(BUILD_TESTING)
   add_executable(qwen4exp_backend_ext_qsa_host_test tests/models/qwen4exp/backend_ext_qsa_host_test.cpp
     src/models/qwen4exp/backend_ext_qsa_host.cpp)
   target_include_directories(qwen4exp_backend_ext_qsa_host_test PRIVATE
+    # the lists of the highest logits, and the host sampler's picks from them, against the whole rows (exit 77 without a card)
+    add_executable(oldgpu_top_logits_test tests/oldgpu/top_logits_test.cpp)
+    target_include_directories(oldgpu_top_logits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
+    basalt_gpu_test(NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
+    set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_backend_ext_qsa_host_test PRIVATE basalt_backend_common warnings)
   basalt_cpu_test(NAME qwen4exp_backend_ext_qsa_host_test COMMAND qwen4exp_backend_ext_qsa_host_test)

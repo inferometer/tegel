@@ -23,4 +23,16 @@ struct HostDraw {
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err);
 
+/// Some tokens of a row with their logits, by ascending id.
+struct ShortList {
+    std::vector<int32_t> ids;
+    std::vector<float> logits;
+};
+
+/// How many of a row's likeliest tokens (ties to the lower id) decide sample_host's pick; 0: it takes the whole row.
+int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab);
+
+/// sample_host's pick from a row's short_list_len() likeliest tokens, with or without others of the row beside them.
+bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
+
 }  // namespace basalt::model

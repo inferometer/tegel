@@ -32,6 +32,13 @@ const char* unsupported(const kernels::SamplerParams& p) {
     return nullptr;
 }
 
+bool takes_best(const kernels::SamplerParams& p) { return p.greedy || p.temperature <= 0.0f; }
+
+/// The tokens before the pick that the penalties count.
+int penalty_window(const kernels::SamplerParams& p, const HostDraw& d) {
+    return d.history != nullptr ? std::min(p.penalty_last_n, d.history_len) : 0;
+}
+
 constexpr int kLanes = 8, kBlock = 512;
 
 /// exp(x) for x <= 0, zero under -700: plain arithmetic, so that a loop over it runs in vector registers.
@@ -130,13 +137,13 @@ private:
 
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err) {
-    const bool greedy = p.greedy || p.temperature <= 0.0f;
+    const bool greedy = takes_best(p);
     if (const char* what = greedy ? nullptr : unsupported(p); what != nullptr) {
         err = std::string("the host sampler does not implement ") + what;
         return false;
     }
     std::vector<float> changed;
-    const int window = d.history != nullptr ? std::min(p.penalty_last_n, d.history_len) : 0;
+    const int window = penalty_window(p, d);
     if (d.bias != nullptr || d.allow_mask != nullptr || window > 0) {
         changed.assign(logits, logits + n_vocab);
         if (d.bias != nullptr)
@@ -200,6 +207,37 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
         if (draw < sum) break;
     }
     token = pick;
+    return true;
+}
+
+int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab) {
+    const int k = takes_best(p) ? 1 : p.top_k;
+    if (d.bias != nullptr || d.allow_mask != nullptr || k <= 0) return 0;
+    int lowered = 0;   // penalised tokens, each of which may leave its place to the next one
+    if (const int window = penalty_window(p, d); window > 0) {
+        if (!(p.penalty_repeat >= 1.0f && p.penalty_freq >= 0.0f && p.penalty_present >= 0.0f)) return 0;   // may raise any token
+        std::vector<int32_t> seen(d.history + d.history_len - window, d.history + d.history_len);
+        std::sort(seen.begin(), seen.end());
+        lowered = static_cast<int>(std::unique(seen.begin(), seen.end()) - seen.begin());
+    }
+    const int n = k + 1 + lowered;   // one more than top_k: sample_host adds up a whole row in another order
+    return n < n_vocab ? n : 0;
+}
+
+bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err) {
+    HostDraw listed = d;
+    std::vector<int32_t> history;
+    if (const int window = penalty_window(p, d); window > 0) {
+        history.reserve(static_cast<size_t>(window));
+        for (int i = d.history_len - window; i < d.history_len; ++i) {
+            const auto at = std::lower_bound(l.ids.begin(), l.ids.end(), d.history[i]);
+            history.push_back(at != l.ids.end() && *at == d.history[i] ? static_cast<int32_t>(at - l.ids.begin()) : -1);
+        }
+        listed.history = history.data();
+        listed.history_len = window;
+    }
+    if (!sample_host(l.logits.data(), static_cast<int>(l.logits.size()), p, listed, token, err)) return false;
+    token = l.ids[static_cast<size_t>(token)];
     return true;
 }
 
