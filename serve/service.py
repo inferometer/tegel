@@ -246,6 +246,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
+                        # The request's own budget may cap a clipped text prompt's pass before the answer room lowers
+                        # that budget (below): the pass still ends on it, and the reply goes on after it.
+                        cut_pass = capped
                         # A pass that may outlast the thinking (its cap is not the budget) ends on the budget's token only
                         # while the thinking is open: the engine watches for the closing token. For a prompt it still has
                         # to count, the budget of the unclipped cap is the most there can be; the count lowers it below.
@@ -547,7 +550,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             if "prompt_ms" in read0:
                                 with self.status_lock:
                                     st["prompt_ms"] = read0["prompt_ms"]
-                        if drained and (capped and n - n_pass0 >= pass_cap or limit and n - n_pass0 == limit) and not wrap \
+                        if drained and ((capped or cut_pass) and n - n_pass0 >= pass_cap or limit and n - n_pass0 == limit) and not wrap \
                                 and room_left >= 1 and not cancel.is_set():
                             if parser.state == "reasoning" and budget and thought >= budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking
