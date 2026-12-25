@@ -597,7 +597,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
         run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
         compare(name + " attention", ga, want, 2e-5);
-        compare(name + " gated", gg, want_g, 2e-5);
+        compare(name + " gated", gg, want_g, 4e-5);   // the gate halves the rms the error is taken against, not the largest error
         if (prompt) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);
