@@ -22,6 +22,7 @@ common_sources=(
   "${repo_dir}/src/backend/common/cpu_expert_engine.cpp"
   "${repo_dir}/src/backend/common/cpu_expert_avx2.cpp"
   "${repo_dir}/src/backend/common/zha/zha_host.cpp"
+  "${repo_dir}/src/platform/cpu.cpp"
 )
 
 cxxflags=(-std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -I "${repo_dir}/include" -I "${repo_dir}/src")
