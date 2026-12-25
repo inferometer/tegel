@@ -1,9 +1,8 @@
 # Tegel old-GPU build (CUDA 12.9 legacy + CUDA 13 modern)
 
 Fork-owned build documentation for the two release profiles (DECISIONS.md D8/D9). Toolchain
-installation (local g++-13, CUDA 12.9 glibc math header patch) is in
-[TOOLCHAIN.md](TOOLCHAIN.md). Use `/usr/bin/cmake`; the PATH wrapper in `~/.local/bin/cmake` is
-broken on the development machine. Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
+installation (g++-13, CUDA 12.9 glibc math header patch) is in
+[TOOLCHAIN.md](TOOLCHAIN.md). Which quantization types run fast is in [TENSOR_TYPES.md](TENSOR_TYPES.md).
 
 ## Profiles and arch lists
 
@@ -28,24 +27,24 @@ CUDA 12.x + glibc C23 math header conflict.
 
 ## Configure commands
 
-Legacy (CUDA 12.9, g++-13 local):
+From the checkout. Legacy (CUDA 12.9, g++-13):
 
 ```sh
-/usr/bin/cmake -S $HOME/tegel-wt/t1-build -B build-legacy -G Ninja \
+cmake -S . -B build-legacy -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=$HOME/opt/cuda-12.9/bin/nvcc \
-  -DCMAKE_C_COMPILER=$HOME/opt/gcc-13-local/bin/gcc-13 \
-  -DCMAKE_CXX_COMPILER=$HOME/opt/gcc-13-local/bin/g++-13 \
-  -DCMAKE_CUDA_HOST_COMPILER=$HOME/opt/gcc-13-local/bin/g++-13 \
+  -DCMAKE_C_COMPILER=gcc-13 \
+  -DCMAKE_CXX_COMPILER=g++-13 \
+  -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
   -DTEGEL_PROFILE=legacy \
   -DBASALT_PYTHON_ENV=OFF \
   -DBUILD_TESTING=ON
 ```
 
-Modern (CUDA 13.0, system g++-15 or local g++-13):
+Modern (CUDA 13.0, g++ 13 to 15):
 
 ```sh
-/usr/bin/cmake -S $HOME/tegel-wt/t1-build -B build-modern -G Ninja \
+cmake -S . -B build-modern -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=$HOME/opt/cuda-13.0/bin/nvcc \
   -DTEGEL_PROFILE=modern \
@@ -149,18 +148,18 @@ Notes for T0/T2/T4/T6/T7:
 
 Full upstream Basalt kernels are not expected to compile for sm_60..86 yet; T1 validated the
 toolchain/CMake with host CPU targets, the host-only backend libs, the cublas bridge compile and
-a real CUDA fatbin probe. Both profiles succeed on this box:
+a real CUDA fatbin probe. Both profiles succeed:
 
 ```sh
 # legacy (CUDA 12.9 + g++-13)
-/usr/bin/cmake --build build-legacy -j 4 --target \
+cmake --build build-legacy -j 4 --target \
   basalt_backend_common basalt_backend_pascal basalt_backend_volta \
   basalt_backend_turing basalt_backend_ampere \
   platform_compiler_test kernels_header_tests spec_tests \
   cublas_library tegel_arch_probe
 
 # modern (CUDA 13 + system g++-15)
-/usr/bin/cmake --build build-modern -j 4 --target \
+cmake --build build-modern -j 4 --target \
   basalt_backend_common platform_compiler_test kernels_header_tests tegel_arch_probe
 ```
 
@@ -172,8 +171,8 @@ python3 tools/backend/check_arch_coverage.py --profile legacy \
   --cuobjdump $HOME/opt/cuda-12.9/bin/cuobjdump build-legacy/tegel_arch_probe
 python3 tools/backend/check_arch_coverage.py --profile modern \
   --cuobjdump $HOME/opt/cuda-13.0/bin/cuobjdump build-modern/tegel_arch_probe
-/usr/bin/cmake --build build-legacy --target tegel_probe_coverage
-/usr/bin/cmake --build build-legacy --target tegel_arch_coverage   # needs full basalt binary
+cmake --build build-legacy --target tegel_probe_coverage
+cmake --build build-legacy --target tegel_arch_coverage   # needs full basalt binary
 ```
 
 `check_arch_coverage.py` options: `--profile legacy|modern`, `--arches 60,61,...`, `--forbid

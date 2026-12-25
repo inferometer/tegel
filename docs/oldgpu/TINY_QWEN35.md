@@ -55,7 +55,6 @@ Default location (`models/tiny-qwen35/`):
 Generate (CPU only; needs numpy and regex):
 
 ```sh
-cd $HOME/tegel-wt/conv-qwen35
 python3 tools/convert/make_tiny_qwen35_pack.py --force
 ```
 
