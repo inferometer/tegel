@@ -294,6 +294,11 @@ bool Runtime::try_next_line(std::string& out) {
     return true;
 }
 
+bool Runtime::line_waits() {
+    std::lock_guard<std::mutex> lk(in_mu);
+    return !in_lines.empty() || in_eof;
+}
+
 int Runtime::init_protocol() {
 
     text_tokenizer_note = "this pack has no tokenizer tables this engine can read";

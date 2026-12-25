@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <istream>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 
@@ -39,6 +40,19 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
 inline bool conversation_memory_admit(std::optional<uint64_t> available,
                                       uint64_t allocation, uint64_t floor) {
     return available && *available >= floor && allocation <= *available - floor;
+}
+
+/// Runs `copy`, which allocates and fills a copy of a conversation's state. Memory that is refused only costs the copy: false
+/// with `refused` set and the reason in `err`, and the conversation is read again if it comes back.
+template <class Copy>
+bool copy_where_memory(Copy copy, bool& refused, std::string& err) {
+    try {
+        return copy();
+    } catch (const std::bad_alloc&) {
+        refused = true;
+        err = "out of memory";
+        return false;
+    }
 }
 
 /// Which check refused a capture of `need` bytes, with the host RAM available when it was judged.

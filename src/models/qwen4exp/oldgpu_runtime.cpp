@@ -342,7 +342,18 @@ public:
     void restored(int64_t position) override {
         position_ = position;
         forget_cells(position - 1);
+        forget_rows();
     }
+    bool sets_aside() const override { return keeps_before_; }
+    void aside() override { aside_next_ = true; }
+    void aside_state(core::RunningState& s) const override { state_of(s, true); }
+    std::vector<model::ConversationCells> cells(int64_t positions) const override;
+    int64_t pooled_cells() const override { return gm_.idx_block; }
+    uint64_t weights_in_file() const override {
+        const uint64_t on_card = static_cast<uint64_t>(tier_.bytes());
+        return (experts_in_file_ > on_card ? experts_in_file_ - on_card : 0) + (next_ != nullptr ? next_->weights_in_file() : 0);
+    }
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
@@ -398,7 +409,7 @@ private:
     bool start();
     int64_t split_layer(uint64_t free_here, uint64_t free_there) const;
     bool run_stage(int rows, int64_t pos0, bool prompt);
-    bool hand_over(int rows, int64_t pos0, bool prompt);
+    bool hand_over(int rows, int64_t pos0, bool prompt, bool aside);
     bool take_over(int rows, int64_t pos0, bool prompt);
     bool join();
 
@@ -469,6 +480,7 @@ private:
     // they stay in the mapped file.
     core::RamAllocation experts_ram_;
     core::RamPin experts_pin_;
+    uint64_t experts_in_file_ = 0;    // the experts' bytes when they stay in the mapped file
     uint64_t experts_ram_from_ = 0;   // the section offset experts_ram_ starts at
     uint64_t experts_on_card_ = 0;    // bytes of the experts the tier was filled with
     bool hold_experts();
@@ -595,7 +607,13 @@ private:
 
     // A window of drafts writes the GDN states beside those before it and logs what the recurrence took, so that keep()
     // can run it again over fewer tokens.  The indexer's open blocks and the PLE history are copied before the window.
+    // A prompt read leaves its state at a checkpoint in the same copies.
     bool windows_ = false;
+    bool keeps_before_ = false;          // the copies are there
+    bool aside_next_ = false;            // the next chunk ends at such a checkpoint
+    /// The recurrent state's memory with the PLE history, the GDN states and the indexers' open blocks at these places; no
+    /// `index`: the layers' own.
+    void state_of(core::RunningState& s, bool aside) const;
     bool window_open_ = false;           // the chunk under way is such a window
     int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
     float* d_gdn_state_before_ = nullptr;
@@ -635,7 +653,7 @@ private:
         float *d_logits = nullptr, *h_logits = nullptr;
         float* h_tokens = nullptr;
         int32_t *h_ids = nullptr, *d_ids = nullptr;   // each row's own cell, then the cells the last row attends to
-        int64_t window = 0;
+        int64_t window = 0, ring = 0;        // the cells a row attends to, and those the pool holds
         // the main model's rows no cell was made of yet: `rows` of them in `R`, from position `at` on
         const float* R = nullptr;
         int64_t at = 0;
@@ -652,6 +670,7 @@ private:
     bool mtp_follow(int64_t pos0, int rows, bool prompt);
     bool mtp_draft(int32_t anchor, int64_t position, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made);
     void forget_cells(int64_t from);
+    void forget_rows();
     /// Books the stages marked since `before` as the draft layer's.
     void book_draft(const double (&before)[kStageCount]);
 
@@ -1790,18 +1809,16 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
             return false;
         }
     }
+    const size_t index = static_cast<size_t>(n_qsa_ * gm_.idx_key_dim);
+    if (keeps_before_) {
+        if (n_gdn_ > 0) d_gdn_state_before_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states copy");
+        if (n_qsa_ > 0) d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state copy");
+        if ((n_gdn_ > 0 && d_gdn_state_before_ == nullptr) || (n_qsa_ > 0 && d_index_before_ == nullptr)) return false;
+    }
     if (windows_) {
-        const size_t index = static_cast<size_t>(n_qsa_ * gm_.idx_key_dim);
-        if (n_gdn_ > 0) {
-            d_gdn_state_before_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states before a window");
-            d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
-            if (d_gdn_state_before_ == nullptr || d_gdn_log_ == nullptr) return false;
-        }
-        if (n_qsa_ > 0) {
-            d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state before a window");
-            d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
-            if (d_index_before_ == nullptr || d_index_raw_ == nullptr) return false;
-        }
+        if (n_gdn_ > 0) d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
+        if (n_qsa_ > 0) d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
+        if ((n_gdn_ > 0 && d_gdn_log_ == nullptr) || (n_qsa_ > 0 && d_index_raw_ == nullptr)) return false;
     }
 
     const int64_t idx_block = gm_.idx_block;
@@ -1999,8 +2016,8 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         if (!d_ple_emb_) return false;
         ple_hist_dev_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history");
         if (!ple_hist_dev_) return false;
-        if (windows_) {
-            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history before a window");
+        if (keeps_before_) {
+            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history copy");
             if (!d_ple_before_) return false;
         }
         if (cudaMemsetAsync(ple_hist_dev_, 0, D * static_cast<size_t>(ple_history_rows_) * sizeof(float), stream_) !=
@@ -2147,6 +2164,7 @@ bool OldGpuQwen4Runtime::hold_experts() {
     }
     const auto in_file = [&](const std::string& why) {
         drop_experts();
+        experts_in_file_ = to - from;
         basalt::log::info("basalt generate", "layers %lld-%lld: the experts stay in the mapped file: %s",
                           static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), why.c_str());
         return true;
@@ -2413,16 +2431,25 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         admit_misses();
     }
     if (mtp_ != nullptr && !mtp_follow(pos0, rows, prompt)) return false;
-    return next_ == nullptr || hand_over(rows, pos0, prompt);
+    const bool aside = std::exchange(aside_next_, false);
+    if (aside) {
+        core::RunningState now, before;
+        running_state(now);
+        aside_state(before);
+        for (size_t i = 0; i < now.regions.size(); ++i)
+            if (!copy_dev_to_dev_async(before.regions[i].dev, now.regions[i].dev, now.regions[i].bytes, "state set aside")) return false;
+    }
+    return next_ == nullptr || hand_over(rows, pos0, prompt, aside);
 }
 
-bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt) {
+bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool aside) {
     OldGpuQwen4Runtime& n = *next_;
     if (!settle()) return false;
     if (!copy_d2h_sync(n.h_R_, d_R_, static_cast<size_t>(rows * gm_.hc * gm_.n_embd) * sizeof(float), "R to the next card"))
         return false;
     if (!mark(kStageHost)) return false;
     n.last_rows_ = rows;
+    n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
     n.long_ = long_;
     if (!long_) {   // the CPU experts serve one card at a time
@@ -3578,6 +3605,7 @@ bool OldGpuQwen4Runtime::load_mtp() {
     // the ring keeps the cells one token attends to and those of the chains after it
     m.window = o_.mtp_window > 0 ? std::min(o_.mtp_window, o_.max_context) : o_.max_context;
     const int64_t pages = std::min(kv_pages_, (m.window + 2 * kRowTokens + kQsaPageSize - 1) / kQsaPageSize + 1);
+    m.ring = pages * kQsaPageSize;
     std::vector<int32_t> page_of(static_cast<size_t>(kv_pages_));
     for (int64_t p = 0; p < kv_pages_; ++p) page_of[static_cast<size_t>(p)] = static_cast<int32_t>(p % pages);
     int32_t* d_pages = alloc_dev<int32_t>(page_of.size(), "draft layer page table");
@@ -3848,19 +3876,35 @@ bool OldGpuQwen4Runtime::draft(int32_t anchor, int n, const std::function<bool(i
     return false;
 }
 
-/// Drops the draft layer's cells from `from` on.
+/// Drops the draft layer's cells from `from` on, and with them those whose places in the ring they took.
 void OldGpuQwen4Runtime::forget_cells(int64_t from) {
     if (next_ != nullptr) return next_->forget_cells(from);
     if (mtp_ == nullptr) return;
     std::vector<int32_t>& known = mtp_->known;
-    known.erase(std::lower_bound(known.begin(), known.end(), static_cast<int32_t>(std::max<int64_t>(from, 0))), known.end());
+    const auto end = std::lower_bound(known.begin(), known.end(), static_cast<int32_t>(std::max<int64_t>(from, 0)));
+    if (end == known.end()) return;
+    const auto taken = std::upper_bound(known.begin(), end, static_cast<int32_t>(known.back() - mtp_->ring));
+    known.erase(end, known.end());
+    known.erase(known.begin(), taken);
 }
 
-/// The draft layer's cells below the first token that differs stay valid.
+/// The rows no cell was made of yet are another conversation's, or another position's.
+void OldGpuQwen4Runtime::forget_rows() {
+    if (next_ != nullptr) return next_->forget_rows();
+    if (mtp_ != nullptr) mtp_->R = nullptr, mtp_->at = mtp_->rows = 0;
+}
+
+/// The draft layer's cells below the first token that differs stay valid; its head takes this conversation's own tokens.
 void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
     const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
     forget_cells((mine - history_tokens_.begin()) - 1);
     history_tokens_.assign(tokens, tokens + n);
+    OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (last.mtp_ == nullptr || n == 0) return;
+    const core::OnDevice on(last.dev_index_);
+    const int64_t from = std::max<int64_t>(0, n - kContextRows);
+    if (!last.note_tokens(tokens + from, static_cast<int>(n - from)) || !last.sync_stream("draft head rows"))
+        basalt::log::warn("basalt generate", "drafts without this conversation's own tokens: %s", last.err_.c_str());
 }
 
 bool OldGpuQwen4Runtime::keep(int64_t position) {
@@ -3923,23 +3967,76 @@ bool OldGpuQwen4Runtime::keep_rows(int kept) {
     return true;
 }
 
-/// The recurrent state in device memory. The K/V cells and the indexer's complete blocks go by position, so they stay valid
+/// The recurrent state in device memory, layer by layer: its bytes are the same wherever the cards divide the layers, so
+/// a stored conversation outlives another division. The K/V cells and the indexer's complete blocks go by position, so they stay valid
 /// below any position the state is taken back to.
-void OldGpuQwen4Runtime::running_state(core::RunningState& s) const {
+void OldGpuQwen4Runtime::running_state(core::RunningState& s) const { state_of(s, false); }
+
+/// `aside`: as the copies set aside hold it, on every card; a card may have no copy of a kind.
+void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
+    float* const ple = aside ? d_ple_before_ : ple_hist_dev_;
+    float* const gdn = aside ? d_gdn_state_before_ : d_gdn_state_all_;
     s = core::RunningState{};
     s.stream = stream_;
-    if (n_gdn_ > 0)
-        s.regions.push_back({d_gdn_state_all_, static_cast<size_t>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_))});
-    if (ple_hist_dev_ != nullptr)
-        s.regions.push_back({ple_hist_dev_, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
-    for (const LayerRuntime& L : layers_)   // the open block's keys, then the dead key
-        if (L.is_qsa) s.regions.push_back({L.qsa_ib.tail, static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float)});
+    if (has_ple_) s.regions.push_back({ple, static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float)});
+    for (const LayerRuntime& L : layers_) {
+        if (L.gdn_slot >= 0) s.regions.push_back({gdn_state(L, gdn), static_cast<size_t>(gdn_state_bytes_)});
+        if (!L.is_qsa) continue;   // the open block's keys, then the dead key
+        const int64_t floats = gm_.idx_block * gm_.idx_key_dim;
+        s.regions.push_back({aside ? d_index_before_ + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
+    }
     if (next_ == nullptr) return;
     core::RunningState there;
-    next_->running_state(there);
+    if (aside) next_->aside_state(there);
+    else next_->running_state(there);
     s.peer_regions = std::move(there.regions);
     s.peer_stream = there.stream;
     s.peer_device = next_->dev_index_;
+}
+
+/// The QSA layers' K/V pages, which lie in the order of their positions, and the indexer's rows.
+std::vector<model::ConversationCells> OldGpuQwen4Runtime::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    const size_t cells = static_cast<size_t>((positions + kQsaPageSize - 1) / kQsaPageSize * kQsaPageSize);
+    const size_t rows = static_cast<size_t>(positions / gm_.idx_block + 1), heads = static_cast<size_t>(gm_.n_head_kv);
+    for (const LayerRuntime& L : layers_) {
+        if (!L.is_qsa) continue;
+        const QsaKvPools& pools = L.qsa_pools;
+        model::ConversationCells& c = all.emplace_back();
+        c.device = dev_index_;
+        c.shape.format = static_cast<int>(pools.mode);
+        c.shape.cells = static_cast<int64_t>(cells);
+        c.shape.heads = gm_.n_head_kv;
+        c.shape.head_dim = gm_.head_dim;
+        c.shape.page_size = kQsaPageSize;
+        c.shape.pooled_rows = static_cast<int64_t>(rows);
+        c.shape.idx_dim = gm_.idx_key_dim;
+        const auto part = [](const auto* at, size_t n) {
+            return model::ConversationCells::Part{reinterpret_cast<uint8_t*>(const_cast<std::remove_cv_t<std::remove_pointer_t<decltype(at)>>*>(at)), n * sizeof *at};
+        };
+        const size_t values = cells * heads * static_cast<size_t>(gm_.head_dim), scales = cells * heads * static_cast<size_t>(gm_.head_dim / 64);
+        if (pools.mode == QsaKvMode::F16) {
+            c.parts[0] = part(pools.k_pool, values);
+            c.parts[1] = part(pools.v_pool, values);
+        } else {
+            c.parts[0] = part(pools.k_q, values);
+            c.parts[1] = part(pools.v_q, values);
+            c.parts[2] = part(pools.k_scale, scales);
+            c.parts[3] = part(pools.v_scale, scales);
+        }
+        c.parts[4] = part(L.qsa_ib.pooled, rows * static_cast<size_t>(gm_.idx_key_dim));
+    }
+    if (next_ == nullptr) return all;
+    std::vector<model::ConversationCells> there = next_->cells(positions);
+    std::move(there.begin(), there.end(), std::back_inserter(all));
+    return all;
+}
+
+bool OldGpuQwen4Runtime::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    if (device != dev_index_) return next_ != nullptr && next_->copy_cells(device, to, from, bytes, to_host);
+    const core::OnDevice on(dev_index_);
+    return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
+           cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
 bool OldGpuQwen4Runtime::reset() {
@@ -3962,6 +4059,7 @@ bool OldGpuQwen4Runtime::reset() {
     history_tokens_.clear();
     position_ = 0;
     forget_cells(0);
+    forget_rows();
     return true;
 }
 
@@ -4099,7 +4197,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     if (!validate_request()) return fail(2, err_);
     if (o_.spec_oracle.empty() && !o_.mtp.empty() && o_.spec == 0) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
-    if (next != nullptr) next->windows_ = windows_;
+    keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
+    if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
     if (!start()) return fail(1, err_);
     if (next != nullptr) {
         if (!next->start()) return fail(1, next->err_);
