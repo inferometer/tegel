@@ -12,7 +12,8 @@ experts or a lookup table from the SSD, however often, costs practically nothing
 | Saved chats on disk | only with `--conversation-cache-disk-mib`, **off by default** | the next table |
 | Swap | when RAM runs out | set by the system, not by Tegel; can be the largest of all |
 
-Decoding and reading prompts write nothing. Chats parked in RAM write nothing.
+Decoding and reading prompts write nothing. Chats parked in RAM write nothing either, unless RAM runs short and the system moves them to
+swap. A higher locked-memory limit keeps them in RAM (`memlock` in /etc/security/limits.conf, `LimitMEMLOCK=infinity` for a service).
 
 ## Saved chats
 
@@ -27,7 +28,8 @@ Each loaded chat is saved once after its last turn, however long the pause. A re
 ends it, so nobody waits for the drive; the next pause saves the chat and uses the blocks already written. A save refused for lack
 of RAM or disk room is tried again after ten minutes, then twenty, then forty, then every hour.
 
-Switching between chats that fit in RAM writes nothing. A crash or a power cut loses what came after the last save: the
+Switching between chats that fit in RAM writes nothing (measured: Qwen4-35B-A3B on an RTX 3070 with an RTX 2070 SUPER, chats of
+11.9K, 9.8K and 28 tokens, six switches, 0 MiB). A crash or a power cut loses what came after the last save: the
 next request reads those turns again, once, and a chat that only waited in RAM is read again whole.
 
 Measured with a first save and all its checkpoints, fp16 KV:
@@ -39,15 +41,14 @@ Measured with a first save and all its checkpoints, fp16 KV:
 | 82K tokens | 2.33 GiB | not measured |
 
 That is about 30 KB a token for Qwen4. The K/V is stored in blocks of 4,096 tokens that later saves of the same chat reuse,
-so a later save writes the new checkpoints, the running state and the unfinished block only. Measured on the 27K chat of
-Qwen4-35B-A3B:
+so a later save writes the new checkpoints, the running state and the unfinished block only. Measured with Qwen4-35B-A3B on an
+RTX 3070 with an RTX 2070 SUPER, on the 27K chat:
 
 | What happens | Written |
 |---|---|
 | Its first save | 873 MiB |
 | A pause of five minutes after a turn of about 500 tokens | 123 to 148 MiB |
 | An early message edited, which made 16K of its 28K tokens new, then a pause | 526 MiB |
-| A switch to another chat, both fit in RAM | nothing |
 | A chat leaves RAM that the disk holds as it is | nothing |
 
 One save covers all turns since the last one, however many there were. Add up your own day from these: first saves, pauses, edits.
