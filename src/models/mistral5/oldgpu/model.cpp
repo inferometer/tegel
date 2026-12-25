@@ -102,10 +102,10 @@ float* SecondStage::buffer(std::string& err) {
     return streams_[queued_ % 2];
 }
 
-void SecondStage::queue(int rows, int64_t pos) {
+void SecondStage::queue(int rows, int64_t pos, bool cores) {
     {
         const std::lock_guard<std::mutex> lock(mu_);
-        jobs_[queued_ % 2] = {rows, pos};
+        jobs_[queued_ % 2] = {rows, pos, cores};
         ++queued_;
     }
     cv_.notify_all();
@@ -129,7 +129,7 @@ void SecondStage::work() {
         const bool skip = !failed_.empty();
         lock.unlock();
         std::string err;
-        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, err) && stage.drain(err));
+        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, j.cores, err) && stage.drain(err));
         lock.lock();
         if (!ok) failed_ = err;
         ++done_;
@@ -229,12 +229,13 @@ bool Model::reset() {
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     Stage& s = *first_;
-    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, err_)) return false;
+    const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
+    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_)) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !s.give_streams(across, n, err_)) return false;
-        if (prompt) second_->queue(n, pos_);
-        else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, err_)) return false;
+        if (prompt) second_->queue(n, pos_, cores);
+        else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
     pos_ += n;
     last_rows_ = n;
