@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
+#include "../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -339,6 +340,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::test::card_below(12, 0, "the block-scaled FP8 product")) return 77;
     bool bench = false;
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;

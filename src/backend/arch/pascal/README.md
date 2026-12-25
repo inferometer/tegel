@@ -18,11 +18,11 @@ on the testbench). sm_62, Volta/Turing/Ampere (their own backend families) and A
 ## Build / test (CPU only, no GPU execution)
 
 ```sh
-# legacy: CUDA 12.9 + /home/shogo/opt/gcc-13-local (sm_60..86 profile; pascal lib compiles 60;61)
+# legacy: CUDA 12.9 ($CUDA_12_9_ROOT) + g++-13 (sm_60..86 profile; pascal lib compiles 60;61)
 tests/backend/arch/pascal/run_host_tests.sh legacy
 ```
 
-The script configures with `/usr/bin/cmake` + Ninja into `/tmp/opencode/infero-t7-legacy-build`, builds the backend
+The script configures with `/usr/bin/cmake` + Ninja into `$BUILD_ROOT` (a folder under `/tmp` by default), builds the backend
 libraries listed in the generated `builtin_backends.inc` (pascal, volta, ampere), compiles the host test and runs it
 with `device_index = -1` (no CUDA runtime calls). `cuobjdump --list-elf libbasalt_backend_pascal.a` shows `sm_60` and
 `sm_61` cubins only (each `.cu` object carries both); `tools/backend/check_arch_coverage.py --arches 60,61` passes for

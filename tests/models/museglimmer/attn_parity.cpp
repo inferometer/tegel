@@ -4,6 +4,7 @@
 // without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "../../common/card_below.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -174,6 +175,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(9, 0, "the tensor-core prompt attention")) return 77;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no GPU\n");

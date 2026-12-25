@@ -1,7 +1,13 @@
 #include "dec_moe_parity.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "../../../common/card_below.hpp"
 
 namespace dec_moe_parity_test {
+
+static bool has_tma() {
+    static const bool below = basalt::test::card_below(9, 0, "the part of this test with TMA kernels");
+    return !below;
+}
 
 // A mixed plan may write only its local pairs. Compare them with the same pairs in an all-local plan.
 static void tile_destinations(LayerCase& c, int rows, int blobs) {
@@ -89,7 +95,7 @@ void window_checks(LayerCase& c, int T) {
     auto& xq_stride = c.xq_stride;
 
     constexpr int NX = 48;
-    if (a3b && L.gu_type == 40 && L.d_type == 40) tile_destinations(c, T, NX);
+    if (a3b && L.gu_type == 40 && L.d_type == 40 && has_tma()) tile_destinations(c, T, NX);
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
@@ -777,6 +783,7 @@ void window_checks(LayerCase& c, int T) {
                     if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     // its shared rows hold 12 entries of a group: a wider window's group has no such kernel
                     if (kind == 1 && T > 12) continue;
+                    if (kind == 1 && !has_tma()) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");
@@ -805,7 +812,7 @@ void window_checks(LayerCase& c, int T) {
                 }) - r0;
                 const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
                 // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan)
-                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
+                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776 && has_tma();
                 const double ut = !tma_fits ? std::nan("") :
                     time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
                 const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;

@@ -4,7 +4,7 @@ add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/behind.cpp src/o
   src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu
   src/oldgpu/row_experts.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp)
 target_include_directories(tegel_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(tegel_oldgpu PUBLIC tegel_rows basalt_backend_common mmq tiers core platform ${_gpu_runtime_target})
+target_link_libraries(tegel_oldgpu PUBLIC tegel_ram_experts tegel_rows basalt_backend_common mmq tiers core platform ${_gpu_runtime_target})
 set_target_properties(tegel_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 if(BUILD_TESTING)
   foreach(t dense_parity hybrid_parity experts_test kernels_test)

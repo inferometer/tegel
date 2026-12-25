@@ -5,8 +5,8 @@
 // this header; CUDA launchers are declared with plain pointers/stream handles and implemented in kernels/*.cu.
 //
 // Hardware scope (CUDA 12.9 legacy profile; Volta sm_70/72 is not compilable on CUDA 13):
-//   * sm_70 (V100) / sm_72 (Xavier): family compile coverage + correctness fallbacks; no local Volta hardware is
-//     available on the kengamine box (only source compile + host tests + cuobjdump coverage are exercised here).
+//   * sm_70 (V100) / sm_72 (Xavier): family compile coverage + correctness fallbacks, never run on a card (source
+//     compile, host tests and cuobjdump coverage only).
 //   * `__dp4a` (4x int8 MAC dot) exists on Volta (sm_61+): Q8_0/I8 use the warp-level dp4a GEMV/GEMM fallback
 //     kernel (SupportLevel::Native on sm_70/72).
 //   * Volta tensor cores implement **FP16** MMA only (HMMA/WMMA m8n8k4/m16n16k16; T0 CudaArchTraits<Sm70>

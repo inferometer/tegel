@@ -10,8 +10,8 @@
   "mounts": [
     // Host CUDA 12.9 (legacy profile: sm_60/61/70/72/75/80/86) and CUDA 13.0 (modern profile: sm_75/80/86).
     // Read-only: the container never modifies the host toolkits.
-    "source=/home/shogo/opt/cuda-12.9,target=/opt/cuda-12.9,type=bind,readonly",
-    "source=/home/shogo/opt/cuda-13.0,target=/opt/cuda-13.0,type=bind,readonly"
+    "source=${localEnv:HOME}/opt/cuda-12.9,target=/opt/cuda-12.9,type=bind,readonly",
+    "source=${localEnv:HOME}/opt/cuda-13.0,target=/opt/cuda-13.0,type=bind,readonly"
   ],
   "postCreateCommand": "bash tools/oldgpu/setup-cuda-overlays.sh",
   "customizations": {
