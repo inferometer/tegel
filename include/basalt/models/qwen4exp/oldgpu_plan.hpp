@@ -158,6 +158,7 @@ struct OldGpuPlan {
     bool supported = false;
     backend::Status status = backend::Status::Refused;
     std::string reason;               ///< complete multi-line diagnostic (also valid when supported)
+    std::string warning;               ///< for the user, of a start that goes on; empty: none
     std::vector<CardPlan> cards;
     uint64_t expert_count = 0;
     uint64_t expert_blob_bytes = 0;

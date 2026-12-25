@@ -35,10 +35,11 @@ struct Card {
 
 struct RamRoom {
     bool known = false;               ///< the free RAM could be read
-    uint64_t experts = 0;             ///< what they may page-lock
+    uint64_t experts = 0;             ///< what they may page-lock; at least `all` when all of them fit, and conversations get what those leave
     uint64_t conversations = 0;       ///< set aside before that: a server's checkpoints, and one parked conversation of a full context or what share_ram()'s bound leaves of it
 };
-RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm);
+/// `all`: the bytes of all experts.
+RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_t all);
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).

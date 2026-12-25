@@ -349,7 +349,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     const uint64_t dense_load = pack.dense_load_bytes();
 
     // ---- per-card capability, format, stage and memory checks ------------------------------------------------
-    uint64_t remaining_experts = plan.expert_count;
+    uint64_t remaining_experts = plan.expert_count, need_all = 0, have_all = 0;
     plan.cards.reserve(cards.size());
     for (size_t ci = 0; ci < cards.size(); ++ci) {
         const DeviceSurvey& survey = cards[ci];
@@ -422,7 +422,8 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                                                      : (survey.device != nullptr ? survey.device->caps().mem_bytes : 0);
         card.vram_budget_bytes =
             raw > options.vram_reserve_bytes ? raw - options.vram_reserve_bytes : 0;
-        if (survey.device != nullptr && card.dense_required_bytes > card.vram_budget_bytes) {
+        // the runtime cuts the layers by the cards, not evenly: an even share that is too large refuses nothing
+        if (!options.split && survey.device != nullptr && card.dense_required_bytes > card.vram_budget_bytes) {
             add_refusal(card, "dense weights " + gib(card.dense_required_bytes) + " exceed this card's VRAM budget " +
                                   gib(card.vram_budget_bytes) + " after the " + gib(options.vram_reserve_bytes) +
                                   " reserve (dense host offload is not part of v1)");
@@ -435,7 +436,9 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                                      ? plan.expert_blob_bytes
                                      : *std::max_element(pack.experts_layout.blob_bytes.begin(), pack.experts_layout.blob_bytes.end());
         if (options.context > 0) card.run = run_bytes(pack.geo, layers, options.context, options.kv == "int8", options.copies_state, largest);
-        if (survey.device != nullptr && room > 0 && card.run.total() > room) {
+        need_all += card.dense_required_bytes + card.run.total();
+        have_all += card.vram_budget_bytes;
+        if (!options.split && survey.device != nullptr && room > 0 && card.run.total() > room) {
             const int64_t fp16 = longest_context(pack.geo, layers, false, options.copies_state, largest, room);
             const int64_t int8 = longest_context(pack.geo, layers, true, options.copies_state, largest, room);
             add_refusal(card, "a context of " + std::to_string(options.context) + " tokens takes " + gib(card.run.total()) + " beside " +
@@ -457,6 +460,9 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         plan.cards.push_back(std::move(card));
     }
 
+    if (options.split && need_all > have_all)
+        plan.warning = "a context of " + std::to_string(options.context) + " tokens and the weights take about " + gib(need_all) + ", and the cards have " +
+                       gib(have_all) + " together after their reserves: if the start fails, a smaller --max-context" + (options.kv == "int8" ? "" : " or --kv int8") + " takes less";
     plan.expert_slots_vram = plan.expert_count - remaining_experts;
     plan.expert_slots_host = remaining_experts;
     plan.expert_bytes_vram = plan.expert_slots_vram * plan.expert_blob_bytes;
@@ -515,7 +521,8 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         if (!options.ram_known) out << " (the free RAM cannot be read)";
         else out << " (room for " << gib(options.host_ram_bytes) << ")";
         if (from_file > 0)
-            out << "; the other " << gib(from_file) << " come from the SSD, once for every " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows) << " tokens of a prompt, and about "
+            out << "; the other " << gib(from_file) << " come from the SSD for every prompt or turn longer than " << backend_ext::kFewRows << " tokens, again after each " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows)
+                << " of them, and about "
                 << (plan.file_bytes_per_token + 500000) / 1000000 << " MB for a generated token";
         if (options.conversation_ram_bytes > 0) out << "; " << gib(options.conversation_ram_bytes) << " of RAM are set aside for conversations";
         out << "\n";

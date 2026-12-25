@@ -26,7 +26,7 @@ public:
         uint8_t* data = nullptr;
         uint64_t place = 0;            ///< bytes from one expert to the next, whole pages
         int parts = 0, per_part = 0;
-        std::function<bool(int part)> sent;   ///< waits until the copies out of a part have ended
+        std::function<bool(int part)> sent;   ///< waits, on the reading thread, until the copies out of a part have ended
     };
 
     FileStream() = default;
@@ -54,15 +54,18 @@ public:
         }
         cv_.notify_all();
         thread_.join();
+        std::string e;
+        reads_.wait(e);   // nothing lands in memory that its owner frees next
     }
 
-    /// A new chunk: what the last one did not take is dropped.
+    /// A new chunk: what the last one did not take is dropped, a failed read with it.
     void restart() {
         std::unique_lock<std::mutex> lock(mu_);
         wants_.clear();
         next_ = cursor_ = 0;
         cv_.wait(lock, [&] { return !busy_; });
         passed_ = landed_ = filled_;
+        failed_.clear();
         open_ = -1;
     }
     /// To be read after those added before.

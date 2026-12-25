@@ -304,7 +304,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             popts.context = o.max_context;
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
-            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm);
+            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes);
             popts.ram_known = ram.known;
             popts.host_ram_bytes = ram.experts;
             popts.conversation_ram_bytes = ram.conversations;
@@ -314,6 +314,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return 2;
             }
             basalt::log::info("basalt generate", "%s", plan.reason.c_str());
+            if (!plan.warning.empty()) basalt::log::warn("basalt generate", "%s", plan.warning.c_str());
             if (o.ple_io_given && o.ple_io == "ram")
                 basalt::log::warn("basalt generate", "--ple-io ram does nothing on this card: the n-gram table's rows are read from the file, and free RAM keeps those used last");
             for (const auto& card : o.gpus.cards) {

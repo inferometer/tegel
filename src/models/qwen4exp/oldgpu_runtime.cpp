@@ -77,6 +77,7 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
@@ -386,6 +387,8 @@ private:
     static constexpr size_t kCold = 64;
     std::vector<size_t> cold_;                      // experts in RAM, the least used last
     std::vector<size_t> visiting_;                  // experts in h_file_ for one layer: RAM had no place
+    std::vector<size_t> entering_;                  // experts whose bytes are on their way to their places in RAM
+    bool cached_ = false;                           // the page cache has room for what stays in the file
     bool make_room(int64_t li);
     void fetch(int64_t li, const std::vector<int32_t>& experts);
     bool fetched();
@@ -425,7 +428,7 @@ private:
     uint64_t file_pages() const { return has_ple_ ? core::kMinFileCacheBytes : 0; }
     bool hold_all();
     bool hold_rest(OldGpuQwen4Runtime* next);
-    bool hold_part(uint64_t room);
+    bool hold_part(uint64_t room, bool enough);
     uint64_t file_offset(int64_t layer, int64_t expert) const {
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
         return experts_off_ + ex.offset + static_cast<uint64_t>(expert) * ex.blob_bytes;
@@ -2208,27 +2211,32 @@ bool OldGpuQwen4Runtime::hold_all() {
 /// After the cards have theirs: what the RAM has room for of the experts off them, divided as the cards need it.
 bool OldGpuQwen4Runtime::hold_rest(OldGpuQwen4Runtime* next) {
     std::vector<std::pair<OldGpuQwen4Runtime*, uint64_t>> cards;   // with the bytes that are on neither, and the spare places'
-    uint64_t want = 0;
+    uint64_t want = 0, all = 0;
     for (OldGpuQwen4Runtime* c : {this, next}) {
         if (c == nullptr || c->ram_whole_) continue;
-        uint64_t off = basalt::oldgpu::RamPlaces::spare_bytes(c->ram_setup().bytes, kUploads);
+        all += c->experts_bytes();
+        // a long chunk borrows places on the card, whose experts must have theirs in RAM meanwhile
+        uint64_t off = basalt::oldgpu::RamPlaces::spare_bytes(c->ram_setup().bytes, kUploads) + c->chunk_buffers(nullptr, c->chunk_rows_, kStreamParts).bytes;
         for (size_t i = c->in_slot_.size(); i < c->ranked_.size(); ++i) off += c->expert_layers_[static_cast<size_t>(c->ranked_[i].first)].blob_bytes;
         cards.emplace_back(c, off);
         want += off;
     }
-    const uint64_t room = basalt::oldgpu::to_lock(ram_for_experts(o_, gm_).experts, want, file_pages());
+    const RamRoom ram = ram_for_experts(o_, gm_, all);
+    const uint64_t room = basalt::oldgpu::to_lock(ram.experts, want, file_pages());
+    const bool enough = !ram.known || ram.experts >= want;
     for (const auto& [c, off] : cards) {
         const core::OnDevice on(c->dev_index_);
         const uint64_t share = want == 0 ? room : static_cast<uint64_t>(static_cast<double>(room) * (static_cast<double>(off) / static_cast<double>(want)));
-        if (c->hold_part(share)) continue;
+        if (c->hold_part(share, enough)) continue;
         if (c != this) err_ = c->err_;
         return false;
     }
     return true;
 }
 
-/// The experts off the card, then with room to spare those on it that will leave it first.
-bool OldGpuQwen4Runtime::hold_part(uint64_t room) {
+/// The experts off the card, then with room to spare those on it that will leave it first. `enough`: RAM has room for all of
+/// those off the card, so the page cache keeps any that cannot be page-locked.
+bool OldGpuQwen4Runtime::hold_part(uint64_t room, bool enough) {
     basalt::oldgpu::RamExperts::Setup s = ram_setup();
     const auto on_it = ranked_.begin() + static_cast<std::ptrdiff_t>(in_slot_.size());
     s.order.assign(on_it, ranked_.end());
@@ -2242,12 +2250,22 @@ bool OldGpuQwen4Runtime::hold_part(uint64_t room) {
         if (const uint8_t* at = ram_.find(l, e)) blobs_[expert_key(l, e)] = at, ++held;
         else if (i >= in_slot_.size()) experts_in_file_ += expert_layers_[static_cast<size_t>(l)].blob_bytes;
     }
-    const double share = static_cast<double>(experts_in_file_) / static_cast<double>(experts_bytes());
-    const uint64_t token = oldgpu::file_bytes_per_token(hi_ - lo_, gm_.n_expert, gm_.n_expert_used, stream_blob_, share);
-    basalt::log::info("basalt generate", "layers %lld-%lld: %zu experts held in RAM (%.2f GiB)%s%s; %.2f GiB come from the SSD, once for every %lld tokens "
-                      "of a prompt, and about %llu MB for a generated token", static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), held,
-                      static_cast<double>(ram_.bytes()) / 1073741824.0, ram_.refused().empty() ? "" : ", more was refused: ", ram_.refused().c_str(),
-                      static_cast<double>(experts_in_file_) / 1073741824.0, static_cast<long long>(usual_rows_), static_cast<unsigned long long>((token + 500000) / 1000000));
+    std::ostringstream rest;
+    rest << std::fixed << std::setprecision(2);
+    if (experts_in_file_ > 0) rest << "; " << static_cast<double>(experts_in_file_) / 1073741824.0 << " GiB ";
+    if (experts_in_file_ > 0 && enough) {
+        cached_ = true;
+        file_.reads().through_cache(true);
+        rest << "are read through the page cache, which has room for them";
+    } else if (experts_in_file_ > 0) {
+        const double share = static_cast<double>(experts_in_file_) / static_cast<double>(experts_bytes());
+        const uint64_t token = file_bytes_per_token(hi_ - lo_, gm_.n_expert, gm_.n_expert_used, stream_blob_, share);
+        rest << "come from the SSD for every prompt or turn longer than " << kCpuRows << " tokens, again after each " << usual_rows_ << " of them, and about "
+             << (token + 500000) / 1000000 << " MB for a generated token";
+    }
+    if (!ram_.refused().empty()) rest << "; page-locking more was refused: " << ram_.refused();
+    basalt::log::info("basalt generate", "layers %lld-%lld: %zu experts held in RAM (%.2f GiB)%s", static_cast<long long>(lo_), static_cast<long long>(hi_ - 1), held,
+                      static_cast<double>(ram_.bytes()) / 1073741824.0, rest.str().c_str());
     return true;
 }
 
@@ -2478,7 +2496,13 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
 /// This card's layers over its input rows, in d_R_ or for few rows in page-locked memory, then the next card's.
 bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     ahead_layer_ = -1;   // a chunk that failed may have left it
-    if (!ram_whole_) file_.restart();
+    if (!ram_whole_) {   // it may have left reads, too
+        const std::string was = err_;
+        (void) fetched();
+        end_visits();
+        err_ = was;
+        file_.restart();
+    }
     announced_ = -1;
     if (!uploads_.collect(false, err_)) return false;
     const bool few = rows <= kRowTokens && !long_;
@@ -3288,7 +3312,10 @@ bool OldGpuQwen4Runtime::open_file() {
     if (h_file_ == nullptr) return false;
     const std::string path = model_file_.part_paths().front();
     file_fd_ = platform::open_fd_utf8(path);
-    const auto sent = [this](int part) { return cudaEventSynchronize(file_sent_[part]) == cudaSuccess; };
+    const auto sent = [this](int part) {
+        const core::OnDevice on(dev_index_);
+        return cudaEventSynchronize(file_sent_[part]) == cudaSuccess;
+    };
     if (!file_.open(path, file_fd_, {h_file_, file_place_, kFileParts, kStreamBlobs, sent}, err_)) return false;
     if (!file_.reads().unbuffered())
         basalt::log::warn("basalt generate", "this file system reads the pack through the page cache only: experts that are not in RAM come slower");
@@ -3335,8 +3362,13 @@ void OldGpuQwen4Runtime::fetch(int64_t li, const std::vector<int32_t>& experts) 
     std::vector<core::FileReads::Blob> blobs;
     const uint64_t bytes = expert_layers_[static_cast<size_t>(li)].blob_bytes;
     for (const int32_t e : experts) {
+        if (cached_) {
+            platform::advise_willneed(in_file(li, e), bytes);
+            continue;
+        }
         const size_t k = expert_key(li, e);
         uint8_t* to = ram_.empty() > ram_.spares() || make_room(li) ? enter_ram(k) : nullptr;
+        if (to != nullptr) entering_.push_back(k);
         if (to == nullptr && visiting_.size() < static_cast<size_t>(kFileParts * kStreamBlobs)) {
             to = h_file_ + visiting_.size() * file_place_;
             blobs_[k] = to;
@@ -3347,7 +3379,17 @@ void OldGpuQwen4Runtime::fetch(int64_t li, const std::vector<int32_t>& experts) 
     if (!blobs.empty()) file_.reads().start(blobs);
 }
 
-bool OldGpuQwen4Runtime::fetched() { return ram_whole_ || file_.reads().wait(err_); }
+/// Their bytes are there; false when a read failed, and then nobody has a place without them.
+bool OldGpuQwen4Runtime::fetched() {
+    if (ram_whole_) return true;
+    const bool ok = file_.reads().wait(err_);
+    if (!ok) {
+        for (const size_t k : entering_) leave_ram(k);
+        end_visits();
+    }
+    entering_.clear();
+    return ok;
+}
 
 /// The CPU has run the layer.
 void OldGpuQwen4Runtime::end_visits() {
@@ -4607,7 +4649,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
     keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
     if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
     if (!start()) return fail(1, err_);
-    ram_whole_ = basalt::oldgpu::to_lock(ram_for_experts(o_, gm_).experts, 0, file_pages()) >= experts_bytes();
+    ram_whole_ = ram_for_experts(o_, gm_, experts_bytes()).experts >= experts_bytes();
     if (next != nullptr) {
         next->ram_whole_ = ram_whole_;
         if (!next->start()) return fail(1, next->err_);
@@ -4799,12 +4841,14 @@ int OldGpuQwen4Runtime::generate() {
 
 }  // namespace
 
-RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm) {
+RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_t all) {
     platform::HostMemory hm;
     RamRoom r;
     r.known = platform::host_available_memory(hm);
     if (!r.known) return r;
     const uint64_t reserve = platform::ram_reserve(), usable = platform::ram_usable(hm, reserve, true);
+    r.experts = core::ram_tier_room(hm, core::plan_reserve(reserve), true);
+    if (r.experts >= all) return r;
     if (o.serve) {
         const int64_t qsa = gm.qsa_interval > 0 ? gm.n_layers / gm.qsa_interval : 0;
         const uint64_t state = 4 * static_cast<uint64_t>(qsa * gm.idx_block * gm.idx_key_dim + (gm.n_layers - qsa) *

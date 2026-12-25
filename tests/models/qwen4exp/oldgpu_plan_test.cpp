@@ -635,6 +635,11 @@ void test_planner_success_and_memory_math() {
         check(split.supported && split.cards[0].dense_required_bytes == pack.dense_load_bytes() / 2 &&
                   split.cards[1].dense_required_bytes == pack.dense_load_bytes() / 2,
               "a split divides the dense weights over the cards");
+        o.context = 262144;
+        const OldGpuPlan uneven = plan_oldgpu(pack, {survey_for(*f.dev, ext, 8 * kGiB), survey_for(*f75.dev, &g_ops, 3 * kGiB)}, o);
+        check(uneven.supported && uneven.warning.empty(), "an even share too large for one of two cards refuses nothing");
+        const OldGpuPlan both = plan_oldgpu(pack, {survey_for(*f.dev, ext, small), survey_for(*f75.dev, &g_ops, small)}, o);
+        check(both.supported && contains(both.warning, "--max-context"), "two cards that look too small together are a warning");
     }
 
     // INT8 KV accepted by old-GPU QSA v1.

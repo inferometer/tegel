@@ -31,9 +31,12 @@ int main() {
 
     auto* const buffer = static_cast<uint8_t*>(basalt::platform::alloc_aligned(kParts * kPerPart * kPlace, 4096));
     const int fd = basalt::platform::open_fd_utf8(path);
-    {
+    std::vector<uint8_t> to(kBytes);
+    for (const bool cached : {false, true}) {
         FileStream s;
         check(s.open(path, fd, {buffer, kPlace, kParts, kPerPart, [](int) { return true; }}, err), "the stream opens");
+        s.reads().through_cache(cached);
+        check(!cached || !s.reads().unbuffered(), "the reader says which way it takes");
         const auto offset = [&](size_t k) { return kStart + k * kBytes; };
         for (int chunk = 0; chunk < 200 && failures == 0; ++chunk) {
             s.restart();
@@ -68,13 +71,17 @@ int main() {
             check(same, "its bytes are the file's until its part is left");
         }
         s.restart();
-        std::vector<uint8_t> to(kBytes);
         s.reads().start({{offset(5), kBytes, to.data()}});
         check(s.reads().wait(err) && std::memcmp(to.data(), file.data() + offset(5), kBytes) == 0, "a single read goes where the caller wants it");
         s.add({{1, file.size() + 4096, kBytes}});
         check(s.take(1, [](int) {}, err) == nullptr && !err.empty(), "a read past the file's end is an error, not a hang");
         s.restart();
-        s.add({{1, offset(1), kBytes}, {2, offset(2), kBytes}});   // closed with reads under way
+        err.clear();
+        s.add({{1, offset(1), kBytes}, {2, offset(2), kBytes}});
+        const uint8_t* const at = s.take(1, [](int) {}, err);
+        check(at != nullptr && err.empty() && std::memcmp(at, file.data() + offset(1), kBytes) == 0, "and the next chunk reads again");
+        s.restart();
+        s.reads().start({{offset(9), kBytes, to.data()}});   // closed with a read under way
     }
     basalt::platform::close_fd(fd);
     basalt::platform::free_aligned(buffer);
