@@ -790,8 +790,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
-                unknown = _once(self.svc.__dict__.setdefault("fields_noted", {}).setdefault(path, set()),
-                                unknown_fields(path, req))
+                unknown = unknown_fields(path, req)
+                if unknown:
+                    unknown = _once(self.svc.__dict__.setdefault("fields_noted", {}).setdefault(path, set()), unknown)
                 if unknown:
                     print(f"[server] warning: {path} ignores fields it does not know: {', '.join(unknown)}", flush=True)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):

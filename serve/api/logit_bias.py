@@ -55,9 +55,9 @@ def ignores_eos(req: dict, grammar) -> bool:
 
 
 def checked(req: dict, engine, banned=()) -> dict[int, float]:
-    """The request's bias with the `banned` ids (ignore_eos) at -100, refused when this engine cannot apply it.  The engine reports its vocabulary size as
-    INFO logit_bias=N (absent from a started engine: no support).  An engine that has not started (lazy load) or has
-    no `info` (the mock) is not judged."""
+    """The request's bias with the `banned` ids (ignore_eos) at -100, refused when this engine cannot apply it.
+    The engine reports its vocabulary size as INFO logit_bias=N (absent from a started engine: no support).  An
+    engine that has not started (lazy load) or has no `info` (the mock) is not judged."""
     info = getattr(engine, "info", None)
     started = isinstance(info, dict) and "context" in info
     vocab = info.get("logit_bias") if started else None
