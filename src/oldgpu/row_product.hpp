@@ -1,7 +1,7 @@
 // src/oldgpu/row_product.hpp - a few rows times a quantized matrix as its pack stores it, in FP32.
 //
 // The arithmetic is expert_math.hpp's, so the bits are the CPU rows' of the same type, whatever the number of rows and
-// a row's place among them.
+// a row's place among them, except for scales that no converter writes: NVFP4's NaN, and MXFP4's 0 and 2^122 or more.
 #pragma once
 
 #include "basalt/backend/types.hpp"
@@ -31,6 +31,7 @@ struct RowCall {
     float* out;
     int64_t ld_out;
     int rows;
+    int arch;   ///< the current card's, as __CUDA_ARCH__ names it
 };
 bool row_product_k(backend::QuantFormat fmt, const RowCall& c);    ///< Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0
 bool row_product_iq(backend::QuantFormat fmt, const RowCall& c);   ///< IQ4, Q2_0
