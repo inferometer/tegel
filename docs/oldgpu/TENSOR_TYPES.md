@@ -14,7 +14,7 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0, BF16 | runs on one card, not tuned, no drafter; the second card's experts have not been run |
-| Qwen3.8-27B (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ2, IQ3, IQ4 | decoded value by value: expect it to be slow |
+| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | runs on every card, alone or split over two: [its page](QWEN38_27B.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
 NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) convert only with `--compat-bf16`, which rounds the
@@ -50,6 +50,21 @@ values small. These types need the sum of every 32 inputs, and the integer kerne
 
 Experts off the cards lie in page-locked RAM, each in a place of its own size. RAM that is left keeps copies of experts on the
 cards: at most half of it, and none that leaves less than 11 GiB available. What RAM cannot hold is read from the file.
+
+## The shared kernels
+
+`src/oldgpu` and `src/prefill` hold the kernels that every model may use. A model still has to call them, so a type listed
+here is not yet a type that each model above runs.
+
+| Type | 1 to 64 rows, FP32 (`row_product`) | Long prompt chunks (`prefill::mmq`) |
+|---|---|---|
+| Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
+| Q3_K, Q4_K, Q5_K, Q6_K | yes | yes |
+| Q2_K | yes | RTX 20 and RTX 30, with 8-bit activations only |
+| IQ2_XXS to IQ4_XS, IQ4_NL, Q2_0 | yes | yes |
+
+The rows have the bits of the CPU's rows of the same type, whatever the card and the number of rows. `oldgpu_types_bench`
+prints the speed of each type on a card.
 
 ## What was run
 

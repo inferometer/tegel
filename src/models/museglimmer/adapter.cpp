@@ -11,6 +11,10 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
 #include "pretok_cased.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "basalt/model/memory_plan.hpp"
+#include "models/museglimmer/oldgpu/model.hpp"
+#endif
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -27,8 +31,13 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+#if defined(BASALT_TEGEL_OLDGPU)
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "museglimmer: no dry run for this card's runtime"; }
+#else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseGlimmerModel>(); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { museglimmer::plan_memory(ask, out); }
+#endif
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "museglimmer"}; }
     // A call is a message to the tool: <|start|>assistant to=NAME<|message|>, then
     // <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="KEY">VALUE</atem:parameter>\n...
@@ -53,14 +62,20 @@ public:
         return f;
     }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
-    // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
-    // the split fills the main card first: a later card is often the slower one
+    // no peer: a dense model has no experts to lend; a split fills the main card first: a later card is often the slower one
+#if defined(BASALT_TEGEL_OLDGPU)
+    program::GpuModes gpu_modes() const override { return {0, 2, 0, false, true}; }
+    int max_slots() const override { return 1; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+#else
+    // gpu-mode split over up to 8 cards (split.hpp)
     program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0, false, true}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+#endif
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
