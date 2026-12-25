@@ -33,6 +33,8 @@ public:
     virtual bool reset() = 0;
     /// The most tokens one feed() takes.
     virtual int feed_rows() const = 0;
+    /// How many of the `left` prompt tokens still to read the next feed() takes.
+    virtual int next_rows(int64_t left) const { return left < feed_rows() ? static_cast<int>(left) : feed_rows(); }
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
     /// that the output does not depend on feed_rows().
     virtual void reading(int64_t tokens) { (void) tokens; }

@@ -326,6 +326,7 @@ public:
     int64_t position() const override { return position_; }
     bool reset() override;
     int feed_rows() const override { return static_cast<int>(chunk_rows_); }
+    int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
@@ -438,7 +439,7 @@ private:
     static constexpr int kStreamParts = 12;    // the parts are filled and read in turn
     static constexpr int kOwnParts = 3;        // of them a chunk without borrowed places has
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
-    static constexpr int kItemsPerSum = 4 * kItemsPerCall;   // whose outputs join the rows' sums at once
+    static constexpr int kItemsPerSum = 5 * kItemsPerCall;   // whose outputs join the rows' sums at once
     static constexpr int kReadAheadRows = 512;   // a chunk this long uses most of a layer's experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
@@ -512,7 +513,8 @@ private:
 
     // Runtime geometry / sizing
     // Rows a layer's experts see together: one upload serves them all, so one card takes long chunks.  Of two cards one
-    // waits during the first chunk and the other during the last, which short chunks keep short.
+    // waits during the first chunk and the other during the last, which short chunks keep short.  A prompt's last chunk may
+    // have a piece more.
     static constexpr int64_t kChunkRows = 8192;
     static constexpr int64_t kSplitChunkRows = 2048;
     static constexpr int64_t kPieceRows = 512;    // rows the dense stages take at a time, which bounds their scratch
@@ -1949,7 +1951,7 @@ bool OldGpuQwen4Runtime::ready_buffers(int rows) {
 
 bool OldGpuQwen4Runtime::allocate_runtime() {
     const bool split = lo_ > 0 || hi_ < gm_.n_layers;
-    chunk_rows_ = std::min(split ? kSplitChunkRows : kChunkRows, std::max<int64_t>(1, o_.max_context));
+    chunk_rows_ = std::min((split ? kSplitChunkRows : kChunkRows) + kPieceRows, std::max<int64_t>(1, o_.max_context));
     piece_rows_ = std::min(kPieceRows, chunk_rows_);
     cap_ = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
     max_blocks_ = static_cast<int64_t>(o_.max_context / gm_.idx_block) + 2;
@@ -3953,6 +3955,11 @@ bool OldGpuQwen4Runtime::reset() {
     return true;
 }
 
+/// All that is left, or a piece less than fits: a few rows in a chunk of their own would have their experts uploaded again.
+int OldGpuQwen4Runtime::next_rows(int64_t left) const {
+    return static_cast<int>(left <= chunk_rows_ ? left : std::max(chunk_rows_ - piece_rows_, piece_rows_));
+}
+
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
     long_ = prompt && std::max<int64_t>(n, reading_) > kCpuRows;
@@ -4145,7 +4152,7 @@ int OldGpuQwen4Runtime::generate() {
     };
     reading(n_prompt);
     for (int64_t p0 = 0; p0 < n_prompt;) {
-        const int rows = static_cast<int>(std::min<int64_t>(chunk_rows_, n_prompt - p0));
+        const int rows = next_rows(n_prompt - p0);
         if (!feed(prompt.data() + p0, rows, true)) {
             basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: prompt chunk at %lld: %s",
                                static_cast<long long>(p0), err_.c_str());
