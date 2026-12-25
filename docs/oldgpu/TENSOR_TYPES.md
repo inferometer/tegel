@@ -14,7 +14,8 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0; BF16 has not been run | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
-| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ1 to IQ4 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
+| Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ2 to IQ4; the converter stores IQ1 as Q8_0 and refuses Q2_0 | run with IQ2_XXS to IQ4_XS and Q3_K to Q6_K, on one 8 GB card and split over two: [its page](QWEN38_27B.md) |
+| Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
 
 NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) keep them when converted without `--compat-bf16`; that
@@ -36,7 +37,8 @@ stores them. A model has to call them: the tables above and below say which do.
 
 GTX 16 cards run the code of RTX 20 but have no tensor cores. On a GTX 1660 SUPER the results are right (the kernel tests pass, with
 the RTX cards' bits where a test fixes them), but prompts are read slowly: 512 rows times an IQ4_XS matrix of 4096 x 4096 take
-8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations), and the other types take as long.
+8.2 ms, against 0.72 ms on an RTX 2070 (`oldgpu_types_bench`, 8-bit activations; the GTX 1660 SUPER at commit
+6ee00e193), and the other types take as long.
 
 | Type | A few rows | Prompt chunks |
 |---|---|---|
@@ -167,6 +169,7 @@ its own size only.
 | NemoChonk GSQ-RCO-IQ3_S | IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS | Q8_0, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, BF16 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
+| Muse Glimmer 1.5 GSQ-RCO-IQ3_S with its DFlash 2 drafter | none (dense) | IQ1_S to IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_K, Q8_0, BF16; the drafter Q4_K and BF16 |
 
 ## Same output on every card?
 
@@ -187,9 +190,11 @@ shared codec decodes NVFP4 on RTX 20 and RTX 30 and repacks it to Q8_0 on GTX 10
 - UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
 - UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is
   probably also the least accurate; that has not been measured, and its speed not either.
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`. An IQ3 build only when the RAM is too
-  small for that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is
-  expected (inferred from the kernels' times; no timed run yet).
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`
+  ([download and commands](../model-file/mistral5.md#gguf-conversion-nemochonk)). An IQ3 build only when the RAM is too small for
+  that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is expected
+  (inferred from the kernels' times; no timed run yet). The one in the table is `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`
+  (40 GB) of [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF).
 
   | Pack | Size | Mean KLD | Same most likely token | Perplexity above the original | Commit |
   |---|---|---|---|---|---|
