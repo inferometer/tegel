@@ -46,6 +46,21 @@ void unit_tests() {
         for (int i = 0; i < 63; ++i) exact &= out[i] == cycle[i % 4];
         check(exact, "a repeating series fills a wide target window within its proposal budget");
     }
+    {   // Single-digit tokens, a carry, a borrow, and a window that ends inside the next counter.
+        const std::string_view tokens[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "x", "y", "z"};
+        const auto bytes = [&](int32_t id) { return tokens[id]; };
+        const auto piece = [](std::string_view s) { return s.size() == 1 ? s[0] - '0' : -1; };
+        SuffixDrafter d;
+        for (int i = 0; i < 4; ++i) {
+            const int32_t row[] = {10, 1, 9, 6 + i, 11, 2, 0, 3 - i, 12, 11, 12, 10};
+            d.append(row, 12);
+        }
+        int32_t out[16] = {};
+        const int32_t want[] = {10, 2, 0, 0, 11, 1, 9, 9, 12, 11, 12, 10, 10, 2, 0};
+        const int n = d.propose_series(d.size(), 15, out, bytes, piece);
+        check(n == 15 && std::memcmp(out, want, sizeof want) == 0 && out[15] == 0,
+              "series carries across adjacent digit tokens and stops within the budget");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
@@ -103,6 +118,29 @@ void unit_tests() {
         const int n = d.propose(4, out);
         check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
         check(d.last_match() >= 12, "its match is the whole quoted stretch");
+    }
+    {   // a common trigram keeps its WAYS most recent positions through table growth, a copy and a reset
+        SuffixDrafter d;
+        for (const int earlier : {SuffixDrafter::WAYS - 1, SuffixDrafter::WAYS}) {
+            d.reset();
+            const int32_t oldest[] = {7, 8, 1, 2, 3, 100};
+            d.append(oldest, 6);
+            int32_t next = 1000;
+            for (int i = 1; i < earlier; ++i) {
+                for (int j = 0; j < 1000; ++j) d.append(next++);
+                const int32_t again[] = {1, 2, 3, 200 + i};
+                d.append(again, 4);
+            }
+            const int32_t suffix[] = {7, 8, 1, 2, 3};   // takes one of the positions itself
+            d.append(suffix, 5);
+            SuffixDrafter copy = d;
+            for (SuffixDrafter* s : {&d, &copy}) {
+                int32_t out[1] = {};
+                const bool kept = earlier < SuffixDrafter::WAYS;
+                check(s->propose(1, out) == 1 && out[0] == (kept ? 100 : 200 + earlier - 1) && s->last_match() == (kept ? 5 : 3),
+                      kept ? "the oldest kept position wins with the longer match" : "an older position gives way to the latest");
+            }
+        }
     }
     {   // a reset forgets the whole history
         SuffixDrafter d;

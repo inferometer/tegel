@@ -13,6 +13,9 @@
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
 #include "models/inkling2/sizing.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "models/inkling2/oldgpu/model.hpp"
+#endif
 
 #include <cstdlib>
 
@@ -24,7 +27,11 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+#if defined(BASALT_TEGEL_OLDGPU)
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+#else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<InklingModel>(); }
+#endif
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "inkling2"}; }
     // A call is its own block: <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>.
     // A block that opens with a name, not a content tag, starts a call.
@@ -56,6 +63,12 @@ public:
         t.name = "gpt-4o";
         return {pretokenizer(), t};
     }
+#if defined(BASALT_TEGEL_OLDGPU)
+    program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }   // peer: the second card holds and computes experts
+    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "inkling2: no dry run for this card's runtime"; }
+    int max_slots() const override { return 1; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+#else
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
     // an idle slot on the KV pool costs its counters alone
@@ -64,6 +77,8 @@ public:
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { inkling2::plan_memory(ask, out); }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+#endif
 
     // --kv: the attention caches; --spec, --draft-log: drafter windows
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
@@ -72,11 +87,11 @@ public:
         return true;
     }
 
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
-
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt inkling2")) return code;
+#if !defined(BASALT_TEGEL_OLDGPU)
         dspark_finish_flags(o);   // DSPARK HOOK
+#endif
         return std::nullopt;
     }
 

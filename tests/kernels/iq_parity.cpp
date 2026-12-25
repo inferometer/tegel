@@ -116,10 +116,10 @@ int main(int argc, char** argv) {
         cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(xq); cudaFree(dy);
     }
     std::printf("iq_parity: %d failures\n", failures);
-    // no fixture at all: the generator was skipped (no numpy / vendored gguf-py) - a skip (3), not a failure
+    // no fixture at all: the generator was skipped (no numpy / vendored gguf-py) - a skip, not a failure
     if (missing == (int) (sizeof names / sizeof names[0])) {
         std::printf("iq_parity: no fixtures in %s - skipped\n", dir.c_str());
-        return 3;
+        return 77;
     }
     return failures ? 1 : 0;
 }

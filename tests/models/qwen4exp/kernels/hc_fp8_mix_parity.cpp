@@ -5,6 +5,7 @@
 //
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -39,6 +40,7 @@ struct Out {
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(9, 0, "the FP8 hyper-connection mix")) return 77;
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {

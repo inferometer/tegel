@@ -492,8 +492,8 @@ void run_lifecycle_tests() {
     check(ops != nullptr && ops->abi_version == z::kExtensionVersion, "ops table version");
     check(ops != nullptr && ops->caps && ops->init && ops->bind && ops->rebuild && ops->attend && ops->release,
           "ops table function pointers present");
-    const ExtensionEntry ink_entry = z::extension_entry(z::kInklingArch);
-    const ExtensionEntry muse_entry = z::extension_entry(z::kMuseArch);
+    const ExtensionEntry ink_entry = z::extension_entry("inkling2");
+    const ExtensionEntry muse_entry = z::extension_entry("museglimmer");
     const ExtensionEntry entries[] = {ink_entry, muse_entry};
     check(ink_entry.version == z::kExtensionVersion && ink_entry.abi == ops &&
               std::strcmp(ink_entry.model_arch, "inkling2") == 0,

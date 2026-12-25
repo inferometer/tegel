@@ -21,6 +21,24 @@ if(NOT MSVC)   # its sum over the vocabulary compiles to vector code only where 
   set_source_files_properties(src/model/host_sampler.cpp PROPERTIES COMPILE_OPTIONS -fno-trapping-math)
 endif()
 
+# TEGEL-BEGIN: routed experts in page-locked RAM, for any model on an old GPU
+if(BASALT_TEGEL_OLDGPU)
+  add_library(tegel_ram_experts STATIC src/oldgpu/ram_experts.cpp)
+  target_include_directories(tegel_ram_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(tegel_ram_experts PUBLIC core platform PRIVATE warnings)
+  if(BUILD_TESTING)
+    add_executable(oldgpu_ram_places_test tests/oldgpu/ram_places_test.cpp)
+    target_include_directories(oldgpu_ram_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_ram_places_test PRIVATE warnings)
+    basalt_cpu_test(NAME oldgpu_ram_places_test COMMAND oldgpu_ram_places_test)
+    # brings its own allocation, pin and file reads, so it links none of core's
+    add_executable(oldgpu_ram_experts_test tests/oldgpu/ram_experts_test.cpp src/oldgpu/ram_experts.cpp)
+    target_include_directories(oldgpu_ram_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_ram_experts_test PRIVATE warnings)
+    basalt_cpu_test(NAME oldgpu_ram_experts_test COMMAND oldgpu_ram_experts_test)
+  endif()
+endif()
+# TEGEL-END
 if(BASALT_MODEL_QWEN4EXP)
 # TEGEL-BEGIN: Qwen4 old-GPU portable extension kernels compiled for every profile arch (not the sm80/86
 # upstream subset); linked into model_qwen4exp so every executable that links the model gets the ops table.
@@ -30,7 +48,8 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
     src/models/qwen4exp/backend_ext_row.cu
-    src/models/qwen4exp/backend_ext_qsa.cu)
+    src/models/qwen4exp/backend_ext_qsa.cu
+    src/oldgpu/top_logits.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_RUNTIME_LIBRARY Static
@@ -46,6 +65,8 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/backend_ext.cpp src/models/qwen4exp/oldgpu_plan.cpp
   src/models/qwen4exp/oldgpu_runtime.cpp
   src/models/qwen4exp/oldgpu_session.cpp
+  src/models/qwen4exp/host_routing.cpp
+  src/models/qwen4exp/host_rows.cpp
   # TEGEL-END
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
@@ -215,6 +236,16 @@ if(BUILD_TESTING)
   endif()
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_plan_test)
   basalt_cpu_test(NAME qwen4exp_oldgpu_plan_test COMMAND qwen4exp_oldgpu_plan_test)
+  # the host's routing against its definition (host only)
+  add_executable(qwen4exp_host_routing_test tests/models/qwen4exp/host_routing_test.cpp src/models/qwen4exp/host_routing.cpp)
+  target_include_directories(qwen4exp_host_routing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_host_routing_test PRIVATE model warnings)
+  basalt_cpu_test(NAME qwen4exp_host_routing_test COMMAND qwen4exp_host_routing_test)
+  # rows of the embedding and n-gram tables decoded whole against element by element (host only)
+  add_executable(qwen4exp_host_rows_test tests/models/qwen4exp/host_rows_test.cpp src/models/qwen4exp/host_rows.cpp)
+  target_include_directories(qwen4exp_host_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_host_rows_test PRIVATE basalt_backend_common warnings)
+  basalt_cpu_test(NAME qwen4exp_host_rows_test COMMAND qwen4exp_host_rows_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp
@@ -236,8 +267,14 @@ if(BUILD_TESTING)
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_backend_ext_gpu_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_backend_ext_gpu_test)
-    basalt_gpu_test(NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
+    basalt_gpu_test(MUST_RUN NAME qwen4exp_backend_ext_gpu_test COMMAND qwen4exp_backend_ext_gpu_test)
     set_tests_properties(qwen4exp_backend_ext_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # the lists of the highest logits, and the host sampler's picks from them, against the whole rows (exit 77 without a card)
+    add_executable(oldgpu_top_logits_test tests/oldgpu/top_logits_test.cpp)
+    target_include_directories(oldgpu_top_logits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings model_qwen4exp_oldgpu_ext)
+    basalt_gpu_test(NAME oldgpu_top_logits_test COMMAND oldgpu_top_logits_test)
+    set_tests_properties(oldgpu_top_logits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
@@ -392,6 +429,7 @@ endif()
 endif()
 
 if(BASALT_TEGEL_OLDGPU)
+  include(src/oldgpu/row_product.cmake)
   include(src/oldgpu/oldgpu.cmake)
 endif()
 
@@ -414,7 +452,7 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
-set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
 target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})
 target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target})
@@ -425,6 +463,20 @@ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/ink
   src/models/inkling2/cpu_experts.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_inkling2 PUBLIC model tokenizer spec engine_session inkling2_kernels tiers session_core kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
+if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
+  add_library(inkling2_oldgpu STATIC src/models/inkling2/oldgpu/kernels.cu src/models/inkling2/oldgpu/attend.cu)
+  target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
+  set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp)
+  target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
+  if(BUILD_TESTING)
+    add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)
+    target_link_libraries(inkling2_oldgpu_parity PRIVATE inkling2_oldgpu tegel_oldgpu)
+    basalt_gpu_test(NAME inkling2_oldgpu_parity COMMAND inkling2_oldgpu_parity)
+    set_tests_properties(inkling2_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
 if(BUILD_TESTING)
   add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp
                  src/models/inkling2/kernels/kernels_parity_batch.cpp
@@ -561,6 +613,10 @@ set_target_properties(model_qwen35 PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
 if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
+if(BASALT_TEGEL_OLDGPU)
+  target_sources(model_qwen35 PRIVATE src/models/qwen35/oldgpu/model.cpp src/models/qwen35/oldgpu/stage.cpp)
+  target_link_libraries(model_qwen35 PUBLIC tegel_oldgpu)
+endif()
 # TEGEL-END
 if(BUILD_TESTING)
   # TEGEL-BEGIN: host-only dense backend plan/extension/dispatch-fallback tests (T5); old-GPU profiles only
@@ -582,23 +638,27 @@ if(BUILD_TESTING)
   # TEGEL-END
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS dense_backend_plan_test)
   basalt_cpu_test(NAME dense_backend_plan_test COMMAND dense_backend_plan_test)
+  add_executable(dense_session_rows_test tests/dense/session_rows_test.cpp)
+  target_include_directories(dense_session_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(dense_session_rows_test PRIVATE dense ${_gpu_runtime_target})
+  basalt_cpu_test(NAME dense_session_rows_test COMMAND dense_session_rows_test)
   endif()  # BASALT_TEGEL_OLDGPU
   # TEGEL-END
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
   add_executable(qwen35_checkpoint_round_trip tests/models/qwen35/checkpoint_round_trip.cpp)
   target_link_libraries(qwen35_checkpoint_round_trip PRIVATE model_qwen35 ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
+  basalt_gpu_test(MUST_RUN NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
   set_tests_properties(qwen35_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # a second card's prompt split leaves the session as a read on one card does (27B pack and two GPUs; skipped without)
   add_executable(qwen35_prompt_split_test tests/models/qwen35/prompt_split_test.cpp)
   target_link_libraries(qwen35_prompt_split_test PRIVATE model_qwen35 ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_prompt_split_test COMMAND qwen35_prompt_split_test)
+  basalt_gpu_test(MUST_RUN NAME qwen35_prompt_split_test COMMAND qwen35_prompt_split_test)
   set_tests_properties(qwen35_prompt_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   # the layer split across two cards gives the main card's output to the bit (27B pack and two GPUs; skipped without)
   add_executable(qwen35_split_test tests/models/qwen35/split_test.cpp)
   target_link_libraries(qwen35_split_test PRIVATE model_qwen35 ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_split_test COMMAND qwen35_split_test)
+  basalt_gpu_test(MUST_RUN NAME qwen35_split_test COMMAND qwen35_split_test)
   set_tests_properties(qwen35_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400)
   # the matrix types and shapes the 27B reads, and the re-convert refusal for a pack older than NVFP4_PLANES (host only)
   add_executable(qwen35_linear_types_test tests/models/qwen35/linear_types_test.cpp)
@@ -609,7 +669,7 @@ if(BUILD_TESTING)
   # argument; skipped without)
   add_executable(qwen35_moe_parity_test tests/models/qwen35/moe_parity_test.cpp)
   target_link_libraries(qwen35_moe_parity_test PRIVATE dense ${_gpu_runtime_target})
-  basalt_gpu_test(NAME qwen35_moe_parity_test COMMAND qwen35_moe_parity_test)
+  basalt_gpu_test(MUST_RUN NAME qwen35_moe_parity_test COMMAND qwen35_moe_parity_test)
   set_tests_properties(qwen35_moe_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # where the 27B's layers go on two cards: the cut by the shares over its bytes, and the refusals (host only)
   add_executable(qwen35_split_plan_test tests/models/qwen35/split_plan_test.cpp src/model/multi_gpu.cpp)

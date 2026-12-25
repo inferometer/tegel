@@ -31,8 +31,8 @@ registration can use the existing per-arch registries with:
 ```cpp
 // Future Inkling/Muse old-GPU adapter (plan/startup; not wired yet).
 static const basalt::backend::ExtensionEntry kZhaExt[] = {
-    basalt::backend::zha::extension_entry(basalt::backend::zha::kInklingArch),
-    basalt::backend::zha::extension_entry(basalt::backend::zha::kMuseArch),
+    basalt::backend::zha::extension_entry("inkling2"),
+    basalt::backend::zha::extension_entry("museglimmer"),
 };
 basalt::backend::arch::ampere::register_extension_table(kZhaExt, 2);
 // same table into turing (modern/legacy), pascal and volta (legacy), as qwen35 does

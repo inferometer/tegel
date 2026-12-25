@@ -5,6 +5,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,6 +39,7 @@ std::vector<float> randn(size_t n, std::mt19937& rng, float sd, float mean = 0.0
 }  // namespace
 
 int main() {
+    if (basalt::test::card_below(8, 9, "the FP8 product")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     std::mt19937 rng(11);

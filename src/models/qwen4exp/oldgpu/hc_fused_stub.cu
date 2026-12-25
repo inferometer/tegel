@@ -1,4 +1,4 @@
-// src/oldgpu/stubs/qwen4exp_hc_fused_stub.cu - old-GPU profile replacement for hc_fused.cu.
+// src/models/qwen4exp/oldgpu/hc_fused_stub.cu - old-GPU profile replacement for hc_fused.cu.
 //
 // The fused hyper-connection read opens with TMA tensor maps and mbarriers (sm_90+), which ptxas rejects on Pascal
 // through Ampere. The capability queries report false so callers take the BF16 fused_gr / non-hc8 paths; the 8-bit

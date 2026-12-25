@@ -16,6 +16,9 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
 - The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
   `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
+- **A build for older cards** ([Tegel](../../README.md)): every card must be one the build covers, main card included: RTX 20
+  and RTX 30 when built with CUDA 13, GTX 10 too with CUDA 12.9. `peer` and `split` take different ones together, as an RTX 3070
+  with an RTX 2070; `tensor` needs two of one family. A model that has no such mode says so at start.
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a

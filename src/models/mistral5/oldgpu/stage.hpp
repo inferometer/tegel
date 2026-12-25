@@ -124,7 +124,7 @@ private:
     int64_t chunk_pos_ = 0;
     Matrix head_;
     Dense dense_;
-    bool q8_ = false;                    ///< a matrix is Q8_0
+    Dense::Room dense_room_;
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     RoutedExperts experts_;
