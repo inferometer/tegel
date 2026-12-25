@@ -2,6 +2,7 @@
 #include "model/conversation_session.hpp"
 
 #include "basalt/core/conversation_memory.hpp"
+#include "basalt/kernels/logprobs.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -175,6 +176,8 @@ static void short_lists() {
     std::vector<int32_t> history;
     for (int i = 0; i < 4 * 6; ++i) history.push_back(i * 7 % Listing::kVocab);
     int32_t picks[2][4] = {};
+    std::vector<float> chances[2];
+    for (auto& l : chances) l.resize(4 * basalt::kernels::kLogprobStride);
     basalt::kernels::SamplerParams p;
     DecodeRequest d;
     d.tokens = tokens.data();
@@ -188,8 +191,10 @@ static void short_lists() {
             d.row_tokens = picks[finds ? 0 : 1];
             if (d.pos + 4 > c.max_context()) s->running_restored(0, nullptr), d.pos = 0;
             check(s->decode_window(d).ok() && c.whole_rows == (finds ? 0 : 4) && c.lists == (finds ? 4 : 0), what);
+            check(s->row_logprobs(0, 4, d.row_tokens, 5, chances[finds ? 0 : 1].data()).ok(), "logprobs of the drawn rows");
         }
         check(std::equal(picks[0], picks[0] + 4, picks[1]), what);
+        check(chances[0] == chances[1], "logprobs come from the whole row, however its token was drawn");
     };
     for (uint64_t seed = 0; seed < 200; ++seed) {
         p = {};

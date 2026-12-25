@@ -31,14 +31,14 @@ public:
         *out = nullptr;
         int device = 0;
         if (const cudaError_t e = cudaGetDevice(&device); e != cudaSuccess) return e;
-        const size_t need = (std::max<size_t>(bytes, 1) + kAlign - 1) / kAlign * kAlign;
+        const size_t need = piece(bytes);
         const std::lock_guard<std::mutex> lock(mu_);
         for (Block& b : blocks_)
             if (b.device == device && b.size - b.used >= need + kReadPast) {
                 *out = b.take(need);
                 return cudaSuccess;
             }
-        const size_t least = (need + kReadPast + kPage - 1) / kPage * kPage;
+        const size_t least = least_block(need);
         Block b;
         b.device = device;
         b.size = std::max(least, kBlock);
@@ -65,7 +65,27 @@ public:
         blocks_.erase(at);
     }
 
+    /// What the same allocations take from the driver on a device without blocks.
+    class Count {
+    public:
+        void add(size_t bytes) {
+            const size_t need = piece(bytes);
+            const auto at = std::find_if(left_.begin(), left_.end(), [&](size_t left) { return left >= need + kReadPast; });
+            if (at != left_.end()) return (void) (*at -= need);
+            const size_t block = std::max(least_block(need), kBlock);
+            total_ += block;
+            left_.push_back(block - need);
+        }
+        uint64_t bytes() const { return total_; }
+
+    private:
+        std::vector<size_t> left_;               ///< of each block
+        uint64_t total_ = 0;
+    };
+
 private:
+    static size_t piece(size_t bytes) { return (std::max<size_t>(bytes, 1) + kAlign - 1) / kAlign * kAlign; }
+    static size_t least_block(size_t need) { return (need + kReadPast + kPage - 1) / kPage * kPage; }
     struct Block {
         int device = 0;
         uint8_t* base = nullptr;

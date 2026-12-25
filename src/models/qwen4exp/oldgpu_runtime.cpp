@@ -2578,20 +2578,10 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, model::ShortList& out) {
         top_listed_ = n;
     }
     model::ShortList all;
-    const int room = top_room(top_listed_);
-    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)}) {
-        if (card == nullptr) continue;
-        const TopLogit* list = card->h_top_ + (row - logits_from_) * room;
-        if (list->index >= room) return true;   // cut short: the whole row is needed
-        std::vector<TopLogit> listed(list + 1, list + 1 + list->index);
-        std::sort(listed.begin(), listed.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
-        model::ShortList share;
-        for (const auto& [value, index] : listed) {
-            share.ids.push_back(index + static_cast<int32_t>(card->head_from_));
-            share.logits.push_back(value);
-        }
-        model::join_share(all, share);
-    }
+    for (const OldGpuQwen4Runtime* card : {static_cast<const OldGpuQwen4Runtime*>(head_peer_), static_cast<const OldGpuQwen4Runtime*>(this)})
+        if (card != nullptr && !basalt::oldgpu::add_listed(card->h_top_ + (row - logits_from_) * top_room(top_listed_), top_listed_,
+                                                           static_cast<int32_t>(card->head_from_), all))
+            return true;   // cut short: the whole row is needed
     out = std::move(all);
     return true;
 }
@@ -3066,7 +3056,7 @@ void OldGpuQwen4Runtime::admit_misses() {
         const auto [l, e] = cpu_misses_[i];
         const int32_t slot = heat_.take(l, e);
         if (slot != core::ExpertHeat::kNone)
-            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l));
+            uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), {expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l)});
     }
     cpu_misses_.clear();
 }
