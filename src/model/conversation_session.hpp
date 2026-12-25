@@ -63,7 +63,7 @@ public:
     /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without
     /// the logits on the host; -1 where it does not.
     virtual bool likeliest(int row, int32_t& token) { (void) row; token = -1; return true; }
-    /// The same for its `n` likeliest tokens, with or without others beside them; an empty list where it does not find them.
+    /// The same for its `n` likeliest tokens, or more of them; an empty list where it does not find them.
     virtual bool shortlist(int row, int n, ShortList& out) { (void) row; (void) n; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
