@@ -578,6 +578,10 @@ if(BUILD_TESTING)
   # TEGEL-END
   list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS dense_backend_plan_test)
   basalt_cpu_test(NAME dense_backend_plan_test COMMAND dense_backend_plan_test)
+  add_executable(dense_session_rows_test tests/dense/session_rows_test.cpp)
+  target_include_directories(dense_session_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(dense_session_rows_test PRIVATE dense ${_gpu_runtime_target})
+  basalt_cpu_test(NAME dense_session_rows_test COMMAND dense_session_rows_test)
   endif()  # BASALT_TEGEL_OLDGPU
   # TEGEL-END
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
