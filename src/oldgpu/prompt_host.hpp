@@ -31,6 +31,11 @@ bool product_scaled(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, in
 bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n,
               float* const* out);
 
+/// product_scaled and products() for an MXFP4 matrix that lies by columns (mxfp4_columns.hpp), [n_out][cols] with n_out a
+/// multiple of 32 and cols of 256: the same bits, and of the matrix only the columns are read whose value of a row is not zero.
+void product_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const int8_t* codes, const float* scales, float* out);
+bool products_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+
 /// Whether products() takes matrices of this type on this CPU.
 bool covers(backend::QuantFormat f);
 
