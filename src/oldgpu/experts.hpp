@@ -158,6 +158,7 @@ private:
     std::vector<std::unique_ptr<ExpertSide>> sides_;   ///< the main card, then the helper
     std::vector<MissShare> share_;               ///< by side
     HostShare host_share_;                       ///< of a long feed's experts off the cards
+    int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
     size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer

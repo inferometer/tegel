@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <thread>
 
@@ -272,7 +273,10 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
         if (!in_ram(k)) platform::advise_willneed(blobs_[k], size(layer).bytes);
         else if (arriving_[k] == 0) e.push_back(i);
     }
-    const size_t fit = static_cast<size_t>(sides_[0]->card.fit(size(layer))), n = std::min(e.size(), sides_.size() * kLongRing * fit);
+    // as many as the links took of the last layer's when the CPU had its share (beside()): what is sent now cannot go to the
+    // CPU any more, and an expert the layer does not use is sent for nothing
+    const size_t fit = static_cast<size_t>(sides_[0]->card.fit(size(layer)));
+    const size_t n = std::min({e.size(), sides_.size() * kLongRing * fit, ahead_rows_ == rows ? static_cast<size_t>(ahead_) : e.size()});
     std::partial_sort(e.begin(), e.begin() + static_cast<std::ptrdiff_t>(n), e.end(), [&](int32_t a, int32_t b) {
         const double x = heat_.heat(layer, a), y = heat_.heat(layer, b);
         return x != y ? x > y : a < b;
@@ -325,19 +329,29 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::deal(std::vector<G
 
 std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& coming, int layer) {
     std::vector<Group> cpu;
+    ahead_ = -1;
     const int most = sides_[0]->beside_pairs(layer);
     if (most == 0 || coming.empty() || share_.empty()) return cpu;
     double rate = 0.0;   // experts a microsecond over every link
     for (const MissShare& m : share_)
         if (m.link()) rate += 1.0 / m.link_us()[static_cast<size_t>(layer)];
     if (rate <= 0.0) return cpu;
+    const uint64_t bytes = size(layer).bytes;
+    {   // the links' part of the layer had nothing been sent ahead: the next layer's read_ahead
+        std::vector<int32_t> rows;
+        for (const Group& g : coming)
+            if (in_ram(key(layer, g.expert))) rows.push_back(static_cast<int32_t>(g.pairs.size()));
+        std::sort(rows.begin(), rows.end(), std::greater<>());
+        const int n = static_cast<int>(rows.size());
+        ahead_ = host_share_.to_link(rows.data(), n, bytes, 1.0 / rate, static_cast<double>(std::ssize(coming) - n) / rate, most);
+    }
     // the CPU reads an expert where RAM holds it; one already on its way up stays with its card
     const auto mine = std::stable_partition(coming.begin(), coming.end(), [&](const Group& g) { return !in_ram(key(layer, g.expert)) || sent_[static_cast<size_t>(g.expert)] >= 0; });
     std::stable_sort(mine, coming.end(), [](const Group& a, const Group& b) { return a.pairs.size() > b.pairs.size(); });
     std::vector<int32_t> rows;
     for (auto g = mine; g != coming.end(); ++g) rows.push_back(static_cast<int32_t>(g->pairs.size()));
     const int n = static_cast<int>(rows.size());
-    const int to_link = host_share_.to_link(rows.data(), n, size(layer).bytes, 1.0 / rate, static_cast<double>(mine - coming.begin()) / rate, most);
+    const int to_link = host_share_.to_link(rows.data(), n, bytes, 1.0 / rate, static_cast<double>(mine - coming.begin()) / rate, most);
     if (to_link == n) return host_share_.idle(), cpu;
     cpu.assign(std::make_move_iterator(mine + to_link), std::make_move_iterator(coming.end()));
     coming.erase(mine + to_link, coming.end());
@@ -452,7 +466,9 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
         if (const size_t k = key(c.layer, g.expert); c.rows < kAheadRows && !in_ram(k)) platform::advise_willneed(blobs_[k], size(c.layer).bytes);
         (c.prompt && (c.rounded || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
+    ahead_rows_ = -1;
     std::vector<Group> cpu = c.prompt && c.rounded && rounds_ ? beside(coming, c.layer) : std::vector<Group>{};
+    if (ahead_ >= 0) ahead_rows_ = c.rows;
     std::vector<std::vector<Group>> up = c.prompt ? deal(std::move(coming), c.layer, c.rows) : share(c.layer, missed);
     bool ram = false, file = false;
     const bool alike = s_.model->ram_form(c.layer) == nullptr;   // then one call computes both
