@@ -371,7 +371,7 @@ private:
     bool send_misses(int64_t li, const std::vector<int32_t>& ids);
     bool send_ahead(int64_t li, const float* logits, int rows, int on_cpu);
     bool keep_flights(int64_t li, const std::vector<ExpertFlights::Flight>& used);
-    int64_t routed_ = 0, routed_card_ = 0;
+    int64_t routed_ = 0, routed_card_ = 0, routed_link_ = 0;   // the first without the last
     bool fill_expert_tier();
     bool open_flights(double link_rate);
 
@@ -3131,7 +3131,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     for (Launch* l : {&here_, &landing_})
         for (auto& r : l->runs) r.clear();
     std::vector<ExpertFlights::Flight> flown;
-    int n_card = 0, n_cpu = 0;   // slots on the card so far, and the CPU's experts
+    int n_card = 0, n_link = 0, n_cpu = 0;   // slots of the tier's experts and of those sent, and the CPU's experts
     int first_miss = n_slots, last_miss = -1;
     for (int i = 0; i < n_slots; ++i) {
         const int32_t e = ids[static_cast<size_t>(i)];
@@ -3158,7 +3158,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
             row_write_[j / top_k].slots[j % top_k] = d_card_slots_ + j * N;
             sharing[n++] = {blob, j / top_k, j};
         }
-        n_card += n;
+        (flight != nullptr ? n_link : n_card) += n;
         Launch& to = flight != nullptr && !flights_.landed(*flight) ? landing_ : here_;
         for (int k = 0, len = kRowTokens; len > 0; len /= 2)
             for (; n - k >= len; k += len) {
@@ -3167,8 +3167,9 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
             }
     }
     if (!own) {
-        routed_ += n_slots;
+        routed_ += n_slots - n_link;
         routed_card_ += n_card;
+        routed_link_ += n_link;
     }
     bool ok = true;
     const std::function<void()> card_part = [&] {   // while the CPU computes, if it does
@@ -4508,10 +4509,12 @@ model::ModelSession::ExpertCounts OldGpuQwen4Runtime::expert_counts() const {
     model::ModelSession::ExpertCounts c;
     c.hits = routed_card_;
     c.lookups = routed_;
+    c.offloaded = routed_link_;
     if (next_ == nullptr) return c;
     const auto there = next_->expert_counts();
     c.hits += there.hits;
     c.lookups += there.lookups;
+    c.offloaded += there.offloaded;
     return c;
 }
 
@@ -4794,15 +4797,16 @@ int OldGpuQwen4Runtime::generate() {
     const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
     const auto ran = expert_counts();
+    const double all = static_cast<double>(std::max<int64_t>(ran.lookups + ran.offloaded, 1));
     if (windows_)
         basalt::log::info("basalt generate", "drafts: %lld windows, %lld of %lld drafts kept", static_cast<long long>(windows),
                           static_cast<long long>(drafts_kept), static_cast<long long>(drafts));
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, decode_ms, prefill_ms, ttft_ms);
     basalt::log::info("basalt generate",
                       "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "
-                      "%.1f%% of the routed experts ran on the card",
+                      "%.1f%% of the routed experts were on the card, %.1f%% were sent there for a token",
                       static_cast<long long>(n_prompt), static_cast<long long>(produced.size()),
-                      ran.lookups > 0 ? 100.0 * static_cast<double>(ran.hits) / static_cast<double>(ran.lookups) : 0.0);
+                      100.0 * static_cast<double>(ran.hits) / all, 100.0 * static_cast<double>(ran.offloaded) / all);
     return 0;
 }
 
