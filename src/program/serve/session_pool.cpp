@@ -178,7 +178,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
         std::string e;
         if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
-            if (merge_solo)   // without the RAM for them all it keeps those it has
+            if (merge_solo) {   // without the RAM for them all it keeps those it has
                 (void) basalt::core::copy_where_memory([&] {
                     merge_prefix_checkpoints(
                         solo_checks(), image.checkpoints, ids, imgs,
@@ -188,6 +188,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                         });
                     return true;
                 }, state_refused, e);
+                solo_checks().clear();   // a merge cut short has emptied some of them
+            }
             bytes = image.bytes();
             const auto lock = conversations->put_slot(std::move(image), bs.size());
             if (lock.skipped)
