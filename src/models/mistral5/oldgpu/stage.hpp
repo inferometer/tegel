@@ -10,6 +10,7 @@
 #include "oldgpu/experts.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/top_logits.hpp"
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
@@ -63,6 +64,8 @@ public:
     bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
     /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
+    /// Its `n` highest ones or a few more; an empty list where that takes the whole row.
+    bool shortlist(int row, HeadPart* rest, int n, model::ShortList& out, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
@@ -119,6 +122,7 @@ private:
     /// The first `load` of the tensor's `bytes`, and `tail` zeros behind them.
     const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t load, uint64_t tail, std::string& err);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
+    bool head(int row, HeadPart* rest, std::string& err);
     /// `rows`: only the first ones of n_out.
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows = 0);
     /// The matrix `name`, or its parts `name.0`, `name.1`, ... from the first row on.
@@ -182,6 +186,8 @@ private:
     int32_t* sel_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
     float* logits_ = nullptr;
+    int logits_row_ = -1;   // the row of the last forward that logits_ holds, and the other card's part
+    basalt::oldgpu::RowList list_;
     // host memory the card reads or writes
     uint8_t* emb_h_ = nullptr;           ///< as the pack stores them
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;

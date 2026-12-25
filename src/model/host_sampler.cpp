@@ -220,6 +220,17 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
     return true;
 }
 
+void join_share(ShortList& l, const ShortList& next) {
+    if (l.ids.empty()) return void(l = next);
+    if (next.ids.empty()) return;
+    const float bound = std::max(*std::min_element(l.logits.begin(), l.logits.end()), *std::min_element(next.logits.begin(), next.logits.end()));
+    ShortList both;
+    for (const ShortList* s : {static_cast<const ShortList*>(&l), &next})
+        for (size_t i = 0; i < s->ids.size(); ++i)
+            if (s->logits[i] >= bound) both.ids.push_back(s->ids[i]), both.logits.push_back(s->logits[i]);
+    l = std::move(both);
+}
+
 int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_vocab) {
     const bool by_min_p = ends_by_min_p(p);
     const int k = takes_best(p) ? 1 : by_min_p ? kMinPList : p.top_k;
@@ -255,7 +266,7 @@ bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const Hos
         const double top = largest(changed(l.logits.data(), n, p, listed, own), n);
         const double least = *std::min_element(l.logits.begin(), l.logits.end());
         constexpr double kRounding = 1e-9;   // far above that of two weights
-        if (!(exp_neg((least - top) / static_cast<double>(p.temperature)) < static_cast<double>(p.min_p) * (1.0 - kRounding))) {
+        if (top < least || !(exp_neg((least - top) / static_cast<double>(p.temperature)) < static_cast<double>(p.min_p) * (1.0 - kRounding))) {
             token = -1;
             return true;
         }
