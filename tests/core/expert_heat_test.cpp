@@ -151,6 +151,13 @@ int main() {
     check(u.take(1, 2, {1, 2}, Card::Second) >= 2 && u.slot_of(1, 3) >= 2 && u.slot_of(0, 3) == ExpertHeat::kNone, "a colder expert still to run stays");
     u.use(1, 1, 999 * u.use_weight(0));
     check(u.take(1, 1, {0}, Card::First) == 0 && u.slot_of(1, 0) == 1, "only the layers that have run give way");
+    // both cards lend their last places, one after the other
+    ExpertHeat v;
+    v.open(1, 8, 6, {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7}}, {}, ExpertHeat::kHalfLife, 3);
+    v.lend(2, 3), v.lend(5, 6);
+    for (int e = 0; e < 6; ++e) check((v.slot_of(0, e) == ExpertHeat::kNone) == (e == 2 || e == 5), "only the lent places lose their experts");
+    v.reclaim();
+    check(v.take(0, 6, {}, Card::Second) == 5 && v.take(0, 7, {}, Card::First) == 2, "each card gets its own places back");
     if (failed == 0) std::printf("expert_heat_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

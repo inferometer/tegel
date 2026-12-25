@@ -44,7 +44,7 @@ public:
         slot_.assign(n, kNone);
         owner_.assign(static_cast<size_t>(slots), 0);
         empty_ = {};
-        lent_from_ = owner_.size();
+        lent_.assign(owner_.size(), 0);
         layer_size_ = std::move(layer_size);
         if (layer_size_.empty()) layer_size_.assign(static_cast<size_t>(n_layers), 0);
         size_.assign(static_cast<size_t>(slots), 0);
@@ -79,22 +79,22 @@ public:
         queue_all();
     }
 
-    /// The places from `from` on serve something else until reclaim(): their experts are resident no more.
-    void lend(int64_t from) {
-        for (size_t s = static_cast<size_t>(from); s < lent_from_; ++s) {
+    /// The places [from, to) serve something else until reclaim(): their experts are resident no more.
+    void lend(int64_t from, int64_t to = std::numeric_limits<int64_t>::max()) {
+        for (size_t s = static_cast<size_t>(from), end = std::min(owner_.size(), static_cast<size_t>(to)); s < end; ++s) {
+            lent_[s] = 1;
             if (owner_[s] == kNobody) continue;
             slot_[owner_[s]] = kNone;
             owner_[s] = kNobody;
         }
-        lent_from_ = std::min(lent_from_, static_cast<size_t>(from));
-        std::erase_if(empty_, [&](int32_t s) { return static_cast<size_t>(s) >= lent_from_; });
+        std::erase_if(empty_, [&](int32_t s) { return lent_[static_cast<size_t>(s)] != 0; });
         for (Places& p : coldest_) p = {};
         queue_all();
     }
     /// The lent places are back, empty: take() gives them out first.
     void reclaim() {
-        for (size_t s = lent_from_; s < owner_.size(); ++s) empty_.push_back(static_cast<int32_t>(s));
-        lent_from_ = owner_.size();
+        for (size_t s = 0; s < lent_.size(); ++s)
+            if (std::exchange(lent_[s], uint8_t{0}) != 0) empty_.push_back(static_cast<int32_t>(s));
     }
 
     /// The place (layer, expert) takes over from the coldest resident, or kNone when it is resident or not hot enough.
@@ -142,7 +142,7 @@ private:
     std::vector<int32_t> layer_size_;   // by layer
     std::vector<int32_t> size_;         // by place
     std::vector<int32_t> empty_;        // places without an expert, not lent
-    size_t lent_from_ = 0;
+    std::vector<uint8_t> lent_;         // by place
     size_t sizes_ = 1;
     std::vector<Places> coldest_;       // by the resident's layer, then the place's size, then its card
     int32_t second_card_ = kNone;
