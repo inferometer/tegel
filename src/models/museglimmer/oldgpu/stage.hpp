@@ -116,6 +116,8 @@ public:
     float* spare_rows() const { return y_; }
     int layers() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    /// Of the MLPs in host memory.
+    uint64_t hosted_bytes() const { return host_.held(); }
     const Matrix& head_matrix() const { return head_; }
 
 private:
