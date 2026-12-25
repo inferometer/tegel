@@ -287,6 +287,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     const basalt::core::OnDevice on(card.device);
                     size_t now = 0, all = 0;
                     if (basalt::core::gpu_mem_info(&now, &all) == cudaSuccess) ds.free_bytes = now;
+                    ds.link_bytes = basalt::core::device_rates(card.device).link_bytes;
                 }
                 card_surveys.push_back(ds);
             }
@@ -300,11 +301,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const uint64_t reserve_mib = static_cast<uint64_t>(
                 std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_given ? 0 : default_reserve));
             popts.vram_reserve_bytes = reserve_mib << 20;
-            popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes);
             popts.context = o.max_context;
+            popts.kv_resident = o.kv_resident;
+            popts.history_moves = shape_of(gm) != kFlashShape;
+            popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, oldgpu::ram_for_experts(o, gm, 0).experts);
+            popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
             if (!o.mtp.empty()) (void) basalt::platform::file_size(o.mtp, popts.drafter_bytes);
             popts.copies_state = o.spec > 1 || !o.mtp.empty() || (o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
-            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes);
+            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes);
             popts.ram_known = ram.known;
             popts.host_ram_bytes = ram.experts;
             popts.conversation_ram_bytes = ram.conversations;

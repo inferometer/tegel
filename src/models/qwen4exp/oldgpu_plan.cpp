@@ -6,6 +6,7 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/plan.hpp"
 #include "basalt/backend/stages/quant.hpp"
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "oldgpu/fit.hpp"
 
 #include <algorithm>
@@ -237,7 +238,12 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
     return true;
 }
 
-RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes) {
+/// A cell's K/V in one layer.
+static uint64_t cell_bytes(const backend_ext::Geometry& g, bool int8_kv) {
+    return static_cast<uint64_t>(2 * g.n_head_kv * (int8_kv ? g.head_dim + g.head_dim / 64 * 2 : 2 * g.head_dim));
+}
+
+RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes, int64_t resident) {
     constexpr int64_t kPiece = shape::kPieceRows, kChunk = shape::kChunkRows, kExpertsAtOnce = shape::kOwnParts * shape::kStreamBlobs, kPair = 36, kLogitRows = 8;
     const auto u = [](int64_t n) { return static_cast<uint64_t>(std::max<int64_t>(n, 0)); };
     const int64_t rows = std::min(kPiece, context), chunk = std::min(kChunk, context), N = g.n_embd;
@@ -245,9 +251,8 @@ RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t conte
     const int64_t pooled = g.idx_block > 0 ? context / g.idx_block + 2 : 0;
     const int64_t selected = std::min(context, g.idx_top_k + g.idx_block - 1);
     RunBytes b;
-    const uint64_t cell = u(2 * g.n_head_kv) * (int8_kv ? u(g.head_dim + g.head_dim / 64 * 2) : u(2 * g.head_dim));
     const uint64_t state = u(g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size + g.ssm_conv_channels * (g.ssm_d_conv - 1)) * 4;
-    b.conversation = u(qsa) * (u(context) * cell + u((pooled + g.idx_block) * g.idx_key_dim) * 4) + u(gdn) * state * (copies_state ? 2 : 1) +
+    b.conversation = u(qsa) * (u(resident > 0 ? std::min(resident, context) : context) * cell_bytes(g, int8_kv) + u((pooled + g.idx_block) * g.idx_key_dim) * 4) + u(gdn) * state * (copies_state ? 2 : 1) +
                      u(context) * (u(g.n_rot) * 4 + 1);   // the rotations' tables, the pages' table
     const uint64_t scratch = std::max({backend_ext::gdn_scratch_bytes(rows, g.ssm_conv_channels, g.ssm_v_heads, g.ssm_state_size),
                                        backend_ext::hc_scratch_bytes(rows, g.hc, N), backend_ext::qsa_select_scratch_bytes(rows, pooled)});
@@ -266,10 +271,35 @@ uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split,
            (from_file ? static_cast<uint64_t>(shape::kFileParts * shape::kStreamBlobs) * ((expert_bytes + page - 1) / page * page) + staging : 0);
 }
 
-int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room) {
+int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room, int64_t resident) {
     return basalt::oldgpu::largest_to_fit(1024, g.context_length > 0 ? g.context_length : int64_t{1} << 20, [&](int64_t context) {
-        return run_bytes(g, layers, context, int8_kv, copies_state, expert_bytes).total() <= room;
+        return run_bytes(g, layers, context, int8_kv, copies_state, expert_bytes, resident).total() <= room;
     });
+}
+
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room) {
+    const backend_ext::Geometry& g = pack.geo;
+    const int64_t kept = std::max(options.kv_resident, shape::kHistoryCells);
+    if (kept >= options.context || cards.empty() || g.qsa_interval <= 0) return 0;
+    const uint64_t cell = cell_bytes(g, options.kv == "int8") * static_cast<uint64_t>(g.n_layers / g.qsa_interval);
+    const uint64_t all = static_cast<uint64_t>(options.context) * cell;
+    if (options.kv_resident > 0) return all;   // or the start fails
+    if (!options.history_moves || options.context <= 2 * kept || all > room) return 0;
+    const double shares = options.split ? static_cast<double>(cards.size()) : 1.0;
+    std::vector<HistoryCard> weighed;
+    for (const DeviceSurvey& d : cards) {
+        HistoryCard c;
+        c.room = static_cast<double>(d.free_bytes) - static_cast<double>(options.vram_reserve_bytes) - 1073741824.0 - static_cast<double>(pack.dense_load_bytes()) / shares;
+        const double blob = static_cast<double>(pack.expert_blob_bytes * static_cast<uint64_t>(g.n_layers)) / shares;
+        c.experts = blob * static_cast<double>(g.n_expert);
+        c.used = blob * static_cast<double>(g.n_expert_used);
+        const auto kv = [&](int64_t cells) { return static_cast<double>(cell) * static_cast<double>(cells) / shares; };
+        c.kv = kv(options.context), c.kept = kv(kept), c.picked = kv(std::min<int64_t>(options.context, g.idx_top_k + g.idx_block - 1));
+        c.link = d.link_bytes;
+        weighed.push_back(c);
+        if (!options.split) break;
+    }
+    return weigh_history(weighed).ram() ? all : 0;
 }
 
 // From the experts that recorded answers used, with places changing hands as the runtime does it: the share of a token's uses
@@ -435,18 +465,20 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         const uint64_t largest = pack.experts_layout.blob_bytes.empty()
                                      ? plan.expert_blob_bytes
                                      : *std::max_element(pack.experts_layout.blob_bytes.begin(), pack.experts_layout.blob_bytes.end());
-        if (options.context > 0) card.run = run_bytes(pack.geo, layers, options.context, options.kv == "int8", options.copies_state, largest);
+        const int64_t resident = options.history_ram_bytes > 0 ? std::max(options.kv_resident, shape::kHistoryCells) : 0;
+        if (options.context > 0) card.run = run_bytes(pack.geo, layers, options.context, options.kv == "int8", options.copies_state, largest, resident);
         need_all += card.dense_required_bytes + card.run.total();
         have_all += card.vram_budget_bytes;
         if (!options.split && survey.device != nullptr && room > 0 && card.run.total() > room) {
-            const int64_t fp16 = longest_context(pack.geo, layers, false, options.copies_state, largest, room);
-            const int64_t int8 = longest_context(pack.geo, layers, true, options.copies_state, largest, room);
+            const int64_t fp16 = longest_context(pack.geo, layers, false, options.copies_state, largest, room, resident);
+            const int64_t int8 = longest_context(pack.geo, layers, true, options.copies_state, largest, room, resident);
             add_refusal(card, "a context of " + std::to_string(options.context) + " tokens takes " + gib(card.run.total()) + " beside " +
                                   gib(card.dense_required_bytes) + " of weights, and the card has " + gib(card.vram_budget_bytes) +
                                   " after the " + gib(options.vram_reserve_bytes) + " reserve: " +
                                   (int8 == 0 ? std::string("too little for any context")
                                              : "--max-context " + std::to_string(fp16) + " is the most with --kv fp16, " + std::to_string(int8) +
-                                                   " with --kv int8, and no expert is on the card then"));
+                                                   " with --kv int8, and no expert is on the card then" +
+                                                   (resident > 0 ? "" : "; --kv-resident " + std::to_string(shape::kHistoryCells) + " keeps the K/V in RAM")));
         }
         const uint64_t beside = card.run.total() + options.pin_table_bytes;
         room = room > beside ? room - beside : 0;
@@ -524,6 +556,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
             out << "; the other " << gib(from_file) << " come from the SSD for every prompt or turn longer than " << backend_ext::kFewRows << " tokens, again after each " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows)
                 << " of them, and about "
                 << (plan.file_bytes_per_token + 500000) / 1000000 << " MB for a generated token";
+        if (options.history_ram_bytes > 0) out << "; the K/V takes " << gib(options.history_ram_bytes) << " of RAM before them";
         if (options.conversation_ram_bytes > 0) out << "; " << gib(options.conversation_ram_bytes) << " of RAM are set aside for conversations";
         out << "\n";
     }

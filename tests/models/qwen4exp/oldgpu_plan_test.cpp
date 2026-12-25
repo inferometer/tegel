@@ -13,6 +13,7 @@
 //     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/oldgpu_plan.hpp"
+#include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "oldgpu/fit.hpp"
 
 #include "basalt/backend/device.hpp"
@@ -706,6 +707,38 @@ void test_small_machines() {
     check(fp16 > 32768 && int8 > fp16 && run_bytes(pack.geo, pack.geo.n_layers, fp16, false, true, pack.expert_blob_bytes).total() <= room &&
               run_bytes(pack.geo, pack.geo.n_layers, fp16 + 1024, false, true, pack.expert_blob_bytes).total() > room,
           "the longest context is the longest");
+
+    // a long context's K/V in RAM: counted once, there
+    PlanOptions o = text_options();
+    o.context = 131072;
+    o.history_moves = true;
+    const auto card = [&](uint64_t free) {
+        DeviceSurvey d = survey_for(*f.dev, ext, free);
+        d.link_bytes = 12e9;
+        return d;
+    };
+    const uint64_t kv = 131072ull * 20480;
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, 20 * kGiB) == kv, "a K/V that the card cannot hold goes to RAM");
+    check(history_in_ram(pack, {card(4 * kGiB)}, o, 2 * kGiB) == 0, "not when RAM has no room for it");
+    check(history_in_ram(pack, {card(7 * kGiB)}, o, 20 * kGiB) == (weigh_history({[&] {
+              HistoryCard c;
+              c.room = 7.0 * kGiB - static_cast<double>(o.vram_reserve_bytes) - 1.0 * kGiB - static_cast<double>(pack.dense_load_bytes());
+              c.kv = static_cast<double>(kv), c.kept = 20480.0 * 20480, c.picked = 20480.0 * (pack.geo.idx_top_k + pack.geo.idx_block - 1);
+              c.experts = 10240.0 * static_cast<double>(pack.expert_blob_bytes), c.used = 40.0 * pack.geo.n_expert_used * static_cast<double>(pack.expert_blob_bytes);
+              c.link = 12e9;
+              return c;
+          }()}).ram() ? kv : 0), "one that fits goes by the runtime's rule");
+    PlanOptions given = o;
+    given.kv_resident = 40960;
+    check(history_in_ram(pack, {card(7 * kGiB)}, given, 0) == kv, "--kv-resident says so");
+    given.kv_resident = 0, given.history_moves = false;
+    check(history_in_ram(pack, {card(4 * kGiB)}, given, 20 * kGiB) == 0, "a model it is untested for keeps its K/V on the card");
+    const OldGpuPlan here = plan_oldgpu(pack, {card(7 * kGiB)}, o);
+    o.history_ram_bytes = kv;
+    const OldGpuPlan there = plan_oldgpu(pack, {card(7 * kGiB)}, o);
+    check(here.supported && there.supported && here.cards[0].run.conversation - there.cards[0].run.conversation == kv - 20480ull * 20480 &&
+              there.expert_slots_vram > here.expert_slots_vram && contains(there.reason, "of RAM before them"),
+          "the card keeps the resident cells and holds more experts");
     std::printf("6 GB: --max-context up to %lld with fp16, %lld with int8\n", static_cast<long long>(fp16), static_cast<long long>(int8));
 }
 

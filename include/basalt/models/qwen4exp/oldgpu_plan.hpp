@@ -99,6 +99,7 @@ struct DeviceSurvey {
     backend::Device* device = nullptr;  ///< backend public queries take a non-const Device&
     const backend_ext::Ops* extension = nullptr;
     uint64_t free_bytes = 0;
+    double link_bytes = 0;              ///< a second from the host; 0: not known
 };
 
 struct PlanOptions {
@@ -111,6 +112,9 @@ struct PlanOptions {
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
     int64_t context = 0;              ///< tokens a conversation may have (0: its memory is not counted)
+    int64_t kv_resident = 0;          ///< cells of a layer's K/V on the card, the history in RAM; 0: history_in_ram() decides
+    bool history_moves = false;       ///< it may do so for this model
+    uint64_t history_ram_bytes = 0;   ///< what it said
     bool copies_state = false;        ///< the recurrent states lie on the card twice (checkpoints, drafts)
     uint64_t drafter_bytes = 0;       ///< the draft layer's file, all of it on the last card
     bool ram_known = false;
@@ -124,6 +128,7 @@ inline constexpr int64_t kChunkRows = 8192, kSplitChunkRows = 2048;   ///< the m
 inline constexpr int64_t kPieceRows = 512;    ///< rows the dense stages take at a time
 inline constexpr int kStreamBlobs = 16;       ///< experts in a part of an upload or read buffer
 inline constexpr int kOwnParts = 3;           ///< parts of the upload buffer beside the experts' places
+inline constexpr int64_t kHistoryCells = 20480;   ///< of a layer's K/V on the card at least when the history lies in RAM
 inline constexpr int kFileParts = 6;          ///< parts of the page-locked buffer for experts read from the file
 }  // namespace shape
 /// Page-locked bytes the run takes beside the experts: a chunk's tables, and with `from_file` the read buffer.
@@ -136,9 +141,14 @@ struct RunBytes {
     uint64_t total() const { return conversation + buffers; }
 };
 /// For `layers` of the model's layers on one card. `expert_bytes`: the largest expert's.
-RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes);
+/// `resident`: the cells of a layer's K/V on the card, 0 for all.
+RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t context, bool int8_kv, bool copies_state, uint64_t expert_bytes, int64_t resident = 0);
 /// The longest context whose run fits `room` bytes, a multiple of 1024 tokens, at most the model's; 0: none does.
-int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room);
+int64_t longest_context(const backend_ext::Geometry& g, int64_t layers, bool int8_kv, bool copies_state, uint64_t expert_bytes, uint64_t room, int64_t resident = 0);
+
+/// The RAM that the runtime's place_history() will page-lock for the K/V, by the same rule from the plan's figures; 0: it stays on
+/// the cards. `room`: the RAM there is for it.
+uint64_t history_in_ram(const PackSurvey& pack, const std::vector<DeviceSurvey>& cards, const PlanOptions& options, uint64_t room);
 
 /// Bytes a generated token reads from the SSD, estimated, when `share` of the `expert_bytes` experts of `layers` layers are neither
 /// on a card nor in RAM.

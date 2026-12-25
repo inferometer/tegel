@@ -669,7 +669,7 @@ private:
     int last_rows_ = 0;                     // rows of the last chunk, whose residuals d_R_ still holds
     uint64_t kv_bytes_ = 0;                 // of it on the card
     // A long context's K/V lies in RAM, and the card keeps the blocks attended to lately
-    static constexpr int64_t kHistoryCells = 20480;   // of a layer on the card, unless --kv-resident says more
+    static constexpr int64_t kHistoryCells = shape::kHistoryCells;   // of a layer on the card, unless --kv-resident says more
     History history_;
     int64_t history_cells_ = 0;             // of a layer on the card; 0: all of the K/V
     bool place_history(OldGpuQwen4Runtime* next);
