@@ -522,12 +522,14 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(h.html()[5].includes("chunk_4"), "live turn updated");
 
     // Finish stream
-    pushSSE('data: {"usage":{"completion_tokens":5},"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"usage":{"prompt_tokens":1006,"completion_tokens":5},"choices":[]}\n\n');
     pushSSE("data: [DONE]\n\n");
     closeSSE();
     await new Promise(r => setImmediate(r));
     h.flushRaf();
-    assert.ok(h.html()[5].includes("120.0"), "completed turn includes stats line");
+    assert.ok(h.html()[5].includes("1,006 in · 5 out · 120.0 tok/s · TTFT 30 ms"), "the usage frame labels both counts");
+    assert.ok(h.html()[1].includes("10 tok · "), "saved turns without input counts keep their stats");
 
     // Toggle thinking open on turn 1 -> ONLY turn 1 re-parses (body + think = 2 calls), other 5 turns hit cache
     h.resetParseCount();
@@ -551,6 +553,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.click([], { th: "1" }); // trigger draw(false)
     h.flushRaf();
     assert.ok(h.html()[0].includes("Edited <strong>prompt</strong>"), "edited user turn invalidates cache");
+
+    // A changed input count alone invalidates the cached footer.
+    const last = h.ctx.BTChat.state().msgs.at(-1);
+    last.stats.prompt = 0;
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.ok(h.html()[5].includes("0 in · 5 out"), "zero input is different from an absent count");
 
     // Retry (replacing last assistant turn) invalidates cached turn
     const msgs = h.ctx.BTChat.state().msgs;
@@ -648,7 +657,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true]],
       "the loaded models, the asleep one marked by the sleep icon and named asleep; not parked or unloaded");
     assert.doesNotMatch(pk.innerHTML, />Asleep</, "no asleep text under the name");
-    assert.match(pk.innerHTML, /aria-checked="true" data-pm="Alpha"/);
+    assert.match(pk.innerHTML, /title="Alpha" aria-checked="true" data-pm="Alpha"/);
+    assert.match(pk.innerHTML, /title="Beta" aria-checked="false" data-pm="Beta"/);
     h.click([], { pm: "Beta" });
     assert.equal(stored(), "Beta", "the pick is kept with the chat");
     assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a pick shuts the menu");

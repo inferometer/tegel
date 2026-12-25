@@ -1,15 +1,12 @@
-"""Muse Glimmer 1.5 30B from llama.cpp's GGUF (`general.architecture` `muse-glimmer`).
+"""Muse Glimmer 1.5 30B from llama.cpp's GGUF (`general.architecture` `muse-glimmer`), with its DFlash 2 drafter's GGUF
+(`--drafter FILE`, `general.architecture` `dflash`) when given.
 
 The text model is a dense decoder of 52 layers (13 global layers without rotary positions, 39 sliding-window layers of
 window 2048), hidden 6,656, SwiGLU FFN 19,968, 32 query heads and 2 key/value heads of 128 with `sigmoid(gate)` around
-the attention output, centered norms (`1 + w`), a final RMS norm and a logit multiplier + soft cap. There are no routed
-experts, no MTP block and no vision tower or drafter tensors in the model GGUF.
+the attention output, centered norms (stored as `1 + w`), a final RMS norm and a logit multiplier + soft cap.
 
-Every tensor keeps the GGUF's bytes and type: the quantized projections (mixed per-layer IQ/K/Q types as community
-quants such as GSQ-RCO use, including `Q2_0`) and the quantized output head stay in `gguf` as stored, while the float
-tensors (the token embedding BF16, the 313 F32 norms and q/k norm weights) are copied byte for byte into `dense` /
-`dense.index` and also remain in `gguf` and `meta.tensors` (the layout of the other GGUF arch rules). Nothing is
-dequantized, re-quantized or rounded.
+Every tensor keeps the GGUF's bytes and type in `gguf` / `meta.tensors`: nothing is dequantized, re-quantized or rounded,
+and no tensor is stored twice (there is no `dense` section).
 
 The GGUF's metadata is normalized to the engine's `museglimmer` architecture: `general.architecture` becomes
 `museglimmer`, every `muse-glimmer.*` key becomes `museglimmer.*`, and the fields llama.cpp does not store are derived
@@ -22,19 +19,15 @@ from the GGUF so the engine's `museglimmer` adapter and `pack.cpp` accept the ge
   museglimmer.vocab_size                <- the tokenizer's token count (checked against token_embd's rows)
   museglimmer.image_token_id / video_token_id <- the ids of `<|image|>` and `<|video|>` in the tokenizer
 
+The drafter's tensors become `dflash.*` with the names of the NVFP4 release's packs (DRAFTER_TENSORS, DRAFTER_LAYER), its
+metadata `museglimmer.dflash.*`; llama.cpp counts a target layer by the layer that reads it, the pack by the one that
+writes it. Its feature projection stays one matrix, `dflash.fc.weight`.
+
 The tokenizer pre-tokenizer label `llama4` (llama.cpp maps it to GPT4O, the o200k split with ignore_merges that this
 model's tokenizer.json uses) is normalized to `museglimmer` (tools/tokenizer.py), and the chat template is carried into
 `tokenizer/chat_template.jinja` and `meta.gguf_kv`.
 
-The engine's current `museglimmer` model path (src/models/museglimmer/model.cpp) reads Meta's NVFP4 release layout only:
-NVFP4_PLANES projections stacked as attn_qgkv, BF16 centered norms, F32 `.scale` / `.input_scale` tensors and STQ_PAIR1
-overrides. It does not decode K/IQ quantized dense tensors or read attn_q_norm/attn_k_norm; old-GPU backends currently
-have no migrated museglimmer model path. The pack therefore records the source truthfully and leaves the runtime loader
-work to that model path (see docs/model-file/museglimmer.md#from-a-gguf for the gap and old-GPU codec policy).
-
-A DFlash GGUF (architecture `dflash`, Q4_K/Q6_K/F32) is not converted: the engine's `dflash.*` drafter reads the NVFP4
-assistant release's NVFP4_PLANES and BF16 tensors, and `--drafter` expects Meta's assistant directory with
-`--checkpoint`. `--drafter`, `--dflash2`, `--dfly`, `--dspark`, `--mmproj` and `--sections-from` are refused here.
+`--dflash2`, `--dfly`, `--dspark`, `--mmproj` and `--sections-from` are refused here.
 """
 from __future__ import annotations
 
@@ -57,6 +50,40 @@ LAYER_MATRICES = ("attn_q.weight", "attn_gate.weight", "attn_k.weight", "attn_v.
                   "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight")
 LAYER_NORMS = ("attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight")
 LAYER_QK_NORMS = ("attn_q_norm.weight", "attn_k_norm.weight")
+# the drafter's GGUF: its name -> the pack's under dflash. (and dflash.blk.L.), with the shape in the drafter's sizes
+DRAFTER_TENSORS = {
+    "fc.weight": ("fc.weight", "taps*h", "h"),
+    "enc.output_norm.weight": ("hidden_norm.weight", "h"),
+    "output_norm.weight": ("norm.weight", "h"),
+    "selector_hidden.weight": ("selector.hidden.weight", "h", "rank"),
+    "selector_predecessor.weight": ("selector.pred", "rank", "vocab"),
+    "selector_successor.weight": ("selector.succ", "rank", "vocab"),
+}
+DRAFTER_LAYER = {
+    "attn_q.weight": ("attn_q.weight", "h", "q"),
+    "attn_k.weight": ("attn_k.weight", "h", "kv"),
+    "attn_v.weight": ("attn_v.weight", "h", "kv"),
+    "attn_output.weight": ("attn_output.weight", "q", "h"),
+    "ffn_gate.weight": ("ffn_gate.weight", "h", "ff"),
+    "ffn_up.weight": ("ffn_up.weight", "h", "ff"),
+    "ffn_down.weight": ("ffn_down.weight", "ff", "h"),
+    "attn_norm.weight": ("attn_norm.weight", "h"),
+    "ffn_norm.weight": ("post_attention_norm.weight", "h"),
+    "attn_q_norm.weight": ("attn_q_norm.weight", "hd"),
+    "attn_k_norm.weight": ("attn_k_norm.weight", "hd"),
+    "attn_conv_base": ("attn_conv.base", "h", "two", "two"),
+    "ffn_conv_base": ("ffn_conv.base", "h", "two", "two"),
+    "attn_conv_proj.weight": ("attn_conv.weight", "h", "conv"),
+    "ffn_conv_proj.weight": ("ffn_conv.weight", "h", "conv"),
+}
+# the drafter's metadata: dflash.<key> -> museglimmer.dflash.<name>
+DRAFTER_KV = {
+    "block_count": "block_count", "block_size": "block_size", "conv_kernel_size": "conv_kernel",
+    "conv_group_size": "conv_group", "selector_rank": "selector_rank", "selector_top_k": "selector_top_k",
+    "feed_forward_length": "feed_forward_length", "attention.sliding_window": "sliding_window",
+    "attention.head_count": "attention.head_count", "attention.head_count_kv": "attention.head_count_kv",
+    "attention.key_length": "attention.key_length",
+}
 
 
 def _err(msg):
@@ -100,8 +127,8 @@ def _values(model, name):
 
 class MuseGlimmer(Arch):
     name = ARCH
-    # every tensor stays as stored: quantized tensors are native in `gguf`, floats stay F32/F16/BF16 in `dense`
-    form_table = {}
+    form_table = {}                # every tensor stays as stored
+    dense_section = False
     side_sections = False          # no hc8, no MTP sections, no vision projector side section
     mmproj_only = False            # --mmproj is refused (check_args)
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 64}
@@ -117,7 +144,7 @@ class MuseGlimmer(Arch):
         names = list(model.where)
         bad = [n for n in names if n.startswith(("v.", "dflash.", "mtp."))]
         if bad:
-            raise _err("museglimmer GGUF conversion does not convert vision or drafter tensors: " + ", ".join(bad[:8]))
+            raise _err("the model's GGUF holds vision or drafter tensors: " + ", ".join(bad[:8]))
         exps = [n for n in names if "_exps.weight" in n or "ffn_gate_inp" in n or "exp_probs_b" in n]
         if exps:
             raise _err("museglimmer is a dense model (no routed experts); the GGUF carries expert tensors: " +
@@ -207,15 +234,66 @@ class MuseGlimmer(Arch):
                     if not np.allclose(vals, 1.0, rtol=1e-6, atol=1e-7):
                         raise _err(f"{name} is not all ones (llama.cpp's synthesized identity k norm)")
         target[P + "attention.q_scale"] = q_scale
+        for k in target:
+            if k.startswith((P + "vision.", P + "dflash.")):
+                raise _err(f"the model's GGUF carries {k}")
         # record the normalized geometry for check_tensors, which does not receive the metadata
         self._info = None
+
+    def add_drafter(self, model, path):
+        from gguf_reader import GGUFFile
+        if not path.is_file():
+            raise _err(f"--drafter {path}: no such file")
+        try:
+            g = GGUFFile(path)
+        except ValueError as e:
+            raise _err(f"--drafter {path.name}: {e}")
+        kv = g.metadata
+        target = next(f.metadata for f in model.files if "general.architecture" in f.metadata)
+        if kv.get("general.architecture") != "dflash":
+            raise _err(f"--drafter {path.name}: general.architecture is {kv.get('general.architecture')!r}, not dflash")
+        if kv.get("dflash.attention.causal", False) or not all(kv.get("dflash.attention.sliding_window_pattern", [True])):
+            raise _err(f"--drafter {path.name}: only non-causal sliding-window drafters are converted")
+        out = {name: _uint(kv, "dflash." + key) for key, name in DRAFTER_KV.items()}
+        out["mask_token_id"] = _uint(kv, "tokenizer.ggml.mask_token_id")
+        out["rope.freq_base"] = _pos_float(kv, "dflash.rope.freq_base")
+        out["attention.layer_norm_rms_epsilon"] = _pos_float(kv, "dflash.attention.layer_norm_rms_epsilon")
+        taps = kv.get("dflash.target_layers")
+        if not isinstance(taps, (list, tuple)) or not taps or min(taps) < 1:
+            raise _err(f"--drafter {path.name}: dflash.target_layers is {taps!r}")
+        out["target_layers"] = [int(t) - 1 for t in taps]
+        h, vocab = _uint(target, P + "embedding_length"), len(target["tokenizer.ggml.tokens"])
+        if _uint(kv, "dflash.embedding_length") != h or list(kv.get("tokenizer.ggml.tokens") or ()) != list(target["tokenizer.ggml.tokens"]):
+            raise _err(f"--drafter {path.name}: its width or vocabulary differs from the model's")
+        if out["conv_kernel"] != 2 or h % out["conv_group"]:
+            raise _err(f"--drafter {path.name}: the engine runs two-tap convolutions over whole groups")
+        size = {"h": h, "vocab": vocab, "hd": out["attention.key_length"], "ff": out["feed_forward_length"], "two": 2,
+                "q": out["attention.head_count"] * out["attention.key_length"], "rank": out["selector_rank"],
+                "kv": out["attention.head_count_kv"] * out["attention.key_length"], "taps*h": len(taps) * h,
+                "conv": 4 * (h // out["conv_group"])}
+        want = {k: ("dflash." + v[0], v[1:]) for k, v in DRAFTER_TENSORS.items()}
+        for l in range(out["block_count"]):
+            want.update({f"blk.{l}.{k}": (f"dflash.blk.{l}.{v[0]}", v[1:]) for k, v in DRAFTER_LAYER.items()})
+        have = {t.name: t for t in g.tensors}
+        if set(have) != set(want):
+            raise _err(f"--drafter {path.name}: missing or unknown tensors: {', '.join(sorted(set(have) ^ set(want))[:8])}")
+        bytes_held = path.stat().st_size
+        for name, (to, dims) in want.items():
+            t = have[name]
+            if not _shape_is(t, [size[d] for d in dims]) or (len(dims) != 2 and t.type_name != "F32"):
+                raise _err(f"--drafter {path.name}: {name} is {t.type_name} {list(t.shape)}, expected {[size[d] for d in dims]}")
+            if t.expected_bytes() is None or g.data_start + t.offset + t.expected_bytes() > bytes_held:
+                raise _err(f"--drafter {path.name}: {name} is truncated or of an unknown type")
+            model.where[to] = (g, t, path)
+        target.update({P + "dflash." + k: v for k, v in out.items()})
+        kv.clear()                 # the pack's metadata is the model's
+        model.paths.append(path)
+        model.files.append(g)
+        model.sizes.append(bytes_held)
 
     def check(self, kv, own):
         if kv.get("general.architecture") != ARCH:
             raise _err(f"not a museglimmer GGUF (general.architecture={kv.get('general.architecture')!r})")
-        for k in kv:
-            if k.startswith(P + "vision.") or k.startswith(P + "dflash."):
-                raise _err(f"the GGUF carries {k}: vision towers and DFlash drafters are not converted from GGUF")
         n = _uint(kv, P + "block_count")
         h = _uint(kv, P + "embedding_length")
         ff = _uint(kv, P + "feed_forward_length")
@@ -290,7 +368,7 @@ class MuseGlimmer(Arch):
             expected.update(b + s for s in LAYER_MATRICES)
             expected.update(b + s for s in LAYER_NORMS)
             expected.update(b + s for s in LAYER_QK_NORMS)
-        names = set(tensors)
+        names = {n for n in tensors if not n.startswith("dflash.")}   # add_drafter checked those
         missing = sorted(expected - names)
         extra = sorted(names - expected)
         if missing:
@@ -365,8 +443,6 @@ class MuseGlimmer(Arch):
                     "image_token_id": "<|image|>",
                     "video_token_id": "<|video|>",
                 },
-                "loader_gap": "src/models/museglimmer's NVFP4_PLANES/STQ path does not read K/IQ quantized GGUF tensors "
-                              "or attn_q/k_norm weights; an old-GPU museglimmer loader path is still required",
             },
         }
 
@@ -394,19 +470,13 @@ class MuseGlimmer(Arch):
     def check_args(self, a):
         from convert_job import die
         for attr, msg in (
-            ("drafter", "museglimmer GGUF conversion does not take --drafter: a DFlash GGUF (architecture dflash, "
-                        "Q4_K/Q6_K/F32) is not converted; the engine's dflash.* loader reads Meta's NVFP4 assistant "
-                        "release (NVFP4_PLANES/BF16) from --checkpoint DIR --drafter DIR. Convert the text GGUF alone, "
-                        "or use --checkpoint"),
-            ("dflash2", "museglimmer GGUF conversion does not take --dflash2: the DFlash drafter is the NVFP4 assistant "
-                        "release attached with --checkpoint DIR --drafter DIR"),
+            ("dflash2", "museglimmer GGUF conversion does not take --dflash2: its drafter's GGUF goes to --drafter"),
             ("dfly", "museglimmer GGUF conversion does not take --dfly"),
             ("dspark", "museglimmer GGUF conversion does not take --dspark"),
             ("mmproj", "museglimmer GGUF conversion does not take --mmproj: the local model GGUF is text-only and the "
                        "vision tower is converted from Meta's NVFP4 release with --checkpoint"),
-            ("sections_from", "museglimmer GGUF conversion does not take --sections-from: the NVFP4 release pack keeps "
-                              "its vision and drafter tensors in gguf/meta.tensors, not in side sections; use "
-                              "--checkpoint DIR [--drafter DIR]"),
+            ("sections_from", "museglimmer GGUF conversion does not take --sections-from: its packs have no side "
+                              "sections"),
             ("mtp_source", "museglimmer GGUF conversion does not take --mtp-source (no MTP block in the GGUF)"),
             ("mtp_dense", "museglimmer GGUF conversion does not take --mtp-dense"),
             ("draft_vocab", "museglimmer GGUF conversion does not take --draft-vocab"),

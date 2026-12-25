@@ -1,0 +1,270 @@
+// tests/oldgpu/dense_parity.cpp - the dense products of every weight type against the scalar decoder and an FP64 sum, on every
+// visible card, and each row alone against the same row among others. `--bench`: their speed on a large matrix instead.
+#include "backend/common/lowbit_decode.hpp"
+#include "backend/common/lowbit_geometry.hpp"
+#include "oldgpu/blocks.hpp"
+#include "oldgpu/dense.hpp"
+#include "oldgpu/host_mlp.hpp"
+#include "random_blocks.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+using basalt::backend::QuantFormat;
+using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail;
+namespace lowbit = basalt::backend::lowbit;
+
+struct Type {
+    QuantFormat f;
+    const char* name;
+    double coarse;       ///< the error 8-bit activations may leave, over a row's largest value
+};
+using enum QuantFormat;
+const Type kTypes[] = {
+    {Q2_K, "Q2_K", 3e-2},    {Q3_K, "Q3_K", 2e-2},      {Q4_K, "Q4_K", 2e-2},       {Q5_K, "Q5_K", 2e-2},     {Q6_K, "Q6_K", 2e-2},
+    {Q8_0, "Q8_0", 1e-3},    {Q5_0, "Q5_0", 2e-2},      {Q5_1, "Q5_1", 2e-2},       {Q4_0, "Q4_0", 2e-2},     {Q4_1, "Q4_1", 2e-2},
+    {Q2_0, "Q2_0", 2e-2},    {IQ1_S, "IQ1_S", 2e-2},    {IQ1_M, "IQ1_M", 2e-2},     {IQ2_XXS, "IQ2_XXS", 2e-2}, {IQ2_XS, "IQ2_XS", 2e-2},
+    {IQ2_S, "IQ2_S", 2e-2},  {IQ3_XXS, "IQ3_XXS", 2e-2}, {IQ3_S, "IQ3_S", 2e-2},    {IQ4_NL, "IQ4_NL", 2e-2}, {IQ4_XS, "IQ4_XS", 2e-2},
+    {NVFP4, "NVFP4", 2e-2},  {MXFP4, "MXFP4", 2e-2},    {MXFP8, "MXFP8", 5e-3},
+};
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (!ok) ++failures;
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+}
+
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n;
+    explicit Dev(size_t count) : n(count) {
+        if (cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)) != cudaSuccess) std::printf("out of device memory\n"), std::exit(1);
+    }
+    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice); }
+    Dev(const Dev&) = delete;
+    ~Dev() { cudaFree(p); }
+    std::vector<T> host() const {
+        std::vector<T> v(n);
+        cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        return v;
+    }
+};
+
+std::mt19937 rng(7);
+
+std::vector<uint8_t> weights(const Type& t, int n_out, int n_in) {
+    std::vector<uint8_t> w = oldgpu_test::random_rows(t.f, n_out, n_in, rng());
+    w.resize(matrix_bytes(static_cast<int>(t.f), n_out, n_in));
+    return w;
+}
+
+std::vector<float> normal(size_t n) {
+    std::normal_distribution<float> d;
+    std::vector<float> v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+}
+
+void parity(const Type& t, int n_in) {
+    constexpr int n_out = 136, rows = 67;
+    std::vector<uint8_t> w = weights(t, n_out, n_in);
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * n_in);
+    const int elems = lowbit::block_elems(t.f), bytes = lowbit::block_bytes(t.f);
+    std::vector<double> want(static_cast<size_t>(rows) * n_out);
+    std::vector<double> row(n_in);
+    for (int o = 0; o < n_out; ++o) {
+        const uint8_t* p = w.data() + static_cast<size_t>(o) * (n_in / elems) * bytes;
+        for (int i = 0; i < n_in; ++i) row[i] = lowbit::decode_elem(t.f, p + i / elems * bytes, i % elems);
+        for (int r = 0; r < rows; ++r) {
+            double a = 0;
+            for (int i = 0; i < n_in; ++i) a += row[i] * x[static_cast<size_t>(r) * n_in + i];
+            want[static_cast<size_t>(r) * n_out + o] = a;
+        }
+    }
+    Matrix m;
+    m.type = static_cast<int>(t.f), m.n_out = n_out, m.n_in = n_in, m.tail = matrix_tail(m.type, n_in);
+    expect(basalt::oldgpu::find_top(w.data(), m), std::string(t.name) + "     the weights' range");
+    w.resize(w.size() + m.tail, 0);
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(x), out(want.size());
+    m.w = dw.p;
+    Dense d;
+    Dense::Room room;
+    room.rows = rows;
+    room.need(m.type, n_in);
+    std::string err;
+    if (!d.open(room, err)) return expect(false, err);
+    d.load(m);
+    const auto error = [&](const std::vector<float>& got) {
+        double worst = 0;
+        for (int r = 0; r < rows; ++r) {
+            double top = 0, e = 0;
+            for (int o = 0; o < n_out; ++o) {
+                const size_t i = static_cast<size_t>(r) * n_out + o;
+                top = std::max(top, std::fabs(want[i]));
+                e = std::max(e, std::isfinite(got[i]) ? std::fabs(got[i] - want[i]) : INFINITY);
+            }
+            worst = std::max(worst, e / top);
+        }
+        return worst;
+    };
+    char line[160];
+    bool ran = d.run(nullptr, m, dx.p, out.p, rows, false, err);
+    const std::vector<float> few = out.host();
+    double e = error(few);
+    std::snprintf(line, sizeof line, "%-8s %d wide, rows   error %.2g %s", t.name, n_in, e, err.c_str());
+    expect(ran && e < 3e-6, line);
+    bool same = true;
+    for (const auto& [at, n] : {std::pair{0, 1}, {5, 2}, {30, 3}, {66, 1}, {40, 4}, {2, 64}}) {
+        same = same && d.run(nullptr, m, dx.p + static_cast<size_t>(at) * n_in, out.p, n, false, err);
+        same = same && std::memcmp(out.host().data(), few.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
+    }
+    expect(same, std::string(t.name) + "     a row has the same bits among 1, 2, 3, 4, 64 and 67");
+    if (matrix_bytes(m.type, 1, 256) > 0) {   // the matrix as two, their outputs side by side
+        Matrix half = m;
+        half.n_out = n_out / 2;
+        cudaMemset(out.p, 0, out.n * sizeof(float));
+        ran = d.run(nullptr, half, dx.p, out.p, rows, false, err, false, n_out);
+        half.w += matrix_bytes(m.type, n_out / 2, n_in);
+        ran = ran && d.run(nullptr, half, dx.p, out.p + n_out / 2, rows, false, err, true, n_out);
+        expect(ran && out.host() == few, std::string(t.name) + "     two halves side by side");
+    }
+    ran = d.run(nullptr, m, dx.p, out.p, rows, true, err);
+    const std::vector<float> chunk = out.host();
+    e = error(chunk);
+    uint64_t sum = 0;   // for comparing cards of different machines
+    for (const float v : chunk) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        sum = (sum ^ bits) * 0x100000001B3ull;
+    }
+    std::snprintf(line, sizeof line, "%-8s %d wide, chunk  error %.2g%s, bits %016llx %s", t.name, n_in, e, m.int8 ? "" : " (FP32: no tiles)", static_cast<unsigned long long>(sum), err.c_str());
+    expect(ran && e < t.coarse, line);
+    same = true;
+    for (const auto& [at, n] : {std::pair{0, 1}, {1, 40}, {41, 3}, {44, 23}}) {
+        same = same && d.run(nullptr, m, dx.p + static_cast<size_t>(at) * n_in, out.p, n, true, err);
+        same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
+    }
+    expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    if (m.type != basalt::oldgpu::kMxfp8) return;
+    Dense beside;   // a card without tensor cores takes part
+    room.half_cores = false;
+    ran = beside.open(room, err) && beside.run(nullptr, m, dx.p, out.p, rows, true, err);
+    expect(ran && out.host() == few, std::string(t.name) + "     a chunk without tensor cores has the bits of rows " + err);
+}
+
+/// MLPs in host memory: the CPU's rows against the card's, and their copies on the card in the order of three chunks.
+void host_mlps() {
+    using basalt::oldgpu::HostMlps, basalt::oldgpu::Mlp;
+    constexpr int E = 512, F = 1024, rows = 3, n = std::size(kTypes);
+    std::string err;
+    Dense d;
+    Dense::Room room;
+    room.rows = rows;
+    std::vector<std::vector<uint8_t>> kept;
+    std::vector<Mlp> mlps;   // each type in each place
+    HostMlps host;
+    size_t place = 0;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        Mlp m;
+        int at = 0;
+        for (Matrix* x : {&m.gate, &m.up, &m.down}) {
+            const Type& t = kTypes[(i + at) % n];
+            x->type = static_cast<int>(t.f), x->n_out = at == 2 ? E : F, x->n_in = at == 2 ? F : E;
+            kept.push_back(weights(t, x->n_out, x->n_in));
+            x->w = kept.back().data();
+            room.need(x->type, x->n_in);
+            ++at;
+        }
+        basalt::oldgpu::share_with_cpu(m);
+        mlps.push_back(m);
+        place = std::max(place, HostMlps::bytes(m));
+        ok = ok && host.add(m, err);
+    }
+    ok = ok && d.open(room, err) && host.open(d, place, err);
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * E);
+    Dev<float> dx(x), up(static_cast<size_t>(rows) * F), gate(static_cast<size_t>(rows) * F), out(x.size());
+    for (int chunk = 0; chunk < 2 && ok; ++chunk)
+        for (int i = 0; i < n && ok; ++i) {
+            Mlp m;
+            ok = host.on_card(i, nullptr, m, err) && d.run(nullptr, m.up, dx.p, up.p, rows, false, err) && d.run(nullptr, m.gate, dx.p, gate.p, rows, false, err);
+            basalt::oldgpu::swiglu(gate.p, up.p, static_cast<int64_t>(rows) * F, nullptr);
+            ok = ok && d.run(nullptr, m.down, up.p, out.p, rows, false, err) && host.used(i, nullptr, err);
+            std::vector<float> y(x.size());
+            ok = ok && host.run(i, x.data(), y.data(), rows, 0, err);
+            if (chunk == 0 || !ok)
+                expect(ok && out.host() == y && std::isfinite(y[0]) && y[0] != 0.0f, std::string("an MLP of ") + kTypes[i].name + ", " + kTypes[(i + 1) % n].name + " and " +
+                                                                                          kTypes[(i + 2) % n].name + ": the CPU's bits are the card's " + err);
+            else if (out.host() != y) expect(false, std::string("an MLP of ") + kTypes[i].name + " streamed again");
+        }
+}
+
+/// One line a type: the weights' GB/s for 1, 2 and 4 rows, and a chunk's products in 1e12 multiplications a second.
+void bench(const Type& t, bool chunks) {
+    constexpr int n_out = 17408, n_in = 5120, rows = 512;
+    const std::vector<uint8_t> w = weights(t, n_out, n_in);
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(normal(static_cast<size_t>(rows) * n_in)), out(static_cast<size_t>(rows) * n_out);
+    Matrix m;
+    m.type = static_cast<int>(t.f), m.w = dw.p, m.n_out = n_out, m.n_in = n_in;
+    basalt::oldgpu::find_top(w.data(), m);
+    Dense d;
+    Dense::Room room;
+    room.rows = rows;
+    room.need(m.type, n_in);
+    std::string err;
+    if (!d.open(room, err)) return expect(false, err);
+    d.load(m);
+    cudaEvent_t a, b;
+    cudaEventCreate(&a), cudaEventCreate(&b);
+    const auto time = [&](int n, bool cores, int times) {
+        if (!d.run(nullptr, m, dx.p, out.p, n, cores, err)) return 0.0f;
+        cudaEventRecord(a);
+        for (int i = 0; i < times; ++i) d.run(nullptr, m, dx.p, out.p, n, cores, err);
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        return ms / static_cast<float>(times);
+    };
+    const double gb = static_cast<double>(w.size()) / 1e6;
+    std::printf("  %-8s %6.1f MB  rows 1: %4.0f GB/s  2: %4.0f  4: %4.0f", t.name, gb, gb / time(1, false, 60), gb / time(2, false, 40), gb / time(4, false, 30));
+    if (chunks) std::printf("   chunk of %d: %5.1f T/s%s", rows, static_cast<double>(n_out) * n_in * rows / 1e9 / time(rows, true, 4), m.int8 ? "" : " (no tiles)");
+    std::printf("\n");
+    std::fflush(stdout);
+    cudaEventDestroy(a), cudaEventDestroy(b);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("no card\n"), 77;
+    const bool timed = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    for (int c = 0; c < cards; ++c) {
+        cudaSetDevice(c);
+        cudaDeviceProp p;
+        cudaGetDeviceProperties(&p, c);
+        std::printf("%s\n", p.name);
+        if (!timed) host_mlps();
+        for (const Type& t : kTypes) {
+            if (timed && argc > 2 && std::strstr(argv[2], t.name) == nullptr) continue;
+            if (timed) bench(t, true);
+            else
+                for (const int n_in : {1536, 1408})   // whole tiles, and half a one at the end
+                    if (matrix_bytes(static_cast<int>(t.f), 1, n_in) > 0) parity(t, n_in);
+        }
+    }
+    if (failures) std::printf("%d failed\n", failures);
+    return failures ? 1 : 0;
+}

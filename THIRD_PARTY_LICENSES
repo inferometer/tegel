@@ -29,6 +29,7 @@ SOFTWARE.
 ================================================================================
 PolyStrata (https://github.com/VecSzn/PolyStrata), commit fc96949d0
 Qwen4's attention history in RAM behind recent blocks on the card, after --kv-block-cache, in src/models/qwen4exp/oldgpu_history.*
+Inkling 2's attention and layer steps for older cards, in src/models/inkling2/oldgpu
 ================================================================================
 
 MIT License

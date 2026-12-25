@@ -48,9 +48,14 @@ last bits between runs and between alone and batched ([batching](architecture/ba
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
-Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
+Each slot normally keeps up to three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
-from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
+from the turn before it. The slots share a pool of page-locked RAM. One block is set aside for a save. If the remaining
+blocks hold at most one checkpoint per slot, the server warns at startup. The first checkpoint of each chain
+is evicted last. Together they can fill the pool and leave no room for even the newest turn.
+Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
+
+With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
@@ -244,13 +249,15 @@ and the audio daemons faulting beside it. Parked K/V is now page-locked for as l
 whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
 locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
 pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
-total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+total beside the bytes it parked. Most Linux desktops allow 8 MiB; the server then says so once at its start. `memlock` in
+/etc/security/limits.conf raises the limit, for a service `LimitMEMLOCK=infinity`. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more; what stops hurting is the switch.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
-Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
-RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
+Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
+after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
+turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
@@ -418,6 +425,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
+The Qwen models read a picture's transparent pixels over white.
 
 | Mode | Encoder runs | VRAM cost | Fresh-image latency |
 | --- | --- | --- | --- |
@@ -449,13 +457,14 @@ image, from the same [sources](configuration/image-sources.md):
 | Responses | `{"type": "input_video", "video_url": "..."}` |
 | Anthropic | `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`, or a `url` source |
 
-Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
+Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A sample is the frame on screen at
+its time, also in a recording that writes a frame only when its picture changes. A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
 video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
 Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of
 56 pixels, and each 2 x 2 square of a frame pair's patches averaged (the release's video compression ratio of 4), so a pair is
-at most 256 tokens; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
-phone's portrait clip arrives sideways.
+at most 256 tokens; `video-max-tokens` does not apply to it. A clip that is stored turned, as a
+phone's portrait clip is, is read upright. Audio is not read.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
 `video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB, in a container that holds the whole video (MP4/MOV,

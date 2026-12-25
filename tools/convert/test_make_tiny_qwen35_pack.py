@@ -195,7 +195,7 @@ class TinyQwen35PackTest(unittest.TestCase):
         self.assertTrue(run.is_file())
         self.assertTrue(run.stat().st_mode & 0o111)
         text = run.read_text()
-        for needle in ("LD_LIBRARY_PATH=\"/home/shogo/opt/cuda-12.9/lib64", "--model", str(self.pack),
+        for needle in ("--model", self.pack.name,
                        "--tokens \"104,101,108,108,111\"", "--gpu 0", "--max-context 1024", "--max-new 8"):
             self.assertIn(needle, text)
 

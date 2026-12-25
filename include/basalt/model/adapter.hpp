@@ -321,6 +321,9 @@ public:
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
     virtual void admissions_follow(bool more) { (void) more; }
+    /// Names the request field this session cannot draw with, and why; empty: it can. Asked before a prompt is read, so that
+    /// the request is refused and the engine serves on.
+    virtual std::string sampling_refusal(const kernels::SamplerParams& p) const { (void) p; return {}; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
@@ -363,6 +366,9 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
+    /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
+    virtual int first_window_rows() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }

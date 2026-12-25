@@ -142,6 +142,27 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+## Cards without FP4 tensor cores
+
+Tegel's builds ([building](../oldgpu/BUILD.md)) run the packs made from GGUFs ([model file](../model-file/museglimmer.md))
+on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type:
+
+```sh
+bin/basalt serve Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
+```
+
+- **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter. The second
+  reads one prompt chunk while the first reads the next.
+- **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
+  computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
+- **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
+  moving MLPs to host memory, and says so when it has to decode without it.
+- **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32, with the same bits on every card and for the
+  CPU's MLPs. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
+  which stays FP32 when one of the cards has no tensor cores. How the model is spread over cards and host memory changes
+  no bit.
+- **Limits.** One request at a time, FP16 keys and values, no images or video.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
@@ -149,9 +170,16 @@ The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, i
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
+request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
+lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
+without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
+make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
+instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
 
 When a request names a session (a session header such as `x-opencode-session-id`, or `session_id`), the server pins
 the date of its first render for that session and writes the pinned date on every later render, so the prompt prefix

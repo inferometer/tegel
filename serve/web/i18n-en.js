@@ -251,6 +251,8 @@ window.BASALT_LOCALES.en = {
   "chat.copyCode": "Copy code",
   "chat.stopped": "Stopped",
   "chat.failed": "Request failed: {error}",
+  "chat.statIn": "{n} in",
+  "chat.statOut": "{n} out",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

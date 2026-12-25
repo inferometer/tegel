@@ -34,7 +34,8 @@ Protocol (one line each):
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
-    (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
+    (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
+    no active slot can run beside a disk write (the scheduler waits for room, not hung); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
     `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`);
@@ -132,6 +133,16 @@ def _run_field(name):
     """Keep the engine attribute API while replacing all child state with one assignment."""
     return property(lambda engine: getattr(engine._run, name),
                     lambda engine, value: setattr(engine._run, name, value))
+
+
+def _going_away(proc) -> bool:
+    """A killed engine keeps its pid, without an exit status, until all its memory is released: seconds, in which a
+    request sent to it would be lost. Its address space is gone at once, which Linux shows."""
+    try:
+        with open(f"/proc/{proc.pid}/statm", "rb") as f:
+            return f.read(2) == b"0 "
+    except (OSError, AttributeError):
+        return False
 
 
 class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
@@ -619,7 +630,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def alive(self) -> bool:
         run = self._run
         proc = run.proc
-        return proc is not None and not run.ended and proc.poll() is None
+        return proc is not None and not run.ended and proc.poll() is None and not _going_away(proc)
 
     def exit_code(self):
         proc = self.proc

@@ -1,0 +1,56 @@
+// src/oldgpu/ram_experts.cpp - see ram_experts.hpp.
+#include "oldgpu/ram_experts.hpp"
+
+#include "basalt/core/loader.hpp"
+#include "basalt/platform/memory.hpp"
+
+namespace basalt::oldgpu {
+
+bool RamExperts::open(const Setup& s, std::string& err) {
+    close();
+    uint64_t want = places_.open(s.bytes, s.n_expert, s.order, s.room, s.spares);
+    if (want == 0) return true;
+    if (!ram_.allocate(want, true, true, false)) {
+        pin_.refused = "the system refused the memory";
+        places_ = {};
+        return true;
+    }
+    if (!ram_.allocation_pinned()) {
+        constexpr uint64_t kSlice = uint64_t{1} << 30;
+        std::vector<uint64_t> cuts;
+        for (uint64_t at = 0; at < want; at += kSlice) cuts.push_back(at);
+        cuts.push_back(core::ram_padded(want));
+        pin_ = core::pin_ram(ram_.data(), cuts.back(), 0, cuts, false);
+        if (pin_.registered_bytes < want) want = s.whole ? 0 : places_.open(s.bytes, s.n_expert, s.order, pin_.registered_bytes, s.spares);
+        if (want == 0) {
+            const std::string why = pin_.refused;
+            close();
+            pin_.refused = why;
+            return true;
+        }
+        // the refused attempt may have backed the rest with memory, which the file's cache needs now
+        if (const uint64_t rest = cuts.back() - pin_.registered_bytes; rest > 0) platform::drop_mapped_view(ram_.data() + pin_.registered_bytes, rest, 0, rest);
+    }
+    bytes_ = want;
+    core::LoadPlan plan;
+    const int file = plan.file(s.file.path);
+    for (const auto& [layer, expert] : places_.started()) {
+        core::LoadItem item;
+        item.file = file;
+        item.bytes = s.bytes[static_cast<size_t>(layer)];
+        item.off = s.file.offset + s.at[static_cast<size_t>(layer)] + static_cast<uint64_t>(expert) * item.bytes;
+        item.host = in_ram(places_.at(layer, expert));
+        plan.add(item);   // neighbours in the file are neighbours here, so whole runs are read at once
+    }
+    return core::Loader().run(plan, err);
+}
+
+void RamExperts::close() {
+    if (ram_.data() != nullptr && !ram_.allocation_pinned()) core::unpin_ram(ram_.data(), pin_);
+    ram_.reset();
+    pin_ = {};
+    places_ = {};
+    bytes_ = 0;
+}
+
+}  // namespace basalt::oldgpu

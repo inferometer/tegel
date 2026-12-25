@@ -204,14 +204,18 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, drafter=None) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
-    `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
+    `drafter`: the drafter's GGUF the pack was made with (--drafter). `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
     process working set also gets that hard maximum."""
     if max_ram is not None and max_ram < RAM_PER_WORKER:
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
     m = ModelFile(pack)
-    meta = json.loads(m.read("meta"))
+    try:
+        meta = json.loads(m.read("meta"))
+    except ValueError as e:
+        print(f"meta: not readable: {e}")
+        return False
     if "quantized_from" in meta:
         if max_ram is not None:
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
@@ -224,10 +228,10 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
         from arch import mistral5 as M5
         return M5.verify(pack, first_gguf, workers)
     with _working_set_cap(max_ram):
-        return _verify(pack, first_gguf, workers, max_ram, m, meta)
+        return _verify(pack, first_gguf, workers, max_ram, m, meta, drafter)
 
 
-def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -> bool:
+def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, drafter) -> bool:
     t0 = time.time()
     w = max(1, int(workers))
     if max_ram is not None:
@@ -257,6 +261,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    if drafter:
+        arch.add_drafter(src, Path(drafter))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
@@ -483,6 +489,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                     print(f"  {done}/{len(todo)} tensors checked", flush=True)
     finally:
         reader.close()
+        src.close()
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
 
     # summary by role
@@ -500,7 +507,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
         print(f"  {k:<28} {n:>5} tensors {b / (1 << 30):>10.3f} GiB")
     print(f"  source: {len(src.where)} tensors, "
           f"{sum(arch.own_section_bytes(name, t) for name, (_, t, _) in src.where.items()) / (1 << 30):.3f} GiB;"
-          f" located {len(where)} (float tensors are in the dense pool and in gguf)")
+          f" located {len(where)}" + (" (float tensors are in the dense pool and in gguf)" if arch.dense_section else ""))
 
     # what the engine reads from the metadata and the tokenizer
     kv = meta.get("gguf_kv", {})
@@ -537,6 +544,7 @@ def _main(argv=None) -> int:
     ap.add_argument("pack", help="the .basalt file")
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--drafter", metavar="FILE", help="the drafter's GGUF the pack was made with")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
@@ -546,7 +554,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.drafter)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

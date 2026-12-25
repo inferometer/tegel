@@ -1,7 +1,7 @@
 // src/dense/backend_plan.hpp - shared dense stack adapter onto the T0 backend stage boundary (Tegel T5).
 //
 // Header-only, CUDA-free host code: converts the dense stack's Geometry/Weights into T0 stage plans (AttentionPlan,
-// MixerPlan, FfnPlan, HeadPlan, SamplePlan, MoE/CPU-expert bridge) resolved through the selected device's codec
+// MixerPlan, FfnPlan, HeadPlan, MoE/CPU-expert bridge) resolved through the selected device's codec
 // (`resolve_weight`) and warmed through `prepare_stage_plan` before any capture.  The runtime forward/decode/prompt
 // dispatch lives in src/dense/backend_run.hpp and calls the prepared plans' ops pointers directly.
 //
@@ -20,7 +20,6 @@
 #include "basalt/backend/ext.hpp"
 #include "basalt/backend/ops.hpp"
 #include "basalt/backend/plan.hpp"
-#include "basalt/kernels/sampler.hpp"
 
 #include "../backend/common/lowbit_geometry.hpp"
 
@@ -330,8 +329,6 @@ struct ModelPlans {
     std::vector<LayerPlans> layers;   ///< indexed by absolute layer index il
     backend::HeadPlan head;
     bool has_head = false;
-    backend::SamplePlan sample;
-    bool has_sample = false;
     /// Backend extension ops looked up once at plan time (null when the backend registers none for o.arch).
     const dense::backend_ext::Ops* ext = nullptr;
     /// Plan-wide GDN dispatch decision: true only when the extension declares both gdn_step/gdn_chunk and covers the
@@ -352,7 +349,6 @@ inline backend::Requirements dense_requirements(const Geometry& g) {
     if (gdn_layer_count(g) > 0) req.stages |= backend::stage_bit(backend::StageId::Mixer);
     req.stages |= backend::stage_bit(backend::StageId::Ffn);
     req.stages |= backend::stage_bit(backend::StageId::Head);
-    req.stages |= backend::stage_bit(backend::StageId::Sample);
     if (g.moe_experts > 0) {
         req.stages |= backend::stage_bit(backend::StageId::Router);
         req.stages |= backend::stage_bit(backend::StageId::Moe);
@@ -701,7 +697,7 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     }
 
     // Head: weight resolved with TensorRole::Head (F8 head row scales are device FP32 and accepted).  Only the card
-    // that runs layer 0 holds the head and sampler; later cards of a layer split run their layers only.
+    // that runs layer 0 holds the head; later cards of a layer split run their layers only.
     if (lb == 0) {
         backend::HeadPlan& h = out.head;
         h = backend::HeadPlan{};
@@ -718,17 +714,8 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
         h.ops = &dev.ops().head;
         out.has_head = true;
     }
-    // Sample plan template (fields filled per request in the dispatch).
-    if (lb == 0) {
-        out.sample = backend::SamplePlan{};
-        out.sample.n_vocab = g.n_vocab;
-        out.sample.greedy = true;
-        out.sample.ops = &dev.ops().sample;
-        out.has_sample = true;
-    }
-
     // Warm / validate every stage plan before any capture (T0 contract).  Decode windows are graph-captured, so the
-    // strict Captured policy requires every stage op to advertise capturable (T4 attention/ffn/mixer/head/sample do).
+    // strict Captured policy requires every stage op to advertise capturable (T4 attention/ffn/mixer/head do).
     // Extension-dispatched GDN mixer plans are validated by validate_extension_gdn_plan above and intentionally NOT
     // passed to the generic arch prepare_mixer: that prepare ignores kMixerFlagGdn* flags and validates the T4
     // conv-first boxes, which are the wrong convention for the extension's upstream state layout.  call_mixer uses the
@@ -746,9 +733,8 @@ inline backend::Result build_model_plans(const Geometry& g, const Weights& w, co
     if (lb == 0) {
         backend::StagePlan sp;
         if (out.has_head) sp.head = &out.head;
-        if (out.has_sample) sp.sample = &out.sample;
         backend::Result r = backend::prepare_stage_plan(dev, sp, cap_policy, backend::Stream{});
-        if (!r.ok()) return fail("head/sample prepare: " + r.message);
+        if (!r.ok()) return fail("head prepare: " + r.message);
     }
     if (why != nullptr) why->clear();
     return {};
@@ -836,28 +822,6 @@ inline backend::Device* select_device(const Options& o, int cuda_dev) {
         (o.backend_devices[0]->caps().device_index < 0 || cuda_dev < 0))
         return o.backend_devices[0];
     return nullptr;
-}
-
-/// Sampler params supported by the T4 SampleOps subset.  Anything else falls back to the upstream sampler.
-inline bool sample_params_supported(const kernels::SamplerParams& sp, std::string* why = nullptr) {
-    auto no = [&](const char* r) {
-        if (why != nullptr) *why = r;
-        return false;
-    };
-    if (sp.think_temperature >= 0.0f || sp.think_close_id >= 0 || sp.think_close_seq_n > 0)
-        return no("thinking-phase sampling (think_temperature/think_close) not in SampleOps");
-    if (sp.tfs_z != 0.0f || sp.typical_p != 0.0f || sp.top_a != 0.0f || sp.xtc_prob != 0.0f)
-        return no("tfs/typical/top_a/xtc filters not in SampleOps");
-    if (sp.dyna_low != sp.dyna_high || sp.smooth_factor != 0.0f)
-        return no("dynatemp/smoothing not in SampleOps");
-    if (sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f)
-        return no("frequency/presence penalties not in SampleOps (repetition penalty is)");
-    if (sp.min_keep != 1) return no("min_keep != 1 not in SampleOps");
-    if (sp.row_offsets != nullptr) return no("per-row draw offsets (tree depth) not in SampleOps");
-    if (sp.draw_drafts || sp.n_drawn > 0 || sp.drafts != nullptr || sp.q_ids != nullptr || sp.q_p != nullptr)
-        return no("speculative-sampling drafts not in SampleOps");
-    if (why != nullptr) why->clear();
-    return true;
 }
 
 }  // namespace basalt::dense::backend_detail

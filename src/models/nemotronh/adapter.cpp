@@ -1,5 +1,5 @@
 // Nemotron-H / Nemotron Cascade 3 adapter: registers the architecture (and the GGUF spellings nemotron_h_moe /
-// nemotron_h), validates and describes the file from its metadata, and hands out the pack loader skeleton.
+// nemotron_h), validates and describes the file from its metadata, and hands out the runtime.
 //
 // Text-level answers from the release's tokenizer and chat_template.jinja:
 //   - turns are `<|im_start|>` ROLE ... `<|im_end|>` (ChatML); the model's own turn opens with `assistant`, a system
@@ -13,11 +13,13 @@
 #include "models/nemotronh/adapter.hpp"
 
 #include "basalt/model/kv_formats.hpp"
-#include "basalt/model/route_flags.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/nemotronh/meta.hpp"
-#include "models/nemotronh/model.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "models/nemotronh/oldgpu/model.hpp"
+#endif
 #include "pretok_cased.hpp"
 
 #include <memory>
@@ -26,19 +28,37 @@
 namespace basalt::models::nemotronh {
 namespace {
 
-constexpr float kRoutePriorBare = 0.5f;
+#if !defined(BASALT_TEGEL_OLDGPU)
+/// The model's one runtime is the one of the old-GPU profiles.
+class NoRuntime final : public model::LoadedModel {
+public:
+    const model::ModelDesc& desc() const override { return desc_; }
+    int64_t context() const override { return 0; }
+    model::Result plan(const model::LoadRequest&, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) override { return refusal(); }
+    model::Result attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) override { return refusal(); }
+
+private:
+    static model::Result refusal() { return {model::Status::NotImplemented, "nemotronh runs in a build with TEGEL_PROFILE=modern or legacy"}; }
+    model::ModelDesc desc_;
+};
+#endif
 
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NemotronModel>(); }
+#if defined(BASALT_TEGEL_OLDGPU)
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+    program::GpuModes gpu_modes() const override { return {0, 2, 0, true, false, true}; }   // split: the later layers on the second card
+#else
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NoRuntime>(); }
+    program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
+#endif
+    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "nemotronh: no dry run for its runtime"; }
 
     // One sequence: the Mamba-2 state and conv history are per sequence and there is no batch window yet.
     int max_slots() const override { return 1; }
-    // Single card only; the model's experts need an ExpertTier/CPU pool before a second card makes sense.
-    program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "nemotronh"}; }
 
@@ -61,20 +81,7 @@ public:
 
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
 
-    // --kv fp16 only; the routing flags are accepted for ExpertTier once it is wired, like the other MoE models.
-    std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt nemotronh")) return code;
-        int top_k = 0;
-        if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
-            core::ModelFile file;
-            std::string err;
-            const core::Json* geo = !o.model.empty() && file.open(o.model, err) && file.load_meta(err)
-                                        ? file.meta().get("geometry") : nullptr;
-            const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
-            top_k = used && used->is_number() ? (int) used->num() : 0;
-        }
-        return model::finish_route_flags(o, top_k, kRoutePriorBare, "basalt nemotronh");
-    }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override { return model::check_kv(kv_formats(), o.kv, "basalt nemotronh"); }
 };
 
 }  // namespace
