@@ -90,6 +90,7 @@ const char* op_name(OpBit bit) {
         case OpBit::RowGdnKeep: return "row_gdn_keep";
         case OpBit::RowHistoryKeep: return "row_history_keep";
         case OpBit::RowBest: return "row_best";
+        case OpBit::RoutedAdd: return "routed_add";
     }
     return nullptr;
 }
@@ -135,13 +136,15 @@ uint32_t implemented_ops(const Ops* ops) {
     if (ops->row_gdn_keep != nullptr) mask |= op_bit(OpBit::RowGdnKeep);
     if (ops->row_history_keep != nullptr) mask |= op_bit(OpBit::RowHistoryKeep);
     if (ops->row_best != nullptr) mask |= op_bit(OpBit::RowBest);
+    if (ops->routed_add != nullptr) mask |= op_bit(OpBit::RoutedAdd);
     return mask;
 }
 
 uint32_t required_ops(const Geometry& geometry) {
     uint32_t mask = kAllOps;
     if (!geometry.has_ple) mask &= ~op_bit(OpBit::PleBlock);
-    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum));
+    if (!geometry.has_experts()) mask &= ~(op_bit(OpBit::SharedExpertGated) | op_bit(OpBit::RoutedExperts) | op_bit(OpBit::RoutedSum) |
+                                             op_bit(OpBit::RoutedAdd));
     return mask;
 }
 

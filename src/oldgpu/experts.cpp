@@ -207,7 +207,8 @@ bool RoutedExperts::begin(bool prompt, std::string& err) {
     // the places of a quick card change hands in run()
     const auto uploads = [&](size_t i) { return !quick(i) && sides_[i]->card.places() > 0; };
     const bool first = uploads(0), second = sides_.size() > 1 && uploads(1);
-    const int card = first == second ? core::ExpertHeat::kNone : second ? 1 : 0;
+    using Card = core::ExpertHeat::Card;
+    const Card card = first == second ? Card::Any : second ? Card::Second : Card::First;
     const auto room = [&] {   // the coldest place may be on any card
         return (!first || sides_[0]->card.uploads().room() > 0) && (!second || sides_[1]->card.uploads().room() > 0);
     };
@@ -215,7 +216,7 @@ bool RoutedExperts::begin(bool prompt, std::string& err) {
         if (prompt || !(first || second) || !room() || (places_ > 0 && spare_.empty())) break;
         const size_t in = key(layer, e);
         if (place_[in] >= 0 && arriving_[static_cast<size_t>(place_[in])] != 0) continue;
-        const int32_t slot = heat_.take(layer, e, n_layers_, card);
+        const int32_t slot = heat_.take(layer, e, {}, card);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t out = std::exchange(owner_[static_cast<size_t>(slot)], in);
         uint8_t* keep = nullptr;
@@ -303,7 +304,7 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::share(int layer, s
     std::ptrdiff_t at = 0;
     for (size_t i = 0; i < sides_.size() && at < in_ram; ++i) {
         std::ptrdiff_t n = share_[i].to_card(layer, static_cast<int>(std::ssize(missed) - at), 0.0);
-        if (n == 0 && quick(i) && heat_.earns(layer, missed[static_cast<size_t>(at)].expert, layer, static_cast<int>(i))) n = 1;
+        if (n == 0 && quick(i) && heat_.earns(layer, missed[static_cast<size_t>(at)].expert, {layer}, i == 0 ? core::ExpertHeat::Card::First : core::ExpertHeat::Card::Second)) n = 1;
         for (n = std::min(n, in_ram - at); n > 0; --n) of[i].push_back(std::move(missed[static_cast<size_t>(at++)]));
     }
     missed.erase(missed.begin(), missed.begin() + at);
@@ -345,7 +346,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
 std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at) {
     std::vector<ExpertCard::Stay> v;
     for (size_t i = 0; i < g.size(); ++i) {
-        const int32_t slot = heat_.take(layer, g[i].expert, layer, side.helper() ? 1 : 0);
+        const int32_t slot = heat_.take(layer, g[i].expert, {layer}, side.helper() ? core::ExpertHeat::Card::Second : core::ExpertHeat::Card::First);
         if (slot == core::ExpertHeat::kNone) continue;
         const size_t in = key(layer, g[i].expert), out = std::exchange(owner_[static_cast<size_t>(slot)], in);
         ExpertCard::Stay e{at[i], slot - side.first, nullptr, bytes_of(out)};

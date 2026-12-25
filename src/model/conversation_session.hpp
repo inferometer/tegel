@@ -33,6 +33,9 @@ public:
     virtual bool reset() = 0;
     /// The most tokens one feed() takes.
     virtual int feed_rows() const = 0;
+    /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
+    /// that the output does not depend on feed_rows().
+    virtual void reading(int64_t tokens) { (void) tokens; }
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().

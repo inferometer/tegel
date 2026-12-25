@@ -11,6 +11,7 @@
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
+#include "models/qwen4exp/backend_ext_prompt.hpp"
 
 #include <cuda_runtime.h>
 
@@ -491,11 +492,11 @@ void test_shared() {
 }
 
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
-/// Up to kFewRows rows a row alone has the same bits.  More rows take the prompt attention, close but not equal.
-void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
+/// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
+void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt) {
     const int64_t PS = 256, pages = 9, cap = 2051;
     const int widths[] = {3, 256, 257, 1500, 2051};
-    const bool few = rows <= ext::kFewRows;
+    ext::cuda::prompt_arithmetic(prompt);
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
         const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows);
@@ -525,7 +526,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
             st[ext::kQsaStepPos] = pos;
             st[ext::kQsaStepNKv] = pos + 1;
             st[ext::kQsaStepNBid] = (pos + 1) / 4;
-            const int width = few ? widths[r] : widths[(r * 7 / 3) % 5], step = few ? 1 : std::min(1 + r % 5, pos / width);
+            const int width = prompt ? widths[(r * 7 / 3) % 5] : widths[r], step = prompt ? std::min(1 + r % 5, pos / width) : 1;
             st[ext::kQsaStepWidth] = width;
             for (int j = 0; j < width; ++j)
                 ids[static_cast<size_t>(r * cap + j)] = pos - (width - 1 - j) * step;
@@ -568,7 +569,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows) {
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
         compare(name + " attention", ga, want, 2e-5);
         compare(name + " gated", gg, want_g, 2e-5);
-        if (!few) {
+        if (prompt) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);
             cu(cudaStreamSynchronize(stream), "bench");
@@ -795,6 +796,35 @@ void test_routed_experts() {
                 want[static_cast<size_t>(r * sh.N + d)] = s;
             }
         for (const auto& v : sums) check(std::memcmp(v.data(), want.data(), want.size() * 4) == 0, name + " sum is placement free");
+        // the same slots in ascending experts, on top of x: every way to part the launches gives one sum
+        for (const int parts : {1, 3, n_expert}) {
+            float* acc = dev(x);
+            for (int part = 0; part < parts; ++part) {
+                std::vector<int32_t> at_rows, bounds{0}, from;
+                std::vector<float> w;
+                for (int r = 0; r < rows; ++r) {
+                    for (int ex = part * n_expert / parts; ex < (part + 1) * n_expert / parts; ++ex)
+                        for (int k = 0; k < top_k; ++k)
+                            if (ids[static_cast<size_t>(r * top_k + k)] == ex) from.push_back(r * top_k + k), w.push_back(weights[static_cast<size_t>(r * top_k + k)]);
+                    if (static_cast<int32_t>(from.size()) == bounds.back()) continue;
+                    at_rows.push_back(r);
+                    bounds.push_back(static_cast<int32_t>(from.size()));
+                }
+                if (at_rows.empty()) continue;
+                run(ops->routed_add(*device, {host_slots, dev(at_rows), dev(bounds), dev(from), dev(w), acc, static_cast<int>(at_rows.size()), sh.N, bstream()}),
+                    "routed_add");
+            }
+            std::vector<float> added(x);
+            for (int r = 0; r < rows; ++r)
+                for (int ex = 0; ex < n_expert; ++ex)
+                    for (int k = 0; k < top_k; ++k)
+                        if (ids[static_cast<size_t>(r * top_k + k)] == ex)
+                            for (int d = 0; d < sh.N; ++d) {
+                                float& s = added[static_cast<size_t>(r * sh.N + d)];
+                                s = std::fma(weights[static_cast<size_t>(r * top_k + k)], slots[static_cast<size_t>((r * top_k + k) * sh.N + d)], s);
+                            }
+            same(name + " sum over " + std::to_string(parts) + " launches", fetch(acc, added.size()), added);
+        }
         cu(cudaStreamSynchronize(stream), "warm");
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) ops->routed_experts(*device, p, a);
@@ -830,8 +860,7 @@ double micros(const std::function<void()>& f, int reps) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
 
-/// The hyper-connection read of a long chunk against the same rows in chunks of kFewRows.  Runs with the prompt products
-/// ready.
+/// The hyper-connection read in the prompt arithmetic against the same rows out of it.  Runs with the prompt products ready.
 void test_prompt_hc() {
     const int rows = 130, hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
@@ -854,11 +883,14 @@ void test_prompt_hc() {
         return std::vector<std::vector<float>>{fetch(mixed, static_cast<size_t>(rows * N)), fetch(lo, static_cast<size_t>(rows * LR)),
                                                fetch(io, static_cast<size_t>(rows * hc))};
     };
-    const auto want = read(ext::kFewRows);
+    ext::cuda::prompt_arithmetic(false);
+    const auto want = read(rows);
     const char* names[] = {"mixed", "lo", "inject"};
-    const auto got = read(rows);
+    ext::cuda::prompt_arithmetic(true);
+    const auto got = read(rows), cut = read(3);
     for (size_t i = 0; i < 3; ++i) {
         const std::string what = std::string("prompt hc_read ") + names[i];
+        same(what, cut[i], got[i]);
         compare_rounded(what, got[i], want[i], 5e-6, 5e-4);
         // the worst value too: 1.4e-3 measured, on `mixed`, where the errors of two products meet
         compare(what, got[i], want[i], 2e-3);
@@ -891,19 +923,22 @@ void test_prompt_products() {
         a.out = dev_zero<float>(want.size());
         a.stream = bstream();
         a.rows = rows;
+        ext::cuda::prompt_arithmetic(true);
         run(ops->linear(*device, p, a), "prompt linear");
         const std::string name = std::string("prompt linear ") + backend::quant_format_name(f);
         std::vector<float> all = fetch(a.out, want.size());
         // Q4_K and Q5_K tiles hold the weights' scales in FP16, which bounds them; the others are at the activations' rounding
         compare_rounded(name, all, want, 5e-6, f == QuantFormat::Q4_K || f == QuantFormat::Q5_K ? 1e-3 : 1e-4);
-        a.rows = ext::kFewRows + 7;
-        run(ops->linear(*device, p, a), "fewer prompt rows");
-        all.resize(static_cast<size_t>(a.rows * outs));
-        same(name, fetch(a.out, all.size()), all);
-        a.rows = ext::kFewRows;
-        run(ops->linear(*device, p, a), "few rows");
-        want.resize(static_cast<size_t>(ext::kFewRows * outs));
-        compare(name + " few rows", fetch(a.out, want.size()), want, 2e-5);
+        for (const int few : {ext::kFewRows + 7, 1}) {
+            a.rows = few;
+            run(ops->linear(*device, p, a), "fewer prompt rows");
+            all.resize(static_cast<size_t>(few * outs));
+            same(name, fetch(a.out, all.size()), all);
+        }
+        a.rows = rows;
+        ext::cuda::prompt_arithmetic(false);
+        run(ops->linear(*device, p, a), "linear out of the prompt arithmetic");
+        compare(name + " off", fetch(a.out, want.size()), want, 2e-5);
         free_all();
     }
     test_prompt_hc();
@@ -1016,7 +1051,7 @@ void test_prompt_products() {
         a.stream = bstream();
         double us[2];
         for (const bool on : {true, false}) {
-            check(ops->prompt_products(*device, {on ? most : 0, most, 2560}).ok(), "switch the prompt products");
+            ext::cuda::prompt_arithmetic(on);
             us[on] = micros([&] { ops->linear(*device, p, a); }, 10);
         }
         std::printf("  bench prompt linear %-7s %dx%d rows %d: %9.1f us, without prompt products %9.1f us\n", backend::quant_format_name(f),
@@ -1464,9 +1499,10 @@ int main(int argc, char** argv) {
     test_ple();
     test_shared();
     test_routed_experts();
-    test_qsa_attention(16, 4, 128, 5);
-    test_qsa_attention(16, 2, 256, 75);
-    test_qsa_attention(24, 2, 256, 129);
+    test_qsa_attention(16, 4, 128, 5, false);
+    test_qsa_attention(16, 2, 256, 75, true);
+    test_qsa_attention(24, 2, 256, 129, true);
+    test_qsa_attention(24, 2, 256, 3, true);
     test_qsa_select();
     test_prompt_products();
     test_row_products();
