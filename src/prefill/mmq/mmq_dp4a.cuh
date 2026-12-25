@@ -24,14 +24,9 @@ struct place {
     static __device__ __forceinline__ int y_row(int v) { return (threadIdx.y % 2) * (J / 2) + v * 4 + (threadIdx.x >> 3); }
 };
 
-// The dots of W words of K from x_at[u] and y_at[v] on, as floats.
+// Adds the dots of W words of K from x_at[u] and y_at[v] on.
 template <int W, int NX, int NY>
-static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * const (&x_at)[NX], const int * const (&y_at)[NY], const int kx, const int ky) {
-    int c[NY][NX];
-#pragma unroll
-    for (int v = 0; v < NY; ++v)
-#pragma unroll
-        for (int u = 0; u < NX; ++u) c[v][u] = kIntZero;
+static __device__ __forceinline__ void add_dots(int (&c)[NY][NX], const int * const (&x_at)[NX], const int * const (&y_at)[NY], const int kx, const int ky) {
 #pragma unroll
     for (int k = 0; k < W; k += 2) {
         int2 a[NX], b[NY];
@@ -44,24 +39,40 @@ static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * co
 #pragma unroll
             for (int u = 0; u < NX; ++u) c[v][u] = __dp4a(a[u].y, b[v].y, __dp4a(a[u].x, b[v].x, c[v][u]));
     }
+}
+
+// The dots as floats.
+template <int W, int NX, int NY>
+static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * const (&x_at)[NX], const int * const (&y_at)[NY], const int kx, const int ky) {
+    int c[NY][NX];
+#pragma unroll
+    for (int v = 0; v < NY; ++v)
+#pragma unroll
+        for (int u = 0; u < NX; ++u) c[v][u] = kIntZero;
+    add_dots<W>(c, x_at, y_at, kx, ky);
 #pragma unroll
     for (int v = 0; v < NY; ++v)
 #pragma unroll
         for (int u = 0; u < NX; ++u) out[v][u] = __int_as_float(c[v][u]) - kFloatZero;
 }
 
-// The same for 16-bit codes, 256 times their high halves plus the low ones: rounded once, as the integer would be.
+// The same for 16-bit codes, 256 times their high halves plus the low ones, in one sum (below 2^28): the low halves' dots
+// go on from the high halves', so that a thread holds one set of sums.
 template <int W, int NX, int NY>
 static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * const (&x_at)[NX], const int * const (&y_at)[NY],
                                             const int * const (&low_at)[NY], const bool wide, const int kx, const int ky) {
-    dots<W>(out, x_at, y_at, kx, ky);
-    if (!wide) return;
-    float low[NY][NX];
-    dots<W>(low, x_at, low_at, kx, ky);
+    if (!wide) return dots<W>(out, x_at, y_at, kx, ky);
+    int c[NY][NX] = {};
+    add_dots<W>(c, x_at, y_at, kx, ky);
 #pragma unroll
     for (int v = 0; v < NY; ++v)
 #pragma unroll
-        for (int u = 0; u < NX; ++u) out[v][u] = __fmaf_rn(out[v][u], 256.0f, low[v][u]);
+        for (int u = 0; u < NX; ++u) c[v][u] *= 256;
+    add_dots<W>(c, x_at, low_at, kx, ky);
+#pragma unroll
+    for (int v = 0; v < NY; ++v)
+#pragma unroll
+        for (int u = 0; u < NX; ++u) out[v][u] = (float) c[v][u];
 }
 
 template <ggml_type type, int J, bool fallback>
