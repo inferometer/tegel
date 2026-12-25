@@ -59,8 +59,9 @@ size_t attend_scratch_bytes(int rows, int64_t keys, int kv_heads);
 void attend(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, void* scratch, float* out, void* stream);
 /// The same on the FP16 tensor cores, for a long prompt chunk: queries and softmax weights round to FP16.
 void attend_prompt(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, float* out, void* stream);
-/// Whether the card runs attend_prompt.
-bool has_tensor_cores(int device);
+/// The card's compute capability, 86 for 8.6; attend_prompt needs kTensorCores.
+int compute_capability(int device);
+constexpr int kTensorCores = 70;
 
 // ---- between the products ---------------------------------------------------------------------------------------------
 

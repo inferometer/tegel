@@ -32,7 +32,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
-        bool cores = false;                ///< every card of the run has tensor cores, so long prompts may use them
+        int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
     ~Stage();

@@ -187,6 +187,7 @@ bool Stage::open_experts(std::string& err) {
     e.all_layers = s_.last == g_.n_layers;
     e.log = "basalt nemotronh";
     e.max_rows = s_.chunk;
+    e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.stream = stream_;
@@ -199,10 +200,11 @@ bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     shape_ = {g_.ssm_heads, g_.ssm_groups};
+    const bool int8 = s.least_cc >= prefill::mmq::kLeastCc;
     const core::OnDevice on(s.device);
     return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
            good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) &&
-           dense_.open(s.chunk, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp}), s.cores, err) && load(err) && buffers(err) &&
+           dense_.open(s.chunk, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp}), int8, err) && load(err) && buffers(err) &&
            open_experts(err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
@@ -268,7 +270,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
         !dense_.run(stream_, l.v, x, value, rows, cores, err, true))
         return false;
     kv_store(key, value, kv, pos0, rows, cells, stream_);
-    if (cores) {
+    if (cores && s_.least_cc >= kTensorCores) {
         attend_prompt(proj_, kv, pos0, rows, cells, mix_, stream_);
     } else {
         for (int r = 0; r < rows; r += attend_rows_)
@@ -310,7 +312,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, std::string& err) try {
     if (!drain(err) || !experts_.begin(prompt, err)) return false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     const int64_t values = static_cast<int64_t>(rows) * g_.n_embd;
-    const bool cores = s_.cores && prompt && rows > kFewRows;
+    const bool cores = prompt && rows > kFewRows;
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
     for (const Layer& l : layers_) {

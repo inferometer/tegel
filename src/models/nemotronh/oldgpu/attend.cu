@@ -345,9 +345,11 @@ void attend_prompt(const float* q, int kv_heads, int64_t pos0, int rows, const u
     launched("attend_prompt");
 }
 
-bool has_tensor_cores(int device) {
-    int major = 0;
-    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 7;
+int compute_capability(int device) {
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    return 10 * major + minor;
 }
 
 }  // namespace basalt::models::nemotronh::oldgpu
