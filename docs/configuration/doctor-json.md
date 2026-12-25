@@ -40,9 +40,9 @@ exists. With a model file in the settings, its own folder is the one reported; `
 
 | id | What it looks at | `warn` |
 | --- | --- | --- |
-| `driver` | the NVIDIA driver is present and of a CUDA 13 release | never |
-| `gpu` | a Blackwell card of this build's compute capability is visible | never |
-| `cublas` | the cuBLAS library loads | never |
+| `driver` | the NVIDIA driver is present and new enough for the build: release 580 for CUDA 13, 535 for a GTX 10 build | never |
+| `gpu` | a card of this build's compute capability is visible | never |
+| `cublas` | the cuBLAS library loads | an old-GPU build without it, which does not need it |
 | `ram` | the RAM the process can get | less than 8 GiB available |
 | `wsl` | running under WSL2 | always on WSL2 (omitted elsewhere) |
 | `python` | the interpreter and the packages `uv.lock` pins | never |

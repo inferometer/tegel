@@ -12,6 +12,12 @@ if(BUILD_TESTING)
   target_include_directories(doctor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli)
   target_link_libraries(doctor_test PRIVATE warnings)
   basalt_cpu_test(NAME doctor_test COMMAND doctor_test)
+  # the help names what this build's doctor asks for
+  if(BASALT_TEGEL_OLDGPU)
+    basalt_cpu_test(NAME help_names_the_cards_test COMMAND basalt --help)
+    set_tests_properties(help_names_the_cards_test PROPERTIES
+      PASS_REGULAR_EXPRESSION "the NVIDIA driver \\((535|580) or newer\\), a GTX 1" FAIL_REGULAR_EXPRESSION "a Blackwell GPU")
+  endif()
   add_executable(platform_cublas_library_test ${CMAKE_CURRENT_LIST_DIR}/../tests/platform/cublas_library_test.cpp)
   target_link_libraries(platform_cublas_library_test PRIVATE cublas_library)
   basalt_embed_manifest(platform_cublas_library_test)
