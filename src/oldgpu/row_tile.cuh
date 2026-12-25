@@ -26,7 +26,7 @@ ROW_FN void load_x(const float* const (&x)[V], int at, int from, int t, float4 (
 #pragma unroll
     for (int k = 0; k < V; ++k)
 #pragma unroll
-        for (int g = 0; g < H; ++g) xk[k][g] = reinterpret_cast<const float4*>(x[k] + at)[8 * (from + g) + t];
+        for (int g = 0; g < H; ++g) xk[k][g] = cached(reinterpret_cast<const float4*>(x[k] + at) + 8 * (from + g) + t);
 }
 /// a[m][k] += groups `from` to from + H - 1 of weight row m times xk[k], in lane order.
 template <int H, typename S, int M, int V>

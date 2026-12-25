@@ -17,12 +17,20 @@ using backend::QuantFormat;
 
 constexpr int kRowThreads = 8;   ///< threads of a row
 constexpr int kSpan = 256;       ///< elements read ahead
+constexpr int kLongSpan = 1024;  ///< the same with one lane to a thread, which has the registers for it
 
 #define ROW_FN __device__ __forceinline__
 
-ROW_FN uint32_t u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+/// Before sm_70 the read-only load is the faster one for packed weights and what many rows share.  Only for memory that the
+/// launch does not write.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+template <typename T> ROW_FN T cached(const T* p) { return __ldg(p); }
+#else
+template <typename T> ROW_FN T cached(const T* p) { return *p; }
+#endif
+ROW_FN uint32_t u16(const uint8_t* p) { return cached(reinterpret_cast<const uint16_t*>(p)); }
 ROW_FN uint32_t u32_2(const uint8_t* p) { return u16(p) | (u16(p + 2) << 16); }   ///< a word on a 2-byte boundary
-ROW_FN uint32_t u32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
+ROW_FN uint32_t u32(const uint8_t* p) { return cached(reinterpret_cast<const unsigned int*>(p)); }
 ROW_FN float half(uint32_t bits) { return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))); }
 ROW_FN float byte_u(uint32_t w, int i) { return static_cast<float>((w >> (8 * i)) & 255u); }
 
@@ -158,7 +166,7 @@ struct SpanK {
     uint4 head;
     uint32_t c[4], fifth;
     ROW_FN void read(const uint8_t* p, int t) {
-        head = *reinterpret_cast<const uint4*>(p);
+        head = cached(reinterpret_cast<const uint4*>(p));
         fifth = Five ? u32(p + 16 + 4 * t) : 0u;
 #pragma unroll
         for (int i = 0; i < 4; ++i) c[i] = u32(p + (Five ? 48 : 16) + 32 * i + 4 * t);
@@ -234,7 +242,7 @@ struct Span<QuantFormat::IQ4_XS, 8> {
     uint32_t c[8];
     int shift;
     ROW_FN void load(const uint8_t* p, int t) {
-        head = *reinterpret_cast<const uint2*>(p);
+        head = cached(reinterpret_cast<const uint2*>(p));
         shift = t < 4 ? 0 : 4;
 #pragma unroll
         for (int g = 0; g < 8; g += 2) c[g] = u32(p + 8 + 16 * g + 4 * t);
@@ -475,11 +483,15 @@ struct Span<QuantFormat::IQ3_S, 8> : SpanGrid {
 
 template <typename S, int G, int V>
 ROW_FN void accumulate(const S& s, const float* const (&x)[V], int at, int t, float (&a)[V][4]) {
+    constexpr bool kCache = V == 1 && S::kBytes <= 34 * G;   // more tokens or wider weights gain nothing from it
     float4 xk[V][G];
 #pragma unroll
     for (int k = 0; k < V; ++k)
 #pragma unroll
-        for (int g = 0; g < G; ++g) xk[k][g] = reinterpret_cast<const float4*>(x[k] + at)[8 * g + t];
+        for (int g = 0; g < G; ++g) {
+            const float4* from = reinterpret_cast<const float4*>(x[k] + at) + 8 * g + t;
+            xk[k][g] = kCache ? cached(from) : *from;
+        }
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         float v[4];
@@ -559,23 +571,26 @@ ROW_FN float element(const uint8_t* w, int i) {
 /// and few, long rows, where the lanes' chains and not the memory set the time.
 template <QuantFormat F, bool Round = false, int V>
 ROW_FN void dot_lanes(const uint8_t* w, const float* const (&x)[V], int cols, float (&a)[V]) {
-    constexpr int G = kSpan / 32;
 #pragma unroll
     for (int k = 0; k < V; ++k) a[k] = 0.0f;
     int i = threadIdx.x & 31;
-    for (; i + kSpan <= cols + 31; i += kSpan) {
-        float v[G], y[V][G];
+    const auto spans = [&]<int G>() {   // of G groups, read before the first is summed
+        for (; i + 32 * G <= cols + 31; i += 32 * G) {
+            float v[G], y[V][G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            v[g] = stored<Round>(element<F>(w, i + 32 * g));
+            for (int g = 0; g < G; ++g) {
+                v[g] = stored<Round>(element<F>(w, i + 32 * g));
 #pragma unroll
-            for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+                for (int k = 0; k < V; ++k) y[k][g] = x[k][i + 32 * g];
+            }
+#pragma unroll
+            for (int g = 0; g < G; ++g)
+#pragma unroll
+                for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
         }
-#pragma unroll
-        for (int g = 0; g < G; ++g)
-#pragma unroll
-            for (int k = 0; k < V; ++k) a[k] = fmaf(v[g], y[k][g], a[k]);
-    }
+    };
+    spans.template operator()<kLongSpan / 32>();
+    spans.template operator()<kSpan / 32>();
     for (; i < cols; i += 32) {
         const float v = stored<Round>(element<F>(w, i));
 #pragma unroll

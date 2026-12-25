@@ -153,11 +153,16 @@ other than a string read as JSON. The schema of a `json_schema` response format 
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
-The server uses its local date on each render by default. To keep the same prompt prefix across midnight, send
-`"chat_template_kwargs": {"current_date": "2026-01-02"}` with the conversation's start date on each request to
-`/v1/chat/completions` or `/apply-template`. An omitted or null date uses the server clock. A supplied date must be
-a calendar date in `YYYY-MM-DD` form. The server stores no date between turns. If the conversation crosses midnight,
-include the new date in a later message when the answer depends on it.
+When a request names a session (a session header such as `x-opencode-session-id`, or `session_id`), the server pins
+the date of its first render for that session and writes the pinned date on every later render, so the prompt prefix
+and its cached KV survive midnight. A request with no session identity uses the server's date on each render. An
+explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
+requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
+date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
+re-read, and separate server processes may pin different dates around midnight. A request that never gets an
+answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
+`/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
+conversation crosses midnight, include the new date in a later message when the answer depends on it.
 
 ## Quality
 

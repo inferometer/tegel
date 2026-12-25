@@ -28,15 +28,13 @@ reason to use them yet.
 | IQ3_S, IQ3_XXS | fast | fast | fast |
 | IQ2_S, IQ2_XS, IQ2_XXS, Q2_0 | fast | fast | fast |
 | Q8_0 | fast | fast | fast |
-| Q5_K, Q6_K | fast | fast | **slow**: scalar code |
-| Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | not supported | not supported | |
-| NVFP4, MXFP4, MXFP8, IQ1_S, IQ1_M | not supported | not supported | |
+| Q5_K, Q6_K | fast | fast | fast |
+| Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | not supported | not supported | fast |
+| NVFP4, MXFP4, MXFP8, IQ1_S, IQ1_M | not supported | not supported | fast |
 
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10,
   AVX2 on the CPU. All of them read the packed weights in place.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
-- Q5_K and Q6_K are fine for dense matrices, which always run on the card. As experts they are slow once they
-  do not fit on it.
 
 ## The shared kernels
 
@@ -74,5 +72,5 @@ MXFP4 is the exception in NemoChonk, where it has kernels of its own on the inte
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `mmq::supported`
-(`src/prefill/moe_mmq.cu`) and the switch at the end of `src/backend/common/cpu_expert_avx2.cpp`. A change to one of them
-changes this page.
+(`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and
+`cpu_expert_rows_*.cpp` beside it. A change to one of them changes this page.
