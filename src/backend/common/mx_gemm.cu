@@ -468,8 +468,7 @@ bool q8_rows(cudaStream_t s, const Q8& m, const float* x, float* out, int rows, 
 
 bool mxfp8_batch(cudaStream_t s, const Mxfp8& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err) {
     if (rows <= 0) return true;
-    static const bool cores = tensor_cores();
-    if (!cores) return mxfp8_rows(s, m, x, out, rows, err);
+    if (!tensor_cores()) return mxfp8_rows(s, m, x, out, rows, err);
     launch_mma<Fp8Weights>(s, m.w, m.n_out, m.n_in, m.top, x, out, rows, scratch);
     return launched("mxfp8_batch", err);
 }
@@ -492,8 +491,7 @@ bool bf16_rows(cudaStream_t s, const Bf16& m, const float* x, float* out, int ro
 
 bool bf16_batch(cudaStream_t s, const Bf16& m, const float* x, float* out, int rows, uint16_t* scratch, std::string& err) {
     if (rows <= 0) return true;
-    static const bool cores = tensor_cores();
-    if (!cores) return bf16_rows(s, m, x, out, rows, err);
+    if (!tensor_cores()) return bf16_rows(s, m, x, out, rows, err);
     launch_mma<Bf16Weights>(s, reinterpret_cast<const uint8_t*>(m.w), m.n_out, m.n_in, m.top, x, out, rows, scratch);
     return launched("bf16_batch", err);
 }
