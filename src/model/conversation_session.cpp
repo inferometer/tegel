@@ -24,9 +24,14 @@ public:
     Session(Conversation& c, std::string kv) : c_(c), kv_(std::move(kv)) {}
 
     Result prefill_chunk(const PrefillRequest& r) override {
+        const Result read = read_chunk(r);
+        aside_at_ = -1;   // whichever way the read ended, its copy is not a checkpoint of the next one
+        return read;
+    }
+
+    Result read_chunk(const PrefillRequest& r) {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
-        aside_at_ = -1;
         const auto hand_aside = [&] {   // the state set aside goes to its checkpoint
             if (aside_at_ < 0) return true;
             const bool taken = r.kept(aside_at_);

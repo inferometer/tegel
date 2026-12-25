@@ -208,6 +208,7 @@ public:
     void aside() override { next_ = true; }
     void aside_state(basalt::core::RunningState& s) const override { s.head.assign(1, (uint8_t) copy_); }
     bool feed(const int32_t* t, int n, bool prompt) override {
+        if (position() == fail_at) return false;
         settled = false;
         ready_ = copy_;
         if (!Counting::feed(t, n, prompt)) return false;
@@ -217,6 +218,7 @@ public:
     bool settle() override { return settled = true, ready_ = copy_, Counting::settle(); }
     bool ready() const { return ready_ == copy_; }
     bool settled = false;
+    int64_t fail_at = -1;
 
 private:
     bool next_ = false;
@@ -247,6 +249,14 @@ static void checkpoints() {
     r.keep = {40};
     r.kept = [](int64_t) { return false; };
     check(!s->prefill_chunk(r).ok(), "one that is not taken ends the read with an error");
+    Aside broken;
+    broken.fail_at = 6;
+    const auto b = make_conversation_session(broken, "none");
+    r.pos = 0;
+    r.keep = {4};
+    r.kept = [](int64_t) { return true; };
+    basalt::core::RunningState now;
+    check(!b->prefill_chunk(r).ok() && b->running_state(6, true, now).ok() && now.head.empty(), "a read that failed leaves no copy behind");
     Counting plain;
     const auto t = make_conversation_session(plain, "none");
     r.pos = 0;
