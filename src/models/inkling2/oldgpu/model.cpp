@@ -14,7 +14,7 @@ namespace basalt::models::inkling2::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
-constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib: every buffer is there before the experts
+constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (layer, expert), the profile's order first, then the core's: its layers run several times a token.

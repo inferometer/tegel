@@ -260,7 +260,7 @@ bool Stage::open(const Setup& s, std::string& err) {
         for (Matrix* m : {&w.q, &w.k, &w.v, &w.gate, &w.rel, &w.sink, &w.out, &w.k_taps, &w.v_taps})
             if (m->w != nullptr) dense_.load(*m);
     RoutedExperts::Setup e;
-    return experts_setup(e, err) && experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+    return experts_setup(e, err) && experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free + state_bytes_, err) && experts_.hold(err);
 }
 
 bool Stage::reset(std::string& err) {
