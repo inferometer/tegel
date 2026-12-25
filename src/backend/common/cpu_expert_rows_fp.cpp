@@ -1,4 +1,4 @@
-// src/backend/common/cpu_expert_rows_fp.cpp - AVX2 rows of NVFP4.
+// src/backend/common/cpu_expert_rows_fp.cpp - AVX2 rows of NVFP4 and MXFP8.
 #if defined(__x86_64__) || defined(_M_X64)
 #include "backend/common/cpu_expert_rows.hpp"
 
@@ -36,11 +36,50 @@ struct NVFP4Dec {
     }
 };
 
+/// The upper two bytes of E4M3 values as floats.  A normal value moves its fields: the byte b3 comes from the high nibble
+/// and b2 from the low one.  Eight subnormal values have tables.
+struct E4m3Bytes {
+    alignas(16) uint8_t normal3[16], small2[16], small3[16];
+    constexpr E4m3Bytes() : normal3{}, small2{}, small3{} {
+        for (int i = 0; i < 16; ++i) {
+            normal3[i] = static_cast<uint8_t>((i & 8) << 4 | (60 + (i & 7)));
+            const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(i & 7) / 512.0f);
+            small2[i] = static_cast<uint8_t>(u >> 16);
+            small3[i] = static_cast<uint8_t>(u >> 24);
+        }
+    }
+};
+constexpr E4m3Bytes kE4m3;
+
+inline float ue8m0(uint8_t x) {
+    return std::bit_cast<float>(x == 255 ? 0u : x == 0 ? 0x00400000u : static_cast<uint32_t>(x) << 23);
+}
+
+struct MXFP8Dec {
+    static constexpr int kElems = 128, kBytes = 132;
+    struct Block {
+        Block(const NoTables&, const uint8_t*) {}
+    };
+    static inline void group(const NoTables&, const Block&, const uint8_t* blk, int i, Group& g) {
+        const __m256i b = spread_bytes(blk + 4 + 32 * i), low = _mm256_set1_epi8(0x0F), mag = _mm256_set1_epi8(0x7F);
+        const __m256i m = _mm256_and_si256(b, mag), sign = _mm256_andnot_si256(mag, b);
+        __m256i b3 = _mm256_shuffle_epi8(byte_table(kE4m3.normal3), _mm256_and_si256(_mm256_srli_epi16(b, 4), low));
+        __m256i b2 = _mm256_slli_epi16(_mm256_and_si256(b, low), 4);
+        const __m256i small = _mm256_cmpgt_epi8(_mm256_set1_epi8(8), m);
+        b3 = _mm256_blendv_epi8(b3, _mm256_or_si256(_mm256_shuffle_epi8(byte_table(kE4m3.small3), m), sign), small);
+        b2 = _mm256_blendv_epi8(b2, _mm256_shuffle_epi8(byte_table(kE4m3.small2), m), small);
+        const __m256i nan = _mm256_cmpeq_epi8(m, mag);
+        upper_bytes_floats(_mm256_andnot_si256(nan, b2), _mm256_andnot_si256(nan, b3), g);
+        scale_group(_mm256_set1_ps(ue8m0(blk[i])), g);
+    }
+};
+
 }  // namespace
 
 bool cpu_expert_rows_fp(QuantFormat fmt, const RowJob& job) {
     switch (fmt) {
         case QuantFormat::NVFP4: return rows_impl<NVFP4Dec>(NoTables{}, job);
+        case QuantFormat::MXFP8: return rows_impl<MXFP8Dec>(NoTables{}, job);
         default: return false;
     }
 }
