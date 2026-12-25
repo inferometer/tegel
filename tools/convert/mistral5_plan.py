@@ -301,13 +301,13 @@ class Plan:
             self._add_stream(name, target, shape, src, st if isinstance(src, str) else src, make, meth, exact)
 
     def _keep(self, name: str, shape: list[int], parts) -> bool:
-        """Without --compat-bf16, a matrix whose every source is quantized keeps those bytes: `parts` are its (source,
+        """Without --compat-bf16, a matrix whose every source is quantized or BF16 keeps those bytes: `parts` are its (source,
         rows are in Householder order) from the first row on.  Sources of several types lie in `name.0`, `name.1`, ...,
         neighbours of one type together."""
         runs = []   # (type, its parts)
         for src, householder in parts:
             t = self.model.where[src][1].type_name
-            if self.compat or t not in QUANT_DEQUANT:
+            if self.compat or not (t in QUANT_DEQUANT or t == "BF16"):
                 return False
             if not runs or runs[-1][0] != t:
                 runs.append((t, []))
