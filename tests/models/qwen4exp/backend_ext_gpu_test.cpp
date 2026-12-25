@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -158,8 +159,12 @@ void test_linear() {
                                 QuantFormat::Q4_K,    QuantFormat::Q5_K,   QuantFormat::Q6_K,    QuantFormat::IQ2_XXS,
                                 QuantFormat::IQ2_XS,  QuantFormat::IQ2_S,  QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
                                 QuantFormat::IQ4_NL,  QuantFormat::IQ4_XS, QuantFormat::Q2_0};
-    const int rows = 27, cols = 2048, outs = 133;   // a batch of every size: 16 + 8 + 3 single rows
-    for (const QuantFormat f : fmts) {
+    const int cols = 2048;
+    std::vector<std::array<int, 3>> cases;   // format, rows, outputs
+    for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + 3 single rows
+    cases.push_back({static_cast<int>(QuantFormat::BF16), 71, 96});                     // whole tiles of 32 by 32, and 7 rows more
+    for (const auto& [format, rows, outs] : cases) {
+        const QuantFormat f = static_cast<QuantFormat>(format);
         const auto w = mat(f, outs, cols);
         const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
         std::vector<float> want(static_cast<size_t>(rows * outs));
@@ -1381,6 +1386,32 @@ void test_row_moe() {
         run(ops->hc_write(*device, {R0, bo, di, T, hc, N, bstream()}), "hc_write");
 
         products({product(*g, x, sg, T), product(*u, x, su, T), product(*gv, x, go, T)});
+        float* host = nullptr;   // the gates and the activations, written by the card
+        if (cudaMallocHost(&host, static_cast<size_t>(T * (N + 1)) * sizeof(float)) != cudaSuccess) std::abort();
+        ext::RowProduct copy;
+        copy.post = ext::RowPost::Copy, copy.rows = copy.x_stride = copy.out_stride = N, copy.x = x, copy.out = host + T, copy.tokens = T;
+        products({product(*gv, x, host, T), copy});
+        cudaStreamSynchronize(stream);
+        std::vector<float> want = fetch(go, static_cast<size_t>(T)), all = fetch(x, static_cast<size_t>(T * N));
+        want.insert(want.end(), all.begin(), all.end());
+        bits("row products to the host" + tokens_name(T), std::vector<float>(host, host + T * (N + 1)), want);
+        cudaFreeHost(host);
+        // a router's 256 rows, read once the event after them has passed, with another launch behind it
+        const auto router = mat(QuantFormat::BF16, 256, N);
+        float *scores = rows(256), *late = rows(F);
+        products({product(*router, x, scores, T)});
+        if (cudaMallocHost(&host, static_cast<size_t>(T * 256) * sizeof(float)) != cudaSuccess) std::abort();
+        std::fill_n(host, T * 256, std::nanf(""));
+        cudaEvent_t done;
+        cu(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "event");
+        products({product(*router, x, host, T)});
+        cu(cudaEventRecord(done, stream), "event record");
+        products({product(*g, x, late, T)});
+        cu(cudaEventSynchronize(done), "event wait");
+        const std::vector<float> read(host, host + T * 256);
+        bits("router scores on the host" + tokens_name(T), read, fetch(scores, static_cast<size_t>(T * 256)));
+        cudaEventDestroy(done);
+        cudaFreeHost(host);
         ext::RowProduct act;
         act.post = ext::RowPost::SwiGlu, act.rows = act.x_stride = act.out_stride = act.aux_stride = F;
         act.x = sg, act.aux = su, act.out = sh, act.tokens = T;

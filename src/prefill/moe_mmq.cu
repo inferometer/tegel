@@ -231,7 +231,7 @@ bool fits(int t, int64_t w_rows) {
         bool any = false;
         for (int J = 8; J <= 128 && !any; J += 8) {
             const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback);
-            any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, /*wide=*/true) <= smpbo;
+            any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, /*wide=*/true, smpbo) <= smpbo;
         }
         if (!any) {
             static bool said[GGML_TYPE_COUNT] = {};
