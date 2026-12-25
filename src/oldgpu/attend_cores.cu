@@ -2,6 +2,8 @@
 // over all their cells, 64 at a time, and keeps the softmax running. Queries and weights are rounded to FP16.
 #include "oldgpu/attend_cores.hpp"
 
+#include "basalt/core/device.hpp"
+
 #include <cuda_fp16.h>
 
 #include <cfloat>
@@ -200,11 +202,7 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
 
 }  // namespace
 
-bool has_cores() {
-    int device = 0, major = 0, minor = 0;
-    return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && 10 * major + minor >= 75;
-}
+bool has_cores() { return core::device_tensor_cores(); }
 
 void attend_cores(const Shape& s, const Cache& c, const float* q, const float* qg, int64_t pos0, int rows, float* out, cudaStream_t st) {
     const int all = rows * (s.heads / s.kv_heads);

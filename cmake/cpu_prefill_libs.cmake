@@ -180,11 +180,22 @@ if(MSVC)
   target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
-# TEGEL-BEGIN: every profile arch with byte dot products
+# TEGEL-BEGIN: every profile arch
 if(BASALT_TEGEL_OLDGPU)
+  set_target_properties(mmq PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" TEGEL_KEEP_PROFILE_ARCHS TRUE)
+  # sm_75 cards without tensor cores (GTX 16): the instances again with byte dot products, in modules that only such a card loads
   set(_mmq_archs ${CMAKE_CUDA_ARCHITECTURES})
-  list(FILTER _mmq_archs EXCLUDE REGEX "^60(-|$)")
-  set_target_properties(mmq PROPERTIES CUDA_ARCHITECTURES "${_mmq_archs}" TEGEL_KEEP_PROFILE_ARCHS TRUE)
+  list(FILTER _mmq_archs INCLUDE REGEX "^75(-|$)")
+  if(_mmq_archs)
+    list(TRANSFORM _mmq_types REPLACE "(.+)" "src/prefill/mmq/instances/mmq_\\1.cu" OUTPUT_VARIABLE _mmq_dots_srcs)
+    add_library(mmq_dots STATIC ${_mmq_dots_srcs})
+    target_compile_definitions(mmq_dots PRIVATE MMQ_DOTS)
+    target_compile_options(mmq_dots PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+    set_target_properties(mmq_dots PROPERTIES CUDA_ARCHITECTURES "${_mmq_archs}" TEGEL_KEEP_PROFILE_ARCHS TRUE)
+    set_property(SOURCE src/prefill/moe_mmq.cu APPEND PROPERTY COMPILE_DEFINITIONS MMQ_HAS_DOTS)
+    target_link_libraries(mmq_dots PUBLIC mmq)
+    target_link_libraries(mmq PRIVATE mmq_dots)
+  endif()
 endif()
 # TEGEL-END
 # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products

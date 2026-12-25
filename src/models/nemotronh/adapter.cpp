@@ -79,7 +79,11 @@ public:
         return {{"<|im_end|>", "</s>"}, "<|im_start|>", "", "", "assistant", "system"};
     }
 
-    program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f = program::qwen_tool_form();
+        f.after_calls = "\n";
+        return f;
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override { return model::check_kv(kv_formats(), o.kv, "basalt nemotronh"); }
 };

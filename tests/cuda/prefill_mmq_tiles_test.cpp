@@ -394,7 +394,7 @@ void bench(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (basalt::test::card_below(6, 1, "the prompt products")) return 77;
+    if (basalt::test::card_below(mmq::kLeastCc / 10, mmq::kLeastCc % 10, "the prompt products")) return 77;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

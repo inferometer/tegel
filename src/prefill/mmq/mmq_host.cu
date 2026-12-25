@@ -35,9 +35,10 @@ void ggml_cuda_func_load(const void * symbol) {
         }
         return (Load) p;
     }();
+    if (load == nullptr) return;   // a driver before CUDA 12.4 has no such call: the kernel loads at its first launch
     cudaFunction_t f = nullptr;
     CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
-    if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
+    if (load((CUfunction) f) != CUDA_SUCCESS)
         GGML_ABORT("cannot load a kernel (cuFuncLoad)");
 }
 
@@ -59,10 +60,16 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
             d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
             d.warp_size = attr(cudaDevAttrWarpSize);
+            d.cc = 10 * attr(cudaDevAttrComputeCapabilityMajor) + attr(cudaDevAttrComputeCapabilityMinor);
         }
         return in;
     }();
     return info;
+}
+
+bool ggml_cuda_takes_dots() {
+    const int id = ggml_cuda_get_device();
+    return ggml_cuda_info().devices[id].cc == 75 && !basalt::core::device_tensor_cores(id);
 }
 
 namespace {

@@ -204,8 +204,8 @@ import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
-from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
-                         mtp_lost_note, source_record)
+from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, SMALL_SECTIONS_BYTES, check_room, die, fingerprint,  # noqa: E402
+                         mtp_lost_matrices, mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
@@ -395,6 +395,15 @@ def convert(a) -> None:
 
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
+    if not dry:
+        pools = sum(p.planned_bytes() for p in (dense, mtp_gguf and mtp_gguf[0]) if p)
+        stored = [x[3] for x in tensors] + [arch.own_section_bytes(n, own[n]) for n in own]
+        stored += [e.total for e in (experts, mtp_gguf and mtp_gguf[1]) if e] + ([mtp.expert_bytes] if mtp else [])
+        if base is not None:
+            stored += [base.section(n)[1] for n in base.names() if n.startswith(("mtp/", "vision/", "dspark/")) or n in ("dfly", "dflash2")]
+        stored += [p.stat().st_size for p in (mmproj if vision and base is None else None, dspark) if p is not None and p.is_file()]
+        hc8 = pools // 2 if arch.side_sections else 0                       # a byte for each BF16 value, at most
+        check_room(out, sum(stored) + pools + hc8 + SMALL_SECTIONS_BYTES)
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -596,12 +605,9 @@ def convert_bf16(a) -> None:
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
 
 
-def warn_unofficial():
-    msg = ("WARNING: on a Blackwell card, packs converted yourself are significantly slower than the official .basalt files "
-           "(https://huggingface.co/jesdga). GTX 10, RTX 20 and RTX 30 cards cannot run the official ones: use this pack there.")
-    if sys.stderr.isatty():
-        msg = f"\033[1;31m{msg}\033[0m"
-    print(msg, file=sys.stderr, flush=True)
+def note_official():
+    print("note: on a Blackwell card the official NVFP4 packs (https://huggingface.co/jesdga) are faster than a pack made "
+          "from a GGUF; cards before Blackwell cannot load them and need one made from a GGUF", file=sys.stderr, flush=True)
 
 
 def checkpoint_model_type(d: Path) -> str | None:
@@ -1045,14 +1051,12 @@ def main():
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
     arch = A.for_architecture(src_arch)
+    from gguf_reader import GGUFFile
+    a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata, bool(a.sections_from))
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
-        warn_unofficial()
-    else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+        note_official()
     convert(a)
 
 

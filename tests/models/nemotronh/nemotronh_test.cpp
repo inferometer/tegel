@@ -490,6 +490,7 @@ int main() {
                 const auto tf = ad->tool_form();
                 check(tf.call_open == "<tool_call>\n" && tf.fn_open == "<function=" && tf.param_open == "<parameter=",
                       "Qwen-family <tool_call><function=...> tool form");
+                check(tf.after_calls == "\n", "a line break may stand between the last call and the turn's end");
                 // finish_flags: kv validation
                 auto o = ad->make_options();
                 o->model = pack_path;
@@ -502,16 +503,25 @@ int main() {
             }
         }
 #if defined(BASALT_TEGEL_OLDGPU)
-        // a prompt's length decides its arithmetic, the stage goes by a chunk's rows: a long prompt gets no chunk of few rows
-        for (const int chunk : {4096, 1024}) {
-            bool held = true;
-            for (int64_t n = 1; n <= 2 * chunk + 130; ++n)
-                for (int64_t left = n; left > 0 && held;) {
-                    const int rows = models::nemotronh::oldgpu::next_chunk(left, chunk);
-                    held = rows >= 1 && rows <= std::min<int64_t>(left, chunk) && (rows > models::nemotronh::oldgpu::Stage::kFewRows) == (n > models::nemotronh::oldgpu::Stage::kFewRows);
-                    left -= rows;
-                }
-            check(held, "every chunk of a prompt over 64 tokens has more than 64 rows");
+        {   // a chat stored under one division of the layers between two cards comes back under another
+            const models::nemotronh::oldgpu::MambaShape shape{1, 1};
+            constexpr int kLayers = 7;
+            const size_t s = static_cast<size_t>(shape.scan_floats()), h = static_cast<size_t>(shape.conv_floats());
+            std::vector<float> scan(kLayers * s), history(kLayers * h);
+            for (size_t i = 0; i < scan.size(); ++i) scan[i] = static_cast<float>(i / s);
+            for (size_t i = 0; i < history.size(); ++i) history[i] = static_cast<float>(100 + i / h);
+            const auto packed = [&](int cut) {
+                std::vector<core::DeviceRegion> r;
+                models::nemotronh::oldgpu::Stage::state_regions(scan.data(), history.data(), cut, shape, r);
+                models::nemotronh::oldgpu::Stage::state_regions(scan.data() + static_cast<size_t>(cut) * s, history.data() + static_cast<size_t>(cut) * h, kLayers - cut, shape, r);
+                std::vector<uint8_t> bytes;
+                for (const core::DeviceRegion& x : r) bytes.insert(bytes.end(), static_cast<const uint8_t*>(x.dev), static_cast<const uint8_t*>(x.dev) + x.bytes);
+                return bytes;
+            };
+            const std::vector<uint8_t> one = packed(kLayers);
+            bool same = one.size() == (scan.size() + history.size()) * 4;
+            for (int cut = 0; cut < kLayers; ++cut) same = same && packed(cut) == one;
+            check(same, "the running state's bytes are the same wherever the layers are divided");
         }
         // pre-device flag refusals (no CUDA contact in host tests)
         {

@@ -153,6 +153,7 @@ public:
     static constexpr int kVocab = 400;
     int whole_rows = 0, lists = 0;
     bool finds = true;
+    int most = kVocab;   // tokens a list may hold
     static float value(int row, int32_t token, int v) { return (float) ((v * 37 + token * 11 + row * 5) % 101) * 0.1f; }
     int64_t vocab() const override { return kVocab; }
     bool feed(const int32_t* t, int n, bool prompt) override {
@@ -167,7 +168,7 @@ public:
     }
     bool shortlist(int row, int n, float temperature, ShortList& out) override {
         out = {};
-        if (!finds) return true;
+        if (!finds || n > most) return true;
         ++lists;
         std::vector<int32_t> ids(kVocab);
         for (int v = 0; v < kVocab; ++v) ids[(size_t) v] = v;
@@ -201,14 +202,16 @@ static void short_lists() {
     d.tokens = tokens.data();
     d.n_tokens = 4;
     d.sampling = &p;
-    const auto same = [&](const char* what) {
+    int unsure = 0;   // rows a list did not decide
+    const auto same = [&](const char* what, bool sure = true) {
         for (const bool finds : {true, false}) {
             c.finds = finds;
             c.whole_rows = c.lists = 0;
             d.pos = c.position();
             d.row_tokens = picks[finds ? 0 : 1];
             if (d.pos + 4 > c.max_context()) s->running_restored(0, nullptr), d.pos = 0;
-            check(s->decode_window(d).ok() && c.whole_rows == (finds ? 0 : 4) && c.lists == (finds ? 4 : 0), what);
+            check(s->decode_window(d).ok() && (c.whole_rows == (finds ? 0 : 4) || !sure) && c.lists == (finds ? 4 : 0), what);
+            if (finds) unsure += c.whole_rows;
             check(s->row_logprobs(0, 4, d.row_tokens, 5, chances[finds ? 0 : 1].data()).ok(), "logprobs of the drawn rows");
         }
         check(std::equal(picks[0], picks[0] + 4, picks[1]), what);
@@ -227,9 +230,51 @@ static void short_lists() {
         same("with penalties too");
         p.greedy = true;
         same("and greedy with penalties");
+        std::vector<float> bans(Listing::kVocab, 0.0f);
+        for (int v = 0; v < Listing::kVocab; ++v)   // the likeliest tokens of every row, and some others
+            if (Listing::value(0, tokens[0], v) > 9.8f || v % 50 == (int) (seed % 50)) bans[(size_t) v] = v % 2 == 0 ? -INFINITY : -100.0f;
+        check(s->set_logit_bias(bans.data()).ok(), "a bias that lowers");
+        same("greedy, with penalties and bans");
+        p.greedy = false;
+        same("sampled, with penalties and bans");
+        p.penalty_last_n = 0;
+        same("sampled, with bans alone");
+        p.top_k = 0, p.top_p = 0.9f, p.temperature *= 0.5f;
+        same("with bans and without a top_k", false);
+        check(s->set_logit_bias(nullptr).ok(), "no bias");
     }
-    const std::vector<float> bias(Listing::kVocab, 0.0f);
+    check(unsure < 200 * 4 / 20, "nearly every row with bans is decided by its list");
+    // a bias lifts a token from outside the list, beside penalties, for the requests that bring one
+    constexpr int32_t kLifted = 7;
+    std::vector<float> lift(Listing::kVocab, 0.0f);
+    lift[kLifted] = 100.0f;
+    for (const bool greedy : {false, true}) {
+        p = {};
+        p.greedy = greedy, p.top_k = 3, p.seed = 5, p.penalty_last_n = 5, p.penalty_present = 1.5f;
+        s->running_restored(0, nullptr);
+        d.pos = 0, d.row_tokens = picks[0];
+        d.history = history.data(), d.history_len = 6;
+        check(s->slot_logit_bias() && s->set_logit_bias(lift.data()).ok() && s->decode_window(d).ok() &&
+                  std::count(picks[0], picks[0] + 4, kLifted) == 4, "a bias lifts a token that no list holds");
+        s->running_restored(0, nullptr);
+        check(s->set_logit_bias(nullptr).ok() && s->decode_window(d).ok() && std::count(picks[0], picks[0] + 4, kLifted) == 0,
+              "the next request draws without it");
+    }
+    std::vector<float> bias(Listing::kVocab, 0.0f);
     c.finds = true;
+    for (int v = 0; v < 150; ++v) bias[(size_t) v] = -INFINITY;
+    p = {};
+    p.top_k = 3, p.seed = 5;
+    for (const int most : {100, (int) Listing::kVocab}) {
+        c.most = most;
+        s->running_restored(0, nullptr);
+        d.pos = 0, d.row_tokens = picks[most == 100];
+        c.whole_rows = c.lists = 0;
+        check(s->set_logit_bias(bias.data()).ok() && s->decode_window(d).ok() && (most == 100 ? c.whole_rows : c.lists) == 4,
+              "more bans than a list holds take the whole row");
+    }
+    check(std::equal(picks[0], picks[0] + 4, picks[1]) && *std::min_element(picks[0], picks[0] + 4) >= 150, "and give the same tokens");
+    check(s->set_logit_bias(nullptr).ok(), "no bias");
     s->running_restored(0, nullptr);
     d.pos = 0;
     check(s->decode_window(d).ok(), "a window with short lists");

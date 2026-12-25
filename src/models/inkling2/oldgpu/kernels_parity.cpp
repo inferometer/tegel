@@ -355,6 +355,39 @@ void test_control(int count) {
         }
     const std::string what = "controllers, " + std::to_string(count) + " at once";
     check(what, y.host(), ref, 5e-5), same(what, y.host(), y1.host());
+    // Two calls: every count of rows a token's kernel takes, and a chunk's block that holds one row.
+    for (int m = 2; m < rows; ++m) {
+        good(cudaMemset(y1.p, 0, count * n * sizeof(float)));
+        run(y1.p, 0, m), run(y1.p, m, rows - m);
+        same(what + ", " + std::to_string(m) + " and " + std::to_string(rows - m) + " rows", y.host(), y1.host());
+    }
+}
+
+/// The controllers' bits, as the first kernels gave them: every card computes the same.
+void test_control_bits() {
+    constexpr int count = 4, rows = 6;
+    constexpr uint64_t kBits = 0x2dd8d17fb43dcd0cull;
+    uint32_t state = 7;
+    const auto values = [&](size_t n, float scale) {
+        Floats v(n);
+        for (float& x : v) state = state * 1664525u + 1013904223u, x = (static_cast<float>(state >> 8 & 0xffff) - 32768.0f) / 32768.0f * scale;
+        return v;
+    };
+    const size_t n = static_cast<size_t>(rows) * kEmbd;
+    const Dev<float> cur(values(count * n, 1.0f)), msg(values(count * n, 2.0f)), down(values(count * kRank * 2 * kEmbd, 0.02f)), gain(values(count * kRank * kEmbd, 0.2f)),
+        forget(values(count * kRank * kEmbd, 0.2f));
+    Dev<float> work(count * rows * kRank), y(count * n);
+    Control c[count];
+    for (int j = 0; j < count; ++j) c[j] = {cur.p + j * n, msg.p + j * n, down.p + j * kRank * 2 * kEmbd, gain.p + j * kRank * kEmbd, forget.p + j * kRank * kEmbd, y.p + j * n};
+    control_rows(c, count, rows, kEmbd, kRank, kEps, work.p, nullptr);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const float x : y.host()) {
+        uint32_t b;
+        std::memcpy(&b, &x, 4);
+        for (int i = 0; i < 4; ++i) h = (h ^ (b >> 8 * i & 0xff)) * 0x100000001b3ull;
+    }
+    failures += h != kBits;
+    std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of the first kernels", static_cast<unsigned long long>(h));
 }
 
 /// Rows [pos, pos + rows) over a cache every cell of which holds its position's key and value.
@@ -444,6 +477,7 @@ int main() {
             test_mix(2, 3, normed), test_mix(4, 3, normed), test_mix(2, 4, normed);
         }
         for (const int n : {1, 3}) test_control(n);
+        test_control_bits();
         test_attend(0, 5, 0), test_attend(0, 5, 1024), test_attend(1020, 9, 1024), test_attend(1500, 40, 1024), test_attend(5000, 9, 0);
         test_attend(0, 512, 1024), test_attend(1400, 512, 1024), test_attend(3000, 512, 0);
     }
