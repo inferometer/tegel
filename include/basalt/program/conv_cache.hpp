@@ -83,18 +83,20 @@ struct RamShare {
 };
 
 /// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, which
-/// other programs and the page cache need too. The checkpoints of `state` bytes take half at most: a context of them kEvery tokens apart and as many as half of that again for its last turns; with less room they are
-/// spaced wider. The parked ones get the rest, and at least the room for one conversation of a full context, `cells` bytes
-/// and its checkpoints, so that a long one is not refused outright; each park still leaves the free-RAM floor alone.
-inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context, uint64_t cells) {
+/// other programs and the page cache need too. The checkpoints of `state` bytes take half at most: a context of them kEvery
+/// tokens apart and as many as half of that again for its last turns; with less room they are spaced wider. `given`: the
+/// user's number of them, -1 for none. The parked ones get the rest, and at least the room for one conversation of a full
+/// context, `cells` bytes, its tokens and its checkpoints with theirs, so that a long one is not refused outright; each park
+/// still leaves the free-RAM floor alone.
+inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context, uint64_t cells, int64_t given = -1) {
     constexpr int64_t kEvery = 8192, kLeast = 4;
     const uint64_t all = std::min(usable / 4, machine / 8);
     const int64_t fit = state == 0 ? 0 : (int64_t) (all / 2 / state), wanted = context * 3 / 2 / kEvery;
     RamShare s;
-    s.checkpoints = (int) std::max(kLeast, std::min(std::max<int64_t>(wanted, 6), fit));
-    s.every = std::max(kEvery, context * 3 / 2 / s.checkpoints);
+    s.checkpoints = (int) (given >= 0 ? given : std::max(kLeast, std::min(std::max<int64_t>(wanted, 6), fit)));
+    s.every = std::max(kEvery, context * 3 / 2 / std::max(s.checkpoints, 1));
     const uint64_t held = (pool_most(s.checkpoints, 1) + 1) * state;   // the page-locked pool, a save's block included
-    const uint64_t whole = cells + (uint64_t) (s.checkpoints + 1) * state;
+    const uint64_t whole = cells + (uint64_t) (s.checkpoints + 1) * (state + (uint64_t) context * sizeof(int32_t));
     s.parked = std::max(all > held ? all - held : 0, std::min(usable, whole));
     return s;
 }

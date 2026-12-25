@@ -116,10 +116,10 @@ void SessionRuntime::share_host_ram() {
     const auto share = basalt::program::conv_cache::share_ram(
         usable > in_file ? usable - in_file : 0,
         ram.capacity(basalt::platform::total_physical_memory()).available, session().running_bytes(), o.max_context,
-        session().cells_bytes(o.max_context));
+        session().cells_bytes(o.max_context), o.prompt_cache_given ? o.prompt_cache : -1);
     check_every = o.prompt_cache_every_given ? o.prompt_cache_every : share.every;
-    if (!o.prompt_cache_given) o.prompt_cache = share.checkpoints;
-    if (!o.conversation_cache_mib_given && session().streams_cells()) o.conversation_cache_mib = (int64_t) (share.parked >> 20);
+    o.prompt_cache = share.checkpoints;
+    if (!o.conversation_cache_mib_given && session().streams_cells()) o.conversation_cache_mib = (int64_t) ((share.parked + (1u << 20) - 1) >> 20);
     basalt::log::info("basalt serve", "conversations in RAM: %d checkpoints of %.1f MiB, one every %lld tokens of a long prompt; "
                       "%lld MiB for parked conversations", o.prompt_cache, (double) session().running_bytes() / 1048576.0,
                       (long long) check_every, (long long) o.conversation_cache_mib);
