@@ -4722,6 +4722,7 @@ int OldGpuQwen4Runtime::generate() {
     }
     if (!write_diag_logits(prompt_row)) return 1;
     const auto t_prompt = std::chrono::steady_clock::now();
+    const auto read = expert_counts();
     report_stages("prompt", n_prompt);
     if (next_ != nullptr) next_->report_stages("prompt, second card", n_prompt);
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
@@ -4817,16 +4818,17 @@ int OldGpuQwen4Runtime::generate() {
     const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prompt - t0).count();
     const auto ran = expert_counts();
-    const double all = static_cast<double>(std::max<int64_t>(ran.lookups + ran.offloaded, 1));
     if (windows_)
         basalt::log::info("basalt generate", "drafts: %lld windows, %lld of %lld drafts kept", static_cast<long long>(windows),
                           static_cast<long long>(drafts_kept), static_cast<long long>(drafts));
     basalt::models::qwen4exp::cli::print_generation(o_, produced, n_prompt, decode_ms, prefill_ms, ttft_ms);
-    basalt::log::info("basalt generate",
-                      "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite, "
-                      "%.1f%% of the routed experts were on the card, %.1f%% were sent there for a token",
-                      static_cast<long long>(n_prompt), static_cast<long long>(produced.size()),
-                      100.0 * static_cast<double>(ran.hits) / all, 100.0 * static_cast<double>(ran.offloaded) / all);
+    const int64_t hits = ran.hits - read.hits, lookups = ran.lookups - read.lookups;
+    basalt::log::info("basalt generate", "old-GPU Qwen4 runtime: %lld prompt tokens, %lld generated, output logits finite",
+                      static_cast<long long>(n_prompt), static_cast<long long>(produced.size()));
+    if (lookups > 0)
+        basalt::log::info("basalt generate", "decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups); %lld more sent to a card for a token",
+                          100.0 * static_cast<double>(hits) / static_cast<double>(lookups), static_cast<long long>(hits),
+                          static_cast<long long>(lookups), static_cast<long long>(ran.offloaded - read.offloaded));
     return 0;
 }
 
