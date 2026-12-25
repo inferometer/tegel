@@ -10,6 +10,9 @@
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
 #include "../generate/session_model.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "oldgpu/blocks.hpp"
+#endif
 
 #include <cstdio>
 #include <cuda_runtime.h>
@@ -37,6 +40,10 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
     if (choice.error.empty() && adapter != nullptr && !adapter->before_sm80())
         choice.error = bp::check_before_sm80(choice, o.model_name.empty() ? adapter->arch() : o.model_name, basalt::models::models_before_sm80(), visible);
+#if defined(BASALT_TEGEL_OLDGPU)
+    if (choice.error.empty() && adapter != nullptr && adapter->before_sm80())
+        choice.error = bp::check_kernel_archs(choice, o.model_name.empty() ? adapter->arch() : o.model_name, basalt::oldgpu::kernel_archs(), visible);
+#endif
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given

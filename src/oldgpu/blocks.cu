@@ -119,4 +119,10 @@ void likeliest(const float* logits, int rows, int n, int32_t* best, float* log_c
     check("likeliest");
 }
 
+std::vector<int> kernel_archs() {
+    std::vector<int> archs;
+    for (const int a : {__CUDA_ARCH_LIST__}) archs.push_back(a / 10);
+    return archs;
+}
+
 }  // namespace basalt::oldgpu
