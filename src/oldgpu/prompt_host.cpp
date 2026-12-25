@@ -82,15 +82,16 @@ void each_row(Product product, const uint8_t* w, int64_t w_rows, int64_t cols, c
 
 }  // namespace
 
-const int32_t* raised_starts(int raise, int64_t steps, const uint8_t* const* rows, int64_t stride, int n) {
+const int32_t* raised_starts(int raise, int of, int64_t cols, const uint8_t* const* rows, int64_t stride, int n) {
     thread_local std::vector<int32_t> starts;
-    starts.resize(static_cast<size_t>(n * steps));
+    const int64_t sums = cols / of;
+    starts.resize(static_cast<size_t>(n * sums));
     for (int i = 0; i < n; ++i)
-        for (int64_t j = 0; j < steps; ++j) {
-            const int8_t* c = reinterpret_cast<const int8_t*>(rows[i] + (j / 4) * stride + 16 + 32 * (j % 4));
+        for (int64_t j = 0; j < sums; ++j) {
+            const int8_t* c = reinterpret_cast<const int8_t*>(rows[i] + (j * of / 128) * stride + 16 + j * of % 128);
             int sum = 0;
-            for (int k = 0; k < 32; ++k) sum += c[k];
-            starts[static_cast<size_t>(i * steps + j)] = -raise * sum;
+            for (int k = 0; k < of; ++k) sum += c[k];
+            starts[static_cast<size_t>(i * sums + j)] = -raise * sum;
         }
     return starts.data();
 }
@@ -121,6 +122,8 @@ bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t 
     if (!covers(f)) return false;
     if (f == backend::QuantFormat::IQ4_XS) products_iq4_xs(w, w_rows, cols, rows, stride, n, out);
     else if (f == backend::QuantFormat::Q4_K) products_q4_k(w, w_rows, cols, rows, stride, n, out);
+    else if (low_bit_form(f) != nullptr && kernels::cpu::cpu_avx512_ok()) products_low_bit_avx512(f, w, w_rows, cols, rows, stride, n, out);
+    else if (low_bit_form(f) != nullptr) products_low_bit_avx2(f, w, w_rows, cols, rows, stride, n, out);
     else if (kernels::cpu::cpu_avx512_ok()) products_scaled_avx512(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     else products_scaled_avx2(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     return true;
@@ -133,7 +136,7 @@ bool products_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const
     return true;
 }
 bool covers(backend::QuantFormat f) {
-    return kernels::cpu::cpu_avx2_ok() && (f == backend::QuantFormat::IQ4_XS || f == backend::QuantFormat::Q4_K || scaled_form(f) != nullptr);
+    return kernels::cpu::cpu_avx2_ok() && (f == backend::QuantFormat::IQ4_XS || f == backend::QuantFormat::Q4_K || scaled_form(f) != nullptr || low_bit_form(f) != nullptr);
 }
 
 }  // namespace basalt::oldgpu::prompt_host

@@ -9,9 +9,9 @@
 
 namespace basalt::oldgpu::prompt_host {
 
-/// Per row of the feed and step of 32 values, row by row: -`raise` times the sum of the step's codes, what the dots of weights
-/// kept `raise` higher start at. The calling thread's, until its next call.
-const int32_t* raised_starts(int raise, int64_t steps, const uint8_t* const* rows, int64_t stride, int n);
+/// For every `of` of the `cols` values of each row of the feed, row by row: -`raise` times the sum of their codes, what the dots
+/// of weights kept `raise` higher start at. The calling thread's, until its next call.
+const int32_t* raised_starts(int raise, int of, int64_t cols, const uint8_t* const* rows, int64_t stride, int n);
 /// Room for `lanes` 4-byte lanes at a cache line. The calling thread's, until its next call.
 void* lanes_room(int64_t lanes);
 
@@ -45,6 +45,15 @@ struct LowBitForm {
 };
 /// The form of `f`, or null: a type that is not one of these.
 const LowBitForm* low_bit_form(backend::QuantFormat f);
+/// The grid of a type that has one, for look-ups in registers, at cache lines: planes[k * entries + e] is byte k of entry e, 128
+/// higher, and signs[v] the eight signs of seven bits v.
+struct LowBitGrid {
+    const uint8_t* planes;
+    const uint8_t* signs;
+};
+LowBitGrid low_bit_grid(backend::QuantFormat f);
+void products_low_bit_avx512(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+void products_low_bit_avx2(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 
 void products_scaled_avx2(const ScaledForm& form, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 void products_mxfp4_columns_avx2(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);

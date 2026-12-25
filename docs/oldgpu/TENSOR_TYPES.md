@@ -150,8 +150,10 @@ decoder.
 - The CPU reads the token embedding and the n-gram table, in every type of the table but IQ1_S, IQ1_M, NVFP4 and MXFP8. The
   n-gram table of Qwen4's UD-Q5_K_S, UD-Q5_K_M and UD-Q5_K_XL is in Q5_1; none of these three files has been started yet.
 - "Fast" means a kernel written for the type: integer tensor cores on RTX 20 and RTX 30, byte dot products on GTX 10 and GTX 16,
-  AVX2 on the CPU. The CPU's part of a long prompt also has AVX-512 code, for Q4_K, IQ4_XS, Q4_0, IQ4_NL and MXFP4, used
-  where the CPU has it; the output is the same. All of them read the packed weights in place.
+  AVX2 on the CPU. All of them read the packed weights in place.
+- Of a long prompt's experts in RAM the CPU can compute a part while the link brings the others, when both matrices of the
+  layer's experts are in these types: Q4_K, IQ4_XS, Q4_0, IQ4_NL, MXFP4, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS and Q2_0. There
+  is AVX2 and AVX-512 code for each, and the output is the card's in both. Layers in other types go by the link alone.
 - A prompt product takes the fast path when its rows are a multiple of 256 values wide. Others take the per-row kernels.
 
 UD-IQ1_S on an RTX 3070 against llama.cpp (14e7c7a) on the CPU, with the same GGUF and 2,000 tokens of one text:

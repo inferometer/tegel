@@ -1,7 +1,8 @@
 // tests/oldgpu/prompt_host_bench.cpp - what a long feed's products of one matrix cost on the CPU in each instruction set this
 // CPU has, by the feed's rows and the threads at work: the matrices of Qwen4's experts (gate and up IQ4_XS, down Q4_K),
-// Nemotron's shape in the types with one scale for 32 values, and NemoChonk's down matrix by rows and by columns. More
-// matrices than any cache holds, each thread its own; the sets run A B B A, the better run of each counts.
+// Flash-Next's in the types of two and three bits, Nemotron's shape in the types with one scale for 32 values, and
+// NemoChonk's down matrix by rows and by columns. More matrices than any cache holds, each thread its own; the sets run
+// A B B A, the better run of each counts.
 // prompt_host_bench [threads...]
 #include "oldgpu/prompt_host.hpp"
 #include "oldgpu/prompt_host_isa.hpp"
@@ -34,6 +35,7 @@ struct Isa {
     void (*q4_k)(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
     void (*scaled)(const host::ScaledForm&, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
     void (*columns)(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
+    void (*low_bit)(QuantFormat, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
 };
 
 /// `zeros` of 16 values are zero, as hidden values are after a squared ReLU.
@@ -75,6 +77,7 @@ void time(const std::vector<Isa>& sets, const std::vector<int>& threads, const c
                 if (columns) set.columns(m, n_out, n_in, px, kMostRows * 144, n, po);
                 else if (type == QuantFormat::IQ4_XS) set.iq4_xs(m, n_out, n_in, px, kMostRows * 144, n, po);
                 else if (type == QuantFormat::Q4_K) set.q4_k(m, n_out, n_in, px, kMostRows * 144, n, po);
+                else if (host::low_bit_form(type) != nullptr) set.low_bit(type, m, n_out, n_in, px, kMostRows * 144, n, po);
                 else set.scaled(*host::scaled_form(type), m, n_out, n_in, px, kMostRows * 144, n, po);
             }
         };
@@ -103,10 +106,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) threads.push_back(std::atoi(argv[i]));
     if (threads.empty()) threads = {1, 6};
     std::vector<Isa> sets;
-    for (const Isa& set : {Isa{"AVX2", basalt::kernels::cpu::cpu_avx2_ok(), host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2, host::products_mxfp4_columns_avx2},
-                           Isa{"AVX-512", basalt::kernels::cpu::cpu_avx512_ok(), host::products_iq4_xs_avx512, host::products_q4_k_avx512, host::products_scaled_avx512, host::products_mxfp4_columns_avx512}})
+    for (const Isa& set : {Isa{"AVX2", basalt::kernels::cpu::cpu_avx2_ok(), host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2, host::products_mxfp4_columns_avx2, host::products_low_bit_avx2},
+                           Isa{"AVX-512", basalt::kernels::cpu::cpu_avx512_ok(), host::products_iq4_xs_avx512, host::products_q4_k_avx512, host::products_scaled_avx512, host::products_mxfp4_columns_avx512, host::products_low_bit_avx512}})
         if (set.there) sets.push_back(set);
     if (sets.empty()) return std::printf("no vector code for this CPU\n"), 0;
+    // Flash-Next's gate and up, and its down
+    for (const QuantFormat f : {QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S}) time(sets, threads, type_name(f), f, 1280, 2560);
+    time(sets, threads, "Q2_0", QuantFormat::Q2_0, 2560, 640);
+    time(sets, threads, "IQ4_NL", QuantFormat::IQ4_NL, 2560, 640);
     time(sets, threads, "IQ4_XS", QuantFormat::IQ4_XS, 1024, 2048);
     time(sets, threads, "Q4_K", QuantFormat::Q4_K, 2048, 512);
     time(sets, threads, "Q4_0", QuantFormat::Q4_0, 1856, 2688);

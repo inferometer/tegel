@@ -34,6 +34,17 @@ const LowBitForm* low_bit_form(QuantFormat f) {
 
 namespace {
 
+template <size_t Bytes, size_t Entries>
+struct Planes {
+    alignas(64) uint8_t at[Bytes][Entries];
+    template <typename T>
+    explicit Planes(const T (&grid)[Entries]) {
+        static_assert(sizeof(T) == Bytes);
+        for (size_t k = 0; k < Bytes; ++k)
+            for (size_t e = 0; e < Entries; ++e) at[k][e] = static_cast<uint8_t>(((grid[e] >> (8 * k)) & 255) + 128);
+    }
+};
+
 /// Step `s` of the block at `p`: its 32 values and the scales of its halves.
 void low_bit_step(QuantFormat f, const uint8_t* p, int s, int (&value)[32], float (&scale)[2]) {
     uint16_t half;
@@ -84,6 +95,22 @@ void low_bit_step(QuantFormat f, const uint8_t* p, int s, int (&value)[32], floa
 }
 
 }  // namespace
+
+LowBitGrid low_bit_grid(QuantFormat f) {
+    static const struct Signs {
+        alignas(64) uint8_t at[128];
+        Signs() { std::memcpy(at, ksigns_iq2xs, sizeof at); }
+    } signs;
+    const auto of = [&](const auto& planes) { return LowBitGrid{&planes.at[0][0], signs.at}; };
+    switch (f) {
+        case QuantFormat::IQ2_XXS: { static const Planes<8, 256> p(iq2xxs_grid); return of(p); }
+        case QuantFormat::IQ2_XS: { static const Planes<8, 512> p(iq2xs_grid); return of(p); }
+        case QuantFormat::IQ2_S: { static const Planes<8, 1024> p(iq2s_grid); return of(p); }
+        case QuantFormat::IQ3_XXS: { static const Planes<4, 256> p(iq3xxs_grid); return of(p); }
+        case QuantFormat::IQ3_S: { static const Planes<4, 512> p(iq3s_grid); return of(p); }
+        default: return {nullptr, nullptr};
+    }
+}
 
 bool product_low_bit(QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const int8_t* codes, const float* scales, float* out) {
     const LowBitForm* form = low_bit_form(f);

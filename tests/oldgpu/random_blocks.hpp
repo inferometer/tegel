@@ -16,6 +16,24 @@ namespace lowbit = basalt::backend::lowbit;
 
 inline int64_t row_bytes(QuantFormat f, int64_t cols) { return cols / lowbit::block_elems(f) * lowbit::block_bytes(f); }
 
+/// The types' names for the tests that link no backend.
+inline const char* type_name(QuantFormat f) {
+    switch (f) {
+        case QuantFormat::IQ2_XXS: return "IQ2_XXS";
+        case QuantFormat::IQ2_XS: return "IQ2_XS";
+        case QuantFormat::IQ2_S: return "IQ2_S";
+        case QuantFormat::IQ3_XXS: return "IQ3_XXS";
+        case QuantFormat::IQ3_S: return "IQ3_S";
+        case QuantFormat::IQ4_XS: return "IQ4_XS";
+        case QuantFormat::IQ4_NL: return "IQ4_NL";
+        case QuantFormat::Q2_0: return "Q2_0";
+        case QuantFormat::Q4_0: return "Q4_0";
+        case QuantFormat::Q4_K: return "Q4_K";
+        case QuantFormat::MXFP4: return "MXFP4";
+        default: return "another type";
+    }
+}
+
 inline std::vector<uint8_t> random_rows(QuantFormat f, int64_t rows, int64_t cols, unsigned seed) {
     std::mt19937 rng(seed);
     std::vector<uint8_t> w(static_cast<size_t>(rows * row_bytes(f, cols) + 3) / 4 * 4);
