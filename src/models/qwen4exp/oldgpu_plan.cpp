@@ -450,7 +450,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
                             : plan.expert_blob_bytes == 0 ? 0 : std::min(remaining_experts, options.host_ram_bytes / plan.expert_blob_bytes);
     if (plan.expert_count > 0) {
         const double share = static_cast<double>(remaining_experts - plan.expert_slots_ram) / static_cast<double>(plan.expert_count);
-        const double uses = static_cast<double>(pack.geo.n_layers * pack.geo.n_expert_used) * std::pow(share, 1.6) * (pack.geo.n_expert > 256 ? 0.7 : 0.28);
+        const double uses = static_cast<double>(pack.geo.n_layers * pack.geo.n_expert_used) * std::pow(share, 1.6) * (pack.geo.n_expert > 256 ? 0.53 : 0.28);
         plan.file_bytes_per_token = static_cast<uint64_t>(uses * static_cast<double>(plan.expert_blob_bytes));
     }
 
@@ -495,7 +495,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         if (options.ram_known) out << " (room for " << gib(options.host_ram_bytes) << ")";
         if (from_file > 0)
             out << ", " << gib(from_file) << " read from the SSD when a token needs them, about " << (plan.file_bytes_per_token + 500000) / 1000000
-                << " MB a token in code, less in prose: more free RAM or a second card makes it faster";
+                << " MB a token in code, less in other text: more free RAM or a second card makes it faster";
         out << "\n";
     }
     for (const std::string& r : global_refusals) out << "  - " << r << "\n";
