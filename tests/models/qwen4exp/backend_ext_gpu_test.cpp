@@ -664,9 +664,9 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
 
 /// Block selection against the host reference: short, partial-block, tied and long rows.
 void test_qsa_select() {
-    const int64_t ID = 128, IH = 4, BL = 4, mb = 8256, topk = 2048, cap = topk + BL - 1;
-    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999, 32003};
-    const int rows = 9;
+    const int64_t ID = 128, IH = 4, BL = 4, mb = 65538, topk = 2048, cap = topk + BL - 1;
+    const int n_kvs[] = {1, 7, 2051, 2052, 2053, 4096, 6001, 9999, 32003, 65002, 131072, 262141};
+    const int rows = 12;
     for (const bool ties : {false, true}) {
         std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID));
         const std::vector<float> dead = randn(static_cast<size_t>(ID));
@@ -684,7 +684,7 @@ void test_qsa_select() {
         plan.shape.idx_block = BL;
         plan.shape.idx_top_k = topk;
         std::vector<int32_t> want(static_cast<size_t>(rows * cap), -7);
-        std::vector<float> scr(static_cast<size_t>(rows * mb));
+        std::vector<float> scr(ext::qsa_select_scratch_bytes(rows, mb) / 4);
         ext::QsaSelectArgs h;
         h.q_idx = q.data();
         h.pooled = pooled.data();
