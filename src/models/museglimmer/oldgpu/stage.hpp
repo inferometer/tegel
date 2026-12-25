@@ -12,6 +12,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -117,6 +119,8 @@ public:
     bool likeliest(int i, int32_t& token, std::string& err);
     bool logits(int i, float* host, std::string& err);
     bool drain(std::string& err);
+    /// The rows of a hosted MLP that the CPU and the link divide: a decode window's.
+    int few_rows() const { return std::clamp(s_.window, 1, basalt::oldgpu::HostMlps::kFew); }
 
     /// The cells of the sliding-window layers, which later rows overwrite.
     void rings(std::vector<core::DeviceRegion>& r) const;

@@ -33,8 +33,9 @@ measured.
 - **Two cards:** `--gpu 0,1 --gpu-mode split`. The first card holds the first layers and the second the rest with the output head and
   the drafter. The cut leaves both cards about the same free memory; `--gpu-share` sets it by hand. While the second card reads one
   chunk of a prompt, the first already works on the next.
-- **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU computes them; for a
-  prompt they are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
+- **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU computes some of them and the
+  card the others, which are copied to it ahead of the layers, so that the CPU and the link work at once; for a
+  prompt all are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
 - The log line `card N: layers A to B, M of their MLPs in host memory` says what was chosen. No flag is needed.
 
 `--max-context` is 16,384 unless given. The KV cache is fp16 and takes 64 KiB a position over the 16 attention layers.
@@ -80,8 +81,8 @@ context of 8,192, commit d7e754749, through the server, prompts of 1,983 tokens 
 | with drafting, 64 of 79 and 62 of 73 drafts accepted | 25 of 64 | 289 and 309 | 5.1 and 5.4 |
 | `--spec 0` | 20 of 64 | 314 and 313 | 4.6 and 4.5 |
 
-**One 8 GB card is slow with this pack.** On an RTX 2070 SUPER alone with a context of 16,384, 59 of the 64 MLPs were in host memory, and the
-CPU computes those for every token. The server wrote about 1 tok/s, with drafting, 64 tokens after a prompt of 1,381. Other work kept the
+**One 8 GB card is slow with this pack.** On an RTX 2070 SUPER alone with a context of 16,384, 59 of the 64 MLPs were in host memory. With the CPU
+computing all of those for every token (commit 60dd9bf2d, before the link took a part of them) the server wrote about 1 tok/s, with drafting, 64 tokens after a prompt of 1,381. Other work kept the
 CPU (Ryzen 5 3600XT) busy meanwhile; a timing on an idle PC is still to come. Two cards, or a smaller quant that leaves fewer MLPs in host
 memory, are the better choice.
 
