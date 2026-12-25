@@ -13,6 +13,7 @@ because most of a token's work is there.
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | the types of the next table | the same types, and F32, F16, BF16 | tuned |
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4 only | Q8_0, or MXFP8 and BF16 | tuned for a card and its helper; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
+| Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0; the others of the shared tier have not been run | Q8_0, BF16 | runs on one card, not tuned, no drafter; the second card's experts have not been run |
 | Qwen3.8-27B (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, Q2_0, IQ2, IQ3, IQ4 | decoded value by value: expect it to be slow |
 | Every other model | | | not brought up on old GPUs yet |
 
@@ -44,6 +45,7 @@ reason to use them yet.
 | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | Q2_0, IQ2_XXS to IQ3_S, IQ4_NL | IQ3_S, IQ4_XS, IQ4_NL, Q4_K to Q6_K, Q2_0, BF16 |
 | NemoChonk UD-Q4_K_XL | MXFP4 | Q8_0 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
+| Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0, BF16 |
 
 ## Same output on every card?
 
@@ -62,6 +64,7 @@ MXFP4 is the exception in NemoChonk, where it has kernels of its own on the inte
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
 - NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`.
+- Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `mmq::supported`
 (`src/prefill/moe_mmq.cu`) and the switches at the end of `src/backend/common/cpu_expert_avx2.cpp` and
