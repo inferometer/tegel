@@ -29,6 +29,7 @@
 #include "models/qwen4exp/host_rows.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_expert_flights.hpp"
+#include "models/qwen4exp/oldgpu_help_rule.hpp"
 #include "models/qwen4exp/oldgpu_history.hpp"
 #include "models/qwen4exp/oldgpu_history_rule.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
@@ -62,6 +63,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
@@ -78,6 +80,7 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <numeric>
 #include <limits>
 #include <map>
 #include <memory>
@@ -400,8 +403,32 @@ private:
     cudaEvent_t chunk_sent_ = nullptr;   // the chunk's rows are on the card: they go before the first layer's experts
     cudaEvent_t up_done_[kMostParts] = {}, use_done_[kMostParts] = {};
     int64_t ahead_layer_ = -1;                      // whose experts are read ahead
-    std::vector<std::vector<int32_t>> ahead_;       // those experts, by part and place
-    size_t ahead_sent_ = 0;                         // the parts of them that are on their way
+    std::vector<std::vector<int32_t>> ahead_;       // those on their way or there, by part and place
+    std::vector<int32_t> wanted_;                   // its experts off the card, in the order they are to be sent
+    size_t wanted_sent_ = 0;                        // the first of them, sent already
+    bool more_ahead() const { return wanted_sent_ < wanted_.size(); }
+
+    // On a split a prompt of one chunk runs one card's layers after the other's.  The card that waits then sends and computes a part of the
+    // experts the other one lacks; their outputs join the same sums, so no bit depends on who computed them.  Only for a model that has
+    // most of its experts in RAM: Flash-Next.
+    static constexpr int64_t kHelpedExperts = 512;   // a layer's, from which on it pays: Qwen4's 256 lie on two cards for the most part
+    static constexpr int kHelpPart = 8;              // experts sent together: the smaller part suits the slower link
+    static constexpr int64_t kHelpRows = 1024;       // rows of a launch there
+    static constexpr double kHelpFixedUs = 500.0;    // from the last expert's arrival there to its rows here, beside what they take by number
+    static constexpr double kHelpGainUs = 200.0;     // a layer must end this much earlier
+    OldGpuQwen4Runtime* helper_ = nullptr;           // the other card
+    std::unique_ptr<prefill::PeerShare> help_;       // of this card's layers' experts, there
+    bool helped_ = false;                            // the chunk under way is
+    std::vector<int32_t> help_ahead_;                // experts sent there before the routes are known
+    double link_rate_ = 0.0;                         // bytes a us, measured at the start
+    void open_help(OldGpuQwen4Runtime& other);
+    bool helps(int64_t li) const {
+        const auto& e = layers_[static_cast<size_t>(li)].cpu;
+        return helped_ && backend_ext::cuda::prompt_experts_cover({e.gate_up_fmt, e.down_fmt, e.n_embd, e.n_ff});
+    }
+    /// The bytes between experts of a layer in the helper's memory: whole blocks of both formats, the zeros behind an expert included.
+    uint64_t help_stride(int64_t li) const;
+    prefill::PeerShare::Layer help_layer(int64_t li) const;
     bool run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses, int& n_items);
     /// The (expert, row) pairs the card runs of a layer, in launches, and the rows' sums over them.
     struct CardItems {
@@ -434,12 +461,19 @@ private:
         int n_items = 0, n_bounds = 0, n_sums = 0;
         bool prompt = false;   // in the prompt arithmetic's products
         std::vector<int32_t> item_of;   // by slot
+        // The helper's experts: those sent ahead, of which it runs the first help_kept, then the ones named after the routing.  Its items follow the card's.
+        std::vector<int32_t> help;
+        size_t help_sent = 0, help_kept = 0;
+        int help_items = 0;
+        std::vector<uint8_t> there;   // by expert: the helper runs it
     };
     bool plan_calls(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, bool stream_misses, CardItems& c);
     void fill_items(int64_t li, int top_k, CardItems& c);
     void fill_sums(const float* weights, int rows, int top_k, CardItems& c);
     bool send_items(int rows, const CardItems& c);
     bool launch_calls(LayerRuntime& L, int rows, const CardItems& c);
+    void choose_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, CardItems& c);
+    bool launch_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, int top_k, CardItems& c);
 
     // A long chunk's experts as prompt products: each item's row, and for every call its experts' matrices and bounds.
     bool prompt_products_ = false;
@@ -550,6 +584,7 @@ private:
     bool drain();
     uint8_t* d_own_ = nullptr;
     int lent_rows_ = 0;   // rows the borrowed buffers are laid out for, 0: a chunk's own are in use
+    uint64_t chunk_bytes_ = 0;   // of the buffers in use, from d_R_ on
     float* d_R_ = nullptr;
     float* d_mixed_ = nullptr;
     float* d_block_out_ = nullptr;
@@ -830,6 +865,7 @@ private:
 };
 
 void OldGpuQwen4Runtime::cleanup() {
+    help_.reset();
     uploads_.close();
     flights_.close();
     crew_.close();
@@ -2058,6 +2094,7 @@ void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
     d_R_ = b.R, d_mixed_ = b.mixed, d_block_out_ = b.block_out, d_card_slots_ = b.card_slots;
     d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits;
     d_stream_buf_ = b.stream, stream_parts_ = b.parts;
+    chunk_bytes_ = b.bytes;
 }
 
 /// Waits for everything on its way on the card: the last chunk may have read ahead for experts no row used, or have failed.
@@ -2552,7 +2589,9 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
 bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     ahead_layer_ = -1;   // a chunk that failed may have left them
     ahead_.clear();
-    ahead_sent_ = 0;
+    wanted_.clear();
+    wanted_sent_ = 0;
+    help_ahead_.clear();
     // experts the last chunk sent ahead in vain, or left behind when it failed
     if (const cudaError_t e = flights_.settle(); e != cudaSuccess) {
         err_ = std::string("experts sent ahead: ") + cuda_text(e);
@@ -2577,10 +2616,15 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     logits_rows_ = logits_under_way_ = 0;
     pending_inject_ = nullptr;
-    for (int64_t l = lo_; l < hi_; ++l) {
+    std::string no_help;
+    helped_ = helped_ && help_->lend(helper_->d_R_, helper_->chunk_bytes_, no_help);
+    bool ok = true;
+    for (int64_t l = lo_; ok && l < hi_; ++l) {
         const int li = static_cast<int>(l);
-        if (!(few ? run_row_layer(li, rows, prompt) : run_layer(li, rows, prompt))) return false;
+        ok = few ? run_row_layer(li, rows, prompt) : run_layer(li, rows, prompt);
     }
+    if (helped_) ok = help_->settle(err_) && ok;   // after a failure too: the memory is the other card's again
+    if (!ok) return false;
     if (window_open_) std::swap(d_gdn_state_all_, d_gdn_state_before_);
     if (few && next_ != nullptr) return row_open(d_R_, nullptr, rows) && hand_on(rows, pos0, prompt, std::exchange(aside_next_, false));
     if (const cudaError_t e = cudaEventRecord(layers_done_, stream_); e != cudaSuccess) {
@@ -2682,7 +2726,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
     n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
     n.long_ = long_;
-    if (!long_) {   // the CPU experts serve one card at a time
+    if (!long_ || helped_) {   // the CPU experts serve one card at a time, and a chunk that is helped has both
         if (n.take_over(rows, pos0, prompt)) return true;
         err_ = n.err_;
         return false;
@@ -3437,7 +3481,8 @@ bool OldGpuQwen4Runtime::open_places(int64_t li) {
     layer_blob_ = h_stream_buf_ == nullptr ? expert_place(li) : stream_blob_;
     layer_parts_ = static_cast<int>(std::min<uint64_t>(kMostParts, static_cast<uint64_t>(stream_parts_) * stream_blob_ / layer_blob_));
     ahead_.clear();
-    ahead_sent_ = 0;
+    wanted_.clear();
+    wanted_sent_ = 0;
     const cudaError_t e = last_use_ < 0 ? cudaSuccess : cudaStreamWaitEvent(up_stream_, use_done_[std::exchange(last_use_, -1)], 0);
     if (e != cudaSuccess) err_ = std::string("expert places: ") + cuda_text(e);
     return e == cudaSuccess;
@@ -3448,25 +3493,40 @@ bool OldGpuQwen4Runtime::read_ahead(int64_t li, int rows) {
     ahead_layer_ = -1;
     if (h_stream_buf_ != nullptr) return true;   // the host copies would hold up the stages they are to run beside
     if (!open_places(li)) return false;
-    std::vector<int32_t> off;
     for (int32_t e = 0; e < static_cast<int32_t>(gm_.n_expert); ++e)
-        if (!on_card(li, e)) off.push_back(e);
+        if (!on_card(li, e)) wanted_.push_back(e);
     if (tier_.valid() && one_sum(rows))   // else the experts run in ascending order
-        std::stable_sort(off.begin(), off.end(), [&](int32_t a, int32_t b) { return heat_.heat(li, a) > heat_.heat(li, b); });
-    off.resize(std::min(off.size(), static_cast<size_t>(layer_parts_ * kStreamBlobs)));
-    for (size_t k = 0; k < off.size(); ++k) {
-        if (k % kStreamBlobs == 0) ahead_.emplace_back();
-        ahead_.back().push_back(off[k]);
-    }
-    if (!off.empty()) ahead_layer_ = li;
+        std::stable_sort(wanted_.begin(), wanted_.end(), [&](int32_t a, int32_t b) { return heat_.heat(li, a) > heat_.heat(li, b); });
+    const size_t room = static_cast<size_t>(layer_parts_ * kStreamBlobs) + (helps(li) ? static_cast<size_t>(help_->stage_capacity()) : 0);
+    wanted_.resize(std::min(wanted_.size(), room));
+    if (!wanted_.empty()) ahead_layer_ = li;
     return read_on();
 }
 
-/// Sends the next parts of what is read ahead, no more than the link needs to go on: the routes may name others.
+/// Sends the next parts of what is read ahead, no more than the links need to go on: the routes may name others.
 bool OldGpuQwen4Runtime::read_on() {
-    while (ahead_sent_ < ahead_.size() && (ahead_sent_ < kAheadParts || cudaEventQuery(up_done_[ahead_sent_ - kAheadParts]) == cudaSuccess)) {
-        if (!upload_part(ahead_layer_, ahead_[ahead_sent_], ahead_sent_)) return false;
-        ++ahead_sent_;
+    const auto next = [&](int most) {
+        const auto from = wanted_.begin() + static_cast<std::ptrdiff_t>(wanted_sent_);
+        std::vector<int32_t> part(from, from + std::min<std::ptrdiff_t>(most, wanted_.end() - from));
+        wanted_sent_ += part.size();
+        return part;
+    };
+    for (bool sent = true; sent && more_ahead();) {
+        sent = false;
+        if (static_cast<int>(ahead_.size()) < layer_parts_ && (ahead_.size() < kAheadParts || cudaEventQuery(up_done_[ahead_.size() - kAheadParts]) == cudaSuccess)) {
+            std::vector<int32_t> part = next(kStreamBlobs);
+            if (!upload_part(ahead_layer_, part, ahead_.size())) return false;
+            ahead_.push_back(std::move(part));
+            sent = true;
+        }
+        if (more_ahead() && helps(ahead_layer_) && static_cast<int>(help_ahead_.size()) < help_->stage_capacity() && help_->preparing() < kAheadParts) {
+            std::vector<prefill::PeerShare::Expert> group;
+            for (const int32_t e : next(kHelpPart)) {
+                group.push_back({.blob = expert_blob(ahead_layer_, e)});
+                help_ahead_.push_back(e);
+            }
+            sent = help_->prepare_group(help_layer(ahead_layer_), group) || sent;
+        }
     }
     return true;
 }
@@ -3481,15 +3541,134 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(gm_.n_expert));
     for (int32_t i = 0; i < rows * top_k; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
     CardItems c;
+    const bool help = stream_misses && helps(li);
+    if (help) choose_help(li, by_expert, c);
     if (!plan_calls(li, by_expert, rows, stream_misses, c)) return false;
-    n_items = c.n_items;
-    if (n_items == 0) return true;
+    n_items = c.n_items + c.help_items;
+    if (n_items == 0) return !help || launch_help(li, by_expert, rows, top_k, c);
     c.prompt = prompt_products_ && long_ &&
                backend_ext::cuda::prompt_experts_cover({L.cpu.gate_up_fmt, L.cpu.down_fmt, L.cpu.n_embd, L.cpu.n_ff});
     c.item_of.resize(static_cast<size_t>(rows * top_k));
     fill_items(li, top_k, c);
+    if (help && !launch_help(li, by_expert, rows, top_k, c)) return false;
     if (long_) fill_sums(weights, rows, top_k, c);
     return send_items(rows, c) && launch_calls(L, rows, c);
+}
+
+uint64_t OldGpuQwen4Runtime::help_stride(int64_t li) const {
+    const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
+    const uint64_t step = std::lcm(prefill::mmq::matrix_bytes(static_cast<int>(ex.gu_fmt), 1, 256), prefill::mmq::matrix_bytes(static_cast<int>(ex.down_fmt), 1, 256));
+    return (ex.blob_bytes + expert_tail(li) + step - 1) / step * step;
+}
+
+/// Readies the other card's help with this card's layers.  Without the page-locked memory for it the cards work in turns.
+void OldGpuQwen4Runtime::open_help(OldGpuQwen4Runtime& other) {
+    prefill::PeerShare::Dims d;
+    d.n_embd = gm_.n_embd;
+    d.n_ff = gm_.n_ff;
+    for (int64_t l = 0; l < gm_.n_layers; ++l) d.group_bytes = std::max<size_t>(d.group_bytes, kHelpPart * help_stride(l));
+    d.max_tokens = static_cast<int>(kItemsPerSum / gm_.n_expert_used);
+    d.act_bytes = prefill::mmq::q8_bytes(d.max_tokens, gm_.n_embd);
+    d.max_rows = kItemsPerSum;
+    d.n_expert = static_cast<int>(gm_.n_expert);
+    d.launch_experts = kHelpPart;
+    d.launch_rows = kHelpRows;
+    d.stage_bufs = prefill::PeerShare::kMaxStageBufs;
+    d.lent = d.inputs_by_kernel = true;
+    helper_ = &other;
+    help_ = std::make_unique<prefill::PeerShare>();
+    std::string why;
+    if (help_->open(dev_index_, other.dev_index_, d, why)) return;
+    basalt::log::warn("basalt generate", "short prompts: CUDA%d does not help CUDA%d: %s", other.dev_index_, dev_index_, why.c_str());
+    help_.reset();
+}
+
+/// A layer as the helper's share of it sees it.
+prefill::PeerShare::Layer OldGpuQwen4Runtime::help_layer(int64_t li) const {
+    const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
+    const size_t bytes = ex.blob_bytes, stride = help_stride(li);
+    prefill::PeerShare::Layer l;
+    l.gu_type = static_cast<int>(ex.gu_fmt);
+    l.d_type = static_cast<int>(ex.down_fmt);
+    l.blob_bytes = bytes;
+    l.stride = l.gu_stride = l.d_stride = stride;
+    l.down_off = ex.gu_bytes;
+    l.stage = [bytes, stride](const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* to, void* stream) {
+        const cudaStream_t s = static_cast<cudaStream_t>(stream);
+        std::vector<void*> places;
+        std::vector<const void*> from;
+        for (size_t i = 0; i < blobs.size(); ++i) places.push_back(to + i * stride), from.push_back(blobs[i].first);
+        if (!core::memcpy_batch_async(places, from, std::vector<size_t>(places.size(), bytes), s))
+            for (size_t i = 0; i < places.size(); ++i) (void) cudaMemcpyAsync(places[i], from[i], bytes, cudaMemcpyHostToDevice, s);
+        for (void* p : places) (void) cudaMemsetAsync(static_cast<uint8_t*>(p) + bytes, 0, stride - bytes, s);
+    };
+    l.act_quant = [down = l.d_type, n_ff = gm_.n_ff](const float* gu, void* hq, const prefill::PeerShare::Launch& run, void* stream) {
+        prefill::mmq::swiglu_clamped_quantize(gu, nullptr, hq, down, run.rows, n_ff, 0.0f, stream, nullptr, true);
+    };
+    return l;
+}
+
+/// Which experts the helper runs, now that the routes are known: c.help, c.there.
+void OldGpuQwen4Runtime::choose_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, CardItems& c) {
+    const auto rows_of = [&](int32_t e) { return static_cast<int>(by_expert[static_cast<size_t>(e)].size()); };
+    std::vector<uint8_t> sent(by_expert.size(), 0);
+    int under_way = 0;
+    for (size_t p = 0; p < ahead_.size(); ++p) {
+        under_way += cudaEventQuery(up_done_[p]) == cudaErrorNotReady;
+        for (const int32_t e : ahead_[p]) sent[static_cast<size_t>(e)] = 1;
+    }
+    c.help = std::exchange(help_ahead_, {});
+    c.help_sent = c.help.size();
+    std::vector<std::vector<int>> ahead((c.help.size() + kHelpPart - 1) / kHelpPart);
+    for (size_t k = 0; k < c.help.size(); ++k) {
+        sent[static_cast<size_t>(c.help[k])] = 1;
+        if (rows_of(c.help[k]) > 0) ahead[k / kHelpPart].push_back(rows_of(c.help[k]));
+    }
+    std::vector<int32_t> rest;   // the experts most rows need first: those are the ones for this card's tier
+    for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e)
+        if (rows_of(e) > 0 && !on_card(li, e) && sent[static_cast<size_t>(e)] == 0) rest.push_back(e);
+    std::stable_sort(rest.begin(), rest.end(), [&](int32_t a, int32_t b) { return rows_of(a) > rows_of(b); });
+    std::vector<int> rest_rows;
+    for (const int32_t e : rest) rest_rows.push_back(rows_of(e));
+    const int on_way = help_->preparing();
+    const double bytes = static_cast<double>(expert_layers_[static_cast<size_t>(li)].blob_bytes), row = static_cast<double>(gm_.n_embd) * sizeof(float);
+    const HelpLink here{under_way * kStreamBlobs * bytes / link_rate_, bytes / link_rate_};
+    const HelpLink there{on_way * kHelpPart * bytes / helper_->link_rate_, bytes / helper_->link_rate_};
+    const Help h = share_experts(here, there, ahead, on_way, kHelpPart, rest_rows, row / link_rate_ + row / helper_->link_rate_, kHelpFixedUs, kHelpGainUs);
+    c.help_kept = std::min(c.help.size(), static_cast<size_t>(h.parts) * kHelpPart);
+    c.there.assign(by_expert.size(), 0);
+    for (size_t k = 0; k < c.help_kept; ++k) c.there[static_cast<size_t>(c.help[k])] = 1;
+    c.help.insert(c.help.end(), rest.begin() + static_cast<std::ptrdiff_t>(h.from), rest.end());
+    for (size_t k = h.from; k < rest.size(); ++k) c.there[static_cast<size_t>(rest[k])] = 1;
+    for (size_t e = 0; e < by_expert.size(); ++e)
+        if (c.there[e] != 0) c.help_items += static_cast<int>(by_expert[e].size());
+}
+
+/// Starts the helper on its experts; its items take the places behind the card's own and join its one sum.
+bool OldGpuQwen4Runtime::launch_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, int top_k, CardItems& c) {
+    if (c.help.empty()) return true;
+    std::vector<int32_t> tokens;
+    tokens.reserve(static_cast<size_t>(c.help_items));
+    std::vector<prefill::PeerShare::Expert> experts;
+    if (c.help_items > 0 && c.sums.empty()) c.sums.emplace_back();
+    int item = c.n_items;
+    for (size_t k = 0; k < c.help.size(); ++k) {
+        const int32_t e = c.help[k];
+        const std::vector<int32_t>& at = by_expert[static_cast<size_t>(e)];
+        const bool runs = c.there[static_cast<size_t>(e)] != 0 && !at.empty();
+        prefill::PeerShare::Expert x{.blob = expert_blob(li, e), .tok = tokens.data() + tokens.size(), .n = runs ? static_cast<int>(at.size()) : 0};
+        x.group = (k < c.help_sent ? k : k - c.help_sent) % kHelpPart == 0;
+        experts.push_back(x);
+        if (!runs) continue;
+        for (const int32_t slot : at) {
+            tokens.push_back(slot / top_k);
+            c.item_of[static_cast<size_t>(slot)] = item++;
+        }
+        c.spans.push_back({e, nullptr, at.data(), static_cast<int>(at.size())});
+        c.sums.back().count += static_cast<int>(at.size());
+        ++c.sums.back().n_spans;
+    }
+    return help_->run(help_layer(li), d_mixed_, rows, experts, d_card_slots_ + static_cast<int64_t>(c.n_items) * gm_.n_embd, stream_, err_, nullptr, routed_at_);
 }
 
 /// The card's experts in the order they run, cut into uploads, launches and sums.
@@ -3497,7 +3676,7 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
     const bool ahead = std::exchange(ahead_layer_, -1) == li && stream_misses;
     if (stream_misses && !ahead && !open_places(li)) return false;
     const size_t parts = static_cast<size_t>(layer_parts_);
-    c.first_upload = 1 + (ahead ? ahead_sent_ : 0);
+    c.first_upload = 1 + (ahead ? ahead_.size() : 0);
     c.uploads.resize(c.first_upload);
     std::vector<int32_t> sent(ahead ? by_expert.size() : 0, -1);
     for (size_t p = 0; p + 1 < c.first_upload; ++p)
@@ -3506,7 +3685,7 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
     size_t batch = 0;
     std::vector<int32_t> order;
     for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e)
-        if (!by_expert[static_cast<size_t>(e)].empty()) order.push_back(e);
+        if (!by_expert[static_cast<size_t>(e)].empty() && (c.there.empty() || c.there[static_cast<size_t>(e)] == 0)) order.push_back(e);
     if (one_sum(rows)) {
         const auto turn = [&](int32_t e) {
             if (on_card(li, e)) return -1;
@@ -3635,14 +3814,14 @@ bool OldGpuQwen4Runtime::send_items(int rows, const CardItems& c) {
     if (!long_) {
         for (const CardItems::Span& s : c.spans)
             for (int i = 0; i < s.count; ++i) h_route_src_[s.slots[i]] = c.item_of[static_cast<size_t>(s.slots[i])];
-    } else if (!send_table(d_route_src_, h_route_src_, static_cast<size_t>(c.n_items) * sizeof(int32_t), rows, "expert outputs by row") ||
-               !send_table(d_route_w_, h_route_w_, static_cast<size_t>(c.n_items) * sizeof(float), rows, "routing weights by row") ||
+    } else if (!send_table(d_route_src_, h_route_src_, static_cast<size_t>(c.n_items + c.help_items) * sizeof(int32_t), rows, "expert outputs by row") ||
+               !send_table(d_route_w_, h_route_w_, static_cast<size_t>(c.n_items + c.help_items) * sizeof(float), rows, "routing weights by row") ||
                !send_table(d_sum_rows_, h_sum_rows_, static_cast<size_t>(c.n_sums) * sizeof(int32_t), rows, "rows with expert outputs") ||
                !send_table(d_sum_bounds_, h_sum_bounds_, (static_cast<size_t>(c.n_sums) + c.sums.size()) * sizeof(int32_t), rows, "outputs of each row")) {
         return false;
     }
-    if (c.prompt) {
-        const size_t bytes = c.spans.size() * sizeof(void*);
+    if (c.prompt && c.n_items > 0) {
+        const size_t bytes = static_cast<size_t>(c.calls.back().span + c.calls.back().n_spans) * sizeof(void*);
         if (!send_table(d_item_rows_, h_item_rows_, static_cast<size_t>(c.n_items) * sizeof(int32_t), rows, "expert item rows") ||
             !send_table(d_bounds_, h_bounds_, static_cast<size_t>(c.n_bounds) * sizeof(int32_t), rows, "expert bounds") ||
             !send_table(d_matrices_, h_matrices_, bytes, rows, "expert gate/up") ||
@@ -3670,6 +3849,21 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     size_t sum = 0;
+    const auto add_up = [&] {
+        if (c.help_items > 0 && !help_->join(stream_, err_)) return false;
+        backend_ext::RoutedAddArgs aa;
+        aa.v = d_card_slots_;
+        aa.rows = d_sum_rows_ + c.sums[sum].rows;
+        aa.bounds = d_sum_bounds_ + c.sums[sum].rows + static_cast<int64_t>(sum);
+        aa.items = d_route_src_;
+        aa.weights = d_route_w_;
+        aa.acc = d_block_out_;
+        aa.n_rows = c.sums[sum].n_rows;
+        aa.n_embd = static_cast<int>(gm_.n_embd);
+        aa.stream = stream;
+        ++sum;
+        return check_result(ext_.routed_add(device_, aa), "routed_add");
+    };
     for (size_t ci = 0; ci < c.calls.size(); ++ci) {
         const CardItems::Call& call = c.calls[ci];
         const CardItems::Upload& t = c.uploads[call.batch];
@@ -3698,20 +3892,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
                                              d_mixed_, reinterpret_cast<float*>(d_scratch_), out, err_))
                 return false;
         }
-        if (add && ci == c.sums[sum].last_call) {
-            backend_ext::RoutedAddArgs aa;
-            aa.v = d_card_slots_;
-            aa.rows = d_sum_rows_ + c.sums[sum].rows;
-            aa.bounds = d_sum_bounds_ + c.sums[sum].rows + static_cast<int64_t>(sum);
-            aa.items = d_route_src_;
-            aa.weights = d_route_w_;
-            aa.acc = d_block_out_;
-            aa.n_rows = c.sums[sum].n_rows;
-            aa.n_embd = static_cast<int>(gm_.n_embd);
-            aa.stream = stream;
-            if (!check_result(ext_.routed_add(device_, aa), "routed_add")) return false;
-            ++sum;
-        }
+        if (add && ci == c.sums[sum].last_call && !add_up()) return false;
         if (call.batch == 0 || (ci + 1 < c.calls.size() && c.calls[ci + 1].batch == call.batch)) continue;
         // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
@@ -3724,7 +3905,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
         if (!queued(cudaEventRecord(use_done_[part], stream_), "expert use event")) return false;
         last_use_ = static_cast<int>(part);
     }
-    return true;
+    return !add || sum == c.sums.size() || add_up();   // every expert of the layer may have been the helper's
 }
 
 bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
@@ -3764,7 +3945,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         if (!check_result(ext_.shared_expert_gated(device_, L.shared, sa), "shared_expert_gated")) return false;
     }
     if (!mark(kStageShared)) return false;
-    while (e == cudaSuccess && ahead_sent_ < ahead_.size() && cudaEventQuery(routed_at_) == cudaErrorNotReady) {
+    while (e == cudaSuccess && more_ahead() && cudaEventQuery(routed_at_) == cudaErrorNotReady) {
         if (!read_on()) return false;
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -4041,7 +4222,7 @@ double OldGpuQwen4Runtime::link_speed() {
         }
     if (d != nullptr) (void) cudaFree(d);
     if (h != nullptr) (void) cudaFreeHost(h);
-    return best;
+    return link_rate_ = best;
 }
 
 /// Layers this card computes for a prompt's rows in a microsecond, at the speeds of its products and of its memory, which
@@ -4608,7 +4789,17 @@ int OldGpuQwen4Runtime::next_rows(int64_t left) const {
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
     long_ = prompt && std::max<int64_t>(n, reading_) > kCpuRows;
-    if (!long_ && !settle()) return false;
+    helped_ = help_ != nullptr && next_ != nullptr && next_->help_ != nullptr && long_ && std::max<int64_t>(n, reading_) == n && n >= kReadAheadRows && one_sum(n) && prompt_products_ &&
+              helper_->prompt_products_ && experts_ram_.data() != nullptr && helper_->experts_ram_.data() != nullptr;
+    if ((!long_ || helped_) && !settle()) return false;
+    if (next_ != nullptr && !next_->behind_.joinable()) next_->helped_ = helped_;
+    if (helped_) {   // both cards' buffers at once: each lends its own while the other's layers run
+        const core::OnDevice there(helper_->dev_index_);
+        if (!helper_->ready_buffers(n)) {
+            err_ = helper_->err_;
+            return false;
+        }
+    }
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
         return false;
@@ -4752,6 +4943,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next) {
                           1.0 / first.speed, 1.0 / second.speed, 1e-3 * first.link, 1e-3 * second.link);
         if (head_rows > 0) basalt::log::info("basalt generate", "output head: tokens below %lld on CUDA%d, the others on CUDA%d", static_cast<long long>(head_rows), dev_index_, next->dev_index_);
         if (!place_history(next.get())) return fail(2, err_);
+        if (gm_.n_expert >= kHelpedExperts && cores(*this) && cores(*next)) open_help(*next), next->open_help(*this);
         if (!next->load_plans()) return fail(1, next->err_);
     } else if (!place_history(nullptr)) {
         return fail(2, err_);
