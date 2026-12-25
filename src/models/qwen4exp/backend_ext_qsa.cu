@@ -233,140 +233,165 @@ struct QsaSelectKernelArgs {
     int64_t cap;
 };
 
-constexpr int64_t kScoreTile = 32;   ///< pooled keys one block scores
+constexpr int kIndexKeys = 4, kIndexHeads = 4, kIndexSteps = 4;   ///< keys of a warp, heads and elements of a lane read at once
+constexpr int64_t kScoreTile = 8 * kIndexKeys;                    ///< pooled keys one block scores
 
+/// The score of a pooled key: the sum over the heads of its positive products.  A warp has every eighth key of the tile.
 __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
     const int64_t row = blockIdx.y;
     const int32_t* st = a.steps + row * kQsaStepCount;
     const int64_t n_kv = st[kQsaStepNKv];
     const int64_t n_bid = st[kQsaStepNBid];
     if (n_bid < 0 || n_kv <= 0) return;
-    const int64_t bmax = n_bid < a.max_blocks ? n_bid : a.max_blocks - 1;
-    if (bmax < 0) return;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int nwarps = blockDim.x >> 5;
-    const int64_t first = blockIdx.x * kScoreTile, last = min(first + kScoreTile - 1, bmax);
-    for (int64_t b = first + warp; b <= last; b += nwarps) {
-        const float* key = (b == n_bid) ? a.dead : a.pooled + b * a.pooled_stride;
-        float score = 0.0f;
-        for (int64_t h = 0; h < a.idx_heads; ++h) {
-            const float* q = a.q_idx + (row * a.idx_heads + h) * a.idx_dim;
-            float acc = 0.0f;
-            for (int64_t d = lane; d < a.idx_dim; d += 32) acc = fmaf(key[d], q[d], acc);
-            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
-            if (acc > 0.0f) score += acc;
+    const int64_t bmax = n_bid < a.max_blocks ? n_bid : a.max_blocks - 1, first = blockIdx.x * kScoreTile + (threadIdx.x >> 5);
+    if (first > bmax) return;
+    const int lane = threadIdx.x & 31, D = static_cast<int>(a.idx_dim), H = static_cast<int>(a.idx_heads);
+    float score[kIndexKeys];
+#pragma unroll
+    for (int k = 0; k < kIndexKeys; ++k) score[k] = 0.0f;
+    float key[kIndexKeys][kIndexSteps], q[kIndexHeads][kIndexSteps];
+#pragma unroll
+    for (int k = 0; k < kIndexKeys; ++k) {
+        const int64_t b = min(first + 8 * k, bmax);
+        const float* from = b == n_bid ? a.dead : a.pooled + b * a.pooled_stride;
+#pragma unroll
+        for (int u = 0; u < kIndexSteps; ++u) key[k][u] = from[min(lane + 32 * u, D - 1)];
+    }
+    for (int h0 = 0; h0 < H; h0 += kIndexHeads) {
+#pragma unroll
+        for (int h = 0; h < kIndexHeads; ++h) {
+            const float* from = a.q_idx + (row * H + min(h0 + h, H - 1)) * D;
+#pragma unroll
+            for (int u = 0; u < kIndexSteps; ++u) q[h][u] = from[min(lane + 32 * u, D - 1)];
         }
-        if (lane == 0) {
-            if (b == n_bid && (n_kv % a.idx_block) != 0) score += 1e9f;
-            scores[row * a.max_blocks + b] = score;
-        }
+#pragma unroll
+        for (int h = 0; h < kIndexHeads; ++h)
+#pragma unroll
+            for (int k = 0; k < kIndexKeys; ++k) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int u = 0; u < kIndexSteps; ++u) dot = lane + 32 * u < D ? fmaf(key[k][u], q[h][u], dot) : dot;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                if (h0 + h < H && dot > 0.0f) score[k] += dot;
+            }
+    }
+    if (lane != 0) return;
+#pragma unroll
+    for (int k = 0; k < kIndexKeys; ++k) {
+        const int64_t b = first + 8 * k;
+        if (b <= bmax) scores[row * a.max_blocks + b] = b == n_bid && n_kv % a.idx_block != 0 ? score[k] + 1e9f : score[k];
     }
 }
 
 constexpr int kTopkThreads = 256;
 
-/// Adds the lanes' weights (0: none) into their bins, equal ones once for the warp: most scores share their high bits, and
-/// atomics that several lanes aim at one bin take turns.  Every lane calls it.
-__device__ __forceinline__ void add_to_bins(uint32_t* hist, uint32_t bin, uint32_t w) {
-#if __CUDA_ARCH__ >= 700
-    const uint32_t same = __match_any_sync(0xFFFFFFFFu, (static_cast<unsigned long long>(w) << 32) | bin);
-    if (__ffs(same) - 1 != static_cast<int>(threadIdx.x & 31)) return;
-    w *= __popc(same);
-#endif
-    if (w != 0u) atomicAdd(&hist[bin], w);
-}
-
 /// The sum of v over the threads before this one; every thread of the block calls it. `warps`: shared, one a warp.
-template <typename T>
-__device__ __forceinline__ T sum_before(T v, T* warps) {
+__device__ __forceinline__ uint32_t sum_before(uint32_t v, uint32_t* warps) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    T sum = v;
+    uint32_t sum = v;
+#pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-        const T below = __shfl_up_sync(0xFFFFFFFFu, sum, off);
+        const uint32_t below = __shfl_up_sync(0xFFFFFFFFu, sum, off);
         if (lane >= off) sum += below;
     }
     if (lane == 31) warps[warp] = sum;
     __syncthreads();
     sum -= v;
-    for (int w = 0; w < warp; ++w) sum += warps[w];
+#pragma unroll
+    for (int w = 0; w < kTopkThreads / 32; ++w) sum += w < warp ? warps[w] : 0u;
     __syncthreads();
     return sum;
 }
 
+/// The width best blocks' cells of a row, in block order.
 __global__ void qsa_select_topk_kernel(QsaSelectKernelArgs a, const float* scores) {
-    __shared__ uint32_t hist[256];
-    __shared__ unsigned long long warps[kTopkThreads / 32];
-    __shared__ uint32_t s_prefix, s_above;
+    __shared__ uint32_t hist[kTopkThreads];
+    __shared__ uint32_t warps[2][kTopkThreads / 32], s_low, s_span, s_above;
     const int64_t row = blockIdx.x;
     if (row >= a.rows) return;
     const int tid = threadIdx.x;
     const int32_t* st = a.steps + row * kQsaStepCount;
-    const int64_t n_kv = st[kQsaStepNKv];
-    const int64_t n_bid = st[kQsaStepNBid];
-    const int64_t width = st[kQsaStepWidth];
+    const int n_kv = st[kQsaStepNKv], n_bid = st[kQsaStepNBid], width = st[kQsaStepWidth];
     if (n_bid < 0 || n_kv <= 0 || width <= 0 || width > a.cap) return;
     int32_t* out = a.ids + row * a.cap;
     if (n_kv <= width) {
-        for (int64_t j = tid; j < n_kv; j += blockDim.x) out[j] = static_cast<int32_t>(j);
+        for (int j = tid; j < n_kv; j += kTopkThreads) out[j] = j;
         return;
     }
     const float* sc = scores + row * a.max_blocks;
-    const int64_t nb_total = n_bid + 1;
-    const int64_t nb_eff = nb_total < a.max_blocks ? nb_total : a.max_blocks;
-    const auto cells = [&](int64_t b) {
-        return static_cast<uint32_t>(b < n_bid ? a.idx_block : n_kv - n_bid * a.idx_block);
-    };
-    if (tid == 0) s_prefix = s_above = 0u;
+    const int size = static_cast<int>(a.idx_block), blocks = min(n_bid + 1, static_cast<int>(min(a.max_blocks, static_cast<int64_t>(INT32_MAX))));
+    const auto cells = [&](int b) { return static_cast<uint32_t>(b < n_bid ? size : n_kv - n_bid * size); };
+    // The keys' range: bins over it spread the keys, where the digits of a float would send most of them to one bin.
+    uint32_t low = UINT32_MAX, high = 0u;
+    for (int b = tid; b < blocks; b += kTopkThreads) {
+        const uint32_t key = order_key(sc[b]);
+        low = min(low, key), high = max(high, key);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        low = min(low, __shfl_xor_sync(0xFFFFFFFFu, low, off));
+        high = max(high, __shfl_xor_sync(0xFFFFFFFFu, high, off));
+    }
+    if (tid == 0) s_low = UINT32_MAX, s_span = 0u, s_above = 0u;
+    __syncthreads();
+    if ((tid & 31) == 0) atomicMin(&s_low, low), atomicMax(&s_span, high);
+    __syncthreads();
+    if (tid == 0) s_span -= s_low;
 
-    // The width-th largest key, a digit at a time from the top: a histogram of the keys that match the digits so far.
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    // The width-th largest key lies in [s_low, s_low + s_span], below s_above cells: each pass keeps one bin of the range.
+    int shift;
+    do {
         hist[tid] = 0u;
         __syncthreads();
-        const uint32_t prefix = s_prefix, before = s_above;
-        for (int64_t at = 0; at < nb_eff; at += kTopkThreads) {
-            const int64_t b = at + tid;
-            const uint32_t key = b < nb_eff ? order_key(sc[b]) : 0u;
-            const bool live = b < nb_eff && (shift == 24 || (key >> (shift + 8)) == (prefix >> (shift + 8)));
-            add_to_bins(hist, live ? (key >> shift) & 0xFFu : 0u, live ? cells(b) : 0u);
+        const uint32_t from = s_low, span = s_span, before = s_above;
+        shift = max(24 - __clz(span), 0);
+        for (int b = tid; b < blocks; b += kTopkThreads) {
+            const uint32_t at = order_key(sc[b]) - from;
+            if (at <= span) atomicAdd(&hist[at >> shift], cells(b));
         }
         __syncthreads();
-        const int digit = 255 - tid;   // the larger digits belong to the threads before
-        const uint32_t n = hist[digit];
-        const uint32_t above = before + sum_before(n, reinterpret_cast<uint32_t*>(warps));
-        const uint32_t want = static_cast<uint32_t>(width);
+        const int bin = kTopkThreads - 1 - tid;   // the larger keys belong to the threads before
+        const uint32_t n = hist[bin], want = static_cast<uint32_t>(width);
+        const uint32_t above = before + sum_before(n, warps[0]);
         if (above < want && above + n >= want) {
-            s_prefix = prefix | (static_cast<uint32_t>(digit) << shift);
+            const uint32_t begin = static_cast<uint32_t>(bin) << shift;
+            s_low = from + begin;
+            s_span = min(span - begin, (1u << shift) - 1u);
             s_above = above;
         }
+        if (bin == 0 && above + n < want) s_low = s_span = s_above = 0u;   // fewer cells than the width: every one
         __syncthreads();
-    }
+    } while (shift > 0);
 
-    // Emit in block order: a thread owns a run of blocks and starts where the runs before it end.  Every cell above the
-    // threshold is taken, and the first ones at it until the width is full.
-    const uint32_t thr = s_prefix;
-    const uint32_t eq_quota = static_cast<uint32_t>(width) - s_above;
-    const int64_t run = (nb_eff + blockDim.x - 1) / blockDim.x;
-    const int64_t b0 = min(static_cast<int64_t>(tid) * run, nb_eff), b1 = min(b0 + run, nb_eff);
-    uint32_t above = 0, equal = 0;
-    for (int64_t b = b0; b < b1; ++b) {
-        const uint32_t key = order_key(sc[b]);
-        if (key > thr) above += cells(b);
-        if (key == thr) equal += cells(b);
-    }
-    const unsigned long long first = sum_before((static_cast<unsigned long long>(above) << 32) | equal, warps);
-    uint32_t n_above = static_cast<uint32_t>(first >> 32), n_equal = static_cast<uint32_t>(first);
-    for (int64_t b = b0; b < b1; ++b) {
-        const uint32_t key = order_key(sc[b]);
-        if (key < thr) continue;
-        const uint32_t w = cells(b);
-        for (uint32_t c = 0; c < w; ++c) {
-            if (key == thr && n_equal >= eq_quota) break;
-            out[n_above + min(n_equal, eq_quota)] = static_cast<int32_t>(b * a.idx_block + c);
-            if (key > thr) ++n_above;
-            else ++n_equal;
+    // Every cell above the threshold is taken, and the first ones at it until the width is full, in block order: a warp owns a
+    // run of blocks.  Only the last block may have fewer cells than the others, and none comes after it.
+    const uint32_t threshold = s_low, quota = static_cast<uint32_t>(width) - s_above, lower = (1u << (tid & 31)) - 1u;
+    const int warp = tid >> 5, steps = (blocks + kTopkThreads - 1) / kTopkThreads, first = warp * 32 * steps + (tid & 31);
+    uint32_t above = 0, equal = 0;   // cells before the warp's step
+    const auto walk = [&](bool emit) {
+        for (int i = 0; i < steps; ++i) {
+            const int b = first + 32 * i;
+            const uint32_t key = b < blocks ? order_key(sc[b]) : 0u;
+            const uint32_t over = __ballot_sync(0xFFFFFFFFu, b < blocks && key > threshold), at = __ballot_sync(0xFFFFFFFFu, b < blocks && key == threshold);
+            if (emit && b < blocks && key >= threshold) {
+                const uint32_t o = above + __popc(over & lower) * size, e = equal + __popc(at & lower) * size;
+                for (uint32_t c = 0; c < cells(b); ++c) {
+                    if (key > threshold) out[o + c + min(e, quota)] = b * size + static_cast<int>(c);
+                    else if (e + c < quota) out[o + e + c] = b * size + static_cast<int>(c);
+                }
+            }
+            above += __popc(over) * size, equal += __popc(at) * size;
         }
-    }
+    };
+    walk(false);
+    if ((tid & 31) == 0) warps[0][warp] = above, warps[1][warp] = equal;
+    __syncthreads();
+    above = equal = 0;
+#pragma unroll
+    for (int w = 0; w < kTopkThreads / 32; ++w)
+        if (w < warp) above += warps[0][w], equal += warps[1][w];
+    walk(true);
 }
 
 // ---- KV append helpers -----------------------------------------------------------------------------------------
@@ -807,7 +832,7 @@ bool shape_index_ok(const QsaShape& s, std::string& why) {
 }
 
 bool shape_select_ok(const QsaShape& s, std::string& why) {
-    if (s.idx_dim <= 0) { why = "idx_dim must be positive"; return false; }
+    if (s.idx_dim <= 0 || s.idx_dim > 32 * kIndexSteps) { why = "idx_dim must be 1 to 128"; return false; }
     if (s.idx_n_head <= 0) { why = "idx_n_head must be positive"; return false; }
     if (s.idx_block < 2) { why = "idx_block must be >= 2"; return false; }
     if (s.idx_top_k <= 0) { why = "idx_top_k must be positive"; return false; }
