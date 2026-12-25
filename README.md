@@ -40,7 +40,7 @@ You need:
 | Card | CUDA toolkit | Compiler |
 |---|---|---|
 | RTX 20, RTX 30 | 13.0 or newer | GCC 13 or newer |
-| GTX 10 | 12.9 (CUDA 13 cannot compile for it) | GCC 13 or 14 |
+| GTX 10, Tesla P100 | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
 
 With glibc 2.41 or newer (Ubuntu 25.04 on), a header of CUDA 12.9 and 13.0 needs a small
 [patch](docs/oldgpu/TOOLCHAIN.md#2-cuda-129--130-in-the-container-bind-mounts--clean-header-overlays). Ubuntu 24.04 does not.
@@ -61,8 +61,8 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
     -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=61-real
 ```
 
-`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for
-RTX 30.
+`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
+30. A Tesla P100 takes `60-real` in place of `61-real`.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
