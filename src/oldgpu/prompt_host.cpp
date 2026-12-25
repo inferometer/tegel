@@ -96,12 +96,13 @@ bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t 
               float* const* out) {
     if (!covers(f)) return false;
     if (f == backend::QuantFormat::IQ4_XS) products_iq4_xs(w, w_rows, cols, rows, stride, n, out);
-    else products_q4_k(w, w_rows, cols, rows, stride, n, out);
+    else if (f == backend::QuantFormat::Q4_K) products_q4_k(w, w_rows, cols, rows, stride, n, out);
+    else products_scaled_avx2(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     return true;
 }
 
 bool covers(backend::QuantFormat f) {
-    return kernels::cpu::cpu_avx2_ok() && (f == backend::QuantFormat::IQ4_XS || f == backend::QuantFormat::Q4_K);
+    return kernels::cpu::cpu_avx2_ok() && (f == backend::QuantFormat::IQ4_XS || f == backend::QuantFormat::Q4_K || scaled_form(f) != nullptr);
 }
 
 }  // namespace basalt::oldgpu::prompt_host

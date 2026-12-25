@@ -90,6 +90,8 @@ void compare(mmq::Context& context, QuantFormat f, int w_rows, int cols, const s
             }
             if (f == QuantFormat::IQ4_XS)
                 host::product_iq4_xs(we, w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), mine.data());
+            else if (host::product_scaled(f, we, w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), mine.data()))
+                ;
             else
                 host::product_q4_k(we, w_rows, cols, codes.data(), reinterpret_cast<const uint16_t*>(scales.data()), mine.data());
             const float* theirs = card.data() + static_cast<size_t>(r) * static_cast<size_t>(w_rows);
@@ -129,6 +131,15 @@ int main() {
         const int tile = g < 11 ? groups[g][0] - 1 : 0;
         compare(context, QuantFormat::IQ4_XS, 1024, 2048, groups[g], tile, seed += 3);
         compare(context, QuantFormat::Q4_K, 2048, 512, groups[g], tile, seed += 3);
+    }
+    // the types with one scale for 32 values, in the shapes of Nemotron's (Q4_0), Inkling's (IQ4_NL) and NemoChonk's (MXFP4) experts
+    for (const QuantFormat f : {QuantFormat::Q4_0, QuantFormat::IQ4_NL, QuantFormat::MXFP4}) {
+        if (!mmq::fits(static_cast<int>(f), 928) || !mmq::fits(static_cast<int>(f), 2304)) {
+            std::printf("  no prompt tiles for %s on this card\n", quant_format_name(f));
+            continue;
+        }
+        for (const int rows : {1, 3, 17, 70, 129, 600}) compare(context, f, 928, 2688, {rows}, 0, seed += 3), compare(context, f, 2304, 1152, {rows}, 0, seed += 3);
+        for (size_t g = 0; g < groups.size(); g += 3) compare(context, f, 2304, 1152, groups[g], g < 11 ? groups[g][0] - 1 : 0, seed += 3);
     }
     std::printf("%zu products compared\n", compared);
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
