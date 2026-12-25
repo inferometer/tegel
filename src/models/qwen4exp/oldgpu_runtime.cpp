@@ -259,6 +259,7 @@ public:
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
+    double off_card_expert_share() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
@@ -4395,6 +4396,15 @@ std::vector<model::ModelSession::CardExperts> OldGpuQwen4Runtime::card_experts()
     }
     if (next_ != nullptr) all.push_back(next_->card_experts().front());
     return all;
+}
+
+double OldGpuQwen4Runtime::off_card_expert_share() const {
+    int64_t all = 0, placed = 0;
+    for (const OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        all += (r->hi_ - r->lo_) * r->gm_.n_expert;
+        placed += r->tier_.slots();
+    }
+    return all > 0 ? std::clamp(static_cast<double>(all - placed) / static_cast<double>(all), 0.0, 1.0) : 0.0;
 }
 
 std::vector<model::ModelSession::CardKv> OldGpuQwen4Runtime::card_kv() const {

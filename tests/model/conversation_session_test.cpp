@@ -62,6 +62,7 @@ public:
         return true;
     }
     bool drafter = true;
+    double off_card_expert_share() const override { return 0.75; }
     bool drafts() const override { return drafter; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override {
         for (made = 0; made < n && (made == 0 || need(made, n)); ++made) {
@@ -117,6 +118,7 @@ static void windows() {
     d.pos = 2;
     d.n_tokens = 4;
     check(s->copy_drafts() && s->decode_window(d).ok() && c.position() == 6, "a window of the engine's drafts decodes");
+    check(s->off_card_expert_share() == 0.75, "the draft policy's first guess of a row's cost sees the experts in RAM");
     check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
           "no drafter: the window's rows stay until the engine says which it keeps");
     check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");

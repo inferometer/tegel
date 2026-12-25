@@ -248,6 +248,7 @@ public:
 
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
     std::vector<CardExperts> experts_by_card() const override { return c_.card_experts(); }
+    double off_card_expert_share() const override { return c_.off_card_expert_share(); }
     std::vector<CardKv> kv_by_card() const override { return c_.card_kv(); }
     std::string info_words() const override {
         const WeightPlaces w = c_.weight_places();
