@@ -3657,7 +3657,8 @@ bool OldGpuQwen4Runtime::note_tokens(const int32_t* tokens, int n) {
 }
 
 /// The draft layer's `n` cells from `cell` on: R holds the stack each starts from, `next` the token each pairs it with. With
-/// `id`, also the last one's draft and its chance; its stack is then the last row of d_R.
+/// `id`, also the last one's draft and its chance; its stack is then the last row of d_R.  Drafts never change the output, so
+/// a cell's arithmetic may go by the rows computed with it.
 bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t cell, int n, int32_t* id, float* chance) {
     Mtp& m = *mtp_;
     LayerRuntime& L = layers_.back();
