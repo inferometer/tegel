@@ -19,7 +19,7 @@ qwen35 engine refuses instead of decoding (`linear_type_error`). This converter 
   - norms and the small GDN tensors stay F32 (F16/BF16 widen exactly; a quantized norm needs `--compat-bf16`).
 
 `--preserve-dense-quants` keeps every dense projection whose source type is one the old-GPU dense backend decodes on
-the fly (K-quants Q2_K..Q6_K, IQ4_XS/IQ4_NL, IQ2/IQ2/IQ3 families, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0, Q8_0) in its original
+the fly (K-quants Q2_K..Q6_K, the IQ1 to IQ4 families, Q4_0/Q4_1/Q5_0/Q5_1/Q2_0, Q8_0) in its original
 GGUF type and bytes (a copy) instead of expanding it to Q8_0; other projections still follow the Q8_0 rules above.
 The old-GPU library refuses the non-Q8_0 types on an upstream Blackwell build; the conversion is recorded in
 `meta.conversions.preserve_dense_quants` and `--verify` repeats it.
@@ -57,8 +57,8 @@ QWEN35_27B_WIDTH = 5120
 P = "qwen35."
 FINAL_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8,
             "Q2_K": 10, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14,
-            "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ4_NL": 20, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23,
-            "BF16": 30, "Q2_0": 42}
+            "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23,
+            "IQ1_M": 29, "BF16": 30, "Q2_0": 42}
 # source types whose values can be decoded with tools/ggufq.py (or read directly)
 PLAIN_TYPES = {"F32", "F16", "BF16"}
 QUANT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
@@ -73,9 +73,9 @@ BLOCK = {  # values per block, bytes per block (gguf_reader.BLOCK_GEOMETRY's num
     "Q2_0": (64, 18),
 }
 # Quantized row-block types the old-GPU dense backend decodes on the fly (`--preserve-dense-quants` keeps their GGUF
-# bytes and types instead of expanding them to Q8_0). IQ1 stays out (load-time Repack only).
+# bytes and types instead of expanding them to Q8_0).
 PRESERVE_DENSE_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
-                        "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "Q2_0"}
+                        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "Q2_0"}
 
 GDN_LINEARS = ("attn_qkv.weight", "attn_gate.weight", "ssm_out.weight")
 ATTN_LINEARS = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight")

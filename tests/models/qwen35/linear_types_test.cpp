@@ -31,6 +31,8 @@ int main() {
     check(linear_type_error(w, kTypeIQ4_XS, 17408, 5120).empty(), "old-GPU build accepts IQ4_XS dense");
     check(linear_type_error(w, kTypeIQ2_S, 17408, 5120).empty(), "old-GPU build accepts IQ2_S dense");
     check(linear_type_error(w, kTypeIQ3_S, 17408, 5120).empty(), "old-GPU build accepts IQ3_S dense");
+    check(linear_type_error(w, kTypeIQ1_S, 17408, 5120).empty(), "old-GPU build accepts IQ1_S dense");
+    check(linear_type_error(w, kTypeIQ1_M, 17408, 5120).empty(), "old-GPU build accepts IQ1_M dense");
     check(has(linear_type_error(w, kTypeQ4_K, 17408, 1000), "whole 256-value blocks"),
           "old-GPU build refuses unaligned K-quant rows");
     check(linear_type_error(w, kTypeQ4_0, 17408, 5120).empty(), "old-GPU build accepts Q4_0 dense");
