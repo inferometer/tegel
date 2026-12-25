@@ -1,9 +1,10 @@
 // src/oldgpu/dense.cpp - see dense.hpp.
 #include "oldgpu/dense.hpp"
 
+#include "backend/common/lowbit_geometry.hpp"
 #include "backend/common/mx_gemm.hpp"
 #include "backend/common/weight_memory.hpp"
-#include "oldgpu/dense_rows.hpp"
+#include "oldgpu/row_product.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -36,7 +37,11 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in) {
         case kQ8: return static_cast<uint64_t>(n_out * mx::q8_row_bytes(n_in));
         case kBf16: return static_cast<uint64_t>(n_out * n_in) * 2;
         case kMxfp8: return static_cast<uint64_t>(n_out * mx::mxfp8_row_bytes(n_in));
-        default: return static_cast<uint64_t>(n_out) * rows_bytes(type, n_in);
+        default: {
+            const auto f = static_cast<backend::QuantFormat>(type);
+            if (n_in % 256 != 0 || !row_product_takes(f, n_in)) return 0;
+            return static_cast<uint64_t>(n_out * (n_in / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f));
+        }
     }
 }
 
@@ -110,7 +115,7 @@ bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int
         return err = "rows of out apart: not for the products of type " + std::to_string(m.type), false;
     if (!on_half(m.type) && !(cores && m.int8)) {
         if (m.type == kQ8) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err);
-        return rows_run(s, m, x, out, ld_out, rows, err);
+        return row_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, x, out, ld_out, rows, err);
     }
     if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);

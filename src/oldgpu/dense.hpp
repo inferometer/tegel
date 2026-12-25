@@ -1,7 +1,7 @@
 // src/oldgpu/dense.hpp - the dense matrices of a pack, each in the type the pack stores it in, and their products.
 //
 // Two arithmetics. `cores` false: FP32 on every card, for a decoded window or a short chunk; a row's bits are its own, in any
-// call (dense_rows.hpp has the kernels per type). `cores` true: a long prompt chunk on the card's tensor cores or byte dot
+// call (row_product.hpp). `cores` true: a long prompt chunk on the card's tensor cores or byte dot
 // products, the activations rounded to 8 bits (16 against Q8_0, FP16 against BF16 and MXFP8).
 //
 // A stage keeps one Dense per card: need() every matrix, open(), then load() and run() each.

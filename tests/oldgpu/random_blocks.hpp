@@ -39,6 +39,12 @@ inline std::vector<uint8_t> random_rows(QuantFormat f, int64_t rows, int64_t col
             case QuantFormat::Q6_K: put(208, 0.00002f * s); break;
             case QuantFormat::Q4_1: put(0, 0.004f * s), put(2, -0.03f * u(rng)); break;
             case QuantFormat::Q5_1: put(0, 0.002f * s), put(2, -0.031f * u(rng)); break;
+            case QuantFormat::IQ1_M:   // the scale's nibbles lie on top of the last four words
+                for (size_t i = 0; i < 4; ++i) {
+                    uint8_t& top = w[b + 49 + 2 * i];
+                    top = static_cast<uint8_t>((top & 0x0fu) | (basalt::kernels::f16_from_f32(0.002f * s) >> (4 * i) & 0x0fu) << 4);
+                }
+                break;
             default: put(0, 0.002f * s); break;
         }
     }

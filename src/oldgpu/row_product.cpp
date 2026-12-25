@@ -22,6 +22,8 @@ bool known(QuantFormat f) {
         case QuantFormat::Q5_1:
         case QuantFormat::Q8_0:
         case QuantFormat::Q2_0:
+        case QuantFormat::IQ1_S:
+        case QuantFormat::IQ1_M:
         case QuantFormat::IQ2_XXS:
         case QuantFormat::IQ2_XS:
         case QuantFormat::IQ2_S:

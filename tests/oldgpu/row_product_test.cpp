@@ -96,7 +96,7 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return std::printf("no CUDA device: skipped\n"), 77;
     bool ok = true;
     for (const QuantFormat f : {QuantFormat::Q3_K, QuantFormat::Q4_0, QuantFormat::Q2_K, QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1,
-                                QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0,
+                                QuantFormat::Q4_K, QuantFormat::Q5_K, QuantFormat::Q6_K, QuantFormat::Q8_0, QuantFormat::Q2_0, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
                                 QuantFormat::IQ4_NL, QuantFormat::IQ4_XS}) {
         for (const int n_in : {256, 768, 5120}) ok = check(f, 77, n_in) && ok;
