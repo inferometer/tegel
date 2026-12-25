@@ -137,7 +137,8 @@ bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string
         for (n = 0; i + n < experts.size() && n < ExpertForm::kBatch && experts[i + n].pinned != ram_form_;) ++n;
         if (n > 0 && !good(size.form->turn(stay_, p.dev + i * p.stride, p.stride, static_cast<int>(n), ram_form_, scratch_), "an expert's form", err)) return false;
     }
-    return good(cudaEventRecord(p.copied, stay_), "an expert copy", err);
+    // the next fill waits for the turn too, in case nothing reads the part
+    return good(cudaEventRecord(p.copied, stay_), "an expert copy", err) && good(cudaEventRecord(p.read, stay_), "an expert copy", err);
 }
 
 ExpertCard::Part& ExpertCard::take() {

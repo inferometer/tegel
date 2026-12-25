@@ -163,6 +163,23 @@ int main() {
     ok &= own.settled(err);
     for (int r = 0; r < kParts; ++r) ok &= same(own.place(2 * r), 33 + 16 * r) && same(own.place(2 * r + 1), 39 + 16 * r) && in_ram(home + (size_t) r * kBlob, 2 * r);
     check(ok, "a part's experts leave RAM's form, and an expert goes back in it");
+    {   // nothing reads a part whose turn is held up, and its room is filled again
+        struct Late final : SwappedHalves {
+            using SwappedHalves::SwappedHalves;
+            cudaError_t turn(cudaStream_t t, uint8_t* e, size_t stride, int n, bool to_ram, uint8_t* scratch) const override {
+                const cudaError_t r = cudaLaunchHostFunc(t, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr);
+                return r == cudaSuccess ? SwappedHalves::turn(t, e, stride, n, to_ram, scratch) : r;
+            }
+        };
+        const Late late(kBlob);
+        ok = own.send({{50, pinned + 50 * kBlob, true}}, {kBlob, 0, &late}, err);
+        own.take();
+        for (int e = 51; ok && e < 51 + kParts; ++e) ok = own.send({{e, loose.data() + (size_t) e * kBlob, false}}, swapped, err) && (e == 50 + kParts || own.done(own.take(), err));
+        ok = ok && own.settled(err);
+        ExpertCard::Part& p = own.take();
+        ok = ok && own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && same(p.blob(0), 50 + kParts) && own.done(p, err);
+        check(ok, "a part nothing read is filled again after its turn");
+    }
     own.uploads().start(7, own.place(7), pinned + 60 * kBlob, swapped, true, {home, swapped});
     own.uploads().start(8, own.place(8), loose.data() + 61 * kBlob, swapped);
     ok = own.uploads().collect(true, err) && own.holds(7) && own.holds(8) && same(own.place(7), 60) && same(own.place(8), 61) && in_ram(home, 7);
