@@ -2,6 +2,16 @@
 
 #include "basalt/log.hpp"
 
+// TEGEL-BEGIN: what each profile's `basalt doctor` asks of the machine
+#if defined(BASALT_TEGEL_PROFILE_LEGACY)
+#define BASALT_NEEDS "the NVIDIA driver (535 or newer), a GTX 10 to RTX 30 card or Tesla P100"
+#elif defined(BASALT_TEGEL_PROFILE_MODERN)
+#define BASALT_NEEDS "the NVIDIA driver (580 or newer), a GTX 16, RTX 20 or RTX 30 card"
+#else
+#define BASALT_NEEDS "the NVIDIA driver (CUDA 13), a Blackwell GPU, cuBLAS"
+#endif
+// TEGEL-END
+
 namespace basalt::program::cli {
 
 void usage() {
@@ -14,7 +24,7 @@ void usage() {
                  "    tree; --model and --config paths are made absolute.  It runs the checks of basalt doctor first and\n"
                  "    stops with their lines when one fails.\n"
                  "basalt doctor [--config FILE | MODEL.basalt] [--python PY] [--json] [--models-dir DIR] [server args...]\n"
-                 "    checks what serving needs, one line each: the NVIDIA driver (CUDA 13), a Blackwell GPU, cuBLAS, the\n"
+                 "    checks what serving needs, one line each: " BASALT_NEEDS ", the\n"
                  "    Python environment against uv.lock, the model files the settings name and the server's port. A\n"
                  "    problem is one error line with its fix; the exit code is 1 when there is one, else 0.  --json writes one\n"
                  "    JSON object to standard output instead (docs/configuration/doctor-json.md); --models-dir names the\n"

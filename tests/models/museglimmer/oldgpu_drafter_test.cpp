@@ -99,6 +99,12 @@ int main() {
     check(planned(made(kBf16, kBf16), bf16, err), "convolutions and selector in BF16: " + err);
     check(planned(made(kQ8_0, kQ8_0), q8, err), "convolutions and selector in Q8_0: " + err);
     check(q4 < bf16, "the plan counts the wider matrices");
+    Made wide = made(kQ4_K, kQ4_K);
+    const DraftGeometry was = wide.pack.geo.draft;
+    wide.pack.geo.draft.window += 1024;
+    check(planned(wide, none, err), "a longer window: " + err);
+    const uint64_t scratch = oldgpu::attend_scratch_bytes(was.block, was.window + 1024 + was.block, was.n_kv) - oldgpu::attend_scratch_bytes(was.block, was.window + was.block, was.n_kv);
+    check(none - q4 - scratch == 2 * (1024 * 128 * 2 * 2), "the plan counts the rings twice, once for the server's copy");
     check(!planned(made(kQ4_K, 99), none, err) && err.find("selector") != std::string::npos, "an unknown type is refused by the tensor's name: " + err);
     for (const int type : {kQ4_K, kBf16, kQ8_0}) codebook(type);
     std::printf("museglimmer oldgpu drafter: %s\n", failures == 0 ? "ok" : "FAILED");

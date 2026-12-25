@@ -7,7 +7,7 @@
 //   * experts.layout v5 parser: valid local-pack geometry (IQ4_XS gate_up / Q4_K down, 1,703,936 B blobs), malformed
 //     header/lines/order/unknown-type/total-mismatch refusals;
 //   * plan_oldgpu refusals naming exact missing extension ops (none registered, partial), missing generic T0 stages,
-//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter/hc_fp8 requests, dense-card fit
+//     unsupported/Repack formats per role, unsupported KV formats, vision/drafter requests, dense-card fit
 //     and host-RAM overrun;
 //   * plan_oldgpu success with a complete fake extension: dense pack and MoE pack, single card and mixed sm86/sm75
 //     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
@@ -66,7 +66,6 @@ DeviceCaps caps(int major, int minor) {
 Result stub_linear(Device&, const LinearPlan&, const LinearArgs&) { return {}; }
 Result stub_rms(Device&, const RmsNormArgs&) { return {}; }
 Result stub_add(Device&, const AddRowsArgs&) { return {}; }
-Result stub_rope(Device&, const RopeArgs&) { return {}; }
 Result stub_hc_read(Device&, const HcPlan&, const HcReadArgs&) { return {}; }
 Result stub_hc_write(Device&, const HcWriteArgs&) { return {}; }
 Result stub_gdn_step(Device&, const GdnPlan&, const GdnArgs&) { return {}; }
@@ -86,13 +85,14 @@ backend::Result stub_row_gdn_keep(backend::Device&, const RowGdnKeepArgs&) { ret
 backend::Result stub_row_history_keep(backend::Device&, const RowHistoryKeepArgs&) { return {}; }
 backend::Result stub_row_best(backend::Device&, const RowBestArgs&) { return {}; }
 backend::Result stub_routed_add(backend::Device&, const RoutedAddArgs&) { return {}; }
+backend::Result stub_row_hc_read(backend::Device&, const RowHcReadArgs&) { return {}; }
+backend::Result stub_norm_rope(backend::Device&, const NormRopeArgs&) { return {}; }
 
 Ops full_ops() {
     Ops o;
     o.linear = &stub_linear;
     o.rms_norm = &stub_rms;
     o.add_rows = &stub_add;
-    o.rope = &stub_rope;
     o.hc_read = &stub_hc_read;
     o.hc_write = &stub_hc_write;
     o.gdn_step = &stub_gdn_step;
@@ -111,6 +111,8 @@ Ops full_ops() {
     o.row_history_keep = &stub_row_history_keep;
     o.row_best = &stub_row_best;
     o.routed_add = &stub_routed_add;
+    o.norm_rope = &stub_norm_rope;
+    o.row_hc_read = &stub_row_hc_read;
     return o;
 }
 
@@ -322,8 +324,8 @@ void test_abi_metadata() {
     check(implemented_ops(nullptr) == 0, "null Ops has no implemented ops");
     Ops partial = full_ops();
     partial.qsa_select = nullptr;
-    partial.rope = nullptr;
-    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::Rope))),
+    partial.norm_rope = nullptr;
+    check(implemented_ops(&partial) == (kAllOps & ~(op_bit(OpBit::QsaSelect) | op_bit(OpBit::NormRope))),
           "implemented_ops derives from non-null pointers");
 
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -418,6 +420,21 @@ void test_experts_layout_parser() {
     check(!parse_experts_layout("# experts v5: layer gu_type d_type offset blob_bytes\n0 23 12 0 1703936\n", bad, err) &&
               contains(err, "no valid n_expert"),
           "missing n_expert refused");
+    ExpertsLayoutSummary scaled;
+    check(parse_experts_layout("# experts v6: layer gu_type d_type offset blob_bytes (n_expert 256, total 452988928)\n0 40 40 0 1769488\n", scaled, err) &&
+              scaled.gate_up_fmt[0] == QuantFormat::NVFP4 && scaled.expert_count() == 256,
+          "parse a v6 layout with NVFP4 blobs");
+    const std::string v7 = "# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 4, total 1200)\n0 23 12 0 100 23\n";
+    check(parse_experts_layout(v7 + "1 8 12 400 200 8\n", scaled, err) && scaled.n_layers == 2 && scaled.offsets[1] == 400, "parse a v7 layout whose layers have one type for gate and up");
+    check(!parse_experts_layout(v7 + "1 22 42 400 200 16\n", bad, err) &&
+              contains(err, "the gate rows of layer 1 are in IQ2_S and its up rows in IQ2_XXS; gate and up rows of different types are not supported"),
+          "gate and up rows of two types refused by their names");
+    check(!parse_experts_layout("# experts v8: layer gu_type d_type offset blob_bytes up_type (n_expert 4, total 400)\n0 23 12 0 100 23\ne 0 0 23 12 23 100\n", bad, err) &&
+              contains(err, "the experts of layer 0 have types of their own"),
+          "a layer with experts of several types refused");
+    check(!parse_experts_layout("# experts v9: (n_expert 4)\n", bad, err) && contains(err, "version 9 is not supported"), "a newer layout refused by its version");
+    check(!parse_experts_layout("# experts v5: (n_expert 4)\n0 23 12 0 100\n1 8 12 300 200\n", bad, err) && contains(err, "disagrees with the layers before it"), "a gap between layers refused");
+    check(parse_experts_layout("# experts v5: (n_expert 4)\n40 23 12 0 100\n", scaled, err, 40) && scaled.n_layers == 1, "the layout of a draft layer begins at its own number");
     ExpertsLayoutSummary nonuniform;
     const std::string mixed = "# experts v5: layer gu_type d_type offset blob_bytes (n_expert 4, total 0)\n"
                               "0 23 12 0 100\n1 8 12 400 200\n";
@@ -425,6 +442,9 @@ void test_experts_layout_parser() {
               nonuniform.total_bytes == 1200,
           "non-uniform layer formats parsed and reported non-uniform");
 }
+
+/// All a server's terminal shows of a plan that refuses.
+std::string first_line(const OldGpuPlan& p) { return p.reason.substr(0, p.reason.find('\n')); }
 
 void test_planner_refusals() {
     const PackSurvey pack = local_a3b_pack();
@@ -440,7 +460,9 @@ void test_planner_refusals() {
         check(contains(p.reason, "REFUSED"), "refusal reason banner");
         check(contains(p.reason, "no qwen4exp backend extension v1 registered on this device"),
               "no extension diagnostic");
-        for (const char* name : {"linear", "rms_norm", "add_rows", "rope", "hc_read", "hc_write", "gdn_step",
+        check(contains(first_line(p), "REFUSED: card ") && contains(first_line(p), "no qwen4exp backend extension v1"),
+              "the first line names the card's refusal");
+        for (const char* name : {"linear", "rms_norm", "add_rows", "norm_rope", "hc_read", "hc_write", "gdn_step",
                                  "gdn_chunk", "qsa_index_append", "qsa_select", "qsa_decode_attn",
                                  "qsa_prompt_attn", "ple_block", "shared_expert_gated", "routed_sum"}) {
             check(contains(p.reason, name), (std::string("missing op named: ") + name).c_str());
@@ -503,7 +525,17 @@ void test_planner_refusals() {
         g_none_fmt = QuantFormat::IQ4_XS;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, text_options());
         g_none_fmt = QuantFormat::Unknown;
-        check(p.supported, "an expert format the codec does not know is left to the runtime");
+        check(p.supported, "an expert format the codec does not know is no refusal");
+    }
+    {
+        PackSurvey odd = pack;
+        odd.experts_layout.down_fmt.back() = QuantFormat::TQ1_0;
+        const OldGpuPlan p = plan_oldgpu(odd, {survey_for(*f.dev, &g_ops, free8)}, text_options());
+        check(!p.supported && contains(p.reason, "REFUSED") && contains(p.reason, "experts: down rows in TQ1_0 are not supported"), "an expert type without a product refused by its side");
+        odd.experts_layout.gate_up_fmt.back() = odd.experts_layout.down_fmt.back() = QuantFormat::TQ2_0;
+        check(contains(plan_oldgpu(odd, {survey_for(*f.dev, &g_ops, free8)}, text_options()).reason, "gate and up rows in TQ2_0 with down rows in TQ2_0 are not supported"), "both sides named");
+        odd.experts_layout.gate_up_fmt.back() = QuantFormat::NVFP4, odd.experts_layout.down_fmt.back() = QuantFormat::Q8_0;
+        check(contains(plan_oldgpu(odd, {survey_for(*f.dev, &g_ops, free8)}, text_options()).reason, "gate and up rows in NVFP4 with down rows in Q8_0 are not supported"), "NVFP4 beside another type refused");
     }
     {
         g_none_fmt = QuantFormat::Q6_K;
@@ -536,32 +568,19 @@ void test_planner_refusals() {
         }
     }
 
-    // 5. Request-level refusals: vision, drafter, drafter pack, hc_fp8 pack, dense OOM, host RAM overrun.
+    // 5. Request-level refusals: vision, drafter, dense OOM, host RAM overrun.
     {
         PlanOptions o = text_options();
         o.vision_requested = true;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
         check(!p.supported && contains(p.reason, "vision/image input is not implemented"), "vision request refused");
+        check(contains(first_line(p), "REFUSED: vision/image input"), "the first line names the request's refusal");
     }
     {
         PlanOptions o = text_options();
         o.drafter_requested = true;
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
         check(!p.supported && contains(p.reason, "MTP/DFlash2/DMTP drafters are not implemented"), "drafter request refused");
-    }
-    {
-        PackSurvey with_drafter = pack;
-        with_drafter.has_drafter_pack = true;
-        const OldGpuPlan p = plan_oldgpu(with_drafter, {survey_for(*f.dev, &g_ops, free8)}, text_options());
-        check(!p.supported && contains(p.reason, "pack carries an MTP/DFlash2/DMTP drafter section"),
-              "drafter pack refused");
-    }
-    {
-        PackSurvey hcfp8 = pack;
-        hcfp8.has_hc_fp8_section = true;
-        const OldGpuPlan p = plan_oldgpu(hcfp8, {survey_for(*f.dev, &g_ops, free8)}, text_options());
-        check(!p.supported && contains(p.reason, "Blackwell hc_fp8 hyper-connection rows"),
-              "hc_fp8 pack refused");
     }
     {
         const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, 2 * kGiB)}, text_options());

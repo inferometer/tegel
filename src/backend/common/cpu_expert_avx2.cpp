@@ -24,10 +24,11 @@ constexpr int kMxfp4Doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -
 struct Tables {
     alignas(32) float iq2xxs[256][8];
     alignas(32) float iq2xs[512][8];
-    alignas(32) float iq2s[1024][8];
+    alignas(16) uint16_t iq2s[1024][8];       // the upper halves of the floats: half the first-level cache, not all of it
     alignas(32) float iq3xxs[256][4];
     alignas(32) float iq3s[512][4];
     alignas(32) uint32_t sign[256][8];        // bit j of the index as the sign bit of lane j
+    alignas(16) uint16_t half_sign[256][8];   // the same in upper halves
     alignas(32) uint32_t even_sign[128][8];   // the same for the 7-bit indices of ksigns_iq2xs
     uint64_t spread2[256];                    // the pairs of bits of the index, one per byte
     alignas(32) uint8_t mxfp4[256][2][16];    // per exponent byte: the 16 scaled weights as in NibbleFloats
@@ -40,7 +41,9 @@ struct Tables {
     Tables() {
         widen(iq2xxs_grid, iq2xxs);
         widen(iq2xs_grid, iq2xs);
-        widen(iq2s_grid, iq2s);
+        for (size_t i = 0; i < 1024; ++i)
+            for (size_t j = 0; j < 8; ++j)
+                iq2s[i][j] = static_cast<uint16_t>(std::bit_cast<uint32_t>(static_cast<float>((iq2s_grid[i] >> (8 * j)) & 0xFFu)) >> 16);
         widen(iq3xxs_grid, iq3xxs);
         widen(iq3s_grid, iq3s);
         for (uint32_t i = 0; i < 256; ++i) {
@@ -52,7 +55,10 @@ struct Tables {
             }
             spread2[i] = 0;
             for (uint32_t j = 0; j < 4; ++j) spread2[i] |= static_cast<uint64_t>((i >> (2 * j)) & 3u) << (8 * j);
-            for (uint32_t j = 0; j < 8; ++j) sign[i][j] = ((i >> j) & 1u) << 31;
+            for (uint32_t j = 0; j < 8; ++j) {
+                sign[i][j] = ((i >> j) & 1u) << 31;
+                half_sign[i][j] = static_cast<uint16_t>(sign[i][j] >> 16);
+            }
         }
         for (uint32_t i = 0; i < 128; ++i) std::memcpy(even_sign[i], sign[ksigns_iq2xs[i]], sizeof even_sign[i]);
     }
@@ -69,6 +75,16 @@ constexpr NibbleFloats kIq4Nl({-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 
 // The low-bit decoders look their weights up.  Where indices are split over a block, the block first turns them all into the
 // byte offsets of table rows, 16 bits each, with vector operations, and a group takes them out two at a time.
 inline void store32(uint16_t* p, __m256i v) { _mm256_store_si256(reinterpret_cast<__m256i*>(p), v); }
+
+/// Offsets that are read from memory from here on: GCC would keep them in vector registers, and taking them out costs more.
+template <size_t N>
+inline void in_memory(uint16_t (&offsets)[N]) {
+#if defined(__GNUC__)
+    asm("" : "+m"(offsets));
+#else
+    static_cast<void>(offsets);
+#endif
+}
 
 /// N of them, taken out of N / 2 loads.
 template <int N>
@@ -87,6 +103,20 @@ inline const float* row_at(const T* table, size_t offset) {
 template <typename T>
 inline __m256 two_rows(const T* table, size_t lo, size_t hi) {
     return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(row_at(table, lo))), _mm_load_ps(row_at(table, hi)), 1);
+}
+
+/// A row of eight upper halves.
+inline __m128i half_row(const uint16_t (*table)[8], size_t offset) {
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(row_at(table, offset)));
+}
+/// 32 floats in kUnpacked's order from their upper halves, eight at a time in element order.
+inline void unpack_halves(__m128i a, __m128i b, __m128i c, __m128i d, Group& g) {
+    const __m256i ac = _mm256_inserti128_si256(_mm256_castsi128_si256(a), c, 1), zero = _mm256_setzero_si256();
+    const __m256i bd = _mm256_inserti128_si256(_mm256_castsi128_si256(b), d, 1);
+    g.v[0] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, ac));
+    g.v[1] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, ac));
+    g.v[2] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, bd));
+    g.v[3] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, bd));
 }
 
 /// Offsets of the rows, 1 << Shift bytes long, that 16 bytes name.
@@ -110,9 +140,8 @@ inline __m256 odd_steps(__m256i k, float unit) {
 /// The nibbles of eight bytes, one per byte.
 inline __m128i nibble_bytes(__m128i b) { return _mm_and_si128(_mm_unpacklo_epi8(b, _mm_srli_epi16(b, 4)), _mm_set1_epi8(0x0F)); }
 
-/// The scales of 16 half groups from the nibbles of eight bytes.
-inline void half_scales(const uint8_t* p, float unit, float* out) {
-    const __m128i k = nibble_bytes(load8(p));
+/// The scales of 16 half groups from 16 small steps.
+inline void half_scales(__m128i k, float unit, float* out) {
     _mm256_store_ps(out, odd_steps(_mm256_cvtepu8_epi32(k), unit));
     _mm256_store_ps(out + 8, odd_steps(_mm256_cvtepu8_epi32(_mm_srli_si128(k, 8)), unit));
 }
@@ -226,6 +255,7 @@ struct IQ2_XSDec {
 
 struct IQ2_SDec {
     static constexpr int kElems = 256, kBytes = 82;
+    static constexpr bool kUnpacked = true;
     struct Block {
         alignas(32) uint16_t grid[32], sign[32];
         alignas(32) float scale[16];
@@ -236,16 +266,18 @@ struct IQ2_SDec {
             const __m256i value = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0));
             const __m256i b = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(load8(blk + 66)), order);
             const __m256i pairs = _mm256_and_si256(_mm256_blend_epi16(b, _mm256_srli_epi16(b, 4), 0xAA), _mm256_set1_epi16(0x0C03));
-            wide_offsets<5>(blk + 2, _mm256_shuffle_epi8(value, pairs), grid);
-            byte_offsets<5>(blk + 34, sign);
-            byte_offsets<5>(blk + 50, sign + 16);
-            half_scales(blk + 74, 0.125f * half_to_f32(u16(blk)), scale);
+            wide_offsets<4>(blk + 2, _mm256_shuffle_epi8(value, pairs), grid);
+            byte_offsets<4>(blk + 34, sign);
+            byte_offsets<4>(blk + 50, sign + 16);
+            in_memory(grid), in_memory(sign);
+            half_scales(pair_order(nibble_bytes(load8(blk + 74))), 0.125f * half_to_f32(u16(blk)), scale);
         }
     };
     static inline void group(const Tables& t, const Block& k, const uint8_t*, int i, Group& g) {
         const Offsets<4> grid(k.grid + 4 * i), sign(k.sign + 4 * i);
-        const __m256 lo = _mm256_broadcast_ss(k.scale + 2 * i), hi = _mm256_broadcast_ss(k.scale + 2 * i + 1);
-        four([&](int l) { g.v[l] = signed_mags(_mm256_load_ps(row_at(t.iq2s, grid[l])), row_at(t.sign, sign[l]), l < 2 ? lo : hi); });
+        const auto row = [&](int l) { return _mm_xor_si128(half_row(t.iq2s, grid[l]), half_row(t.half_sign, sign[l])); };
+        unpack_halves(row(0), row(1), row(2), row(3), g);
+        scale_group(scale_pair(k.scale, i), g);
     }
 };
 

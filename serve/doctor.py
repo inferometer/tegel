@@ -81,7 +81,8 @@ def externally_managed() -> bool:
 def package_problem(wanted: dict[str, str], installed, managed: bool = False) -> str | None:
     """One line for every locked package that is missing or at another version, or None. `installed(name)` is the
     version installed, None when the package is not. For an externally managed interpreter (`managed`) only a missing
-    package is a problem, and the fix is the system's package manager."""
+    package is a problem; the fix is `uv sync` where it can make its .venv (a clone, an unpacked archive), and the system's
+    package manager where the system installed the server too."""
     missing, other = [], []
     for name, version in sorted(wanted.items()):
         have = installed(name)
@@ -97,7 +98,7 @@ def package_problem(wanted: dict[str, str], installed, managed: bool = False) ->
     if other:
         parts.append("has " + ", ".join(other))
     fix = ("install them with the system's package manager (the interpreter is externally managed), or name another "
-           "with --python" if managed else sync_fix())
+           "with --python" if managed and not os.access(ROOT, os.W_OK) else sync_fix())
     return f"the Python environment of {sys.executable} {' and '.join(parts)}: {fix}"
 
 

@@ -3,6 +3,7 @@
 
 #include "backend/common/expert_math.hpp"
 #include "oldgpu/row_formats.cuh"
+#include "oldgpu/row_fp4.cuh"
 #include "oldgpu/row_grid.cuh"
 
 #include <algorithm>
@@ -15,6 +16,7 @@ namespace mx = backend::mx;
 namespace em = backend::expert_math;
 using backend::QuantFormat;
 
+constexpr int kNvfp4 = static_cast<int>(QuantFormat::NVFP4);
 constexpr int kThreads = 128, kRows = kThreads / row::kRowThreads;   ///< of a block
 
 /// One matrix of every expert of a launch.
@@ -29,6 +31,7 @@ struct Step {
     float* out;
     bool down;                    ///< x by item and out by the item's dst; else x by the item's row and out, activated, by item
     ExpertActivation act;
+    size_t scales;                ///< an NVFP4 expert's scale tail in it
     __device__ __forceinline__ mx::Item item(int i) const { return many != nullptr ? many[i] : few[i]; }
 };
 
@@ -39,6 +42,11 @@ __device__ __forceinline__ float activated(float v, const ExpertActivation& a) {
 }
 __device__ __forceinline__ float activated(float g, float u, const ExpertActivation& a) {
     return a.gate_softcap > 0.0f ? em::swiglu_softcapped(g, u, a.gate_softcap, a.up_softcap) : em::silu(g) * u;
+}
+
+/// An expert's with a scale tail k: of the gate, the up and the down rows. No product may join an FMA of what follows.
+__device__ __forceinline__ float activated(float g, float u, const ExpertActivation& a, const float* k) {
+    return __fmul_rn(activated(__fmul_rn(g, k[0]), __fmul_rn(u, k[1]), a), k[2]);
 }
 
 /// J rows of one expert. Eight threads own a matrix row; a gated expert's gate row and its up row are neighbours.
@@ -90,7 +98,10 @@ __global__ void __launch_bounds__(kThreads) grid_step_kernel(Step s) {
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const size_t to = s.down ? item[j].dst : i + j;
-        s.out[to * s.n_out + r] = s.down ? v[0][j] : M == 2 ? activated(v[0][j], v[M - 1][j], s.act) : activated(v[0][j], s.act);
+        float& o = s.out[to * s.n_out + r];
+        if constexpr (M == 1) o = s.down ? v[0][j] : activated(v[0][j], s.act);
+        else if constexpr (F == QuantFormat::NVFP4) o = activated(v[0][j], v[1][j], s.act, reinterpret_cast<const float*>(item[0].blob + s.scales));
+        else o = activated(v[0][j], v[1][j], s.act);
     }
 }
 
@@ -149,20 +160,13 @@ bool launched(const char* what, std::string& err) {
 
 }  // namespace
 
-bool row_format(int type) {
-    switch (backend::quant_format_from_type(static_cast<uint16_t>(type))) {
-#define KNOWN(F) case QuantFormat::F:
-        OLDGPU_ROW_FORMATS(KNOWN)
-#undef KNOWN
-        return true;
-        default: return false;
-    }
-}
+size_t scale_tail(int up_type, int down_type) { return up_type == kNvfp4 && down_type == kNvfp4 ? 4 * sizeof(float) : 0; }
 
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items,
                  mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
     const int n = runs.items();
     if (n <= 0) return true;
+    if (err = experts_refused(l.up_type, l.down_type, e.gated); !err.empty()) return false;
     Step p{};
     p.act = act;
     if (n <= kItemsInLaunch) {
@@ -173,6 +177,7 @@ bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, Exp
         if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
         p.many = on_card;
     }
+    p.scales = l.down_at + static_cast<size_t>(e.n_in) * (e.n_ff / backend::lowbit::block_elems(QuantFormat::NVFP4)) * backend::lowbit::block_bytes(QuantFormat::NVFP4);
     p.up_from_gate = e.gated ? l.up_at : 0, p.at = e.gated ? 0 : l.up_at, p.cols = e.n_in, p.n_out = e.n_ff, p.x = x, p.out = h;
     if (runs.n8 != 0 || !launch(l.up_type, s, p, runs)) return err = "experts of type " + std::to_string(l.up_type) + " or this width have no FP32 product", false;
     p.up_from_gate = 0, p.at = l.down_at, p.cols = e.n_ff, p.n_out = e.n_in, p.x = h, p.out = out, p.down = true;

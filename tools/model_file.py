@@ -51,6 +51,11 @@ class Stream:
         self.size, self.chunks = size, chunks
 
 
+def part_size(part) -> int:
+    """The bytes of one part of `add_parts`: bytes, a Stream or (src_path, offset, size)."""
+    return len(part) if isinstance(part, (bytes, bytearray)) else part.size if isinstance(part, Stream) else part[2]
+
+
 def part_path(first: str, index: int) -> str:
     """The file of part `index` (from 0) of the pack whose first part is `first`: its trailing -01 becomes -02, -03, ..."""
     if not first.endswith(FIRST_SUFFIX):
@@ -81,9 +86,11 @@ def build_header(part: int, extra_parts: int, pack_id: bytes, file_bytes: int,
 
 class ModelWriter:
     """Sections are appended in order; the header and table are written by close().
-    `section_limit` (bytes, class attribute) refuses a section larger than one part may hold, naming it."""
+    `section_limit` (bytes, class attribute) refuses a section larger than one part may hold, naming it.
+    `progress(name, done, size)` is called after each block of a section whose size is known beforehand."""
 
     section_limit: int | None = None
+    progress = None
 
     def __init__(self, path: str, *, exclusive: bool = False):
         self.path = path
@@ -133,10 +140,16 @@ class ModelWriter:
                 self.f.write(b)
                 left -= len(b)
                 n += len(b)
+                self._told(name, n, n + left)
         self.entries.append((name, off, n, h.digest()))
 
-    def add_chunks(self, name: str, chunks) -> int:
-        """One section from an iterator of byte chunks (streamed, hashed as written).  Returns its size."""
+    def _told(self, name: str, done: int, size: int | None) -> None:
+        if self.progress is not None and size:
+            self.progress(name, done, size)
+
+    def add_chunks(self, name: str, chunks, size: int | None = None) -> int:
+        """One section from an iterator of byte chunks (streamed, hashed as written).  Returns its size; `size`, when it is
+        known before, is for `progress` alone."""
         off = self._start(name)
         h = hashlib.sha256()
         n = 0
@@ -144,6 +157,7 @@ class ModelWriter:
             h.update(b)
             self.f.write(b)
             n += len(b)
+            self._told(name, n, size)
         self._check(name, n)
         self.entries.append((name, off, n, h.digest()))
         return n
@@ -154,12 +168,16 @@ class ModelWriter:
         off = self._start(name)
         h = hashlib.sha256()
         pos, offsets = 0, []
+        total = 0
+        for part in parts:
+            total += (-total) % align + part_size(part)
 
         def put(b: bytes) -> None:
             nonlocal pos
             h.update(b)
             self.f.write(b)
             pos += len(b)
+            self._told(name, pos, total)
 
         for part in parts:
             pad = (-pos) % align

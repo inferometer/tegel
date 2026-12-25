@@ -47,12 +47,7 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
         n = std::max(1, p_cores - 1);
         if (affinity == PoolAffinity::Auto) n = std::min(n + e_cores, worker_cores);   // never past the free cores
     }
-    // A CPU quota throttles the whole group once spent: the workers and the host thread together must fit it.
-    if (cpu_quota > 0) {
-        const int fit = std::max(1, (int) cpu_quota - 1);
-        if (fit < n) n = fit;
-    }
-    return std::max(1, n);
+    return threads_in_quota(n, cpu_quota);
 }
 
 int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota) {

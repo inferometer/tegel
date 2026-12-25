@@ -174,7 +174,7 @@ class ChannelRules(unittest.TestCase):
                          [("tool", 0, "<a"), ("tool", 0, "/>"), ("tool", 1, "<b"), ("tool", 1, "tail")])
 
     def test_inkling2_framing_tokens_stay_out_of_logprobs(self):
-        from serve.models.inkling2 import END, END_TURN, HEADER, TEXT, THINK, TOOL_JSON, Inkling2Parser
+        from serve.models.inkling2 import END, END_TURN, HEADER, MARK, TEXT, THINK, TOOL_JSON, Inkling2Parser
 
         frame = {HEADER, THINK, TEXT, END, END_TURN}
         tools = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
@@ -183,7 +183,7 @@ class ChannelRules(unittest.TestCase):
             p, c, out = Inkling2Parser(thinking=True, tools=tools, stream_tools=stream_tools), logprobs.Channels(True), []
             for tok in tokens:
                 st0 = p.state
-                evs = p.feed(tok)
+                evs = p.feed(MARK.get(tok, tok))     # a framing token reaches the parser as its mark
                 out += c.token(lp(tok), st0, p.state, evs)
             out += c.finish(p.finish())
             return out
@@ -203,11 +203,11 @@ class ChannelRules(unittest.TestCase):
             self.assertEqual([e["token"] for ch, e, i in out if ch == "tool" and i == 0],
                              ["search", TOOL_JSON, '{"name":"search","args":{"q":"1"}}'])
 
-        # Split framing tokens across sub-tokens also never leak
-        split_seq = ["<|mess", "age_model|>", "<|content_", "thinking|>", "hm", "<|end_", "message|>",
-                     "<|mess", "age_model|>", "<|content_", "text|>", "ok", "<|end_", "message|>"]
-        out2 = drive(split_seq)
-        self.assertEqual([(ch, e["token"]) for ch, e, _ in out2], [("reasoning", "hm"), ("content", "ok")])
+        # A marker's characters written as text, split over tokens, are the message's text and keep their entries
+        out2 = drive([HEADER, THINK, "hm `", "<|end_", "message|>", "`", END, HEADER, TEXT, "ok", END])
+        self.assertEqual([(ch, e["token"]) for ch, e, _ in out2],
+                         [("reasoning", "hm `"), ("reasoning", "<|end_"), ("reasoning", "message|>"), ("reasoning", "`"),
+                          ("content", "ok")])
         # END_TURN fed in between stays out
         c = logprobs.Channels(thinking=True)
         self.assertEqual(c.token(lp(END_TURN), "between", "between", []), [])
