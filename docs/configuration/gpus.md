@@ -158,8 +158,16 @@ does not (Qwen4-35B-A3B: the same token hashes at cuts 20, 24 and 25). With `gpu
 An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
 and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`
 each card runs a block of layers. Two cards need the mode named, as for every model. The main card's
-layers, context and buffers must fit it for `peer`, which a long `--max-context` can prevent; that start is refused with the
-sizes. `gpu-mode auto` computes them before the load and takes `peer` when they fit, else `split`. Prefer `peer`: on an RTX 3070 with an
+layers, context and buffers must fit it for `peer`. A long `--max-context` leaves less room, so the card then reads a long prompt in
+shorter chunks (halves of 8,192 tokens down to 512), and a start that does not fit even then is refused with the sizes.
+`gpu-mode auto` computes them before the load and takes `peer` while chunks of 1,024 tokens or more fit, else `split`. A chat pays
+for a turn and for writing every time and for a cold read once. At a context of 131,072 `peer` with 4,096-token chunks read a cold
+12,000-token prompt in 7.0 s against 10.6 s split, turns of 285 and 601 new tokens in 0.42 and 0.91 s against 0.48 and 1.41 s, and wrote
+128 tokens at 56 to 61 tok/s against 54 (two runs each). At 175,000, with 2,048-token chunks, the cold prompt took 9.5 s (one run).
+At 196,608, with 1,024-token chunks, the turns took 0.45 and 0.86 s against 0.50 and 1.45 s and writing ran at 58 to 61 tok/s against 54,
+but the cold 12,000 tokens took 13.6 s against 10.7 s (two runs each): there a long new prompt is read in short chunks and takes
+longer, the start says so, and `--gpu-mode split` reads it faster (RTX 3070 with an RTX 2070 SUPER, UD-Q4_K_XL, commit c9582208d and
+this change). The chunk's length does not change the output. Prefer `peer`: on an RTX 3070 with an
 RTX 2070 SUPER a cold 65,535-token prompt read at 1,613 tok/s and decoded at 37.5, against 1,407 and 34.0 split (UD-Q4_K_XL converted
 with `--compat-bf16`, K/V in FP16, 128 tokens written, one run each, commit 6edb67c17).
 

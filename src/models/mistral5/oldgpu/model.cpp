@@ -23,6 +23,11 @@ namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kLeastChunk = 512;      // a card too small for this many rows of a prompt at a time is refused
+// The shortest chunk with which `--gpu-mode auto` still takes a helper card. A chat pays for a turn and for writing every time
+// and for a cold read once: with 1,024 rows at a context of 196,608 the helper read turns of 285 and 601 tokens 11 and 40 %
+// faster than the split and wrote 7 to 11 % faster, and a cold 12,000-token prompt 26 % slower; with 4,096 rows at 131,072 and
+// with 2,048 rows at 175,000 it was faster in all three (RTX 3070 + RTX 2070 SUPER, c9582208d and this commit's parent).
+constexpr int kHelperChunk = 1024;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (MoE layer, expert), the profile's order first. The profile counts the drafter's layer, which this runtime lacks.
@@ -72,11 +77,11 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     return true;
 }
 
-/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to kLeastChunk. `why` is
+/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`. `why` is
 /// empty when there is one.
-bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, std::string& why, std::string& err) {
+bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, std::string& why, std::string& err) {
     bool read = true;
-    (void) basalt::oldgpu::halve_to_fit(chunk, kLeastChunk, [&](int rows) {
+    (void) basalt::oldgpu::halve_to_fit(chunk, least, [&](int rows) {
         why.clear();
         for (Stage::Setup* s : stages) {
             s->chunk = rows;
@@ -94,7 +99,7 @@ int64_t longest_context(std::vector<Stage::Setup> stages, int64_t most, int rows
         std::string why, err;
         std::vector<Stage::Setup*> v;
         for (Stage::Setup& s : stages) s.context = context, v.push_back(&s);
-        return fit_chunk(v, rows, why, err) && why.empty() && v.front()->chunk == rows;
+        return fit_chunk(v, rows, kLeastChunk, why, err) && why.empty() && v.front()->chunk == rows;
     });
 }
 
@@ -213,11 +218,18 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
         s.helper = req.gpus.cards.at(1).device;
         std::string why;
-        // on its own a card that would need shorter chunks is better off sharing the layers
-        if (req.gpus.mode == program::GpuMode::Peer ? !fit_chunk({&s}, chunk, why, err_) : (s.chunk = chunk, !fits(s, why, err_))) return fail(err_);
+        // on its own a card that would need chunks shorter than kHelperChunk is better off sharing the layers
+        if (!fit_chunk({&s}, chunk, req.gpus.mode == program::GpuMode::Peer ? kLeastChunk : kHelperChunk, why, err_)) return fail(err_);
         if (!why.empty() && req.gpus.mode == program::GpuMode::Peer) return fail("--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context");
         helper = why.empty();
         if (req.gpus.mode == program::GpuMode::Auto) basalt::log::info("basalt mistral5", "gpu-mode auto: %s", helper ? "peer" : ("split, " + why).c_str());
+        if (helper && s.chunk <= kHelperChunk)
+            basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves the main card VRAM for %d tokens of a prompt at a time, not %d: a long new prompt is read "
+                              "in short chunks and takes longer; --gpu-mode split reads it faster, and reads short turns and writes slower",
+                              static_cast<long long>(context_), s.chunk, chunk);
+        else if (helper && s.chunk < chunk)
+            basalt::log::info("basalt mistral5", "a context of %lld tokens leaves the main card VRAM for %d tokens of a prompt at a time, not %d",
+                              static_cast<long long>(context_), s.chunk, chunk);
         if (!helper) s.helper = -1;
     }
     const bool split = two && !helper;
@@ -237,7 +249,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         std::vector<Stage::Setup> setups = {s};
         std::vector<Stage::Setup*> stages = {&s};
         if (split) setups.push_back(later), stages.push_back(&later);
-        if (!fit_chunk(stages, chunk, why, err_)) return fail(err_);
+        if (!fit_chunk(stages, chunk, kLeastChunk, why, err_)) return fail(err_);
         if (!why.empty()) {
             const int64_t longest = longest_context(setups, context_, kLeastChunk);
             const int64_t quick = longest_context(setups, context_, chunk);
