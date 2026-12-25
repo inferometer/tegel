@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 import urllib.error
@@ -12,7 +13,9 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.benchinfo import about_model, model_parts  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
+from serve.engine.process_lines import info_facts  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.live import AnswerNowRefused, LiveRequests  # noqa: E402
@@ -22,6 +25,13 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CLOSE = REASONING_CLOSE.split("</think>")[0]          # what the close adds to the reasoning text
+
+
+def pack(path: str, sections: dict | None = None):
+    """A pack of 7000 bytes on disk; a section is its size or its text."""
+    sections = sections or {}
+    return types.SimpleNamespace(path=path, total_bytes=7000, read=lambda name: sections[name].encode(),
+                                 sections={k: (0, v if isinstance(v, int) else len(v), b"") for k, v in sections.items()})
 
 
 class SlowThinker(MockEngine):
@@ -273,11 +283,76 @@ class AnswerNowServer(unittest.TestCase):
         code, _, doc = self.request("/benchinfo")
         self.assertEqual((code, doc["schema"], doc["runtime"]["context_size"]),
                          (200, "inferometer.benchinfo", self.engine.max_context))
-        self.assertNotIn("spec_decoding", doc["engine"])
+        self.assertIs(doc["engine"]["spec_decoding"], False)
         self.engine.spawn = ("basalt", ["--model", "/a/m.basalt", "--mtp", "/a/d.basalt"], None, None, None)
         _, _, doc = self.request("/benchinfo")
         self.assertEqual((doc["engine"]["spec_decoding"], doc["engine"]["spec_method"]), (True, "mtp"))
         self.assertNotIn("/a/", str(doc))
+        self.assertEqual(doc["cache"]["cache_buster"], "nonce")
+        self.assertTrue(doc["cache"]["prompt_cache"])
+        self.assertEqual(doc["capabilities"]["logprobs"]["semantics"], "raw")
+
+    def test_benchinfo_model(self):
+        """The pack's parts, and where the engine says it keeps them."""
+        self.svc.about = about_model(pack("/a/Qwen4-35B-A3B-UD-IQ4_XS.basalt", {
+            "experts": 1000, "experts.layout": "# experts v5\n0 23 12 0 10\n1 23 12 0 10\n2 13 13 0 10\n", "vision/mmproj": 40}), {
+            "name": "wrong", "gguf_kv": {
+                "general.architecture": "qwen4exp", "general.name": "Qwen4-35B-A3B", "general.quantized_by": "Unsloth",
+                "qwen4exp.context_length": 1048576, "qwen4exp.expert_count": 256},
+            "sources": [{"path": "/b/Q-00001-of-00002.gguf", "size": 1210},
+                        {"path": "Q-00002-of-00002.gguf", "size": 5000}, {"path": "mtp-Q.gguf", "size": 9},
+                        {"path": "mmproj-Q.gguf", "size": 40}],
+            "tensors": {"per_layer_token_embd.weight": {"bytes": 5000}, "token_embd.weight": {"bytes": 50},
+                        "output.weight": {"bytes": 150}}})
+        model = {"served_ids": [self.svc.model], "format": "other", "name": "Qwen4-35B-A3B", "architecture": "qwen4exp",
+                 "quantizer": "Unsloth", "context_length": 1048576, "experts_total": 256, "quant": "UD-IQ4_XS",
+                 "quant_class": "~4bit", "file_name": "Qwen4-35B-A3B-UD-IQ4_XS.basalt", "file_bytes": 7000, "weight_bytes": 1200,
+                 "source": {"file_name": "Q-00001-of-00002.gguf", "weight_bytes": 1210},
+                 "parts": {"experts": {"bytes": 1000, "quant": "IQ4_XS"}, "trunk": {"bytes": 200}, "engram": {"bytes": 5000},
+                           "vision": {"bytes": 40}}}
+        self.engine.info = {}
+        self.assertEqual(self.request("/benchinfo")[2]["model"], model)   # an engine that states no places
+
+        class Card:
+            def __init__(self, i): self.i = i
+            def ok(self): return self.i < 2
+            def name(self): return f"Card {self.i}"
+            def bus_id(self): return f"0000:0{self.i}:00.0"
+            def read(self): return {"mem_total": 8 << 30}
+
+        self.engine.spawn = ("basalt", ["--model", "/a/m", "--prompt-cache", "0", "--vram-reserve-mib", "300"], None, None, None)
+        self.engine.info = info_facts("INFO kv=int8 chunk=4096 spec=2 gpus=00000000:01:00.0 experts_vram_bytes=300 "
+                                      "experts_ram_bytes=1000 experts_file_bytes=0 trunk_host_bytes=50")
+        with mock.patch("serve.benchinfo.gpu_reader", Card):
+            _, _, doc = self.request("/benchinfo")
+        parts = doc["model"]["parts"]
+        self.assertEqual(parts["experts"], {"bytes": 1000, "quant": "IQ4_XS", "vram_bytes": 300, "ram_bytes": 1000, "disk_bytes": 0})
+        self.assertEqual(parts["trunk"], {"bytes": 200, "vram_bytes": 150, "ram_bytes": 50, "disk_bytes": 0})
+        self.assertEqual(parts["engram"], {"bytes": 5000, "vram_bytes": 0, "disk_bytes": 5000})
+        self.assertEqual(doc["runtime"]["devices"], [{"vendor": "nvidia", "name": "Card 0", "vram_mb": 8192, "used": False},
+                                                     {"vendor": "nvidia", "name": "Card 1", "vram_mb": 8192, "used": True}])
+        self.assertEqual(doc["runtime"]["settings"], {"kv": "int8", "chunk": 4096, "spec": 2, "vram-reserve-mib": 300,
+                                                      "prompt-cache": 0})
+        self.assertEqual((doc["engine"]["spec_decoding"], doc["cache"]["prompt_cache"]), (False, False))
+        self.assertNotIn("/a/", str(doc))
+        self.assertNotIn("/b/", str(doc))
+
+    def test_quant_classes(self):
+        for name, quant, bucket in (("M-UD-Q4_K_XL-q8dense.basalt", "UD-Q4_K_XL", "~4bit"),
+                                    ("M GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS", "~3bit"), ("M-Q8_0.basalt", "Q8_0", "q8"),
+                                    ("M-BF16.basalt", "BF16", "bf16"), ("M-NVFP4.basalt", "NVFP4", "~4bit"),
+                                    ("M-IQ1_S.basalt", "IQ1_S", "≤2bit")):
+            about = about_model(pack("/a/" + name), {})
+            self.assertEqual((about["quant"], about["quant_class"]), (quant, bucket))
+        self.assertEqual(about_model(pack("/a/model.basalt"), {}), {"file_name": "model.basalt", "file_bytes": 7000})
+
+    def test_benchinfo_draft_part(self):
+        mf = pack("/a/d", {"mtp/experts": 500, "mtp/experts.layout": "0 13 13 0 10\n"})
+        meta = {"mtp": {"layers": [4]}, "tensors": {"blk.4.a": {"bytes": 30}, "blk.40.a": {"bytes": 7}}}
+        self.assertEqual(model_parts(mf, meta), {"draft": {"bytes": 530, "quant": "Q5_K"}, "trunk": {"bytes": 7}})
+        # a pack that says how many layers the drafter has, under names of its own
+        meta = {"mtp": {"layers": 1}, "tensors": {"mtp.fc.weight": {"bytes": 5}, "dspark.a": {"bytes": 6}, "blk.1.a": {"bytes": 7}}}
+        self.assertEqual(model_parts(pack("/a/m", {}), meta), {"draft": {"bytes": 11}, "trunk": {"bytes": 7}})
 
     def test_capabilities_in_props(self):
         """/props names Basalt and what it offers in one added key; llama.cpp's own fields stay as they were."""

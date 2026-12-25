@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
+from serve.benchinfo import about_model  # noqa: E402
 from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
@@ -121,7 +122,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
-           "tokenizer": tokenizer_files(mf)}
+           "tokenizer": tokenizer_files(mf), "about": about_model(mf, meta)}
     if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
