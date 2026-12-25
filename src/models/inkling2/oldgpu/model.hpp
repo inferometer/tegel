@@ -27,6 +27,7 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    void reading(int64_t tokens) override { long_read_ = tokens > Stage::kFewRows; }
     int next_rows(int64_t left) const override;
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return true; }
@@ -52,6 +53,7 @@ private:
     std::unique_ptr<Stage> stage_;
     int64_t pos_ = 0;
     int last_rows_ = 0;
+    bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
     std::string err_;
 };
 
