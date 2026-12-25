@@ -28,10 +28,24 @@ struct Ops;
 
 namespace oldgpu {
 
+
 struct Card {
     backend::Device* device = nullptr;
     const backend_ext::Ops* ops = nullptr;
 };
+
+/// The free RAM as every decision takes it. A reading that fails counts as enough, and then nothing is page-locked.
+struct RamRoom {
+    bool known = false;               ///< the free RAM could be read
+    bool mapped = false;              ///< --mmap-experts: they stay in the file, and the page cache keeps what it can
+    uint64_t room = UINT64_MAX;       ///< beside the reserve and `conversations`
+    uint64_t experts = 0;             ///< of it, what experts may page-lock: at most --resident-budget-gib
+    /// Whether the page cache has room for `off` bytes of experts that are on no card. Else those not held are read around it.
+    bool caches(uint64_t off) const { return mapped || room >= off; }
+    uint64_t conversations = 0;       ///< set aside before that: a server's checkpoints, and one parked conversation of a full context or what share_ram()'s bound leaves of it
+};
+/// `all`: the bytes of all experts; when they fit, conversations get what they leave. `history`: a K/V that will take RAM before them and has not yet.
+RamRoom ram_for_experts(const Options& o, const core::ModelGeometry& gm, uint64_t all, uint64_t history = 0);
 
 /// Runs one text prompt + decode session on an old-GPU card, or with its layers split over two, or serves requests one at a time (--serve).  Returns the process exit code: 0 on success, 2 for an
 /// unsupported request/configuration (with a logged reason), 1 for a load/execution failure (logged).

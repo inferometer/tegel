@@ -84,7 +84,7 @@ void FileReads::run() {
         if (quit_) return;
         ready_ = false;
         lk.unlock();
-        const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        const bool ok = direct_.is_open() && !cached_ ? read_direct(batch_) : read_buffered(batch_);
         lk.lock();
         ok_ = ok;
         done_ = true;
