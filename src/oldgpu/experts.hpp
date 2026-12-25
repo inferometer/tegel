@@ -115,7 +115,8 @@ private:
     bool bring_back(int32_t slot, size_t expert, int32_t p, std::string& err);
 
     static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
-    static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;   ///< 9 GiB stay free once the rest is loaded
+    /// Available memory that copies of residents leave: 9 GiB to stay free, and 2 for what a run takes after hold().
+    static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
     static constexpr int kSharedRows = 64;       ///< a longer chunk's experts all run on the card, by the rounded products if it has them
