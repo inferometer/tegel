@@ -12,6 +12,8 @@ namespace basalt::model {
 /// What a draw takes besides its parameters, all host memory and all optional.
 struct HostDraw {
     const float* bias = nullptr;            ///< [n_vocab], added to the logits; -inf bans
+    /// lowered_by() of `bias`: without it a draw with a bias takes the whole row.
+    const std::vector<int32_t>* lowered = nullptr;
     const uint32_t* allow_mask = nullptr;   ///< [(n_vocab + 31) / 32], a clear bit bans
     const int32_t* history = nullptr;       ///< the tokens before the pick, for the penalties (negative: none)
     int history_len = 0;
@@ -22,6 +24,9 @@ struct HostDraw {
 /// The device pointers in `p` are not read.
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err);
+
+/// The ids whose logit `bias` lowers, ascending; false when it may raise one.
+bool lowered_by(const float* bias, int n_vocab, std::vector<int32_t>& ids);
 
 /// Some of a row's likeliest tokens with their logits, by ascending id: no token left out is above one of them.
 struct ShortList {

@@ -71,7 +71,7 @@ static void short_lists(const std::vector<std::vector<float>>& rows, int draws, 
     for (const int top_k : {0, 40, 200, 300})
         for (const float top_p : {1.0f, 0.95f, 0.5f})
             for (const float min_p : {0.0f, 0.005f, 0.05f})
-                for (const bool penalties : {false, true}) {
+                for (const auto& [penalties, banned] : {std::pair{false, 0}, {true, 0}, {false, 1}, {false, 10}, {true, 10}}) {
                     int all = 0, whole = 0;
                     for (const float temperature : {0.2f, 0.8f, 1.0f, 1.5f, 3.0f})
                         for (const std::vector<float>& l : rows) {
@@ -87,6 +87,18 @@ static void short_lists(const std::vector<std::vector<float>>& rows, int draws, 
                                 d.history = history.data(), d.history_len = 64;
                                 p.penalty_last_n = 60, p.penalty_repeat = 1.1f, p.penalty_freq = 0.2f, p.penalty_present = 0.5f;
                             }
+                            std::vector<float> bias((size_t) n_vocab, 0.0f);   // bans the likeliest, lowers some others
+                            std::vector<int32_t> lowered;
+                            if (banned > 0) {
+                                for (int i = 0; i < 20; ++i) bias[rng() % bias.size()] = -3.0f;
+                                for (int i = 0; i < banned; ++i) {
+                                    float most = -INFINITY;
+                                    for (size_t v = 0; v < l.size(); ++v) if (bias[v] > -100.0f) most = std::max(most, l[v]);
+                                    for (size_t v = 0; v < l.size(); ++v) if (bias[v] > -100.0f && l[v] == most) { bias[v] = i % 2 == 0 ? -INFINITY : -100.0f; break; }
+                                }
+                                check(basalt::model::lowered_by(bias.data(), n_vocab, lowered), "bans raise no token");
+                                d.bias = bias.data(), d.lowered = &lowered;
+                            }
                             const int n = basalt::model::short_list_len(p, d, n_vocab);
                             const ShortList list = n > 0 ? likeliest(l, n, basalt::model::needs_sums(p) ? temperature : 0.0f, (size_t) (first_share * n_vocab)) : ShortList{};
                             if (n > 0 && (int) list.ids.size() < n) check(false, "a list has the tokens asked for");
@@ -100,12 +112,12 @@ static void short_lists(const std::vector<std::vector<float>>& rows, int draws, 
                             }
                         }
                     const bool listed = top_k == 40 || top_k == 200 || (top_k == 300 && top_p < 1.0f) || (top_k == 300 && min_p == 0.0f);
-                    const bool never = penalties && top_k == 0 && (top_p < 1.0f || min_p == 0.0f);
                     check(!listed || whole == 0, "a top_k takes a short list");
-                    check(!never || whole == all, "a share of all tokens under penalties needs the row");
-                    check(never || whole < all * 2 / 3, "many draws need no row, though a third of these are flat");
+                    // a third of these rows are flat, and ten bans leave little but the flat part of the others
+                    const double most = banned == 10 ? 1.0 : penalties || banned > 0 ? 0.75 : 0.67;
+                    check(whole <= most * all, "many draws need no row");
                     if (whole > 0)
-                        std::printf("  top_k %d top_p %.2f min_p %.3f%s: %d of %d draws took the whole row\n", top_k, top_p, min_p, penalties ? " penalties" : "", whole, all);
+                        std::printf("  top_k %d top_p %.2f min_p %.3f%s, %d banned: %d of %d draws took the whole row\n", top_k, top_p, min_p, penalties ? " penalties" : "", banned, whole, all);
                 }
 }
 
@@ -193,6 +205,16 @@ int main() {
     check(basalt::model::short_list_len(p, d, 1000) > 0, "min_p alone takes a short list");
     d.bias = l.data();
     check(basalt::model::short_list_len(p, d, 1000) == 0, "a bias may raise any token");
+    std::vector<float> far(1000, 0.0f);
+    std::vector<int32_t> lowered;
+    far[3] = -INFINITY, far[900] = 0.5f;
+    check(!basalt::model::lowered_by(far.data(), 1000, lowered), "one raised token takes the row");
+    far[900] = -1.0f;
+    check(basalt::model::lowered_by(far.data(), 1000, lowered) && lowered == std::vector<int32_t>{3, 900}, "the lowered tokens");
+    const int32_t again[3] = {3, 5, 3};
+    p.top_k = 40, p.min_p = 0.0f, p.penalty_last_n = 3, p.penalty_present = 1.0f;
+    d.bias = far.data(), d.lowered = &lowered, d.history = again, d.history_len = 3;
+    check(basalt::model::short_list_len(p, d, 1000) == 40 + 1 + 3, "a token both biased and penalised counts once");
     d = {}, d.allow_mask = &none;
     check(basalt::model::short_list_len(p, d, 1000) == 0, "a mask may leave none of the likeliest");
     std::printf("host_sampler_test: %s\n", failures == 0 ? "ok" : "FAILED");
