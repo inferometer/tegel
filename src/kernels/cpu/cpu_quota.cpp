@@ -92,4 +92,9 @@ double cgroup_cpu_quota(const std::string& self_cgroup_arg, const std::string& c
     return 0;
 }
 
+int threads_in_quota(int threads, double cpu_quota) {
+    if (cpu_quota > 0) threads = std::min(threads, (int) cpu_quota - 1);
+    return std::max(1, threads);
+}
+
 }  // namespace basalt::kernels::cpu

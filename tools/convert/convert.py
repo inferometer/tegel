@@ -605,12 +605,9 @@ def convert_bf16(a) -> None:
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
 
 
-def warn_unofficial():
-    msg = ("WARNING: on RTX 50 cards a pack converted yourself is significantly slower than the official .basalt files "
-           "(docs/models names each model's). Older cards cannot run those: for them this is the right way.")
-    if sys.stderr.isatty():
-        msg = f"\033[1;31m{msg}\033[0m"
-    print(msg, file=sys.stderr, flush=True)
+def note_official():
+    print("note: on a Blackwell card the official NVFP4 packs (https://huggingface.co/jesdga) are faster than a pack made "
+          "from a GGUF; cards before Blackwell cannot load them and need one made from a GGUF", file=sys.stderr, flush=True)
 
 
 def checkpoint_model_type(d: Path) -> str | None:
@@ -1059,7 +1056,7 @@ def main():
     if arch.side_sections:
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
-        warn_unofficial()
+        note_official()
     convert(a)
 
 

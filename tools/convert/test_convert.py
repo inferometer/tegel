@@ -19,6 +19,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import convert  # noqa: E402
+import convert_job  # noqa: E402
 import ggufq  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
@@ -124,6 +125,32 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
+
+    def test_a_long_section_says_how_far_it_is(self):
+        def said(seconds):
+            with mock.patch.object(convert_job, "PROGRESS_SECONDS", seconds), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                convert.convert(self.args(force=True))
+            return re.findall(r"^  experts: (\d+) %, \d+\.\d of \d+\.\d GB$", out.getvalue(), re.M)
+
+        self.assertEqual(said(60), [])
+        done = [int(p) for p in said(0)]
+        self.assertTrue(done)
+        self.assertEqual(done, sorted(done))
+        self.assertLess(done[-1], 100)
+
+    def test_the_writer_tells_its_progress_in_sections_of_known_size(self):
+        seen = []
+        (self.t / "ten").write_bytes(b"x" * 10)
+        w = ModelWriter(str(self.t / "told.basalt"))
+        w.progress = lambda *told: seen.append(told)
+        w.add_parts("parts", [b"a" * 10, (str(self.t / "ten"), 0, 6)], 16)
+        w.add_file("file", str(self.t / "ten"))
+        w.add_chunks("chunks", [b"1", b"22"], 3)
+        w.add_chunks("unknown", [b"1", b"22"])
+        w.close()
+        self.assertEqual(seen, [("parts", 10, 22), ("parts", 16, 22), ("parts", 22, 22), ("file", 10, 10),
+                                ("chunks", 1, 3), ("chunks", 3, 3)])
 
     def test_experts_and_layout(self):
         convert.convert(self.args())
@@ -951,8 +978,11 @@ class DryRunCliGuardTest(unittest.TestCase):
         out_new = self.t / "planned.basalt"
 
         with mock.patch.object(convert, "convert") as mock_convert, \
-                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(qwen_gguf), "--no-vision", "--out", str(out_new), "--dry-run"]):
+                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(qwen_gguf), "--no-vision", "--out", str(out_new), "--dry-run"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
             convert.main()
+        self.assertIn("note: on a Blackwell card", err.getvalue())
+        self.assertNotIn("WARNING", err.getvalue())
         mock_convert.assert_called_once()
         self.assertTrue(mock_convert.call_args[0][0].dry_run)
 
