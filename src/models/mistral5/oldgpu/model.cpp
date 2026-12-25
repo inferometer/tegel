@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/mistral5/meta.hpp"
+#include "models/mistral5/oldgpu/attend_part.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -168,6 +169,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
     const bool two = req.gpus.cards.size() > 1;
+    s.half_cores = std::all_of(req.gpus.cards.begin(), req.gpus.cards.end(), [](const model::GpuCards::Card& c) {
+        const core::OnDevice on(c.device);
+        return has_prompt_attend();
+    });
     if (two) s.head_rows = HeadPart::first(g);
     bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
     if (helper) {

@@ -22,7 +22,7 @@
 
 namespace basalt::models::mistral5::oldgpu {
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
-using basalt::oldgpu::find_top, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
+using basalt::oldgpu::find_top, basalt::oldgpu::has_columns, basalt::oldgpu::lay, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
 
 /// Every expert is as large as its two matrices' types say and lies inside the section.
 bool check_experts(const Pack& p, std::string& err);
@@ -38,6 +38,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
@@ -122,6 +123,8 @@ private:
     bool load(std::string& err);
     bool buffers(std::string& err);
 
+    /// The MLPs' second matrices by rows for the tensor cores, by columns for all other products.
+    bool lay_downs(bool cores, std::string& err);
     /// `cores`: see Dense::run.
     bool product(const Joined& m, const float* x, float* out, int rows, bool cores, std::string& err);
     bool mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err);
@@ -144,6 +147,7 @@ private:
     Matrix head_;
     Dense dense_;
     Dense::Room dense_room_;
+    uint8_t* spare_[2] = {};              ///< room for an MLP's second matrix and a shared expert's (lay_downs)
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     RoutedExperts experts_;

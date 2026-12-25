@@ -206,7 +206,17 @@ bool Stage::buffers(std::string& err) {
     const size_t cc = static_cast<size_t>(d.conv_cols()), q = static_cast<size_t>(g_.n_head) * g_.head_dim, iq = static_cast<size_t>(g_.idx_heads) * g_.idx_dim;
     const size_t widest = std::max<size_t>({static_cast<size_t>(g_.n_ff), cc + static_cast<size_t>(d.out_cols()), q + 2 * static_cast<size_t>(g_.head_dim)});
     const char* what = "the chunk's buffers";
-    dense_room_.rows = s_.chunk;
+    dense_room_.rows = s_.chunk, dense_room_.half_cores = s_.half_cores;
+    // most of an MLP's hidden values are zero, so its second matrix is read by columns, except on the tensor cores
+    size_t largest[2] = {};
+    for (const Block& b : blocks_) {
+        if (!has_columns(b.down)) continue;
+        size_t& n = largest[b.kind == Kind::Mlp ? 0 : 1];
+        n = std::max<size_t>(n, matrix_bytes(b.down.type, b.down.n_out, b.down.n_in));
+        dense_room_.columns_out = std::max(dense_room_.columns_out, b.down.n_out);
+    }
+    for (int i = 0; i < 2; ++i)
+        if (largest[i] > 0 && !take(spare_[i], largest[i], "room for a matrix's other form", err)) return false;
     if (counting_) counted_.add(dense_room_.bytes());
     const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * d.heads * kGdpV * kGdpK, "the recurrent state", err) &&
                        take(conv_state_, static_cast<size_t>(n_gdp_) * (d.conv - 1) * cc, "the recurrent state", err) &&
@@ -349,6 +359,12 @@ bool Stage::product(const Joined& m, const float* x, float* out, int rows, bool 
     return true;
 }
 
+bool Stage::lay_downs(bool cores, std::string& err) {
+    for (Block& b : blocks_)
+        if (has_columns(b.down) && !lay(stream_, b.down, !(cores && b.down.int8), spare_[b.kind == Kind::Mlp ? 0 : 1], err)) return false;
+    return true;
+}
+
 bool Stage::mlp(const Block& b, const float* x, float* out, int rows, bool cores, std::string& err) {
     if (!dense_.run(stream_, b.up, x, proj_, rows, cores, err)) return false;
     relu2(proj_, proj_, static_cast<int64_t>(rows) * b.up.n_out, g_.clamp, stream_);
@@ -386,17 +402,18 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
     idx_prepare(iq_, kw_, ld_k, iw, ld_w, b.k_norm, b.k_norm_b, g_.idx_eps, pos0, rows, g_.idx_heads,
                 1.0f / (std::sqrt(static_cast<float>(g_.idx_dim)) * std::sqrt(static_cast<float>(g_.idx_heads))), c, qf_, qw_, stream_);
     const float scale = 1.0f / std::sqrt(static_cast<float>(g_.head_dim));
+    const bool half = cores && s_.half_cores;
     const int32_t* pos = pos_ + (pos0 - chunk_pos_);
     for (int r = 0; r < rows;) {
         const int64_t room = std::max<int64_t>(1, score_cap_ / (pos0 + rows));
         const int n = static_cast<int>(std::min<int64_t>({kAttendRows, rows - r, room}));
         const int64_t keys = pos0 + r + n;
         if (keys > g_.top_k) {
-            idx_scores(qf_ + static_cast<size_t>(r) * g_.idx_heads * g_.idx_dim, qw_ + static_cast<size_t>(r) * g_.idx_heads, pos + r, n, keys, c, scores_, keys, cores, stream_);
+            idx_scores(qf_ + static_cast<size_t>(r) * g_.idx_heads * g_.idx_dim, qw_ + static_cast<size_t>(r) * g_.idx_heads, pos + r, n, keys, c, scores_, keys, half, stream_);
             idx_topk(scores_, keys, pos + r, n, g_.top_k, keys, sel_, top_scratch_, stream_);
         }
         attend(proj_ + static_cast<size_t>(r) * static_cast<size_t>(width), width, pos + r, sel_, n, g_.top_k, scale, c, keys, attend_scratch_,
-               mix_ + static_cast<size_t>(r) * static_cast<size_t>(q), cores, stream_);
+               mix_ + static_cast<size_t>(r) * static_cast<size_t>(q), half, stream_);
         r += n;
     }
     return dense_.run(stream_, b.attn_out, mix_, out, rows, cores, err);
@@ -429,6 +446,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, err)) return false;
+    if (!lay_downs(cores, err)) return false;
     chunk_pos_ = pos0;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
     if (!good(cudaMemcpyAsync(pos_, pos_h_, static_cast<size_t>(rows) * 4, cudaMemcpyHostToDevice, stream_), "the positions", err)) return false;
