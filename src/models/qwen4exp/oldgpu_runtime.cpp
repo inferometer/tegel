@@ -603,6 +603,7 @@ private:
     static constexpr int kContextRows = 4096;   // tokens of the context the draft head holds beside its list, the newest ones
     std::unique_ptr<Mtp> mtp_;
     std::vector<int32_t> chunk_tokens_;      // the tokens of the last chunk
+    bool open_mtp();
     bool load_mtp();
     bool load_mtp_head();
     bool note_tokens(const int32_t* tokens, int n);
@@ -2288,12 +2289,13 @@ bool OldGpuQwen4Runtime::load_plans() {
         err_ = "qwen4exp backend extension is missing ple_block";
         return false;
     }
+    if (!o_.mtp.empty() && hi_ == gm_.n_layers && !open_mtp()) return false;   // refuses a file before the experts take their minutes
     if (!hold_experts()) return false;   // a pin takes VRAM, so it comes before anything is sized from what is free
     if (!setup_global_plans()) return false;
     if (!setup_layers()) return false;
     if (!allocate_layer_states()) return false;
     if (!allocate_runtime()) return false;
-    if (!o_.mtp.empty() && hi_ == gm_.n_layers && !load_mtp()) return false;
+    if (mtp_ != nullptr && !load_mtp()) return false;
     return fill_expert_tier();
 }
 
@@ -3993,8 +3995,8 @@ int64_t OldGpuQwen4Runtime::split_head(OldGpuQwen4Runtime& next, double speed_he
     return mine;
 }
 
-/// Loads the draft layer: a pack of its own whose block follows the model's last.
-bool OldGpuQwen4Runtime::load_mtp() {
+/// Reads the index of the draft layer, a pack of its own whose block follows the model's last, and refuses types without a product.
+bool OldGpuQwen4Runtime::open_mtp() {
     mtp_ = std::make_unique<Mtp>();
     Mtp& m = *mtp_;
     m.file = std::make_unique<core::ModelFile>();
@@ -4003,6 +4005,17 @@ bool OldGpuQwen4Runtime::load_mtp() {
         !read_dense_index(*m.file, m.map, "mtp/dense") || !read_expert_layout(*m.file, "mtp/experts", gm_.n_layers, experts))
         return false;
     m.experts = experts.front();
+    for (const auto& [name, row] : dense_rows_) {
+        const auto native = meta_tensors_.find(name);
+        if (name.rfind("blk." + std::to_string(gm_.n_layers) + ".", 0) != 0 || row.dst_bytes > 0 || native == meta_tensors_.end() || backend_ext::linear_format_supported(native->second.fmt)) continue;
+        return err_ = o_.mtp + ": " + name + ": a dense matrix in " + backend::quant_format_name(native->second.fmt) + " is not supported", false;
+    }
+    return true;
+}
+
+/// Loads the draft layer.
+bool OldGpuQwen4Runtime::load_mtp() {
+    Mtp& m = *mtp_;
     const int64_t N = gm_.n_embd, D = gm_.hc * N, HD = gm_.head_dim;
     const std::string b = "blk." + std::to_string(gm_.n_layers) + ".";
     LayerRuntime& L = layers_.back();
