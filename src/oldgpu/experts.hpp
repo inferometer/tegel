@@ -102,7 +102,9 @@ private:
     /// Divides a prompt's experts off the cards: a side keeps what read_ahead sent it, and the rest evens the uploads out.
     std::vector<std::vector<Group>> deal(std::vector<Group> coming, int layer, int rows) const;
     /// What else a chunk's layer brings over a side's link, in experts: the helper's rows, or its results on the main card.
+    /// Those of a short chunk come through host memory, and are few.
     double beside_uploads(size_t side, int layer, int rows) const {
+        if (rows <= kSharedRows) return 0.0;
         return (side == 0 ? static_cast<double>(landed_) : static_cast<double>(rows)) * s_.model->shape().n_in * 4 / static_cast<double>(size(layer).bytes);
     }
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
