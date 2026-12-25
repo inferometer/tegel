@@ -74,13 +74,29 @@ int run_conv_cache_test() {
     }
     {
         const std::vector<int64_t> at = {100, 8000, 9000, 16000, 24000, 24100, 24200, 24300};
-        check(spaced_victim(at, at.size()) == 2, "spread along the conversation: the one whose neighbours are closest leaves");
-        check(spaced_victim(at, 2) == 1, "the anchor stays");
-        check(spaced_victim({5, 6, 7, 8, 9}, 5) == 1 && spaced_victim({5}, 1) == 0, "only the latest and the root: the oldest after the root");
+        const std::vector<uint64_t> used = {1, 2, 3, 4, 5, 6, 7, 8};
+        check(spaced_victim(at, used, at.size()) == 2, "spread along the conversation: the one whose neighbours are closest leaves");
+        check(spaced_victim(at, used, 2) == 1, "the anchor stays");
+        check(spaced_victim({5, 6, 7, 8, 9}, {9, 4, 3, 5, 6}, 5) == 2 && spaced_victim({5, 6, 7}, {1, 2, 3}, 3) == 1, "a short chain: the least recently used after the root");
+        check(spaced_victim({5, 6, 7, 8}, {9, 1, 2, 3}, 1) == 2 && spaced_victim({5, 6}, {1, 2}, 2) == 0 && spaced_victim({5, 6, 7}, {1, 2, 3}, 1) == 0,
+              "neither its anchor nor its newest leaves, the root before them");
+        for (size_t cap = 1; cap <= 5; ++cap) {
+            std::vector<int64_t> chain = {100};
+            std::vector<uint64_t> stamps = {1};
+            for (int64_t to = 1000; to <= 9000; to += 1000) {
+                chain.push_back(to);
+                stamps.push_back((uint64_t) to);
+                if (chain.size() <= cap) continue;
+                const auto v = (std::ptrdiff_t) spaced_victim(chain, stamps, chain.size());
+                chain.erase(chain.begin() + v);
+                stamps.erase(stamps.begin() + v);
+            }
+            check(chain.size() == cap && chain.back() == 9000 && (cap == 1 || chain.front() == 100), "a few checkpoints follow the chat");
+        }
         std::vector<int64_t> chain = {0};
         for (int64_t to = 500; to <= 120000; to += 500) {
             chain.push_back(to);
-            if (chain.size() > 24) chain.erase(chain.begin() + (std::ptrdiff_t) spaced_victim(chain, chain.size()));
+            if (chain.size() > 24) chain.erase(chain.begin() + (std::ptrdiff_t) spaced_victim(chain, std::vector<uint64_t>(chain.size()), chain.size()));
         }
         const uint64_t gib = 1ull << 30, state = 64ull << 20;
         const auto big = share_ram(48 * gib, 64 * gib, state, 65536, gib), tight = share_ram(4 * gib, 32 * gib, state, 262144, 0);

@@ -45,13 +45,17 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
 
 /// The item to drop from a chain that keeps checkpoints all along its conversation: `lengths` are the items', ascending.  The
 /// root, the latest ones (the last turns, which are edited and asked again most) and `anchor` (an index, or n) stay; of the
-/// others the one whose neighbours are closest together leaves, so that what an edit reads again stays evenly small.
-inline size_t spaced_victim(const std::vector<int64_t>& lengths, size_t anchor) {
+/// others the one whose neighbours are closest together leaves, so that what an edit reads again stays evenly small.  A chain
+/// too short for that rotates by `stamps`, the last use of each: the newest and the anchor stay, the root too while another can go.
+inline size_t spaced_victim(const std::vector<int64_t>& lengths, const std::vector<uint64_t>& stamps, size_t anchor) {
     constexpr size_t kLatest = 4;
     size_t v = 0;
     for (size_t i = 1; i + kLatest < lengths.size(); ++i)
         if (i != anchor && (v == 0 || lengths[i + 1] - lengths[i - 1] < lengths[v + 1] - lengths[v - 1])) v = i;
-    return v != 0 ? v : lengths.size() > 1 ? 1 : 0;
+    if (v != 0) return v;
+    for (size_t i = 1; i + 1 < lengths.size(); ++i)
+        if (i != anchor && (v == 0 || stamps[i] < stamps[v])) v = i;
+    return v;
 }
 
 /// The checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats share)
