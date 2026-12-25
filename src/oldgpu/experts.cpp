@@ -25,6 +25,10 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 void RoutedExperts::close() {
     sides_.clear();   // waits for their work
     ram_.close();
+    slots_ = n_layers_ = 0, held_bytes_ = in_file_bytes_ = 0;
+    owner_.clear(), landing_.clear(), missed_.clear(), blobs_.clear(), arriving_.clear();
+    moved_ = false;
+    heat_ = {};
 }
 
 std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
@@ -172,7 +176,7 @@ bool RoutedExperts::settle_arrivals(std::string& err) {
 }
 
 bool RoutedExperts::begin(bool prompt, std::string& err) {
-    if (slots_ == 0) return true;
+    if (slots_ == 0) return missed_.clear(), true;
     if (moved_ && !settle_arrivals(err)) return false;
     for (const auto& side : sides_) {
         const core::OnDevice on(side->device());
