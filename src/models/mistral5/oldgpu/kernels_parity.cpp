@@ -165,9 +165,20 @@ void dense_products() {
         mx::Mxfp8 m{dw.p, n_out, n_in, 0};
         expect(mx::mxfp8_top(w.data(), m) && m.top == 120, "mxfp8 scale range");
         const std::string shape = " " + std::to_string(n_out) + "x" + std::to_string(n_in);
+        // the matrix as two, their outputs side by side
+        const auto halves = [&](auto first, int64_t row, auto product) {
+            auto rest = first;
+            first.n_out = 96, rest.n_out = n_out - 96, rest.w += 96 * row;
+            cudaMemset(out.p, 0, out.n * sizeof(float));
+            product(first, out.p), product(rest, out.p + 96);
+            return out.host();
+        };
         mx::mxfp8_rows(nullptr, m, dx.p, out.p, rows, err);
-        double e = row_error(out.host(), want, n_out);
+        const std::vector<float> few = out.host();
+        double e = row_error(few, want, n_out);
         expect(err.empty() && e < 2e-6, "mxfp8 rows" + shape + " error " + num(e));
+        expect(halves(m, mx::mxfp8_row_bytes(n_in), [&](const mx::Mxfp8& p, float* to) { mx::mxfp8_rows(nullptr, p, dx.p, to, rows, err, n_out); }) == few,
+               "mxfp8 rows: two halves side by side");
         mx::mxfp8_batch(nullptr, m, dx.p, out.p, rows, scratch.p, err);
         const std::vector<float> batch = out.host();
         e = row_error(batch, want, n_out);
@@ -178,6 +189,8 @@ void dense_products() {
             alone &= same(one.host(), 0, batch, static_cast<size_t>(r) * n_out, n_out);
         }
         expect(alone, "mxfp8 batch: a row alone has the same bits");
+        expect(halves(m, mx::mxfp8_row_bytes(n_in), [&](const mx::Mxfp8& p, float* to) { mx::mxfp8_batch(nullptr, p, dx.p, to, rows, scratch.p, err, n_out); }) == batch,
+               "mxfp8 batch: two halves side by side");
 
         std::vector<uint16_t> bw(static_cast<size_t>(n_out) * n_in);
         const std::vector<float> f = normal(bw.size(), 0.02f);
@@ -206,12 +219,16 @@ void dense_products() {
         expect(err.empty() && e < 2e-6, "bf16 rows" + shape + " error " + num(e));
         mx::bf16_rows(nullptr, bm, dx.p + 5 * n_in, one.p, 1, err);
         expect(same(one.host(), 0, bb, static_cast<size_t>(5) * n_out, n_out), "bf16 rows: a row alone has the same bits");
+        expect(halves(bm, n_in, [&](const mx::Bf16& p, float* to) { mx::bf16_rows(nullptr, p, dx.p, to, rows, err, n_out); }) == bb,
+               "bf16 rows: two halves side by side");
         mx::bf16_batch(nullptr, bm, dx.p, out.p, rows, scratch.p, err);
         const std::vector<float> bt = out.host();
         e = row_error(bt, want, n_out);
         expect(err.empty() && e < 5e-4, "bf16 batch" + shape + " error " + num(e));
         mx::bf16_batch(nullptr, bm, dx.p + static_cast<size_t>(130) * n_in, one.p, 1, scratch.p, err);
         expect(same(one.host(), 0, bt, static_cast<size_t>(130) * n_out, n_out), "bf16 batch: a row alone has the same bits");
+        expect(halves(bm, n_in, [&](const mx::Bf16& p, float* to) { mx::bf16_batch(nullptr, p, dx.p, to, rows, scratch.p, err, n_out); }) == bt,
+               "bf16 batch: two halves side by side");
     }
 }
 
