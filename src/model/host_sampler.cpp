@@ -71,24 +71,6 @@ float largest(const float* l, int n) {
     return *std::max_element(m, m + kLanes);
 }
 
-/// The sum of every token's weight: a million or more operations a draw, hence the build for AVX2 beside the plain one.
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
-__attribute__((target_clones("avx2", "default")))
-#endif
-double total_weight(const float* l, int n, double top, double temperature) {
-    double lane[kLanes] = {}, w[kBlock];
-    for (int from = 0; from < n; from += kBlock) {
-        const int m = std::min(kBlock, n - from);
-        for (int i = 0; i < m; ++i) w[i] = exp_neg((static_cast<double>(l[from + i]) - top) / temperature);
-        std::fill(w + m, w + kBlock, 0.0);
-        for (int i = 0; i < kBlock; i += kLanes)
-            for (int j = 0; j < kLanes; ++j) lane[j] += w[i + j];
-    }
-    double sum = 0.0;
-    for (const double x : lane) sum += x;
-    return sum;
-}
-
 /// The tokens best first, ties to the lower id. A draw needs few of them, so they are taken in bands below the best logit.
 class Ranked {
 public:
@@ -134,6 +116,24 @@ private:
 };
 
 }  // namespace
+
+/// A million or more operations a draw, hence the build for AVX2 beside the plain one.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((target_clones("avx2", "default")))
+#endif
+double softmax_sum(const float* l, int n, double top, double temperature) {
+    double lane[kLanes] = {}, w[kBlock];
+    for (int from = 0; from < n; from += kBlock) {
+        const int m = std::min(kBlock, n - from);
+        for (int i = 0; i < m; ++i) w[i] = exp_neg((static_cast<double>(l[from + i]) - top) / temperature);
+        std::fill(w + m, w + kBlock, 0.0);
+        for (int i = 0; i < kBlock; i += kLanes)
+            for (int j = 0; j < kLanes; ++j) lane[j] += w[i + j];
+    }
+    double sum = 0.0;
+    for (const double x : lane) sum += x;
+    return sum;
+}
 
 bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token,
                  std::string& err) {
@@ -181,7 +181,7 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
     if (listed < n_vocab)
         for (int i = 0; i < listed; ++i) total += weight(at(i));
     else
-        total = total_weight(logits, n_vocab, top, temperature);
+        total = softmax_sum(logits, n_vocab, top, temperature);
 
     int kept = listed;
     double mass = total;

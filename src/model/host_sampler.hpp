@@ -35,4 +35,9 @@ int short_list_len(const kernels::SamplerParams& p, const HostDraw& d, int n_voc
 /// sample_host's pick from a row's short_list_len() likeliest tokens, with or without others of the row beside them.
 bool sample_short(const ShortList& l, const kernels::SamplerParams& p, const HostDraw& d, int32_t& token, std::string& err);
 
+/// The sum over `n` values of exp((l[i] - top) / temperature), none above `top`, in vector code.  At temperature 1 and up to
+/// 4096 values it is within kSoftmaxSumError of the exact sum, relatively.
+double softmax_sum(const float* l, int n, double top, double temperature);
+inline constexpr double kSoftmaxSumError = 5e-13;
+
 }  // namespace basalt::model

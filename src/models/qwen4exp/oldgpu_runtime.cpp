@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "models/qwen4exp/host_routing.hpp"
 #include "models/qwen4exp/host_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "oldgpu/top_logits.hpp"
@@ -128,69 +129,6 @@ struct ExpertLayoutRow {
     uint64_t gu_bytes = 0;     // gate_up bytes inside one blob
     uint64_t down_bytes = 0;
 };
-
-// Host-side reference for the Qwen4 router (src/models/qwen4exp/kernels/router_top10.cu):
-//   softmax over ALL experts (float64 exp/sum, float inv, p[e] = float(exp[e] * inv)),
-//   stable descending top_k with ties broken by ASCENDING expert id,
-//   optional renormalisation of the selected weights with ggml's 2^-14 lower clamp.
-bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int top_k, bool renorm, std::vector<int32_t>& ids,
-                      std::vector<float>& weights, std::string& err) {
-    if (rows <= 0 || n_expert <= 0 || top_k <= 0 || top_k > n_expert || top_k > 64) {
-        err = "router: invalid geometry";
-        return false;
-    }
-    std::vector<double> ex(static_cast<size_t>(n_expert));
-    std::vector<float> p(static_cast<size_t>(n_expert));
-    for (int r = row0; r < row0 + rows; ++r) {
-        const float* l = logits + static_cast<size_t>(r) * static_cast<size_t>(n_expert);
-        float mx = -INFINITY;
-        for (int e = 0; e < n_expert; ++e) {
-            if (!std::isfinite(l[e])) {
-                err = "router: non-finite logit at row " + std::to_string(r) + " expert " + std::to_string(e);
-                return false;
-            }
-            if (l[e] > mx) mx = l[e];
-        }
-        for (int e = 0; e < n_expert; ++e) ex[static_cast<size_t>(e)] = std::exp(static_cast<double>(l[e]) - static_cast<double>(mx));
-        double sum = 0.0;
-        for (int e = 0; e < n_expert; ++e) sum += ex[static_cast<size_t>(e)];
-        const float inv = static_cast<float>(1.0 / sum);
-        for (int e = 0; e < n_expert; ++e) p[static_cast<size_t>(e)] = static_cast<float>(ex[static_cast<size_t>(e)] * static_cast<double>(inv));
-        // the top_k largest in order, the lowest expert first among equals: only a value above the last one kept goes in
-        float* w = weights.data() + static_cast<size_t>(r) * static_cast<size_t>(top_k);
-        int32_t* id = ids.data() + static_cast<size_t>(r) * static_cast<size_t>(top_k);
-        constexpr int kSpan = 16;
-        int kept = 0;
-        for (int from = 0; from < n_expert; from += kSpan) {
-            const int to = std::min(from + kSpan, n_expert);
-            float high = -INFINITY;
-            for (int e = from; e < to; ++e) high = p[static_cast<size_t>(e)] > high ? p[static_cast<size_t>(e)] : high;
-            if (kept == top_k && !(high > w[top_k - 1])) continue;
-            for (int e = from; e < to; ++e) {
-                const float v = p[static_cast<size_t>(e)];
-                if (kept == top_k && !(v > w[top_k - 1])) continue;
-                int at = kept < top_k ? kept++ : top_k - 1;
-                for (; at > 0 && v > w[at - 1]; --at) {
-                    w[at] = w[at - 1];
-                    id[at] = id[at - 1];
-                }
-                w[at] = v;
-                id[at] = e;
-            }
-        }
-        if (renorm) {
-            double s = 0.0;
-            for (int i = 0; i < top_k; ++i)
-                s += static_cast<double>(weights[static_cast<size_t>(r) * static_cast<size_t>(top_k) + static_cast<size_t>(i)]);
-            const double sc = std::max(s, 6.103515625e-05);
-            for (int i = 0; i < top_k; ++i) {
-                const size_t at = static_cast<size_t>(r) * static_cast<size_t>(top_k) + static_cast<size_t>(i);
-                weights[at] = static_cast<float>(static_cast<double>(weights[at]) / sc);
-            }
-        }
-    }
-    return true;
-}
 
 /// part(from, to, err) over [0, rows), a long chunk's rows spread over a few threads.
 template <class Part>
