@@ -4,6 +4,7 @@
 // conversions): matrix products go through backend_ext_gemm.cu, the kernels here do the steps between them, and every
 // launch is a pure enqueue on the caller's stream (capture-safe; no allocation, no synchronization, no host
 // readback).  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
+#include "basalt/backend/device.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "backend/common/expert_math.hpp"
@@ -597,9 +598,10 @@ __global__ void ple_history_kernel(PleKernelArgs a) {
     for (int64_t r = 0; r < H; ++r) hist[r] = r + a.rows < H ? hist[r + a.rows] : a.normalized[(r + a.rows - H) * a.D + ch];
 }
 
-/// The key and value rows: a few by the row products, which have the same bits.
+/// The key and value rows: a few by the row products, which have the bits of gemm out of the prompt arithmetic.  Before sm_70
+/// only: on newer cards nobody timed it.
 Result ple_products(backend::Device& device, const PleArgs& args, const MatView& key, const MatView& value, float* key_rows, float* value_rows) {
-    if (args.rows <= kRowTokens) {
+    if (device.caps().cc_major < 7 && args.rows <= kRowTokens && !cuda::prompt_arithmetic()) {
         const auto product = [&](const MatView& w, float* out) {
             RowProduct p;
             p.data = w.data, p.fmt = w.fmt, p.row_bytes = w.row_bytes;

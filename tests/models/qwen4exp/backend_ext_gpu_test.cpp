@@ -450,7 +450,9 @@ void test_gdn() {
 }
 
 /// Against the host, a row alone and in pieces, and the gate against its plain loop.  `f`: the key and value matrices' format.
-void test_ple(int N, QuantFormat f) {
+/// In the prompt arithmetic too the rows of a piece have the bits they have among more rows.
+void test_ple(int N, QuantFormat f, bool prompt = false) {
+    ext::cuda::prompt_arithmetic(prompt);
     const int rows = 10, hc = 4, D = hc * N, K = 4, dil = 3, H = (K - 1) * dil;
     const auto key = mat(f, D, N), val = mat(f, N, N), conv = mat(QuantFormat::F32, D, K, 0.3f);
     const std::vector<float> nk = randn(D), nq = randn(D), nc = randn(D), emb = randn(static_cast<size_t>(rows * N)),
@@ -496,8 +498,8 @@ void test_ple(int N, QuantFormat f) {
     bits("ple gated values" + width, fetch(reinterpret_cast<const float*>(scr), RD), fetch(gated, RD));
     bits("ple convolution input" + width, fetch(reinterpret_cast<const float*>(scr) + RD + RN, RD), fetch(normalized, RD));
     const auto gR = fetch(dR, R.size()), gh = fetch(dh, h0.size());
-    compare("ple R", gR, hR, 1e-4);
-    compare("ple history", gh, hh, 1e-4);
+    compare("ple R", gR, hR, prompt ? 5e-3 : 1e-4);
+    compare("ple history", gh, hh, prompt ? 5e-3 : 1e-4);
     put(dR, R);
     put(dh, h0);
     for (int r = 0; r < rows; ++r) call(r, 1);
@@ -508,6 +510,7 @@ void test_ple(int N, QuantFormat f) {
     for (const auto& [r0, n] : {std::pair{0, 7}, std::pair{7, 3}}) call(r0, n);   // fewer rows than the history holds
     same("ple R", fetch(dR, R.size()), gR);
     same("ple history", fetch(dh, h0.size()), gh);
+    ext::cuda::prompt_arithmetic(false);
     free_all();
 }
 
@@ -1106,6 +1109,7 @@ void test_prompt_products() {
         free_all();
     }
     test_prompt_hc();
+    for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::BF16}) test_ple(2048, f, true);
     std::vector<ExpertShape> shapes = with_every_type({{QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512}, {QuantFormat::IQ2_XXS, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::IQ2_XS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ2_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
@@ -1397,7 +1401,7 @@ void test_row_products_of_one_format() {
     };
     const struct { QuantFormat f; int rows, cols; } shapes[] = {
         {QuantFormat::F32, 70, 2048},    {QuantFormat::BF16, 256, 2048}, {QuantFormat::Q8_0, 1, 2560},   {QuantFormat::Q8_0, 256, 8192},
-        {QuantFormat::BF16, 3, 2048},    {QuantFormat::BF16, 2048, 512}, {QuantFormat::Q8_0, 4112, 2048}, {QuantFormat::Q6_K, 12288, 2048},
+        {QuantFormat::BF16, 3, 2048},    {QuantFormat::BF16, 2048, 512}, {QuantFormat::Q8_0, 4112, 2048}, {QuantFormat::Q6_K, 12288, 2048}, {QuantFormat::BF16, 300, 2080},
         {QuantFormat::Q8_0, 1022, 2048}, {QuantFormat::Q8_0, 2048, 512}, {QuantFormat::Q8_0, 600, 2080}, {QuantFormat::Q6_K, 8192, 256},
         {QuantFormat::Q6_K, 510, 2048},  {QuantFormat::Q5_K, 4096, 2048}, {QuantFormat::Q5_K, 300, 256}, {QuantFormat::Q4_K, 2048, 512},
         {QuantFormat::Q4_K, 70, 256}};
@@ -1420,22 +1424,25 @@ void test_row_products_of_one_format() {
                 all.push_back(p);
             }
     }
+    const auto together = [&](const std::string& what, const auto& take) {
+        std::vector<ext::RowProduct> some;
+        std::vector<size_t> of;
+        for (size_t i = 0; i < all.size() && some.size() < 20; ++i)
+            if (take(all[i])) some.push_back(all[i]), of.push_back(i);
+        for (size_t i = 0; i < some.size(); ++i) some[i].out = dev_zero<float>(want[of[i]].size());
+        products(some);
+        for (size_t i = 0; i < some.size(); ++i) bits("row products of " + what, fetch(some[i].out, want[of[i]].size()), want[of[i]]);
+    };
+    const auto long_q8 = [](const ext::RowProduct& p) { return p.fmt == QuantFormat::Q8_0 && p.cols >= 2048 && p.cols % 256 == 0 && p.rows <= 4096; };
+    const auto output_q6 = [](const ext::RowProduct& p) { return p.fmt == QuantFormat::Q6_K && p.rows >= 12288 && !p.as_bf16; };
+    together("long Q8_0 rows alone", long_q8);
+    together("Q6_K output matrices alone", output_q6);
+    together("long Q8_0 rows and Q6_K output matrices", [&](const ext::RowProduct& p) { return long_q8(p) || output_q6(p); });
     for (const QuantFormat f : {QuantFormat::F32, QuantFormat::BF16, QuantFormat::Q8_0, QuantFormat::Q6_K, QuantFormat::Q5_K, QuantFormat::Q4_K})
-        for (const bool round : {false, true}) {   // the format's products, and the long Q8_0 rows beside them
-            std::vector<ext::RowProduct> some;
-            std::vector<size_t> of;
-            for (size_t i = 0; i < all.size(); ++i) {
-                const bool long_rows = all[i].fmt == QuantFormat::Q8_0 && all[i].cols >= 2048 && all[i].cols % 256 == 0 && all[i].rows <= 4096;
-                const bool of_f = all[i].fmt == f && all[i].as_bf16 == round && (f != QuantFormat::Q6_K || all[i].cols <= 512);
-                if (some.size() < 20 && (of_f || long_rows)) some.push_back(all[i]), of.push_back(i);
-            }
-            for (size_t i = 0; i < some.size(); ++i) some[i].out = dev_zero<float>(want[of[i]].size());
-            products(some);
-            for (size_t i = 0; i < some.size(); ++i)
-                bits(std::string("row products of ") + backend::quant_format_name(f), fetch(some[i].out, want[of[i]].size()), want[of[i]]);
-        }
+        for (const bool round : {false, true})   // the format's products, and the long Q8_0 rows beside them
+            together(backend::quant_format_name(f), [&](const ext::RowProduct& p) { return (p.fmt == f && p.as_bf16 == round) || long_q8(p); });
     free_all();
-    for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::Q6_K, QuantFormat::Q5_K, QuantFormat::Q4_K}) {
+    for (const QuantFormat f : {QuantFormat::BF16, QuantFormat::Q8_0, QuantFormat::Q6_K, QuantFormat::Q5_K, QuantFormat::Q4_K}) {
         const auto m = mat(f, 8192, 256), wide = mat(f, 256, 2048), taps = mat(QuantFormat::F32, 256, 4, 0.5f);
         ext::RowProduct p = product(*m, dev(randn(256)), dev_zero<float>(2048), 1, ext::RowPost::HcMix);
         p.aux = dev(randn(8192)), p.scale = 0.25f;
