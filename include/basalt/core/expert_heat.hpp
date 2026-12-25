@@ -91,9 +91,10 @@ public:
         for (Places& p : coldest_) p = {};
         queue_all();
     }
-    /// The lent places are back, empty: take() gives them out first.
-    void reclaim() {
-        for (size_t s = 0; s < lent_.size(); ++s)
+    /// The lent ones of the places [from, to) are back, empty: take() gives them out first.
+    void reclaim(int64_t from = 0, int64_t to = std::numeric_limits<int64_t>::max()) {
+        const size_t end = std::min(lent_.size(), static_cast<size_t>(to));
+        for (size_t s = static_cast<size_t>(from); s < end; ++s)
             if (std::exchange(lent_[s], uint8_t{0}) != 0) empty_.push_back(static_cast<int32_t>(s));
     }
 
