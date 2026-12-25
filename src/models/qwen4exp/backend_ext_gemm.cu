@@ -6,6 +6,7 @@
 // backend/common/expert_math.hpp, so neither grouping reaches the result.  Plain sm_60+ CUDA.
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
+#include "oldgpu/load_kernels.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -510,6 +511,16 @@ Result gemm(cudaStream_t s, const detail::MatView& w, const float* x, float* out
         if constexpr (rounds_to_bf16(F))
             if (w.as_bf16) return launch<F, true>(s, w, x, out, rows, what);
         return launch<F, false>(s, w, x, out, rows, what);
+    });
+}
+
+void load_gemm(QuantFormat fmt) {
+    (void) for_format(fmt, "gemm", []<QuantFormat F>() -> Result {
+        if constexpr (F == QuantFormat::BF16)
+            if (tiles_are_faster()) oldgpu::load_kernels(gemm_tile_kernel);
+        if constexpr (Lane<F>::kSpan == 32) oldgpu::load_kernels(gemm_wide_kernel<F, false>);
+        oldgpu::load_kernels(gemm_kernel<F, false, kGroup>, gemm_kernel<F, false, 1>);
+        return {};
     });
 }
 

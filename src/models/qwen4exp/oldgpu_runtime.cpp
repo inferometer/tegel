@@ -2076,6 +2076,13 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         pa.rows = piece_rows_;
         pa.items = kItemsPerCall;
         pa.cols = std::max<int64_t>({gm_.n_embd, gm_.n_ff, gm_.shared_ff, gm_.n_head * gm_.head_dim, gm_.ssm_value_dim});
+        for (const WeightPlan* w : resolved_plans_) pa.matrices.emplace_back(stored_format(*w), w->rows);
+        for (int64_t l = lo_; l < hi_; ++l) {
+            const auto& e = layers_[static_cast<size_t>(l)].cpu;
+            pa.experts.push_back({e.gate_up_fmt, e.down_fmt, e.n_embd, e.n_ff});
+        }
+        pa.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
+        pa.fp32 = fp32_attention_;
         const backend::Result r = ext_.prompt_products(device_, pa);
         if (!r.ok() && r.status != backend::Status::Refused) return check_result(r, "prompt products");
         prompt_products_ = r.ok();

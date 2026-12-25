@@ -17,5 +17,7 @@ uint64_t prompt_qsa_scratch_bytes(int64_t rows, int64_t cap);
 /// The attention of qsa_prompt_attn over the pools as they are; the caller has appended the rows and checked the
 /// arguments.  A row's bits depend on its place in the call.
 backend::Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args);
+/// Loads its kernels for these K/V; `cores`: with tensor cores.
+void load_prompt_qsa(QsaKvMode mode, bool cores);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

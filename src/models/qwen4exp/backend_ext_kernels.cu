@@ -12,6 +12,7 @@
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
+#include "oldgpu/load_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -801,6 +802,12 @@ Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t byte
 }
 
 const Ops& phase1_ops() { return portable_ops(); }
+void load_block_kernels() {
+    oldgpu::load_kernels(rms_norm_kernel, rope_kernel, hc_norm_kernel, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
+                         gdn_qk_norm_kernel, gdn_recurrence_kernel<kGdnState>, gdn_close_kernel, fetch_table_kernel, ple_gate_kernel,
+                         ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel);
+}
+
 }  // namespace cuda
 
 }  // namespace basalt::models::qwen4exp::backend_ext

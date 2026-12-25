@@ -8,6 +8,7 @@
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
+#include "oldgpu/load_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -830,6 +831,11 @@ Result qsa_decode_attn_op(backend::Device& d, const QsaAttnPlan& plan, const Qsa
 
 Result qsa_prompt_attn_op(backend::Device& d, const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     return qsa_attention_forward(d, plan, args, true, "qsa_prompt_attn");
+}
+
+void load_qsa_kernels(QsaKvMode mode) {
+    oldgpu::load_kernels(qsa_index_append_kernel, qsa_select_scores_kernel, qsa_select_topk_kernel);
+    mode == QsaKvMode::INT8 ? oldgpu::load_kernels(qsa_append_int8_kernel) : oldgpu::load_kernels(qsa_append_f16_kernel);
 }
 
 }  // namespace cuda

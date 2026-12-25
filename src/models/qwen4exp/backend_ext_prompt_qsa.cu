@@ -8,6 +8,7 @@
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include "models/qwen4exp/backend_ext_math.cuh"
+#include "oldgpu/load_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -608,6 +609,12 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     if (e = cudaGetLastError(); e != cudaSuccess)
         return backend::error(std::string("qwen4exp extension: qsa_prompt_attn: ") + cudaGetErrorString(e));
     return {};
+}
+
+void load_prompt_qsa(QsaKvMode mode, bool cores) {
+    const bool int8 = mode == QsaKvMode::INT8;
+    oldgpu::load_kernels(qsa_union_kernel, cores ? (int8 ? qsa_union_attn_kernel<true> : qsa_union_attn_kernel<false>)
+                                                 : (int8 ? qsa_union_fp32_kernel<true> : qsa_union_fp32_kernel<false>));
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda
