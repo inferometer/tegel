@@ -18,6 +18,9 @@ bool cpu_expert_rows_avx2(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, 
 /// out[i] = silu(g[i]) * u[i].
 void cpu_expert_swiglu_avx2(const float* g, const float* u, float* out, int n);
 
+/// out[i] = swiglu_softcapped(g[i], u[i], gate_cap, up_cap) of expert_math.hpp.
+void cpu_expert_swiglu_softcapped_avx2(const float* g, const float* u, float* out, float gate_cap, float up_cap, int n);
+
 /// x[i] = relu2_capped(x[i], cap) of expert_math.hpp.
 void cpu_expert_relu2_capped_avx2(float* x, float cap, int n);
 

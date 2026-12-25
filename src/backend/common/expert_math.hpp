@@ -5,7 +5,7 @@
 //   * a row dot keeps 32 FP32 lanes (lane l takes elements l, l + 32, ... with one FMA each) and adds them pairwise at
 //     distance 16, 8, 4, 2, 1;
 //   * a weight is rounded as in lowbit_decode.hpp (K-quants with a minimum use one FMA);
-//   * SiLU and the capped squared ReLU are the polynomials below, built from FMAs only.
+//   * SiLU, the capped squared ReLU and the soft-capped SwiGLU are the polynomials below, built from FMAs only.
 #pragma once
 
 #include <cmath>
@@ -61,8 +61,8 @@ EXPERT_HD inline float pow2(int32_t n) {
 #endif
 }
 
-/// x / (1 + exp(-x)), the exponent clamped to the normal range.
-EXPERT_HD inline float silu(float x) {
+/// 1 + exp(-x), the exponent clamped to the normal range.
+EXPERT_HD inline float one_plus_exp_neg(float x) {
     float y = -x;
     y = y < kExpLo ? kExpLo : y;
     y = y > kExpHi ? kExpHi : y;
@@ -73,12 +73,13 @@ EXPERT_HD inline float silu(float x) {
 #endif
     float r = fma32(n, -kLn2Hi, y);
     r = fma32(n, -kLn2Lo, r);
-    return x / fma32(exp_poly(r), pow2(static_cast<int32_t>(n)), 1.0f);
+    return fma32(exp_poly(r), pow2(static_cast<int32_t>(n)), 1.0f);
 }
+/// x / (1 + exp(-x)).
+EXPERT_HD inline float silu(float x) { return x / one_plus_exp_neg(x); }
 
-/// max(cap * tanh(x / cap), 0)^2.  tanh(y) = m / (m + 2) with m = exp(2y) - 1, which keeps small y exact.
-EXPERT_HD inline float relu2_capped(float x, float cap) {
-    if (!(x > 0.0f)) return 0.0f;
+/// cap * tanh(x / cap) for x >= 0.  tanh(y) = m / (m + 2) with m = exp(2y) - 1, which keeps small y exact.
+EXPERT_HD inline float softcap_positive(float x, float cap) {
     float y = 2.0f * (x / cap);
     y = y > kTanhHi ? kTanhHi : y;
 #if defined(__CUDA_ARCH__)
@@ -90,8 +91,19 @@ EXPERT_HD inline float relu2_capped(float x, float cap) {
     r = fma32(n, -kLn2Lo, r);
     const float scale = pow2(static_cast<int32_t>(n));
     const float m = fma32(exp_slope(r) * r, scale, scale - 1.0f);
-    const float v = cap * (m / (m + 2.0f));
+    return cap * (m / (m + 2.0f));
+}
+/// max(cap * tanh(x / cap), 0)^2.
+EXPERT_HD inline float relu2_capped(float x, float cap) {
+    if (!(x > 0.0f)) return 0.0f;
+    const float v = softcap_positive(x, cap);
     return v * v;
+}
+/// cap * tanh(x / cap).
+EXPERT_HD inline float softcap(float x, float cap) { return x < 0.0f ? -softcap_positive(-x, cap) : softcap_positive(x, cap); }
+/// softcap(g) / (1 + exp(-g)) * softcap(u): SwiGLU with a cap on each factor.
+EXPERT_HD inline float swiglu_softcapped(float g, float u, float gate_cap, float up_cap) {
+    return softcap(g, gate_cap) / one_plus_exp_neg(g) * softcap(u, up_cap);
 }
 
 }  // namespace basalt::backend::expert_math
