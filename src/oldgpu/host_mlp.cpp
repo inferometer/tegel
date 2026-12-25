@@ -44,7 +44,7 @@ HostMlps::~HostMlps() {
 }
 
 void share_with_cpu(Mlp& m) {
-    for (Matrix* x : {&m.gate, &m.up, &m.down}) x->on_cpu = row_product_takes(static_cast<backend::QuantFormat>(x->type), x->n_in);
+    for (Matrix* x : {&m.gate, &m.up, &m.down}) x->on_cpu = x->scales == nullptr && row_product_takes(static_cast<backend::QuantFormat>(x->type), x->n_in);
 }
 
 size_t HostMlps::bytes(const Mlp& m) {
@@ -113,7 +113,7 @@ bool HostMlps::used(int i, cudaStream_t s, std::string& err) {
 
 bool HostMlps::run(int i, const float* x, float* y, int rows, int threads, std::string& err) {
     const Mlp& m = mlps_[static_cast<size_t>(i)].m;
-    const auto host = [](const Matrix& w) { return backend::common::CpuMatrix{static_cast<backend::QuantFormat>(w.type), w.w, w.n_out, w.n_in}; };
+    const auto host = [](const Matrix& w) { return backend::common::CpuMatrix{static_cast<backend::QuantFormat>(w.type), w.w, w.n_out, w.n_in, w.scale}; };
     const backend::Result r = backend::common::run_cpu_swiglu(host(m.gate), host(m.up), host(m.down), x, y, rows, threads);
     if (!r.ok()) err = r.message;
     return r.ok();

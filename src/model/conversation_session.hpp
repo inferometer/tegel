@@ -108,6 +108,8 @@ public:
     virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
     virtual std::vector<ModelSession::CardExperts> card_experts() const = 0;
+    /// ModelSession::off_card_expert_share(): the share of the routed experts no card has a place for.
+    virtual double off_card_expert_share() const { return 0.0; }
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
     virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;

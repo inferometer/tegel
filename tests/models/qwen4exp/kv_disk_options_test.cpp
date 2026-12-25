@@ -1,4 +1,5 @@
-// tests/models/qwen4exp/kv_disk_options_test.cpp - CLI validation coverage for --kv-disk (CPU only).
+// tests/models/qwen4exp/kv_disk_options_test.cpp - CLI validation coverage for --kv-disk, and when an old-GPU server
+// without the draft layer fills windows by lookup (CPU only).
 #include "basalt/models/qwen4exp/options.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 
@@ -119,6 +120,30 @@ int main() {
         if (!expect_err(o, false, "--no-prompt-split", "peer without no-prompt-split")) ++fail;
         o.no_prompt_split = true;
         if (!expect_null(o, false, "peer with no-prompt-split")) ++fail;
+    }
+
+    // An old-GPU server without the draft layer: lookup windows only when asked for.
+    {
+        const auto windows = [](bool suffix_given, int suffix, bool spec_given, int spec, bool reproducible, bool serve = true) {
+            Options o;
+            o.serve = serve;
+            o.reproducible = reproducible;
+            if (suffix_given) o.suffix_draft = suffix, o.suffix_draft_given = true;
+            if (spec_given) o.spec = spec, o.spec_given = true;
+            return cli::oldgpu_lookup_windows(o);
+        };
+        const bool ok = !windows(false, 0, false, 0, false)        // nothing given
+                        && windows(true, 3, false, 0, false)       // --suffix-draft 3
+                        && !windows(true, 0, false, 0, false)      // --suffix-draft 0
+                        && !windows(false, 0, true, 1, false)      // --spec 1
+                        && windows(false, 0, true, 4, false)       // --spec 4
+                        && !windows(true, 0, true, 4, false)       // --spec 4 --suffix-draft 0
+                        && !windows(true, 3, false, 0, true)       // --reproducible
+                        && !windows(true, 3, false, 0, false, false);   // basalt generate
+        if (!ok) {
+            std::fprintf(stderr, "FAIL lookup windows of an old-GPU server\n");
+            ++fail;
+        }
     }
 
     std::printf("qwen4exp_kv_disk_options_test: %s\n", fail == 0 ? "PASS" : "FAIL");

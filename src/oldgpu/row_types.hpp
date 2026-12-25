@@ -1,0 +1,38 @@
+// src/oldgpu/row_types.hpp - the types of an expert's rows that row_experts.hpp reads, for host code too.
+#pragma once
+
+#include "basalt/backend/types.hpp"
+
+#include <cstdint>
+#include <string>
+
+/// X(name) for each, a QuantFormat.
+#define OLDGPU_ROW_FORMATS(X) \
+    X(Q8_0) X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) \
+    X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ4_NL) X(IQ4_XS) X(Q2_0) \
+    X(IQ1_S) X(IQ1_M) X(NVFP4) X(MXFP4) X(MXFP8) X(F32) X(F16) X(BF16)
+
+namespace basalt::oldgpu {
+
+/// What row_experts does not read of experts of these ggml types, by its side of the expert; empty when it reads them.
+/// NVFP4 goes with itself only, in gated experts.
+inline std::string experts_refused(int up_type, int down_type, bool gated) {
+    using backend::QuantFormat;
+    const auto format = [](int type) { return type < 0 || type > 65535 ? QuantFormat::Unknown : backend::quant_format_from_type(static_cast<uint16_t>(type)); };
+    const auto read = [&](int type) {
+        switch (format(type)) {
+#define KNOWN(F) case QuantFormat::F:
+            OLDGPU_ROW_FORMATS(KNOWN)
+#undef KNOWN
+            return true;
+            default: return false;
+        }
+    };
+    const bool up = read(up_type), down = read(down_type), nvfp4 = format(up_type) == QuantFormat::NVFP4;
+    if (up && down && nvfp4 == (format(down_type) == QuantFormat::NVFP4) && (gated || !nvfp4)) return {};
+    const auto in = [&](int type) { return " in " + (format(type) == QuantFormat::Unknown ? "ggml type " + std::to_string(type) : std::string(backend::quant_format_name(format(type)))); };
+    const std::string ups = (gated ? "gate and up rows" : "ungated up rows") + in(up_type), downs = "down rows" + in(down_type);
+    return (up && !down ? downs : down && !up ? ups : ups + " with " + downs) + " are not supported";
+}
+
+}  // namespace basalt::oldgpu

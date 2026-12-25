@@ -517,6 +517,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         const basalt::core::GpuLeftRunningExit left_running;
         basalt::model::LoadRequest lreq;
         if (std::string err; !load_request(o, model_file, *adapter, lreq, err)) return fatal_start_error(err);
+        if (o.serve && o.prompt_cache > 0)
+            lreq.hold_checkpoints = [&o](uint64_t state, int64_t context) { basalt::program::serve::hold_checkpoints(o, state, context); };
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it

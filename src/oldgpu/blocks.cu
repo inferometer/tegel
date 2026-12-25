@@ -55,6 +55,15 @@ __global__ void add_kernel(float* __restrict__ x, const float* __restrict__ upda
     if (i < count) x[i] += update[i];
 }
 
+/// A block has kThreads values of a row.
+__global__ void scale_rows_kernel(float* __restrict__ x, int n, int64_t ld, float by, const float* __restrict__ of_each) {
+    const int i = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    float& v = x[static_cast<int64_t>(blockIdx.y) * ld + i];
+    v *= by;
+    if (of_each != nullptr) v *= of_each[i];
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ gate, float* __restrict__ up, int64_t count) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
     if (i < count) up[i] = backend::expert_math::silu(gate[i]) * up[i];
@@ -89,6 +98,12 @@ void add(float* x, const float* update, int64_t count, cudaStream_t st) {
     if (count <= 0) return;
     add_kernel<<<blocks(count), kThreads, 0, st>>>(x, update, count);
     check("add");
+}
+
+void scale_rows(float* x, int rows, int n, int64_t ld, float by, const float* of_each, cudaStream_t st) {
+    if (rows <= 0 || n <= 0) return;
+    scale_rows_kernel<<<dim3(blocks(n), static_cast<unsigned>(rows)), kThreads, 0, st>>>(x, n, ld, by, of_each);
+    check("scale_rows");
 }
 
 void swiglu(const float* gate, float* up, int64_t count, cudaStream_t st) {

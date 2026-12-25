@@ -7,6 +7,16 @@
 
 namespace basalt::models::qwen4exp {
 
+/// Why the cards of a split read a short prompt in turns; null when each helps the other.  `tensor_cores`: both have them
+/// (core::devices_tensor_cores()); `formats`: some layer's experts are of formats whose products have the same bits on both; `pinned`:
+/// both cards' experts lie in page-locked RAM.
+inline const char* works_in_turns(bool tensor_cores, bool formats, bool pinned) {
+    if (!tensor_cores) return "one of them has no tensor cores";
+    if (!formats) return "the experts' formats are not computed alike on both";
+    if (!pinned) return "the experts are read from the file";
+    return nullptr;
+}
+
 /// A card's link: microseconds until it is free, and for one expert more.
 struct HelpLink {
     double busy = 0.0;

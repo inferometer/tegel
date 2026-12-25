@@ -21,7 +21,7 @@ from serve.handler import serve
 from serve.models import deepseek41_encoding as enc
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.service import Service
-from serve.service_prompt import OMITTED_IMAGE
+from serve.service_prompt import NO_VISION, OMITTED_IMAGE, UNSEEN_IMAGE
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,7 +32,6 @@ A, B, C = ("data:image/png;base64," + base64.b64encode(data).decode() for data i
 BAD = "data:image/png;base64," + base64.b64encode(PNG + b"BAD").decode()     # bytes the encoder refuses
 MODEL = "basalt"
 POLICY = "refused by server policy"
-NO_VISION = "this server was started without image input (--vision), so it cannot read images"
 
 
 class Qwen:
@@ -339,7 +338,7 @@ class Refusals(Base):
         for dialect, api, path, build in CASES:
             with self.subTest(dialect=dialect.name, api=api):
                 post, engine, _ = self.serve(dialect, vision=False)
-                self.refused(post, path, build({"a": [text("RA"), image(A)]}), NO_VISION)
+                self.refused(post, path, build({"a": [text("RA")]}, user=[text("NEXT"), image(A)]), NO_VISION)
                 self.assertEqual(engine.requests, [])
 
     def test_a_system_image_is_refused(self):
@@ -430,12 +429,23 @@ class History(Base):
             status, raw = post(path, body, headers)
         return status, raw, log.getvalue()
 
-    def assertLeftOut(self, dialect, engine, log, *pieces):
-        self.assertIn(OMITTED_IMAGE, self.view(dialect, engine.requests[-1][0]))
+    def assertLeftOut(self, dialect, engine, log, *pieces, note=OMITTED_IMAGE):
+        self.assertIn(note, self.view(dialect, engine.requests[-1][0]))
         self.assertInOrder(self.view(dialect, engine.requests[-1][0]), *pieces)
         self.assertEqual(sum("was left out of the prompt" in line and line.startswith("[server] warning: ")
                              for line in log.splitlines()), 1, log)
         self.assertNotIn("[server] error: ", log)
+
+    def test_without_vision_a_results_picture_becomes_a_note(self):
+        for dialect, api, path, build in CASES:
+            for parts, user in (([text("RA"), image(A), text("RB")], None), ([image(A)], None), ([text("RA"), image(A)], [text("NEXT")])):
+                with self.subTest(dialect=dialect.name, api=api, parts=len(parts), user=user):
+                    post, engine, _ = self.serve(dialect, vision=False)
+                    status, raw, log = self.post_logged(post, path, build({"a": parts}, user=user))
+                    self.assertEqual(status, 200, raw)
+                    pieces = [UNSEEN_IMAGE if "i" in p else p["t"] for p in parts + (user or [])]
+                    self.assertLeftOut(dialect, engine, log, *pieces, note=UNSEEN_IMAGE)
+                    self.assertIn(NO_VISION, log)
 
     def test_an_earlier_picture_the_encoder_refuses_becomes_a_note(self):
         for dialect, api, path, build in CASES:

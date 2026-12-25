@@ -1,11 +1,15 @@
 // tests/models/qwen4exp/oldgpu_help_rule_test.cpp - what the idle card of a split takes of a layer's experts.
+#include "basalt/core/tensor_cores.hpp"
 #include "models/qwen4exp/oldgpu_help_rule.hpp"
 
+#include <array>
 #include <cstdio>
+#include <string_view>
 
 using basalt::models::qwen4exp::Help;
 using basalt::models::qwen4exp::HelpLink;
 using basalt::models::qwen4exp::share_experts;
+using basalt::models::qwen4exp::works_in_turns;
 
 namespace {
 int failed = 0;
@@ -41,6 +45,16 @@ int main() {
             const double end = a.busy + static_cast<double>(own) * 140.0 + rows * 2.6;
             check(end <= a.busy + static_cast<double>(rest.size() + 16) * 140.0 + 1e-6, "the owner's link has no more to carry than alone");
         }
+    // which pairs of cards help each other
+    using basalt::core::CardChip;
+    const CardChip rtx3070{86, 46, "NVIDIA GeForce RTX 3070"}, rtx2070s{75, 40, "NVIDIA GeForce RTX 2070 SUPER"}, gtx1660{75, 22, "NVIDIA GeForce GTX 1660"},
+        gtx1080{61, 20, "NVIDIA GeForce GTX 1080"}, v100{70, 80, "Tesla V100"};
+    const auto turns = [](CardChip a, CardChip b, bool formats = true, bool pinned = true) { return works_in_turns(basalt::core::all_have_tensor_cores(std::array{a, b}), formats, pinned); };
+    check(turns(rtx3070, rtx2070s) == nullptr && turns(rtx2070s, rtx3070) == nullptr, "an RTX 30 and an RTX 20 help each other");
+    for (const CardChip& c : {gtx1660, gtx1080, v100})
+        for (const char* why : {turns(rtx3070, c), turns(c, rtx3070), turns(rtx2070s, c)})
+            check(why != nullptr && std::string_view(why).find("tensor cores") != std::string_view::npos, "a GTX 1660, a GTX 1080 and a V100 beside an RTX card are refused with the reason");
+    check(turns(rtx3070, rtx2070s, false) != nullptr && turns(rtx3070, rtx2070s, true, false) != nullptr, "other formats and experts in the file are refused");
     std::printf(failed ? "oldgpu_help_rule_test: %d FAILED\n" : "oldgpu_help_rule_test: ok\n", failed);
     return failed != 0;
 }

@@ -2,6 +2,7 @@
 #include "oldgpu/experts.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -129,7 +130,7 @@ void RoutedExperts::to_ram_forms() {
         }
     };
     std::vector<std::jthread> crew;
-    for (unsigned t = 1; t < std::thread::hardware_concurrency(); ++t) crew.emplace_back(work);
+    for (int t = kernels::cpu::threads_in_quota(static_cast<int>(std::thread::hardware_concurrency())); t > 1; --t) crew.emplace_back(work);   // and this one
     work();
 }
 
