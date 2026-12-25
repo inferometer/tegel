@@ -10,7 +10,7 @@ broken on the development machine. Which quantization types run fast is in [TENS
 | `TEGEL_PROFILE` | resolved from | `CMAKE_CUDA_ARCHITECTURES` | per-arch backend libs | notes |
 | --- | --- | --- | --- | --- |
 | `auto` (default) | CUDA < 13 -> `legacy`; CUDA >= 13 -> `modern` | profile default | profile default | see below |
-| `legacy` | explicit | `60-real;61-real;70-real;72-real;75-real;80-real;86-real` | `pascal` (`60/61`), `volta` (`70/72`), `turing` (`75`), `ampere` (`80/86`) | CUDA 12.9 only; cuBLAS 12 has sm_60/61/70/75/80/86 |
+| `legacy` | explicit | `60-real;61-real;70-real;72-real;75-real;80-real;86-real` | `pascal` (`60/61`), `volta` (`70/72`), `turing` (`75`), `ampere` (`80/86`) | CUDA 12.9 only; cuBLAS 12 has sm_60/61/70/75/80/86. Volta compiles and passes the host tests, but no kernel has run on a Volta card |
 | `modern` | explicit | `75-real;80-real;86-real` | `turing` (`75`), `ampere` (`80/86`) | CUDA 13 or newer; no Pascal/Volta |
 | `upstream` | explicit | upstream default `120`/`121` | none (host backend core only) | upstream Basalt single-CC donor/reference build; accepts CUDA >= 13.0.2 as upstream requires |
 
