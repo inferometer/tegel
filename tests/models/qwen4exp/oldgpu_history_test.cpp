@@ -156,10 +156,12 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
     const int64_t in_prompt = history.fetched(), calls = cut;
     for (const int n : {75, 40, 9}) rows_at(pos, n, true, 1), pos += n;
     for (int i = 0; i < 60; ++i) rows_at(pos, 1 + i % 4, false, 1), pos += 1 + i % 4;
-    pos -= 150;   // back to a kept state, its history written over in RAM or not
-    check(history.forget(err), name + ": forget");
-    for (int i = 0; i < 30; ++i) rows_at(pos, 1, false, 1), ++pos;
-    rows_at(pos, 200, true, 1);
+    for (const bool written_over : {false, true}) {   // an edit goes back over cells the card still holds; a chat that returns has others in RAM
+        pos -= 150;
+        if (written_over) check(history.forget(err), name + ": forget");
+        for (int i = 0; i < 30; ++i) rows_at(pos, 1, false, 1), ++pos;
+        rows_at(pos, 200, true, 1), pos += 200;
+    }
     std::printf("  %s: %lld blocks fetched for %d prompt rows in %lld calls, %lld after\n", name.c_str(), static_cast<long long>(in_prompt), pos / kPiece * kPiece,
                 static_cast<long long>(calls), static_cast<long long>(history.fetched()));
 
@@ -180,6 +182,23 @@ void conversation(backend::Device& device, cudaStream_t stream, ext::QsaKvMode m
         }
         std::printf("  %s: a decoded row's fetch, %s: %.1f us\n", name.c_str(), cold ? "none of its blocks on the card" : "all on the card", us);
     }
+}
+
+/// A refused allocation leaves nothing behind, and the history can still be opened.
+void refused(cudaStream_t stream) {
+    History::Shape s;
+    s.qsa.n_head = H, s.qsa.n_head_kv = KV, s.qsa.head_dim = D, s.qsa.page_size = kPage;
+    s.cells = 24576, s.cap = kCap, s.places = 5120, s.layers = 1;
+    const uint64_t bytes = History::bytes(s.qsa, s.mode, s.cells);
+    std::vector<int32_t> order(static_cast<size_t>(s.cells / kPage));
+    std::iota(order.begin(), order.end(), 0);
+    History h;
+    std::string err;
+    check(!h.take_ram(bytes, err, [](void**, size_t, unsigned) { return cudaErrorMemoryAllocation; }) && !err.empty(), "a refusal is reported");
+    check(!h.on() && h.ram_bytes() == 0, "a refusal holds nothing");
+    check(h.take_ram(bytes, err) && h.ram_bytes() == bytes && !h.on(), "the RAM is taken before the card's part");
+    check(!h.take_ram(bytes, err, [](void**, size_t, unsigned) { return cudaErrorMemoryAllocation; }) && h.ram_bytes() == 0, "a refusal lets go of what was held");
+    check(h.take_ram(bytes, err) && h.open(s, order.data(), stream, err) && h.on() && h.ram_bytes() == bytes, "open() uses it");
 }
 
 /// Where the K/V of 128K tokens goes: `places` experts are on the card with the K/V in VRAM.
@@ -223,6 +242,7 @@ int main(int argc, char** argv) {
     cu(cudaSetDevice(ordinal), "cudaSetDevice");
     cudaStream_t stream = nullptr;
     cu(cudaStreamCreate(&stream), "stream");
+    refused(stream);
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         ext::QsaShape s;
         s.n_head = H, s.n_head_kv = KV, s.head_dim = D, s.page_size = kPage;

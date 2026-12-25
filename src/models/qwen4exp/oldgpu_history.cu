@@ -154,24 +154,31 @@ uint64_t History::bytes(const backend_ext::QsaShape& s, QsaKvMode mode, int64_t 
     return mode == QsaKvMode::F16 ? 4 * values : 2 * values + values / 64 * 4;
 }
 
+bool History::take_ram(uint64_t bytes, std::string& err, HostAlloc alloc) {
+    close();
+    void* ram = nullptr;
+    if (!good(alloc(&ram, bytes, cudaHostAllocDefault), "its page-locked RAM", err)) return false;
+    ram_ = static_cast<uint8_t*>(ram);
+    ram_bytes_ = bytes;
+    return true;
+}
+
 bool History::open(const Shape& s, const int32_t* in_order, cudaStream_t stream, std::string& err) {
     s_ = s;
     stream_ = stream;
     blocks_ = (s.cells + s.qsa.page_size - 1) / s.qsa.page_size;
     if (s.places < least_places(s.qsa, s.cap)) return err = "the attention history needs room for " + std::to_string(least_places(s.qsa, s.cap)) + " blocks a layer on the card", false;
     const uint64_t layer_ram = bytes(s.qsa, s.mode, s.cells), layer_card = bytes(s.qsa, s.mode, s.places * s.qsa.page_size);
-    ram_bytes_ = layer_ram * static_cast<uint64_t>(s.layers);
+    if (const uint64_t ram = layer_ram * static_cast<uint64_t>(s.layers); (ram_ == nullptr || ram_bytes_ != ram) && !take_ram(ram, err)) return false;
     max_groups_ = 65535 / kTogether + 1;
     const int64_t a_layer = blocks_ + 2 * s.places + kState, shared = s.places + blocks_ + max_groups_;
     table_bytes_ = static_cast<uint64_t>(s.layers * a_layer + shared) * 4;
     card_bytes_ = layer_card * static_cast<uint64_t>(s.layers) + table_bytes_;
     auto& memory = backend::WeightMemory::instance();
-    void *ram = nullptr, *card = nullptr, *tables = nullptr, *counts = nullptr;
-    const bool ok = good(cudaHostAlloc(&ram, ram_bytes_, cudaHostAllocDefault), "its page-locked RAM", err) &&
-                    good(cudaHostAlloc(&counts, static_cast<size_t>(max_groups_) * 4, cudaHostAllocDefault), "its page-locked RAM", err) &&
+    void *card = nullptr, *tables = nullptr, *counts = nullptr;
+    const bool ok = good(cudaHostAlloc(&counts, static_cast<size_t>(max_groups_) * 4, cudaHostAllocDefault), "its page-locked RAM", err) &&
                     good(memory.alloc(&card, layer_card * static_cast<uint64_t>(s.layers)), "its blocks on the card", err) &&
                     good(memory.alloc(&tables, table_bytes_), "its tables on the card", err);
-    ram_ = static_cast<uint8_t*>(ram);
     vram_ = static_cast<uint8_t*>(card);
     tables_ = static_cast<int32_t*>(tables);
     h_counts_ = static_cast<int32_t*>(counts);
@@ -205,6 +212,7 @@ void History::close() {
     if (h_counts_ != nullptr) (void) cudaFreeHost(h_counts_);
     vram_ = ram_ = nullptr;
     tables_ = h_counts_ = nullptr;
+    ram_bytes_ = 0;
     layers_.clear();
 }
 

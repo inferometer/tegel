@@ -37,6 +37,9 @@ public:
     /// Places that serve every call: eight rows of a prompt, which are attended to together, may share no block.
     static int64_t least_places(const backend_ext::QsaShape& s, int64_t cap) { return kTogether * blocks_a_row(s, cap); }
 
+    /// Page-locks the RAM of all layers, which open() then uses; `alloc` as cudaHostAlloc. Nothing is held after a refusal.
+    using HostAlloc = cudaError_t (*)(void**, size_t, unsigned);
+    bool take_ram(uint64_t bytes, std::string& err, HostAlloc alloc = cudaHostAlloc);
     bool open(const Shape& s, const int32_t* in_order, cudaStream_t stream, std::string& err);
     void close();
     bool on() const { return !layers_.empty(); }
