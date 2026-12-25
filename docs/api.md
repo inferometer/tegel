@@ -37,12 +37,14 @@ check that both pages still render.
   A call cut off that way is not reported as finished: the reply ends with `finish_reason: "length"` (Messages:
   `stop_reason: "max_tokens"`), and the arguments a client was already streamed stay incomplete JSON. Two exceptions, so check the
   reason before you run a call: a file that quotes closing tags (`</parameter></function></tool_call>`) with no opening before them
-  counts as finished when the cut falls right behind them, and the streamed arguments of other call formats (among them Muse
-  Glimmer, Inkling, DeepSeek and Gemma 4) are closed into valid JSON at the cut.
+  counts as finished when the cut falls right behind them, and the streamed arguments of some other call formats (DeepSeek, Gemma 4,
+  GLM-5.3-Flash, Hy4-flash and ERNIE-5.5-Flash) are closed into valid JSON at the cut.
   In a reply the model ended, a file that quotes the opening of a call (`<tool_call><function=…><parameter=…>`) is written as it
   stands, unless other text and the opening of a call follow it: the file may then quote a whole call, and would be cut at its end.
   Such a file, then prose, then a second call in the same reply therefore gives neither call (streaming: the first stays unfinished);
   with nothing but white space between the two calls, both are given.
+  Inkling 2 Mini's markers (`<|end_message|>` and the like) are read as tokens, so a file or an answer may spell them. If the model
+  writes the marker's own token inside a call's JSON, the call ends there, with no arguments (streaming: with unfinished ones).
   With `--no-grammar`, or for a call in a form the grammar does not follow, a Qwen or Nemotron reply that ends in markup that
   is no call is asked for once more, and so is a Mistral 5 Nano reply that ends inside a call. A client that streams and already
   has the call's start keeps an unfinished call instead: what was sent cannot be taken back. A reply is asked for once, and not
