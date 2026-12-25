@@ -1,6 +1,5 @@
 {
-  "version": 9,
-  "cmakeMinimumRequired": { "major": 3, "minor": 30, "patch": 0 },
+  "version": 9, "cmakeMinimumRequired": { "major": 3, "minor": 30, "patch": 0 },
   "include": ["cmake/presets/${hostSystemName}.json"],
   "workflowPresets": [
     {
