@@ -179,9 +179,10 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Where:** `src/oldgpu/second_stage.hpp` (Nemotron), `behind.*` (27B). NemoChonk has a copy of the first. Same bits.
 - **Inkling** runs its core layers three times, so a chunk crosses between the cards five times, through page-locked RAM (`wait()` of
   `second_stage.hpp`), and a long prompt is halved so that both cards work at once. Same bits for every cut. RTX 3070 with RTX 2070 SUPER, 8,191
-  tokens: one card 4,893 ms, split 12 + 12 layers 5,040 ms, split 15 + 9 layers 4,385 ms; 128 tokens written in 3,347, 2,377 and 2,497 ms
-  (bafa04ea1). Its cut is still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk
-  passes it.
+  tokens: one card 4,122 ms, split 12 + 12 layers 4,686 ms, split 15 + 9 layers 4,017 ms; a token written in 24.2, 18.2 and 18.2 ms. With
+  1,999 tokens one card reads faster than any split: 1,228 against 1,588 ms at best (81aa438ce). One pair of cards only: equal cards, faster
+  links or more VRAM should gain more (expected, not measured; [INKLING2.md](INKLING2.md#when-to-use-split)). Its cut is
+  still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk passes it.
 
 ### 11 Cut the layers by measured speed
 - **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`.
