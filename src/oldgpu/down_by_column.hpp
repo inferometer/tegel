@@ -23,6 +23,8 @@ public:
     void from_file(uint8_t* expert, std::vector<uint8_t>& room) const override;
     size_t scratch_bytes() const override { return kBatch * down_.bytes(); }
     cudaError_t turn(cudaStream_t s, uint8_t* experts, size_t stride, int n, bool to_ram_form, uint8_t* scratch) const override;
+    Range turned() const override { return {at_, down_.bytes()}; }
+    cudaError_t turn_from(cudaStream_t s, const uint8_t* from, size_t from_stride, uint8_t* experts, size_t stride, int n, bool to_ram_form) const override;
     cudaError_t to_ram(cudaStream_t s, const uint8_t* expert, uint8_t* ram, uint8_t* scratch) const override;
 
     bool is(const DownShape& down, size_t down_at) const { return down == down_ && down_at == at_; }
