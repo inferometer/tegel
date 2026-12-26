@@ -146,8 +146,7 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
 
 ## Credits
 
-- **Basalt:** [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT), which Tegel is a fork of. To support its author:
-  [GitHub](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga), [PayPal](https://paypal.me/jesdga).
+- **Basalt:** [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT), which Tegel is a fork of.
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
@@ -156,8 +155,7 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
   [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
   [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
 
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) to Basalt or
-[sponsored](https://github.com/sponsors/jesdga95) it.
+Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) to Basalt.
 
 ## License
 
