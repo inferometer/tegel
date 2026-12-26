@@ -437,8 +437,8 @@ std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& comi
     for (const MissShare& m : share_)
         if (m.link()) rate += 1.0 / m.link_us()[static_cast<size_t>(layer)];
     if (rate <= 0.0) return cpu;
-    if (host_share_.measured() && clocked_++ % CardClock::kEvery == 0) timed_rows_ = chunk_rows;
     HostShare& share = host_share_.of(chunk_rows);
+    if (share.time_card()) timed_rows_ = chunk_rows;
     HostShare::Layer l{size(layer).bytes, 1.0 / rate, 0.0, experts, static_cast<int64_t>(chunk_rows) * k_, most, static_cast<int>(coming.size())};
     int on_way = 0;
     for (const auto& side : sides_) on_way += side->card.on_way();

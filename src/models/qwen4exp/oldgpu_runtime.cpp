@@ -512,7 +512,6 @@ private:
     basalt::oldgpu::HostShares host_share_;
     basalt::oldgpu::CardClock card_clock_;          // the card's products of a layer whose experts the CPU may share
     int timed_rows_ = 0;                            // that layer's chunk; 0: none
-    unsigned clocked_ = 0;                          // layers that could have been timed
     int64_t host_experts_ = 0, host_off_ = 0, host_tier_ = 0, host_layers_ = 0;   // since the last report: its experts, of those off the card, and those the link brings for the tier
     HostExperts::Took host_took_;
     void choose_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, const std::vector<int32_t>& order, const std::vector<int32_t>& sent, int rows, CardItems& c);
@@ -4147,7 +4146,7 @@ void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<i
     if (!long_ || !prompt_covers(li) || host_.items() == 0 || !share_.link() || !host::covers(ex.gu_fmt) || !host::covers(ex.down_fmt)) return;
     const bool measured = host_share_.measured();
     if (timed_rows_ > 0) (void) card_clock_.read([&](int64_t experts, int64_t items, double us) { host_share_.of(timed_rows_).card_took(experts, items, us); });
-    timed_rows_ = measured && clocked_++ % basalt::oldgpu::CardClock::kEvery == 0 ? rows : 0;
+    timed_rows_ = host_share_.of(rows).time_card() ? rows : 0;
     int before = 0;   // experts the link has first
     for (size_t p = 0; p + 1 < c.first_upload; ++p) before += cudaEventQuery(up_done_[p]) == cudaSuccess ? 0 : kStreamBlobs;
     std::optional<core::ExpertHeat> tier;

@@ -106,6 +106,7 @@ int main() {
         busy.busy_us = -3000.0;
         check(s.to_link(turn.data(), 68, busy) > first, "a link that had a start gets more");
         check(s.to_link(turn.data(), 2, plain) == 2, "two experts are not worth the card's steps");
+        for (int i = 0; i < HostShare::kFirst; ++i) s.took(40, 120, 3, kBytes, s.cpu_us(40, 120, 3, kBytes), 300.0);
         s.took(40, 120, 3, kBytes, 1e6, 300.0);
         check(s.to_link(turn.data(), 68, plain) <= first + 8, "one slow layer does not turn the division over");
         check(s.cpu_us(12, 36, 3, 2 * kBytes) == 2.0 * s.cpu_us(12, 36, 3, kBytes), "an expert of twice the bytes takes twice as long");
@@ -179,6 +180,18 @@ int main() {
         check(waited > HostShare::kAgain && waited < 5000, "a look comes due, the later the more it costs");
         check(s.again(turn.data(), 0, plain) == 0 && s.again(turn.data(), 68, plain) == 4, "one expert a thread");
         check(s.again(turn.data(), 68, plain) == 0, "once");
+    }
+    {   // the first layers of a run: the steps take far longer than the guess, and the times are known after a few
+        HostShare s;
+        s.open(6, -1.0);
+        for (int i = 0; i < HostShare::kFirst; ++i) s.took(40, 120, 3, kBytes, 3.0 * s.cpu_us(40, 120, 3, kBytes), 4000.0);
+        check(s.steps_us() > 3900.0, "the first times count in full");
+        int timed = 0;
+        const bool very_first = s.time_card();
+        for (int i = 1; i <= HostShare::kFirst; ++i) timed += s.time_card() ? 1 : 0;
+        check(!very_first && timed == HostShare::kFirst, "the card is timed from the second layer on");
+        for (int i = 0; i < 700; ++i) timed += s.time_card() ? 1 : 0;
+        check(timed <= HostShare::kFirst + 101, "then in one layer of seven");
     }
     {   // the user's part
         HostShare s;
