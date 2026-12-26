@@ -329,8 +329,9 @@ public:
         return all;
     }
     int64_t held = 0;   // positions there is room for
-    bool full = false;
+    bool full = false, lacks = false;   // no room: an error, or (lacks) for want of room alone
     bool hold(int64_t positions) override { return !full && (held = positions, true); }
+    bool refused() const override { return full && lacks; }
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {
         if (refuse || device < 0 || device > 1 || (!to_host && (int64_t) bytes > (held + 1) / 2 * 2)) return false;
         std::memcpy(to, from, bytes);
@@ -397,6 +398,15 @@ static void parking() {
     d = Parking();
     d.full = true;
     check(!t->restore_cells(kv, 9).ok() && !t->restore_cells_read(kv, pieces, 9).ok() && same(0, 0), "and so is no room, before anything is copied");
+    std::vector<basalt::core::ConversationKv> whole;
+    check(s->save_cells(whole, 9).ok() && t->restore_cells(whole, 9).status == Status::Error && t->kv_back(9).status == Status::Error,
+          "a runtime that failed is an error for the request too");
+    d.lacks = true;
+    check(t->restore_cells(whole, 9).status == Status::Refused && same(0, 0),
+          "room that is lacking alone refuses the restore: the parked copy stays");
+    check(t->kv_back(9).status == Status::Refused, "and refuses a request before its read or a window");
+    d.full = false;
+    check(t->kv_back(9).ok() && d.held == 9, "which is asked for its positions when there is room");
     Counting none;
     const auto n = make_conversation_session(none, "none");
     check(!n->streams_cells() && n->cells_bytes(9) == 0 && n->save_cells(kv, 9).status == Status::NotImplemented, "a conversation without cells is not parked");
