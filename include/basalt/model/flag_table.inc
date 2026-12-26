@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 24c842152375db207eaebeb948c39bb22a6323eae6a66f8274e7579caee99f61
+// table sha256 219ebeb9cf215f2d7806be088001f6f8b75aa707ce8fbf085bdcfa49cb909831
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -46,7 +46,7 @@ BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0x312, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0xb12, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tensor_link, "--diag-tensor-link", Choice, false, false, 0x1, 0x0, 0, "host|p2p", "--diag-tensor-link: host or p2p", "basalt")
 BASALT_FLAG(diag_tier_frozen, "--diag-tier-frozen", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_ram, "--diag-tier-ram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -136,14 +136,14 @@ BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(short_read, "--short-read", I64, false, false, 0x1, 0xfff, 0, "", "", "basalt")
-BASALT_FLAG(spec, "--spec", Int, false, false, 0x7ff, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(spec, "--spec", Int, false, false, 0xfff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec_corrupt, "--spec-corrupt", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(spec_oracle, "--spec-oracle", String, false, false, 0x313, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(spec_oracle, "--spec-oracle", String, false, false, 0xb13, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stage_timing, "--stage-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stall_seconds, "--stall-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stats, "--stats", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stop_eos, "--stop-eos", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(suffix_draft, "--suffix-draft", Int, false, false, 0xff, 0x5f, 0, "", "", "basalt")
+BASALT_FLAG(suffix_draft, "--suffix-draft", Int, false, false, 0xaff, 0x5f, 0, "", "", "basalt")
 BASALT_FLAG(tail_role_token, "--tail-role-token", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(temperature, "--temperature", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(tokens, "--tokens", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")

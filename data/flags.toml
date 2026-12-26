@@ -231,12 +231,12 @@ tail-role-token.doc = {type = "token id", default = "-1 (off)", text = "A short 
 short-read.flag = {value = "N", type = "i64", min = 0, default = 64, models = ["qwen4exp"]}
 short-read.help = "--serve: read at most N fresh text tokens through the decode windows instead\nof the batched prompt path (default {default}, 0 = off)"
 short-read.doc = {type = "tokens", default = "64 (`0` = off)", text = "Flash-Next only. A fresh part of at most N tokens is read through decode windows."}
-suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4"]}
+suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5", "nemotronh"]}
 suffix-draft.help = "prompt lookup: draft from an earlier repeat of the last N+ tokens of context\nwhen it pays (default {default}; 0 = MTP only)"
 suffix-draft.doc = {type = "tokens", default = "3 (`0` = the drafter only)", text = "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."}
-spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer"]}
+spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer", "nemotronh"]}
 spec.help = "speculative decoding: verify windows of at most N tokens (the last accepted\ntoken plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\nof acceptance against a threshold adapted per request); 0 or 1 = no\nspeculation (default: the pack's drafter decides, 8 with an MTP drafter\nand 6 with a DSpark or DFly2 one; 0 without a drafter)"
-spec.doc = {type = "integer", default = "8 (MTP; 4 on Mistral 5 Nano), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16; 4 on an old-GPU build). `0` or `1` turns it off. An old-GPU build has no draft layer for Flash-Next and Mistral 5 Nano, and Qwen4-35B-A3B's is the `mtp` pack. Without one, a server of Qwen4-35B-A3B or Flash-Next there drafts only by lookup in the conversation: by default for Qwen4-35B-A3B and for Flash-Next on two cards; Flash-Next on one card when `suffix-draft` or a `spec` above 1 is given."}
+spec.doc = {type = "integer", default = "8 (MTP; 4 on Mistral 5 Nano), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16; 4 on an old-GPU build). `0` or `1` turns it off. An old-GPU build has no draft layer for Flash-Next and Mistral 5 Nano, and Qwen4-35B-A3B's is the `mtp` pack. Without one, a server of Qwen4-35B-A3B, Flash-Next, Mistral 5 Nano or Nemotron Cascade 3 there drafts only by lookup in the conversation: by default for all but Flash-Next, and for Flash-Next on two cards; Flash-Next on one card when `suffix-draft` or a `spec` above 1 is given."}
 drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
 drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\nnot with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp"
 drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
@@ -429,7 +429,7 @@ diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other 
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
-diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next", "mistral5"]}
+diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next", "mistral5", "nemotronh"]}
 diag-teacher.doc = {binary = "CLI", text = "With `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp"]}
 diag-tensor-link.doc = {binary = "CLI, serve", default = "p2p when the cards have peer access both ways, else host", text = "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."}
@@ -456,7 +456,7 @@ prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions;
 spec-corrupt.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
 spec-corrupt.help = "replace every Nth draft with a wrong token, to test rejection"
 spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
-spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next", "mistral5"]}
+spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next", "mistral5", "nemotronh"]}
 spec-oracle.help = "with --spec N on a pack without a drafter: draft from the expected continuation\nin FILE (the verify exactness test)"
 spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
 version.flag = {command = true}

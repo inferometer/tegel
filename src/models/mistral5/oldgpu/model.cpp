@@ -12,6 +12,7 @@
 #include "models/mistral5/oldgpu/attend_part.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/fit.hpp"
+#include "oldgpu/window.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -336,21 +337,16 @@ bool Model::advance(const int32_t* tokens, int n, bool prompt) {
 
 bool Model::keep(int64_t position) {
     if (position == pos_) return true;
-    const int64_t kept = decoded_ - (pos_ - position);
-    if (position > pos_ || kept < 1)
-        return err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(pos_), false;
+    const int kept = basalt::oldgpu::kept_rows(pos_, decoded_, position);
+    if (kept < 1) return err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(pos_), false;
     for (Stage* s : stages_)
-        if (!s->keep(static_cast<int>(kept), err_)) return false;
+        if (!s->keep(kept, err_)) return false;
     pos_ = position;
-    last_rows_ = decoded_ = static_cast<int>(kept);
+    last_rows_ = decoded_ = kept;
     return true;
 }
 
-double Model::off_card_expert_share() const {
-    int64_t places = 0, all = 0;
-    for (const Stage* s : stages_) places += s->experts().slots(), all += s->experts().total();
-    return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
-}
+double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_share(stages_); }
 
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;

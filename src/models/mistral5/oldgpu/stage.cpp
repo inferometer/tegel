@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "oldgpu/chunk_buffers.hpp"
+#include "oldgpu/window.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -612,12 +613,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
 bool Stage::copy_state(bool back, std::string& err) {
     std::vector<core::DeviceRegion> now;
     running_state(now);
-    uint8_t* aside = before_;
-    for (const core::DeviceRegion& r : now) {
-        if (!good(cudaMemcpyAsync(back ? r.dev : aside, back ? aside : r.dev, r.bytes, cudaMemcpyDeviceToDevice, stream_), "a window's state", err)) return false;
-        aside += r.bytes;
-    }
-    return true;
+    return good(basalt::oldgpu::copy_state(now, before_, back, stream_), "a window's state", err);
 }
 
 bool Stage::keep(int kept, std::string& err) try {

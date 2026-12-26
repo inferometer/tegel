@@ -86,7 +86,14 @@ public:
         return f;
     }
 
-    std::optional<int> finish_flags(program::CommonOptions& o) const override { return model::check_kv(kv_formats(), o.kv, "basalt nemotronh"); }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt nemotronh")) return code;
+#if defined(BASALT_TEGEL_OLDGPU)
+        // no drafter: a server's windows hold what a reply repeats of its conversation (prompt lookup)
+        if (!o.spec_given && o.serve && o.suffix_draft > 0 && !o.reproducible) o.spec = 4;
+#endif
+        return std::nullopt;
+    }
 };
 
 }  // namespace
