@@ -81,9 +81,6 @@ public:
     bool holds(int32_t p) const { return uploads_.holds(p); }
     ExpertUploads& uploads() { return uploads_; }
 
-    /// Bytes a second its link brings from page-locked memory, timed over the ring; nothing may be ahead in it.
-    bool time_link(double& speed, std::string& err);
-
     /// The experts of a size that a part holds.
     int fit(const Size& s) const { return static_cast<int>(std::min<size_t>(kPartExperts, s_.part_bytes / stride(s))); }
     /// Fills the ring's next part, at most fit() of one size and at most parts() of them ahead of take().

@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
+#include "oldgpu/card_rates.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -143,7 +144,10 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
             const auto [layer, e] = s_.ranked[static_cast<size_t>(p)];
             from.push_back({blob(layer, e), size(layer)});
         }
-        if (!side.card.fill(from, n_layers_, n_expert_, err) || !side.card.time_link(side.link, err)) return false;
+        // before the experts take the card's memory; a model that cut its layers by the links has them already
+        side.link = s_.link[i] > 0.0 ? s_.link[i] : link_rate(nullptr);
+        if (!(side.link > 0.0)) return err = "timing the link of card " + std::to_string(side.device()) + " failed", false;
+        if (!side.card.fill(from, n_layers_, n_expert_, err)) return false;
         if (const int64_t need = static_cast<int64_t>(borrowed(s_, i)); need > 0) {
             uint8_t* at = nullptr;
             if (apart[i]) {

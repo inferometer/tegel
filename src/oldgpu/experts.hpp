@@ -45,6 +45,7 @@ public:
         cudaStream_t stream = nullptr;                       ///< the stage's
         uint64_t later_bytes = 0;                            ///< what the owner still takes on the main card after fill()
         double cpu_share = -1.0;                             ///< --prefill-cpu-share; below 0: by the measured times
+        double link[2] = {0.0, 0.0};                         ///< bytes a second from the host to the main card and the helper (link_rate); 0: fill() times it
     };
     ~RoutedExperts() { close(); }
     /// Waits for the cards' work and frees everything. An owner calls it before its stream and the memory it gave run() go.

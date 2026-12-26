@@ -37,6 +37,7 @@
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "oldgpu/card_clock.hpp"
+#include "oldgpu/card_rates.hpp"
 #include "oldgpu/host_share.hpp"
 #include "oldgpu/miss_share.hpp"
 #include "oldgpu/pack_form.hpp"
@@ -4742,19 +4743,17 @@ double OldGpuQwen4Runtime::head_speed() {
     p.data = d;
     p.x = reinterpret_cast<const float*>(d + weights);
     p.out = reinterpret_cast<float*>(d + weights + x);
-    double best = 0.0;
+    constexpr int kRounds = 12, kTimes = 16;
     std::vector<uint8_t> made;
-    bool ok = cudaMemcpy(d, stored(w, 0, p.rows, made), static_cast<size_t>(p.rows * w.row_bytes), cudaMemcpyHostToDevice) == cudaSuccess &&
-              cudaMemset(d + weights, 0, x) == cudaSuccess;
-    for (int round = 0; ok && round < 12; ++round) {   // the first ones wake the card's clocks
-        constexpr int kTimes = 16;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; ok && i < kTimes; ++i) ok = ext_.row_products(device_, {&p, 1, backend::Stream::from_native(reinterpret_cast<void*>(stream_))}).ok();
-        ok = ok && cudaStreamSynchronize(stream_) == cudaSuccess;
-        best = std::max(best, static_cast<double>(p.rows) * kTimes / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
-    }
+    double best = 0.0;
+    if (cudaMemcpy(d, stored(w, 0, p.rows, made), static_cast<size_t>(p.rows * w.row_bytes), cudaMemcpyHostToDevice) == cudaSuccess && cudaMemset(d + weights, 0, x) == cudaSuccess)
+        best = 1e-6 * basalt::oldgpu::best_rate(stream_, static_cast<double>(p.rows) * kTimes, kRounds, [&] {
+            for (int i = 0; i < kTimes; ++i)
+                if (!ext_.row_products(device_, {&p, 1, backend::Stream::from_native(reinterpret_cast<void*>(stream_))}).ok()) return false;
+            return true;
+        });
     (void) cudaFree(d);
-    return ok ? best : 0.0;
+    return best;
 }
 
 /// Weights times prompt rows this card multiplies in a microsecond; 0 where it cannot tell.
@@ -4780,39 +4779,28 @@ double OldGpuQwen4Runtime::product_speed() {
     la.out = reinterpret_cast<float*>(d + weights + x);
     la.rows = static_cast<int>(kPieceRows);
     la.stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
-    double best = 0.0;
+    constexpr int kRounds = 12, kTimes = 8;
     std::vector<uint8_t> made;
-    bool ok = ext_.prompt_products(device_, pa).ok() && cudaMemset(d, 0, weights + x) == cudaSuccess &&
-              cudaMemcpy(d, stored(w, 0, w.rows, made), static_cast<size_t>(w.bytes), cudaMemcpyHostToDevice) == cudaSuccess;
+    const bool ok = ext_.prompt_products(device_, pa).ok() && cudaMemset(d, 0, weights + x) == cudaSuccess &&
+                    cudaMemcpy(d, stored(w, 0, w.rows, made), static_cast<size_t>(w.bytes), cudaMemcpyHostToDevice) == cudaSuccess;
     backend_ext::cuda::prompt_arithmetic(true);
-    for (int round = 0; ok && round < 12; ++round) {   // the first ones wake the card's clocks
-        constexpr int kTimes = 8;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; ok && i < kTimes; ++i) ok = ext_.linear(device_, plan, la).ok();
-        ok = ok && cudaStreamSynchronize(stream_) == cudaSuccess;
-        best = std::max(best, static_cast<double>(kTimes * kPieceRows * w.rows * w.cols) / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
-    }
+    double best = 0.0;
+    if (ok)
+        best = 1e-6 * basalt::oldgpu::best_rate(stream_, static_cast<double>(kTimes * kPieceRows * w.rows * w.cols), kRounds, [&] {
+            for (int i = 0; i < kTimes; ++i)
+                if (!ext_.linear(device_, plan, la).ok()) return false;
+            return true;
+        });
     backend_ext::cuda::prompt_arithmetic(false);
     (void) ext_.prompt_products(device_, {});
     (void) cudaFree(d);
-    return ok ? best : 0.0;
+    return best;
 }
 
 /// Bytes this card takes from page-locked memory in a microsecond; 0 where it cannot tell.
 double OldGpuQwen4Runtime::link_speed() {
     const core::OnDevice on(dev_index_);
-    constexpr size_t kBytes = size_t{32} << 20;
-    void *h = nullptr, *d = nullptr;
-    double best = 0.0;
-    if (cudaHostAlloc(&h, kBytes, cudaHostAllocWriteCombined) == cudaSuccess && cudaMalloc(&d, kBytes) == cudaSuccess)
-        for (int round = 0; round < 6; ++round) {   // the first ones wake the link
-            const auto t0 = std::chrono::steady_clock::now();
-            if (cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) break;
-            best = std::max(best, static_cast<double>(kBytes) / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
-        }
-    if (d != nullptr) (void) cudaFree(d);
-    if (h != nullptr) (void) cudaFreeHost(h);
-    return link_rate_ = best;
+    return link_rate_ = 1e-6 * basalt::oldgpu::link_rate(stream_);
 }
 
 /// Layers this card computes for a prompt's rows in a microsecond, at the speeds of its products and of its memory, which

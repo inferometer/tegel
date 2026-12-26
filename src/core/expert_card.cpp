@@ -104,18 +104,6 @@ bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64
     return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err, s_.scratch_bytes);
 }
 
-bool ExpertCard::time_link(double& speed, std::string& err) {
-    constexpr int kTimes = 4;
-    const size_t n = s_.part_bytes;
-    if (!good(cudaStreamSynchronize(copy_), "timing the link", err)) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kTimes; ++i)
-        if (!good(cudaMemcpyAsync(ring_[0].dev, host_[0].mem, n, cudaMemcpyHostToDevice, copy_), "timing the link", err)) return false;
-    if (!good(cudaStreamSynchronize(copy_), "timing the link", err)) return false;
-    speed = kTimes * static_cast<double>(n) / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    return true;
-}
-
 bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string& err) {
     if (ahead_ >= parts()) return err = "the experts' upload buffer is full", false;
     if (size.bytes + size.zeros > s_.blob_bytes || experts.size() > static_cast<size_t>(fit(size))) return err = "more experts than a part of the upload buffer holds", false;
