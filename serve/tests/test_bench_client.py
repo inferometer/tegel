@@ -147,7 +147,8 @@ def link(name, target):
 
 
 @pytest.mark.parametrize("archive", [tar_of({**PLAIN, "../../evil": b"x"}), tar_of({**PLAIN, "/tmp/evil": b"x"}),
-                                     tar_of({"ibgpu": b"x"}), tar_of({"ibgpu": b"x"}, [link("inferometer", "/bin/sh")]), b"no archive"])
+                                     tar_of({"ibgpu": b"x"}), tar_of({"ibgpu": b"x"}, [link("inferometer", "/bin/sh")]), b"no archive"],
+                         ids=["path up", "absolute path", "no client", "client is a link", "no archive"])
 def test_bad_archive_is_refused(releases, pc, archive):
     releases.publish("0.2.5", archive=archive)
     with pytest.raises(bc.ClientError, match="nothing was installed"):
