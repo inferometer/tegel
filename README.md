@@ -7,11 +7,26 @@ Turing and Ampere, sm_61, sm_75, sm_80 and sm_86). A mixture-of-experts model ru
 with 6 GB: the card holds the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU
 computes with them. A second card can take part of the work.
 
-| | Runs on old cards |
-|---|---|
-| Tuned | Qwen4-35B-A3B, [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards), [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`; run on an RTX 2080 Ti and on an RTX 3070 with an RTX 2070 SUPER, not yet on a GTX 10) |
-| Runs, less tuned | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md), [Inkling 2 Mini](docs/oldgpu/INKLING2.md), [Muse Glimmer 1.5](docs/models/museglimmer.md), [Nemotron Cascade 3](docs/models/nemotron-cascade3.md); each page says what has been tested |
-| Not yet | the other models, images and video |
+### Models on old cards
+
+**Tuned**: most of the work went into these. They have kernels made for these cards, and their speed was measured again with each change.
+
+| Model | Cards | Good to know |
+|---|---|---|
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | all, also two together | The best tested one, and the one to start with |
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md#on-gtx-10-rtx-20-and-rtx-30-cards) | measured on RTX 20 and RTX 30, alone and together | Its experts take 40 GiB, most of it in RAM |
+| [NemoChonk Nano](docs/models/mistral5.md#on-rtx-20-and-rtx-30-cards) (`mistral5`) | RTX 20 and RTX 30, alone and together; never run on a GTX 10 | 64 GB of RAM is the size to have |
+| [Nemotron Cascade 3](docs/models/nemotron-cascade3.md) | GTX 10, RTX 20 and RTX 30; two RTX cards together | Fast at reading long prompts. One conversation at a time |
+
+**Less tuned**: they run and their output was checked, but expect less speed.
+
+| Model | Cards | Good to know |
+|---|---|---|
+| [Inkling 2 Mini](docs/oldgpu/INKLING2.md) | GTX 10, RTX 20 and RTX 30; two RTX cards together | Two cards write about a quarter faster than one. Prompts over 8,200 tokens are hardly tested |
+| [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md#on-gtx-10-rtx-20-and-rtx-30-cards) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 7 to 8 |
+
+**Not yet**: the other models, images and video. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
 has never run on a card.
@@ -88,7 +103,7 @@ The GGUF files can go afterwards. If the build fetched `uv` itself, use the path
 The example leaves out the model's draft layer, so it drafts only where the reply repeats text of the conversation. On old
 cards that layer is a [pack of its own](docs/models/qwen4-35b-a3b.md#drafting).
 
-The page of each other model in the first table has its own download and convert commands.
+The page of each other model in the tables above has its own download and convert commands.
 
 ### 3. Start the server
 
@@ -129,11 +144,23 @@ Tokens per second. Drafting guesses text that repeats, and Inferometer 0.2.5 wri
 new text gets: about 97 without drafts. Other cards, from a GTX 1660 SUPER to an RTX 2080 Ti, so far have [short tests of our
 own](docs/oldgpu/SPEED.md).
 
-Measure your own PC with Inferometer. After the run it shows the result and asks whether to upload it ([how](docs/community.md)):
+### Benchmark your PC
+
+[Inferometer](https://inferometer.fyi) is the official place for Tegel benchmarks. Please upload your runs there, whatever your card
+is: this table grows from them. `tegel bench` starts a server, measures it with Inferometer's client, shows the result and asks
+whether to upload it:
 
 ```sh
 bin/tegel bench --config basalt_config.json
 ```
+
+With [Inferometer's own client](https://inferometer.fyi/download/) and a server that runs already:
+
+```sh
+inferometer run --endpoint http://127.0.0.1:8080 --profile quick --upload
+```
+
+Either run belongs there. [What is measured, what is sent, and the options](docs/community.md).
 
 ## Documentation
 

@@ -2,7 +2,8 @@
 
 Short tests made while the kernels were written, on our PCs and on rented ones, each row on the commit it names. They are not
 [Inferometer](https://inferometer.fyi) runs, so nobody else can look up their settings; the runs that can be checked are in the
-[README](../../README.md#speed). Compare rows only where prompt length and context agree.
+[README](../../README.md#speed). To add your card, upload a run with [`tegel bench`](../community.md) instead of a row here. Compare
+rows only where prompt length and context agree.
 
 Tokens per second for one conversation, the prompt read cold, then 128 tokens written. Mean of two runs.
 

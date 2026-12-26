@@ -1,7 +1,8 @@
 # Benchmark your PC: `tegel bench`
 
-`tegel bench` measures Tegel on your PC with [Inferometer](https://inferometer.fyi), an open benchmark for inference engines. Its
-site compares runs from many cards, models and engines, and yours can stand there too.
+[Inferometer](https://inferometer.fyi), an open benchmark for inference engines, is the official place for Tegel benchmarks. Its site
+compares runs from many cards, models and engines. Upload yours there and link it when you write about Tegel's speed: a run holds
+the settings and the prompt lengths, without which a number says little. `tegel bench` makes and uploads one:
 
 ```sh
 bin/tegel bench --model models/Qwen4-35B-A3B-UD-IQ4_XS.basalt
@@ -64,6 +65,17 @@ it there if the name is wrong.
 
 When Tegel uses its own copy it looks for a newer release first and offers it with the same question. Without a terminal it
 neither looks nor downloads, unless `--fetch-client` allows it. By hand: <https://inferometer.fyi/download/>.
+
+### Without `tegel bench`
+
+The client alone measures any server that runs, Tegel's too:
+
+```sh
+inferometer run --endpoint http://127.0.0.1:8080 --profile quick --upload
+```
+
+It shows what it would send and asks before it uploads. `--engine-cmd` takes the server's start command, which the client cannot see
+by itself; `tegel bench` fills it in for you. With an API key: `--engine-api-key KEY`.
 
 ## `basalt-bench`
 

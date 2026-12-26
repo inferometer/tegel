@@ -2,26 +2,7 @@
 One topic per pull request. State what changed and the evidence for it.
 Read CONTRIBUTING.md first; it is the rulebook.
 Write "n/a" and the reason for a section this change does not touch.
-
-A community benchmark row is its own kind of pull request: fill "Community benchmark row" and delete the rest.
-A code change: delete "Community benchmark row" and fill the rest.
 -->
-
-## Community benchmark row
-
-<!-- Only for a run submission. The bench writes the file; do not edit its numbers by hand. -->
-
-- [ ] This PR holds only `docs/community/runs/<slug>/<id>.json`, with no code or doc change
-
-- Model and pack:
-- `--submitter` name, as it will appear (one name, no spaces, at most 40 characters):
-- Command, with `CUDA_VISIBLE_DEVICES` if you set it:
-- File added or updated:
-- `python3 tools/check_benchmarks.py --fix docs/community` result:
-- GPU power limit in watts, per card, as the row records it:
-- This setup already has a run in the folder, so this file replaces it: yes / no
-
-The `community` workflow validates the folder and `community review` merges a row that passes it. No parity, microbench or quality section applies to a row.
 
 ## What this changes
 
@@ -53,7 +34,7 @@ Fill the rows the change needs. For the rest write "n/a" and why.
 
 ## Benchmark conditions
 
-<!-- Only when the PR makes a performance claim. -->
+<!-- Only when the PR makes a performance claim. How fast a card or a model is goes to Inferometer (docs/community.md): link the run here. -->
 
 - Candidate revision:
 - Baseline revision:

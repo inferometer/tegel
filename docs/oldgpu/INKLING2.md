@@ -110,8 +110,8 @@ The model has run on these cards:
   experts cross the links. Less with one card or link much slower than the other.
 - **To try it:** start with `--gpu-mode split` (or `auto`), then compare with one card and with `--gpu-mode peer` on a prompt as long as
   your own. `--gpu-share` with the layers next to the chosen cut shows whether the start chose well on your pair.
-- Results from other pairs of cards are welcome in the [issues](https://github.com/inferometer/tegel/issues). [`tegel bench`](../community.md)
-  takes the same flags and can upload its run.
+- Results from other pairs of cards are welcome on Inferometer: [`tegel bench`](../community.md) takes the same flags and uploads the
+  run. Trouble with a pair goes to the [issues](https://github.com/inferometer/tegel/issues).
 
 ## Output
 
