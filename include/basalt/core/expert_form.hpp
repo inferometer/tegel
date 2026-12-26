@@ -22,16 +22,6 @@ public:
     virtual size_t scratch_bytes() const = 0;
     /// `n` experts `stride` bytes apart on the card from RAM's order to the file's (`to_ram_form` false) or back, in place.
     virtual cudaError_t turn(cudaStream_t s, uint8_t* experts, size_t stride, int n, bool to_ram_form, uint8_t* scratch) const = 0;
-    /// The bytes of an expert that its two forms hold differently; none: only turn() changes a form.
-    struct Range {
-        size_t at = 0, bytes = 0;
-    };
-    virtual Range turned() const { return {}; }
-    /// turn() for `n` experts whose turned() bytes lie apart from them, `from_stride` apart at `from`, in the other form.
-    virtual cudaError_t turn_from(cudaStream_t /*s*/, const uint8_t* /*from*/, size_t /*from_stride*/, uint8_t* /*experts*/, size_t /*stride*/, int /*n*/,
-                                  bool /*to_ram_form*/) const {
-        return cudaErrorNotSupported;
-    }
     /// The card's expert, in the file's order, to `ram`, page-locked.
     virtual cudaError_t to_ram(cudaStream_t s, const uint8_t* expert, uint8_t* ram, uint8_t* scratch) const = 0;
 };

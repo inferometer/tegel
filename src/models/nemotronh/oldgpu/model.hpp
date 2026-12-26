@@ -31,7 +31,6 @@ private:
     void reading(int64_t tokens) override { how_ = tokens > Stage::kFewRows ? Stage::Rows::long_prompt : Stage::Rows::prompt; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
-    void rest() override;
     bool logits(int row, std::vector<float>& out) override;
     int window_rows() const override { return window_; }
     bool keep(int64_t position) override;

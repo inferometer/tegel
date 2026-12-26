@@ -65,7 +65,6 @@ private:
     /// feed()'s work; the position stays.
     bool advance(const int32_t* tokens, int n, bool prompt);
     bool settle() override { return !second_ || second_->settle(err_); }
-    void rest() override;
     bool logits(int row, std::vector<float>& out) override;
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     int window_rows() const override { return window_; }

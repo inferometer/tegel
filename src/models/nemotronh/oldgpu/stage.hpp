@@ -55,8 +55,6 @@ public:
     bool drain(std::string& err);
     /// The layers over `rows` rows from position pos0, moving the state past them.
     bool forward(int rows, int64_t pos0, Rows how, std::string& err);
-    /// Between requests: the experts lie again as a prompt reads them.
-    bool rest(std::string& err);
     /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
     /// again by the rows that come.
     bool keep(int kept, std::string& err);

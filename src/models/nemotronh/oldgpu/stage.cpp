@@ -367,11 +367,6 @@ bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
     return true;
 }
 
-bool Stage::rest(std::string& err) {
-    const core::OnDevice on(s_.device);
-    return experts_.rest(err);
-}
-
 bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;

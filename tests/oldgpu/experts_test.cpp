@@ -281,10 +281,6 @@ void moving(int helper, const Named& model, const std::vector<uint8_t>& section,
     check(b.again > 0, "second visits read places that first ones gave away: " + std::to_string(b.again) + " pairs");
     for (int i = 0; i < 120; ++i) single &= forward(1, false), step += i % 10 == 0;
     check(single, "decoded rows " + b.err);
-    bool rested = b.tier.rest(b.err);   // between requests the places turn back to the form a prompt reads
-    for (int i = 0; i < 20; ++i) rested &= forward(1, false), step += i % 10 == 0;
-    rested &= b.tier.rest(b.err);
-    check(rested, "decoded rows after a rest, and a rest before chunks " + b.err);
     for (int i = 0; i < 3; ++i, ++step) longer &= forward(i % 2 ? 48 : kRows, true, i % 2 == 0);
     check(longer, "chunks after them " + b.err);
     check(b.tier.in_file_bytes() <= in_file, "no expert was left to the file: " + std::to_string(b.tier.in_file_bytes() >> 20) + " MiB there, " + std::to_string(in_file >> 20) + " at the start");

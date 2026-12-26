@@ -122,12 +122,6 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     return true;
 }
 
-void Model::rest() {
-    std::string dropped;   // the next feed() meets what failed here
-    if (!settle()) return;
-    for (Stage* s : stages_) (void) s->rest(dropped);
-}
-
 bool Model::keep(int64_t position) {
     if (position == pos_) return true;
     const int kept = basalt::oldgpu::kept_rows(pos_, decoded_, position);

@@ -147,7 +147,6 @@ public:
     int max_window() const override { return c_.window_rows(); }
     int max_lookup_window() const override { return c_.lookup_rows(); }
     bool copy_drafts() const override { return c_.window_rows() > 1; }
-    void between_requests() override { c_.rest(); }
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!c_.drafts()) return {Status::NotImplemented, "no drafter is loaded"};

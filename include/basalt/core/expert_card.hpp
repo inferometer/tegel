@@ -32,7 +32,7 @@ public:
         size_t blob_bytes = 0;                   ///< the largest expert's bytes and zeros
         int parts = 0;                           ///< of its own
         size_t part_bytes = 0;                   ///< of each: room for one of the largest at least
-        size_t scratch_bytes = 0;                ///< the most an expert's form needs; the card takes it three times
+        size_t scratch_bytes = 0;                ///< the most an expert's form needs
     };
     /// An expert's bytes in host memory. `pinned`: in the RAM tier, in its form there, where the card's link can read them.
     struct Source {
@@ -43,7 +43,6 @@ public:
     struct Part {
         std::vector<int32_t> experts;            ///< in the order they lie
         Size size;                               ///< of each
-        bool ram_form = false;                   ///< they lie in the size's form
         const uint8_t* blob(size_t i) const { return dev + i * stride; }
 
         uint8_t* dev = nullptr;
@@ -73,26 +72,22 @@ public:
     int64_t places() const { return cache_.slots(); }
     int64_t bytes() const { return cache_.bytes(); }
     uint8_t* place(int32_t p) { return cache_.device_slot(p); }
-    /// Whether place `p`'s expert lies in RAM's form, for a tier whose experts have one. A place keeps the form its expert
-    /// came in until turn() changes it, so the places differ.
-    bool ram_form(int32_t p) const { return in_ram_form_[static_cast<size_t>(p)] != 0; }
-    /// Those of `places` that lie otherwise are turned, on the owner's stream, so its next kernels read them so; `size`:
-    /// their experts'. Only places that hold() their expert and that nothing beside the stream is writing.
-    bool turn(const std::vector<int32_t>& places, const Size& size, bool ram_form, std::string& err);
+    /// Whether the experts in the places, and those take() gives, lie in RAM's form, for a tier whose experts have one.
+    bool ram_form() const { return ram_form_; }
+    /// Turns them, beside the owner's stream until settled(). `sizes`: by place, its expert's. Nothing may be ahead in the
+    /// ring or on its way into a place.
+    bool turn(const std::vector<Size>& sizes, bool ram_form, std::string& err);
     /// Whether place `p` holds the expert last sent there.
     bool holds(int32_t p) const { return uploads_.holds(p); }
     ExpertUploads& uploads() { return uploads_; }
-    /// uploads().start() for place `p`: its expert leaves in the form it has, and the place takes `blob` as it lies.
-    void upload(int32_t p, const uint8_t* blob, const Size& size, bool blob_ram_form, const LeavingExpert& leaving = {});
 
     /// Bytes a second its link brings from page-locked memory, timed over the ring; nothing may be ahead in it.
     bool time_link(double& speed, std::string& err);
 
     /// The experts of a size that a part holds.
     int fit(const Size& s) const { return static_cast<int>(std::min<size_t>(kPartExperts, s_.part_bytes / stride(s))); }
-    /// Fills the ring's next part, at most fit() of one size and at most parts() of them ahead of take(). `ram_form`: how
-    /// the part's experts are to lie, for a size that has a form.
-    bool send(const std::vector<Source>& experts, Size size, std::string& err, bool ram_form = false);
+    /// Fills the ring's next part, at most fit() of one size and at most parts() of them ahead of take().
+    bool send(const std::vector<Source>& experts, Size size, std::string& err);
     int parts() const { return parts_; }
     /// `parts` more in memory of the owner's, which has other uses: the ring has them while use_more(true) says so.
     bool more_parts(uint8_t* at, int parts, std::string& err);
@@ -127,16 +122,14 @@ private:
     static constexpr int kHostParts = 3;
     static constexpr int kCopyHelpers = 3;
     bool ready(HostPart& h, std::string& err);
-    std::vector<uint8_t> in_ram_form_;       ///< by place
+    bool ram_form_ = false;
 
     Setup s_;
     ExpertCache cache_;
     ExpertUploads uploads_;
     CopyCrew crew_;
     cudaStream_t copy_ = nullptr, stay_ = nullptr;
-    uint8_t *ring_mem_ = nullptr, *scratch_ = nullptr, *own_scratch_ = nullptr;   ///< scratch_: stay_'s; own_scratch_: the owner's stream's
-    uint8_t* arrive_ = nullptr;              ///< where the link leaves what a form turns into a part
-    cudaEvent_t arrived_ = nullptr, turned_ = nullptr;   ///< arrive_ is full; it is free again
+    uint8_t *ring_mem_ = nullptr, *scratch_ = nullptr;   ///< scratch_: stay_'s
     std::vector<Part> ring_;                 ///< its own parts, then those of more_parts()
     int parts_ = 0;                          ///< in use, the first ones
     HostPart host_[kHostParts];
