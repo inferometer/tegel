@@ -13,7 +13,6 @@
 //     cards, and the deterministic VRAM/host memory split math (real local UD-IQ4_XS byte sizes).
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 #include "basalt/models/qwen4exp/oldgpu_plan.hpp"
-#include "oldgpu/fit.hpp"
 
 #include "basalt/backend/device.hpp"
 #include "basalt/backend/ext.hpp"
@@ -712,10 +711,6 @@ void test_small_machines() {
     const OldGpuPlan close = machine("20 GB / 8 GB", 17 * kGiB, 7 * kGiB + 400 * kMiB, 32768);
     check(close.expert_slots_ram > 7000 && close.expert_slots_ram < close.expert_slots_host,
           "a little too small: the page cache keeps no more than what stays in the file");
-
-    using basalt::oldgpu::to_lock;
-    check(to_lock(41 * kGiB, 34 * kGiB, 4 * kGiB) == 37 * kGiB && to_lock(36 * kGiB, 34 * kGiB, 4 * kGiB) == 34 * kGiB, "copies of the cards' experts leave the page cache its part");
-    check(to_lock(9 * kGiB, 13 * kGiB, 4 * kGiB) == 9 * kGiB && to_lock(9 * kGiB, 13 * kGiB, 0) == 9 * kGiB, "experts that no card has come before it");
 
     // the context
     const RunBytes run = run_bytes(pack.geo, pack.geo.n_layers, 32768, false, true, pack.expert_blob_bytes);
