@@ -264,7 +264,8 @@ bool Stage::buffers(std::string& err) {
         dense_room_.columns_out = std::max(dense_room_.columns_out, b.down.n_out);
     }
     for (int i = 0; i < 2; ++i)
-        if (largest[i] > 0 && !(take(spare_[i], largest[i], "room for a matrix's other form", err) && good(cudaMemset(spare_[i], 0, largest[i]), "room for a matrix's other form", err)))
+        if (largest[i] > 0 && !(take(spare_[i], largest[i], "room for a matrix's other form", err) &&
+                                (counting_ || good(cudaMemset(spare_[i], 0, largest[i]), "room for a matrix's other form", err))))   // a count takes no memory
             return false;
     if (counting_) counted_.add(dense_room_.bytes());
     state_at_ = state_layout(d);
