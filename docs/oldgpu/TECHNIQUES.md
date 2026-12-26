@@ -79,18 +79,23 @@ VRAM?
   where up and down by rows take 241 (85dcb1c3d).
 - **Measured, Nemotron:** 88.8 % zeros in the routed experts of written tokens and 86.1 % in the shared expert (counted over 160 tokens). Six
   experts of a layer: 118 to 89 us on an RTX 2070 SUPER, 229 to 158 us on a GTX 1080 (87476253f). Whole model on a GTX 1080 (PCIe x8), two
-  runs each with the same tokens (8b2dc61da): 600 tokens written after 2,048 at 58.2 to 71.1 tok/s, 128 after 8,000 at 37.7 to 44.9. Reading
-  there: a cold 2,048 tokens +0.8 %, 8,000 tokens -1.9 %, and 2,048 tokens right after an answer +4.3 % (2.54 to 2.65 s), because the places the
-  answer turned are turned back as the prompt meets them; that turn as a whole, read and 600 written, takes 11.1 s in place of 12.8 s. With
+  runs each with the same tokens (961c559d9): 600 tokens written after 2,048 at 58.1 to 70.8 tok/s, 128 after 8,000 at 37.7 to 44.8. Reading
+  there: a cold 2,048 tokens +0.5 %, 8,000 tokens -1.8 %, and 2,048 tokens right after an answer +3.9 % (2.54 to 2.64 s), because the places the
+  answer turned are turned back as the prompt meets them; that turn as a whole, read and 600 written, takes 11.1 s in place of 12.9 s. With
   `--prefill-cpu-share 0` the gain in writing is the same, so it does not hang on the CPU's share of a prompt.
 - **Only without tensor cores, for Q4_0 and Q8_0.** A long prompt's product reads rows. With columns, a card's experts are turned for it and back
   for the next token, which costs an RTX card more than the zeros save: an RTX 3070 with an RTX 2070 SUPER read 2,048 tokens of Nemotron in 782 ms
   against 734 ms (e17af6169). So a run whose cards all have tensor cores keeps Q4_0 and Q8_0 by rows; a GTX card, whose prompts are slow
   arithmetic either way, takes the columns. NemoChonk's MXFP4 lies by columns on every card.
 - **Each place has its form.** A card's place holds its expert by rows or by columns, and a product turns the places it uses if it needs the other
-  form: a token to columns, a long prompt's rounded product to rows. A short prompt reads each as it lies. An expert that arrives for a prompt's
-  chunk in the other form is turned from the link's buffer into its part. Turning all of a card's experts at once made every prompt over 64
-  tokens and the first token after it wait 26 to 43 ms a card (measured with Nemotron and NemoChonk).
+  form: a token to columns, a long prompt's rounded product to rows. A short prompt reads each as it lies. Turning all of a card's experts at
+  once made every prompt over 64 tokens and the first token after it wait 26 to 43 ms a card (measured with Nemotron and NemoChonk).
+  NemoChonk in a kept chat of 3,000 tokens, RTX 3070 with RTX 2070 SUPER, three runs each against 90e0f81ca (961c559d9): 134 new tokens and 32
+  written take 830 ms in place of 904 with the second card as helper, 1,037 in place of 1,074 in a split at a context of 262,144; 2,000 new
+  tokens are read in 1,564 ms against 1,576 and 2,883 against 2,899, the 3,000 cold in 2,159 against 2,162 and 3,602 against 3,600.
+- **An expert that arrives in the other form** than its part's is turned behind its copy on a card with tensor cores, and from the link's buffer
+  straight into the part on a card without. Each card was slower the other way: the GTX 1080 read 8,000 tokens in 12.3 s in place of 11.4 s,
+  the RTX pair 2,000 new tokens of NemoChonk in 1.69 s in place of 1.56 s. Why they differ is not separated.
 - **Output:** same bits. Only decoding uses it.
 - **GTX 10 note:** a card kernel that reads its launch arguments through a reference copies them to each thread's stack on sm_61. Six experts took
   328 us that way and 39 us with the item taken by value (87476253f).

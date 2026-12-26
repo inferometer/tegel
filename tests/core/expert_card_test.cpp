@@ -168,76 +168,78 @@ int main() {
     std::vector<uint8_t> none;
     for (int e = 0; e < kExperts; ++e) form.from_file(pinned + (size_t) e * kBlob, none);
     const auto in_ram = [&](const uint8_t* ram, int e) { return std::equal(ram, ram + kBlob, pinned + (size_t) e * kBlob); };
-    ExpertCard own;
-    std::vector<ExpertCard::Resident> first;
-    for (int e = 0; e < 20; ++e) first.push_back({loose.data() + (size_t) e * kBlob, swapped});
-    ok = own.open({device, s, kBlob, kParts, kPart, form.scratch_bytes()}, err) && own.fill(first, 1, kExperts, err);
-    for (int r = 0; r < kParts; ++r) {
-        std::vector<ExpertCard::Source> of;
-        for (int i = 0; i < ExpertCard::kPartExperts; ++i) {
-            const bool ram = r == 0 ? i % 5 != 2 : i > 2;   // runs of four, and a longer one
-            of.push_back({30 + r * 16 + i, (ram ? pinned : loose.data()) + (size_t) (30 + r * 16 + i) * kBlob, ram});
-        }
-        ok &= own.send(of, swapped, err);
-    }
-    for (int r = 0; r < kParts; ++r) {
-        ExpertCard::Part& p = own.take();
-        ok &= own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess;
-        for (size_t i = 0; i < p.experts.size(); ++i) ok &= same(p.blob(i), p.experts[i]);
-        ok &= own.done(p, {{3, 2 * r, home + (size_t) r * kBlob, swapped}, {9, 2 * r + 1, nullptr, swapped}}, err);
-    }
-    ok &= own.settled(err);
-    for (int r = 0; r < kParts; ++r) ok &= same(own.place(2 * r), 33 + 16 * r) && same(own.place(2 * r + 1), 39 + 16 * r) && in_ram(home + (size_t) r * kBlob, 2 * r);
-    check(ok, "a part's experts leave RAM's form, and an expert goes back in it");
-    {   // nothing reads a part whose turn is held up, and its room is filled again
-        struct Late final : SwappedHalves {
-            using SwappedHalves::SwappedHalves;
-            cudaError_t turn(cudaStream_t t, uint8_t* e, size_t stride, int n, bool to_ram, uint8_t* scratch) const override {
-                const cudaError_t r = cudaLaunchHostFunc(t, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr);
-                return r == cudaSuccess ? SwappedHalves::turn(t, e, stride, n, to_ram, scratch) : r;
+    for (const bool straight : {false, true}) {   // arrivals turned behind their copy, and on their way in
+        ExpertCard own;
+        std::vector<ExpertCard::Resident> first;
+        for (int e = 0; e < 20; ++e) first.push_back({loose.data() + (size_t) e * kBlob, swapped});
+        ok = own.open({device, s, kBlob, kParts, kPart, form.scratch_bytes(), straight}, err) && own.fill(first, 1, kExperts, err);
+        for (int r = 0; r < kParts; ++r) {
+            std::vector<ExpertCard::Source> of;
+            for (int i = 0; i < ExpertCard::kPartExperts; ++i) {
+                const bool ram = r == 0 ? i % 5 != 2 : i > 2;   // runs of four, and a longer one
+                of.push_back({30 + r * 16 + i, (ram ? pinned : loose.data()) + (size_t) (30 + r * 16 + i) * kBlob, ram});
             }
+            ok &= own.send(of, swapped, err);
+        }
+        for (int r = 0; r < kParts; ++r) {
+            ExpertCard::Part& p = own.take();
+            ok &= own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess;
+            for (size_t i = 0; i < p.experts.size(); ++i) ok &= same(p.blob(i), p.experts[i]);
+            ok &= own.done(p, {{3, 2 * r, home + (size_t) r * kBlob, swapped}, {9, 2 * r + 1, nullptr, swapped}}, err);
+        }
+        ok &= own.settled(err);
+        for (int r = 0; r < kParts; ++r) ok &= same(own.place(2 * r), 33 + 16 * r) && same(own.place(2 * r + 1), 39 + 16 * r) && in_ram(home + (size_t) r * kBlob, 2 * r);
+        check(ok, "a part's experts leave RAM's form, and an expert goes back in it");
+        {   // nothing reads a part whose turn is held up, and its room is filled again
+            struct Late final : SwappedHalves {
+                using SwappedHalves::SwappedHalves;
+                cudaError_t turn(cudaStream_t t, uint8_t* e, size_t stride, int n, bool to_ram, uint8_t* scratch) const override {
+                    const cudaError_t r = cudaLaunchHostFunc(t, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr);
+                    return r == cudaSuccess ? SwappedHalves::turn(t, e, stride, n, to_ram, scratch) : r;
+                }
+            };
+            const Late late(kBlob);
+            ok = own.send({{50, pinned + 50 * kBlob, true}}, {kBlob, 0, &late}, err);
+            own.take();
+            for (int e = 51; ok && e < 51 + kParts; ++e) ok = own.send({{e, loose.data() + (size_t) e * kBlob, false}}, swapped, err) && (e == 50 + kParts || own.done(own.take(), err));
+            ok = ok && own.settled(err);
+            ExpertCard::Part& p = own.take();
+            ok = ok && own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && same(p.blob(0), 50 + kParts) && own.done(p, err);
+            check(ok, "a part nothing read is filled again after its turn");
+        }
+        const auto turned = [&](const uint8_t* dev, int e) {
+            std::vector<uint8_t> v(kBlob);
+            return cudaMemcpy(v.data(), dev, kBlob, cudaMemcpyDeviceToHost) == cudaSuccess && in_ram(v.data(), e);
         };
-        const Late late(kBlob);
-        ok = own.send({{50, pinned + 50 * kBlob, true}}, {kBlob, 0, &late}, err);
-        own.take();
-        for (int e = 51; ok && e < 51 + kParts; ++e) ok = own.send({{e, loose.data() + (size_t) e * kBlob, false}}, swapped, err) && (e == 50 + kParts || own.done(own.take(), err));
-        ok = ok && own.settled(err);
-        ExpertCard::Part& p = own.take();
-        ok = ok && own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && same(p.blob(0), 50 + kParts) && own.done(p, err);
-        check(ok, "a part nothing read is filled again after its turn");
+        // a place takes an expert in the form it comes in, and the one that leaves goes to RAM in RAM's form
+        own.upload(7, pinned + 60 * kBlob, swapped, true, {home, swapped});
+        own.upload(8, loose.data() + 61 * kBlob, swapped, false);
+        ok = own.uploads().collect(true, err) && own.holds(7) && own.holds(8) && turned(own.place(7), 60) && own.ram_form(7) && same(own.place(8), 61) && !own.ram_form(8) &&
+             in_ram(home, 7);
+        check(ok, "and so do the uploads beside decoded tokens");
+        // the places that are used turn to RAM's form, on the owner's stream
+        std::vector<int32_t> some;
+        for (int p = 9; p < 20; ++p) some.push_back(p);
+        ok = own.turn(some, swapped, true, err) && own.turn(some, swapped, true, err) && cudaStreamSynchronize(s) == cudaSuccess && !own.ram_form(8);
+        for (int p = 9; p < 20; ++p) ok &= turned(own.place(p), p) && own.ram_form(p);
+        ok &= same(own.place(8), 61);
+        ok &= own.send({{62, pinned + 62 * kBlob, true}, {63, loose.data() + 63 * kBlob, false}}, swapped, err, true);
+        {
+            ExpertCard::Part& p = own.take();
+            ok &= own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && turned(p.blob(0), 62) && turned(p.blob(1), 63);
+            ok &= own.done(p, {{1, 10, home, swapped}}, err) && own.settled(err) && turned(own.place(10), 63) && in_ram(home, 10);
+        }
+        own.upload(11, pinned + 64 * kBlob, swapped, true, {home, swapped});
+        ok &= own.uploads().collect(true, err) && turned(own.place(11), 64) && in_ram(home, 11);
+        own.upload(12, loose.data() + 65 * kBlob, swapped, false, {home, swapped});
+        ok &= own.uploads().collect(true, err) && same(own.place(12), 65) && !own.ram_form(12) && in_ram(home, 12);
+        check(ok, "a card's places may hold their experts in RAM's form");
+        some.assign({7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
+        ok = own.turn(some, swapped, false, err) && cudaStreamSynchronize(s) == cudaSuccess && own.settled(err);
+        for (int p = 13; p < 20; ++p) ok &= same(own.place(p), p) && !own.ram_form(p);
+        check(ok && same(own.place(10), 63) && same(own.place(7), 60) && same(own.place(8), 61) && same(own.place(11), 64) && same(own.place(12), 65), "and turn them again");
+        own.close();
     }
-    const auto turned = [&](const uint8_t* dev, int e) {
-        std::vector<uint8_t> v(kBlob);
-        return cudaMemcpy(v.data(), dev, kBlob, cudaMemcpyDeviceToHost) == cudaSuccess && in_ram(v.data(), e);
-    };
-    // a place takes an expert in the form it comes in, and the one that leaves goes to RAM in RAM's form
-    own.upload(7, pinned + 60 * kBlob, swapped, true, {home, swapped});
-    own.upload(8, loose.data() + 61 * kBlob, swapped, false);
-    ok = own.uploads().collect(true, err) && own.holds(7) && own.holds(8) && turned(own.place(7), 60) && own.ram_form(7) && same(own.place(8), 61) && !own.ram_form(8) &&
-         in_ram(home, 7);
-    check(ok, "and so do the uploads beside decoded tokens");
-    // the places that are used turn to RAM's form, on the owner's stream
-    std::vector<int32_t> some;
-    for (int p = 9; p < 20; ++p) some.push_back(p);
-    ok = own.turn(some, swapped, true, err) && own.turn(some, swapped, true, err) && cudaStreamSynchronize(s) == cudaSuccess && !own.ram_form(8);
-    for (int p = 9; p < 20; ++p) ok &= turned(own.place(p), p) && own.ram_form(p);
-    ok &= same(own.place(8), 61);
-    ok &= own.send({{62, pinned + 62 * kBlob, true}, {63, loose.data() + 63 * kBlob, false}}, swapped, err, true);
-    {
-        ExpertCard::Part& p = own.take();
-        ok &= own.wait(p, err) && cudaStreamSynchronize(s) == cudaSuccess && turned(p.blob(0), 62) && turned(p.blob(1), 63);
-        ok &= own.done(p, {{1, 10, home, swapped}}, err) && own.settled(err) && turned(own.place(10), 63) && in_ram(home, 10);
-    }
-    own.upload(11, pinned + 64 * kBlob, swapped, true, {home, swapped});
-    ok &= own.uploads().collect(true, err) && turned(own.place(11), 64) && in_ram(home, 11);
-    own.upload(12, loose.data() + 65 * kBlob, swapped, false, {home, swapped});
-    ok &= own.uploads().collect(true, err) && same(own.place(12), 65) && !own.ram_form(12) && in_ram(home, 12);
-    check(ok, "a card's places may hold their experts in RAM's form");
-    some.assign({7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
-    ok = own.turn(some, swapped, false, err) && cudaStreamSynchronize(s) == cudaSuccess && own.settled(err);
-    for (int p = 13; p < 20; ++p) ok &= same(own.place(p), p) && !own.ram_form(p);
-    check(ok && same(own.place(10), 63) && same(own.place(7), 60) && same(own.place(8), 61) && same(own.place(11), 64) && same(own.place(12), 65), "and turn them again");
-    own.close();
     cudaFreeHost(home);
     cudaFree(room);
     cudaFreeHost(pinned);
