@@ -1,4 +1,5 @@
 // src/program/serve/request_restore.cpp - request restore operations.
+#include "err_line.hpp"
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
@@ -80,6 +81,9 @@ void Request::respell_prompt() {
                 best = &stored;
             }
         });
+    runtime_.conversations->each_checkpoint_ids(want_cvec, [&](const std::vector<int32_t>& held) {
+        offer(held, [] { return std::string("a checkpoint parked in RAM"); });
+    });
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
@@ -114,7 +118,7 @@ Flow Request::restore() {
     r0 = Clock::now();
     want_cvec = cvec_wanted();
     if (!restore_begin()) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Wait);
@@ -398,7 +402,7 @@ Flow Request::restore() {
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Park);
@@ -577,7 +581,7 @@ Flow Request::restore() {
     // a longer one before it gives them back to the expert cache
     mark_first_phase(FirstTokenTiming::Other);
     if (!release_room()) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Kv);

@@ -56,6 +56,9 @@ public:
     /// `sampled` (here and below): the copy's outcomes are those of requests that sample (temperature above 0). A greedy
     /// copy breaks off less often, so the two keep counts of their own and neither expects the other's acceptance.
     Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false) const;
+    /// A new reply begins, another text: copies that held in the last one promise little for it. A match length whose counts
+    /// promise more than its prior keeps the weight of two windows of them; one that failed keeps its counts.
+    void new_reply();
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
 

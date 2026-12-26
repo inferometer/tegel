@@ -871,10 +871,14 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
     }
-    std::vector<basalt::platform::DirFile> left;
-    if (basalt::platform::list_files(dir, left))
-        for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
-    basalt::platform::remove_file(dir);
+    // the cases above leave their folders' .shared behind: every folder of this process goes, by its name's start
+    std::error_code ec;
+    std::vector<std::filesystem::path> made;
+    for (const auto& f : std::filesystem::directory_iterator(path.parent_path(), ec)) {
+        const auto name = f.path().filename().u8string(), own = path.filename().u8string();
+        if (name == own || name.starts_with(own + u8"-")) made.push_back(f.path());
+    }
+    for (const auto& f : made) std::filesystem::remove_all(f, ec);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

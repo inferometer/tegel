@@ -35,7 +35,8 @@ options 2, Ctrl+C 130. After Ctrl+C the server is stopped too.
 
 ## Upload
 
-In a terminal the client shows the result after the run, with everything it would send, and asks whether to upload it. Only `y` or
+In a terminal the client shows the result after the run, with everything it would send, and asks whether to upload it. Tegel's own
+server has ended by then. Only `y` or
 `yes` sends it; Enter alone does not. Before the run it asks Inferometer's service for a challenge, a random number that picks some of
 the questions; the site marks a run without one as unchallenged. That request holds nothing about you or your PC.
 

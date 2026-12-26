@@ -99,6 +99,9 @@ class Dialect:
         """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
         return self.parser(thinking, tools, stream_tools=stream_tools)
 
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass request-level tool-call constraints (`force`, `parallel`) to `parser`."""
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""

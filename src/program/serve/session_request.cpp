@@ -1,5 +1,6 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
+#include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "park_mount.hpp"
 
@@ -16,6 +17,7 @@ void SessionRequest::decode_state_begin() {
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
+    if (rt_.policy) rt_.policy->new_reply();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -262,7 +264,7 @@ Flow SessionRequest::set_sampling() {
     }
     const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
     if (!r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return Flow::next;
     }
     return Flow::proceed;

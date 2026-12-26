@@ -43,7 +43,10 @@ VID_START, VID_END, VID_SEP = "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separ
 OWN_TOKENS = (BOS, END_TEXT, START, MESSAGE, EOM, EOT, IMAGE_PAD, VIDEO_PAD)
 MARK0 = 0xF2600                         # the marks of the dialect's own tokens while a message is rendered
 FRAMING = (START, MESSAGE, EOM, EOT)    # the reply's framing tokens, which its parser reads by id
-MARK = {tag: chr(MARK0 + OWN_TOKENS.index(tag)) for tag in FRAMING}   # each as the Detokenizer writes it
+# The UTF-8 decoder can emit any private-use character. Only the parser sees these lone
+# surrogates, one per framing id. Spell out misplaced tokens before returning their text.
+MARK = {tag: chr(0xD800 + i) for i, tag in enumerate(FRAMING)}
+_UNMARK = {ord(mark): tag for tag, mark in MARK.items()}
 M_START, M_MESSAGE, M_EOM, M_EOT = (MARK[tag] for tag in FRAMING)
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _INVOKE_HEAD = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
@@ -57,6 +60,23 @@ _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
 _CONSTRAIN = " constrain="
 _BARE_HEADER_MAX = 512
+_UNSAFE_EMPTY_SCHEMA_KEYS = (
+    "$ref", "$dynamicRef", "allOf", "anyOf", "oneOf", "not",
+    "if", "then", "else", "dependentRequired", "dependentSchemas", "dependencies",
+)
+_SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
+    "http://json-schema.org/draft-04/schema",
+    "https://json-schema.org/draft-04/schema",
+    "http://json-schema.org/draft-06/schema",
+    "https://json-schema.org/draft-06/schema",
+    "http://json-schema.org/draft-07/schema",
+    "https://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft/2019-09/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2020-12/schema",
+})
+_EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
 _BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
@@ -121,9 +141,63 @@ def _partial_tag(s: str, tag: str) -> bool:
     return tag.startswith(s) or (s.startswith(tag) and ">" not in s)
 
 
+def _unmark(s: str) -> str:
+    return s if s.isascii() else s.translate(_UNMARK)
+
+
+def _allows_empty_object(schema) -> bool:
+    """Whether `schema` clearly permits `{}` as tool arguments; complex or uncertain schemas return False."""
+    if schema is None:
+        return True
+    if not isinstance(schema, dict):
+        return False
+    if any(k in schema for k in _UNSAFE_EMPTY_SCHEMA_KEYS):
+        return False
+    if "$schema" in schema:
+        uri = schema["$schema"]
+        if not isinstance(uri, str) or uri.rstrip("#") not in _SUPPORTED_EMPTY_SCHEMA_URIS:
+            return False
+    if "properties" in schema:
+        props = schema["properties"]
+        if not isinstance(props, dict):
+            return False
+        if any(isinstance(v, dict) and v.get("required") is True for v in props.values()):
+            return False
+    if "type" in schema:
+        kind = schema["type"]
+        if isinstance(kind, str):
+            if kind != "object":
+                return False
+        elif isinstance(kind, list):
+            if "object" not in kind:
+                return False
+        else:
+            return False
+    if "required" in schema:
+        req = schema["required"]
+        if not isinstance(req, list) or len(req) > 0:
+            return False
+    if "minProperties" in schema:
+        min_props = schema["minProperties"]
+        if isinstance(min_props, bool) or not isinstance(min_props, int) or min_props > 0:
+            return False
+    if "maxProperties" in schema:
+        max_props = schema["maxProperties"]
+        if isinstance(max_props, bool) or not isinstance(max_props, int) or max_props < 0:
+            return False
+    if "const" in schema:
+        if not isinstance(schema["const"], dict) or schema["const"] != {}:
+            return False
+    if "enum" in schema:
+        vals = schema["enum"]
+        if not isinstance(vals, list) or not any(isinstance(v, dict) and v == {} for v in vals):
+            return False
+    return True
+
+
 def _unattr(s: str) -> str:
     """A name as the template's esc_attr wrote it, back to its text."""
-    return (s.replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+    return (_unmark(s).replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
             .replace("&amp;", "&"))
 
 
@@ -169,6 +243,10 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self.forced_tool: str | None = None
+        self.parallel_tools = True
+        self._calls_emitted = 0
+        self._explicit_to = False
         self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
         self.over = self.cut = False        # finish(): the output is over; not the model ended it
@@ -181,7 +259,8 @@ class GlimmerParser:
             return self.header_prefix
         if ROLE.startswith(self.buf):
             return ROLE[len(self.buf):]
-        # A recipient was already started. Close its empty message and open a fresh one for the call.
+        # A recipient was already started. Abandon the partial header so its synthetic close cannot trigger a call.
+        self.buf = ""
         return MESSAGE + EOM + START + ROLE
 
     def _reset_call(self) -> None:
@@ -198,6 +277,32 @@ class GlimmerParser:
         self.started = False
         self.waits = 0                      # how much of `buf` was read without finding the value's end
 
+    def _can_emit_call(self) -> bool:
+        return self.parallel_tools or self._calls_emitted == 0
+
+    def unmatched_empty_call(self) -> bool:
+        """True when sitting in an empty tool message rejected by a named forced choice."""
+        return (self.state == "call" and self.forced_tool is not None
+                and self.recipient != self.forced_tool and self.call is None
+                and not self.block_called and not self.buf.strip())
+
+    def _bare_call(self, out: list) -> bool:
+        """An empty message with an explicit `to=TOOL` header whose schema clearly permits `{}`: emit a `{}` call."""
+        if not self._explicit_to or not self._can_emit_call():
+            return False
+        if self.forced_tool is not None and self.recipient != self.forced_tool:
+            return False
+        tool = self.tools.get(self.recipient)
+        if tool is None or not _allows_empty_object(tool.get("parameters")):
+            return False
+        call = ToolCall(name=self.recipient, arguments={})
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", "{}", call=call))
+        out.append(Event("tool_call", call=call))
+        self._calls_emitted += 1
+        return True
+
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools and self.call is not None:
             out.append(Event("tool_args", piece, call=self.call))
@@ -210,6 +315,7 @@ class GlimmerParser:
             self._args(out, "{")
         self._args(out, "}")
         out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=self.args, id=self.call.id)))
+        self._calls_emitted += 1
         self.call = None
         self.sub = "between"
         self.raw = ""
@@ -218,7 +324,9 @@ class GlimmerParser:
     def _drop_cut(self) -> None:
         """The open call ends unfinished: no "tool_call", and what was streamed of its arguments stays open JSON, which no client
         can take for a shorter call."""
-        self.call = None
+        if self.started:
+            self._calls_emitted += 1
+        self.call, self.started = None, False
         self.sub = "between"
         self.raw = ""
 
@@ -228,8 +336,12 @@ class GlimmerParser:
             return False
         if self.call is not None:
             self._drop_cut()
-        elif not self.block_called and self.buf[:i]:
-            out.append(Event("content", self.buf[:i]))
+        elif not self.block_called:
+            body = _unmark(self.buf[:i])
+            if body.strip():
+                out.append(Event("content", body))
+            else:
+                self._bare_call(out)
         self.buf, self.state = self.buf[i + n:], "header"
         self._reset_call()
         self.header_prefix = START + ROLE
@@ -249,12 +361,14 @@ class GlimmerParser:
                 self.state, self.recipient = "content", "user"
                 return True
             return False
-        head = b[:at].strip()
+        head = _unmark(b[:at]).strip()
+        m_explicit = _EXPLICIT_TO_HEADER.fullmatch(head)
         if head.startswith(ROLE):
             head = head[len(ROLE):].strip()
         recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
         self.buf = b[at + 1:]
         self.recipient = recipient
+        self._explicit_to = bool(m_explicit and m_explicit.group(1) == recipient)
         self._prev_word = False
         if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
@@ -300,23 +414,29 @@ class GlimmerParser:
 
     def _emit_calls(self, out: list, body: str) -> None:
         calls = parse_calls(body, self.tools, self.cut)
-        if calls is None:                   # a message to a tool with no call in it: text
-            if body:
+        if calls is None:                   # a message to a tool with no call in it: bare call or text
+            if body.strip():
                 out.append(Event("content", body))
+            else:
+                self._bare_call(out)
             return
         for name, args in calls:
+            if not self._can_emit_call():
+                break
             call = ToolCall(name=name, arguments=args)
             if self.stream_tools:
                 out.append(Event("tool_start", call=call))
                 out.append(Event("tool_args", _json(args), call=call))
             out.append(Event("tool_call", call=call))
+            self._calls_emitted += 1
 
     def _call(self, out: list) -> bool:
-        if not self.stream_tools:
+        if not self.stream_tools or not self._can_emit_call():
             i, n = self._end()
             if i < 0:
                 return False
-            self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
+            if not self.block_called:
+                self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
             self.buf, self.state = self.buf[i + n:], "header"
             self._reset_call()
             self.header_prefix = START + ROLE
@@ -338,6 +458,7 @@ class GlimmerParser:
                     self.buf = self.buf[stop:] if stop >= 0 else ""
                     return stop >= 0
                 text, self.buf = self.buf[:sure - read], self.buf[sure - read:]
+                text = _unmark(text)
                 self.raw += text
                 self.waits = len(self.buf) if PARAM_END in self.buf else 0
                 if self.text_value:
@@ -345,7 +466,7 @@ class GlimmerParser:
                 return False
             end -= read
             self.waits = 0
-            chunk = self.buf[:end]
+            chunk = _unmark(self.buf[:end])
             self.raw += chunk
             self.args[self.key] = frontend._decode_param(self.raw, self.schema)
             if self.text_value:
@@ -452,11 +573,14 @@ class GlimmerParser:
 
     def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
-        cut before that is dropped, not sent as text. `capped`: not the model ended it."""
+        cut before that is dropped, not sent as text, and an empty one can be a call without arguments. `capped`: not the model ended it."""
         out: list[Event] = []
         self.over, self.cut = True, capped
         if self.state == "call":
-            if not self.stream_tools:
+            if not self.block_called and not self.buf.strip():
+                if not capped:
+                    self._bare_call(out)
+            elif not self.stream_tools:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
                 if parse_calls(body, self.tools, capped):
                     self._emit_calls(out, body)
@@ -466,13 +590,13 @@ class GlimmerParser:
                 self._drop_cut()
         elif self.state in ("reasoning", "content"):
             if self.buf:
-                out.append(Event(self.state, self.buf))
+                out.append(Event(self.state, _unmark(self.buf)))
         elif self.buf.strip() and M_MESSAGE not in self.buf:
             text = self.buf
             if text.startswith(M_START):
                 text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
-                out.append(Event("content", text))
+                out.append(Event("content", _unmark(text)))
         self.buf = ""
         return out
 
@@ -538,7 +662,6 @@ class MuseGlimmer(Dialect):
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer." + EOM + START + ROLE
     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
     marked_controls = FRAMING
-    capped_finish = True
     late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
     call_newlines = 0
@@ -549,6 +672,7 @@ class MuseGlimmer(Dialect):
     in_engine_vision = True
     vision_layers_key = "museglimmer.vision.block_count"   # the tower is stored with the text tensors (v.*)
     none_effort = True                  # thinking off renders as low, and the model still opens its reasoning message
+    capped_finish = True
     # chat_template.jinja: tools and several calls per turn, four effort levels, system messages, and every assistant
     # message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
@@ -613,6 +737,14 @@ class MuseGlimmer(Dialect):
         parser = self.parser(thinking, tools, stream_tools=stream_tools)
         parser.json_answer = isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object")
         return parser
+
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass named forced-tool and single-call (`parallel=False`) constraints to `parser`."""
+        parser.parallel_tools = parallel
+        if isinstance(force, str) and force.startswith(" to="):
+            at = force.find(MESSAGE)
+            if at > 4:
+                parser.forced_tool = force[4:at].strip()
 
     def literal_tags(self, controls):
         # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as

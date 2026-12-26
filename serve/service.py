@@ -85,11 +85,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 if 1 < len(seq) <= 4:
                     sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        parallel = (sampling or {}).get("parallel_tool_calls") is not False
+        if parallel and isinstance(spec, dict) and spec.get("parallel") is False:
+            parallel = False
+        self.dialect.configure_tool_calls(parser, force, parallel=parallel)
         declared = [t.get("name") for t in tools or [] if t.get("name")]
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
-        retry_call = bool(declared) and not force and not hold.armed and hasattr(parser, "call_retry_prompt")
+        buffered_calls = hasattr(parser, "call_retry_prompt")
+        retry_call = buffered_calls and bool(declared) and not force and not hold.armed
         markup_retried = None                          # the retry's report for the done line
         again = RepeatedText("")                       # after a retry: its text that the client already has
         parser_done = False                            # the retry finished the parser early
@@ -329,8 +334,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if limit and n - n_pass0 == 1 and bounds[1] not in (-1, t):
                                     limit = 0                # no thinking opened: the engine dropped the limit
                                 if t in self.stop_ids:
-                                    if (parser.state == "reasoning" and not closed_early and not parser.buf
-                                            and not detok.pending()):
+                                    # When calls close the current message, the close marker flushes any held text.
+                                    if (parser.state == "reasoning" and not closed_early and not detok.pending()
+                                            and (not parser.buf or self.dialect.closes_message_for_call)):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
@@ -338,8 +344,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             and ((self.dialect.thinks_in_blocks and not parser.buf
                                                   and parser.state in ("between", "content"))
                                                  or (self.dialect.closes_message_for_call
-                                                     and ((parser.state == "content" and not parser.buf)
-                                                          or parser.state == "header")))):
+                                                     and (parser.state in ("content", "header")
+                                                          or getattr(parser, "unmatched_empty_call", lambda: False)())))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
@@ -382,8 +388,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         len(parser.buf) if state0 == "call" and parser.state == "content"
                                         and any(ev.kind == "tool_call" for ev in evs) else 0)
                                     # A buffered call ends on the next call's control token. Its logprob
-                                    # belongs to that next call even if this one fell back to text.
-                                    if retry_call and evs and state0 == parser.state == "call" and lp is not None:
+                                    # belongs to the next call even when a forced opening rules out a retry.
+                                    if buffered_calls and evs and state0 == parser.state == "call" and lp is not None:
                                         held += len(lp["token"])
                                     items = lp_channels.token(lp, state0, parser.state, evs, held_chars=held)
                                 else:

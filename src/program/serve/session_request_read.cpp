@@ -1,5 +1,6 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
+#include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
@@ -20,7 +21,7 @@ Flow SessionRequest::admit_room() {
         return Flow::proceed;
     }
     if (r.status != basalt::model::Status::Refused) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return Flow::error;
     }
     // nothing runs that could give room back, the idle conversations and the reads that gave way are out: the pool can
@@ -89,7 +90,7 @@ std::string SessionRequest::rows_needed(int64_t from) const {
 Flow SessionRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
     if (ppl != nullptr && req_score >= 0 && req_score_prompt != 0 && !rt_.session().prefill_row_logits()) {
-        std::printf("ERR score_prompt: this model's prompt read hands out no logits\n");
+        emit_err("score_prompt: this model's prompt read hands out no logits");
         ppl = nullptr;
         return Flow::next;
     }
@@ -184,7 +185,7 @@ Flow SessionRequest::prepare_image() {
         bad = rows_needed(held_tokens());   // asked for now: a refusal after the restore would cost the conversation
     }
     if (!bad.empty()) {
-        std::printf("ERR %s\n", bad.c_str());
+        emit_err("%s", bad.c_str());
         std::fflush(stdout);
         return Flow::next;
     }
@@ -223,7 +224,7 @@ Flow SessionRequest::read_to(int64_t to) {
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
         if (const std::string need = rows_needed(at); !need.empty()) {   // what held those pictures could not be taken
             rt_.session().end_prompt();
-            std::printf("ERR %s\n", need.c_str());
+            emit_err("%s", need.c_str());
             return Flow::next;
         }
     }
@@ -310,7 +311,7 @@ Flow SessionRequest::read_to(int64_t to) {
         const int64_t base = at;
         if (ppl != nullptr && req_score >= 0 && req_score_prompt != 0) {
             if (at == read_from && at > req_score) {
-                std::printf("ERR score_prompt: the scored rows were already read (--prompt-cache 0)\n");
+                emit_err("score_prompt: the scored rows were already read (--prompt-cache 0)");
                 return Flow::next;
             }
             pr.logits_from = (int) std::max<int64_t>(0, req_score - at);
@@ -466,12 +467,12 @@ Flow SessionRequest::read_to(int64_t to) {
                 return Flow::next;
             }
             basalt::log::warn("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return Flow::next;
         }
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return Flow::error;
         }
         if (runtime_.halted()) {
@@ -488,7 +489,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     mark_first_phase(FirstTokenTiming::Other);
     if (ck_to >= 0 && !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
-        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+        emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
         return Flow::error;
     }
     if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
@@ -640,7 +641,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return Flow::error;
         }
         at += keep;

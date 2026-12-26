@@ -134,6 +134,28 @@ int main() {
         CHECK(h.req.n == 5);
         CHECK(h.rt.cur == std::vector<int64_t>({10, 1, 2, 3, 3}));
     }
+    {   // A parked chat returns with an earlier reply in other tokens and its last reply cut: only its checkpoints
+        // meet the prompt, and the deepest one is not the last of the chain.
+        Harness h({10, 11, 3, 3, 5, 6}, 8);
+        using basalt::core::ConversationCheckpoint;
+        basalt::core::SavedConversation s;
+        s.live.ids = {10, 11, 1, 2, 1, 2, 6, 6};
+        s.live.state_a.resize(64, 7);
+        s.cvec = false;
+        for (int len : {1, 6, 4}) {
+            ConversationCheckpoint c;
+            if (len == 1) c.source = ConversationCheckpoint::kRoot;
+            c.ids.assign(s.live.ids.begin(), s.live.ids.begin() + len);
+            c.state_a.resize(64, 7);
+            s.checkpoints.push_back(std::move(c));
+        }
+        h.rt.conversations->put_slot(std::move(s), 4);
+        CHECK(h.rt.conversations->best(h.req.ids32, {}, false).tokens == 1);
+        h.req.respell_prompt();
+        CHECK(h.req.ids32 == std::vector<int32_t>({10, 11, 1, 2, 1, 2, 5, 6}));
+        const auto m = h.rt.conversations->best(h.req.ids32, {}, false);
+        CHECK(m.tokens == 6 && !m.live);
+    }
     {   // A stale record: prepare_prompt() zeroes it before admitting, and the base admit_room records nothing,
         // so the record stays zeroed and the respell is refused - not the last request's number.
         Harness h({10, 11, 3, 4, 5, 6}, 7, 1000);

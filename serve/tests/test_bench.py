@@ -25,11 +25,22 @@ args = sys.argv[1:]
 with open(here + "/calls", "a") as f:
     f.write(json.dumps(args) + "\\n")
 mode = open(here + "/mode").read()
+service = os.environ.get("INFEROMETER_SERVER")          # as the real client: an address alone makes a run ask for a challenge
+def post(path):
+    urllib.request.urlopen(urllib.request.Request(service + path, data=b"", method="POST")).read()
 if args[0] == "detect":
     print(json.dumps({{"gpus": [{{"vendor": "amd", "name": "iGPU"}}, {{"vendor": "nvidia", "name": "A"}}, {{"vendor": "nvidia", "name": "B"}}]}}))
     sys.exit(0)
 if args[0] == "upload":
-    print("Upload preview"); sys.exit(0)
+    print("Upload preview")
+    if "--dry-run" not in args:
+        try:
+            os.kill(int(open(here + "/pid").read()), 0); print("SERVER STILL THERE")
+        except ProcessLookupError:
+            pass
+        if "--yes" in args or input("Upload exactly this? [y/N]: ") in ("y", "yes"):
+            post("/v1/submissions")
+    sys.exit(0)
 doc = json.load(urllib.request.urlopen(args[args.index("--endpoint") + 1] + "/health"))
 with open(here + "/health", "w") as f:
     json.dump(doc, f)
@@ -46,13 +57,8 @@ if mode == "wait":
 if mode == "fail":
     print("boom", file=sys.stderr); sys.exit(1)
 write(mode != "part")
-service = os.environ.get("INFEROMETER_SERVER")          # as the real client: an address alone makes it ask for a challenge
-def post(path):
-    urllib.request.urlopen(urllib.request.Request(service + path, data=b"", method="POST")).read()
 if service:
     post("/v1/challenges")
-if "--upload" in args and ("--yes" in args or input("Upload exactly this? [y/N]: ") in ("y", "yes")):
-    post("/v1/submissions")
 """
 # bin/tegel: `serve` starts the server of this tree, as the launcher does
 TEGEL = """#!{python}
@@ -168,20 +174,33 @@ CHALLENGE, UPLOAD = "/v1/challenges", "/v1/submissions"
 
 
 @posix
-@pytest.mark.parametrize("typed,args,asked,flags", [
-    ("y\n", [], [CHALLENGE, UPLOAD], ["--upload"]),     # a terminal: the question, and a yes sends it
-    ("\n", [], [CHALLENGE], ["--upload"]),              # Enter alone does not
-    ("\n", ["--no-upload"], [], []),
-    ("\n", ["--yes"], [], ["--yes"]),                   # nobody would be asked, so nothing is sent
-    ("\n", ["--yes", "--upload"], [CHALLENGE, UPLOAD], ["--upload", "--yes"])])
-def test_upload_in_a_terminal(pc, service, typed, args, asked, flags):
+@pytest.mark.parametrize("typed,args,asked,uploads", [
+    ("y\n", [], [CHALLENGE, UPLOAD], []),               # a terminal: the question, and a yes sends it
+    ("\n", [], [CHALLENGE], []),                        # Enter alone does not
+    ("\n", ["--no-upload"], [], ["--dry-run"]),
+    ("\n", ["--yes"], [], ["--dry-run"]),               # nobody would be asked, so nothing is sent
+    ("\n", ["--yes", "--upload"], [CHALLENGE, UPLOAD], ["--yes"])])
+def test_upload_in_a_terminal(pc, service, typed, args, asked, uploads):
     code, text = pc.run_in_terminal(typed, "--mock-engine", *args, service=service[0])
     assert code == 0, text
     assert service[1] == asked
-    run = next(c for c in pc.calls() if c[0] == "run")
-    assert [w for w in run if w in ("--upload", "--yes")] == flags
-    assert ("for a challenge" in text) == ("--upload" in flags) and ("WITHOUT A QUESTION" in text) == (len(flags) == 2)
-    assert ("nothing was sent" in text) == ("--upload" not in flags) == any(c[0] == "upload" for c in pc.calls())
+    run, upload = (next(c for c in pc.calls() if c[0] == word) for word in ("run", "upload"))
+    assert "--upload" not in run and "--server" not in run and ("--yes" in run) == ("--yes" in args)
+    assert upload[2:] == uploads and "SERVER STILL THERE" not in text       # nobody's answer keeps the model in memory
+    assert ("for a challenge" in text) == (CHALLENGE in asked) and ("WITHOUT A QUESTION" in text) == (uploads == ["--yes"])
+    assert ("nothing was sent" in text) == (uploads == ["--dry-run"])
+
+
+def test_the_service_is_named_for_a_run_that_may_be_sent(monkeypatch):
+    ran = []
+    monkeypatch.setattr(bench, "get", lambda *_: {"schema": "inferometer.benchinfo"})
+    monkeypatch.setattr(bench, "on_this_pc", lambda _: False)
+    monkeypatch.setattr(bench, "run_client", lambda words, _env: ran.append(words) or 0)
+    for name in bench.SERVICE:
+        monkeypatch.delenv(name, raising=False)
+    for args in ([], ["--upload"]):
+        bench.measure("client", "http://h", bench.parser().parse_args(["--engine-bin", "b", "--started-in", ".", *args]), Path("r.json"))
+    assert "--server" not in ran[0] and ran[1][ran[1].index("--server") + 1] == bench.SERVICE_URL
 
 
 @posix
