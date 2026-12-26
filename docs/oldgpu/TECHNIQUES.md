@@ -374,3 +374,5 @@ it. The CPU's experts in 3 use AVX2 at most.
 | One launch for the three steps of a shared expert | 13.3 to 20.8 us, RTX 3070 | not traced |
 | Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |
 | CPU share limit raised from 512 to 1,024 pairs | no change (f231390a3) | not traced |
+| Flash-Next on a split: the CPU also takes experts the tier wants but the other card computes, or any | turns of 134 to 704 new tokens 0 to 3 % faster, or 3 to 9 % slower; one run each (6addbdbee) | few are left on the second card, and the CPU is no faster than the two links |
+| Flash-Next on a split reads 3,048 tokens in one chunk instead of two | 4,314 against 3,606 to 3,614 ms, one run (6addbdbee) | a chunk of over 2,048 rows has neither the CPU's part nor the other card's help |
