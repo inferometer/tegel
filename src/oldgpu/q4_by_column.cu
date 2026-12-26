@@ -70,11 +70,12 @@ constexpr size_t shared_bytes(int blocks) {
 }
 
 /// A launch's items: few travel in its arguments, as the rows' products have them, and a copy to the card between two
-/// launches is saved.
+/// launches is saved. An item is returned by value: a reference into the arguments makes every thread of an sm_61 kernel
+/// copy all of them to its stack first (GTX 1080: 339 us for a token's six experts of a layer in place of 58).
 struct Items {
     const Item* many;
     Item few[kItemsInLaunch];
-    __device__ __forceinline__ const Item& operator[](unsigned i) const { return many != nullptr ? many[i] : few[i]; }
+    __device__ __forceinline__ Item operator[](unsigned i) const { return many != nullptr ? many[i] : few[i]; }
 };
 
 /// Item blockIdx.y, 256 rows, all 32 lanes, a warp each. The rows' scales, which every lane needs for its columns, are read
