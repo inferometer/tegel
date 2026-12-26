@@ -84,9 +84,9 @@ the CPU and the cards work at once on a layer of a prompt of more than 64 tokens
 upload and the card its products, so a layer takes as long as the slowest of the three:
 
 - the links: the uploads still to come, by the link's speed measured at the start;
-- the cards: a time for an expert and one for a row, fitted to the launches of one layer in seven. All launches timed made a long
-  read 1.0 % slower on a GTX 1080, so the others are not;
-- the CPU: the last layers' times, for whole experts on as many threads as it has.
+- the cards: a time for an expert and one for a row, fitted to the launches of one layer in seven. Timing them all made a long
+  read 1.0 % slower on a GTX 1080;
+- the CPU: its times in the last layers, for whole experts on as many threads as it has.
 
 The CPU gets the experts with the fewest rows, as many as make that maximum smallest, and none where they would save less than 1 %.
 It is timed again now and then after layers without a share, for at most 0.5 % of their time, so a CPU that other programs held up

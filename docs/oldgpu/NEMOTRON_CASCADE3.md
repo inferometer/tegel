@@ -63,23 +63,16 @@ RTX 3070.
 
 ## The CPU's share in long chunks
 
-At 26b0ec12d new prompts of several thousand tokens read 11 to 16 % slower on one RTX 3070 than at ef487d22c (8,000 tokens 2.4 to 2.5 s
-instead of 2.1 s, 14,000 tokens 4.7 s instead of 4.2 s): in a 4,096-token chunk the CPU's share of the experts was about 14 experts of 8
-to 66 rows, 25 ms of CPU for 6 ms of uploads, and the card, not the links, bounds such a layer. The share is now left to the links where it
-would cost the CPU more than twice its uploads (`HostShare::kMostLinks`): 8,000 tokens read in 2.08 s and 14,000 in 4.21 s, against 2.13 s
-and 4.20 s at ef487d22c, and a turn of 300 new tokens keeps its gain, 0.48 s instead of 0.89 s (two runs each, 64 tokens written, same
-texts). The 64 tokens after the 8,000-token read are written 3 % slower than at ef487d22c (17.9 against 17.4 ms a token).
+How many of a long chunk's experts the CPU computes follows from measured times
+([LONG_CONTEXT.md](LONG_CONTEXT.md#the-cpus-part-of-a-long-prompts-experts)). Two fixed rules came before it, and each suited only one
+of two cards in the same PC (Ryzen 5 3600XT). Prompts read cold, one card alone, same texts, mean of two runs:
 
-**Known limit: the same rule makes an RTX 2070 SUPER alone (PCIe 3.0 x8) read 9 to 12 % slower.** Prompts read cold, 214b5977c against
-26b0ec12d, the version before, same texts, one card alone:
-
-| Card | Prompt | Context | 26b0ec12d | 214b5977c | Time |
+| Card | New tokens | Context | 26b0ec12d: no limit | 214b5977c: at most twice the uploads' time | 89880c42e: measured times |
 |---|---|---|---|---|---|
-| RTX 2070 SUPER 8 GB, PCIe 3.0 x8 | 2,048 | 32,768 | 1,982 and 1,978 ms | 2,217 and 2,218 ms | +12 % |
-| the same | 14,000 | 32,768 | 7,808 and 7,877 ms | 8,552 and 8,554 ms | +9 % |
-| RTX 3070 8 GB, PCIe 4.0 x8 | 2,048 | 16,384 | 1,027, 976 and 960 ms | 981, 981 and 981 ms | even |
-| the same | 8,000 | 16,384 | 2,609 and 2,472 ms | 2,069 and 2,067 ms | -19 % |
-| the same | 14,000 | 16,384 | 4,780 and 4,690 ms | 4,196 and 4,200 ms | -11 % |
+| RTX 2070 SUPER 8 GB, PCIe 3.0 x8 | 2,048 | 32,768 | 1,984 ms | 2,260 ms | 1,997 ms |
+| the same | 14,000 | 32,768 | 7,701 ms | 8,645 ms | 7,621 ms |
+| RTX 3070 8 GB, PCIe 4.0 x8 | 8,000 | 16,384 | 2,540 ms | 2,067 ms | 2,049 ms |
+| the same | 14,000 | 16,384 | 4,735 ms | 4,203 ms | 4,003 ms |
 
-The likely cause is that over the slower link the refused share would still have helped; no run with the limit off has tested that on this
-card. On the RTX 3070 writing is even: 256 tokens within 1.1 %, three runs each. A rule from measured times, in place of the fixed number, is open.
+The first column's two rows for the RTX 3070 are from another day's runs. A turn of 300 new tokens takes 0.48 s on the RTX 3070 with either
+of the last two rules, and took 0.89 s before the CPU had a share.
