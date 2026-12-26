@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,14 @@ def test_package_includes_bench_device_helper(tmp_path, windows):
     executables = {rel for _, rel, exe in package.members(tmp_path, windows) if exe}
     assert f"bin/basalt-bench{suffix}" in executables
     assert f"bin/basalt-device{suffix}" in executables
+
+
+def test_package_holds_the_tools_the_server_imports():
+    root = Path(__file__).resolve().parents[1]
+    lines = "\n".join(p.read_text(encoding="utf-8") for p in (root / "serve").rglob("*.py") if "tests" not in p.parts)
+    named = set(re.findall(r"^\s*(?:from|import) (?:tools\.)?(\w+)", lines, re.M))
+    needed = {f"tools/{p.name}" for p in (root / "tools").glob("*.py") if p.stem in named and p.stem != "__init__"}
+    assert needed and needed <= set(package.TOOLS)
 
 
 def test_package_holds_the_pinned_client(tmp_path, monkeypatch):
