@@ -9,6 +9,13 @@ short chat follows a long one, the experts get the room back after 64 generated 
 another program cannot take it from a running chat. The start line `the K/V grows with the chat` gives the sizes and the experts that stay
 at the full context. With the layers on two cards the K/V grows on each.
 
+A step that fails ends neither the engine nor a chat. The room is asked for before a request is read and before each part of an answer,
+on every card, before anything is computed. If a card cannot give it, the pages go back to the experts and the chat's K/V stays as it was:
+a prompt is answered with a 400 that names the card (`the K/V could not grow to N tokens on CUDA1`), an answer under way ends where it
+stands (a stream has the text written so far, then an error with the reason; without a stream the answer is a 500 with the reason), and a
+parked chat keeps its copy. The same request sent again goes on from the tokens the chat already has. A step takes no new memory from
+the card; the log has a warning if one ever does. `--diag-kv-fail N` makes the Nth step fail once, for a test.
+
 Measured with Qwen4-35B-A3B-UD-IQ4_XS on a GTX 1080 Ti (11 GB) with `--max-context 131072`, fp16: a chat starts with 5,043 of 10,240
 experts in VRAM instead of 3,296. With 2,048 prompt tokens and 128 generated, two runs each, it writes 51.6 tokens a second instead of
 49.6.
