@@ -24,6 +24,5 @@ adapts work from other open projects; the README's Credits and `THIRD_PARTY_LICE
 - Website: [basaltllm.com](https://basaltllm.com)
 - Discord: [discord.gg/HMakYWw9G6](https://discord.gg/HMakYWw9G6)
 - Contributing: [CONTRIBUTING.md](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md)
-- Sponsoring: [GitHub Sponsors](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga), [PayPal](https://paypal.me/jesdga)
 
 Basalt is MIT-licensed.
