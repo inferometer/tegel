@@ -2,6 +2,7 @@
 #include "oldgpu/expert_side.hpp"
 
 #include "backend/common/weight_memory.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/rows.hpp"
 
@@ -91,7 +92,12 @@ bool ExpertSide::open(const Setup& s, std::string& err) {
         if (!good(cudaStreamCreateWithFlags(&s_.stream, cudaStreamNonBlocking), "the helper's stream", err)) return false;
     }
     const size_t pairs = static_cast<size_t>(s.max_rows) * static_cast<size_t>(s.model->shape().n_used);
-    if (!card.open({s.device, s_.stream, room(s), own_parts(s), part(s), scratch(s)}, err)) return false;
+    // An arrival in the other form than its part's: a card without tensor cores turns it on its way in, the others behind
+    // its copy.  Measured, the reason not separated: a GTX 1080 (x8 link) read 8,000 tokens of Nemotron Cascade 3 in 11.4 s
+    // on the way in and 12.3 s behind; an RTX 3070 with an RTX 2070 SUPER as helper read 2,000 new tokens of NemoChonk in
+    // 1.68 s on the way in and 1.62 s behind, and on the way in a split of the two read 3,000 tokens 3 % slower than
+    // without a form per place.
+    if (!card.open({s.device, s_.stream, room(s), own_parts(s), part(s), scratch(s), !core::device_tensor_cores(s.device)}, err)) return false;
     if (s.helper) {
         const auto event = [&](cudaEvent_t& e) { return good(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "an event", err); };
         const auto stream = [&](cudaStream_t& c) { return good(cudaStreamCreateWithFlags(&c, cudaStreamNonBlocking), "a stream", err); };

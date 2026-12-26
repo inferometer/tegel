@@ -151,7 +151,7 @@ bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string
     // what a form turns goes to arrive_ and is turned from there into the part, a batch at a time: the link brings the next
     // batch's other bytes meanwhile
     const ExpertForm::Range tr = size.form != nullptr && arrive_ != nullptr ? size.form->turned() : ExpertForm::Range{};
-    const size_t most = tr.bytes > 0 ? std::min<size_t>(ExpertForm::kBatch, s_.scratch_bytes / tr.bytes) : 0;   // arrive_ holds so many
+    const size_t most = s_.straight && tr.bytes > 0 ? std::min<size_t>(ExpertForm::kBatch, s_.scratch_bytes / tr.bytes) : 0;   // arrive_ holds so many
     const auto straight = [&](size_t i) { return most > 0 && experts[i].pinned != p.ram_form; };
     const auto bring = [&](size_t i, size_t at, size_t n) {
         return n == 0 || good(cudaMemcpyAsync(p.dev + i * p.stride + at, from[i] + at, n, cudaMemcpyHostToDevice, copy_), "an expert copy", err);

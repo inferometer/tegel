@@ -33,6 +33,9 @@ public:
         int parts = 0;                           ///< of its own
         size_t part_bytes = 0;                   ///< of each: room for one of the largest at least
         size_t scratch_bytes = 0;                ///< the most an expert's form needs; the card takes it three times
+        /// Experts that arrive in the other form than their part's are turned from the link's buffer into the part, on a
+        /// stream of their own; false: copied into the part and turned there, behind the copy.
+        bool straight = false;
     };
     /// An expert's bytes in host memory. `pinned`: in the RAM tier, in its form there, where the card's link can read them.
     struct Source {
@@ -133,7 +136,7 @@ private:
     ExpertCache cache_;
     ExpertUploads uploads_;
     CopyCrew crew_;
-    cudaStream_t copy_ = nullptr, stay_ = nullptr, turn_ = nullptr;   ///< turn_: arrivals turned from arrive_ into their part
+    cudaStream_t copy_ = nullptr, stay_ = nullptr, turn_ = nullptr;   ///< turn_: arrivals turned from arrive_ into their part (Setup::straight)
     uint8_t *ring_mem_ = nullptr, *scratch_ = nullptr, *own_scratch_ = nullptr;   ///< scratch_: stay_'s; own_scratch_: the owner's stream's
     uint8_t* arrive_ = nullptr;              ///< where the link leaves what a form turns into a part
     cudaEvent_t arrived_ = nullptr, turned_ = nullptr;   ///< arrive_ is full; it is free again
