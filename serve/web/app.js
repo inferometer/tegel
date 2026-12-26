@@ -758,21 +758,22 @@ const drawLogStatus = () => text($("#log-status"), { connecting: BTI18N.t('ui.co
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[logConn]);
 
 /* ---- pricing dialog ---- */
-/* ---- support: the footer heart opens a quiet dialog: Tegel's repository, and the project it is based on with its author's sponsorship links; it never opens by itself ---- */
-function openSupport() {
-  let d = $("#support-dlg");
+/* ---- about: the footer's info sign opens a quiet dialog: Tegel's repository, and the project it is based on ---- */
+function openAbout() {
+  let d = $("#about-dlg");
   if (!d) {
-    d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
-    const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-    const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b>${note ? `<span data-i18n="${note}"></span>` : ""}${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3></div><div class="support-links">${link("https://github.com/inferometer/tegel", "Tegel", "")}</div><p class="support-alt"><a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer" data-i18n="support.basedOn"></a>. <span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.oneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
+    d = document.createElement("dialog"); d.id = "about-dlg"; d.className = "price";
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="about.title"></h3></div>
+      <a class="about-link" href="https://github.com/inferometer/tegel" target="_blank" rel="noopener noreferrer"><b>github.com/inferometer/tegel</b><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+      <p class="about-base"><a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer" data-i18n="about.basedOn"></a></p>
+      <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="about.close"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
   d.showModal();
 }
-$("#support").onclick = openSupport;
+$("#about").onclick = openAbout;
 
 let lastTotals = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
