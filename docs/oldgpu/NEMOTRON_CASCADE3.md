@@ -87,6 +87,22 @@ leaves no trace: the Mamba layers' state and convolution tails are kept before a
   refused. With experts on the CPU a refused window costs about one more token's time. The most measured was on the RTX 3070 alone: the story
   1.5 % slower and the table 2.0 % slower (60 ms of a three-second reply). `--spec 0` turns the windows off.
 
+## The output head
+
+The card lists a token's highest logits, and the host copies and searches the list in place of the whole vocabulary. With two cards each
+multiplies a part of the output matrix (`src/oldgpu/head_part.*`, shared with NemoChonk). Against the commit before, same tokens, two runs
+each, 2,048 and 8,000 tokens read cold in a context of 8,192:
+
+| Cards | Written | Before | Now |
+|---|---|---|---|
+| RTX 3070 with RTX 2070 SUPER | 600 after 2,048 | 167.1 and 167.5 tok/s | 174.7 and 176.3 |
+| the same | 128 after 8,000 | 98.2 and 97.4 | 100.4 and 100.8 |
+| RTX 3070 alone | 600 after 2,048 | 98.2 and 98.9 | 99.7 and 100.2 |
+| GTX 1080 alone | 600 after 2,048 | 58.2 and 58.2 | 58.4 and 58.3 |
+
+The 600 tokens repeat much of their prompt, so the windows above write them faster than other text. Prompts read the same on all three. With
+two cards the first one holds the matrix a second time and about 30 experts fewer.
+
 ## The CPU's share in long chunks
 
 At 26b0ec12d new prompts of several thousand tokens read 11 to 16 % slower on one RTX 3070 than at ef487d22c (8,000 tokens 2.4 to 2.5 s

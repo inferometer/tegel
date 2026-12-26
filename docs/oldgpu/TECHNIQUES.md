@@ -30,12 +30,12 @@ The last two are dense: they have no experts.
 | [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | **COULD** | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
 | [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | - | **COULD** | **COULD** |
-| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
+| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | yes | **COULD** | **COULD** | **COULD** |
 | [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
 | [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes |
 | [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - |
-| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | **COULD** | **COULD** | **COULD** (e) | **COULD** (e) |
+| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) |
 | [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
 | [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
@@ -160,9 +160,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 
 ### 12 Output matrix on both cards
 - **What:** each card multiplies a part of the output matrix. **When:** two cards and a large vocabulary.
-- **Where:** `src/models/mistral5/oldgpu/head_part.*`, and Qwen4's runtime. Not shared yet: the third user should move it to `src/oldgpu`.
-- **Measured:** Qwen4 12.9 to 12.3 ms a greedy token, RTX 3070 with RTX 2070 SUPER. Same tokens.
-- **Gap:** Nemotron's matrix has 374 MB, Muse's 681 MiB. About 0.5 ms of Nemotron's 11.4 ms a token (calculated).
+- **Where:** `src/oldgpu/head_part.*` (NemoChonk and Nemotron), with `oldgpu_head_part_test`; Qwen4's runtime has its own.
+- **Measured:** Qwen4 12.9 to 12.3 ms a greedy token, RTX 3070 with RTX 2070 SUPER. Same tokens. Nemotron on the same two cards, with the short
+  list of technique 17 in the same change: 600 tokens written after 2,048 at 167.3 to 175.5 tok/s, 128 after 8,000 at 97.8 to 100.6; prompts
+  read the same (b8df38217, two runs each, the same tokens). The second copy of the matrix takes the room of about 30 experts on the first card.
+- **Gap:** Muse's matrix has 681 MiB.
 
 ## The card's own work
 
@@ -193,7 +195,7 @@ Code: `src/oldgpu/attend_cores.*` (27B); the other models have kernels of their 
 - **What:** the card finds the highest logits. The host copies and searches these, not the whole vocabulary.
 - **Where:** `src/oldgpu/top_logits.*`; the model implements `likeliest()` and `shortlist()`.
 - **Measured:** Qwen4 on a GTX 1080, sampled: 34.5 to 39.1 tok/s, with a faster routing step in the same change (b585fd4a2). Same picks.
-- **Gap, Nemotron:** copying and choosing took 1.6 of 19.5 ms a token in an early build on an RTX 3070.
+- **Nemotron** has it since b8df38217. On one card it alone changes little: RTX 3070 600 tokens at 98.6 to 100.0 tok/s, GTX 1080 58.2 to 58.4.
 
 ### 18 Routes written straight to host memory
 The router's kernel writes its choice into page-locked memory, and no copy waits in the queue. A small gain: Qwen4 on a GTX 1080 0.8 to 1.5 %
