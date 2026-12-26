@@ -8,7 +8,9 @@
 #include "models/nemotronh/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/head_part.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/top_logits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,7 +21,7 @@
 #include <vector>
 
 namespace basalt::models::nemotronh::oldgpu {
-using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
+using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
 
 class Stage {
 public:
@@ -35,6 +37,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
+        int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
@@ -59,7 +62,13 @@ public:
     /// again by the rows that come.
     bool keep(int kept, std::string& err);
     /// The logits of row `row` of the last forward (the last stage); a decoded window's rows share one read of the matrix.
-    bool logits(int row, float* host, std::string& err);
+    /// `rest` computes those past head_rows, if there are any.
+    bool logits(int row, HeadPart* rest, float* host, std::string& err);
+    /// Its `n` highest logits, or more of them, in `out`, with a `temperature` above 0 the sum too; an empty list when `n`
+    /// is more than the card finds.
+    bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
+    /// The pack's output matrix, for the card that takes its last rows of up to `window` rows of a forward.
+    static HeadPart::Head output_matrix(const Pack& p, const uint8_t* file, int window);
 
     void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
     /// The states of `n` Mamba layers in a row, layer by layer: a saved chat's bytes do not depend on where the cards divide the layers.
@@ -89,9 +98,10 @@ private:
     template <class T>
     bool take_host(T*& p, size_t count, std::string& err);
     /// A tensor's bytes on the card, `tail` zeros behind them.
-    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t tail, std::string& err);
+    const uint8_t* tensor(const std::string& name, int type, uint64_t bytes, uint64_t tail, std::string& err, uint64_t first = 0);
     bool f32(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err);
+    /// `rows`: of the n_out the pack has, the first ones only; 0: all.
+    bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows = 0);
     bool load(std::string& err);
     bool buffers(std::string& err);
     struct ChunkRows {
@@ -114,6 +124,7 @@ private:
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     /// Copies the recurrent state to `before_`, or back.
     bool copy_state(bool back, std::string& err);
+    bool head(int row, HeadPart* rest, std::string& err);
     /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
     bool moe(const Layer& l, int rows, Rows how, std::string& err);
 
@@ -121,7 +132,7 @@ private:
     Geometry g_;
     MambaShape shape_;
     cudaStream_t stream_ = nullptr;
-    cudaEvent_t routed_ev_ = nullptr;
+    cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
     std::vector<Layer> layers_;
     int n_mamba_ = 0, n_attn_ = 0, first_moe_ = 0, n_moe_ = 0;
@@ -140,7 +151,7 @@ private:
     uint8_t* before_ = nullptr;
     float* window_proj_ = nullptr;
     int decoded_ = 0;                              ///< rows of the last forward, if it decoded them
-    int logit_rows_ = 0;                           ///< rows of the last forward whose logits logits_ holds
+    int logit_first_ = 0, logit_rows_ = 0;         ///< the rows of the last forward whose logits logits_ holds, and the other card's part
 
     // a chunk's rows (use_rows)
     uint8_t* own_rows_ = nullptr;                  ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
@@ -154,8 +165,9 @@ private:
     void* parts_ = nullptr;
     int attend_rows_ = 1;                          ///< rows whose parts the scratch holds over the whole context
     float* logits_ = nullptr;
+    basalt::oldgpu::RowList list_;
     // host memory the card reads or writes
-    float *emb_h_ = nullptr, *h_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
+    float *emb_h_ = nullptr, *h_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     int32_t* ids_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
 };
