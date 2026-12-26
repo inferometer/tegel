@@ -27,9 +27,6 @@ int main() {
     check(cut(moe, {160.0, 1.0}, {160.0, 1.35}, 1), 17, "a faster second card takes more layers");
     check(cut(moe, {160.0, 9.0}, {160.0, 1.0}, 1), 25, "the share of the experts ends it");
     check(cut(moe, {160.0, 1.0}, {160.0, 9.0}, 18), 18, "the first card's least layers");
-    // `keeps`: without the share's limit the speeds alone say where (9 to 1: 36 of 40 layers)
-    check(basalt::core::layer_cut(moe, {160.0, 9.0}, {160.0, 1.0}, 1, 40, 0.0, 0.0).first, 36, "no share kept: the cut by speed");
-    check(basalt::core::layer_cut(moe, {160.0, 9.0}, {160.0, 1.0}, 1, 40, 0.0, basalt::core::kCutKeeps).first, 25, "the share kept as without the argument");
     check(cut(moe, {300.0, 1.0}, {100.0, 1.0}, 1), 28, "the smaller card's share ends it");
     check(cut(moe, {250.0, 3.0}, {250.0, 1.0}, 1), 22, "a model that fits stays on the cards");
     check(cut(moe, {160.0, 9.0, 10.0}, {160.0, 9.0, 7.0}, 1), 21, "the slower link takes fewer layers");

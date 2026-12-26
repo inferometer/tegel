@@ -87,9 +87,7 @@ inline constexpr double kCutNear = 0.02;
 /// cards room for nearly the share of their experts the most even cut gives them.  Without both speeds it is that one.
 /// `near`: the next cuts up whose time is within this part of the least count as equal to it, and the highest of them is
 /// taken, so that rates which differ a little from start to start give the same cut (the first card keeps the larger part).
-/// `keeps`: kCutKeeps, or less for a runtime whose decoding does not follow the smaller card's share.
-inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to, double near = 0.0,
-                          double keeps = kCutKeeps) {
+inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to, double near = 0.0) {
     using Part = CutPart;
     const int n = static_cast<int>(layers.size());
     const auto part = [&](int a, int b, const CutCard& card) { return cut_part(layers, a, b, card); };
@@ -106,7 +104,7 @@ inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& fi
         if (both(cut).share > both(best).share) best = cut;
     const double even = both(best).share;
     if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best, 0.0, 0.0, even, 0.0};
-    const double enough = even >= 1.0 ? 1.0 : keeps * even;
+    const double enough = even >= 1.0 ? 1.0 : kCutKeeps * even;
     for (int cut = from; cut < to; ++cut)
         if (const Both p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
     for (const double least = both(best).time(); near > 0.0 && best + 1 < to; ++best)

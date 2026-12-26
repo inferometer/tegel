@@ -4,22 +4,18 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/layer_cut.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/system.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/oldgpu/attend_part.hpp"
-#include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/fit.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
-#include <thread>
 #include <utility>
 
 namespace basalt::models::mistral5::oldgpu {
@@ -122,104 +118,6 @@ int cut_blocks(const Geometry& g, double first_share) {
     int b = 0;
     while (g.blocks[static_cast<size_t>(b)].moe < moe) ++b;
     return b;
-}
-
-/// What a card does in a second (oldgpu/card_rates.hpp), with a chunk's products as every card of the run computes them.
-struct Rates {
-    double product = 0.0, link = 0.0;
-};
-Rates rates_of(const Pack& p, const uint8_t* file, int device, bool half_cores) {
-    const Geometry& g = p.geo;
-    const core::OnDevice on(device);
-    Rates r;
-    r.link = basalt::oldgpu::link_rate(nullptr);
-    for (const Block& b : g.blocks)
-        if (const TensorRef* t = b.moe < 0 ? nullptr : p.find("blk." + std::to_string(b.layer) + ".shexp_up")) {
-            r.product = basalt::oldgpu::product_rate(nullptr, t->type, file + t->offset, g.n_ff_exp, g.n_embd, true, half_cores, basalt::oldgpu::kClockWait);
-            break;
-        }
-    return r;
-}
-
-/// The second card's first block by what the cards do in a second: core::layer_cut() over the MoE layers, each with the
-/// blocks up to the next one, so that the slower card of the two takes a chunk the least time. `even`, the cut by free
-/// memory, stays where a rate is not known, where layer_cut() finds no room, or where the stages would not hold `chunk`
-/// rows at this context as they do with `even`.
-int measured_cut(const Pack& p, const uint8_t* file, const Stage::Setup& first, const Stage::Setup& later, const std::vector<model::GpuCards::Card>& cards,
-                 int chunk, int even, std::string& err) {
-    const Geometry& g = p.geo;
-    const int n = static_cast<int>(g.blocks.size());
-    std::vector<int> begins(static_cast<size_t>(g.n_moe) + 1, n);   // of each MoE layer's blocks; the first has those before it too
-    begins[0] = 0;
-    for (int b = 0; b < n; ++b)
-        if (const int m = g.blocks[static_cast<size_t>(b)].moe; m > 0 && m < g.n_moe) begins[static_cast<size_t>(m)] = b;
-    // a stage's bytes without its experts (Stage::need: weights, the K/V of this context, a chunk's buffers), by the layers it has
-    const auto bytes = [&](Stage::Setup s, int a, int b, double& out) {
-        Stage::Need need;
-        s.first = a, s.last = b, s.chunk = chunk;
-        const bool read = Stage::need(s, need, err);
-        out = static_cast<double>(need.main + need.later);
-        return read;
-    };
-    std::vector<core::CutLayer> layers(static_cast<size_t>(g.n_moe));
-    double before = 0.0, last_alone = 0.0;
-    for (int m = 0; m < g.n_moe; ++m) {
-        core::CutLayer& l = layers[static_cast<size_t>(m)];
-        double upto = 0.0;
-        if (!bytes(first, 0, begins[static_cast<size_t>(m) + 1], upto)) return even;
-        l.dense = upto - before, before = upto;
-        l.experts = static_cast<double>(p.experts[static_cast<size_t>(m)].blob_bytes) * g.n_expert;
-        l.work = static_cast<double>(g.n_used) * 2.0 * g.n_ff_exp * g.n_latent;   // the routed experts of a row; its matrices follow
-    }
-    for (const auto& [name, t] : p.tensors) {
-        if (name.rfind("blk.", 0) != 0 || t.shape.size() != 2) continue;
-        const int layer = std::atoi(name.c_str() + 4);
-        for (int b = 0; b < n; ++b)
-            if (g.blocks[static_cast<size_t>(b)].layer == layer) {
-                const int m = static_cast<int>(std::upper_bound(begins.begin(), begins.end(), b) - begins.begin()) - 1;
-                layers[static_cast<size_t>(std::clamp(m, 0, g.n_moe - 1))].work += static_cast<double>(t.shape[0]) * static_cast<double>(t.shape[1]);
-            }
-    }
-    // what a stage takes beside its layers: the second card's, from its last layer alone
-    if (!bytes(later, begins[static_cast<size_t>(g.n_moe) - 1], n, last_alone)) return even;
-    const double beside = std::max(0.0, last_alone - layers.back().dense);
-    Rates here, there;   // both at once: each waits for its card's clock
-    {
-        std::thread other([&] { there = rates_of(p, file, cards[1].device, first.half_cores); });
-        here = rates_of(p, file, cards[0].device, first.half_cores);
-        other.join();
-    }
-    if (!(here.product > 0.0) || !(there.product > 0.0) || !(here.link > 0.0) || !(there.link > 0.0)) {
-        basalt::log::info("basalt mistral5", "a card's rates were not timed: the layers divide as the cards' free memory does");
-        return even;
-    }
-    const auto room = [&](const model::GpuCards::Card& c, double more) {   // as fits() reads it
-        const core::OnDevice on(c.device);
-        size_t free = 0, all = 0;
-        if (core::gpu_mem_info(&free, &all) != cudaSuccess) return 0.0;
-        return std::max(0.0, static_cast<double>(free) - static_cast<double>(first.keep_free) - more);
-    };
-    // A chunk's experts off the card are uploaded once, beside the card's kernels (a trace of three chunks had over half of
-    // the uploads' time under kernels on either card). Every share of its experts may go for speed (kKeeps): the places of
-    // both cards are filled by one ranking, and a turn's speed follows what they hold together, which a cut leaves as it is.
-    constexpr double kKeeps = 0.0;
-    const core::LayerCut c = core::layer_cut(layers, {room(cards[0], 0.0), here.product / chunk, here.link}, {room(cards[1], beside), there.product / chunk, there.link},
-                                             1, g.n_moe, core::kCutNear, kKeeps);
-    const int cut = begins[static_cast<size_t>(c.first)];
-    if (!(c.share > 0.0) || !(c.pace > 0.0)) return even;
-    if (cut != even) {   // the count above adds layers up; the stages as they would open decide
-        Stage::Setup a = first, b = later;
-        a.last = b.first = cut;
-        std::string why;
-        if (!fit_chunk({&a, &b}, chunk, chunk, why, err) || !why.empty()) {
-            basalt::log::info("basalt mistral5", "the cards' rates ask for blocks below %d on card %d, which lacks the room at this context: the layers divide as the free memory does", cut, cards[0].device);
-            return even;
-        }
-    }
-    basalt::log::info("basalt mistral5", "the cards' products run at %.0f and %.0f G weights a second, their links at %.1f and %.1f GB/s: with blocks below %d on card %d, "
-                      "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms (by free memory: blocks below %d)", 1e-9 * here.product, 1e-9 * there.product,
-                      1e-9 * here.link, 1e-9 * there.link, cut, cards[0].device, chunk, 1e3 * c.computing, 1e3 * c.uploading, even);
-    return cut;
 }
 
 }  // namespace
@@ -363,13 +261,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (two) {   // before the free memory is read
         head_rest_ = std::make_unique<HeadPart>();
         if (!head_rest_->open(output_matrix(pack_, map_.data()), helper ? s.helper : s.device, err_)) return fail(err_);
-    }
-    if (split && req.gpus.given.size() != 2) {
-        // by what the cards do in a second, where both hold the rows of a chunk that the cut by free memory gives them
-        std::string why;
-        Stage::Setup a = s, b = later;
-        if (!fit_chunk({&a, &b}, chunk, kLeastChunk, why, err_)) return fail(err_);
-        if (why.empty()) later.first = s.last = measured_cut(pack_, map_.data(), s, later, req.gpus.cards, a.chunk, s.last, err_);
     }
     if (!helper) {
         std::string why;
