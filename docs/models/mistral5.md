@@ -12,8 +12,8 @@ An old-GPU build ([Tegel](../../README.md)) runs the pack made from Unsloth's Ne
 needs: 64 GB of RAM is the size to have. It has run on an RTX 2080 Ti alone and on an RTX 3070 with an RTX 2070 SUPER, and not yet on
 a GTX 10 card.
 
-- **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 65,536 on two 8 GB cards. Longer
-  ones need `split`, and `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
+- **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 196,608 on two 8 GB cards, with
+  shorter prompt chunks the longer the context; 262,144 needs `split`. `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
   One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
   ([MEMORY.md](../oldgpu/MEMORY.md)).
 - **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.

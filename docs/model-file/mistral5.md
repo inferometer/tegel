@@ -176,4 +176,4 @@ What an old-GPU build needs, measured with the Q8_0 pack (49.66 GiB on disk) on 
 - **RAM:** the experts are 44.6 GiB, and those not in VRAM are held in page-locked RAM: 37 to 38 GiB there. 64 GB of RAM
   is the size to have. With less free, the rest of the experts are read from the pack while it runs, which is slower, and
   the start warns how many. One 11 GB card held all 44.6 GiB in RAM, and with the server loaded 48 of 62 GiB were in use.
-- **VRAM:** `peer` ran contexts of 32,768 and 65,536 on 8 GB cards; 135,168 and 262,144 need `split` there.
+- **VRAM:** `peer` ran contexts up to 196,608 on 8 GB cards, with shorter prompt chunks the longer the context; 262,144 needs `split` there.
