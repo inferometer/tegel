@@ -37,7 +37,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::no_pool: o.no_pool = true; break;
     case Flag::diag_main_card_bits: diag.main_card_bits = true; break;
     case Flag::diag_fixed_experts: o.diag_fixed_experts = true; break;
-    case Flag::diag_host_experts: o.diag_host_experts = value.real; break;
     case Flag::stage_timing: o.stage_timing = true; break;
     case Flag::graph_only: o.graph_only = true; o.generates = false; break;
     case Flag::gpu_only_full: o.gpu_only_full = true; break;
@@ -66,7 +65,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::mtp_window: o.mtp_window = value.number; break;
     case Flag::adapt_every: o.adapt_every = (int) value.number; o.adapt_every_given = true; break;
     case Flag::adapt_decay: o.adapt_decay = (float) value.real; o.adapt_decay_set = true; break;
-    case Flag::prefill_cpu_share: o.prefill_cpu_share = value.real; break;
     case Flag::relaxed_drafting:   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {

@@ -207,7 +207,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prefill` | entry or engine | `auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
-| `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
+| `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6; on GTX 10, GTX 16, RTX 20 and RTX 30 cards by measured times | Qwen3.8-Flash-Next and Qwen4-35B-A3B; on GTX 10 to RTX 30 cards also Inkling 2, Nemotron Cascade 3 and NemoChonk. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. On GTX 10 to RTX 30 cards, not set, each layer gets the share that ends it soonest by the measured times of the CPU, the card and its link, and none where the card is what it waits for; `0` leaves all to the card, another value is that part of the experts not in VRAM, those with the fewest rows first, as far as the CPU's buffers take them. The output there is the same for every value. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
 

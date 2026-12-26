@@ -58,8 +58,8 @@ answers. On the two cards together generation gained nothing: 61 to 66 tok/s eit
 
 A turn of 65 to about 2,500 new tokens is read as one chunk, and most of its time used to be the link: every routed expert that
 is not on the card was uploaded whole (1.7 MB with Qwen4 IQ4_XS), though a turn of 134 tokens uses most of them for one or two
-rows. Now the CPU computes those experts with the card's own integers while the link brings the others, divided by the times
-measured in the layers before. The outputs have the same bits wherever an expert is computed, and the expert tier admits what it
+rows. Now the CPU computes those experts with the card's own integers while the link brings the others, divided as the next
+section says. The outputs have the same bits wherever an expert is computed, and the expert tier admits what it
 admitted before: an expert that enters the tier behind its upload still goes by the link. Covered types: IQ4_XS and Q4_K.
 A chunk in which a second card helps is left to that card.
 
@@ -76,4 +76,19 @@ against b79ed9a39:
 
 With the layers on that card and an RTX 2070 SUPER the first token of the same turns came 9 to 36 ms earlier (271 to 262 ms at
 134 new tokens, 518 to 483 at 704). A turn of 64 tokens or fewer is computed in FP32 and is not changed by this.
-`--diag-host-experts 0` turns the CPU's part off for a comparison.
+
+## The CPU's part of a long prompt's experts
+
+For the models with experts in RAM (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini, Nemotron Cascade 3, NemoChonk) the links,
+the CPU and the cards work at once on a layer of a prompt of more than 64 tokens. An expert the CPU computes spares the link its
+upload and the card its products, so a layer takes as long as the slowest of the three:
+
+- the links: the uploads still to come, by the link's speed measured at the start;
+- the cards: a time for an expert and one for a row, fitted to the launches of one layer in seven. All launches timed made a long
+  read 1.0 % slower on a GTX 1080, so the others are not;
+- the CPU: the last layers' times, for whole experts on as many threads as it has.
+
+The CPU gets the experts with the fewest rows, as many as make that maximum smallest, and none where they would save less than 1 %.
+It is timed again now and then after layers without a share, for at most 0.5 % of their time, so a CPU that other programs held up
+gets its part back. Nothing of this is set for a certain machine. `--prefill-cpu-share 0` turns the CPU's part off, another value up
+to 1 sets it by hand; the output has the same bits either way.

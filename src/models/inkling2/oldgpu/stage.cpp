@@ -277,6 +277,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = stream_;
+    e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= s_.first && layer < s_.last) e.ranked.emplace_back(layer - s_.first, expert);
     return true;
