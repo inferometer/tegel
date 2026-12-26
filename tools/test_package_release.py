@@ -1,4 +1,5 @@
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -55,3 +56,13 @@ def test_a_client_that_differs_from_the_pin_stops_the_packing(tmp_path, monkeypa
     with pytest.raises(SystemExit, match="does not match its checksum"):
         package.client(tmp_path, "linux-x64")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_packed_converter_runs_on_its_own(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    for src in [root / rel for rel in package.TOOLS] + package.tree_files(root / "tools/convert"):
+        to = tmp_path / src.relative_to(root)
+        to.parent.mkdir(parents=True, exist_ok=True)
+        to.write_bytes(src.read_bytes())
+    run = subprocess.run([sys.executable, "-B", str(tmp_path / "tools/convert/convert.py"), "--help"], capture_output=True, text=True)
+    assert run.returncode == 0 and "--gguf" in run.stdout, run.stderr

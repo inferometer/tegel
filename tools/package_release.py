@@ -2,7 +2,7 @@
 """Packs a built tree into the release archive: tegel-<tag>-<platform>-<cards>.tar.gz (linux-*) or .zip (windows-*).
 
 Run from a tree that has been built (bin/tegel is there). The archive holds one top-level directory with the
-program, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
+program, the server and the Python files it imports, the converter that makes a .basalt file from a GGUF, the expert profiles, draft vocabularies and bench fixtures,
 pyproject.toml and uv.lock (`uv sync` in the unpacked folder makes the server's environment), the licences and the docs.
 No CUDA libraries and no Python environment are packed. bin/inferometer-VERSION/ is the benchmark client `tegel bench` runs, with
 its helper and licences: the release INFEROMETER pins, downloaded here and checked against the pinned sum.
@@ -35,11 +35,18 @@ INFEROMETER_SHA256 = {                      # of the release's archives; Inferom
 
 EXECUTABLES = ("tegel",)                    # without the image encoder: pictures do not run on old cards yet
 CARDS = ("gtx16-rtx20-rtx30", "gtx10")      # what a build's kernels are for (release.yml)
-TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "tools/migrations/config_v1_to_v2.py")
+TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py",
+         "tools/migrations/config_v1_to_v2.py")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
-TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
-SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
+TREES = ("serve", "tools/convert", "data/profiles", "data/draft-vocab", "data/bench", "docs")
+SKIP_DIRS = {"__pycache__", "tests", "testdata", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
+
+
+def tree_files(base: Path) -> list[Path]:
+    """The files of a tree that are packed. The skip list applies below the tree's own directory, not to the tree itself."""
+    return [p for p in sorted(base.rglob("*")) if p.is_file() and p.suffix not in SKIP_SUFFIXES and not p.name.startswith("test_")
+            and not any(part in SKIP_DIRS for part in p.relative_to(base).parts[:-1])]
 
 
 def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
@@ -55,17 +62,9 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
             sys.exit(f"package_release: {root / rel} is missing")
         out.append((root / rel, rel, False))
     for tree in TREES:
-        base = root / tree
-        if not base.is_dir():
-            sys.exit(f"package_release: {base} is missing")
-        for p in sorted(base.rglob("*")):
-            rel_parts = p.relative_to(root).parts
-            if not p.is_file() or p.suffix in SKIP_SUFFIXES:
-                continue
-            # the skip list applies below the tree's own directory, not to the tree itself
-            if any(part in SKIP_DIRS for part in p.relative_to(base).parts[:-1]):
-                continue
-            out.append((p, "/".join(rel_parts), False))
+        if not (root / tree).is_dir():
+            sys.exit(f"package_release: {root / tree} is missing")
+        out += [(p, p.relative_to(root).as_posix(), False) for p in tree_files(root / tree)]
     return out
 
 
