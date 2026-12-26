@@ -41,8 +41,8 @@ The last two are dense: they have no experts.
 | [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
 | [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
 | [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** |
-| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | **COULD** | **COULD** | yes (h) | yes (h) |
-| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | **COULD** | **COULD** | yes | - |
+| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) |
+| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - |
 | [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes |
 | [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
 | [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
@@ -234,6 +234,12 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   | the same | GTX 1080 (PCIe x8) | x 1.71 | x 1.006 | 5988a11ac |
   | Flash-Next, 1,900 tokens before | RTX 3070 + RTX 2070 SUPER | x 1.59 | x 0.997 | 5988a11ac |
   | NemoChonk | the same, helper / split | x 1.59 / 1.50 | x 1.00 / 1.01 | 3cf8397c8 |
+  | Nemotron, 2,700 tokens before | the same, split | x 2.00 | x 0.99 to 1.07 | 8a1cabd39 |
+  | the same | RTX 3070 | x 1.49 | x 0.98 to 1.01 | 8a1cabd39 |
+  | the same | GTX 1080 (PCIe x8) | x 1.57 | x 0.99 to 1.02 | dc6167b95 |
+
+  Nemotron's new text is four replies: a story, a file explained, new code and a table
+  ([NEMOTRON_CASCADE3.md](NEMOTRON_CASCADE3.md#windows-for-repeated-text)).
 
 - **Output:** the same tokens. The bits of a row must not depend on the rows beside it.
 
@@ -241,7 +247,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
   again over the kept rows. 22 and 24 need it.
 - **When:** the model has a recurrence, convolution tails or ring buffers. Muse has none that need it.
-- **Where:** `Stage::keep()` of `mistral5` and `qwen35`. Nemotron needs its Mamba state, Inkling its tails and rings.
+- **Where:** `Stage::keep()` of `mistral5`, `qwen35` and `nemotronh` (the Mamba layers' state and convolution tails); what a window keeps is
+  shared, `src/oldgpu/window.hpp`. Inkling needs its tails and rings.
 
 ### 24 The model's own drafter
 - **Have it:** Qwen4 (`--mtp`), 27B (MTP layer), Muse (DFlash 2). 27B on RTX 3070 with RTX 2070 SUPER, 640 tokens before: 21.9 to 35.2 tok/s
