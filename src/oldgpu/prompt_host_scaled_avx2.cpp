@@ -59,14 +59,13 @@ void products_scaled_avx2(const ScaledForm& form, const uint8_t* w, int64_t w_ro
     }
 }
 
-/// product_mxfp4_columns in 256-bit lanes. A step's dots are sums of 16-bit products, widened before they can overflow
+/// product_columns in 256-bit lanes. A step's dots are sums of 16-bit products, widened before they can overflow
 /// (a weight is at most 12 and a code 127: 21 columns fit); a step whose 32 codes are all zero adds +0 to every sum, which
 /// changes none of them, and is left out with its columns.
-void products_mxfp4_columns_avx2(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+void products_columns_avx2(const ScaledForm& form, const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
     constexpr int kMostNarrow = 16;   // columns added in 16 bits
-    const ScaledForm& form = *scaled_form(backend::QuantFormat::MXFP4);
     const int64_t steps = cols / 32, groups = n_out / 32;
-    const uint8_t* lanes = w + steps * n_out;
+    const uint8_t* lanes = w + steps * n_out * form.head;
     const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(form.values)));
     const __m128i low = _mm_set1_epi8(15);
     std::vector<__m256i> narrow(static_cast<size_t>(2 * groups)), wide(static_cast<size_t>(4 * groups));   // by 32 rows: 2 x 16 and 4 x 8 dots
@@ -103,12 +102,17 @@ void products_mxfp4_columns_avx2(const uint8_t* w, int64_t n_out, int64_t cols, 
             }
             widen();
             const __m256 scale = _mm256_broadcast_ss(reinterpret_cast<const float*>(x + 4 * (j % 4)));
-            const uint8_t* e = w + j * n_out;   // a row's exponent byte: ScaledForm::scale
+            const uint8_t* e = w + j * n_out * form.head;   // the rows' scales: ScaledForm::scale
             for (int64_t k = 0; k < 4 * groups; ++k) {
-                const __m256i byte = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(e + 8 * k)));
-                const __m256i bits = _mm256_blendv_epi8(_mm256_slli_epi32(_mm256_sub_epi32(byte, _mm256_set1_epi32(1)), 23), _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), byte),
-                                                        _mm256_cmpgt_epi32(_mm256_set1_epi32(2), byte));
-                sums[static_cast<size_t>(k)] = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(wide[static_cast<size_t>(k)]), _mm256_castsi256_ps(bits)), scale, sums[static_cast<size_t>(k)]);
+                __m256 of_rows;
+                if (form.exponent) {
+                    const __m256i byte = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(e + 8 * k)));
+                    of_rows = _mm256_castsi256_ps(_mm256_blendv_epi8(_mm256_slli_epi32(_mm256_sub_epi32(byte, _mm256_set1_epi32(1)), 23),
+                                                                     _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), byte), _mm256_cmpgt_epi32(_mm256_set1_epi32(2), byte)));
+                } else {
+                    of_rows = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(e + 16 * k)));
+                }
+                sums[static_cast<size_t>(k)] = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(wide[static_cast<size_t>(k)]), of_rows), scale, sums[static_cast<size_t>(k)]);
             }
         }
         for (int64_t k = 0; k < 4 * groups; ++k) _mm256_storeu_ps(out[i] + 8 * k, sums[static_cast<size_t>(k)]);
@@ -122,7 +126,7 @@ void products_mxfp4_columns_avx2(const uint8_t* w, int64_t n_out, int64_t cols, 
 namespace basalt::oldgpu::prompt_host {
 
 void products_scaled_avx2(const ScaledForm&, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*) {}
-void products_mxfp4_columns_avx2(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*) {}
+void products_columns_avx2(const ScaledForm&, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*) {}
 
 }  // namespace basalt::oldgpu::prompt_host
 

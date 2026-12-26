@@ -286,12 +286,13 @@ void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols,
     }
 }
 
-void expert_rows_by_column(const uint8_t* m, int n_rows, int cols, const float* const* act, int nt, float* const* out,
-                           int r0, int rows) {
-    if (cpu_expert_avx2_available() && cpu_expert_rows_by_column_avx2(m, n_rows, cols, act, nt, out, r0, rows)) return;
-    say_scalar(QuantFormat::MXFP4, cols);
+void expert_rows_by_column(QuantFormat fmt, const uint8_t* m, int n_rows, int cols, const float* const* act, int nt,
+                           float* const* out, int r0, int rows) {
+    if (cpu_expert_avx2_available() && cpu_expert_rows_by_column_avx2(fmt, m, n_rows, cols, act, nt, out, r0, rows)) return;
+    say_scalar(fmt, cols);
+    const expert_math::ByColumn at{n_rows, cols, cpu_detail::by_column_scale_bytes(fmt)};
     for (int t = 0; t < nt; ++t)
-        for (int r = 0; r < rows; ++r) out[t][r] = cpu_detail::dot_by_column(m, {n_rows, cols}, r0 + r, act[t]);
+        for (int r = 0; r < rows; ++r) out[t][r] = cpu_detail::dot_by_column(fmt, m, at, r0 + r, act[t]);
 }
 
 // ---- grouped execution ------------------------------------------------------------------------------------------
@@ -493,7 +494,7 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
     }
     const uint8_t* down = down_matrix(ctx, e);
     if (ctx.plan->down_by_column) {
-        expert_rows_by_column(down, n_embd, n_ff, act_ptrs.data(), count, out_ptrs.data(), task.r0, len);
+        expert_rows_by_column(ctx.plan->down_fmt, down, n_embd, n_ff, act_ptrs.data(), count, out_ptrs.data(), task.r0, len);
         return;
     }
     expert_rows(ctx.plan->down_fmt, down + static_cast<int64_t>(task.r0) * ctx.down_row_bytes, ctx.down_row_bytes, n_ff,
@@ -558,8 +559,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (capped && (!gated || !(plan->gate_softcap > 0.0f) || !(plan->up_softcap > 0.0f) ||
                    (activation != ActivationKind::SwiGLU && activation != ActivationKind::SiLU)))
         return refuse("soft caps need a gated SwiGLU and both caps");
-    if (plan->down_by_column && (plan->down_fmt != QuantFormat::MXFP4 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
-        return refuse("down weights by column need MXFP4 and multiples of 32");
+    if (plan->down_by_column && (cpu_detail::by_column_scale_bytes(plan->down_fmt) == 0 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
+        return refuse("down weights by column need MXFP4 or Q4_0 and multiples of 32");
     if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");
     const int64_t gu_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);

@@ -233,7 +233,7 @@ public:
                     rows[static_cast<size_t>(r)] = static_cast<const uint8_t*>(b_xq_) + static_cast<int64_t>(w.from + r) * host::kBlockBytes;
                     to[static_cast<size_t>(r)] = down ? b_out_ + static_cast<int64_t>(w.from + r) * s_.n_in : b_prod_ + static_cast<int64_t>(w.from + r) * up_rows();
                 }
-                if (down && b_columns_) (void) host::products_mxfp4_columns(w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
+                if (down && b_columns_) (void) host::products_columns(fmt, w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
                 else if (down) (void) host::products(fmt, w.blob + at.down_at, s_.n_in, s_.n_ff, rows.data(), stride, w.count, to.data());
                 else (void) host::products(fmt, w.blob + (s_.gated ? 0 : at.up_at), up_rows(), s_.n_in, rows.data(), stride, w.count, to.data());
             });
@@ -338,11 +338,12 @@ private:
 
 RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who, bool half_cores) : act_(act), who_(who), half_cores_(half_cores) {
     shape_ = std::move(shape);
-    const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
-    for (const ExpertLayer& l : shape_.layers) {
+    for (const ExpertLayer& l : shape_.layers) {   // behind a squared ReLU most hidden values are zero
+        const DownShape down{l.down_type, shape_.n_in, shape_.n_ff};
         const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
-        forms_.push_back(shape_.gated || l.down_type != kMxfp4 || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
+        forms_.push_back(shape_.gated || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }
+    const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
     by_column_ = down.has_columns() && down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
 }
 

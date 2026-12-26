@@ -29,8 +29,8 @@ public:
     bool ram_form_on_card() const override { return by_column_; }
 
 private:
-    std::vector<std::shared_ptr<DownByColumn>> forms_;   ///< by layer: after a squared ReLU, an MXFP4 down matrix by columns
-    bool by_column_ = false;                     ///< the cards have a product for every layer's
+    std::vector<std::shared_ptr<DownByColumn>> forms_;   ///< by layer: after a squared ReLU, an MXFP4 or Q4_0 down matrix by columns
+    bool by_column_ = false;                     ///< the cards have a product by columns for every layer's
     ExpertActivation act_;
     const char* who_;
     bool half_cores_;

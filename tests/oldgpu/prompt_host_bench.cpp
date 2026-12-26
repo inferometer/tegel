@@ -68,7 +68,7 @@ void time(const std::vector<int>& threads, const char* up_name, QuantFormat up, 
                         px[i] = x.data() + i * 144, ph[i] = h.data() + i * 144, p1[i] = o1.data() + static_cast<size_t>(i) * static_cast<size_t>(first_rows), p2[i] = o2.data() + static_cast<size_t>(i) * kHidden;
                     for (int e; (e = next.fetch_add(1)) < kExperts;) {
                         (void) host::products(up, &w[e * expert], first_rows, kHidden, px, kMostRows * 144, n, p1);
-                        if (columns) (void) host::products_mxfp4_columns(&w[e * expert + gate_up], kHidden, kInner, ph, kMostRows * 144, n, p2);
+                        if (columns) (void) host::products_columns(down_type, &w[e * expert + gate_up], kHidden, kInner, ph, kMostRows * 144, n, p2);
                         else (void) host::products(down_type, &w[e * expert + gate_up], kHidden, kInner, ph, kMostRows * 144, n, p2);
                     }
                 };
