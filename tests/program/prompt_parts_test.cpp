@@ -683,6 +683,29 @@ int run_prompt_parts_test() {
         only[1].anchor = true;
         check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");
     }
+    {
+        using Ck = basalt::core::ConversationCheckpoint;
+        using namespace basalt::program::serve;
+        const auto ck = [](int n, Ck::Source source) {
+            Ck c;
+            c.source = source;
+            c.ids.assign((size_t) n, 1);
+            return c;
+        };
+        const auto lens = [](const std::vector<Ck>& v) {
+            std::vector<size_t> n;
+            for (const Ck& c : v) n.push_back(c.ids.size());
+            return n;
+        };
+        using L = std::vector<size_t>;
+        const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
+        const auto T = Ck::kTurnEnd, R = Ck::kRoot;
+        std::vector<Ck> kept;
+        std::vector<Ck> many{ck(10, R), ck(20, T), ck(30, T), ck(40, T), ck(50, T), ck(60, T)};
+        select_slot_checkpoints(many, std::vector<int32_t>(70, 1), same, kept, -1, -1, 5);
+        check(lens(kept) == L({10, 30, 40, 50, 60}) && lens(many) == L({20}),
+              "slot_limit keeps the root and the latest turn ends up to that limit");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
