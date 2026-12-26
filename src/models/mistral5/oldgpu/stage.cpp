@@ -642,7 +642,7 @@ bool Stage::head(int row, HeadPart* rest, std::string& err) {
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
     stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
     if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
-                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, normed_ev_, err)))
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, 1, normed_ev_, err)))
         return false;
     if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err)) return false;
     logits_row_ = row;
@@ -651,7 +651,7 @@ bool Stage::head(int row, HeadPart* rest, std::string& err) {
 
 bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->give(logits_h_, err)) ||
+    if (!head(row, rest, err) || (rest != nullptr && !rest->give(0, logits_h_, err)) ||
         !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(head_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
@@ -666,7 +666,7 @@ bool Stage::shortlist(int row, HeadPart* rest, int n, float temperature, model::
     out = {};
     if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->list(n, temperature, err)) ||
+    if (!head(row, rest, err) || (rest != nullptr && !rest->list(0, n, temperature, err)) ||
         !good(list_.queue(logits_, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the highest logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;

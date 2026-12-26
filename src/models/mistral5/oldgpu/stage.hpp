@@ -3,7 +3,7 @@
 // residual streams.
 #pragma once
 
-#include "models/mistral5/oldgpu/head_part.hpp"
+#include "oldgpu/head_part.hpp"
 #include "models/mistral5/oldgpu/kernels.hpp"
 #include "models/mistral5/oldgpu/state_layout.hpp"
 #include "models/mistral5/pack.hpp"
@@ -24,7 +24,7 @@
 #include <vector>
 
 namespace basalt::models::mistral5::oldgpu {
-using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
+using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
 using basalt::oldgpu::find_top, basalt::oldgpu::has_columns, basalt::oldgpu::lay, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail, basalt::oldgpu::route, basalt::oldgpu::kBf16, basalt::oldgpu::kMxfp8, basalt::oldgpu::kQ8;
 
 /// Every expert is as large as its two matrices' types say and lies inside the section.
