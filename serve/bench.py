@@ -35,7 +35,7 @@ from serve.security import LOOPBACK_NAMES, api_key_from_file, api_key_of, lan_ad
 NOT_HERE = ("host", "port", "web-host", "web-port", "open", "alias", "api-key", "api-key-file", "totals-file", "totals-reset",
             "lazy", "gpu-plan")
 NAMED_FILES = ("model", "mtp")              # the files a result may name, without their folder
-ABOUT = {"quick": "about 5 minutes once the model has loaded", "standard": "15 to 35 minutes on older cards",
+ABOUT = {"quick": "2 to 5 minutes once the model has loaded", "standard": "15 to 35 minutes on older cards",
          "full": "an hour or more"}
 CLIENT_KEY = "INFEROMETER_ENGINE_API_KEY"   # where the client reads the key, which keeps it out of the process list
 STOP_S = 60                                 # seconds a server gets to end its engine

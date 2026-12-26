@@ -106,7 +106,7 @@ def pc(tmp_path):
 def test_a_run(pc):
     code, text = pc.run("--mock-engine", "--out", "r.json")
     assert code == 0, text
-    assert "quick profile, about 5 minutes" in text and "--profile standard also asks questions" in text
+    assert "quick profile, 2 to 5 minutes" in text and "--profile standard also asks questions" in text
     run = next(c for c in pc.calls() if c[0] == "run")
     assert run[run.index("--profile") + 1] == "quick" and run[run.index("--engine-backend") + 1] == "cuda"
     assert run[run.index("--engine-cmd") + 1] == "tegel serve --mock-engine"
