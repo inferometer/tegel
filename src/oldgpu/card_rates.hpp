@@ -25,6 +25,14 @@ double best_rate(cudaStream_t s, double work, int rounds, Run&& run) {
     return best;
 }
 
+/// `seconds` of `run` on `s`, so that a card that was idle has raised its clock (kClockWait) before it is timed; false where a round fails.
+template <class Run>
+bool warm_up(cudaStream_t s, double seconds, Run&& run) {
+    for (const auto t0 = std::chrono::steady_clock::now(); std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds;)
+        if (!run() || cudaStreamSynchronize(s) != cudaSuccess) return false;
+    return true;
+}
+
 /// Bytes a second the current card takes from page-locked memory; 0 where it cannot tell.
 double link_rate(cudaStream_t s);
 

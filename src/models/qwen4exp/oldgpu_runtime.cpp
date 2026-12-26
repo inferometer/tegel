@@ -4803,12 +4803,13 @@ double OldGpuQwen4Runtime::product_speed() {
                     cudaMemcpy(d, stored(w, 0, w.rows, made), static_cast<size_t>(w.bytes), cudaMemcpyHostToDevice) == cudaSuccess;
     backend_ext::cuda::prompt_arithmetic(true);
     double best = 0.0;
-    if (ok)
-        best = 1e-6 * basalt::oldgpu::best_rate(stream_, static_cast<double>(kTimes * kPieceRows * w.rows * w.cols), kRounds, [&] {
-            for (int i = 0; i < kTimes; ++i)
-                if (!ext_.linear(device_, plan, la).ok()) return false;
-            return true;
-        });
+    const auto group = [&] {
+        for (int i = 0; i < kTimes; ++i)
+            if (!ext_.linear(device_, plan, la).ok()) return false;
+        return true;
+    };
+    if (ok && basalt::oldgpu::warm_up(stream_, basalt::oldgpu::kClockWait, group))
+        best = 1e-6 * basalt::oldgpu::best_rate(stream_, static_cast<double>(kTimes * kPieceRows * w.rows * w.cols), kRounds, group);
     backend_ext::cuda::prompt_arithmetic(false);
     (void) ext_.prompt_products(device_, {});
     (void) cudaFree(d);
@@ -5537,7 +5538,7 @@ core::LayerCut OldGpuQwen4Runtime::split_layer(core::CutCard here, core::CutCard
         head_here = static_cast<double>(head_rows_ * w->second.row_bytes);
     here.room -= head_here;
     there.room -= head - head_here;
-    return core::layer_cut(layers, here, there, static_cast<int>(from), static_cast<int>(to));
+    return core::layer_cut(layers, here, there, static_cast<int>(from), static_cast<int>(to), core::kCutNear);
 }
 
 int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vram_context) {

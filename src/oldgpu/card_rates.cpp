@@ -45,10 +45,7 @@ double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, in
                 if (!dense.run(s, m, in, out, rows, cores, err)) return false;
             return true;
         };
-        bool ok = true;
-        for (const auto t0 = std::chrono::steady_clock::now(); ok && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < warm;)
-            ok = group() && cudaStreamSynchronize(s) == cudaSuccess;
-        if (ok) best = best_rate(s, static_cast<double>(kTimes) * rows * n_out * n_in, kRounds, group);
+        if (warm_up(s, warm, group)) best = best_rate(s, static_cast<double>(kTimes) * rows * n_out * n_in, kRounds, group);
     }
     (void) cudaFree(d);
     return best;
