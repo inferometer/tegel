@@ -370,3 +370,4 @@ it. The CPU's experts in 3 use AVX2 at most.
 | One launch for the three steps of a shared expert | 13.3 to 20.8 us, RTX 3070 | not traced |
 | Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |
 | CPU share limit raised from 512 to 1,024 pairs | no change (f231390a3) | not traced |
+| A short chat gets a long one's K/V room back after 64 tokens although the server closed its thinking in between (Qwen4 split, context 262,144) | writing 0 to 1 % faster with 7,067 experts' places in place of 4,556 or 6,391; each visit 33 ms longer and the long chat's next first token 41 ms later (11e42a6b0) | the places that come back held the least used experts and start empty |
