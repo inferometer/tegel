@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/mxfp4_by_column.hpp"
+#include "oldgpu/q4_by_column.hpp"
 #include "oldgpu/prompt_host.hpp"
 #include "oldgpu/rows.hpp"
 
@@ -26,6 +27,7 @@ namespace mx = backend::mx;
 namespace {
 
 constexpr int kMxfp4 = static_cast<int>(backend::QuantFormat::MXFP4), kMxfp8 = static_cast<int>(backend::QuantFormat::MXFP8);
+constexpr int kQ4_0 = static_cast<int>(backend::QuantFormat::Q4_0);
 
 constexpr int kBeside = 512;   ///< pairs of a layer the CPU computes beside the link
 
@@ -130,7 +132,10 @@ public:
             }
             (len == 8 ? runs.n8 : len == 4 ? runs.n4 : len == 2 ? runs.n2 : runs.n1) = n;
         }
-        if (!fp4) return row_experts(s, s_, at, act_, items_h_ + first, items_d_ + first, runs, l.x, hidden_, l.out, err);
+        if (!fp4 && !l.ram_form) return row_experts(s, s_, at, act_, items_h_ + first, items_d_ + first, runs, l.x, hidden_, l.out, err);
+        if (!fp4)   // by columns, and Q4_0: RowExperts lets no other type lie so on a card
+            return row_hidden(s, s_, at, act_, items_h_ + first, items_d_ + first, runs, l.x, hidden_, err) &&
+                   q4_0_by_column(s, {s_.n_in, s_.n_ff}, items_h_ + first, items_d_ + first, runs.items(), at.down_at, hidden_, sums_, l.out, err);
         const cudaError_t e = cudaMemcpyAsync(items_d_ + first, items_h_ + first, static_cast<size_t>(n_items_ - first) * sizeof(mx::Item), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return err = std::string("the experts' items: ") + cudaGetErrorString(e), false;
         if (l.ram_form)
@@ -343,8 +348,10 @@ RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who,
         const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
         forms_.push_back(shape_.gated || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }
-    const Mxfp4Shape down{shape_.n_in, shape_.n_ff};
-    by_column_ = down.has_columns() && down.n_in <= kMostByColumn && std::all_of(shape_.layers.begin(), shape_.layers.end(), [&](const ExpertLayer& l) { return Products::mxfp4(shape_, l, act_); });
+    // a card keeps its experts so too where it has the product for every layer's
+    by_column_ = shape_.n_ff <= kMostByColumn;
+    for (size_t l = 0; l < shape_.layers.size(); ++l)
+        by_column_ = by_column_ && forms_[l] != nullptr && (Products::mxfp4(shape_, shape_.layers[l], act_) || shape_.layers[l].down_type == kQ4_0);
 }
 
 bool RowExperts::rounds() const {
