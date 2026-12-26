@@ -32,8 +32,11 @@ private:
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
+    int window_rows() const override { return window_; }
+    bool keep(int64_t position) override;
+    double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override { pos_ = position; }
+    void restored(int64_t position) override { pos_ = position, decoded_ = 0; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
@@ -43,17 +46,20 @@ private:
     const std::string& error() const override { return err_; }
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
+    static constexpr int kWindow = 8;     ///< rows a decoded feed has at most
 
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
     int chunk_ = kChunk;
+    int window_ = 1;                     ///< rows a decoded feed may hold (--spec)
     std::unique_ptr<Stage> first_;
     std::unique_ptr<basalt::oldgpu::SecondStage<Stage>> second_;
     std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
     int last_rows_ = 0;
+    int decoded_ = 0;                    ///< rows of the last feed, if it decoded them
     Stage::Rows how_ = Stage::Rows::prompt;   ///< the rows of the prompt being read
     std::string err_;
 };

@@ -119,15 +119,10 @@ struct Options : CommonOptions {
     bool peer_exclusive_given = false;   // --peer-exclusive on the command line
     float adapt_decay = (float) model::flag_default::adapt_decay;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     bool adapt_decay_set = false;
-    /// the share of the streamed prompt experts the CPU computes (--prefill-cpu-share)
-    double prefill_cpu_share = model::flag_default::prefill_cpu_share;
     /// --diag-fixed-experts: every expert row runs the same way whatever the cards hold: a prompt's on the GPU (the
     /// missed experts read over PCIe, no CPU share), a window's on the CPU pool (the windows see no expert in VRAM), so
     /// placements that differ (a split and its reference on one card) compute the same rows
     bool diag_fixed_experts = false;
-    /// --diag-host-experts F: on older cards the CPU computes this part of a prompt chunk's experts that are not in VRAM
-    /// (below 0: the part its measured times give); the output is the same for every value
-    double diag_host_experts = model::flag_default::diag_host_experts;
     /// gpu-mode peer: the expert tier's cards after the main one (the first is `peer_device`; -1 and empty: none), from
     /// the run's cards (CommonOptions::gpus)
     int peer_device = -1;

@@ -106,6 +106,10 @@ struct CommonOptions {
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
+    /// The CPU's share of the streamed prompt experts (--prefill-cpu-share). Not given, the runtimes of cards before
+    /// Blackwell go by the times they measure.
+    double prefill_cpu_share = model::flag_default::prefill_cpu_share;
+    bool prefill_cpu_share_given = false;
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.

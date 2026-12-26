@@ -59,16 +59,20 @@ inline size_t spaced_victim(const std::vector<int64_t>& lengths, const std::vect
 }
 
 /// The checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats share)
-/// and its two latest turn ends.  A client's side request between two turns of a chat (a guess at the user's next
-/// message, sent with the chat so far) continues the conversation on a branch the next turn does not take: its turn end
-/// is the slot's latest, and the next turn resumes from the one before it instead of reading all after the system
-/// prompt again.
+/// and its latest turn ends.  At least kSlotCheckpoints, so a client's side request between two turns leaves the turn
+/// before it, and up to `prompt_cache` when `--prompt-cache` is larger so a client that shortens older messages keeps
+/// earlier turn ends to resume from.
 constexpr size_t kSlotCheckpoints = 3;
 
-/// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
-/// solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
-/// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, kSlotCheckpoints in
-/// every slot.
+inline size_t slot_checkpoints(int64_t prompt_cache) {
+    return prompt_cache > (int64_t) kSlotCheckpoints ? (size_t) prompt_cache : kSlotCheckpoints;
+}
+
+/// The most checkpoints the pool reserves for the chains together.  `slots` 0: the solo chain alone, `prompt_cache`.
+/// One slot: the solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain
+/// aside).  More slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, and
+/// kSlotCheckpoints in every slot.  Individual slots may still retain up to slot_checkpoints(prompt_cache) when the
+/// pool has spare capacity.
 inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
     if (slots <= 0) return (size_t) prompt_cache;

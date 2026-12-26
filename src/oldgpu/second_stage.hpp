@@ -48,14 +48,24 @@ public:
         if (!failed_.empty()) return err = failed_, nullptr;
         return rows_[queued_ % 2];
     }
-    /// Runs the rows in the last buffer() behind the caller.
-    void queue(int rows, int64_t pos, typename Stage::Rows how) {
+    /// Runs the rows in the last buffer() behind the caller. Returns the chunk's number, for wait().
+    int64_t queue(int rows, int64_t pos, typename Stage::Rows how) {
+        int64_t job;
         {
             const std::lock_guard<std::mutex> lock(mu_);
             jobs_[queued_ % 2] = {rows, pos, how};
-            ++queued_;
+            job = queued_++;
         }
         cv_.notify_all();
+        return job;
+    }
+    /// Waits for one queued chunk, whose stage wrote into its buffer what the first card reads next; false when a chunk failed.
+    bool wait(int64_t job, std::string& err) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return done_ > job; });
+        if (failed_.empty()) return true;
+        err = failed_;
+        return false;
     }
     /// Waits for the queued chunks; false when one failed since the last call.
     bool settle(std::string& err) {

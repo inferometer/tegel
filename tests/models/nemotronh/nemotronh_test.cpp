@@ -537,7 +537,8 @@ int main() {
             check(m.plan(vis, reads, sessions).status == model::Status::Error, "--vision is refused (text-only model)");
             model::LoadRequest dr = req;
             dr.draft = true;
-            check(m.plan(dr, reads, sessions).status == model::Status::Error, "drafting is refused (no MTP)");
+            check(m.plan(dr, reads, sessions).status == m.plan(req, reads, sessions).status,
+                  "asking for a pack's drafter changes nothing: this one has none, and its windows hold lookup drafts");
             model::LoadRequest slots = req;
             slots.sessions = 2;
             check(m.plan(slots, reads, sessions).status == model::Status::Refused, "two slots are refused (one slot)");

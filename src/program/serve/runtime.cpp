@@ -595,7 +595,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
     if (sl.pend_anchor)
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
+    const size_t most = basalt::program::conv_cache::slot_checkpoints(o.prompt_cache) + (has_media_prefix ? 1 : 0) +
                         (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);

@@ -119,7 +119,7 @@ def environment_problems() -> list[str]:
     try:
         wanted = locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Basalt again"]
+        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Tegel again"]
     line = package_problem(wanted, installed_version, managed=externally_managed())
     return [line] if line else []
 
@@ -212,7 +212,7 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)
         except SystemExit:                          # argparse has printed what is wrong with the arguments
-            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
+            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/tegel serve --help` lists them")
         folders = [Path(models_dir)] if models_dir else model_dirs(argv)
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])
@@ -231,7 +231,7 @@ def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    tag, quiet, as_json, machine, models_dir = "basalt doctor", False, False, None, None
+    tag, quiet, as_json, machine, models_dir = "tegel doctor", False, False, None, None
     rest = []
     i = 0
     while i < len(argv):

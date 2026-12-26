@@ -15,7 +15,7 @@
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
 # binary finds its install root as the directory above itself, and reads the
 # expert profiles from <install root>/data/profiles, execs the python of
-# <install root>/.venv for `basalt serve` and looks for the basalt-vision
+# <install root>/.venv for `tegel serve` and looks for the basalt-vision
 # sidecar beside itself. The top directory is the same fixed path in both stages
 # because the venv's own scripts name it absolutely.
 #
@@ -53,6 +53,10 @@ COPY . /opt/basalt/
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)"
+
+# TEGEL-BEGIN: the benchmark client of `tegel bench`, the release tools/package_release.py pins
+RUN python3 tools/package_release.py --client-into bin --platform "linux-$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')"
+# TEGEL-END
 
 # ----------------------------------------------------------------- final stage
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
@@ -108,4 +112,4 @@ USER 1000:1000
 # server.port (8080) and the host mapping has to match it.
 EXPOSE 8080
 
-ENTRYPOINT ["basalt", "serve", "--config", "/data/basalt_config.json", "--host", "0.0.0.0"]
+ENTRYPOINT ["tegel", "serve", "--config", "/data/basalt_config.json", "--host", "0.0.0.0"]

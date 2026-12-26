@@ -48,11 +48,16 @@ CASES = [
     ("-", ["--kv-pool", "off"], 2, "--kv-pool: on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"),
     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
-    ("-", ["-h"], 0, "basalt --model FILE.basalt"),
+    ("-", ["-h"], 0, "tegel --model FILE.basalt"),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("qwen4exp", [], None, "ple_io_given=false"),
     ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
     ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
+    ("qwen4exp", [], None, "prefill_cpu_share_given=false"),
+    ("qwen4exp", ["--prefill-cpu-share", "0.6"], None, "prefill_cpu_share_given=true"),   # the default given is not unset
+    ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
+    ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
+    ("gemma4", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two

@@ -28,7 +28,14 @@ __device__ __forceinline__ float warp_max(float x) {
 }
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-constexpr int AT_DIM = kHeadDim, AT_PER = kPerGroup, AT_KEYS = 32, AT_THREADS = 128, AT_MAX_REL = 32;
+constexpr int AT_DIM = kHeadDim, AT_PER = kPerGroup, AT_KEYS = 32, AT_MAX_REL = 32;
+// The unsplit path's block. A GTX 1080 has no counters to say what holds a kernel up, so these come from its times, with
+// the same bits each (docs/oldgpu/INKLING2.md): 128 threads waited for every cache read they used, and 384 or 768 threads,
+// or 4 or 12 tokens a block, were slower than this.
+constexpr int AT_TOKENS = 8;                     // a block's tokens
+constexpr int AT_PARTS = 2;                      // threads a dimension: each has a block's rows / AT_PARTS
+constexpr int AT_THREADS = AT_DIM * AT_PARTS;
+constexpr int AT_AHEAD = 8;                      // values a thread reads from the cache before it uses the first
 constexpr int AT_MIN_SPLIT = 32;   // the smallest split: short contexts still fill the card
 constexpr int AT_SPLITS = 64;      // a row's keys go in at most this many, and one more for a window's offset
 
@@ -60,11 +67,17 @@ constexpr size_t attn_smem(int tq) {
 // The unsplit path: a block takes TQ tokens from blockIdx.z * TQ, the PER heads of group blockIdx.y, and all of
 // the tokens' keys.  The keys go in tiles of AT_KEYS counted from position 0; a row's online softmax only takes
 // the keys the row attends, so a key the row does not see changes nothing (its weight is exactly 0 and the row's
-// max stays).
+// max stays).  A block's shared memory lets two blocks run on a GTX 10's processor at once, so a block has AT_PARTS
+// threads a dimension, each with its own rows, and a thread asks for all the cache cells of a step before it uses the
+// first.  Every score and every output is still one thread's sum in the keys' and dimensions' order, whatever AT_PARTS,
+// AT_TOKENS and AT_AHEAD are.
 template <int TQ>
 __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
-    constexpr int R = TQ * AT_PER;
-    constexpr int RPT = (R * AT_KEYS + AT_THREADS - 1) / AT_THREADS;   // scores a thread per tile
+    constexpr int R = TQ * AT_PER, WARPS = AT_THREADS / WARP;
+    constexpr int RPT = (R + WARPS - 1) / WARPS;   // scores a thread per tile
+    constexpr int MINE = R / AT_PARTS;             // rows whose values a thread sums
+    constexpr int MY_KEYS = (AT_KEYS + AT_PARTS - 1) / AT_PARTS;   // keys of a tile a thread brings
+    static_assert(R % AT_PARTS == 0 && MINE % 4 == 0, "a thread's rows are whole reads of four");
     extern __shared__ __align__(16) float smem[];
     float* Qs = smem;                        // [R][DIM]
     float* Ks = Qs + R * AT_DIM;             // [DIM / 4][KEYS][4]
@@ -75,11 +88,21 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
     float* As = Ls + R;                      // [R]
 
     const int tid = threadIdx.x, lane = tid % WARP, warp = tid / WARP;
+    const int dim = tid % AT_DIM, part = tid / AT_DIM, r0 = part * MINE;
     const int g = blockIdx.y, t0 = blockIdx.z * TQ;
     const int nt = min(TQ, a.rows - t0);
     const int n_rel = a.rel.n_rel;
     const long long p0 = a.pos + t0, plast = p0 + nt - 1;
     const long long kb = a.window > 0 && p0 >= a.window ? p0 - a.window + 1 : 0, ke = plast + 1;
+    // a key outside [kb, ke) counts as zeros: its cache row may be anything, or lie past the cache, where the block's last key is read for it
+    const auto live = [&](long long kp) { return kp >= kb && kp < ke; };
+    // this thread's cell of key `j` of the tile whose first key has cache row `first`
+    const auto cell = [&](long long first, int j) {
+        long long at = first + j;
+        if (a.ring > 0) at -= at >= a.ring ? a.ring : 0;
+        else at = min(at, plast);
+        return (size_t(at) * a.kv_heads + g) * AT_DIM + dim;
+    };
 
     // the queries, their relative-position projections; the rows' running max, sum and output
     for (int i = tid; i < R * AT_DIM; i += AT_THREADS) {
@@ -94,23 +117,28 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
         Ms[tid] = -INFINITY;
         Ls[tid] = 0.0f;
     }
-    float acc[R];
+    float acc[MINE];
 #pragma unroll
-    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < MINE; ++r) acc[r] = 0.0f;
     __syncthreads();
 
     for (long long kt = kb < ke ? kb / AT_KEYS * AT_KEYS : ke; kt < ke; kt += AT_KEYS) {
-        // the tile's keys; a key outside [kb, ke) is zeros (its cache row may be anything)
-        for (int j = 0; j < AT_KEYS; ++j) {
-            const long long kp = kt + j;
-            const bool live = kp >= kb && kp < ke;
-            const long long row = a.ring > 0 ? kp % a.ring : kp;
-            const size_t base = (size_t(row) * a.kv_heads + g) * AT_DIM + tid;
-            Ks[(size_t(tid / 4) * AT_KEYS + j) * 4 + tid % 4] = live ? __half2float(a.kc[base]) : 0.0f;
+        // the tile's keys; a key outside [kb, ke) is zeros. All of a thread's reads are on their way before the first is
+        // used: a warp waits for each read it uses.
+        const long long first = a.ring > 0 ? kt % a.ring : kt;
+        {
+            half k[MY_KEYS];
+#pragma unroll
+            for (int u = 0; u < MY_KEYS; ++u) k[u] = a.kc[cell(first, min(part + u * AT_PARTS, AT_KEYS - 1))];
+#pragma unroll
+            for (int u = 0; u < MY_KEYS; ++u) {
+                const int j = part + u * AT_PARTS;
+                if (j < AT_KEYS) Ks[(size_t(dim / 4) * AT_KEYS + j) * 4 + dim % 4] = live(kt + j) ? __half2float(k[u]) : 0.0f;
+            }
         }
         __syncthreads();
 
-        // scores: a thread has key `lane` of the tile and the rows warp, warp + 4, ...; four dims a read on both
+        // scores: a thread has key `lane` of the tile and the rows warp, warp + WARPS, ...; four dims a read on both
         // sides (Qs' row is contiguous, Ks' key is), which is a quarter of the shared-memory reads of one
         float s[RPT];
 #pragma unroll
@@ -120,7 +148,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
             const float4 kv = *reinterpret_cast<const float4*>(Ks + (size_t(d4) * AT_KEYS + lane) * 4);
 #pragma unroll
             for (int i = 0; i < RPT; ++i) {
-                const int r = warp + i * (AT_THREADS / WARP);
+                const int r = warp + i * WARPS;
                 if (r < R) {
                     const float4 q = *reinterpret_cast<const float4*>(Qs + r * AT_DIM + 4 * d4);
                     s[i] += q.x * kv.x;
@@ -133,7 +161,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
         const long long kp = kt + lane;
 #pragma unroll
         for (int i = 0; i < RPT; ++i) {
-            const int r = warp + i * (AT_THREADS / WARP);
+            const int r = warp + i * WARPS;
             if (r >= R) continue;
             const int t = r / AT_PER;
             const long long p = p0 + t;
@@ -154,7 +182,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
         __syncthreads();
 
         // the online softmax: a warp a row
-        for (int r = warp; r < R; r += AT_THREADS / WARP) {
+        for (int r = warp; r < R; r += WARPS) {
             const float s = Ps[lane * R + r];
             const float m_old = Ms[r];
             const float m_new = fmaxf(m_old, warp_max(s));
@@ -170,34 +198,33 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
         }
         __syncthreads();
 
-        // the values: a thread a dimension, every row; the tile's weights are read four rows a time when a key's R
-        // of them stay 16-byte aligned (TQ 4 and 8; TQ 2's 6 put every other key's 8 bytes off), else one at a time
+        // the values: a thread has a dimension and MINE of the rows; a key's weights for them are read four at a time
 #pragma unroll
-        for (int r = 0; r < R; ++r) acc[r] *= As[r];
-        for (int j = 0; j < AT_KEYS; ++j) {
-            const long long kp = kt + j;
-            const bool live = kp >= kb && kp < ke;
-            const long long row = a.ring > 0 ? kp % a.ring : kp;
-            const size_t base = (size_t(row) * a.kv_heads + g) * AT_DIM + tid;
-            const float v = live ? __half2float(a.vc[base]) : 0.0f;
-            const float* pr = Ps + j * R;
-            int r = 0;
-            if constexpr (R % 4 == 0)
-                for (; r < R; r += 4) {
+        for (int r = 0; r < MINE; ++r) acc[r] *= As[r0 + r];
+        for (int j0 = 0; j0 < AT_KEYS; j0 += AT_AHEAD) {
+            half ahead[AT_AHEAD];
+#pragma unroll
+            for (int u = 0; u < AT_AHEAD; ++u) ahead[u] = a.vc[cell(first, j0 + u)];
+#pragma unroll
+            for (int u = 0; u < AT_AHEAD; ++u) {
+                const float v = live(kt + j0 + u) ? __half2float(ahead[u]) : 0.0f;
+                const float* pr = Ps + (j0 + u) * R + r0;
+#pragma unroll
+                for (int r = 0; r < MINE; r += 4) {
                     const float4 w = *reinterpret_cast<const float4*>(pr + r);
                     acc[r] += w.x * v;
                     acc[r + 1] += w.y * v;
                     acc[r + 2] += w.z * v;
                     acc[r + 3] += w.w * v;
                 }
-            for (; r < R; ++r) acc[r] += pr[r] * v;
+            }
         }
         __syncthreads();
     }
 
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int t = r / AT_PER, h = g * AT_PER + r % AT_PER;
+    for (int i = 0; i < MINE; ++i) {
+        const int r = r0 + i, t = r / AT_PER, h = g * AT_PER + r % AT_PER;
         if (t >= nt) continue;
         const size_t tok = size_t(t0) + t;
         const float m = Ms[r], l = Ls[r];
@@ -205,7 +232,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
         const float mx = fmaxf(m, sink);
         const float f = m == -INFINITY ? 0.0f : expf(m - mx);
         const float denom = l * f + (sink == -INFINITY ? 0.0f : expf(sink - mx));
-        a.out[(tok * a.n_head + h) * AT_DIM + tid] = acc[r] * f / denom;
+        a.out[(tok * a.n_head + h) * AT_DIM + dim] = acc[i] * f / denom;
     }
 }
 
@@ -689,7 +716,7 @@ void attend(const Attend& c, const float* q, const RelBias& rel, const float* si
         const dim3 g(static_cast<unsigned>((rows + MMA_TOKENS - 1) / MMA_TOKENS), static_cast<unsigned>(c.kv_heads));
         attn_mma_kernel<<<g, MMA_WARPS * WARP, 0, st>>>(a);
     } else {
-        constexpr int TQ = 8;
+        constexpr int TQ = AT_TOKENS;
         const dim3 g(1, static_cast<unsigned>(c.kv_heads), static_cast<unsigned>((rows + TQ - 1) / TQ));
         attn_kernel<TQ><<<g, AT_THREADS, attn_smem(TQ), st>>>(a);
     }

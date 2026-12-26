@@ -61,11 +61,44 @@ bits at 2,561, 4,100 and 4,637 tokens.
 The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
 RTX 3070.
 
+## Windows for repeated text
+
+The model has no draft layer, so a server drafts only by lookup: where a reply repeats text of its conversation, the tokens that followed there
+are verified in one pass of up to 4 rows (`--spec N` sets 2 to 8; `--spec 0`, `--suffix-draft 0` or `--reproducible` turn it off). A refused draft
+leaves no trace: the Mamba layers' state and convolution tails are kept before a window and run again over the rows that stay.
+
+- **Tokens:** plain decoding, windows of 4 with right drafts, windows of 6 with wrong drafts mixed in and windows of 8 that run every row gave
+  the same 160 tokens after a 705-token prompt, on a GTX 1080, an RTX 2070 SUPER, an RTX 3070 and the two RTX cards with the layers divided
+  (commit dc6167b95 on the GTX 1080, 856f8fc36 on the others). Through the server, five replies and a reply cut off inside its windows had the
+  same text with and without windows.
+- **Speed,** tokens a second written, without windows and with them, greedy, two runs each in the order A B B A, each run a new server:
+
+  | Reply | RTX 3070 + RTX 2070 SUPER, layers divided | RTX 3070 | GTX 1080 (PCIe x8) |
+  |---|---|---|---|
+  | a file of 1,900 tokens written again with one change | 95.2 -> 190.5 | 62.8 -> 93.9 | 39.3 -> 61.7 |
+  | a story, 500 tokens | 89.2 -> 88.3 | 59.2 -> 58.3 | 37.2 -> 36.9 |
+  | the file explained, 500 tokens | 88.9 -> 88.8 | 57.6 -> 57.6 | 36.6 -> 36.4 |
+  | new code, 600 tokens | 91.5 -> 98.3 | 58.1 -> 58.6 | 36.9 -> 37.7 |
+  | a table from a text, 191 tokens | 94.8 -> 95.8 | 64.0 -> 62.7 | 39.6 -> 39.6 |
+
+  Means of the two runs; the two runs of a kind differed by at most 1.3 %. RTX cards: commit 8a1cabd39 through the server, context 16,384. GTX
+  1080: commit dc6167b95, the same prompts as token ids to the engine, since that PC has no server. The RTX 2070 SUPER alone was not timed.
+- **Known cost:** text that repeats nothing can be written slightly slower, because the lookup still offers a few drafts there and most are
+  refused. With experts on the CPU a refused window costs about one more token's time. The most measured was on the RTX 3070 alone: the story
+  1.5 % slower and the table 2.0 % slower (60 ms of a three-second reply). `--spec 0` turns the windows off.
+
 ## The CPU's share in long chunks
 
-At 26b0ec12d new prompts of several thousand tokens read 11 to 16 % slower on one RTX 3070 than at ef487d22c (8,000 tokens 2.4 to 2.5 s
-instead of 2.1 s, 14,000 tokens 4.7 s instead of 4.2 s): in a 4,096-token chunk the CPU's share of the experts was about 14 experts of 8
-to 66 rows, 25 ms of CPU for 6 ms of uploads, and the card, not the links, bounds such a layer. The share is now left to the links where it
-would cost the CPU more than twice its uploads (`HostShare::kMostLinks`): 8,000 tokens read in 2.08 s and 14,000 in 4.21 s, against 2.13 s
-and 4.20 s at ef487d22c, and a turn of 300 new tokens keeps its gain, 0.48 s instead of 0.89 s (two runs each, 64 tokens written, same
-texts). The 64 tokens after the 8,000-token read are written 3 % slower than at ef487d22c (17.9 against 17.4 ms a token).
+How many of a long chunk's experts the CPU computes follows from measured times
+([LONG_CONTEXT.md](LONG_CONTEXT.md#the-cpus-part-of-a-long-prompts-experts)). Two fixed rules came before it, and each suited only one
+of two cards in the same PC (Ryzen 5 3600XT). Prompts read cold, one card alone, same texts, mean of two runs:
+
+| Card | New tokens | Context | 26b0ec12d: no limit | 214b5977c: at most twice the uploads' time | 89880c42e: measured times |
+|---|---|---|---|---|---|
+| RTX 2070 SUPER 8 GB, PCIe 3.0 x8 | 2,048 | 32,768 | 1,984 ms | 2,260 ms | 1,997 ms |
+| the same | 14,000 | 32,768 | 7,701 ms | 8,645 ms | 7,621 ms |
+| RTX 3070 8 GB, PCIe 4.0 x8 | 8,000 | 16,384 | 2,540 ms | 2,067 ms | 2,049 ms |
+| the same | 14,000 | 16,384 | 4,735 ms | 4,203 ms | 4,003 ms |
+
+The first column's two rows for the RTX 3070 are from another day's runs. A turn of 300 new tokens takes 0.48 s on the RTX 3070 with either
+of the last two rules, and took 0.89 s before the CPU had a share.

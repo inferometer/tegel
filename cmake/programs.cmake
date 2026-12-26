@@ -1,4 +1,4 @@
-# cmake/programs.cmake - the programs: the engine (basalt), its server and session libraries, the grammar and tokenizer, basalt-bench and the image encoder sidecar.
+# cmake/programs.cmake - the programs: the engine (target basalt, bin/tegel), its server and session libraries, the grammar and tokenizer, basalt-bench and the image encoder sidecar.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
 # `basalt` (generate.cpp): the engine program that composes the components into a token.  The prompt arrives as
@@ -68,6 +68,21 @@ if(BASALT_TEGEL_OLDGPU)
   target_link_libraries(basalt PRIVATE tegel_oldgpu)   # cli/gpu.cpp asks which cards its kernels are for
 endif()
 basalt_embed_manifest(basalt)
+# the program is bin/tegel; bin/basalt is a second name for it, which older scripts and clients start. As a byproduct it
+# belongs to the link step: when it is gone, the program is linked again
+set_target_properties(basalt PROPERTIES OUTPUT_NAME tegel)
+set(_second_name "${BASALT_BIN_DIR}/basalt${CMAKE_EXECUTABLE_SUFFIX}")
+if(WIN32)   # a link there needs rights a build does not have
+  set(_name_it copy_if_different "$<TARGET_FILE:basalt>")
+else()
+  set(_name_it create_symlink tegel)
+endif()
+add_custom_command(TARGET basalt POST_BUILD COMMAND ${CMAKE_COMMAND} -E ${_name_it} "${_second_name}"
+                   BYPRODUCTS "${_second_name}" VERBATIM)
+if(BUILD_TESTING AND NOT WIN32)
+  basalt_cpu_test(NAME second_name_test COMMAND ${_second_name} --version)
+  set_tests_properties(second_name_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}")
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/doctor.cmake)   # `basalt doctor` and its tests
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 

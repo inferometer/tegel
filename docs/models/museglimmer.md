@@ -154,7 +154,7 @@ uv tool run --from huggingface-hub hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-
 .venv/bin/python tools/convert/convert.py --gguf models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
     --drafter models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
     --out models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --name "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"
-bin/basalt serve models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
+bin/tegel serve models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
 ```
 
 The model has 13.4 GB, the drafter 1.9 GB and the pack 15.3 GB, so 31 GB of disk while all are there. The pack does not need the GGUFs.
@@ -174,8 +174,12 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
 
 - **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter; two cards of the
   same kind share the layers evenly. The second reads one prompt chunk while the first reads the next. `--gpu-share` sets the cut.
-- **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
-  computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
+- **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. For a single
+  token and for a window of up to 64 rows the CPU computes some of them while the matrices of the others cross the bus; which
+  of the two takes an MLP follows the times both took on this machine. A window with too many rows for the CPU crosses the bus
+  whole, as every prompt chunk does.
+- **Copies.** Where the reply repeats text of the conversation, the server checks up to 32 copied tokens in one window; the
+  drafter's windows have up to 16.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
 - **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
@@ -202,6 +206,15 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   answer each, `--spec 0`: the even cut (26 and 26 layers) reads the prompt in 2.4 to 2.5 s and decodes at 16.4 tok/s; with all but
   one layer on the first card it is 3.8 s and 14.0 tok/s, with the same text. With `--spec 16` and that full first card one prompt
   gave 23.6 and 25.2 tok/s. The answer repeated parts of the document, so most drafts were kept (412 of 483); other chats gain less.
+- **One card, drafted windows shared between CPU and bus** (commit dbd615ce0 against 214b5977c, the same text and the same
+  bits in both), a question about 1,999 tokens of source code, 128 tokens of answer with `--spec 16`, two runs each. RTX 3070
+  alone (PCIe 4.0 x8, a 6-core Ryzen 5 3600XT, 38 MLPs in host memory): 7.01 to 7.98 tok/s. GTX 1080 (PCIe 3.0 x8, 180 W, a 6-core Ryzen 5 2600, 37 MLPs
+  in host memory): 4.24 to 4.73 tok/s. With `--spec 0` nothing changes (6.0 tok/s on the RTX 3070, 3.7 on the GTX 1080 over 48
+  tokens). An MLP of 171 MB crosses the bus in 12.8 ms on that RTX 3070 and in 25.8 ms on the GTX 1080; CPU and bus together take
+  6.1 and 11.4 ms for it with 2 rows, 8.2 and 13.8 ms with 4, and from 8 or 9 rows the bus alone is quicker.
+- **Copies of 32 tokens** (commit 31a451e29 against 214b5977c): the server on the RTX 3070 alone, context 8,192, 39 MLPs in host
+  memory, asked to write a file of 2,742 tokens again with a change, 900 tokens of reply, two runs each, the same text: the
+  request took 56.5 s before and 47.3 s after. 624 of its 915 tokens came in whole copied windows.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat

@@ -13,7 +13,7 @@ Each model is one `.basalt` file; [models](models/index.md) lists the ones Basal
 
 Basalt was founded by Jesus Gulfo ([@jesdga95](https://github.com/jesdga95)). It is built today by him together with its
 [contributors](https://github.com/jesdga95/basalt/graphs/contributors) and the community: people who send pull requests,
-report issues, and share benchmark runs from their own cards ([community runs](community.md)).
+report issues, and share benchmark runs from their own cards.
 
 It started from [Strata](https://github.com/Niko1221/Strata)'s code in October 2026, has since been almost entirely rewritten, and
 adapts work from other open projects; the README's Credits and `THIRD_PARTY_LICENSES` name them.
@@ -24,6 +24,5 @@ adapts work from other open projects; the README's Credits and `THIRD_PARTY_LICE
 - Website: [basaltllm.com](https://basaltllm.com)
 - Discord: [discord.gg/HMakYWw9G6](https://discord.gg/HMakYWw9G6)
 - Contributing: [CONTRIBUTING.md](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md)
-- Sponsoring: [GitHub Sponsors](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga), [PayPal](https://paypal.me/jesdga)
 
 Basalt is MIT-licensed.
