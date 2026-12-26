@@ -49,6 +49,7 @@ The last two are dense: they have no experts.
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
 | [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | tried (i) |
 | [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
+| [29 Fixed places in a RAM too small for all experts](#29-fixed-places-in-a-ram-too-small-for-all-experts) | yes | yes | (k) | (k) | (k) | - | - |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -60,6 +61,7 @@ The last two are dense: they have no experts.
 - (h) Only while the model's drafter is loaded. Without one the window is one row.
 - (i) Its tensor-core prompt kernel has it. The FP32 kernel of GTX cards and of a few rows was tried with it: see 27.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
+- (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
 
 ## Experts and the link
 
@@ -347,6 +349,25 @@ The link is fast only from page-locked RAM: `src/oldgpu/ram_experts.*` for exper
 times as long, and reading is hardly faster. Parked chats do use them.
 AVX-512: technique 2 uses it where the CPU has it, for every type it covers, with the same bits (5eeccecb8, 49764483a). No model run has measured
 it. The CPU's experts in 3 use AVX2 at most.
+
+### 29 Fixed places in a RAM too small for all experts
+- **What:** the most used experts of each card stay there for good and have no copy in RAM. RAM holds the others, each in a place of its own that
+  never changes hands, so the link, the CPU, a split's other card and the experts sent for a written token read them as if RAM held all. The
+  rest of the card's places follow the text as before. Only what exceeds both is read from the file, expert by expert.
+- **How many may stay:** the places that neither the K/V of the full context nor a long chunk's buffers (5) ever take.
+- **Where:** `steady_places()` and `hold_rest()` in Qwen4's runtime, `ExpertHeat::keep()`.
+- **Before,** one GiB too little took the CPU's part, the other card's help and the experts sent for a token away together.
+  Flash-Next, RTX 3070 with an RTX 2070 SUPER, split, context 8,192, two runs each, a81888d33 and 8ae1d9bb0:
+
+  | RAM lacks | 134 / 404 / 704 new tokens, before | after | Writing after the turn of 404, before / after |
+  |---|---|---|---|
+  | nothing | 541 / 913 / 1,179 ms | 540 / 914 / 1,170 ms | 45.9 / 46.0 tokens a second |
+  | 3 GiB | 1,194 / 2,503 / 3,049 ms | 564 / 922 / 1,187 ms | 33.2 / 43.2 |
+  | 8 GiB, 1.7 of them read from the drive | 1,194 / 2,504 / 3,054 ms | 678 / 999 / 1,241 ms | 33.0 / 38.2 |
+
+- **Reads of the drive:** once a layer's routes are known, `FileStream::only()` drops the reads ahead that no row needs.
+- **Cost:** the experts that stay cannot make room for others.
+- **Output:** same bits.
 
 ## For a new model
 
