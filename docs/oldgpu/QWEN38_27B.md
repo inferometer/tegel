@@ -111,6 +111,10 @@ two runs each. The older commit leaves every MLP in host memory to the CPU, the 
 Through the server with a context of 9,216 (54 MLPs in host memory, 4fa51568e) the same card read prompts of 2,048 tokens at 581 and 583 tok/s and
 of 8,192 at 638 and 647. Two cards are the better choice.
 
+Since dbd615ce0 a drafted window is shared from the times the CPU and the link took before, without trial walks. Another RTX 3070 (220 W, PCIe
+4.0 x8, Ryzen 5 3600XT), context 4,096, 51 of 64 MLPs in host memory, 128 tokens after a prompt of 640, two runs each against 214b5977c, the same
+text: with drafting 6.86 and 6.71 tok/s before, 7.82 and 7.98 after; with `--spec 0` 5.1 and 4.8 before, 4.9 and 5.0 after.
+
 The small Qwen3.5 models fit a card of 6 GB. On a GTX 1660 SUPER (130 W, PCIe 3.0 x16), context 17,000, without drafting, no MLP in host memory,
 commit ebe81a749, tok/s, mean of two cold runs, 128 tokens written:
 

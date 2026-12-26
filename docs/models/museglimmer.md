@@ -174,8 +174,10 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
 
 - **Two cards.** The first takes every layer it has room for, the second the rest, the head and the drafter; two cards of the
   same kind share the layers evenly. The second reads one prompt chunk while the first reads the next. `--gpu-share` sets the cut.
-- **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
-  computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
+- **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. For a single
+  token and for a window of up to 64 rows the CPU computes some of them while the matrices of the others cross the bus; which
+  of the two takes an MLP follows the times both took on this machine. A window with too many rows for the CPU crosses the bus
+  whole, as every prompt chunk does.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
 - **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
@@ -202,6 +204,12 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   answer each, `--spec 0`: the even cut (26 and 26 layers) reads the prompt in 2.4 to 2.5 s and decodes at 16.4 tok/s; with all but
   one layer on the first card it is 3.8 s and 14.0 tok/s, with the same text. With `--spec 16` and that full first card one prompt
   gave 23.6 and 25.2 tok/s. The answer repeated parts of the document, so most drafts were kept (412 of 483); other chats gain less.
+- **One card, drafted windows shared between CPU and bus** (commit dbd615ce0 against 214b5977c, the same text and the same
+  bits in both), a question about 1,999 tokens of source code, 128 tokens of answer with `--spec 16`, two runs each. RTX 3070
+  alone (PCIe 4.0 x8, a 6-core Ryzen 5 3600XT, 38 MLPs in host memory): 7.01 to 7.98 tok/s. GTX 1080 (PCIe 3.0 x8, 180 W, a 6-core Ryzen 5 2600, 37 MLPs
+  in host memory): 4.24 to 4.73 tok/s. With `--spec 0` nothing changes (6.0 tok/s on the RTX 3070, 3.7 on the GTX 1080 over 48
+  tokens). An MLP of 171 MB crosses the bus in 12.8 ms on that RTX 3070 and in 25.8 ms on the GTX 1080; CPU and bus together take
+  6.1 and 11.4 ms for it with 2 rows, 8.2 and 13.8 ms with 4, and from 8 or 9 rows the bus alone is quicker.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat
