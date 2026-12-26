@@ -16,7 +16,7 @@
 namespace basalt::program::cli {
 
 int config_subcommand(int argc, char** argv) {
-    constexpr const char* kTag = "basalt config";
+    constexpr const char* kTag = BASALT_PROGRAM " config";
     const char* usage = "usage: " BASALT_PROGRAM " config check FILE [--json] [--python PY]";
     if (argc < 4 || std::strcmp(argv[2], "check") != 0) {
         basalt::log::error(kTag, "%s", usage);

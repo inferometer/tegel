@@ -151,7 +151,7 @@ int doctor_json(const std::string& exe, const std::string& root, const ServerArg
     if (r.queried) r = machine_report();
     else add_ram(r);
     for (const std::string& p : sa.problems) r.findings.push_back({true, p, false, "arguments"});
-    std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", "basalt doctor", "--json",
+    std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", BASALT_PROGRAM " doctor", "--json",
                                    "--machine", machine_json(r), "--engine-bin", exe};
     py.insert(py.end(), sa.args.begin(), sa.args.end());
     const int code = basalt::platform::spawn_and_wait(py);
@@ -185,19 +185,19 @@ int doctor_subcommand(int argc, char** argv) {
     const std::string exe = basalt::platform::module_path();
     const std::string root = basalt::platform::install_root();
     if (exe.empty() || root.empty()) {
-        basalt::log::error("basalt doctor", "cannot find this binary and the directory above it");
+        basalt::log::error(BASALT_PROGRAM " doctor", "cannot find this binary and the directory above it");
         return 1;
     }
     if (sa.python.empty()) sa.python = basalt::platform::python_interpreter(root);
     // serve/ is imported from the directory above bin/, as `basalt serve` runs it
     if (basalt::platform::set_working_dir(root) != 0) {
-        basalt::log::error("basalt doctor", "cannot enter %s", root.c_str());
+        basalt::log::error(BASALT_PROGRAM " doctor", "cannot enter %s", root.c_str());
         return 1;
     }
     if (says(sa.args, "--json")) return doctor_json(exe, root, sa);
-    const bool ok = run_checks("basalt doctor", exe, root, sa, /*quiet=*/false);
-    if (ok) basalt::log::info("basalt doctor", "no problems found");
-    else basalt::log::error("basalt doctor", "a problem above stops `" BASALT_PROGRAM " serve`");
+    const bool ok = run_checks(BASALT_PROGRAM " doctor", exe, root, sa, /*quiet=*/false);
+    if (ok) basalt::log::info(BASALT_PROGRAM " doctor", "no problems found");
+    else basalt::log::error(BASALT_PROGRAM " doctor", "a problem above stops `" BASALT_PROGRAM " serve`");
     return ok ? 0 : 1;
 }
 

@@ -60,6 +60,7 @@ class Levels(unittest.TestCase):
         e = engine_line("basalt mtp: warning: the draft head over 5 tokens")
         self.assertEqual((e.tag, e.level, e.text), ("basalt mtp", "warn", "the draft head over 5 tokens"))
         self.assertEqual(engine_line("basalt error: x"), ("basalt", "err", "x"))
+        self.assertEqual(engine_line("tegel serve: error: x"), ("tegel serve", "err", "x"))   # the program before the server starts
         self.assertIsNone(engine_line("CUDA error: x"))
         self.assertIsNone(engine_line("  chunk share 0.50: 12 ms"))
 

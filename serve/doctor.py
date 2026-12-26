@@ -231,7 +231,7 @@ def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    tag, quiet, as_json, machine, models_dir = "basalt doctor", False, False, None, None
+    tag, quiet, as_json, machine, models_dir = "tegel doctor", False, False, None, None
     rest = []
     i = 0
     while i < len(argv):
