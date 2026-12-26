@@ -39,6 +39,7 @@ constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // on the same thing); worth 4 observations, so a few real windows override it
 constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
 constexpr double kPriorN = 4.0;
+constexpr double kKeptN = 2.0;   // what a new reply keeps of counts better than the prior (new_reply)
 constexpr int kProbes = 3;       // a lookup window size is tried this often before its guessed cost can veto it
 // Stated chances: the bins' upper edges. A confidence head is best near 1, where long windows are decided, so the bins
 // are finest there. Each bin starts from the stated chance, worth kChancePriorN tested drafts.
@@ -152,6 +153,16 @@ double DraftPolicy::cost_ms(int t) const {
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
+}
+
+void DraftPolicy::new_reply() {
+    for (LookupCount& n : lookups_)
+        for (int b = 0; b < kBuckets; ++b) {
+            const double all = n.ok[b] + n.bad[b];
+            if (all <= kKeptN || n.ok[b] <= kPriorQ[b] * all) continue;
+            n.ok[b] *= kKeptN / all;
+            n.bad[b] *= kKeptN / all;
+        }
 }
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled) const {

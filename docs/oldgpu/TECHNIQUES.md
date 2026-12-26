@@ -352,6 +352,9 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   two runs each: 56.5 s to 47.3 s for the request, the same text (31a451e29 against 214b5977c). 624 of the 915 tokens came in whole copied
   windows, 39 of 16 rows before and 20 of 32 after. New text is equal (one card -1.5 %, two cards -0.6 %). The 27B's window has 4 rows.
 - **Sampled and constrained requests** widen their copies by what their own copies earned (`WideCopy`, upstream 8d3a3c66b). Not timed here.
+- **Each reply starts with little trust in copies:** the policy (`DraftPolicy`) outlives requests, and after a file written again the next short
+  reply kept trying copies that did not hold. A new reply keeps two windows' weight of such successes, and all it knows of failures. Simulated:
+  a JSON answer of 46 tokens after a file costs 5 to 8 % over plain writing instead of 10 to 15 %; a file written again costs the same.
 - **Output:** the same tokens. The bits of a row must not depend on the rows beside it.
 
 ### 23 Keep and replay recurrent state

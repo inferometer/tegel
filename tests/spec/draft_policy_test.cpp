@@ -28,6 +28,8 @@
 //  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
 //  16. an untimed policy always drafts.
+// Between replies (new_reply):
+//  20. the copies of a file written again do not make the next reply try useless ones for longer than after a start.
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
@@ -401,6 +403,35 @@ int run_draft_policy_test() {
         const double dear = copy(1.5, 6000, dear_late), cheap = copy(0.35, 6000, cheap_late);
         check(dear_late < 200 && dear > 0.85, "a copy whose rows cost 1.5 tokens: the windows stop");
         check(cheap > 1.93 && cheap_late > 700, "a copy whose rows are cheap: the plain rounds cost under 1 %");
+    }
+    {   // a reply that copied a file, then a short one whose copies all break off: it gives up as soon as after a start
+        const auto refusals = [](DraftPolicy& p) {   // proposals of 3 behind a short match, none kept, in 46 rounds
+            int n = 0;
+            for (int i = 0; i < 46; ++i) {
+                const DraftPolicy::Pick pk = p.choose_window(nullptr, 0, i % 2 == 0 ? 3 : 0, 3);
+                const double ms = 10.0 + 4.0 * (pk.t - 1);
+                if (pk.lookup) p.observe(true, pk.t, 0, 3, ms), ++n;
+                else p.observe_window(nullptr, 1, 0, ms);
+            }
+            return n;
+        };
+        const auto after_a_file = [] {
+            DraftPolicy p(4);
+            for (int i = 0; i < 150; ++i) p.observe(true, 4, 3, 3, 22.0);
+            for (int i = 0; i < 8; ++i) p.observe_window(nullptr, 1, 0, 10.0);
+            return p;
+        };
+        DraftPolicy fresh(4), kept = after_a_file(), told = after_a_file();
+        told.new_reply();
+        const int f = refusals(fresh), k = refusals(kept), t = refusals(told);
+        std::printf("useless copies tried: %d after a start, %d after a file, %d with new_reply\n", f, k, t);
+        check(k >= f + 3 && t <= f + 2, "a new reply does not expect the copies of the last one to go on");
+        const double low = kept.lookup_rate(3);
+        kept.new_reply();
+        check(kept.lookup_rate(3) == low && low < 0.75, "what a reply learned of copies that fail stays");
+        DraftPolicy again = after_a_file();
+        again.new_reply();
+        check(again.choose_window(nullptr, 0, 3, 3).t == 4, "a file written again after a file starts with full windows");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

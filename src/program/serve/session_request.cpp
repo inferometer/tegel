@@ -17,6 +17,7 @@ void SessionRequest::decode_state_begin() {
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
+    if (rt_.policy) rt_.policy->new_reply();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
