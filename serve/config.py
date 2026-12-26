@@ -827,7 +827,7 @@ def parser_arguments(key: str, entry: dict) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     """The server's options: the [server] section of data/flags.toml, in its order."""
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    ap = argparse.ArgumentParser(prog="tegel serve", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     for key, entry in SERVER_FLAGS.items():
         ap.add_argument(f"--{key}", **parser_arguments(key, entry))
