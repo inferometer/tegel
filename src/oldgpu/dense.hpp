@@ -37,7 +37,10 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in);
 uint64_t matrix_tail(int type, int64_t n_in);
 /// Whether lay() can turn a matrix.
 bool has_columns(const Matrix& m);
-/// Writes the matrix by columns, or by rows again, into `spare`, as large as the matrix; the old place is then the spare one.
+/// The room lay() needs for a matrix's other form: its bytes and the tail behind them.
+uint64_t other_form_bytes(const Matrix& m);
+/// Writes the matrix by columns, or by rows again, into `spare`, other_form_bytes() with zeros where the tail is; the old
+/// place is then the spare one.
 bool lay(cudaStream_t s, Matrix& m, bool by_column, uint8_t*& spare, std::string& err);
 /// Finds `m.top` from the rows in host memory. False when the FP16 products do not hold their range.
 bool find_top(const uint8_t* host, Matrix& m);

@@ -152,6 +152,11 @@ bool Stage::buffers(std::string& err) {
         !take(history_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.conv_floats()), "the recurrent state", err) ||
         (n_attn_ > 0 && !take(kv_, kv_bytes_ / 2, "the KV cache", err)))
         return false;
+    // most of a shared expert's hidden values are zero behind the squared ReLU, so its second matrix is read by columns
+    size_t other = 0;
+    for (const Layer& l : layers_)
+        if (l.kind == 'E' && has_columns(l.out)) other = std::max<size_t>(other, other_form_bytes(l.out));
+    if (other > 0 && !(take(spare_, other, "room for a matrix's other form", err) && good(cudaMemset(spare_, 0, other), "room for a matrix's other form", err))) return false;
     if (!(take(proj_, P * std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)}), what, err) &&
           take(in_, P * std::max(cols, 2 * kv), what, err) && take(steps_, P * static_cast<size_t>(shape_.heads) * 2, what, err) &&
           take(mix_, P * std::max(inner, q), what, err)))
@@ -244,6 +249,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     room.rows = s.chunk;
     room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
     room.codes = s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
+    room.columns_out = g_.n_shared > 0 ? g_.n_embd : 0;
     const core::OnDevice on(s.device);
     return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
            good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) &&
@@ -325,6 +331,12 @@ bool Stage::shared_expert(const Layer& l, const float* x, float* out, int rows, 
     return dense_.run(stream_, l.out, proj_, out, rows, cores, err);
 }
 
+bool Stage::lay_downs(bool cores, std::string& err) {
+    for (Layer& l : layers_)
+        if (l.kind == 'E' && has_columns(l.out) && !lay(stream_, l.out, !(cores && l.out.int8), spare_, err)) return false;
+    return true;
+}
+
 bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
@@ -352,7 +364,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
-    if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
+    if (!drain(err) || !experts_.begin(prompt, cores, err) || !lay_downs(cores, err)) return false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     const int64_t values = static_cast<int64_t>(rows) * g_.n_embd;
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };

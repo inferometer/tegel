@@ -107,6 +107,8 @@ private:
     bool mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
+    /// The shared experts' second matrices by columns, or by rows for a long prompt's int8 products.
+    bool lay_downs(bool cores, std::string& err);
     /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
     bool moe(const Layer& l, int rows, Rows how, std::string& err);
 
@@ -129,6 +131,8 @@ private:
     float *scan_ = nullptr, *history_ = nullptr;
     uint16_t* kv_ = nullptr;
     uint64_t kv_bytes_ = 0;
+
+    uint8_t* spare_ = nullptr;                     ///< room for a shared expert's second matrix in its other form (lay_downs)
 
     // a chunk's rows (use_rows)
     uint8_t* own_rows_ = nullptr;                  ///< the stage's own: a chunk's, or kPiece where the longer ones are lent

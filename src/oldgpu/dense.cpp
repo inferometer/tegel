@@ -65,7 +65,9 @@ uint64_t matrix_bytes(int type, int64_t n_out, int64_t n_in) {
 
 uint64_t matrix_tail(int type, int64_t n_in) { return !on_half(type) && mmq::built() && mmq::supported(type) ? mmq::read_past_bytes(type, n_in) : 0; }
 
-bool has_columns(const Matrix& m) { return m.type == kQ8 && !m.on_cpu && m.tail == 0 && Q8Shape{m.n_out, m.n_in}.has_columns(); }
+bool has_columns(const Matrix& m) { return m.type == kQ8 && !m.on_cpu && Q8Shape{m.n_out, m.n_in}.has_columns(); }
+
+uint64_t other_form_bytes(const Matrix& m) { return matrix_bytes(m.type, m.n_out, m.n_in) + m.tail; }
 
 bool lay(cudaStream_t s, Matrix& m, bool by_column, uint8_t*& spare, std::string& err) {
     if (m.by_column == by_column) return true;
