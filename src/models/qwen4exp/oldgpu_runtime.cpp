@@ -495,7 +495,7 @@ private:
         size_t help_sent = 0, help_kept = 0;
         int help_items = 0;
         std::vector<uint8_t> there;   // by expert: the helper runs it
-        // The CPU's experts, of a chunk without the helper.  Its items follow the card's.
+        // The CPU's experts.  Its items follow the helper's.
         std::vector<int32_t> host;
         std::vector<HostExperts::Expert> host_experts;
         int host_items = 0;
@@ -505,7 +505,10 @@ private:
     void fill_sums(const float* weights, int rows, int top_k, CardItems& c);
     bool send_items(int rows, const CardItems& c);
     bool launch_calls(LayerRuntime& L, int rows, const CardItems& c);
-    void choose_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, CardItems& c);
+    bool host_covers(int64_t li) const;
+    int64_t host_rows() const;
+    void share_host(const std::vector<std::vector<int32_t>>& by_expert, const basalt::oldgpu::HostShare::Layer& l, int rows, CardItems& c);
+    void choose_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, CardItems& c);
     bool launch_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, int top_k, CardItems& c);
     // Of a long chunk's experts that are off the card the CPU computes those with the fewest rows, the link brings the others.
     HostExperts host_;
@@ -3999,7 +4002,7 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     for (int32_t i = 0; i < rows * top_k; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
     CardItems c;
     const bool help = helps(li) && (stream_misses || !help_ahead_.empty());   // what was sent ahead is taken back even when every expert is resident
-    if (help) choose_help(li, by_expert, c);
+    if (help) choose_help(li, by_expert, rows, c);
     if (!plan_calls(li, by_expert, rows, stream_misses, c)) return false;
     n_items = c.n_items + c.help_items;
     if (n_items + c.host_items == 0) return !help || launch_help(li, by_expert, rows, top_k, c);
@@ -4084,7 +4087,7 @@ prefill::PeerShare::Layer OldGpuQwen4Runtime::help_layer(int64_t li) const {
 }
 
 /// Which experts the helper runs, now that the routes are known: c.help, c.there.
-void OldGpuQwen4Runtime::choose_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, CardItems& c) {
+void OldGpuQwen4Runtime::choose_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, CardItems& c) {
     const auto rows_of = [&](int32_t e) { return static_cast<int>(by_expert[static_cast<size_t>(e)].size()); };
     std::vector<uint8_t> sent(by_expert.size(), 0);
     int under_way = 0;
@@ -4099,18 +4102,41 @@ void OldGpuQwen4Runtime::choose_help(int64_t li, const std::vector<std::vector<i
         sent[static_cast<size_t>(c.help[k])] = 1;
         if (rows_of(c.help[k]) > 0) ahead[k / kHelpPart].push_back(rows_of(c.help[k]));
     }
-    std::vector<int32_t> rest;   // the experts most rows need first: those are the ones for this card's tier
+    std::vector<int32_t> rest;   // the experts most rows need first: those are the ones for this card's tier, the last ones for the CPU
     for (int32_t e = 0; e < static_cast<int32_t>(by_expert.size()); ++e)
         if (rows_of(e) > 0 && !on_card(li, e) && sent[static_cast<size_t>(e)] == 0) rest.push_back(e);
     std::stable_sort(rest.begin(), rest.end(), [&](int32_t a, int32_t b) { return rows_of(a) > rows_of(b); });
-    std::vector<int> rest_rows;
-    for (const int32_t e : rest) rest_rows.push_back(rows_of(e));
     const int on_way = help_->preparing();
     const double bytes = static_cast<double>(expert_layers_[static_cast<size_t>(li)].blob_bytes), row = static_cast<double>(gm_.n_embd) * sizeof(float);
     if (const double us = help_->staged_us(); us > 0.0) help_rate_ = std::min(helper_->link_rate_, bytes / us);
     const HelpLink here{under_way * kStreamBlobs * bytes / link_rate_, bytes / link_rate_};
     const HelpLink there{on_way * kHelpPart * bytes / help_rate_, bytes / help_rate_};
-    const Help h = share_experts(here, there, ahead, on_way, kHelpPart, rest_rows, row / link_rate_ + row / helper_->link_rate_, kHelpFixedUs, kHelpGainUs);
+    const auto divide = [&] {
+        std::vector<int> rest_rows;
+        for (const int32_t e : rest) rest_rows.push_back(rows_of(e));
+        return share_experts(here, there, ahead, on_way, kHelpPart, rest_rows, row / link_rate_ + row / helper_->link_rate_, kHelpFixedUs, kHelpGainUs);
+    };
+    Help h = divide();
+    if ((!c.help.empty() || h.from < rest.size()) && host_covers(li)) {   // else choose_host() shares with this card's link alone
+        // the CPU's part by what both links bring together, and the links divide what it leaves
+        std::optional<core::ExpertHeat> tier;
+        if (host_share_.measured() && tier_.valid()) tier = heat_;
+        for (const int32_t e : rest) {
+            if (tier && tier->take(li, e, {li, gm_.n_expert}) != core::ExpertHeat::kNone) ++host_tier_;
+            else c.host.push_back(e);
+        }
+        const double both_us = 1.0 / (1.0 / here.expert + 1.0 / there.expert), other = both_us / there.expert;
+        int64_t routed = 0, routed_rows = 0, off_rows = 0;
+        for (const auto& at : by_expert) routed += !at.empty(), routed_rows += std::ssize(at);
+        for (const int32_t e : rest) off_rows += rows_of(e);
+        const int before = under_way * kStreamBlobs + on_way * kHelpPart + static_cast<int>(rest.size() - c.host.size());
+        // of the experts off the card this one computes what its link brings
+        share_host(by_expert, {expert_layers_[static_cast<size_t>(li)].blob_bytes, both_us, before * both_us, routed - static_cast<int64_t>(other * static_cast<double>(rest.size())),
+                               routed_rows - static_cast<int64_t>(other * static_cast<double>(off_rows)), host_rows(), static_cast<int>(rest.size())}, rows, c);
+        for (const int32_t e : c.host) sent[static_cast<size_t>(e)] = 1;
+        std::erase_if(rest, [&](int32_t e) { return sent[static_cast<size_t>(e)] != 0; });
+        if (!c.host.empty()) h = divide();
+    }
     c.help_kept = std::min(c.help.size(), static_cast<size_t>(h.parts) * kHelpPart);
     c.there.assign(by_expert.size(), 0);
     for (size_t k = 0; k < c.help_kept; ++k) c.there[static_cast<size_t>(c.help[k])] = 1;
@@ -4153,9 +4179,7 @@ bool OldGpuQwen4Runtime::launch_help(int64_t li, const std::vector<std::vector<i
 /// copy of the tier takes the uploads in their order, and without the experts it refuses the others go as they would.
 void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, const std::vector<int32_t>& order, const std::vector<int32_t>& sent,
                                      int rows, CardItems& c) {
-    namespace host = basalt::oldgpu::prompt_host;
-    const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
-    if (!long_ || !prompt_covers(li) || host_.items() == 0 || !share_.link() || !host::covers(ex.gu_fmt) || !host::covers(ex.down_fmt)) return;
+    if (!host_covers(li)) return;
     const bool measured = host_share_.measured();
     if (timed_rows_ > 0) (void) card_clock_.read([&](int64_t experts, int64_t items, double us) { host_share_.of(timed_rows_).card_took(experts, items, us); });
     timed_rows_ = measured && clocked_++ % basalt::oldgpu::CardClock::kEvery == 0 ? rows : 0;
@@ -4172,16 +4196,27 @@ void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<i
             c.host.push_back(e);
         }
     }
+    const double link_us = share_.link_us()[static_cast<size_t>(li)];
+    share_host(by_expert, {expert_layers_[static_cast<size_t>(li)].blob_bytes, link_us, before * link_us, std::ssize(order), int64_t{rows} * gm_.n_expert_used, host_rows()}, rows, c);
+}
+
+bool OldGpuQwen4Runtime::host_covers(int64_t li) const {
+    namespace host = basalt::oldgpu::prompt_host;
+    const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
+    return long_ && prompt_covers(li) && host_.items() > 0 && share_.link() && host::covers(ex.gu_fmt) && host::covers(ex.down_fmt);
+}
+
+/// The rows the CPU takes at a time; a share the user set may take several rounds of its buffers.
+int64_t OldGpuQwen4Runtime::host_rows() const { return host_share_.measured() ? host_.items() : std::numeric_limits<int64_t>::max(); }
+
+/// Of the experts in c.host the CPU keeps those with the fewest rows, as many as HostShare gives it.
+void OldGpuQwen4Runtime::share_host(const std::vector<std::vector<int32_t>>& by_expert, const basalt::oldgpu::HostShare::Layer& l, int rows, CardItems& c) {
     const auto n_rows = [&](int32_t e) { return static_cast<int32_t>(by_expert[static_cast<size_t>(e)].size()); };
     std::stable_sort(c.host.begin(), c.host.end(), [&](int32_t a, int32_t b) { return n_rows(a) > n_rows(b); });
     std::vector<int32_t> counts;
     for (const int32_t e : c.host) counts.push_back(n_rows(e));
     const int n = static_cast<int>(c.host.size());
-    const double link_us = share_.link_us()[static_cast<size_t>(li)];
     basalt::oldgpu::HostShare& share = host_share_.of(rows);
-    // a share the user set may take several rounds of the CPU's buffers
-    const basalt::oldgpu::HostShare::Layer l{ex.blob_bytes, link_us, before * link_us, std::ssize(order), int64_t{rows} * gm_.n_expert_used,
-                                             measured ? host_.items() : std::numeric_limits<int64_t>::max()};
     int to_link = share.to_link(counts.data(), n, l);
     if (to_link == n && share.due(counts.data(), n, l)) to_link -= share.again(counts.data(), n, l);
     while (to_link < n && counts[static_cast<size_t>(to_link)] > host_.items()) ++to_link;
@@ -4192,11 +4227,11 @@ void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<i
     for (const int32_t e : c.host) c.host_items += n_rows(e);
 }
 
-/// The CPU's items take the places behind the card's own and join its one sum.
+/// The CPU's items take the places behind the card's own and the helper's and join the one sum.
 void OldGpuQwen4Runtime::add_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int top_k, CardItems& c) {
     if (c.host.empty()) return;
     if (c.sums.empty()) c.sums.emplace_back();
-    int item = c.n_items;
+    int item = c.n_items + c.help_items;
     for (const int32_t e : c.host) {
         const std::vector<int32_t>& at = by_expert[static_cast<size_t>(e)];
         c.host_experts.push_back({expert_blob(li, e), item, static_cast<int>(at.size())});
@@ -4231,7 +4266,7 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
             return ahead && sent[static_cast<size_t>(e)] >= 0 ? sent[static_cast<size_t>(e)] : std::numeric_limits<int32_t>::max();
         };
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return turn(a) < turn(b); });
-        if (stream_misses && c.help.empty()) choose_host(li, by_expert, order, sent, rows, c);
+        if (stream_misses && c.help.empty() && c.host.empty()) choose_host(li, by_expert, order, sent, rows, c);
     }
     std::vector<uint8_t> on_host(c.host.empty() ? 0 : by_expert.size(), 0);
     for (const int32_t e : c.host) on_host[static_cast<size_t>(e)] = 1;
@@ -4420,8 +4455,8 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
         return queued(cudaStreamWaitEvent(stream_, host_.done(), 0), "experts on the CPU");
     };
     const auto add_up = [&] {
-        if (c.help_items > 0 && !help_->join(stream_, err_)) return false;
         if (c.host_items > 0 && !host_joins()) return false;
+        if (c.help_items > 0 && !help_->join(stream_, err_)) return false;
         backend_ext::RoutedAddArgs aa;
         aa.v = d_card_slots_;
         aa.rows = d_sum_rows_ + c.sums[sum].rows;
