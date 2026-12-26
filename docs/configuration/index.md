@@ -11,12 +11,12 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 ## How settings are given
 
 ```sh
-bin/basalt serve --config basalt_config.json [options]
-bin/basalt serve MODEL.basalt [--python PY] [options]
+bin/tegel serve --config basalt_config.json [options]
+bin/tegel serve MODEL.basalt [--python PY] [options]
 ```
 
 - **Server options** (the Python server): model, address, port, slots, vision, logging. `--name value` on the command line.
-- **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
+- **Engine flags** (`bin/tegel --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
 A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
@@ -156,9 +156,9 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md) |
-| `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"auto"` (Mistral 5 Nano, old-GPU build), `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
-| `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
+| `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `tegel` and `basalt-bench` take it too. [GPUs](gpus.md) |
+| `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"auto"` (Mistral 5 Nano, old-GPU build), `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `tegel` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
+| `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `tegel` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
 | `peer-reserve-mib` | entry or engine | MiB, or a list | 600 | VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
 ## Context and KV cache

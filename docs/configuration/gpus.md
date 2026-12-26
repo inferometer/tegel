@@ -45,7 +45,7 @@ keeps all routed experts on the cards with the whole context in use.
 To plan the dynamic image reader, add the bare engine switch `--vision`. The server launcher spells it `--vision dynamic`.
 
 ```
-basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
+bin/tegel --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
 ```
 
 The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
@@ -123,7 +123,7 @@ free memory (the cards' figures, the verdict, `largest_context`, the split's cut
 as `reclaimed`. The memory a server's processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
 
 ```
-basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
+bin/tegel --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
 ```
 
 A card the plan does not use is left out; the flag is refused without `--gpu-plan`.

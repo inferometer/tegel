@@ -32,7 +32,7 @@ The same command starts each of them; only the pack's name changes. The model's 
 [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md), [Mistral 5 Nano](../models/mistral5.md).
 
 ```sh
-bin/basalt serve models/Qwen4-35B-A3B-UD-IQ4_XS.basalt --max-context 32768
+bin/tegel serve models/Qwen4-35B-A3B-UD-IQ4_XS.basalt --max-context 32768
 ```
 
 Nothing has to be set for a small card or little RAM: the start measures both and logs where the experts lie. `--max-context 8192` leaves

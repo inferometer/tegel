@@ -14,7 +14,7 @@ two other models), or with every model:
 uv tool run --from huggingface-hub hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q3_K_XL.gguf --local-dir models
 .venv/bin/python tools/convert/convert.py --gguf models/Qwen3.8-27B-UD-Q3_K_XL.gguf \
     --out models/Qwen3.8-27B-UD-Q3_K_XL.basalt --preserve-dense-quants --compat-bf16
-bin/basalt serve models/Qwen3.8-27B-UD-Q3_K_XL.basalt --gpu 0,1 --gpu-mode split
+bin/tegel serve models/Qwen3.8-27B-UD-Q3_K_XL.basalt --gpu 0,1 --gpu-mode split
 ```
 
 The GGUF has 13.1 GB and the pack 15.2 GB, so 28.3 GB of disk while both are there. The pack does not need the GGUF.

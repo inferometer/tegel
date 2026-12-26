@@ -154,7 +154,7 @@ uv tool run --from huggingface-hub hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-
 .venv/bin/python tools/convert/convert.py --gguf models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
     --drafter models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
     --out models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --name "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"
-bin/basalt serve models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
+bin/tegel serve models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt --gpu 0,1 --gpu-mode split --spec 16
 ```
 
 The model has 13.4 GB, the drafter 1.9 GB and the pack 15.3 GB, so 31 GB of disk while all are there. The pack does not need the GGUFs.
