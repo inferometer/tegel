@@ -153,7 +153,11 @@ An old-GPU build runs Qwen3.8-Flash-Next and Qwen4-35B-A3B on one card or split 
 Without `gpu-share` a short test of both cards and their links at the start decides: the cut is where the slower card needs the
 least time for a long prompt, as long as neither card then holds much less of its experts than with an even cut. The start prints
 the cut and what it found. The test's times vary a little, so the cut can differ by a layer from one start to the next; the output
-does not (Qwen4-35B-A3B: the same token hashes at cuts 20, 24 and 25). With `gpu-share`, the share is of the layers.
+does not (Qwen4-35B-A3B: the same token hashes at cuts 20, 24 and 25). With `gpu-share`, the share is of the layers. The cards work for 0.3 s
+before they are timed, one after the other, since an idle card runs up to a fifth slower until its clock has risen, and a cut whose time is
+within 2 % of the best one's gives way to the next higher cut. Qwen4-35B-A3B at a context of 262,144 on an RTX 3070 with an RTX 2070
+SUPER: 24 chosen in five starts of five (24 or 25 before); cold prompts of 12,000 and 20,000 tokens are read fastest at 23 and 24 and
+2.6 to 4 % later at 25; turns in a kept chat are within about 1 % at every cut from 22 to 26.
 
 Inkling 2 Mini on an old-GPU build cuts its split the same way, after the cards have worked for 0.3 s, and takes `gpu-mode auto`: one
 card where it holds every expert, else the split where a cut leaves both cards room for their layers, else the helper, with the choice
