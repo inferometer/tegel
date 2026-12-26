@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 namespace basalt::models::inkling2::oldgpu {
@@ -81,7 +82,7 @@ Rates rates_of(const Pack& p, const uint8_t* file, int device, bool half_cores) 
     Rates r;
     r.link = basalt::oldgpu::link_rate(nullptr);
     if (const TensorRef* t = p.find(g.loop_start, "attn_q.weight"))
-        r.product = basalt::oldgpu::product_rate(nullptr, t->type, file + t->offset, g.n_head * g.head_dim, g.n_embd, true, half_cores);
+        r.product = basalt::oldgpu::product_rate(nullptr, t->type, file + t->offset, g.n_head * g.head_dim, g.n_embd, true, half_cores, basalt::oldgpu::kClockWait);
     return r;
 }
 
@@ -135,7 +136,12 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     } else if (two && ways.front() == Way::Split) {
         // by what the cards do in a second: the slower of the two sets a prompt's pace, and a card's kernels wait for its experts
         const bool half_cores = core::devices_tensor_cores({cards[0].device, cards[1].device});
-        const Rates here = rates_of(pack_, map_.data(), cards[0].device, half_cores), there = rates_of(pack_, map_.data(), cards[1].device, half_cores);
+        Rates here, there;   // both at once: each waits for its card's clock
+        {
+            std::thread other([&] { there = rates_of(pack_, map_.data(), cards[1].device, half_cores); });
+            here = rates_of(pack_, map_.data(), cards[0].device, half_cores);
+            other.join();
+        }
         const int rows = std::min(chunk_, std::max(Stage::kPiece, (chunk_ / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece));   // a part of a chunk
         const TensorRef* head = pack_.find("output.weight");
         // beside its layers a stage keeps the buffers of a piece's rows; the head is the last card's
@@ -145,7 +151,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         // a chunk of more than a piece has its rows in the last places of each card, whose experts are uploaded with the others
         const double lent = chunk_ > Stage::kPiece ? static_cast<double>(Stage::chunk_bytes(g, chunk_)) : 0.0;
         const core::LayerCut c = core::layer_cut(layers, {room(cards[0], 0.0), here.product / rows, here.link, lent, false},
-                                                 {room(cards[1], head_bytes), there.product / rows, there.link, lent, false}, 1, g.n_layers);
+                                                 {room(cards[1], head_bytes), there.product / rows, there.link, lent, false}, 1, g.n_layers, core::kCutNear);
         cut = c.first, links[0] = here.link, links[1] = there.link;
         basalt::log::info("basalt inkling2", "the cards' products run at %.0f and %.0f G weights a second, their links at %.1f and %.1f GB/s: with layers below %d on card %d, "
                           "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms", 1e-9 * here.product, 1e-9 * there.product, 1e-9 * here.link, 1e-9 * there.link,

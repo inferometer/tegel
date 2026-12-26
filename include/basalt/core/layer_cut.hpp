@@ -78,10 +78,16 @@ inline CutPart cut_part(const std::vector<CutLayer>& layers, int a, int b, const
 /// The least part of the experts a card gives up for speed: a cut that costs more of them slows down decoding.
 inline constexpr double kCutKeeps = 0.75;
 
+/// Times of two cuts nearer than this are not told apart by rates timed at the start: warm cards' rates came within 1 % from
+/// start to start (oldgpu/card_rates.hpp), and a time has two of them.
+inline constexpr double kCutNear = 0.02;
+
 /// Where to cut, between layers `from` and `to` - 1.  The cards work on a prompt's chunks at the same time, so the
 /// slower one sets the pace: the cut where it takes the least time, computing and uploading, among those that leave both
 /// cards room for nearly the share of their experts the most even cut gives them.  Without both speeds it is that one.
-inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to) {
+/// `near`: the next cuts up whose time is within this part of the least count as equal to it, and the highest of them is
+/// taken, so that rates which differ a little from start to start give the same cut (the first card keeps the larger part).
+inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to, double near = 0.0) {
     using Part = CutPart;
     const int n = static_cast<int>(layers.size());
     const auto part = [&](int a, int b, const CutCard& card) { return cut_part(layers, a, b, card); };
@@ -101,6 +107,8 @@ inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& fi
     const double enough = even >= 1.0 ? 1.0 : kCutKeeps * even;
     for (int cut = from; cut < to; ++cut)
         if (const Both p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
+    for (const double least = both(best).time(); near > 0.0 && best + 1 < to; ++best)
+        if (const Both p = both(best + 1); p.share < enough || p.time() > (1.0 + near) * least) break;
     return {best, both(best).computing, both(best).uploading, both(best).share, both(best).pace};
 }
 

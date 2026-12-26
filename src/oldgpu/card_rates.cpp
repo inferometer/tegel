@@ -19,7 +19,7 @@ double link_rate(cudaStream_t s) {
     return best;
 }
 
-double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, int n_in, bool cores, bool half_cores) {
+double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, int n_in, bool cores, bool half_cores, double warm) {
     constexpr int kRounds = 12, kTimes = 8;
     const int rows = Dense::kPiece;
     const size_t bytes = matrix_bytes(type, n_out, n_in), tail = matrix_tail(type, n_in);
@@ -40,11 +40,15 @@ double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, in
     if (find_top(host, m) && cudaMemsetAsync(d, 0, weights + x, s) == cudaSuccess && cudaMemcpyAsync(d, host, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess &&
         cudaStreamSynchronize(s) == cudaSuccess) {
         dense.load(m);
-        best = best_rate(s, static_cast<double>(kTimes) * rows * n_out * n_in, kRounds, [&] {
+        const auto group = [&] {
             for (int i = 0; i < kTimes; ++i)
                 if (!dense.run(s, m, in, out, rows, cores, err)) return false;
             return true;
-        });
+        };
+        bool ok = true;
+        for (const auto t0 = std::chrono::steady_clock::now(); ok && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < warm;)
+            ok = group() && cudaStreamSynchronize(s) == cudaSuccess;
+        if (ok) best = best_rate(s, static_cast<double>(kTimes) * rows * n_out * n_in, kRounds, group);
     }
     (void) cudaFree(d);
     return best;

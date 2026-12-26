@@ -30,7 +30,13 @@ double link_rate(cudaStream_t s);
 
 /// Weights times rows a second of the current card's products for a long prompt chunk (Dense::run at Dense::kPiece rows)
 /// with a matrix of the pack, `host` its [n_out][n_in] rows in `type`. `cores`, `half_cores`: as the model's chunks ask
-/// for them (Dense::run, Dense::Room). 0 where it cannot tell.
-double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, int n_in, bool cores, bool half_cores);
+/// for them (Dense::run, Dense::Room). 0 where it cannot tell.  `warm`: seconds of the same work before the timing; a card
+/// that was idle raises its clock only after some work (kClockWait), and a prompt runs at the raised one.
+double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, int n_in, bool cores, bool half_cores, double warm = 0.0);
+
+/// Work after which an idle card's clock has risen.  Timed in groups of 27 to 43 ms, an RTX 3070 gave 12,780 G weights a
+/// second for 136 ms and 14,080 from 163 ms on (1,725 to 1,950 MHz), an RTX 2070 SUPER 8,080 for 173 ms and 9,660 from
+/// 211 ms on (1,605 to 1,995 MHz).
+inline constexpr double kClockWait = 0.3;
 
 }  // namespace basalt::oldgpu

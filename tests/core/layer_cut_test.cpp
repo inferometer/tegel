@@ -97,6 +97,15 @@ int main() {
             check(cut(all, {160.0, 1.0, 100.0}, {160.0, 1.0, 5.0}, 1), 20, "uploads beside the kernels do not move an even cut");
             check(cut(all, {160.0, 1.0, 100.0, 0.0, false}, {160.0, 1.0, 5.0, 0.0, false}, 1), 23, "a card that waits for a slow link takes fewer layers");
         }
+        // 40 equal layers, the first card 1 % slower: the least time is at cut 20 (20.2 against 20), cut 21 takes 21.21; within
+        // 2 % nothing joins, within 6 % cut 21 does and 22 (22.22) does not
+        {
+            const std::vector<CutLayer> all(40, {1.0, 10.0});
+            const basalt::core::CutCard slow{1000.0, 1.0 / 1.01, 100.0}, fast{1000.0, 1.0, 100.0};
+            check(basalt::core::layer_cut(all, slow, fast, 1, 40).first, 20, "the least time");
+            check(basalt::core::layer_cut(all, slow, fast, 1, 40, 0.02).first, 20, "no neighbour within 2 %");
+            check(basalt::core::layer_cut(all, slow, fast, 1, 40, 0.06).first, 21, "the neighbour within 6 % is taken, the next is not");
+        }
         const basalt::core::LayerCut none = basalt::core::layer_cut(std::vector<CutLayer>(4, {30.0, 10.0}), {100.0, 1.0, 1.0}, {20.0, 1.0, 1.0}, 1, 4);
         check(none.share < 0.0, 1, "a card without room for one layer: no cut fits");
         check(tight.share > 0.0 && tight.share < 1.0, 1, "a cut that fits says what part of the experts the cards hold");
