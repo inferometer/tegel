@@ -264,6 +264,8 @@ after five minutes without a request, any when it has to leave RAM, when the mod
 turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+A chat restored this way can go on with other words than one that was never restarted: what is taken up ends at the last prompt, so the
+last reply is read as part of the next prompt, and its rows are computed a little differently from when they were written.
 A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)

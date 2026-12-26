@@ -179,9 +179,10 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Where:** `src/oldgpu/second_stage.hpp` (Nemotron), `behind.*` (27B). NemoChonk has a copy of the first. Same bits.
 - **Inkling** runs its core layers three times, so a chunk crosses between the cards five times, through page-locked RAM (`wait()` of
   `second_stage.hpp`), and a long prompt is halved so that both cards work at once. Same bits for every cut. RTX 3070 with RTX 2070 SUPER, 8,191
-  tokens: one card 4,893 ms, split 12 + 12 layers 5,040 ms, split 15 + 9 layers 4,385 ms; 128 tokens written in 3,347, 2,377 and 2,497 ms
-  (bafa04ea1). Its cut is still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk
-  passes it.
+  tokens: one card 4,122 ms, split 12 + 12 layers 4,686 ms, split 15 + 9 layers 4,017 ms; a token written in 24.2, 18.2 and 18.2 ms. With
+  1,999 tokens one card reads faster than any split: 1,228 against 1,588 ms at best (81aa438ce). One pair of cards only: equal cards, faster
+  links or more VRAM should gain more (expected, not measured; [INKLING2.md](INKLING2.md#when-to-use-split)). Its cut is
+  still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk passes it.
 
 ### 11 Cut the layers by measured speed
 - **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`.
@@ -261,7 +262,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **Where:** `ctrl_up_kernel` in `src/models/inkling2/oldgpu/kernels.cu`.
 - **Measured:** four controllers over 512 rows, both of their kernels: RTX 3070 2.7 to 1.2 ms, RTX 2070 SUPER 3.7 to 1.6 ms, GTX 1080 7.2 to 3.9 ms.
   Inkling on a GTX 1080 (PCIe 3.0 x8, 180 W) read a cold prompt of 1,999 tokens 4.0 % faster (6,585 to 6,331 ms) and one of 8,191 tokens 4.0 %
-  faster (27.4 to 26.4 s); writing unchanged (8f95abf37).
+  faster (27.4 to 26.4 s); on an RTX 3070 the 8,191 tokens 13.5 % faster (4,859 to 4,282 ms); writing unchanged (8f95abf37).
 - **What did not help,** each with the same bits: a thread an output with the weights read from the card's memory row by row (slower, 2.9 to
   4.7 ms on the RTX 3070), more rows for one read of the weights by the old kernel's warps (no gain), outputs written side by side (no gain).
 - **How the bits were kept:** a hash of the old kernel's outputs in the kernel test, written before the kernel was changed.

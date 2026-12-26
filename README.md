@@ -142,6 +142,8 @@ bin/tegel bench --config basalt_config.json
 - **Settings:** [configuration](docs/configuration/index.md), [several cards](docs/configuration/gpus.md), [API](docs/api.md).
 - **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [speed techniques by model](docs/oldgpu/TECHNIQUES.md),
   [contributing](CONTRIBUTING.md).
+- **Questions and faults:** the [issues](https://github.com/inferometer/tegel/issues), with the output of `bin/tegel doctor` and the line you
+  start Tegel with. Take paths, user names and API keys out first: `doctor` shows where your Python is.
 
 The rest of `docs/` comes from Basalt. Its ready packs and its requirements are for RTX 50 cards (Blackwell).
 
