@@ -56,7 +56,7 @@ For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvc
 git clone https://github.com/inferometer/tegel
 cd tegel
 cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
-cmake --build --preset release                                  # bin/basalt, and .venv with the server's Python packages
+cmake --build --preset release                                  # bin/tegel, and .venv with the server's Python packages
 ```
 
 For GTX 10 the first `cmake` line names the older toolkit and its compiler:
@@ -69,7 +69,7 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
 `61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
 30. A Tesla P100 takes `60-real` in place of `61-real`.
 
-The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
+The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/tegel doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
 
 ### 2. Get a model
@@ -103,7 +103,7 @@ Save this as `basalt_config.json`:
 ```
 
 ```sh
-bin/basalt serve --config basalt_config.json
+bin/tegel serve --config basalt_config.json
 ```
 
 ### 4. Chat
@@ -142,7 +142,7 @@ The rest of `docs/` comes from Basalt. Its ready packs and its requirements are 
 ## Tegel and Basalt
 
 Tegel is built on [Basalt](https://github.com/jesdga95/basalt) by jesdga and its contributors: the server, the web page, the pack format
-and most of the engine are theirs. For an RTX 50 card, use Basalt. The program is still called `basalt` here.
+and most of the engine are theirs. For an RTX 50 card, use Basalt. The program is `tegel` here; `basalt` starts it too.
 
 ## Credits
 

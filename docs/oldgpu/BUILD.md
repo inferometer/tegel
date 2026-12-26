@@ -287,9 +287,9 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
 
 - **Full executable, modern profile (default arches sm_75/80/86)** (`CUDA 13.0.88`, system
   g++ 15.2, `-DTEGEL_PROFILE=modern -DBUILD_TESTING=ON -DBASALT_PYTHON_ENV=OFF`):
-  `ninja basalt` builds all 11 model libraries and links `bin/basalt` (v0.10.0, 260 MB).
+  `ninja basalt` builds all 11 model libraries and links `bin/tegel` (v0.10.0, 260 MB).
   `qwen4exp_kernel_stack.hpp` is generated (1248-byte stack limit).
-  `bin/basalt --version` and `--list-flags` pass; `check_arch_coverage.py --profile modern`
+  `bin/tegel --version` and `--list-flags` pass; `check_arch_coverage.py --profile modern`
   reports `ELF: sm_75,sm_80,sm_86; OK (modern)`. The same tree also links with the narrowed
   `-DCMAKE_CUDA_ARCHITECTURES=86-real` configure (147 MB binary, 1248-byte stack limit) and
   passes `--arches 86` coverage.
@@ -317,8 +317,8 @@ alone, a kernel file that did not compile for sm_70 went unseen. `tegel_arch_cov
 holds code for every card of the profile:
 
 ```sh
-cmake --build build-legacy --target tegel_arch_coverage && mv bin/basalt basalt-legacy   # both profiles link bin/basalt
-cmake --build build-modern --target tegel_arch_coverage && mv bin/basalt basalt-modern
+cmake --build build-legacy --target tegel_arch_coverage && mv bin/tegel basalt-legacy   # both profiles link bin/tegel
+cmake --build build-modern --target tegel_arch_coverage && mv bin/tegel basalt-modern
 ```
 
 Run the Python tests with pytest from the repository root. `python -m unittest` skips three modules that hold plain test

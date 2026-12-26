@@ -1,6 +1,6 @@
 # Example configurations
 
-Start with `bin/basalt serve --config basalt_config.json`. Model paths are relative to the file. Settings: [configuration](index.md).
+Start with `bin/tegel serve --config basalt_config.json`. Model paths are relative to the file. Settings: [configuration](index.md).
 
 These are for Blackwell cards. For GTX 10, RTX 20 and RTX 30 cards start from the example in the
 [README](../../README.md#quickstart). There `kv` takes `fp16` or `int8` for Qwen4-35B-A3B and Qwen3.8-Flash-Next and `fp16`

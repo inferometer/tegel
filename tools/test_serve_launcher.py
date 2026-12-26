@@ -60,6 +60,17 @@ class ServeLauncher(unittest.TestCase):
         self.assertEqual(self.served("--max-context", "4096", "--parallel", "4", "--config", "c.json"),
                          ["--max-context", "4096", "--parallel", "4", "--config", str(self.dir / "c.json")])
 
+    @unittest.skipUnless(os.name == "posix", "symlinks")
+    def test_every_name_starts_the_same_tree(self):
+        # bin/tegel, bin/basalt and a link on the PATH: the server gets the program itself, beside its tree
+        link = self.dir / "tegel"
+        link.symlink_to(ENGINE)
+        for name in (ENGINE, ENGINE.with_name("basalt"), link):
+            with self.subTest(name=name):
+                r = subprocess.run([str(name), "serve", "m.basalt", "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.out.read_text().splitlines()[3], str(ENGINE))
+
 
 if __name__ == "__main__":
     unittest.main()
