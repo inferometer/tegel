@@ -330,8 +330,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if limit and n - n_pass0 == 1 and bounds[1] not in (-1, t):
                                     limit = 0                # no thinking opened: the engine dropped the limit
                                 if t in self.stop_ids:
-                                    if (parser.state == "reasoning" and not closed_early and not parser.buf
-                                            and not detok.pending()):
+                                    # When calls close the current message, the close marker flushes any held text.
+                                    if (parser.state == "reasoning" and not closed_early and not detok.pending()
+                                            and (not parser.buf or self.dialect.closes_message_for_call)):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
@@ -339,8 +340,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             and ((self.dialect.thinks_in_blocks and not parser.buf
                                                   and parser.state in ("between", "content"))
                                                  or (self.dialect.closes_message_for_call
-                                                     and ((parser.state == "content" and not parser.buf)
-                                                          or parser.state == "header")))):
+                                                     and parser.state in ("content", "header")))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
