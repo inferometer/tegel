@@ -48,7 +48,7 @@ CASES = [
     ("-", ["--kv-pool", "off"], 2, "--kv-pool: on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"),
     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
-    ("-", ["-h"], 0, "basalt --model FILE.basalt"),
+    ("-", ["-h"], 0, "tegel --model FILE.basalt"),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("qwen4exp", [], None, "ple_io_given=false"),
     ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
