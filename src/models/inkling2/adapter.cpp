@@ -65,7 +65,7 @@ public:
         return {pretokenizer(), t};
     }
 #if defined(BASALT_TEGEL_OLDGPU)
-    program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }   // peer: the second card holds and computes experts
+    program::GpuModes gpu_modes() const override { return {2, 2, 0, true}; }   // peer: the second card holds and computes experts; split: it runs the later layers
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "inkling2: no dry run for this card's runtime"; }
     int max_slots() const override { return 1; }
     model::KvFormats kv_formats() const override { return {{"fp16"}}; }

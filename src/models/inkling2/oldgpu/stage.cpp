@@ -135,9 +135,10 @@ bool Stage::projections(const std::string& b, Layer& w, std::string& err) {
 
 bool Stage::load(std::string& err) {
     const int64_t E = g_.n_embd, heads = g_.n_head, kv = static_cast<int64_t>(g_.n_head_kv) * g_.head_dim, qd = heads * g_.head_dim, rank = g_.gate_rank;
-    for (int i = 0; i < g_.n_layers; ++i) {
+    layers_.resize(static_cast<size_t>(g_.n_layers));
+    for (int i = s_.first; i < s_.last; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
-        Layer w;
+        Layer& w = layers_[static_cast<size_t>(i)];
         w.full = !g_.swa[static_cast<size_t>(i)], w.boundary = g_.boundary(i);
         if (w.full) {
             if (!f32(b + "attn_q_inp_norm.weight", E, w.norm[0], err) || !f32(b + "attn_k_inp_norm.weight", E, w.norm[1], err) ||
@@ -166,10 +167,10 @@ bool Stage::load(std::string& err) {
                     return false;
             }
         }
-        layers_.push_back(w);
     }
-    return f32("token_embd_norm.weight", E, embed_norm_, err) && f32("output_norm.weight", E, output_norm_, err) &&
-           f32("output_res_query.weight", E, output_mix_, err) && matrix("output.weight", g_.n_vocab, E, head_, err);
+    if (s_.first == 0 && !f32("token_embd_norm.weight", E, embed_norm_, err)) return false;
+    return s_.last < g_.n_layers || (f32("output_norm.weight", E, output_norm_, err) && f32("output_res_query.weight", E, output_mix_, err) &&
+                                     matrix("output.weight", g_.n_vocab, E, head_, err));
 }
 
 bool Stage::buffers(std::string& err) {
@@ -177,26 +178,37 @@ bool Stage::buffers(std::string& err) {
     const size_t kv = static_cast<size_t>(g_.n_head_kv) * g_.head_dim, qd = static_cast<size_t>(g_.n_head) * g_.head_dim, k = static_cast<size_t>(g_.n_used);
     const size_t ring = static_cast<size_t>(std::min<int64_t>(g_.window + static_cast<int64_t>(P), s_.context));
     const size_t conv = 2 * (kv + E) * (kTaps - 1);
-    // the convolutions' inputs, then the windows' rings: what a conversation's copy needs beside the cells before it
+    const auto mine = [&](const Visit& v) { return v.layer >= s_.first && v.layer < s_.last; };
+    // a visit's convolution inputs, then its window's ring: what a conversation's copy needs beside the cells before it
     size_t full = 0, window = 0;
-    for (const Visit& v : g_.visits) (g_.swa[static_cast<size_t>(v.layer)] ? window : full) += 1;
-    state_bytes_ = g_.visits.size() * conv * 4 + window * ring * kv * 4;
+    for (size_t i = 0; i < g_.visits.size(); ++i) {
+        const Visit& v = g_.visits[i];
+        if (!mine(v)) continue;
+        (g_.swa[static_cast<size_t>(v.layer)] ? window : full) += 1;
+        if (i > 0 && mine(g_.visits[i - 1])) runs_.back().second = static_cast<int>(i) + 1;
+        else runs_.emplace_back(static_cast<int>(i), static_cast<int>(i) + 1);
+    }
+    state_bytes_ = (full + window) * conv * 4 + window * ring * kv * 4;
     uint16_t* cells = nullptr;
     if (!take(state_, state_bytes_, "the conversation's state", err) || !take(cells, full * static_cast<size_t>(s_.context) * kv * 2, "the KV cache", err)) return false;
     kv_bytes_ = window * ring * kv * 4 + full * static_cast<uint64_t>(s_.context) * kv * 4;
     slots_.resize(g_.visits.size());
-    auto* c = reinterpret_cast<float*>(state_);
-    auto* w = reinterpret_cast<uint16_t*>(c + g_.visits.size() * conv);
-    for (const Visit& v : g_.visits) {
+    uint8_t* state = state_;
+    const auto place = [&](const Visit& v) {
         Slot& s = slots_[static_cast<size_t>(v.slot)];
+        auto* c = reinterpret_cast<float*>(state);
         s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
-        c += conv;
+        state += conv * 4;
         const bool swa = g_.swa[static_cast<size_t>(v.layer)];
-        uint16_t*& from = swa ? w : cells;
         const size_t n = (swa ? ring : static_cast<size_t>(s_.context)) * kv;
-        s.k = from, s.v = from + n, from += 2 * n;
+        s.k = swa ? reinterpret_cast<uint16_t*>(state) : cells, s.v = s.k + n;
+        if (swa) state += 2 * n * sizeof(uint16_t);
+        else cells += 2 * n;
         s.ring = swa ? static_cast<int>(ring) : 0;
-    }
+    };
+    for (int l = s_.first; l < s_.last; ++l)   // by layer, a core layer's passes together: see running_state()
+        for (const Visit& v : g_.visits)
+            if (v.layer == l) place(v);
     const char* what = "the chunk's buffers";
     const size_t H = s_.helper >= 0 ? R : std::min(R, static_cast<size_t>(kFewRows));   // rows with experts off the card
     for (float*& r : rows_)
@@ -210,11 +222,12 @@ bool Stage::buffers(std::string& err) {
         return false;
     o.gate = o.q + qd, o.rel = o.gate + qd, o.sink = o.rel + heads * g_.rel, o.k = o.sink + heads, o.k_taps = o.k + kv;
     dense_room_.rows = s_.chunk, dense_room_.half_cores = chunk_way_ == Way::Cores;
+    if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
     return take(ffn_in_, R * E, what, err) && take(ffn_out_, R * E, what, err) && take(logit_, R * g_.n_expert, what, err) && take(weights_, R * k, what, err) &&
            take(pairs_, R * k * E, what, err) && take(control_work_, 4 * P * g_.gate_rank, what, err) &&
            take(heads_, P * qd, what, err) && take(mixed_, P * E, what, err) &&
            take(attend_work_, attend_work_floats(kAttendRows, g_.n_head), what, err) && take(logits_, static_cast<size_t>(g_.n_vocab), what, err) &&
-           dense_.open(dense_room_, err) && take_host(emb_h_, R * E, err) && take_host(x_h_, H * E, err) &&
+           dense_.open(dense_room_, err) && take_host(x_h_, H * E, err) &&
            take_host(pairs_h_, H * k * E, err) && take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) && take_host(ids_h_, R * k, err) &&
            take_host(off_h_, R * k, err);
 }
@@ -222,7 +235,7 @@ bool Stage::buffers(std::string& err) {
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     basalt::oldgpu::ExpertShape shape;
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
-    for (int i = 0; i < g_.n_layers; ++i) {
+    for (int i = s_.first; i < s_.last; ++i) {
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
         if (err = basalt::oldgpu::experts_refused(p.gu_type, p.d_type, true); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
         const uint64_t up = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
@@ -235,21 +248,23 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
-    e.all_layers = true;
+    e.all_layers = s_.last == g_.n_layers;   // the stage behind a cut opens after the one before it
     e.log = "basalt inkling2";
     e.max_rows = s_.chunk;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = stream_;
-    e.ranked = s_.ranked;
+    for (const auto& [layer, expert] : s_.ranked)
+        if (layer >= s_.first && layer < s_.last) e.ranked.emplace_back(layer - s_.first, expert);
     return true;
 }
 
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
-    chunk_way_ = core::devices_tensor_cores({s.device, s.helper < 0 ? s.device : s.helper}) ? Way::Cores : Way::Chunk;
+    // a card without the half-precision cores decides for every card of the run
+    chunk_way_ = core::devices_tensor_cores({s.device, s.helper < 0 ? s.device : s.helper, s.other < 0 ? s.device : s.other}) ? Way::Cores : Way::Chunk;
     const core::OnDevice on(s.device);
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
@@ -269,21 +284,67 @@ bool Stage::reset(std::string& err) {
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const { r.push_back({state_, state_bytes_}); }
 std::vector<Stage::Cells> Stage::full_cells() const {
     std::vector<Cells> v;
-    for (const Slot& s : slots_)
-        if (s.ring == 0) v.push_back({s.k, s.v});
+    for (size_t i = 0; i < slots_.size(); ++i)
+        if (slots_[i].k != nullptr && slots_[i].ring == 0) v.push_back({static_cast<int>(i), slots_[i].k, slots_[i].v});
     return v;
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
-float* Stage::fresh() {
+int Stage::Streams::fresh() {
     for (int i = 0; i < kRows; ++i)
-        if (!used_[i]) return used_[i] = true, rows_[i];
+        if (!used[i]) return used[i] = true, i;
     throw std::runtime_error("inkling2: more residual streams than the model has");
 }
-void Stage::release(const float* p) {
+
+void Stage::Streams::enter(const Geometry& g, const Visit& v) {
+    const auto drop_bank = [&] {
+        for (int i = 0; i < n_bank; ++i) used[bank[i]] = false;
+        n_bank = 0;
+    };
+    if (v.layer == g.loop_end) return drop_bank();
+    if (v.layer != g.loop_start) return;
+    if (v.pass == 0) {
+        before_core = n_blocks;   // the blocks the prelude leaves
+        return;
+    }
+    drop_bank();
+    for (int i = before_core + 1; i < n_blocks; ++i) bank[n_bank++] = blocks[i];
+    bank[n_bank++] = cur;
+    cur = blocks[before_core];   // the core's first block, again
+    n_blocks = before_core;
+}
+
+void Stage::Streams::attended(bool boundary, int to) {
+    if (boundary) blocks[n_blocks++] = std::exchange(cur, to);
+}
+
+int Stage::Streams::lacking(int part, int out[kRows]) const {
+    int n = 0;
     for (int i = 0; i < kRows; ++i)
-        if (rows_[i] == p) used_[i] = false;
+        if (used[i] && (held[i] >> part & 1) == 0) out[n++] = i;
+    return n;
+}
+
+int Stage::most_across(const Geometry& g, int cut) {
+    Streams t;
+    t.cur = t.fresh();
+    t.wrote(t.cur, 0);
+    int most = 0, last = 0, lack[kRows];
+    for (const Visit& v : g.visits) {
+        const int part = v.layer < cut ? 0 : 1;
+        if (part != last) {
+            const int n = t.lacking(part, lack);
+            for (int i = 0; i < n; ++i) t.held[lack[i]] |= static_cast<uint8_t>(1 << part);
+            most = std::max(most, n), last = part;
+        }
+        t.enter(g, v);
+        const int to = g.boundary(v.layer) ? t.fresh() : t.cur;
+        t.wrote(to, part);
+        t.attended(g.boundary(v.layer), to);
+        t.wrote(t.cur, part);
+    }
+    return most;
 }
 
 bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
@@ -302,22 +363,22 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
             for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
     }
     if (!good(cudaMemcpyAsync(ffn_in_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
-    const Norm n{ffn_in_, embed_norm_, cur_};
+    const Norm n{ffn_in_, embed_norm_, cur()};
     norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
     return true;
 }
 
-Mix Stage::states(const float* query, int n_query, size_t at) const {
+Mix Stage::states(const Streams& t, const float* query, int n_query, size_t at) const {
     Mix m;
-    for (const float* b : blocks_) m.state[m.n_state++] = b + at;
-    m.state[m.n_state++] = cur_ + at;
+    for (int i = 0; i < t.n_blocks; ++i) m.state[m.n_state++] = rows_[t.blocks[i]] + at;
+    m.state[m.n_state++] = rows_[t.cur] + at;
     m.query = query, m.n_query = n_query;
     return m;
 }
 
 Mix Stage::messages(const Layer& w, int first, int n, size_t at) const {
     Mix m;
-    for (const float* b : bank_) m.state[m.n_state++] = b + at;
+    for (int i = 0; i < t_->n_bank; ++i) m.state[m.n_state++] = stream_at(t_->bank[i]) + at;
     m.query = w.messages + static_cast<size_t>(first) * g_.n_embd, m.n_query = n;
     for (int j = 0; j < n; ++j) m.out[j] = msg_[first + j];
     return m;
@@ -355,9 +416,9 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
     const int E = g_.n_embd, heads = g_.n_head, kv = g_.n_head_kv, qd = heads * g_.head_dim;
     const Slot& slot = slots_[static_cast<size_t>(v.slot)];
     // the inputs of Q, K and V: one row over depth for all three, or in a full layer one each
-    const float* x[3] = {cur_ + at, cur_ + at, cur_ + at};
+    const float* x[3] = {cur() + at, cur() + at, cur() + at};
     if (w.mix != nullptr) {
-        Mix m[2] = {states(w.mix, w.full ? 3 : 1, at)};
+        Mix m[2] = {states(*t_, w.mix, w.full ? 3 : 1, base_ + at)};
         for (int j = 0; j < m[0].n_query; ++j) {
             m[0].out[j] = in_[j];
             if (v.pass == 0) m[0].norm[j] = w.norm[j];
@@ -402,7 +463,7 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
         const int m = std::min(kPiece, rows - r);
         const size_t at = static_cast<size_t>(r) * E;
         float *const to = ffn_in_ + at, *const copy = off_card ? x_h_ + at : nullptr;
-        Mix d[2] = {states(w.ffn_mix, 1, at)};
+        Mix d[2] = {states(*t_, w.ffn_mix, 1, base_ + at)};
         d[0].conv = tail;
         d[0].out[0] = to;
         if (v.pass == 0) d[0].norm[0] = w.ffn_norm, d[0].copy = copy;
@@ -419,59 +480,89 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
-    c.layer = v.layer, c.rows = rows, c.prompt = prompt, c.rounded = cores;
+    c.layer = v.layer - s_.first, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = ffn_in_, c.host_x = x_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
-    conv_rows({ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur_}, rows, g_.n_embd, stream_);
+    conv_rows({ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur()}, rows, g_.n_embd, stream_);
     return true;
 }
 
-bool Stage::forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
-    const core::OnDevice on(s_.device);
-    if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
-    blocks_.clear(), bank_.clear();
-    std::fill(std::begin(used_), std::end(used_), false);
-    cur_ = fresh();
-    if (!embed(tokens, rows, err)) return false;
+bool Stage::take_rows(const float* across, int, std::string&) {
+    across_ = across;
+    return true;
+}
 
-    size_t before_core = 0;         // blocks the prelude leaves
-    for (const Visit& v : g_.visits) {
+bool Stage::land(int rows, std::string& err) {
+    int lack[kRows];
+    const int n = t_->lacking(s_.part, lack);
+    const size_t floats = static_cast<size_t>(rows) * g_.n_embd;
+    for (int i = 0; i < n; ++i) {
+        if (!good(cudaMemcpyAsync(stream_at(lack[i]), across_ + static_cast<size_t>(i) * floats, floats * 4, cudaMemcpyHostToDevice, stream_), "the other card's rows", err)) return false;
+        t_->held[lack[i]] |= static_cast<uint8_t>(1 << s_.part);
+    }
+    return true;
+}
+
+bool Stage::give_rows(float* across, const Rows& how, int rows, std::string& err) {
+    const core::OnDevice on(s_.device);
+    int lack[kRows];
+    const int n = how.streams->lacking(1 - s_.part, lack);
+    const size_t floats = static_cast<size_t>(rows) * g_.n_embd, base = static_cast<size_t>(how.at) * g_.n_embd;
+    for (int i = 0; i < n; ++i)
+        if (!good(cudaMemcpyAsync(across + static_cast<size_t>(i) * floats, rows_[lack[i]] + base, floats * 4, cudaMemcpyDeviceToHost, stream_), "the rows for the other card", err)) return false;
+    return drain(err);
+}
+
+bool Stage::drain(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err);
+}
+
+bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) try {
+    const core::OnDevice on(s_.device);
+    if (rows < 1 || how.at < 0 || how.at + rows > s_.chunk || pos0 + rows > s_.context || how.run < 0 || how.run >= runs() || how.streams == nullptr)
+        return err = "rows outside the stage's chunk, context or layers", false;
+    // a stage's every run begins as a forward of its experts: between two of them the other part of a feed may run here
+    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(how.prompt, how.cores, err)) return false;
+    t_ = how.streams, base_ = static_cast<size_t>(how.at) * g_.n_embd;
+    Streams& t = *t_;
+    const auto [from, to_visit] = runs_[static_cast<size_t>(how.run)];
+    if (from == 0) {
+        t = {};
+        t.cur = t.fresh();
+        if (!embed(how.tokens, rows, err)) return false;
+        t.wrote(t.cur, s_.part);
+    } else if (!land(rows, err)) {
+        return false;
+    }
+    for (int i = from; i < to_visit; ++i) {
+        const Visit& v = g_.visits[static_cast<size_t>(i)];
         const Layer& w = layers_[static_cast<size_t>(v.layer)];
-        if (v.layer == g_.loop_start) {
-            if (v.pass == 0) {
-                before_core = blocks_.size();
-            } else {   // the pass starts from the prelude again, its first block, and reads what the last one left
-                if (!experts_.settle(err)) return false;
-                for (const float* b : bank_) release(b);
-                bank_.assign(blocks_.begin() + static_cast<std::ptrdiff_t>(before_core) + 1, blocks_.end());
-                bank_.push_back(cur_);
-                cur_ = const_cast<float*>(blocks_[before_core]);
-                blocks_.resize(before_core);
-            }
-        } else if (v.layer == g_.loop_end) {
-            for (const float* b : bank_) release(b);
-            bank_.clear();
-        }
-        if (prompt && !experts_.read_ahead(v.layer, rows, err)) return false;
-        float* to = w.boundary ? fresh() : cur_;
+        // a layer runs a second time in this forward
+        if (i > from && v.pass > g_.visits[static_cast<size_t>(i) - 1].pass && !experts_.settle(err)) return false;
+        t.enter(g_, v);
+        if (how.prompt && !experts_.read_ahead(v.layer - s_.first, rows, err)) return false;
+        const int to = w.boundary ? t.fresh() : t.cur;
         Conv tail;
         for (int r = 0; r < rows; r += kPiece)
-            if (!attention(w, v, to, std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, cores, rows <= kPiece ? &tail : nullptr, err)) return false;
-        if (w.boundary) blocks_.push_back(std::exchange(cur_, to));
-        if (!moe(w, v, rows, prompt, cores, tail, err)) return false;
+            if (!attention(w, v, stream_at(to), std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tail : nullptr, err)) return false;
+        t.wrote(to, s_.part);
+        t.attended(w.boundary, to);
+        if (!moe(w, v, rows, how.prompt, how.cores, tail, err)) return false;
+        t.wrote(t.cur, s_.part);
     }
-    experts_.end(rows);
-    return good(cudaGetLastError(), "the forward", err);
+    if (how.run + 1 == runs()) experts_.end(rows);
+    if (!good(cudaGetLastError(), "the forward", err)) return false;
+    return how.across == nullptr || give_rows(how.across, how, rows, err);
 } catch (const std::exception& e) {
     err = e.what();
     return false;
 }
 
-bool Stage::logits(int row, float* host, std::string& err) try {
+bool Stage::logits(const Streams& t, int row, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    Mix m = states(output_mix_, 1, static_cast<size_t>(row) * g_.n_embd);
+    Mix m = states(t, output_mix_, 1, static_cast<size_t>(row) * g_.n_embd);
     m.out[0] = in_[0], m.norm[0] = output_norm_;
     mix_rows(&m, 1, 1, g_.n_embd, kDepthEps, g_.rms_eps, stream_);
     if (!dense_.run(stream_, head_, in_[0], logits_, 1, false, err)) return false;
