@@ -32,7 +32,30 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
 - **Known limit:** a CPU share that takes over twice the time of the uploads it saves goes to the link (`HostShare::kMostLinks`). On that
   GTX 1080 this makes a read of 6,600 tokens 2.5 % slower: 28.0 and 28.1 s with the limit, 27.4 and 27.4 s in a test build without it
   (214b5977c, same texts). On an RTX 3070 (PCIe 4.0 x8) 8,192 tokens read as fast as before the limit.
-- **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
+- **A second card as helper** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only.
+- **A second card with layers of its own** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest, each with
+  its K/V, its state and its experts. The core's three passes go from card to card through page-locked RAM, and a long prompt is cut in
+  halves so that both cards work at once. The logits are those of one card for every cut and chunk. With two cards the mode must be named:
+  without `--gpu-mode` the start is refused, so nothing chooses the helper where it is the slower way.
+- **Which of the three,** on an RTX 3070 (PCIe 4.0 x8) with an RTX 2070 SUPER (PCIe 3.0 x8), a cold prompt of 8,191 tokens and 128 tokens
+  written, `--max-context 16384`, commit bafa04ea1, one run each (two for the default split):
+
+  | Mode | Layers | Prompt read | 128 tokens written |
+  |---|---|---|---|
+  | One card (RTX 3070) | 24 | 4,893 ms | 3,347 ms |
+  | Helper | 24, 0 | 6,932 ms | 2,286 ms |
+  | Split, default | 12, 12 | 5,040 and 5,035 ms | 2,377 ms |
+  | Split, `--gpu-share 15,9` | 15, 9 | 4,385 ms | 2,497 ms |
+  | Split, `--gpu-share 18,6` | 18, 6 | 4,437 ms | 2,601 ms |
+
+  The helper writes fastest and reads a long prompt slower than one card. The split writes nearly as fast and, with the right cut, reads
+  faster than one card. In the default split the second card copied 17.4 GB of experts over its slower link while the first card waited
+  (one traced read).
+- **Where to cut:** the layers divide as the cards' free VRAM does, unless `--gpu-share A,B` says otherwise (`--gpu-share 15,9` gives the first
+  card 15 of the 24 layers). That default is not the fastest cut on unequal links: a card uploads the experts it has no room for with every
+  chunk, three times for a core layer (6 to 17), so the card with the slower link should get fewer layers. To find a pair's cut, read one long
+  prompt with two or three shares and keep the fastest; the log line `card N: L layers, experts: X of Y in VRAM` shows what each share leaves
+  in RAM. A cut chosen from measured speeds is not in yet.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
