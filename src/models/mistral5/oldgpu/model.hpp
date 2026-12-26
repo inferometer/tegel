@@ -7,6 +7,7 @@
 #include "model/conversation_session.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -24,9 +25,9 @@ public:
     bool open(const Stage::Setup& s, std::string& err);
     /// A buffer no queued chunk reads, or null with `err` when an earlier chunk failed.
     float* buffer(std::string& err);
-    /// Runs the rows in the last buffer() behind the caller, and with `aside` sets the state after them aside
-    /// (Stage::set_aside). Returns the chunk's number.
-    int64_t queue(int rows, int64_t pos, bool cores, bool aside);
+    /// Runs the rows in the last buffer() behind the caller, and with `aside` from 0 on sets the state after them aside
+    /// in that copy (Stage::set_aside). Returns the chunk's number.
+    int64_t queue(int rows, int64_t pos, bool cores, int aside);
     bool settle(std::string& err);
     /// Waits for chunk `job` alone: the ones queued behind it run on.
     void settle_through(int64_t job);
@@ -38,7 +39,7 @@ private:
         int rows = 0;
         int64_t pos = 0;
         bool cores = false;
-        bool aside = false;
+        int aside = -1;
     };
     float* streams_[2] = {nullptr, nullptr};
     int64_t queued_ = 0, done_ = 0;      ///< chunk i crosses in streams_[i % 2]
@@ -78,9 +79,12 @@ private:
     void restored(int64_t position) override { pos_ = position, last_rows_ = decoded_ = 0; }
     /// On two cards a checkpoint inside a prompt would wait for the second one, which runs a chunk behind: each card copies
     /// its state at that chunk's end instead, and the first goes on.
-    bool sets_aside() const override { return second_ && first_->sets_aside() && second_->stage.sets_aside(); }
-    void aside() override { aside_next_ = true; }
-    void aside_state(core::RunningState& s) const override;
+    bool sets_aside() const override { return aside_copies() > 0; }
+    int aside_copies() const override { return second_ ? std::min(first_->aside_copies(), second_->stage.aside_copies()) : 0; }
+    void aside() override { aside(0); }
+    void aside(int copy) override { aside_next_ = copy; }
+    void aside_state(core::RunningState& s) const override { aside_state(0, s); }
+    void aside_state(int copy, core::RunningState& s) const override;
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     uint64_t weights_in_file() const override;
@@ -107,8 +111,8 @@ private:
     int64_t pos_ = 0;
     int last_rows_ = 0;
     int decoded_ = 0;                  ///< rows of the last feed, if it decoded them
-    bool aside_next_ = false;          ///< the next prompt feed leaves a copy of the state at its end
-    int64_t aside_job_ = -1;           ///< the second card's chunk that leaves it
+    int aside_next_ = -1;              ///< the copy the next prompt feed leaves of the state at its end
+    int64_t aside_job_[2] = {-1, -1};  ///< by copy, the second card's chunk that leaves it
     std::string err_;
 };
 

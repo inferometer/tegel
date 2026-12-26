@@ -278,6 +278,15 @@ bool Stage::buffers(std::string& err) {
               take(rec_conv_, records * cc, "a window's state", err) && take(rec_ab_, records * d.heads * (1 + d.n), "a window's state", err)))
             return false;
     }
+    if (before_ != nullptr && s_.last - s_.first < static_cast<int>(g_.blocks.size())) {
+        // of two cards: a second copy set aside, so that checkpoints at two chunk ends in a row both have one. need() counts
+        // it; a card that refuses it all the same goes on with one.
+        const size_t bytes = static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float);
+        void* v = nullptr;
+        if (counting_) counted_.add(bytes);
+        else if (backend::WeightMemory::instance().alloc(&v, bytes) == cudaSuccess) owned_.push_back(v), aside_ = static_cast<uint8_t*>(v);
+        else (void) cudaGetLastError();
+    }
     kv_bytes_ = static_cast<uint64_t>(n_sdsa_) * ctx * (kKvRowBytes + kIdxRowBytes);
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
@@ -617,14 +626,16 @@ bool Stage::copy_state(bool back, std::string& err) {
     return good(basalt::oldgpu::copy_state(now, before_, back, stream_), "a window's state", err);
 }
 
-bool Stage::set_aside(std::string& err) {
+bool Stage::set_aside(int copy, std::string& err) {
     const core::OnDevice on(s_.device);
-    return copy_state(false, err);
+    std::vector<core::DeviceRegion> now;
+    running_state(now);
+    return good(basalt::oldgpu::copy_state(now, copy == 0 ? before_ : aside_, false, stream_), "a state set aside", err);
 }
 
-void Stage::aside_state(std::vector<core::DeviceRegion>& r) const {
+void Stage::aside_state(int copy, std::vector<core::DeviceRegion>& r) const {
     if (n_gdp_ == 0) return;
-    r.push_back({before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float)});
+    r.push_back({copy == 0 ? before_ : aside_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float)});
 }
 
 bool Stage::keep(int kept, std::string& err) try {

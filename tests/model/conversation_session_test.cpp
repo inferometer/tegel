@@ -418,14 +418,18 @@ public:
     bool sets_aside() const override { return true; }
     void aside() override { next_ = true; }
     void aside_state(basalt::core::RunningState& s) const override { s.head.assign(1, (uint8_t) copy_); }
+    int aside_copies() const override { return copies; }
+    void aside(int copy) override { next_ = true, slot_ = copy; }
+    void aside_state(int copy, basalt::core::RunningState& s) const override { s.head.assign(1, (uint8_t) (copies > 1 ? slots_[copy] : copy_)); }
     bool feed(const int32_t* t, int n, bool prompt) override {
         if (position() == fail_at) return false;
         settled = false;
         ready_ = copy_;
         if (!Counting::feed(t, n, prompt)) return false;
-        if (next_) copy_ = position(), next_ = false;
+        if (next_) copy_ = slots_[slot_] = position(), next_ = false;
         return true;
     }
+    int copies = 1;
     bool settle() override { return settled = true, ready_ = copy_, Counting::settle(); }
     bool ready() const { return ready_ == copy_; }
     bool settled = false;
@@ -433,7 +437,8 @@ public:
 
 private:
     bool next_ = false;
-    int64_t copy_ = -1, ready_ = -1;
+    int slot_ = 0;
+    int64_t copy_ = -1, ready_ = -1, slots_[2] = {-1, -1};
 };
 
 /// Checkpoints inside a prompt read: at the ends of the chunks that reach their positions, in order, with the state there.
@@ -470,6 +475,21 @@ static void checkpoints() {
         r.kept = [&](int64_t at) { return got.push_back(at), dense.ready(); };
         check(d->prefill_chunk(r).ok() && got == (n == 27 ? std::vector<int64_t>({6, 12, 18, 24}) : std::vector<int64_t>({3, 9, 15, 21, 27})),
               "of ends in a row the last inside the read gets its copy");
+    }
+    {   // two copies: every end inside the read has one, each with its own state
+        Aside two;
+        two.copies = 2;
+        const auto d = make_conversation_session(two, "none");
+        r.pos = 0;
+        r.n_tokens = 28;
+        r.keep = {3, 6, 9, 12, 15, 18, 21, 24, 27};
+        got.clear();
+        r.kept = [&](int64_t at) {
+            basalt::core::RunningState st;
+            got.push_back(at);
+            return d->running_state(at, true, st).ok() && st.head.size() == 1 && st.head[0] == at;
+        };
+        check(d->prefill_chunk(r).ok() && got == std::vector<int64_t>({3, 6, 9, 12, 15, 18, 21, 24, 27}), "with two copies every end in a row gets its own");
     }
     r.n_tokens = 30;
     Aside broken;

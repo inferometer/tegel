@@ -25,19 +25,22 @@ public:
     Result prefill_chunk(const PrefillRequest& r) override {
         const Result read = read_chunk(r);
         c_.coming({});
-        aside_at_ = -1;   // whichever way the read ended, its copy is not a checkpoint of the next one
+        aside_at_[0] = aside_at_[1] = -1;   // whichever way the read ended, its copies are not checkpoints of the next one
         return read;
     }
 
     Result read_chunk(const PrefillRequest& r) {
         if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
-        const auto hand_aside = [&] {   // the state set aside goes to its checkpoint
-            if (aside_at_ < 0) return true;
-            const bool taken = r.kept(aside_at_);
-            aside_at_ = -1;
+        const auto hand_aside = [&] {   // the states set aside go to their checkpoints, the earlier first
+            bool taken = true;
+            for (const int i : aside_at_[0] <= aside_at_[1] ? std::array<int, 2>{0, 1} : std::array<int, 2>{1, 0}) {
+                if (aside_at_[i] >= 0) taken = r.kept(aside_at_[i]) && taken;
+                aside_at_[i] = -1;
+            }
             return taken;
         };
+        const int copies = std::clamp(c_.aside_copies(), 1, 2);
         static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
         auto keep = r.keep.begin();
         c_.reading(r.n_tokens);
@@ -46,15 +49,16 @@ public:
             if (r.stop && r.stop()) break;
             const int n = c_.next_rows(r.n_tokens - at);
             const int64_t end = r.pos + at + n;
-            // one copy at a time: a position reached while the last one leaves waits for the next chunk
-            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && aside_at_ < 0 && (at + n) % c_.checkpoint_rows() == 0 &&
-                              !(c_.sets_aside() && better_next(r, keep, at + n));
+            // a copy for each: with one, a position reached while the last one leaves waits for the next chunk
+            const int copy = aside_at_[0] < 0 ? 0 : aside_at_[1] < 0 && copies > 1 ? 1 : -1;
+            const bool here = keep != r.keep.end() && *keep <= end && at + n < r.n_tokens && copy >= 0 && (at + n) % c_.checkpoint_rows() == 0 &&
+                              !(c_.sets_aside() && copies < 2 && better_next(r, keep, at + n));
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
-            if (here && c_.sets_aside()) c_.aside();
+            if (here && c_.sets_aside()) c_.aside(copy);
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
             if (!hand_aside()) return {Status::Error, kNotTaken};
             if (here && c_.sets_aside()) {
-                aside_at_ = end;
+                aside_at_[copy] = end;
             } else if (here) {
                 if (!c_.settle()) return {Status::Error, c_.error()};
                 if (!r.kept(end)) return {Status::Error, kNotTaken};
@@ -171,10 +175,11 @@ public:
         return s.bytes();
     }
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
-        if (save && pos == aside_at_) {
-            c_.aside_state(s);
-            return {};
-        }
+        for (int i = 0; save && i < 2; ++i)
+            if (pos == aside_at_[i]) {
+                c_.aside_state(i, s);
+                return {};
+            }
         if (save && pos != c_.position())
             return {Status::Refused, "the state is at position " + std::to_string(c_.position()) + ", not " + std::to_string(pos)};
         c_.running_state(s);
@@ -346,7 +351,7 @@ private:
 
     Conversation& c_;
     std::string kv_;
-    int64_t aside_at_ = -1;                  // the position of the state the conversation set aside, not yet taken
+    int64_t aside_at_[2] = {-1, -1};         // the positions of the states the conversation set aside, by copy, not yet taken
     std::vector<float> bias_;
     std::vector<int32_t> lowered_;           // the ids bias_ lowers,
     bool only_lowers_ = false;               // if it raises none

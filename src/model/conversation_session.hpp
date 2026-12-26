@@ -101,6 +101,11 @@ public:
     virtual bool sets_aside() const { return false; }
     virtual void aside() {}
     virtual void aside_state(core::RunningState& s) const { (void) s; }
+    /// Copies it keeps at once, 1 or 2. With two, checkpoints at two chunk ends in a row are both taken: `copy` names the
+    /// one aside() fills and aside_state() gives, and the other is on its way to its checkpoint meanwhile.
+    virtual int aside_copies() const { return 1; }
+    virtual void aside(int copy) { (void) copy; aside(); }
+    virtual void aside_state(int copy, core::RunningState& s) const { (void) copy; aside_state(s); }
     /// The layers' cells below `positions`; none for a runtime whose conversations cannot be parked.
     virtual std::vector<ConversationCells> cells(int64_t positions) const { (void) positions; return {}; }
     /// Room for the cells below `positions` on every card, before a restore writes them or a request computes them: nothing

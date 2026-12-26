@@ -83,12 +83,13 @@ public:
     bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
-    /// A copy of the recurrent state as the work queued so far leaves it, in the room a decoded window's has (a window of
-    /// more than one row): a checkpoint inside a prompt is taken from it while the next chunk runs. The next decoded window
-    /// or set_aside() writes over it.
-    bool sets_aside() const { return before_ != nullptr; }
-    bool set_aside(std::string& err);
-    void aside_state(std::vector<core::DeviceRegion>& r) const;
+    /// A copy of the recurrent state as the work queued so far leaves it: a checkpoint inside a prompt is taken from it
+    /// while the next chunk runs. Copy 0 lies in the room a decoded window's has (a window of more than one row), and the
+    /// next decoded window writes over it; copy 1 has room of its own where the stage shares the model with another card
+    /// and the card had it to give.
+    int aside_copies() const { return before_ == nullptr ? 0 : aside_ == nullptr ? 1 : 2; }
+    bool set_aside(int copy, std::string& err);
+    void aside_state(int copy, std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
@@ -216,6 +217,7 @@ private:
     uint64_t kv_bytes_ = 0;
     // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep)
     uint8_t* before_ = nullptr;
+    uint8_t* aside_ = nullptr;           ///< set_aside()'s second copy
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     int decoded_ = 0;                    ///< rows of the last forward, if it decoded them
 

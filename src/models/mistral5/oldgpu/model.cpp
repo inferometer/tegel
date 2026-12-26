@@ -245,7 +245,7 @@ float* SecondStage::buffer(std::string& err) {
     return streams_[queued_ % 2];
 }
 
-int64_t SecondStage::queue(int rows, int64_t pos, bool cores, bool aside) {
+int64_t SecondStage::queue(int rows, int64_t pos, bool cores, int aside) {
     int64_t job = 0;
     {
         const std::lock_guard<std::mutex> lock(mu_);
@@ -279,7 +279,7 @@ void SecondStage::work() {
         const bool skip = !failed_.empty();
         lock.unlock();
         std::string err;
-        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, j.cores, err) && (!j.aside || stage.set_aside(err)) && stage.drain(err));
+        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, j.cores, err) && (j.aside < 0 || stage.set_aside(j.aside, err)) && stage.drain(err));
         lock.lock();
         if (!ok) failed_ = err;
         ++done_;
@@ -426,7 +426,7 @@ bool Model::reset() {
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     last_rows_ = decoded_ = 0;
     if (!advance(tokens, n, prompt)) {
-        aside_next_ = false;
+        aside_next_ = -1;
         // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
         std::string dropped;
         if (second_) (void) second_->settle(dropped);
@@ -443,14 +443,14 @@ bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
     Stage& s = *first_;
     const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
-    const bool aside = prompt && std::exchange(aside_next_, false);
-    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside && !s.set_aside(err_))) return false;
+    const int aside = prompt ? std::exchange(aside_next_, -1) : -1;
+    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside >= 0 && !s.set_aside(aside, err_))) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !s.give_streams(across, n, err_)) return false;
         if (prompt) {
             const int64_t job = second_->queue(n, pos_, cores, aside);
-            if (aside) aside_job_ = job;
+            if (aside >= 0) aside_job_[aside] = job;
         }
         else if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, pos_, false, false, err_)) return false;
     }
@@ -490,11 +490,11 @@ void Model::running_state(core::RunningState& s) const {
     s.peer_device = second_->stage.device();
 }
 
-void Model::aside_state(core::RunningState& s) const {
-    second_->settle_through(aside_job_);   // the second card's copy is made; a chunk that failed there fails the next settle()
-    first_->aside_state(s.regions);
+void Model::aside_state(int copy, core::RunningState& s) const {
+    second_->settle_through(aside_job_[copy]);   // the second card's copy is made; a chunk that failed there fails the next settle()
+    first_->aside_state(copy, s.regions);
     s.stream = first_->stream();
-    second_->stage.aside_state(s.peer_regions);
+    second_->stage.aside_state(copy, s.peer_regions);
     s.peer_stream = second_->stage.stream();
     s.peer_device = second_->stage.device();
 }
