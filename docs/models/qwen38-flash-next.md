@@ -32,6 +32,11 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
   of 190 drafts kept; a new story (prompt 1,913, 300 new tokens) 47.3 and 47.8 plain, 47.4 and 47.4 with lookup, 1 of 5
   drafts kept. The text was the same in every start, greedy and for the code sampled with a seed. With two starts a side a
   loss of about 1 % on new text is not excluded, and other programs ran on the PC during the run. One card has no run.
+- **Turns in a chat:** the CPU computes a part of a short prompt's experts beside the cards. On RTX 3070 + RTX 2070 SUPER (`split`,
+  context 8,960, Ryzen 5 3600XT, all experts in RAM or on the cards, no drafts), the first token after 134 new tokens came in 582 and
+  583 ms, after 404 in 865 and 867, after 704 in 1,106 and 1,109, and after a cold prompt of 3,048 tokens in 3,346 and 3,365 (84a0f8668).
+  Before, with 81aa438ce, it was 720 and 724, 1,010 and 1,022, 1,207 and 1,213, and 4,224 and 4,285. With less free RAM:
+  [MEMORY.md](../oldgpu/MEMORY.md#qwen38-flash-next-with-less-ram-than-its-experts-need).
 - **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
 
 The rest of this page describes Blackwell cards.

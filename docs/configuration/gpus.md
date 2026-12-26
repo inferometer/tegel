@@ -158,6 +158,9 @@ before they are timed, one after the other, since an idle card runs up to a fift
 within 2 % of the best one's gives way to the next higher cut. Qwen4-35B-A3B at a context of 262,144 on an RTX 3070 with an RTX 2070
 SUPER: 24 chosen in five starts of five (24 or 25 before); cold prompts of 12,000 and 20,000 tokens are read fastest at 23 and 24 and
 2.6 to 4 % later at 25; turns in a kept chat are within about 1 % at every cut from 22 to 26.
+At a short context one more layer on the faster card was better on the same pair: at 8,960, cut 25 (`--gpu-share 25,15`) answered turns
+of 134 to 704 new tokens in 252 to 480 ms, where the chosen 24 took 271 to 515, and read a cold prompt of 3,048 tokens in 1,349 and
+1,360 ms against 1,400 and 1,461; writing was up to 1 % slower (two starts each, 84a0f8668).
 
 Inkling 2 Mini on an old-GPU build cuts its split the same way, after the cards have worked for 0.3 s, and takes `gpu-mode auto`: one
 card where it holds every expert, else the split where a cut leaves both cards room for their layers, else the helper, with the choice
