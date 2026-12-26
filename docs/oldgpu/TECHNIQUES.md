@@ -16,7 +16,7 @@ The last two are dense: they have no experts.
 
 | Technique | Q4 | FN | NC | NT | IK | 27B | MG |
 |---|---|---|---|---|---|---|---|
-| [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | **COULD** | - | - | - |
+| [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | yes (l) | - | - | - |
 | [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | yes (a) | yes | yes | yes | - | - |
 | [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
 | [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
@@ -29,13 +29,13 @@ The last two are dense: they have no experts.
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
 | [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
-| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | yes | - | - |
-| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | tried | yes | - | - |
+| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | yes | **COULD** | **COULD** | **COULD** |
 | [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
 | [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes |
 | [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - |
-| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | **COULD** | **COULD** | **COULD** (e) | **COULD** (e) |
+| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) |
 | [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
 | [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
@@ -62,6 +62,7 @@ The last two are dense: they have no experts.
 - (i) Its tensor-core prompt kernel has it. The FP32 kernel of GTX cards and of a few rows was tried with it: see 27.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 - (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
+- (l) Only in a run whose cards have no tensor cores (GTX 10, GTX 16): see 1.
 
 ## Experts and the link
 
@@ -72,16 +73,34 @@ VRAM?
 - **What:** a squared ReLU makes every negative hidden value zero. With the second (down) matrix stored by columns, the columns of the zeros are
   neither read nor multiplied.
 - **When:** the MLP or expert has an ungated ReLU. Gated ones (Q4, FN, IK, 27B, MG) give practically no exact zeros. Count the zeros first. The type
-  must have a value of its own for each weight: MXFP4 and Q8_0 have kernels, IQ types cannot.
-- **Where:** experts `src/oldgpu/down_by_column.*`, `mxfp4_by_column.*` and `src/backend/common/cpu_expert_rows_by_column.cpp`; Q8_0 `has_columns()`
-  and `lay()` in `src/oldgpu/dense.*`.
+  must have a value of its own for each weight: MXFP4, Q4_0 and Q8_0 have kernels, IQ types cannot.
+- **Where:** experts `src/oldgpu/down_by_column.*`, `mxfp4_by_column.*`, `q4_by_column.*` and `src/backend/common/cpu_expert_rows_by_column.cpp`;
+  Q8_0 `has_columns()` and `lay()` in `src/oldgpu/dense.*`. A new type adds its layout and kernels beside these and a line in `DownShape`.
 - **Measured, NemoChonk:** 84 % zeros on average, 65 % in the lowest layer. One expert on a Ryzen 5 3600XT: 112 to 83 us at 84 % zeros, 123 to 114 at
   65 %. On an older Zen+ CPU 50 % zeros were slower by columns, 150 to 160 us (69456171a). RTX 2070, the down half of 10 experts at 90 % zeros: 26 us,
   where up and down by rows take 241 (85dcb1c3d).
-- **Output:** same bits. Only decoding uses it; tensor-core products read rows, so the matrix is turned back for them.
-- **Gap, Nemotron:** its experts (Q4_0) and its shared expert (Q8_0) both end in a squared ReLU. Its share of zeros is unknown: count that first. The
-  Q8_0 form exists, but `has_columns()` refuses matrices with padding behind them, as this one has. Q4_0 needs a new kernel for card and CPU. Those
-  down matrices are 0.63 of the 2.76 GB a token reads (calculated).
+- **Measured, Nemotron:** 88.8 % zeros in the routed experts of written tokens and 86.1 % in the shared expert (counted over 160 tokens). Six
+  experts of a layer: 118 to 89 us on an RTX 2070 SUPER, 229 to 158 us on a GTX 1080 (87476253f). Whole model on a GTX 1080 (PCIe x8), two
+  runs each with the same tokens (961c559d9): 600 tokens written after 2,048 at 58.1 to 70.8 tok/s, 128 after 8,000 at 37.7 to 44.8. Reading
+  there: a cold 2,048 tokens +0.5 %, 8,000 tokens -1.8 %, and 2,048 tokens right after an answer +3.9 % (2.54 to 2.64 s), because the places the
+  answer turned are turned back as the prompt meets them; that turn as a whole, read and 600 written, takes 11.1 s in place of 12.9 s. With
+  `--prefill-cpu-share 0` the gain in writing is the same, so it does not hang on the CPU's share of a prompt.
+- **Only without tensor cores, for Q4_0 and Q8_0.** A long prompt's product reads rows. With columns, a card's experts are turned for it and back
+  for the next token, which costs an RTX card more than the zeros save: an RTX 3070 with an RTX 2070 SUPER read 2,048 tokens of Nemotron in 782 ms
+  against 734 ms (e17af6169). So a run whose cards all have tensor cores keeps Q4_0 and Q8_0 by rows; a GTX card, whose prompts are slow
+  arithmetic either way, takes the columns. NemoChonk's MXFP4 lies by columns on every card.
+- **Each place has its form.** A card's place holds its expert by rows or by columns, and a product turns the places it uses if it needs the other
+  form: a token to columns, a long prompt's rounded product to rows. A short prompt reads each as it lies. Turning all of a card's experts at
+  once made every prompt over 64 tokens and the first token after it wait 26 to 43 ms a card (measured with Nemotron and NemoChonk).
+  NemoChonk in a kept chat of 3,000 tokens, RTX 3070 with RTX 2070 SUPER, three runs each against 90e0f81ca (961c559d9): 134 new tokens and 32
+  written take 830 ms in place of 904 with the second card as helper, 1,037 in place of 1,074 in a split at a context of 262,144; 2,000 new
+  tokens are read in 1,564 ms against 1,576 and 2,883 against 2,899, the 3,000 cold in 2,159 against 2,162 and 3,602 against 3,600.
+- **An expert that arrives in the other form** than its part's is turned behind its copy on a card with tensor cores, and from the link's buffer
+  straight into the part on a card without. Each card was slower the other way: the GTX 1080 read 8,000 tokens in 12.3 s in place of 11.4 s,
+  the RTX pair 2,000 new tokens of NemoChonk in 1.69 s in place of 1.56 s. Why they differ is not separated.
+- **Output:** same bits. Only decoding uses it.
+- **GTX 10 note:** a card kernel that reads its launch arguments through a reference copies them to each thread's stack on sm_61. Six experts took
+  328 us that way and 39 us with the item taken by value (87476253f).
 
 ### 2 CPU computes some of a prompt's experts
 - **What:** in a prompt chunk many experts have only a few rows. The CPU computes those while the link brings the others.
@@ -207,9 +226,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 
 ### 12 Output matrix on both cards
 - **What:** each card multiplies a part of the output matrix. **When:** two cards and a large vocabulary.
-- **Where:** `src/models/mistral5/oldgpu/head_part.*`, and Qwen4's runtime. Not shared yet: the third user should move it to `src/oldgpu`.
-- **Measured:** Qwen4 12.9 to 12.3 ms a greedy token, RTX 3070 with RTX 2070 SUPER. Same tokens.
-- **Gap:** Nemotron's matrix has 374 MB, Muse's 681 MiB. About 0.5 ms of Nemotron's 11.4 ms a token (calculated).
+- **Where:** `src/oldgpu/head_part.*` (NemoChonk and Nemotron), with `oldgpu_head_part_test`; Qwen4's runtime has its own.
+- **Measured:** Qwen4 12.9 to 12.3 ms a greedy token, RTX 3070 with RTX 2070 SUPER. Same tokens. Nemotron on the same two cards, with the short
+  list of technique 17 in the same change: 600 tokens written after 2,048 at 167.3 to 175.5 tok/s, 128 after 8,000 at 97.8 to 100.6; prompts
+  read the same (b8df38217, two runs each, the same tokens). The second copy of the matrix takes the room of about 30 experts on the first card.
+- **Gap:** Muse's matrix has 681 MiB.
 
 ## The card's own work
 
@@ -240,7 +261,7 @@ Code: `src/oldgpu/attend_cores.*` (27B); the other models have kernels of their 
 - **What:** the card finds the highest logits. The host copies and searches these, not the whole vocabulary.
 - **Where:** `src/oldgpu/top_logits.*`; the model implements `likeliest()` and `shortlist()`.
 - **Measured:** Qwen4 on a GTX 1080, sampled: 34.5 to 39.1 tok/s, with a faster routing step in the same change (b585fd4a2). Same picks.
-- **Gap, Nemotron:** copying and choosing took 1.6 of 19.5 ms a token in an early build on an RTX 3070.
+- **Nemotron** has it since b8df38217. On one card it alone changes little: RTX 3070 600 tokens at 98.6 to 100.0 tok/s, GTX 1080 58.2 to 58.4.
 
 ### 18 Routes written straight to host memory
 The router's kernel writes its choice into page-locked memory, and no copy waits in the queue. A small gain: Qwen4 on a GTX 1080 0.8 to 1.5 %
@@ -408,3 +429,5 @@ it. The CPU's experts in 3 use AVX2 at most.
 | A short chat gets a long one's K/V room back after 64 tokens although the server closed its thinking in between (Qwen4 split, context 262,144) | writing 0 to 1 % faster with 7,067 experts' places in place of 4,556 or 6,391; each visit 33 ms longer and the long chat's next first token 41 ms later (11e42a6b0) | the places that come back held the least used experts and start empty |
 | Flash-Next on a split: the CPU also takes experts the tier wants but the other card computes, or any | turns of 134 to 704 new tokens 0 to 3 % faster, or 3 to 9 % slower; one run each (6addbdbee) | few are left on the second card, and the CPU is no faster than the two links |
 | Flash-Next on a split reads 3,048 tokens in one chunk instead of two | 4,314 against 3,606 to 3,614 ms, one run (6addbdbee) | a chunk of over 2,048 rows has neither the CPU's part nor the other card's help |
+| Nemotron's split cut by measured rates (11): 30 + 22 layers in place of 28 + 24, RTX 3070 with RTX 2070 SUPER | cold reads 8 % faster, but a turn of 600 new tokens and 500 written in a kept chat took 4,129 ms against 4,080 at 8,000 tokens and 3,661 against 3,611 at 16,000 (two runs each) | the second card keeps fewer of its experts, and writing is most of a turn; not merged (f4c270b48) |
+| A long prompt's expert product by columns, skipping the 91 % of hidden values that round to zero (1) | 512 rows: 0.99 (RTX 3070) and 1.25 (RTX 2070 SUPER) of today's time; 2,048: 2.2 and 2.0; 4,096: 2.4 and 2.2 (kernel bench, not merged) | today's product runs on the int8 tensor cores; the scales alone cost the column product as much |

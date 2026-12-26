@@ -292,22 +292,9 @@ bool RoutedExperts::land(bool wait, std::string& err) {
     return true;
 }
 
-bool RoutedExperts::turn(bool ram_form, std::string& err) {
-    if (!s_.model->ram_form_on_card() || std::all_of(sides_.begin(), sides_.end(), [&](const auto& s) { return s->card.ram_form() == ram_form; })) return true;
-    if (!settle_arrivals(err) || !land(true, err)) return false;
-    for (const auto& side : sides_) {
-        const core::OnDevice on(side->device());
-        std::vector<core::ExpertSize> sizes;
-        for (int64_t p = 0; p < side->card.places(); ++p) sizes.push_back(size_in(static_cast<int32_t>(side->first + p)));
-        side->card.forget_ahead();
-        if (!side->card.turn(sizes, ram_form, err)) return false;
-    }
-    return std::all_of(sides_.begin(), sides_.end(), [&](const auto& s) { return s->card.settled(err); });
-}
-
 bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
     if (n_layers_ == 0) return true;
-    if (!turn(!(rounded && rounds_), err)) return false;
+    feed_ram_form_ = s_.model->ram_form_on_card() && !(rounded && rounds_);
     if (slots_ == 0) return missed_.clear(), true;
     if (moved_ && !settle_arrivals(err)) return false;
     if (!land(prompt, err)) return false;
@@ -342,7 +329,7 @@ bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
         owner_[static_cast<size_t>(slot)] = in;
         ExpertSide& side = side_of(slot);
         const core::OnDevice on(side.device());
-        side.card.uploads().start(slot - side.first, on_card(slot), blob(layer, e), size(layer), in_ram(in), {keep, leaving});
+        side.card.upload(slot - side.first, blob(layer, e), size(layer), in_ram(in), {keep, leaving});
     }
     missed_.clear();
     return true;
@@ -390,7 +377,7 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
                 part.push_back(source(layer, e[at]));
                 sent_[static_cast<size_t>(e[at])] = static_cast<int8_t>(to);
             }
-            if (!sides_[to]->card.send(part, size(layer), err)) return false;
+            if (!sides_[to]->card.send(part, size(layer), err, feed_ram_form_)) return false;
         }
     }
     return true;
@@ -494,12 +481,30 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::share(int layer, s
     return of;
 }
 
-bool RoutedExperts::launch(ExpertSide& side, const ExpertSide::Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err) {
-    if (timed_rows_ == 0 || g.empty()) return side.launch(r, g, blobs, err);
+bool RoutedExperts::launch_held(ExpertSide& side, const ExpertSide::Rows& rows, bool prompt, std::vector<Group>& g, const std::vector<const uint8_t*>& blobs,
+                                const std::vector<int32_t>& places, std::string& err) {
+    if (g.empty()) return true;
+    if (!s_.model->ram_form_on_card()) return launch(side, rows, g, blobs, false, err);
+    const core::OnDevice on(side.device());
+    // rounded products read the file's form; a token's read RAM's, and a place is turned when a token first uses it; a short
+    // prompt's exact products read each place as it lies
+    if ((rows.rounded || !prompt) && !side.card.turn(places, size(rows.layer), !rows.rounded, err)) return false;
+    std::vector<Group> of[2];
+    std::vector<const uint8_t*> at[2];
+    for (size_t i = 0; i < g.size(); ++i) {
+        const size_t f = side.card.ram_form(places[i]) ? 1 : 0;
+        of[f].push_back(std::move(g[i])), at[f].push_back(blobs[i]);
+    }
+    return launch(side, rows, of[0], at[0], false, err) && launch(side, rows, of[1], at[1], true, err);
+}
+
+bool RoutedExperts::launch(ExpertSide& side, const ExpertSide::Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, bool ram_form,
+                           std::string& err) {
+    if (timed_rows_ == 0 || g.empty()) return side.launch(r, g, blobs, ram_form, err);
     const core::OnDevice on(side.device());
     int64_t pairs = 0;
     for (const Group& x : g) pairs += std::ssize(x.pairs);
-    return good(side.clock.begin(side.stream()), "the products' time", err) && side.launch(r, g, blobs, err) &&
+    return good(side.clock.begin(side.stream()), "the products' time", err) && side.launch(r, g, blobs, ram_form, err) &&
            good(side.clock.end(side.stream(), std::ssize(g), pairs), "the products' time", err);
 }
 
@@ -520,7 +525,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
             dev.push_back(b.blob(i));
             at_part.push_back(i);
         }
-        return part.empty() || (card.wait(b, err) && launch(side, rows, part, dev, err) && card.done(b, stays ? stay(side, c.layer, part, at_part) : std::vector<ExpertCard::Stay>{}, err));
+        return part.empty() || (card.wait(b, err) && launch(side, rows, part, dev, b.ram_form, err) && card.done(b, stays ? stay(side, c.layer, part, at_part) : std::vector<ExpertCard::Stay>{}, err));
     };
     while (card.ahead() > 0)
         if (!run(card.take())) return false;
@@ -530,7 +535,7 @@ bool RoutedExperts::stream_missing(ExpertSide& side, const Call& c, const Expert
     const size_t fit = static_cast<size_t>(card.fit(size(c.layer)));
     for (size_t at = 0; at < rest.size(); at += fit) {
         const auto first = rest.begin() + static_cast<std::ptrdiff_t>(at);
-        if (!card.send({first, first + static_cast<std::ptrdiff_t>(std::min(fit, rest.size() - at))}, size(c.layer), err) || !run(card.take())) return false;
+        if (!card.send({first, first + static_cast<std::ptrdiff_t>(std::min(fit, rest.size() - at))}, size(c.layer), err, feed_ram_form_) || !run(card.take())) return false;
     }
     return true;
 }
@@ -570,6 +575,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     if (std::any_of(all.begin(), all.end(), arriving) && !(settle_arrivals(err) && land(true, err))) return false;
     std::vector<std::vector<Group>> here(sides_.size());
     std::vector<std::vector<const uint8_t*>> places(sides_.size());
+    std::vector<std::vector<int32_t>> held(sides_.size());   // the same experts' places, counted on their card
     std::vector<Group> coming, missed;
     const std::ptrdiff_t experts = std::ssize(all);
     ram_ids_.assign(static_cast<size_t>(pairs), -1);
@@ -586,6 +592,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             hits_ += static_cast<int64_t>(g.pairs.size());
             const size_t on = side_of(slot).helper() ? 1 : 0;
             places[on].push_back(on_card(slot));
+            held[on].push_back(slot - side_of(slot).first);
             here[on].push_back(std::move(g));
             continue;
         }
@@ -624,7 +631,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
             for (const std::vector<Group>* gs : {&here[i], &up[i]})
                 for (const Group& g : *gs)
                     for (const int32_t p : g.pairs) c.off[p] = 1;
-        if (!launch(side, rows, here[i], places[i], err) || !stream_missing(side, c, rows, up[i], err)) return false;
+        if (!launch_held(side, rows, c.prompt, here[i], places[i], held[i], err) || !stream_missing(side, c, rows, up[i], err)) return false;
     }
     ExpertModel::Host h;
     h.layer = c.layer, h.x = c.host_x, h.out = c.host_out, h.rows = c.rows;

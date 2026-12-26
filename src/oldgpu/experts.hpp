@@ -145,14 +145,16 @@ private:
         return (side == 0 ? static_cast<double>(landed_) : static_cast<double>(rows)) * s_.model->shape().n_in * 4 / static_cast<double>(size(layer).bytes);
     }
     /// The groups' products on a side, timed where the layer is.
-    bool launch(ExpertSide& side, const ExpertSide::Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
+    bool launch(ExpertSide& side, const ExpertSide::Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, bool ram_form, std::string& err);
     /// What a side sent ahead, then its other groups, each part's products behind its copy.
     bool stream_missing(ExpertSide& side, const Call& c, const ExpertSide::Rows& rows, std::vector<Group>& g, std::string& err);
     std::vector<core::ExpertCard::Stay> stay(const ExpertSide& side, int layer, const std::vector<Group>& g, const std::vector<size_t>& at);
     /// Waits for the copies of stay().
     bool settle_arrivals(std::string& err);
     /// Puts the cards' experts into the form that the coming products read.
-    bool turn(bool ram_form, std::string& err);
+    /// The products of the experts `g` in `places` of the side's card, each read in the form it lies in there.
+    bool launch_held(ExpertSide& side, const ExpertSide::Rows& rows, bool prompt, std::vector<Group>& g, const std::vector<const uint8_t*>& blobs,
+                     const std::vector<int32_t>& places, std::string& err);
     /// Takes note of begin()'s uploads that have landed; `wait`: of all of them.
     bool land(bool wait, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert); }
@@ -190,6 +192,7 @@ private:
     unsigned clocked_ = 0;                       ///< layers that could have been timed
     int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
+    bool feed_ram_form_ = false;                 ///< this feed's uploaded experts lie in RAM's form on the card
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
     bool lending_ = false;                       ///< since the last ready()
     uint8_t* lent_at_ = nullptr;                 ///< the owner's

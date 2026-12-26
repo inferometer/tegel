@@ -48,7 +48,8 @@ Stage::~Stage() {
     cudaStreamSynchronize(stream_);
     for (void* p : owned_) backend::WeightMemory::instance().free(p);
     for (void* p : owned_host_) cudaFreeHost(p);
-    if (routed_ev_) cudaEventDestroy(routed_ev_);
+    for (cudaEvent_t e : {routed_ev_, normed_ev_})
+        if (e) cudaEventDestroy(e);
     cudaStreamDestroy(stream_);
 }
 
@@ -72,7 +73,8 @@ bool Stage::take_host(T*& p, size_t count, std::string& err) {
     return true;
 }
 
-const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, uint64_t tail, std::string& err) {
+const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, uint64_t tail, std::string& err, uint64_t first) {
+    if (first == 0) first = bytes;   // of them, as many go to the card
     const TensorRef* t = s_.pack->find(name);
     if (t == nullptr || t->type != type || t->bytes != bytes) {
         err = t == nullptr ? "the pack lacks " + name
@@ -80,8 +82,8 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
         return nullptr;
     }
     uint8_t* d = nullptr;
-    if (!take(d, bytes + tail, name.c_str(), err) || !good(cudaMemcpy(d, s_.file + t->offset, bytes, cudaMemcpyHostToDevice), name.c_str(), err) ||
-        (tail > 0 && !good(cudaMemset(d + bytes, 0, tail), name.c_str(), err)))
+    if (!take(d, first + tail, name.c_str(), err) || !good(cudaMemcpy(d, s_.file + t->offset, first, cudaMemcpyHostToDevice), name.c_str(), err) ||
+        (tail > 0 && !good(cudaMemset(d + first, 0, tail), name.c_str(), err)))
         return nullptr;
     return d;
 }
@@ -91,11 +93,12 @@ bool Stage::f32(const std::string& name, int64_t n, const float*& out, std::stri
     return out != nullptr;
 }
 
-bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err) {
+bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows) {
+    if (rows == 0) rows = n_out;
     out.type = kQ8;
-    out.n_out = static_cast<int>(n_out), out.n_in = static_cast<int>(n_in);
+    out.n_out = static_cast<int>(rows), out.n_in = static_cast<int>(n_in);
     out.tail = basalt::oldgpu::matrix_tail(out.type, n_in);
-    out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), out.tail, err);
+    out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), out.tail, err, matrix_bytes(out.type, rows, n_in));
     if (out.w == nullptr) return false;
     dense_.load(out);
     return true;
@@ -140,7 +143,14 @@ bool Stage::load(std::string& err) {
         layers_.push_back(l);
     }
     if (s_.last != g_.n_layers) return true;
-    return matrix("output.weight", g_.n_vocab, E, head_, err) && f32("output_norm.weight", E, output_norm_, err);
+    return matrix("output.weight", g_.n_vocab, E, head_, err, s_.head_rows) && f32("output_norm.weight", E, output_norm_, err);
+}
+
+HeadPart::Head Stage::output_matrix(const Pack& p, const uint8_t* file, int window) {
+    HeadPart::Head h;
+    h.n_vocab = p.geo.n_vocab, h.n_embd = p.geo.n_embd, h.rows = window;
+    if (const TensorRef* t = p.find("output.weight"); t != nullptr) h.type = t->type, h.host = file + t->offset, h.bytes = t->bytes;
+    return h;
 }
 
 bool Stage::buffers(std::string& err) {
@@ -153,6 +163,12 @@ bool Stage::buffers(std::string& err) {
         !take(history_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.conv_floats()), "the recurrent state", err) ||
         (n_attn_ > 0 && !take(kv_, kv_bytes_ / 2, "the KV cache", err)))
         return false;
+    // most of a shared expert's hidden values are zero behind the squared ReLU, so its second matrix is read by columns:
+    // where the run has no tensor cores, as the routed experts' (RowExperts)
+    size_t other = 0;
+    for (const Layer& l : layers_)
+        if (!s_.half_cores && l.kind == 'E' && has_columns(l.out)) other = std::max<size_t>(other, other_form_bytes(l.out));
+    if (other > 0 && !(take(spare_, other, "room for a matrix's other form", err) && good(cudaMemset(spare_, 0, other), "room for a matrix's other form", err))) return false;
     if (s_.window > 1 && !(take(before_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats() + shape_.conv_floats()) * 4, "a window's state", err) &&
                            take(window_proj_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj()), "a window's state", err)))
         return false;
@@ -168,7 +184,13 @@ bool Stage::buffers(std::string& err) {
         if (!take(p, row * static_cast<size_t>(attend_rows_), what, err)) return false;
         parts_ = p;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(s_.window) * static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err))) return false;
+    if (head_.w) {
+        const size_t listed = static_cast<size_t>(basalt::oldgpu::top_room(basalt::oldgpu::kMostTop));
+        if (!take(logits_, static_cast<size_t>(s_.window) * static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) ||
+            !take_host(normed_h_, static_cast<size_t>(s_.window) * E, err) || !take(list_.scratch, static_cast<size_t>(basalt::oldgpu::kTopScratch), what, err) ||
+            !take(list_.card, listed, what, err) || !take_host(list_.host, listed, err))
+            return false;
+    }
     if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
     // the CPU computes experts for a few rows only
     return take_host(ids_h_, R * k, err) && take_host(off_h_, R * k, err) && take_host(h_h_, F * E, err) && take_host(pairs_h_, F * k * E, err);
@@ -249,9 +271,11 @@ bool Stage::open(const Setup& s, std::string& err) {
     room.rows = s.chunk;
     room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
     room.codes = s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
+    room.columns_out = g_.n_shared > 0 && !s.half_cores ? g_.n_embd : 0;
     const core::OnDevice on(s.device);
     return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
            good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) &&
+           good(cudaEventCreateWithFlags(&normed_ev_, cudaEventDisableTiming), "an event", err) &&
            dense_.open(room, err) && load(err) && buffers(err) &&
            open_experts(err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
@@ -333,6 +357,12 @@ bool Stage::shared_expert(const Layer& l, const float* x, float* out, int rows, 
     return dense_.run(stream_, l.out, proj_, out, rows, cores, err);
 }
 
+bool Stage::lay_downs(bool cores, std::string& err) {
+    for (Layer& l : layers_)
+        if (!s_.half_cores && l.kind == 'E' && has_columns(l.out) && !lay(stream_, l.out, !(cores && l.out.int8), spare_, err)) return false;
+    return true;
+}
+
 bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
@@ -361,7 +391,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
     if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
-    if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
+    if (!drain(err) || !experts_.begin(prompt, cores, err) || !lay_downs(cores, err)) return false;
     decoded_ = prompt ? 0 : rows, logit_rows_ = 0;
     if (decoded_ > 1 && !copy_state(false, err)) return false;
     const size_t E = static_cast<size_t>(g_.n_embd);
@@ -414,18 +444,46 @@ bool Stage::keep(int kept, std::string& err) try {
     return false;
 }
 
-bool Stage::logits(int row, float* host, std::string& err) try {
-    const core::OnDevice on(s_.device);
-    const size_t V = static_cast<size_t>(g_.n_vocab);
-    // a window's rows over one read of the matrix; any other forward's row alone
+/// Starts the output head over a row of the last forward, or over a decoded window's rows, which share one read of the
+/// matrix, unless their logits are on the cards.
+bool Stage::head(int row, HeadPart* rest, std::string& err) {
     const int rows = decoded_ > 1 ? decoded_ : 1, first = decoded_ > 1 ? 0 : row;
-    if (decoded_ <= 1 || logit_rows_ == 0) {
-        rms_norm(x_ + static_cast<size_t>(first) * static_cast<size_t>(g_.n_embd), output_norm_, rows, g_.n_embd, g_.rms_eps, h_, stream_);
-        if (!dense_.run(stream_, head_, h_, logits_, rows, false, err)) return false;
-        logit_rows_ = decoded_ > 1 ? rows : 0;
-    }
-    if (!good(cudaMemcpyAsync(logits_h_, logits_ + static_cast<size_t>(row - first) * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err)) return false;
-    std::memcpy(host, logits_h_, V * 4);
+    if (logit_first_ == first && logit_rows_ >= rows) return true;   // keep() left the first rows of a window
+    const size_t E = static_cast<size_t>(g_.n_embd);
+    rms_norm(x_ + static_cast<size_t>(first) * E, output_norm_, rows, g_.n_embd, g_.rms_eps, h_, stream_);
+    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, rows, normed_ev_, err)))
+        return false;
+    if (!dense_.run(stream_, head_, h_, logits_, rows, false, err)) return false;
+    logit_first_ = first, logit_rows_ = rows;
+    return true;
+}
+
+bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
+    const core::OnDevice on(s_.device);
+    if (!head(row, rest, err)) return false;
+    const size_t V = static_cast<size_t>(head_.n_out), at = static_cast<size_t>(row - logit_first_);
+    if ((rest != nullptr && !rest->give(row - logit_first_, logits_h_, err)) ||
+        !good(cudaMemcpyAsync(logits_h_, logits_ + at * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err) ||
+        (rest != nullptr && !rest->wait(err)))
+        return false;
+    std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
+    return true;
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Stage::shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err) try {
+    out = {};
+    if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
+    const core::OnDevice on(s_.device);
+    if (!head(row, rest, err)) return false;
+    const float* mine = logits_ + static_cast<size_t>(row - logit_first_) * static_cast<size_t>(head_.n_out);
+    if ((rest != nullptr && !rest->list(row - logit_first_, n, temperature, err)) ||
+        !good(list_.queue(mine, head_.n_out, n, temperature, stream_), "the highest logits", err) || !drain(err) || (rest != nullptr && !rest->wait(err)))
+        return false;
+    if (!basalt::oldgpu::add_listed(list_.host, n, 0, out) || (rest != nullptr && !rest->add_listed(n, out))) out = {};
     return true;
 } catch (const std::exception& e) {
     err = e.what();

@@ -13,7 +13,7 @@ using by_column::kLanes;
 
 constexpr int kRows = 256;       ///< of a block, eight to a thread
 constexpr int kAhead = 6;        ///< columns read while the ones before are added
-constexpr int kItems = 32;       ///< a launch takes at most
+constexpr int kItems = kByColumnItems;
 constexpr int kMostBlocks = kMostByColumn / 32;
 
 /// Four E2M1 codes, the low half of each byte, times their scales and x, added to acc. Exact for scales up to 2^125. A
@@ -59,16 +59,7 @@ __global__ void columns_kernel(const Item* __restrict__ items, size_t at, int n_
     out[0] = lo, out[4] = hi;
 }
 
-/// A block an item.
-__global__ void lanes_kernel(const Item* __restrict__ items, const float* __restrict__ sums, int n_out, float* __restrict__ out) {
-    const float4* in = reinterpret_cast<const float4*>(sums + static_cast<size_t>(blockIdx.x) * 32 * n_out);
-    float4* to = reinterpret_cast<float4*>(out + static_cast<size_t>(items[blockIdx.x].dst) * n_out);
-    for (int i = threadIdx.x; i < n_out / 4; i += blockDim.x) to[i] = by_column::add_lanes(in + i, n_out);
-}
-
 }  // namespace
-
-size_t by_column_sums(int n_out) { return static_cast<size_t>(kItems) * 32 * static_cast<size_t>(n_out); }
 
 bool mxfp4_by_column(cudaStream_t s, const Mxfp4Shape& m, const Item* items, int n, size_t at, const float* h, float* sums, float* out,
                      std::string& err) {
@@ -76,7 +67,7 @@ bool mxfp4_by_column(cudaStream_t s, const Mxfp4Shape& m, const Item* items, int
         const unsigned count = static_cast<unsigned>(std::min(kItems, n - i));
         columns_kernel<<<dim3(static_cast<unsigned>((m.n_out + kRows - 1) / kRows), 32 / kLanes, count), kLanes * 32, 0, s>>>(
             items + i, at, m.n_out, m.n_in / 32, h + static_cast<size_t>(i) * static_cast<size_t>(m.n_in), sums);
-        lanes_kernel<<<count, 192, 0, s>>>(items + i, sums, m.n_out, out);
+        by_column_lanes(s, items + i, count, sums, m.n_out, out);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) err = std::string("mxfp4_by_column: ") + cudaGetErrorString(e);

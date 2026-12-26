@@ -70,6 +70,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
         s.last = cut_layers(g, share);
+        // the card without the last layers has nothing to do when the logits are due: it takes the output matrix's last rows
+        s.head_rows = HeadPart::first(g.n_vocab);
+        head_rest_ = std::make_unique<HeadPart>();   // before the stage counts the card's free memory
+        if (!head_rest_->open(Stage::output_matrix(pack_, map_.data(), window_), s.device, err_)) return fail(err_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
@@ -138,7 +142,12 @@ double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_sh
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
-    return stages_.back()->logits(row, out.data(), err_);
+    return stages_.back()->logits(row, head_rest_.get(), out.data(), err_);
+}
+
+bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) {
+    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    return stages_.back()->shortlist(row, head_rest_.get(), n, temperature, out, err_);
 }
 
 void Model::running_state(core::RunningState& s) const {

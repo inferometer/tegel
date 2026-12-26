@@ -87,6 +87,22 @@ leaves no trace: the Mamba layers' state and convolution tails are kept before a
   refused. With experts on the CPU a refused window costs about one more token's time. The most measured was on the RTX 3070 alone: the story
   1.5 % slower and the table 2.0 % slower (60 ms of a three-second reply). `--spec 0` turns the windows off.
 
+## The output head
+
+The card lists a token's highest logits, and the host copies and searches the list in place of the whole vocabulary. With two cards each
+multiplies a part of the output matrix (`src/oldgpu/head_part.*`, shared with NemoChonk). Against the commit before, same tokens, two runs
+each, 2,048 and 8,000 tokens read cold in a context of 8,192:
+
+| Cards | Written | Before | Now |
+|---|---|---|---|
+| RTX 3070 with RTX 2070 SUPER | 600 after 2,048 | 167.1 and 167.5 tok/s | 174.7 and 176.3 |
+| the same | 128 after 8,000 | 98.2 and 97.4 | 100.4 and 100.8 |
+| RTX 3070 alone | 600 after 2,048 | 98.2 and 98.9 | 99.7 and 100.2 |
+| GTX 1080 alone | 600 after 2,048 | 58.2 and 58.2 | 58.4 and 58.3 |
+
+The 600 tokens repeat much of their prompt, so the windows above write them faster than other text. Prompts read the same on all three. With
+two cards the first one holds the matrix a second time and about 30 experts fewer.
+
 ## The CPU's share in long chunks
 
 How many of a long chunk's experts the CPU computes follows from measured times
@@ -102,3 +118,23 @@ of two cards in the same PC (Ryzen 5 3600XT). Prompts read cold, one card alone,
 
 The first column's two rows for the RTX 3070 are from another day's runs. A turn of 300 new tokens takes 0.48 s on the RTX 3070 with either
 of the last two rules, and took 0.89 s before the CPU had a share.
+
+## Experts by columns on cards without tensor cores
+
+The routed experts (Q4_0) and the shared expert (Q8_0) end in a squared ReLU: 88.8 % and 86.1 % of their hidden values are zero when a token
+is written. A run whose cards have no tensor cores stores their second matrix by columns and reads only the columns of the other values
+([TECHNIQUES.md](TECHNIQUES.md#1-skip-the-zeros-after-a-squared-relu)). GTX 1080 8 GB (PCIe x8), Ryzen 5 3600XT, greedy, context 8,192, two
+runs each in the order old, new, new, old, the same tokens in all:
+
+| | 90e0f81ca | 961c559d9 |
+|---|---|---|
+| 2,048 tokens read cold | 2,944 ms | 2,957 ms |
+| 128 tokens written after them | 44.0 tok/s | 52.7 tok/s |
+| 2,048 tokens read after that answer | 2,544 ms | 2,643 ms |
+| 600 tokens written after them | 58.1 tok/s | 70.8 tok/s |
+| 8,000 tokens read cold | 11,671 ms | 11,460 ms |
+| 128 tokens written after them | 37.7 tok/s | 44.8 tok/s |
+
+A prompt right after an answer is read 4 % slower, since the places the answer turned to columns are turned back as the prompt meets them;
+the answer's gain is many times that. RTX cards keep both matrices by rows: their long prompts would pay more for the turns than the zeros
+save.
