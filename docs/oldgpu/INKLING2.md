@@ -37,7 +37,8 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
 - **A second card with layers of its own** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest, each with
   its K/V, its state and its experts. The core's three passes go from card to card through page-locked RAM, and a long prompt is cut in
   halves so that both cards work at once. The logits are those of one card for every cut and chunk. With two cards the mode must be named:
-  without `--gpu-mode` the start is refused, so nothing chooses the helper where it is the slower way.
+  without `--gpu-mode` the start is refused, so nothing chooses the helper where it is the slower way; `--gpu-mode auto` asks the engine
+  to choose (below).
 - **Which of the three,** on an RTX 3070 (PCIe 4.0 x8) with an RTX 2070 SUPER (PCIe 3.0 x8), Ryzen 5 3600XT, prompts read cold,
   `--max-context 16384`, commit 81aa438ce, means of two runs:
 
@@ -52,11 +53,27 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   Both ways of using the second card write about a quarter faster than one card. One card reads short prompts fastest; at 8,191 tokens the
   split with the right cut is 2.5 % ahead of it. Cut at 15 layers it is ahead of the helper in every column. In the default split the second card copied
   17.4 GB of experts over its slower link while the first card waited (one traced read at bafa04ea1).
-- **Where to cut:** the layers divide as the cards' free VRAM does, unless `--gpu-share A,B` says otherwise (`--gpu-share 15,9` gives the first
-  card 15 of the 24 layers). That default is not the fastest cut on unequal links: a card uploads the experts it has no room for with every
-  chunk, three times for a core layer (6 to 17), so the card with the slower link should get fewer layers. To find a pair's cut, read one long
-  prompt with two or three shares and keep the fastest; the log line `card N: L layers, experts: X of Y in VRAM` shows what each share leaves
-  in RAM. A cut chosen from measured speeds is not in yet.
+- **Where to cut:** the start times both cards for a moment, their products for a prompt chunk and their links from RAM, and cuts where the
+  slower of the two is done soonest with a long prompt. For each cut it adds what a card computes and what it uploads: a card's kernels wait
+  for the experts it has no room for, three times for a core layer (6 to 17), and the experts in the places a long chunk borrows are
+  uploaded too. Cuts that leave a card much less of its experts than the most even one are left out. The start prints the rates, the cut and
+  the times it expects (`the cards' products run at ...`). `--gpu-share A,B` sets the cut by hand (`--gpu-share 15,9` gives the first card
+  15 of the 24 layers) and always wins. On the pair above the start chose 15 layers for the RTX 3070 and read 8,191 tokens in 4,066 and
+  4,058 ms; by hand, 14 layers read them in 4,215 ms, 15 in 4,059, 16 in 4,201, 17 in 4,264 and 18 in 4,490 (one run each, same logits,
+  commit c66ca724f; the hand-set runs 1232e095d to c66ca724f, which differ in the choice only). The times it prints are for the choice, not
+  a forecast: they came out 19 to 38 % under the measured reads.
+  An idle card runs slower for its first 0.2 s (its clock rises after that: an RTX 3070 by 10 %, an RTX 2070 SUPER by 19 %), so the cards
+  work for 0.3 s before they are timed, both at once, and a cut whose time is within 2 % of the best one's gives way to the next higher
+  cut, so that the choice stays the same from start to start. The RTX 2070 SUPER's rate still read 8,927 once against 9,712 G weights a
+  second; the cut stayed at 15.
+- **`--gpu-mode auto`** chooses among the three by a plain rule, with no estimate of speed: one card where it holds every expert (a second
+  one then adds only its link); else the split, where a cut leaves both cards room for their layers; else the helper. If the chosen way
+  does not start, it takes the next. The log says which and why (`gpu-mode auto: split: one card lacks room for the experts, and both take
+  layers`). The rule stands on the table above, one pair of cards: the split wrote as fast as the helper and read faster. An estimate of
+  each mode's speed was tried and is not in: against measured times its reading was off by 38 % under to 60 % over and its writing by 0.6
+  to 3.1 times, differently by mode, because a pack's usage profile ranks the experts and does not say how often a token meets one.
+  A second card far slower than the first, or on a far slower link, may make one card the better choice, which the rule does not see:
+  compare `--gpu 0` with `--gpu 0,1 --gpu-mode auto` on a prompt and an answer as long as your own, and name the mode that wins.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
 - A prompt chunk of more than 512 tokens keeps its rows in the places of the least used experts in VRAM, which leave the card for
   that chunk, so more experts fit: 1,140 in place of 956 on a GTX 1080 with `--max-context 4096`. There (PCIe 3.0 x8, 180 W, Ryzen 5 2600)
@@ -91,8 +108,8 @@ The model has run on these cards:
   SUPER's link (PCIe 3.0 x8): 17.4 GB of experts crossed it in the traced read.
 - **Expected, not measured:** more gain with two equally fast cards, with both on PCIe 4.0 or x16 links, and with more VRAM, where fewer
   experts cross the links. Less with one card or link much slower than the other.
-- **To try it:** start with `--gpu-mode split`, then with two or three values of `--gpu-share`, and compare with one card and with
-  `--gpu-mode peer` on a prompt as long as your own.
+- **To try it:** start with `--gpu-mode split` (or `auto`), then compare with one card and with `--gpu-mode peer` on a prompt as long as
+  your own. `--gpu-share` with the layers next to the chosen cut shows whether the start chose well on your pair.
 - Results from other pairs of cards are welcome in the [issues](https://github.com/inferometer/tegel/issues). [`tegel bench`](../community.md)
   takes the same flags and can upload its run.
 

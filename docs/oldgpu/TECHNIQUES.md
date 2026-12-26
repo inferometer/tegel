@@ -29,7 +29,7 @@ The last two are dense: they have no experts.
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
 | [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
-| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | yes | - | - |
 | [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
 | [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
@@ -185,9 +185,19 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk passes it.
 
 ### 11 Cut the layers by measured speed
-- **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`.
+- **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`, with the
+  cards' rates from `src/oldgpu/card_rates.*` (products for a prompt chunk, link from RAM; the experts' tier shares uploads by the same link rate).
+- **Two things a model says about itself:** whether its uploads run beside its kernels (Qwen4: a card's time is the larger of the two) or its
+  kernels wait for them (the shared experts' tier: the times add, `CutCard::ahead = false`), and how many bytes of the experts' places a
+  long chunk borrows (`CutCard::lent`), since those experts are uploaded too. A layer a token passes more than once says so (`CutLayer::passes`).
+- **Rates:** an idle card's clock rises after about 0.2 s of work (RTX 3070 +10 %, RTX 2070 SUPER +19 %), so time after a warm-up
+  (`kClockWait`), and let cuts within 2 % of the best give way to one of them (`kCutNear`), or the cut moves from start to start.
 - **Measured,** two unequal cards: NemoChonk with `--gpu-share 18,10` in place of its own cut, RTX 3070 with RTX 2070 SUPER: 14 % faster at 2,047 tokens, 17 % at 15,999,
-  writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. For Muse under 4 % (calculated).
+  writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. Inkling, same pair, 8,191 tokens: the chosen cut (15) reads in
+  4,066 and 4,058 ms, the best by hand (15) in 4,059, the cut by free VRAM (12) in 4,686 (c66ca724f; the last 81aa438ce).
+- **Gaps:** NemoChonk's helper has no cut, and its split, which it takes at long contexts, cuts by memory: a call with its layers and
+  `ahead = false`, and a test. Nemotron: the same call. The 27B is left: on two 8 GB cards memory leaves one or two cuts to choose from.
+  Muse is left: under 4 % (calculated).
 
 ### 12 Output matrix on both cards
 - **What:** each card multiplies a part of the output matrix. **When:** two cards and a large vocabulary.

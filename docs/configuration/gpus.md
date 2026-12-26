@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `auto` (Mistral 5 Nano on an old-GPU build), `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `auto` (Mistral 5 Nano and Inkling 2 Mini on an old-GPU build), `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -154,6 +154,11 @@ Without `gpu-share` a short test of both cards and their links at the start deci
 least time for a long prompt, as long as neither card then holds much less of its experts than with an even cut. The start prints
 the cut and what it found. The test's times vary a little, so the cut can differ by a layer from one start to the next; the output
 does not (Qwen4-35B-A3B: the same token hashes at cuts 20, 24 and 25). With `gpu-share`, the share is of the layers.
+
+Inkling 2 Mini on an old-GPU build cuts its split the same way, after the cards have worked for 0.3 s, and takes `gpu-mode auto`: one
+card where it holds every expert, else the split where a cut leaves both cards room for their layers, else the helper, with the choice
+and its reason in the log. No speed is estimated for it; a second card far slower than the first may make one card the better choice,
+and [Inkling's page](../oldgpu/INKLING2.md#cards) says how to compare.
 
 An old-GPU build also runs Mistral 5 Nano on one card or two, in either mode. With `gpu-mode peer` the main card runs every layer
 and holds the hottest experts, and the second card holds and computes more of them; `gpu-share` is refused. With `gpu-mode split`
