@@ -20,7 +20,7 @@ The last two are dense: they have no experts.
 | [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | **COULD** (a) | yes | yes | yes | - | - |
 | [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
 | [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
-| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | **COULD** | - | - |
+| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
 | [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | **COULD** | yes | yes |
 | [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
 | [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
@@ -114,6 +114,12 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   `src/models/nemotronh/oldgpu/stage.cpp`.
 - **Measured:** NemoChonk writes 6 to 7 % faster (c9582208d against 62ae3983a). Nemotron on two RTX 3070 4 % faster after 2,048 and 8,000 tokens
   (e65fc3b5d). Same bits.
+  Inkling 2 Mini on a GTX 1080 (PCIe 3.0 x8, 180 W), context 4,096: 1,140 experts in VRAM in place of 956, 600 tokens after a prompt of 1,999
+  written 8.0 % faster, 256 after one of 159 6.8 % faster, and the 1,999 tokens read 1.3 % slower (ba2175732 against 214b5977c). Same bits.
+- **Cost:** a chunk over 512 rows empties the lent places, and their experts come back over the link while it is read. Where the card is
+  the limit of a read this is hidden; Inkling's read above pays 0.1 s for it.
+- **Check the profile first:** without the recorded start profile the same change gave Inkling 1.8 % (the extra places took experts that are
+  rarely used). A program copied out of its tree finds no profile: pass `--expert-profile`.
 - **Gap, Inkling:** its stage never calls `ready()`. About 200 to 270 places more on 8 GB (calculated).
 
 ### 6 Longer chunks where the link is the limit

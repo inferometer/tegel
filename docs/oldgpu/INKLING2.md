@@ -34,6 +34,11 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   (214b5977c, same texts). On an RTX 3070 (PCIe 4.0 x8) 8,192 tokens read as fast as before the limit.
 - **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
+- A prompt chunk of more than 512 tokens keeps its rows in the places of the least used experts in VRAM, which leave the card for
+  that chunk, so more experts fit: 1,140 in place of 956 on a GTX 1080 with `--max-context 4096`. There (PCIe 3.0 x8, 180 W, Ryzen 5 2600)
+  600 tokens after a prompt of 1,999 were written 8.0 % sooner (23,360 to 21,628 ms) and 256 tokens after one of 159 6.8 % sooner
+  (9,466 to 8,860 ms), and that prompt was read 6.9 % sooner; the 1,999 tokens were read 1.3 % later (7,752 to 7,855 ms), since the
+  experts that left come back over the link. Commit ba2175732 against 214b5977c, two runs each, same tokens. Not measured on other cards.
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 

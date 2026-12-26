@@ -106,6 +106,18 @@ private:
     bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err);
     float* fresh();
     void release(const float* p);
+    /// A chunk's rows, for `rows` of them, from `at` on; from null it only counts.
+    struct ChunkRows {
+        float* rows[kRows] = {};
+        float *ffn_in = nullptr, *ffn_out = nullptr, *logit = nullptr, *weights = nullptr, *pairs = nullptr;
+        int n = 0;
+        uint64_t bytes = 0;
+    };
+    ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    void use_rows(const ChunkRows& c);
+    /// Before a forward of `rows` rows, with no work on the stream: a chunk over kPiece rows has its rows in places the
+    /// experts lend, a shorter one in the stage's own.
+    bool ready(int rows, std::string& err);
 
     Setup s_;
     Geometry g_;
@@ -127,7 +139,10 @@ private:
     size_t state_bytes_ = 0;
     uint64_t kv_bytes_ = 0;
 
-    // a chunk's rows
+    // a chunk's rows (use_rows)
+    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
+    bool lends_ = false;
+    int chunk_rows_ = 0;                 ///< rows the buffers in use hold
     float* rows_[kRows] = {};
     bool used_[kRows] = {};
     std::vector<const float*> blocks_, bank_;   ///< the residual streams a visit mixes; the last pass's, its output at the end
