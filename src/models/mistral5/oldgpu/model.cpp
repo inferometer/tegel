@@ -53,6 +53,14 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     return true;
 }
 
+/// The pack's output matrix, for the card that takes its last rows.
+HeadPart::Head output_matrix(const Pack& p, const uint8_t* file) {
+    HeadPart::Head h;
+    h.n_vocab = p.geo.n_vocab, h.n_embd = p.geo.n_embd;
+    if (const TensorRef* t = p.find("output"); t != nullptr) h.type = t->type, h.host = file + t->offset, h.bytes = t->bytes;
+    return h;
+}
+
 std::string gib(uint64_t b) {
     char t[32];
     std::snprintf(t, sizeof t, "%.2f GiB", static_cast<double>(b) / kGiB);
@@ -77,7 +85,7 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     if (need.main + s.keep_free > main)
         why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + " on card " + std::to_string(s.device) +
               " with a context of " + std::to_string(s.context) + " and " + std::to_string(s.chunk) + " rows of a prompt at a time, and " + gib(main) + " are free";
-    else if (s.helper >= 0 && need.helper + HeadPart::bytes(*s.pack) + s.keep_free + experts > helper)
+    else if (s.helper >= 0 && need.helper + HeadPart::bytes(output_matrix(*s.pack, s.file)) + s.keep_free + experts > helper)
         why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
     return true;
 }
@@ -324,7 +332,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     std::vector<int> devices{s.device};
     for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
     s.half_cores = core::devices_tensor_cores(devices);
-    if (two) s.head_rows = HeadPart::first(g);
+    if (two) s.head_rows = HeadPart::first(g.n_vocab);
     bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
     if (helper) {
         if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
@@ -354,7 +362,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     }
     if (two) {   // before the free memory is read
         head_rest_ = std::make_unique<HeadPart>();
-        if (!head_rest_->open(pack_, map_.data(), helper ? s.helper : s.device, err_)) return fail(err_);
+        if (!head_rest_->open(output_matrix(pack_, map_.data()), helper ? s.helper : s.device, err_)) return fail(err_);
     }
     if (split && req.gpus.given.size() != 2) {
         // by what the cards do in a second, where both hold the rows of a chunk that the cut by free memory gives them

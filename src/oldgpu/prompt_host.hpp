@@ -34,11 +34,12 @@ bool product_low_bit(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, i
 bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n,
               float* const* out);
 
-/// product_scaled and products() for an MXFP4 matrix that lies by columns (mxfp4_columns.hpp), [n_out][cols] with n_out a
-/// multiple of 32 and cols of 256: the same bits, and of the matrix only the columns are read whose value of a row is not zero.
+/// product_scaled and products() for an MXFP4 or Q4_0 matrix that lies by columns (mxfp4_columns.hpp, q4_columns.hpp),
+/// [n_out][cols], both multiples of 32: the same bits, and of the matrix only the columns are read whose value of a row is
+/// not zero. False, with nothing written: another type, or for the second no vector code here.
 /// Not an entry of products(): the order of a matrix in memory is not a type, and covers() answers for the type alone.
-void product_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const int8_t* codes, const float* scales, float* out);
-bool products_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+bool product_columns(backend::QuantFormat f, const uint8_t* w, int64_t n_out, int64_t cols, const int8_t* codes, const float* scales, float* out);
+bool products_columns(backend::QuantFormat f, const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 
 /// Whether products() takes matrices of this type on this CPU.
 bool covers(backend::QuantFormat f);

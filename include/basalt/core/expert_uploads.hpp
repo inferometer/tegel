@@ -44,11 +44,9 @@ public:
     int under_way() const { return static_cast<int>(started_.size()); }
     /// Starts a copy into `place` at `dst`, which no device work reads any more. Needs room(). Copies land in the order
     /// they started, so a place taken again before its copy landed ends up with the later expert.  The size's zeros are
-    /// written behind the blob, where a larger expert may have been.  `ram_form`: `blob` lies in the size's form; the place
-    /// gets, and the leaving expert has, what places_in_ram_form() said.
-    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, bool ram_form = false, const LeavingExpert& leaving = {});
-    /// From the next start() on.
-    void places_in_ram_form(bool yes) { places_ram_form_ = yes; }
+    /// written behind the blob, where a larger expert may have been.  The place gets the blob as it lies;
+    /// `leaving_ram_form`: the leaving expert lies in its size's form.
+    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving = {}, bool leaving_ram_form = false);
     /// Whether `place` holds what was last started into it.
     bool holds(int32_t place) const { return waiting_.empty() || waiting_[static_cast<size_t>(place)] == 0; }
     /// Takes note of the copies that have landed; `wait`: of all of them. False with `err` when a copy failed.
@@ -61,13 +59,12 @@ private:
         uint8_t* dst = nullptr;
         const uint8_t* blob = nullptr;
         ExpertSize size;
-        bool ram_form = false, place_ram_form = false;
+        bool leaving_ram_form = false;
         LeavingExpert leaving;
     };
     void run();
 
     int device_ = 0;
-    bool places_ram_form_ = false;
     size_t blob_ = 0;
     uint8_t* staging_ = nullptr;          // null: the blobs are page-locked themselves
     uint8_t* scratch_ = nullptr;

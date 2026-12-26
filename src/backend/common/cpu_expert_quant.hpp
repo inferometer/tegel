@@ -444,11 +444,15 @@ inline float dot_row(QuantFormat fmt, const uint8_t* row, int64_t cols, const fl
                        cols, x);
 }
 
-/// Row r of an MXFP4 matrix stored by column.
-inline float dot_by_column(const uint8_t* m, const expert_math::ByColumn& at, int r, const float* x) {
+/// Bytes of a scale in a matrix of this type stored by column (expert_math::ByColumn); 0: the type has no such order.
+inline int by_column_scale_bytes(QuantFormat fmt) { return fmt == QuantFormat::MXFP4 ? 1 : fmt == QuantFormat::Q4_0 ? 2 : 0; }
+
+/// Row r of an MXFP4 or Q4_0 matrix stored by column; at.scale_bytes is by_column_scale_bytes(fmt).
+inline float dot_by_column(QuantFormat fmt, const uint8_t* m, const expert_math::ByColumn& at, int r, const float* x) {
     return dot_weights([&](int64_t j) {
         const int c = static_cast<int>(j);
         const uint8_t code = static_cast<uint8_t>((m[at.code(r, c)] >> at.shift(r)) & 0x0F);
+        if (fmt == QuantFormat::Q4_0) return static_cast<float>(code - 8) * fp16_to_f32(rd16(m + at.scale(r, c)));
         return e2m1_doubled(code) * e8m0_half(m[at.scale(r, c)]);
     }, at.cols, x);
 }
