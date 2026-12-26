@@ -186,7 +186,7 @@ void by_columns(const Set& set, QuantFormat f, int n_out, int cols, int n, int z
     }
     failures += differ != 0;
     compared += static_cast<size_t>(n) * static_cast<size_t>(n_out) * (vectors ? 2 : 1);
-    if (differ != 0) std::printf("  FAIL %s %s by columns %d x %d, %d rows, %d of 16 zero: %zu differ\n", set.name, name_of(f), n_out, cols, n, zeros, differ);
+    if (differ != 0) std::printf("  FAIL %s %s by columns %d x %d, %d rows, %d of 16 zero: %zu differ\n", set.name, type_name(f), n_out, cols, n, zeros, differ);
 }
 
 }  // namespace
