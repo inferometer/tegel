@@ -80,6 +80,8 @@ public:
     int runs() const { return static_cast<int>(runs_.size()); }
     /// The most streams a stage hands the other when layer `cut` begins the second one.
     static int most_across(const Geometry& g, int cut);
+    /// The bytes of the buffers a chunk of `rows` rows has: what a long chunk borrows from the experts' places.
+    static uint64_t chunk_bytes(const Geometry& g, int rows);
     /// The other stage's streams for the next forward lie in `across`.
     bool take_rows(const float* across, int rows, std::string& err);
     /// The rows at positions pos0 .. through run `how.run`, moving its state past them.
@@ -158,6 +160,7 @@ private:
         uint64_t bytes = 0;
     };
     ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    static ChunkRows rows_at(const Geometry& g, uint8_t* at, int rows);
     void use_rows(const ChunkRows& c);
     /// Before a feed of `rows` rows, with no work on the stream: one over kPiece rows has its rows in places the experts lend,
     /// a shorter one in the stage's own.

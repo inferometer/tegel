@@ -230,16 +230,18 @@ bool Stage::buffers(std::string& err) {
            take_host(off_h_, R * k, err);
 }
 
-Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
-    const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
+Stage::ChunkRows Stage::rows_at(const Geometry& g, uint8_t* at, int rows) {
+    const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g.n_embd), k = static_cast<size_t>(g.n_used);
     ChunkRows c;
     c.n = rows;
     basalt::oldgpu::ChunkBuffers part(at);
     for (float*& r : c.rows) part(r, R * E);
-    part(c.ffn_in, R * E), part(c.ffn_out, R * E), part(c.logit, R * static_cast<size_t>(g_.n_expert)), part(c.weights, R * k), part(c.pairs, R * k * E);
+    part(c.ffn_in, R * E), part(c.ffn_out, R * E), part(c.logit, R * static_cast<size_t>(g.n_expert)), part(c.weights, R * k), part(c.pairs, R * k * E);
     c.bytes = part.bytes();
     return c;
 }
+Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const { return rows_at(g_, at, rows); }
+uint64_t Stage::chunk_bytes(const Geometry& g, int rows) { return rows_at(g, nullptr, rows).bytes; }
 
 void Stage::use_rows(const ChunkRows& c) {
     std::copy(std::begin(c.rows), std::end(c.rows), std::begin(rows_));
