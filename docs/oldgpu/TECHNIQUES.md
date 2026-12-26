@@ -25,7 +25,7 @@ The last two are dense: they have no experts.
 | [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
 | [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
 | [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
-| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | tried (b) |
+| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes (b) |
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
 | [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | **COULD** | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
@@ -49,7 +49,7 @@ The last two are dense: they have no experts.
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
 
 - (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
-- (b) Off since 1f94cf8b6: timing each of up to 16 window lengths cost more than it won. A rule without trials is open.
+- (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
 - (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
 - (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
 - (e) A greedy token is found on the card already. A sampled one copies every logit.
@@ -130,8 +130,18 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 ### 8 Divide a hosted MLP between CPU and link
 - **What:** a dense model that does not fit keeps MLPs in RAM. The CPU computes a part of the rows, the card the rest.
 - **When:** CPU and link are of similar speed for that number of rows. `HostMlps` measures it.
+- **How it decides:** a single row by a trial of the three ways (CPU, link, both). A window by `MlpPace` (`src/oldgpu/mlp_pace.hpp`), without
+  trials: with c the CPU's time for an MLP at that many rows and l the link's, both together need max(c l / (c + l), c / 3), since the walk is
+  serial and the link has two places ahead of it. Both work when that is under 0.97 l, else the link alone. c is timed whenever the CPU computes
+  an MLP; a row count not timed yet takes a line through the timed ones.
 - **Measured** (`src/oldgpu/host_mlp.*`): Muse, plain: GTX 1080 (PCIe x8) 2.80 to 3.60 tok/s, RTX 3070 alone 4.87 to 5.85. 27B on an RTX 3070 with drafts 4.26 to 7.40
   (fc8622e5b against 4fa51568e). Same bits.
+- **Measured, windows without trials** (dbd615ce0 against 214b5977c, 128 tokens, two runs each, same text): Muse with drafts after 1,999 tokens, RTX 3070 alone
+  7.01 to 7.98 tok/s, GTX 1080 (PCIe x8, 180 W) 4.24 to 4.73. 27B with drafts after 640 tokens, RTX 3070 alone, 6.78 to 7.90: it shared its windows before,
+  by trials. Plain writing is equal for both. An MLP of 171 MB in IQ3_S, CPU and link together against the link alone: 0.48 of its time at 2 rows and
+  0.64 at 4 on the RTX 3070 (PCIe 4.0 x8, Ryzen 5 3600XT), 0.44 and 0.53 on the GTX 1080 (Ryzen 5 2600), no gain from 8 or 9 rows.
+- **Limit:** more places ahead of the walk would let the link bring more while the CPU computes a long window's MLP. The same VRAM holds an MLP for
+  good instead, which saves its whole crossing in every window and token (calculated, not tried).
 
 ## Two cards
 
@@ -282,7 +292,8 @@ measured it.
 | Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
 | A long prompt leaves the expert tier alone | first 25 tokens 3 to 22 % slower | likely: the answer needs the prompt's experts |
 | First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
-| Muse's draft windows divided between CPU and link | 128 tokens took 26 to 29 % longer, RTX 3070 | too many window lengths to time each (1f94cf8b6) |
+| A trial of three ways for each length of Muse's draft windows | 128 tokens took 26 to 29 % longer, RTX 3070 | 16 lengths, each timed by trial walks (1f94cf8b6); the rule in 8 needs none |
+| Muse's FP32 attention asks for four cache cells at a time (27) | GTX 1080: 7,999 tokens read 2.9 % faster, 1,999 tokens 2.0 %, writing equal; two runs each, which differ by up to 3.4 % | its attention is a small part of a prompt there; the drafter's layers were slower with it (5b691cdbf, not merged) |
 | 16 rows in one pass of a window kernel | slower on RTX 20 and RTX 30 | not traced |
 | One launch for the three steps of a shared expert | 13.3 to 20.8 us, RTX 3070 | not traced |
 | Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |
