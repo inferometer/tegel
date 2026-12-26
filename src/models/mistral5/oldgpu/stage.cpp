@@ -617,6 +617,16 @@ bool Stage::copy_state(bool back, std::string& err) {
     return good(basalt::oldgpu::copy_state(now, before_, back, stream_), "a window's state", err);
 }
 
+bool Stage::set_aside(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return copy_state(false, err);
+}
+
+void Stage::aside_state(std::vector<core::DeviceRegion>& r) const {
+    if (n_gdp_ == 0) return;
+    r.push_back({before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float)});
+}
+
 bool Stage::keep(int kept, std::string& err) try {
     if (kept < 1 || kept > decoded_) return err = "rows to keep that the last forward did not decode", false;
     if (kept == decoded_) return true;

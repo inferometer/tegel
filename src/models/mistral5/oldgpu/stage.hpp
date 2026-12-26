@@ -83,6 +83,12 @@ public:
     bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    /// A copy of the recurrent state as the work queued so far leaves it, in the room a decoded window's has (a window of
+    /// more than one row): a checkpoint inside a prompt is taken from it while the next chunk runs. The next decoded window
+    /// or set_aside() writes over it.
+    bool sets_aside() const { return before_ != nullptr; }
+    bool set_aside(std::string& err);
+    void aside_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
