@@ -212,7 +212,7 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)
         except SystemExit:                          # argparse has printed what is wrong with the arguments
-            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
+            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/tegel serve --help` lists them")
         folders = [Path(models_dir)] if models_dir else model_dirs(argv)
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])

@@ -228,7 +228,7 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
     if pool and a.mock_engine:
         fail("gpu-mode pool needs the engine, not --mock-engine")
     if not a.mock_engine and not (a.model and a.engine_bin):
-        fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+        fail("the server needs --model and the engine binary: run it as tegel serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         fail("engine flags need --model")
     if "--gpu-plan" in file_engine:

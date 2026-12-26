@@ -1,6 +1,7 @@
 // src/program/cli/doctor_run.cpp - `basalt doctor` and the checks `basalt serve` runs first: what the machine is asked
 // (the driver, the GPUs, cuBLAS) and the Python half, serve/doctor.py. The judgements are in doctor.cpp.
 #include "doctor.hpp"
+#include "help.hpp"
 #include "serve.hpp"
 
 #include "basalt/log.hpp"
@@ -196,7 +197,7 @@ int doctor_subcommand(int argc, char** argv) {
     if (says(sa.args, "--json")) return doctor_json(exe, root, sa);
     const bool ok = run_checks("basalt doctor", exe, root, sa, /*quiet=*/false);
     if (ok) basalt::log::info("basalt doctor", "no problems found");
-    else basalt::log::error("basalt doctor", "a problem above stops `basalt serve`");
+    else basalt::log::error("basalt doctor", "a problem above stops `" BASALT_PROGRAM " serve`");
     return ok ? 0 : 1;
 }
 

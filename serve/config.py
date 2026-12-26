@@ -299,7 +299,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         try:
             name = config_name(key)
             if name == "engine-bin":
-                raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
+                raise ValueError("server.engine-bin: engine-bin is set by tegel serve")
             if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                 raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
             if name not in known:

@@ -1,5 +1,6 @@
 #include "serve.hpp"
 #include "doctor.hpp"
+#include "help.hpp"
 
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -57,7 +58,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
 /// stops it with their lines. Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     if (argc <= 2) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: " BASALT_PROGRAM " serve --config FILE | MODEL.basalt [--python PY] [server args...]");
         return 2;
     }
     ServerArgs sa;
