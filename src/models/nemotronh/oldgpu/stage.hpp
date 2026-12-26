@@ -34,7 +34,9 @@ public:
         int first = 0, last = 0;           ///< layers [first, last)
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
+        int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         uint64_t keep_free = 0;
+        double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
@@ -55,7 +57,10 @@ public:
     bool forward(int rows, int64_t pos0, Rows how, std::string& err);
     /// Between requests: the experts lie again as a prompt reads them.
     bool rest(std::string& err);
-    /// The logits of row `row` of the last forward (the last stage).
+    /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
+    /// again by the rows that come.
+    bool keep(int kept, std::string& err);
+    /// The logits of row `row` of the last forward (the last stage); a decoded window's rows share one read of the matrix.
     bool logits(int row, float* host, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
@@ -111,6 +116,8 @@ private:
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     /// The shared experts' second matrices by columns, or by rows for a long prompt's int8 products.
     bool lay_downs(bool cores, std::string& err);
+    /// Copies the recurrent state to `before_`, or back.
+    bool copy_state(bool back, std::string& err);
     /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
     bool moe(const Layer& l, int rows, Rows how, std::string& err);
 
@@ -133,6 +140,11 @@ private:
     float *scan_ = nullptr, *history_ = nullptr;
     uint16_t* kv_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    // a decoded window: the state before it and, by mixer, the window's rows of the projection its recurrence read (keep)
+    uint8_t* before_ = nullptr;
+    float* window_proj_ = nullptr;
+    int decoded_ = 0;                              ///< rows of the last forward, if it decoded them
+    int logit_rows_ = 0;                           ///< rows of the last forward whose logits logits_ holds
 
     uint8_t* spare_ = nullptr;                     ///< room for a shared expert's second matrix in its other form (lay_downs)
 

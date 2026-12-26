@@ -735,6 +735,8 @@ int cpu_pool_threads(int cores, double quota) {
     return kernels::cpu::auto_pool_workers(cores, 0, 0, false, quota, kernels::cpu::PoolAffinity::All);
 }
 
+int cpu_task_threads(int n_threads) { return threads_for(n_threads); }
+
 void run_cpu_tasks(int n_threads, int n, const std::function<void(int)>& task) {
     parallel_for(threads_for(n_threads), n, 1, [&task](int64_t b, int64_t e) {
         for (int64_t i = b; i < e; ++i) task(static_cast<int>(i));

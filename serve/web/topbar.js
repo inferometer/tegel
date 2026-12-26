@@ -241,10 +241,11 @@ const BTBar = (function () {
   function sharePop(v) {
     const can = !v.off && !v.none && !!shareData();
     return pp(" r sm", `<button type="button" class="mi" data-k="s:best" data-act="best"${can ? "" : ` disabled title="${esc(t("topbar.shareNeeds"))}"`}><span class="tx">${esc(t("topbar.bestSession"))}</span></button>`
-      + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
+      + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`
+      + `<div class="mi nt"><span class="tx">${esc(t("topbar.benchPublish"))}<code>bin/tegel bench</code></span></div>`, t("topbar.share"));
   }
   function markup() {
-    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
+    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Tegel</span></a>${verTag()}<span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
@@ -256,7 +257,7 @@ const BTBar = (function () {
     const modelBtn = `<button type="button" class="t btn q mdl" data-s="${v.icon || ""}" data-k="model" data-dd="model" aria-haspopup="dialog" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
-    return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="sep"></span>`
+    return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Tegel</span></a>${verTag()}<span class="sep"></span>`
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
       + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
       + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`

@@ -36,6 +36,7 @@
 #include "models/qwen4exp/oldgpu_host_experts.hpp"
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
+#include "oldgpu/card_clock.hpp"
 #include "oldgpu/host_share.hpp"
 #include "oldgpu/miss_share.hpp"
 #include "oldgpu/pack_form.hpp"
@@ -228,7 +229,7 @@ public:
     int feed_rows() const override { return static_cast<int>(long_feed() ? long_rows_ : usual_rows_); }
     int next_rows(int64_t left) const override;
     void reading(int64_t tokens) override { reading_ = tokens, read_from_ = -1; }
-    void coming(std::span<const int32_t> tokens) override { prompt_rows_.coming(tokens); }
+    void coming(std::span<const int32_t> tokens) override;
     bool hold(int64_t positions) override;
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
@@ -508,10 +509,13 @@ private:
     bool launch_help(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int rows, int top_k, CardItems& c);
     // Of a long chunk's experts that are off the card the CPU computes those with the fewest rows, the link brings the others.
     HostExperts host_;
-    basalt::oldgpu::HostShare host_share_;
+    basalt::oldgpu::HostShares host_share_;
+    basalt::oldgpu::CardClock card_clock_;          // the card's products of a layer whose experts the CPU may share
+    int timed_rows_ = 0;                            // that layer's chunk; 0: none
+    unsigned clocked_ = 0;                          // layers that could have been timed
     int64_t host_experts_ = 0, host_off_ = 0, host_tier_ = 0, host_layers_ = 0;   // since the last report: its experts, of those off the card, and those the link brings for the tier
     HostExperts::Took host_took_;
-    void choose_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, const std::vector<int32_t>& order, const std::vector<int32_t>& sent, CardItems& c);
+    void choose_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, const std::vector<int32_t>& order, const std::vector<int32_t>& sent, int rows, CardItems& c);
     void add_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, int top_k, CardItems& c);
 
     // A long chunk's experts as prompt products: each item's row, and for every call its experts' matrices and bounds.
@@ -936,7 +940,8 @@ private:
     bool find_top(int rows, int n, float temperature);
     PromptRows prompt_rows_;
     void ask_ple_rows(const uint32_t* ids, size_t n) const;
-    bool decode_ple_rows(const uint32_t* ids, int rows, std::string& err) const;
+    bool take_ple_rows(const uint32_t* ids, size_t n, uint8_t* to, std::string& err) const;
+    bool decode_ple_rows(const uint8_t* rows, int from, int to, std::string& err) const;
     bool fill_chunk_meta(int rows, int64_t pos0);
     bool upload_chunk_meta(int rows);
     bool read_inputs(int rows);
@@ -955,6 +960,7 @@ void OldGpuQwen4Runtime::cleanup() {
     uploads_.close();
     flights_.close();
     host_.close();
+    card_clock_.close();
     if (stream_ != nullptr) (void) cudaStreamSynchronize(stream_);
     file_.close();
     if (file_fd_ >= 0) platform::close_fd(file_fd_);
@@ -1466,6 +1472,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_base_ = mt.data;
         has_ple_ = true;
         if (!readable("PLE table", mt)) return false;
+        platform::advise_random(ple_table_base_, static_cast<uint64_t>(ple_table_rows_ * ple_table_row_bytes_));   // a row not asked for in time costs its own page
     } else if (has_ple_weights) {
         err_ = "pack has blk.1.ple_key.weight but no per_layer_token_embd.weight PLE table";
         return false;
@@ -1492,8 +1499,9 @@ bool OldGpuQwen4Runtime::parse_pack() {
             err_ = "PLE metadata: " + e;
             return false;
         }
-        prompt_rows_.open(consts, [this](const uint32_t* ids, size_t n) { ask_ple_rows(ids, n); },
-                          [this](const uint32_t* ids, int rows, std::string& err) { return decode_ple_rows(ids, rows, err); });
+        prompt_rows_.open(consts, static_cast<size_t>(ple_table_row_bytes_), [this](const uint32_t* ids, size_t n) { ask_ple_rows(ids, n); },
+                          [this](const uint32_t* ids, size_t n, uint8_t* to, std::string& err) { return take_ple_rows(ids, n, to, err); },
+                          [this](const uint8_t* rows, int from, int to, std::string& err) { return decode_ple_rows(rows, from, to, err); }, platform::thread_drive_bytes);
         const auto meta_int = [&](const char* key, int64_t def) -> int64_t {
             const basalt::MetaValue* v = gguf_->get(key);
             return v != nullptr && v->is_num() ? static_cast<int64_t>(v->num()) : def;
@@ -2427,6 +2435,7 @@ bool OldGpuQwen4Runtime::allocate_host_tables() {
         err_ = std::string("experts on the CPU: ") + cuda_text(e);
         return false;
     }
+    host_share_.open(backend::common::cpu_task_threads(o_.pool_workers), o_.prefill_cpu_share_given ? o_.prefill_cpu_share : -1.0);
     if (has_ple_) {
         h_ple_emb_ = alloc_host<float>(R * N, "pinned PLE emb");
         if (!h_ple_emb_) return false;
@@ -2672,33 +2681,41 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     return true;
 }
 
+void OldGpuQwen4Runtime::coming(std::span<const int32_t> tokens) {
+    const PromptRows::Tally t = prompt_rows_.tally();
+    const uint64_t page = platform::system_page_size();
+    if (const uint64_t bytes = t.asked + t.missed; bytes > 0)
+        basalt::log::info("basalt generate", "n-gram rows of the prompt: %.1f MB read from the drive, %.2f of a %d-byte page for each of %llu rows; %.1f MB of it not until they were needed",
+                          static_cast<double>(bytes) / 1e6, static_cast<double>(bytes) / static_cast<double>(std::max<uint64_t>(t.rows, 1) * page),
+                          static_cast<int>(page), static_cast<unsigned long long>(t.rows), static_cast<double>(t.missed) / 1e6);
+    prompt_rows_.coming(tokens);
+}
+
 void OldGpuQwen4Runtime::ask_ple_rows(const uint32_t* ids, size_t n) const {
     ngram::prefetch_mapped_rows(ple_table_base_, static_cast<uint64_t>(ple_table_rows_), static_cast<uint32_t>(ple_table_row_bytes_), ids, n);
 }
 
-bool OldGpuQwen4Runtime::decode_ple_rows(const uint32_t* ids, int rows, std::string& err) const {
-    const int64_t N = gm_.n_embd;
-    const int64_t pdim = ple_table_cols_;
-    const int n_heads = basalt::kernels::PLE_N_HEADS;
-    return in_parts(rows, err, [&](int from, int to, std::string& e) {
-        std::string derr;
-        for (int i = from; i < to; ++i) {
-            float* dst = h_ple_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
-            for (int h = 0; h < n_heads; ++h) {
-                const uint32_t rid = ids[static_cast<size_t>(i * n_heads + h)];
-                if (static_cast<int64_t>(rid) >= ple_table_rows_) {
-                    e = "PLE n-gram row id " + std::to_string(rid) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
-                    return false;
-                }
-                const uint8_t* rp = ple_table_base_ + static_cast<uint64_t>(rid) * static_cast<uint64_t>(ple_table_row_bytes_);
-                if (!dequantize_row_host(ple_table_fmt_, rp, pdim, ple_table_row_bytes_, dst + static_cast<size_t>(h) * static_cast<size_t>(pdim), derr)) {
-                    e = "PLE table row decode: " + derr;
-                    return false;
-                }
-            }
+bool OldGpuQwen4Runtime::take_ple_rows(const uint32_t* ids, size_t n, uint8_t* to, std::string& err) const {
+    const size_t bytes = static_cast<size_t>(ple_table_row_bytes_);
+    for (size_t i = 0; i < n; ++i) {
+        if (static_cast<int64_t>(ids[i]) >= ple_table_rows_) {
+            err = "PLE n-gram row id " + std::to_string(ids[i]) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
+            return false;
         }
-        return true;
-    });
+        std::memcpy(to + i * bytes, ple_table_base_ + static_cast<uint64_t>(ids[i]) * bytes, bytes);
+    }
+    return true;
+}
+
+bool OldGpuQwen4Runtime::decode_ple_rows(const uint8_t* rows, int from, int to, std::string& err) const {
+    const int64_t pdim = ple_table_cols_;   // a token's rows lie side by side in its n_embd values
+    std::string derr;
+    for (int64_t r = int64_t{from} * basalt::kernels::PLE_N_HEADS; r < int64_t{to} * basalt::kernels::PLE_N_HEADS; ++r)
+        if (!dequantize_row_host(ple_table_fmt_, rows + r * ple_table_row_bytes_, pdim, ple_table_row_bytes_, h_ple_emb_ + r * pdim, derr)) {
+            err = "PLE table row decode: " + derr;
+            return false;
+        }
+    return true;
 }
 
 bool OldGpuQwen4Runtime::fill_chunk_meta(int rows, int64_t pos0) {
@@ -4135,11 +4152,13 @@ bool OldGpuQwen4Runtime::launch_help(int64_t li, const std::vector<std::vector<i
 /// the card's integers, while the link brings the others.  One that enters the tier behind its upload goes by the link: a
 /// copy of the tier takes the uploads in their order, and without the experts it refuses the others go as they would.
 void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<int32_t>>& by_expert, const std::vector<int32_t>& order, const std::vector<int32_t>& sent,
-                                     CardItems& c) {
+                                     int rows, CardItems& c) {
     namespace host = basalt::oldgpu::prompt_host;
     const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
     if (!long_ || !prompt_covers(li) || host_.items() == 0 || !share_.link() || !host::covers(ex.gu_fmt) || !host::covers(ex.down_fmt)) return;
-    const bool measured = o_.diag_host_experts < 0.0;
+    const bool measured = host_share_.measured();
+    if (timed_rows_ > 0) (void) card_clock_.read([&](int64_t experts, int64_t items, double us) { host_share_.of(timed_rows_).card_took(experts, items, us); });
+    timed_rows_ = measured && clocked_++ % basalt::oldgpu::CardClock::kEvery == 0 ? rows : 0;
     int before = 0;   // experts the link has first
     for (size_t p = 0; p + 1 < c.first_upload; ++p) before += cudaEventQuery(up_done_[p]) == cudaSuccess ? 0 : kStreamBlobs;
     std::optional<core::ExpertHeat> tier;
@@ -4159,13 +4178,16 @@ void OldGpuQwen4Runtime::choose_host(int64_t li, const std::vector<std::vector<i
     for (const int32_t e : c.host) counts.push_back(n_rows(e));
     const int n = static_cast<int>(c.host.size());
     const double link_us = share_.link_us()[static_cast<size_t>(li)];
-    int to_link = measured ? host_share_.to_link(counts.data(), n, ex.blob_bytes, link_us, before * link_us, host_.items())
-                           : n - static_cast<int>(std::lround(o_.diag_host_experts * n));
+    basalt::oldgpu::HostShare& share = host_share_.of(rows);
+    // a share the user set may take several rounds of the CPU's buffers
+    const basalt::oldgpu::HostShare::Layer l{ex.blob_bytes, link_us, before * link_us, std::ssize(order), int64_t{rows} * gm_.n_expert_used,
+                                             measured ? host_.items() : std::numeric_limits<int64_t>::max()};
+    int to_link = share.to_link(counts.data(), n, l);
+    if (to_link == n && share.due(counts.data(), n, l)) to_link -= share.again(counts.data(), n, l);
     while (to_link < n && counts[static_cast<size_t>(to_link)] > host_.items()) ++to_link;
     host_off_ += n;
     host_experts_ += n - to_link;
     ++host_layers_;
-    if (to_link == n) host_share_.idle();
     c.host.erase(c.host.begin(), c.host.begin() + to_link);
     for (const int32_t e : c.host) c.host_items += n_rows(e);
 }
@@ -4209,7 +4231,7 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
             return ahead && sent[static_cast<size_t>(e)] >= 0 ? sent[static_cast<size_t>(e)] : std::numeric_limits<int32_t>::max();
         };
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return turn(a) < turn(b); });
-        if (stream_misses && c.help.empty()) choose_host(li, by_expert, order, sent, c);
+        if (stream_misses && c.help.empty()) choose_host(li, by_expert, order, sent, rows, c);
     }
     std::vector<uint8_t> on_host(c.host.empty() ? 0 : by_expert.size(), 0);
     for (const int32_t e : c.host) on_host[static_cast<size_t>(e)] = 1;
@@ -4383,6 +4405,8 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     size_t sum = 0;
+    const bool timed = timed_rows_ > 0 && c.prompt && c.help.empty();
+    int64_t timed_items = 0, timed_experts = 0;
     // the uploads and the card's launches are under way when a sum is added up: the CPU's experts beside them
     const auto host_joins = [&] {
         HostExperts::Took took;
@@ -4390,7 +4414,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
                                     o_.pool_workers, took),
                           "experts on the CPU"))
             return false;
-        host_share_.took(static_cast<int>(c.host.size()), c.host_items, blob_bytes, took.cpu_us, took.card_us);
+        host_share_.of(rows).took(static_cast<int>(c.host.size()), c.host_items, c.host_experts.front().count, blob_bytes, took.cpu_us, took.card_us);
         host_took_.cpu_us += took.cpu_us;
         host_took_.card_us += took.card_us;
         return queued(cudaStreamWaitEvent(stream_, host_.done(), 0), "experts on the CPU");
@@ -4420,6 +4444,8 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
             if (call.batch >= c.first_upload && !upload_part(li, t.experts, part)) return false;
             if (!queued(cudaStreamWaitEvent(stream_, up_done_[part], 0), "expert upload wait")) return false;
         }
+        if (timed && !card_clock_.open() && !queued(card_clock_.begin(stream_), "the experts' time")) return false;
+        timed_items += call.count, timed_experts += call.n_spans;
         float* const out = d_card_slots_ + static_cast<int64_t>(call.from - (add ? c.sums[sum].from : 0)) * gm_.n_embd;
         if (c.prompt) {
             backend_ext::PromptExpertsArgs pa;
@@ -4444,7 +4470,11 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
                                              d_mixed_, reinterpret_cast<float*>(d_scratch_), out, err_))
                 return false;
         }
-        if (add && ci == c.sums[sum].last_call && !add_up()) return false;
+        const bool summed = add && ci == c.sums[sum].last_call;
+        if (timed && (summed || ci + 1 == c.calls.size() || c.calls[ci + 1].batch != call.batch) &&
+            !queued(card_clock_.end(stream_, std::exchange(timed_experts, 0), std::exchange(timed_items, 0)), "the experts' time"))
+            return false;
+        if (summed && !add_up()) return false;
         if (call.batch == 0 || (ci + 1 < c.calls.size() && c.calls[ci + 1].batch == call.batch)) continue;
         // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {

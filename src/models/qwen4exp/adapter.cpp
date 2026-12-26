@@ -65,6 +65,7 @@ public:
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
     // tensor: two cards, each with half of every layer (experts split along their ff rows)
+    bool shares_prompt_experts() const override { return true; }
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
     bool before_sm80() const override { return true; }
 

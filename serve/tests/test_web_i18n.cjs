@@ -238,7 +238,7 @@ for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/<(script|style|head)[\s\S]*?<\/\1>/g, "");
   for (const m of src.matchAll(/<(\w+)([^>]*)>([^<]*[A-Za-z][^<]*)</g)) {
     const text = m[3].trim();
-    if (!text || m[2].includes("data-i18n=") || /^(Basalt|j|k|c|[1-4])$/.test(text) || ["option", "b", "em"].includes(m[1])) continue;
+    if (!text || m[2].includes("data-i18n=") || /^(Tegel|j|k|c|[1-4])$/.test(text) || ["option", "b", "em"].includes(m[1])) continue;
     assert.fail(`${f}: static text without data-i18n: <${m[1]}> ${text}`);
   }
 }

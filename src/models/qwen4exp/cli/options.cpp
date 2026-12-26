@@ -102,14 +102,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         basalt::log::error("basalt generate", "invalid sampling or resource parameter");
         return 2;
     }
-    if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0)) {
-        basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
-        return 2;
-    }
-    if (!(o.diag_host_experts <= 1.0)) {
-        basalt::log::error("basalt generate", "--diag-host-experts must be a number from 0 to 1");
-        return 2;
-    }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
         basalt::log::error("basalt generate", "--peer-exclusive needs a second GPU (--gpu 0,1 --gpu-mode peer), --resident-experts and --serve");
         return 2;

@@ -8,6 +8,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "models/nemotronh/meta.hpp"
 #include "oldgpu/expert_ranking.hpp"
+#include "oldgpu/window.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -34,7 +35,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "nemotronh: one slot only on this card"};
     if (req.vision) return fail("--vision: a text model");
-    if (req.draft) return fail("the pack has no drafter");
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     if (const std::string why = Stage::refusal(g); !why.empty()) return {model::Status::NotImplemented, "nemotronh: " + why};
@@ -57,6 +57,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = g.n_layers;
     s.context = context_;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    s.window = window_ = std::clamp(req.spec, 1, kWindow);
+    s.cpu_share = req.prefill_cpu_share;
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err_)) return fail(err_);
@@ -97,6 +99,7 @@ bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
     pos_ = 0;
+    decoded_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
@@ -104,6 +107,7 @@ bool Model::reset() {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
     const Stage::Rows how = prompt ? how_ : Stage::Rows::decoded;
     if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, how, err_)) return false;
     if (second_) {
@@ -114,6 +118,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     }
     pos_ += n;
     last_rows_ = n;
+    decoded_ = prompt ? 0 : n;
     return true;
 }
 
@@ -122,6 +127,19 @@ void Model::rest() {
     if (!settle()) return;
     for (Stage* s : stages_) (void) s->rest(dropped);
 }
+
+bool Model::keep(int64_t position) {
+    if (position == pos_) return true;
+    const int kept = basalt::oldgpu::kept_rows(pos_, decoded_, position);
+    if (kept < 1) return err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(pos_), false;
+    for (Stage* s : stages_)
+        if (!s->keep(kept, err_)) return false;
+    pos_ = position;
+    last_rows_ = decoded_ = kept;
+    return true;
+}
+
+double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_share(stages_); }
 
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;

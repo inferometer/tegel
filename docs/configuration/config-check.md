@@ -5,7 +5,7 @@ refuse, without starting the server, loading a model or touching a GPU. It uses 
 what it accepts is what the server accepts.
 
 ```sh
-bin/basalt config check basalt_config.json [--json] [--python PY]
+bin/tegel config check basalt_config.json [--json] [--python PY]
 ```
 
 The exit code is 0 when the file is fine, 1 when it has errors and 2 when it could not be checked (no Python, no such command line).

@@ -20,16 +20,16 @@ The last two are dense: they have no experts.
 | [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | **COULD** (a) | yes | yes | yes | - | - |
 | [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
 | [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
-| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | **COULD** | - | - |
+| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
 | [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | **COULD** | yes | yes |
 | [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
 | [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
 | [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
-| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | tried (b) |
+| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes (b) |
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
-| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | **COULD** | yes | yes |
+| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
-| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | - | **COULD** | **COULD** |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
 | [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
 | [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
@@ -41,21 +41,25 @@ The last two are dense: they have no experts.
 | [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
 | [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
 | [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** |
-| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | **COULD** | **COULD** | yes (h) | yes (h) |
-| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | **COULD** | **COULD** | yes | - |
+| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) |
+| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - |
 | [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes |
 | [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
 | [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
+| [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | tried (i) |
+| [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
 
 - (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
-- (b) Off since 1f94cf8b6: timing each of up to 16 window lengths cost more than it won. A rule without trials is open.
+- (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
 - (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
 - (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
 - (e) A greedy token is found on the card already. A sampled one copies every logit.
 - (f) Never timed with this model.
 - (g) On by default with two cards. One card was not measured, so there it is off by default.
 - (h) Only while the model's drafter is loaded. Without one the window is one row.
+- (i) Its tensor-core prompt kernel has it. The FP32 kernel of GTX cards and of a few rows was tried with it: see 27.
+- (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 
 ## Experts and the link
 
@@ -90,10 +94,16 @@ VRAM?
   | Qwen4, GTX 1080 (PCIe x8) | 134 / 404 | 902 / 1,339 ms | 549 / 837 ms | 26b0ec12d, 214b5977c |
   | Inkling, GTX 1080 (PCIe x8), cold | 99 / 399 | 1,528 / 2,798 ms | 1,175 / 2,277 ms | 9a91f20fa, 8dc8f5ae7 |
 
-- **Limit:** a share that costs the CPU over twice the uploads it saves goes to the link (`kMostLinks`, 1876ee8a6). Without that, Nemotron read 8,000
-  tokens in 2.49 instead of 2.08 s on an RTX 3070. The limit also costs: Inkling
-  reads 6,600 tokens 2.5 % slower with it on a GTX 1080, and Nemotron reads 9 to 12 % slower than at 26b0ec12d on an RTX 2070 SUPER alone, likely by it
-  (214b5977c, both cards on PCIe 3.0 x8). A rule from measured times is open.
+- **How much:** by the measured times of the links, the CPU and the card, so that the slowest of the three ends soonest (`HostShare`). Count the card:
+  on a GTX 1080 the experts' products of Inkling took 5.8 s of a 16 s chunk and the uploads 1.8 s, and a share helps there because it takes
+  products off the card. A fixed limit (twice the uploads' time) won 18 % for Nemotron on an RTX 3070 and lost 12 to 14 % on an RTX 2070
+  SUPER ([NEMOTRON_CASCADE3.md](NEMOTRON_CASCADE3.md#the-cpus-share-in-long-chunks)).
+- **Two traps:** timing every launch with events made a long read 1.0 % slower on a GTX 1080, so one layer in seven is timed. And what is sent
+  ahead of a layer's routes cannot go to the CPU any more: do not credit the links with a head start.
+- **Limit:** the links count with their speed at the start. Where they bring less, the share is not the best one: NemoChonk's first 601
+  tokens after a start read 2.6 % slower than at 214b5977c (1,203 against 1,172 ms, RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f), other prompts of
+  300 to 8,000 tokens between 2.1 % faster and 0.7 % slower.
+- **By hand:** `--prefill-cpu-share`.
 - **Output:** same bits; the CPU does the card's integer arithmetic.
 - **Gap, Flash-Next:** needs CPU prompt kernels for IQ2, IQ3 and Q2_0. Chunks of several sums have no CPU part either.
 
@@ -112,7 +122,14 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   `src/models/nemotronh/oldgpu/stage.cpp`.
 - **Measured:** NemoChonk writes 6 to 7 % faster (c9582208d against 62ae3983a). Nemotron on two RTX 3070 4 % faster after 2,048 and 8,000 tokens
   (e65fc3b5d). Same bits.
-- **Gap, Inkling:** its stage never calls `ready()`. About 200 to 270 places more on 8 GB (calculated).
+  Inkling 2 Mini on a GTX 1080 (PCIe 3.0 x8, 180 W), context 4,096: 1,140 experts in VRAM in place of 956, 600 tokens after a prompt of 1,999
+  written 8.0 % faster, 256 after one of 159 6.8 % faster, and the 1,999 tokens read 1.3 % slower (ba2175732 against 214b5977c). Same bits.
+  On an RTX 3070 alone (PCIe 4.0 x8), same commits and context: 600 tokens after 1,999 written 10.7 % faster, 256 after 159 8.3 % faster, the
+  1,999 tokens read as before.
+- **Cost:** a chunk over 512 rows empties the lent places, and their experts come back over the link while it is read. Where the card is
+  the limit of a read this is hidden; Inkling's read above pays 0.1 s for it.
+- **Check the profile first:** without the recorded start profile the same change gave Inkling 1.8 % (the extra places took experts that are
+  rarely used). A program copied out of its tree finds no profile: pass `--expert-profile`.
 
 ### 6 Longer chunks where the link is the limit
 - **What:** one upload of an expert serves all rows of a chunk. Twice the rows is about half the uploads a token.
@@ -130,8 +147,18 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 ### 8 Divide a hosted MLP between CPU and link
 - **What:** a dense model that does not fit keeps MLPs in RAM. The CPU computes a part of the rows, the card the rest.
 - **When:** CPU and link are of similar speed for that number of rows. `HostMlps` measures it.
+- **How it decides:** a single row by a trial of the three ways (CPU, link, both). A window by `MlpPace` (`src/oldgpu/mlp_pace.hpp`), without
+  trials: with c the CPU's time for an MLP at that many rows and l the link's, both together need max(c l / (c + l), c / 3), since the walk is
+  serial and the link has two places ahead of it. Both work when that is under 0.97 l, else the link alone. c is timed whenever the CPU computes
+  an MLP; a row count not timed yet takes a line through the timed ones.
 - **Measured** (`src/oldgpu/host_mlp.*`): Muse, plain: GTX 1080 (PCIe x8) 2.80 to 3.60 tok/s, RTX 3070 alone 4.87 to 5.85. 27B on an RTX 3070 with drafts 4.26 to 7.40
   (fc8622e5b against 4fa51568e). Same bits.
+- **Measured, windows without trials** (dbd615ce0 against 214b5977c, 128 tokens, two runs each, same text): Muse with drafts after 1,999 tokens, RTX 3070 alone
+  7.01 to 7.98 tok/s, GTX 1080 (PCIe x8, 180 W) 4.24 to 4.73. 27B with drafts after 640 tokens, RTX 3070 alone, 6.78 to 7.90: it shared its windows before,
+  by trials. Plain writing is equal for both. An MLP of 171 MB in IQ3_S, CPU and link together against the link alone: 0.48 of its time at 2 rows and
+  0.64 at 4 on the RTX 3070 (PCIe 4.0 x8, Ryzen 5 3600XT), 0.44 and 0.53 on the GTX 1080 (Ryzen 5 2600), no gain from 8 or 9 rows.
+- **Limit:** more places ahead of the walk would let the link bring more while the CPU computes a long window's MLP. The same VRAM holds an MLP for
+  good instead, which saves its whole crossing in every window and token (calculated, not tried).
 
 ## Two cards
 
@@ -150,8 +177,12 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   `src/models/qwen4exp/oldgpu_help_rule.hpp`, Flash-Next 130 new tokens 1,510 to 882 ms, RTX 3070 with RTX 2070 SUPER (88bc0a08e); the first 9 to 32
   tokens then come 1 to 4 % slower.
 - **Where:** `src/oldgpu/second_stage.hpp` (Nemotron), `behind.*` (27B). NemoChonk has a copy of the first. Same bits.
-- **Gap, Inkling:** it runs its layers several times, so a chunk crosses between the cards more than once. Without a split the idle-card help and 11
-  have nothing to work on.
+- **Inkling** runs its core layers three times, so a chunk crosses between the cards five times, through page-locked RAM (`wait()` of
+  `second_stage.hpp`), and a long prompt is halved so that both cards work at once. Same bits for every cut. RTX 3070 with RTX 2070 SUPER, 8,191
+  tokens: one card 4,122 ms, split 12 + 12 layers 4,686 ms, split 15 + 9 layers 4,017 ms; a token written in 24.2, 18.2 and 18.2 ms. With
+  1,999 tokens one card reads faster than any split: 1,228 against 1,588 ms at best (81aa438ce). One pair of cards only: equal cards, faster
+  links or more VRAM should gain more (expected, not measured; [INKLING2.md](INKLING2.md#when-to-use-split)). Its cut is
+  still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk passes it.
 
 ### 11 Cut the layers by measured speed
 - **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`.
@@ -199,6 +230,43 @@ Code: `src/oldgpu/attend_cores.*` (27B); the other models have kernels of their 
 The router's kernel writes its choice into page-locked memory, and no copy waits in the queue. A small gain: Qwen4 on a GTX 1080 0.8 to 1.5 %
 (0bd9727e0). Same bits. Code: Qwen4's runtime, `route()` of Inkling.
 
+### 27 Ask for several cache cells before the first is used
+- **What:** a kernel that walks a K/V cache reads the cells of its next step into registers before it computes with those of this step. A warp
+  waits for every read it uses, so one read at a time inside the loop leaves the card idle. A position in a ring is computed once a step, not
+  with a 64-bit modulo a cell.
+- **When:** FP32 attention over a long cache: prompts on GTX 10 and GTX 16 cards, and on every card of a run that has one (14).
+- **Where:** `next.fetch()` in `src/oldgpu/attend.cu` (27B), `read(k0 + kTileKeys)` in Nemotron's `prompt_kernel`, `ahead[]` in
+  `src/models/inkling2/oldgpu/attend.cu`.
+- **Measured,** Inkling 2 Mini on a GTX 1080 (PCIe 3.0 x8, 180 W): the kernel alone 80.8 to 37.6 ms for 512 rows at position 7,600. A cold prompt of
+  1,999 tokens read 17 % faster (7,737 to 6,593 ms), one of 8,191 tokens 29 % faster (35.4 to 27.4 s). Same bits. More threads a block without
+  it gave the kernel 1.37 times at best.
+- **Qwen4 and Flash-Next** have it in every FP32 kernel that walks the cache (read in the source, not timed): `qsa_union_fp32_kernel` for prompts
+  reads a stage's keys and values one stage ahead and looks its pool rows up two ahead, `qsa_attn_scores_kernel` and `qsa_attn_few_kernel` for a
+  few rows read 8 cells before the first product, `qsa_attn_tile_kernel` reads the next 8 values, and `qsa_select_scores_kernel` holds its
+  index keys while the rows pass.
+- **Tried, NemoChonk:** its `idx_scores_kernel` and `attend_kernel` read a cell and use it in the same step. With 4 or 8 cells ahead, on a GTX 1080
+  with 5,000 keys and the top 2,048: the index scores stay at 0.060 ms for 11 rows, the attention gets slower, 0.366 to 0.47 ms for 11 rows and
+  0.085 to 0.128 ms for one. Same bits. Its chosen keys lie apart and a block's 256 keys are few, so no warp was waiting.
+- **Tried, Muse Glimmer:** `attend_kernel` of `src/models/museglimmer/oldgpu/kernels.cu` serves a few rows on every card and whole prompts on GTX
+  cards. With 4 cells ahead on a GTX 1080, 16 rows: 0.461 to 0.398 ms in a window layer at position 5,000 and 1.352 to 1.096 ms in a global layer
+  at 6,000, same bits; the drafter's layers (4 query heads a key head) get slower, 0.563 to 0.623 ms, and must keep the old loop. In
+  a model run there a prompt was read 2 to 3 % faster, no more than two runs can differ by: not merged (see "Tried, no gain").
+- **How to find it** on a card without counters: time the kernel alone with the reads moved, bits frozen by a hash of the old kernel's outputs.
+
+### 28 A block keeps its weights while many rows pass
+- **What:** a small FP32 product that a chunk repeats for every row (Inkling's controllers: 2,304 outputs of rank 64, four of them a looped
+  layer) read its weights again for every four rows. Now a block lays the weights of 64 outputs into shared memory, by columns so that a warp's
+  lanes read side by side, and keeps them while up to 128 rows pass. A thread has an output and adds the products in the order the old kernel's
+  warp added them, so the bits are the same.
+- **When:** 16 rows or more. For 4 rows a block the new kernel is slower than the old one, for 8 equal: fewer rows keep the old kernel.
+- **Where:** `ctrl_up_kernel` in `src/models/inkling2/oldgpu/kernels.cu`.
+- **Measured:** four controllers over 512 rows, both of their kernels: RTX 3070 2.7 to 1.2 ms, RTX 2070 SUPER 3.7 to 1.6 ms, GTX 1080 7.2 to 3.9 ms.
+  Inkling on a GTX 1080 (PCIe 3.0 x8, 180 W) read a cold prompt of 1,999 tokens 4.0 % faster (6,585 to 6,331 ms) and one of 8,191 tokens 4.0 %
+  faster (27.4 to 26.4 s); on an RTX 3070 the 8,191 tokens 13.5 % faster (4,859 to 4,282 ms); writing unchanged (8f95abf37).
+- **What did not help,** each with the same bits: a thread an output with the weights read from the card's memory row by row (slower, 2.9 to
+  4.7 ms on the RTX 3070), more rows for one read of the weights by the old kernel's warps (no gain), outputs written side by side (no gain).
+- **How the bits were kept:** a hash of the old kernel's outputs in the kernel test, written before the kernel was changed.
+
 ## Memory for the chat
 
 ### 19 K/V that grows with the chat
@@ -225,7 +293,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 ### 22 Lookup drafting
 - **What:** where the reply repeats earlier text, the tokens that followed there are checked in one window. No extra model, no VRAM.
 - **When:** files written again, quoted code. New text gains nothing. A window must cost far less than its rows one by one: 15.
-- **Where:** `src/spec`, `src/model/conversation_session.cpp`; the model gives `window_rows()` and `keep()`.
+- **Where:** `src/spec`, `src/model/conversation_session.cpp`; the model gives `window_rows()` and `keep()`, and `lookup_rows()` where a window of
+  copies may be longer than a drafted one.
 - **Measured,** a file written again / new text, against plain:
 
   | Model | Cards | Repeated | New text | Commit |
@@ -234,14 +303,26 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   | the same | GTX 1080 (PCIe x8) | x 1.71 | x 1.006 | 5988a11ac |
   | Flash-Next, 1,900 tokens before | RTX 3070 + RTX 2070 SUPER | x 1.59 | x 0.997 | 5988a11ac |
   | NemoChonk | the same, helper / split | x 1.59 / 1.50 | x 1.00 / 1.01 | 3cf8397c8 |
+  | Nemotron, 2,700 tokens before | the same, split | x 2.00 | x 0.99 to 1.07 | 8a1cabd39 |
+  | the same | RTX 3070 | x 1.49 | x 0.98 to 1.01 | 8a1cabd39 |
+  | the same | GTX 1080 (PCIe x8) | x 1.57 | x 0.99 to 1.02 | dc6167b95 |
 
+  Nemotron's new text is four replies: a story, a file explained, new code and a table
+  ([NEMOTRON_CASCADE3.md](NEMOTRON_CASCADE3.md#windows-for-repeated-text)).
+
+- **Wider windows of copies:** Muse checks up to 32 copied tokens in one window, 16 before (`kLookup`). With MLPs in host memory a window costs one
+  crossing of them whatever its length. RTX 3070 alone, 39 of 52 MLPs in host memory, the server, a file of 2,742 tokens written again, 900 tokens,
+  two runs each: 56.5 s to 47.3 s for the request, the same text (31a451e29 against 214b5977c). 624 of the 915 tokens came in whole copied
+  windows, 39 of 16 rows before and 20 of 32 after. New text is equal (one card -1.5 %, two cards -0.6 %). The 27B's window has 4 rows.
+- **Sampled and constrained requests** widen their copies by what their own copies earned (`WideCopy`, upstream 8d3a3c66b). Not timed here.
 - **Output:** the same tokens. The bits of a row must not depend on the rows beside it.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
   again over the kept rows. 22 and 24 need it.
 - **When:** the model has a recurrence, convolution tails or ring buffers. Muse has none that need it.
-- **Where:** `Stage::keep()` of `mistral5` and `qwen35`. Nemotron needs its Mamba state, Inkling its tails and rings.
+- **Where:** `Stage::keep()` of `mistral5`, `qwen35` and `nemotronh` (the Mamba layers' state and convolution tails); what a window keeps is
+  shared, `src/oldgpu/window.hpp`. Inkling needs its tails and rings.
 
 ### 24 The model's own drafter
 - **Have it:** Qwen4 (`--mtp`), 27B (MTP layer), Muse (DFlash 2). 27B on RTX 3070 with RTX 2070 SUPER, 640 tokens before: 21.9 to 35.2 tok/s
@@ -254,13 +335,14 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
 ### 25 Read n-gram rows ahead
 Qwen4 and Flash-Next look up a large table on disk for each token. The rows of the coming chunk are read while the present one runs. 15,835 tokens,
-GTX 1080 Ti, SATA SSD: 24.0 to 20.6 s (79fe2b438, 63096198a). No other model has such a table.
+GTX 1080 Ti, SATA SSD: 24.0 to 20.6 s (79fe2b438, 63096198a). No other model has such a table. Each thread asks for a few hundred rows ahead of
+the ones it copies, not for a whole chunk: a system short of RAM drops pages before they are used, and they were read twice (aef2a8473).
 
 ### 26 Page-locked memory, huge pages
 The link is fast only from page-locked RAM: `src/oldgpu/ram_experts.*` for experts, `HostMlps` for MLPs. No huge pages there: locking can take ten
 times as long, and reading is hardly faster. Parked chats do use them.
-AVX-512: the old-GPU paths use AVX2 at most, for every model. Technique 2 and the CPU's experts in 3 could use AVX-512 where the CPU has it. No model run has
-measured it.
+AVX-512: technique 2 uses it where the CPU has it, for Q4_K, IQ4_XS, Q4_0, IQ4_NL and MXFP4, with the same bits (5eeccecb8). No model run has measured
+it. The CPU's experts in 3 use AVX2 at most.
 
 ## For a new model
 
@@ -282,7 +364,8 @@ measured it.
 | Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
 | A long prompt leaves the expert tier alone | first 25 tokens 3 to 22 % slower | likely: the answer needs the prompt's experts |
 | First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
-| Muse's draft windows divided between CPU and link | 128 tokens took 26 to 29 % longer, RTX 3070 | too many window lengths to time each (1f94cf8b6) |
+| A trial of three ways for each length of Muse's draft windows | 128 tokens took 26 to 29 % longer, RTX 3070 | 16 lengths, each timed by trial walks (1f94cf8b6); the rule in 8 needs none |
+| Muse's FP32 attention asks for four cache cells at a time (27) | GTX 1080: 7,999 tokens read 2.9 % faster, 1,999 tokens 2.0 %, writing equal; two runs each, which differ by up to 3.4 % | its attention is a small part of a prompt there; the drafter's layers were slower with it (5b691cdbf, not merged) |
 | 16 rows in one pass of a window kernel | slower on RTX 20 and RTX 30 | not traced |
 | One launch for the three steps of a shared expert | 13.3 to 20.8 us, RTX 3070 | not traced |
 | Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |

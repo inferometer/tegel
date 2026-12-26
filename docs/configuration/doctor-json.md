@@ -5,7 +5,7 @@ standard error. A script or tool can read the machine and the checks from it. Th
 when no check failed, 1 when one did. Nothing else is written to standard output.
 
 ```sh
-bin/basalt doctor --json [--config FILE | MODEL.basalt] [--models-dir DIR] [--python PY] [server args...]
+bin/tegel doctor --json [--config FILE | MODEL.basalt] [--models-dir DIR] [--python PY] [server args...]
 ```
 
 `--models-dir DIR` names the folder the models are (or will be) kept in, so the free disk space can be reported before a model

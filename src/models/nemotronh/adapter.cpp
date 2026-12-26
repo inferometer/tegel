@@ -51,6 +51,7 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
     bool before_sm80() const override { return true; }
+    bool shares_prompt_experts() const override { return true; }
     program::GpuModes gpu_modes() const override { return {0, 2}; }   // split: the later layers on the second card
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NoRuntime>(); }
@@ -86,7 +87,14 @@ public:
         return f;
     }
 
-    std::optional<int> finish_flags(program::CommonOptions& o) const override { return model::check_kv(kv_formats(), o.kv, "basalt nemotronh"); }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt nemotronh")) return code;
+#if defined(BASALT_TEGEL_OLDGPU)
+        // no drafter: a server's windows hold what a reply repeats of its conversation (prompt lookup)
+        if (!o.spec_given && o.serve && o.suffix_draft > 0 && !o.reproducible) o.spec = 4;
+#endif
+        return std::nullopt;
+    }
 };
 
 }  // namespace

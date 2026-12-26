@@ -28,10 +28,10 @@ if(BUILD_TESTING)
   set_tests_properties(doctor_missing_model_test PROPERTIES WILL_FAIL ON)
   basalt_cpu_test(NAME doctor_missing_model_line_test COMMAND basalt doctor --model ${CMAKE_BINARY_DIR}/no-such.basalt)
   set_tests_properties(doctor_missing_model_line_test PROPERTIES PASS_REGULAR_EXPRESSION
-    "basalt doctor: error: model: file not found: [^\n]*no-such\\.basalt \\(--model\\): give the path of an existing \\.basalt model file")
+    "tegel doctor: error: model: file not found: [^\n]*no-such\\.basalt \\(--model\\): give the path of an existing \\.basalt model file")
   if(NOT BASALT_PYTHON_ENV)   # an interpreter without the server's packages cannot read the settings
     set_tests_properties(doctor_missing_model_line_test PROPERTIES
-      SKIP_REGULAR_EXPRESSION "basalt doctor: error: the Python environment of [^\n]* lacks ")
+      SKIP_REGULAR_EXPRESSION "tegel doctor: error: the Python environment of [^\n]* lacks ")
   endif()
 
   # A source build finds the cuBLAS of the toolkit it was built with through its RUNPATH (cmake/cublas.cmake): the
@@ -47,6 +47,6 @@ if(BUILD_TESTING)
                     COMMAND ${CMAKE_COMMAND} -E env --unset=LD_LIBRARY_PATH
                             ${BASALT_LD_SO} --inhibit-cache $<TARGET_FILE:basalt> doctor)
     set_tests_properties(runpath_cublas_test PROPERTIES PASS_REGULAR_EXPRESSION
-      "basalt doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
+      "tegel doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
   endif()
 endif()

@@ -29,11 +29,43 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   same bits, while the others are copied: on a GTX 1080 (PCIe 3.0 x8, Ryzen 5 2600) a cold prompt of 99 to 399 tokens was read
   19 to 23 % sooner (1,528 to 1,175 ms at 99 tokens, 2,798 to 2,277 ms at 399; commit 8dc8f5ae7 against 9a91f20fa, two runs each),
   one of 699 or 1,999 tokens as before. Not measured on other cards.
-- **Known limit:** a CPU share that takes over twice the time of the uploads it saves goes to the link (`HostShare::kMostLinks`). On that
-  GTX 1080 this makes a read of 6,600 tokens 2.5 % slower: 28.0 and 28.1 s with the limit, 27.4 and 27.4 s in a test build without it
-  (214b5977c, same texts). On an RTX 3070 (PCIe 4.0 x8) 8,192 tokens read as fast as before the limit.
-- **A second card** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only. `--gpu-mode split` is not supported.
+  Longer chunks have a CPU share too where it helps, by measured times
+  ([LONG_CONTEXT.md](LONG_CONTEXT.md#the-cpus-part-of-a-long-prompts-experts)): on that GTX 1080 6,600 tokens are read in 27.0 s,
+  against 27.9 s before it (8b0b0b82f and 214b5977c, two runs each, same texts). With the faster controllers and the lent places below
+  it is 20.5 s (81aa438ce, two runs, same texts).
+- **A second card as helper** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only.
+- **A second card with layers of its own** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest, each with
+  its K/V, its state and its experts. The core's three passes go from card to card through page-locked RAM, and a long prompt is cut in
+  halves so that both cards work at once. The logits are those of one card for every cut and chunk. With two cards the mode must be named:
+  without `--gpu-mode` the start is refused, so nothing chooses the helper where it is the slower way.
+- **Which of the three,** on an RTX 3070 (PCIe 4.0 x8) with an RTX 2070 SUPER (PCIe 3.0 x8), Ryzen 5 3600XT, prompts read cold,
+  `--max-context 16384`, commit 81aa438ce, means of two runs:
+
+  | Mode | Layers | 8,191 tokens read | 1,999 tokens read | A token written after the 8,191 |
+  |---|---|---|---|---|
+  | One card (RTX 3070) | 24 | 4,122 ms | 1,228 ms | 24.2 ms |
+  | Helper | 24, 0 | 6,122 ms (8,192 tokens) | 1,624 ms | 18.6 ms |
+  | Split, default | 12, 12 | 4,686 ms | 1,732 ms | 18.2 ms |
+  | Split, `--gpu-share 14,10` | 14, 10 | 4,198 ms | 1,652 ms | 18.3 ms |
+  | Split, `--gpu-share 15,9` | 15, 9 | 4,017 ms | 1,588 ms | 18.2 ms |
+
+  Both ways of using the second card write about a quarter faster than one card. One card reads short prompts fastest; at 8,191 tokens the
+  split with the right cut is 2.5 % ahead of it. Cut at 15 layers it is ahead of the helper in every column. In the default split the second card copied
+  17.4 GB of experts over its slower link while the first card waited (one traced read at bafa04ea1).
+- **Where to cut:** the layers divide as the cards' free VRAM does, unless `--gpu-share A,B` says otherwise (`--gpu-share 15,9` gives the first
+  card 15 of the 24 layers). That default is not the fastest cut on unequal links: a card uploads the experts it has no room for with every
+  chunk, three times for a core layer (6 to 17), so the card with the slower link should get fewer layers. To find a pair's cut, read one long
+  prompt with two or three shares and keep the fastest; the log line `card N: L layers, experts: X of Y in VRAM` shows what each share leaves
+  in RAM. A cut chosen from measured speeds is not in yet.
 - The log line `card N: experts: X of 3072 in VRAM` says how many fit. The most used ones get the places.
+- A prompt chunk of more than 512 tokens keeps its rows in the places of the least used experts in VRAM, which leave the card for
+  that chunk, so more experts fit: 1,140 in place of 956 on a GTX 1080 with `--max-context 4096`. There (PCIe 3.0 x8, 180 W, Ryzen 5 2600)
+  600 tokens after a prompt of 1,999 were written 8.0 % sooner (23,360 to 21,628 ms) and 256 tokens after one of 159 6.8 % sooner
+  (9,466 to 8,860 ms), and that prompt was read 6.9 % sooner; the 1,999 tokens were read 1.3 % later (7,752 to 7,855 ms), since the
+  experts that left come back over the link. Commit ba2175732 against 214b5977c, two runs each, same tokens. On an RTX 3070 alone
+  (PCIe 4.0 x8, Ryzen 5 3600XT, `--max-context 4096`, the same commits, two runs each): 600 tokens after a prompt of 1,999 were written
+  10.7 % sooner (17,583 to 15,883 ms), 256 after one of 159 8.3 % sooner (6,321 to 5,838 ms), and the 1,999 tokens were read in 1,571 ms
+  before and 1,567 ms after.
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
@@ -52,12 +84,33 @@ The model has run on these cards:
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
 
+### When to use split
+
+- **Measured, one pair only** (RTX 3070 with RTX 2070 SUPER, the table above): with the best cut 8,191 tokens are read about as fast as on
+  one card (2.5 % sooner), 1,999 tokens 29 % slower, and a token is written in a quarter less time. The brake on reading was the RTX 2070
+  SUPER's link (PCIe 3.0 x8): 17.4 GB of experts crossed it in the traced read.
+- **Expected, not measured:** more gain with two equally fast cards, with both on PCIe 4.0 or x16 links, and with more VRAM, where fewer
+  experts cross the links. Less with one card or link much slower than the other.
+- **To try it:** start with `--gpu-mode split`, then with two or three values of `--gpu-share`, and compare with one card and with
+  `--gpu-mode peer` on a prompt as long as your own.
+- Results from other pairs of cards are welcome in the [issues](https://github.com/inferometer/tegel/issues). [`tegel bench`](../community.md)
+  takes the same flags and can upload its run.
+
 ## Output
 
 - Generated tokens, and prompts that add up to 64 tokens to a conversation, are computed in FP32, with the same bits on the card
   and on the CPU.
 - A longer prompt rounds the activations for the integer products and uses FP16 tensor cores for attention. All its tokens are computed that
   way. When a GTX 10 card takes part, attention is FP32 on every card.
+- That FP32 attention asks for a step's cache cells before it uses the first, since commit 025286502. On a GTX 1080 (PCIe 3.0 x8, 180 W, Ryzen 5 2600)
+  a cold prompt of 1,999 tokens was read 17 % faster (7,726 and 7,748 ms before, 6,606 and 6,579 ms after, `--max-context 4096`, 128 tokens
+  written) and one of 8,191 tokens 29 % faster (35.3 and 35.5 s before, 27.4 and 27.5 s after, `--max-context 16384`), with the same tokens,
+  the same logits and the same speed of writing. Before: 214b5977c. Not measured on GTX 16 cards or beside an RTX card.
+- The controllers of the looped layers keep a block's weights for up to 128 rows of a chunk, since commit 8f95abf37, with the same bits. Their
+  kernels take half the time for 512 rows (RTX 3070 2.7 to 1.2 ms, GTX 1080 7.2 to 3.9 ms). On the GTX 1080 above a cold prompt of 1,999 tokens
+  was read 4.0 % faster (6,586 and 6,584 ms before, 6,307 and 6,355 ms after) and one of 8,191 tokens 4.0 % faster (27.3 and 27.6 s before,
+  26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing. On an RTX 3070 alone (PCIe 4.0 x8, Ryzen 5 3600XT,
+  `--max-context 16384`) the 8,191 tokens were read 13.5 % faster: 4,823 and 4,895 ms before, 4,284 and 4,280 ms after, same tokens.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 

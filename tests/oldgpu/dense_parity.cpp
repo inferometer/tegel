@@ -256,7 +256,7 @@ void host_mlps() {
 }
 
 /// MLPs of a model's shape in host memory, `n` of them one after another as a token's layers take them: milliseconds an MLP
-/// on the CPU alone, over the link alone and with few(), for 1 to 16 rows.
+/// on the CPU alone, over the link alone and with few(), for 1 to 16 rows in the order a drafter may ask for them.
 void hosted(const Type& t, int n_ff, int n_embd, int n) {
     using basalt::oldgpu::HostMlps, basalt::oldgpu::Mlp;
     constexpr int kRows = 16, kRounds = 4;
@@ -290,7 +290,7 @@ void hosted(const Type& t, int n_ff, int n_embd, int n) {
         ok = ok && d.run(nullptr, m.down, up.p, out.p, rows, false, err) && host.used(i, nullptr, err);
     };
     std::printf("  %-7s %d MLPs of %.0f MB, ms an MLP", t.name, n, static_cast<double>(place) / 1e6);
-    for (const int rows : {1, 4, 8, 16}) {
+    for (const int rows : {1, 2, 3, 4, 6, 8, 16}) {
         double ms[3];
         int cards = 0;
         for (int mode = 0; mode < 3 && ok; ++mode) {   // the CPU, the link, both

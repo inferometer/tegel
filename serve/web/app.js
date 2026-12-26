@@ -580,8 +580,8 @@ function drawHw(hw, st, hist, eng) {
 }
 
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
-   and now and then one column flares ember and cools back to stone over ~9 s. The mark's seven columns sit at the centre, its
-   middle one ember. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
+   and now and then one column flares ember and cools back to stone over ~9 s. The mark sits at the centre: two rings of columns
+   that cross, and one column inside both. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
    prefers-reduced-motion draws one still frame. ---- */
 const SS = { on: false, timer: 0, cells: [], hot: [], mark: [], W: 0, H: 0, R: 19, t0: 0 };
 const STONE = [[26, 32, 37], [34, 42, 49], [40, 49, 58], [44, 53, 62], [31, 38, 44]];
@@ -595,10 +595,11 @@ function saverLayout() {
   for (let y = 0, row = 0; y < SS.H + R; y += sy, row++)
     for (let x = row % 2 ? w / 2 : 0; x < SS.W + w; x += w) SS.cells.push({ x, y, base: STONE[(row * 7 + Math.round(x / w) * 13) % STONE.length] });
   if (!SS.cells.length) return;
-  // the mark: the cell nearest the centre and its six neighbours
+  // the mark: the cell nearest the centre, and the rings two cells out from its left and its right neighbour
   const near = (px, py) => SS.cells.reduce((b, c, i) => Math.hypot(c.x - px, c.y - py) < Math.hypot(SS.cells[b].x - px, SS.cells[b].y - py) ? i : b, 0);
   const m = SS.cells[near(SS.W / 2, SS.H * .44)];
-  SS.mark = [near(m.x, m.y)].concat([0, 1, 2, 3, 4, 5].map(k => near(m.x + Math.cos(Math.PI / 3 * k) * w, m.y + Math.sin(Math.PI / 3 * k) * w)));
+  const ring = (c, d) => Math.abs(Math.hypot(c.x - m.x - d, c.y - m.y) / w - 1.87) < .2;
+  SS.mark = [SS.cells.indexOf(m)].concat(SS.cells.flatMap((c, i) => ring(c, -w) || ring(c, w) ? [i] : []));
 }
 function hexPath(g, x, y, R) {
   g.beginPath();
@@ -619,10 +620,10 @@ function saverFrame(still) {
   SS.cells.forEach((c, i) => {
     const d = (c.x + c.y) - pos, band = Math.exp(-(d * d) / (2 * 200 * 200));
     let col = mix(c.base, [92, 104, 116], band * .7);
-    if (SS.mark.includes(i)) col = mix(col, [70, 82, 94], .75);
+    if (SS.mark.includes(i)) col = mix(col, [239, 118, 122], .75);
     const h = heat.get(i);
     if (h != null) col = h > .7 ? mix([242, 102, 43], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 102, 43] : [184, 64, 26], Math.min(1, h / .35));
-    if (i === SS.mark[0]) col = [242, 102, 43];
+    if (i === SS.mark[0]) col = [238, 184, 104];
     hexPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
   });
 }
@@ -757,21 +758,22 @@ const drawLogStatus = () => text($("#log-status"), { connecting: BTI18N.t('ui.co
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[logConn]);
 
 /* ---- pricing dialog ---- */
-/* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
-function openSupport() {
-  let d = $("#support-dlg");
+/* ---- about: the footer's info sign opens a quiet dialog: Tegel's repository, and the project it is based on ---- */
+function openAbout() {
+  let d = $("#about-dlg");
   if (!d) {
-    d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
-    const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-    const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span data-i18n="${note}"></span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.oneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
+    d = document.createElement("dialog"); d.id = "about-dlg"; d.className = "price";
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="about.title"></h3></div>
+      <a class="about-link" href="https://github.com/inferometer/tegel" target="_blank" rel="noopener noreferrer"><b>github.com/inferometer/tegel</b><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+      <p class="about-base"><a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer" data-i18n="about.basedOn"></a></p>
+      <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="about.close"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
   d.showModal();
 }
-$("#support").onclick = openSupport;
+$("#about").onclick = openAbout;
 
 let lastTotals = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };

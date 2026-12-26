@@ -72,7 +72,7 @@ Dry-run and verify the generated pack (CPU only):
 Run on an 8 GB card (GPU run is manual; it was not run during fixture creation because the GPU was busy):
 
 ```sh
-bin/basalt --model models/tiny-qwen35/tiny-qwen35.basalt \
+bin/tegel --model models/tiny-qwen35/tiny-qwen35.basalt \
   --tokens "104,101,108,108,111" \
   --gpu 0 --max-context 1024 --max-new 8
 ```
@@ -80,7 +80,7 @@ bin/basalt --model models/tiny-qwen35/tiny-qwen35.basalt \
 or, with the token ids file / generated wrapper:
 
 ```sh
-bin/basalt --model models/tiny-qwen35/tiny-qwen35.basalt \
+bin/tegel --model models/tiny-qwen35/tiny-qwen35.basalt \
   --tokens-file models/tiny-qwen35/tiny-qwen35-tokens.txt \
   --gpu 0 --max-context 1024 --max-new 8
 
@@ -94,7 +94,7 @@ prints one `T <token-id>` line per generated token.
 Two-card layer split (3070 + 2070 SUPER; expected tokens are identical to single-card):
 
 ```sh
-TEGEL_DENSE_BACKEND=force bin/basalt --model models/tiny-qwen35/tiny-qwen35.basalt \
+TEGEL_DENSE_BACKEND=force bin/tegel --model models/tiny-qwen35/tiny-qwen35.basalt \
   --tokens "104,101,108,108,111" \
   --gpu 0,1 --gpu-mode split --diag-gpu-cut 1 --max-context 1024 --max-new 8
 ```

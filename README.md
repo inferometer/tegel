@@ -56,7 +56,7 @@ For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvc
 git clone https://github.com/inferometer/tegel
 cd tegel
 cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
-cmake --build --preset release                                  # bin/basalt, and .venv with the server's Python packages
+cmake --build --preset release                                  # bin/tegel, and .venv with the server's Python packages
 ```
 
 For GTX 10 the first `cmake` line names the older toolkit and its compiler:
@@ -69,7 +69,7 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
 `61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
 30. A Tesla P100 takes `60-real` in place of `61-real`.
 
-The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/basalt doctor` then
+The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/tegel doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
 
 ### 2. Get a model
@@ -103,7 +103,7 @@ Save this as `basalt_config.json`:
 ```
 
 ```sh
-bin/basalt serve --config basalt_config.json
+bin/tegel serve --config basalt_config.json
 ```
 
 ### 4. Chat
@@ -129,6 +129,12 @@ Tokens per second. Drafting guesses text that repeats, and Inferometer 0.2.5 wri
 new text gets: about 97 without drafts. Other cards, from a GTX 1660 SUPER to an RTX 2080 Ti, so far have [short tests of our
 own](docs/oldgpu/SPEED.md).
 
+Measure your own PC with Inferometer. After the run it shows the result and asks whether to upload it ([how](docs/community.md)):
+
+```sh
+bin/tegel bench --config basalt_config.json
+```
+
 ## Documentation
 
 - **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
@@ -136,18 +142,19 @@ own](docs/oldgpu/SPEED.md).
 - **Settings:** [configuration](docs/configuration/index.md), [several cards](docs/configuration/gpus.md), [API](docs/api.md).
 - **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [speed techniques by model](docs/oldgpu/TECHNIQUES.md),
   [contributing](CONTRIBUTING.md).
+- **Questions and faults:** the [issues](https://github.com/inferometer/tegel/issues), with the output of `bin/tegel doctor` and the line you
+  start Tegel with. Take paths, user names and API keys out first: `doctor` shows where your Python is.
 
 The rest of `docs/` comes from Basalt. Its ready packs and its requirements are for RTX 50 cards (Blackwell).
 
 ## Tegel and Basalt
 
 Tegel is built on [Basalt](https://github.com/jesdga95/basalt) by jesdga and its contributors: the server, the web page, the pack format
-and most of the engine are theirs. For an RTX 50 card, use Basalt. The program is still called `basalt` here.
+and most of the engine are theirs. For an RTX 50 card, use Basalt. The program is `tegel` here; `basalt` starts it too.
 
 ## Credits
 
-- **Basalt:** [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT), which Tegel is a fork of. To support its author:
-  [GitHub](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga), [PayPal](https://paypal.me/jesdga).
+- **Basalt:** [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT), which Tegel is a fork of.
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
@@ -156,8 +163,7 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
   [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
   [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
 
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) to Basalt or
-[sponsored](https://github.com/sponsors/jesdga95) it.
+Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) to Basalt.
 
 ## License
 

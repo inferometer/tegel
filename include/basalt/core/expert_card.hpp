@@ -101,6 +101,8 @@ public:
     /// Parts sent and not taken.
     int ahead() const { return ahead_; }
     void forget_ahead() { ahead_ = 0; }
+    /// The experts in those parts that the link has yet to bring.
+    int on_way() const;
     /// The oldest part sent, for one read: wait() before the first kernel that reads it, done() behind the last. A part
     /// nothing reads needs neither.
     Part& take();

@@ -82,12 +82,36 @@ void each_row(Product product, const uint8_t* w, int64_t w_rows, int64_t cols, c
 
 }  // namespace
 
+const int32_t* raised_starts(int raise, int64_t steps, const uint8_t* const* rows, int64_t stride, int n) {
+    thread_local std::vector<int32_t> starts;
+    starts.resize(static_cast<size_t>(n * steps));
+    for (int i = 0; i < n; ++i)
+        for (int64_t j = 0; j < steps; ++j) {
+            const int8_t* c = reinterpret_cast<const int8_t*>(rows[i] + (j / 4) * stride + 16 + 32 * (j % 4));
+            int sum = 0;
+            for (int k = 0; k < 32; ++k) sum += c[k];
+            starts[static_cast<size_t>(i * steps + j)] = -raise * sum;
+        }
+    return starts.data();
+}
+
+void* lanes_room(int64_t lanes) {
+    struct alignas(64) Line {
+        int32_t lanes[16];
+    };
+    thread_local std::vector<Line> room;
+    if (room.size() < static_cast<size_t>((lanes + 15) / 16)) room.resize(static_cast<size_t>((lanes + 15) / 16));
+    return room.data();
+}
+
 void products_iq4_xs(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if (kernels::cpu::cpu_avx512_ok()) return products_iq4_xs_avx512(w, w_rows, cols, rows, stride, n, out);
     if (kernels::cpu::cpu_avx2_ok()) return products_iq4_xs_avx2(w, w_rows, cols, rows, stride, n, out);
     each_row<float>(product_iq4_xs, w, w_rows, cols, rows, stride, n, out);
 }
 
 void products_q4_k(const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if (kernels::cpu::cpu_avx512_ok()) return products_q4_k_avx512(w, w_rows, cols, rows, stride, n, out);
     if (kernels::cpu::cpu_avx2_ok()) return products_q4_k_avx2(w, w_rows, cols, rows, stride, n, out);
     each_row<uint16_t>(product_q4_k, w, w_rows, cols, rows, stride, n, out);
 }
@@ -97,13 +121,15 @@ bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t 
     if (!covers(f)) return false;
     if (f == backend::QuantFormat::IQ4_XS) products_iq4_xs(w, w_rows, cols, rows, stride, n, out);
     else if (f == backend::QuantFormat::Q4_K) products_q4_k(w, w_rows, cols, rows, stride, n, out);
+    else if (kernels::cpu::cpu_avx512_ok()) products_scaled_avx512(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     else products_scaled_avx2(*scaled_form(f), w, w_rows, cols, rows, stride, n, out);
     return true;
 }
 
 bool products_columns(backend::QuantFormat f, const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
     if ((f != backend::QuantFormat::MXFP4 && f != backend::QuantFormat::Q4_0) || !covers(f)) return false;
-    products_columns_avx2(*scaled_form(f), w, n_out, cols, rows, stride, n, out);
+    if (f == backend::QuantFormat::MXFP4 && kernels::cpu::cpu_avx512_ok()) products_mxfp4_columns_avx512(w, n_out, cols, rows, stride, n, out);
+    else products_columns_avx2(*scaled_form(f), w, n_out, cols, rows, stride, n, out);
     return true;
 }
 bool covers(backend::QuantFormat f) {

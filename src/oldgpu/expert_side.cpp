@@ -25,6 +25,7 @@ ExpertSide::~ExpertSide() {
     for (cudaStream_t s : {s_.stream, back_stream_, landing_stream_})
         if (s != nullptr) cudaStreamSynchronize(s);
     card.close();
+    clock.close();
     own_.product.reset(), lent_.product.reset();
     cudaFreeHost(pair_of_);
     if (helper_mem_ != nullptr) backend::WeightMemory::instance().free(helper_mem_);

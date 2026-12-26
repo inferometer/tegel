@@ -101,11 +101,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         answered = False                               # any content or tool event emitted (for block-structured dialects)
         call_start = None                              # first buffered call in this reply, across passes
         rejected = []                                  # earlier rejected calls and their logprobs, in wire order
+        fallback = []                                  # original text and logprobs until the retry answers
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
         def cut(evs):
             """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
+            if fallback and any(ev.kind in ("tool_start", "tool_call") or (ev.kind == "content" and ev.text)
+                                for ev in evs):
+                fallback.clear()
             if stops is None:
                 return hold.push(evs)
             out = []
@@ -242,6 +246,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
+                        # The request's own budget may cap a clipped text prompt's pass before the answer room lowers
+                        # that budget (below): the pass still ends on it, and the reply goes on after it.
+                        cut_pass = capped
                         # A pass that may outlast the thinking (its cap is not the budget) ends on the budget's token only
                         # while the thinking is open: the engine watches for the closing token. For a prompt it still has
                         # to count, the budget of the unclipped cap is the most there can be; the count lowers it below.
@@ -310,6 +317,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
                                             st.update(prompt_tokens=ids.n, max_tokens=max_new)
+                                    self._note_read_reused(st)
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.monotonic()
                                     yield "ping", None
@@ -429,9 +437,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
                                             break
                                         was_thinking = True
+                                # Close a reopened reasoning message at most twice. Without tools, leave a grammar
+                                # in control: the model may still write the header that starts its answer.
                                 if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
                                         and not parser.buf and not detok.pending()
-                                        and self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools)):
+                                        and self.dialect.closes_message_for_call and (tools or not has_grammar)):
                                     wrap = looped = True
                                     loop_reason = "reopened after closing"
                                     forced_answer_lead = self.dialect.answer_lead_for(None)
@@ -538,7 +548,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             if "prompt_ms" in read0:
                                 with self.status_lock:
                                     st["prompt_ms"] = read0["prompt_ms"]
-                        if drained and (capped and n - n_pass0 >= pass_cap or limit and n - n_pass0 == limit) and not wrap \
+                        if drained and ((capped or cut_pass) and n - n_pass0 >= pass_cap or limit and n - n_pass0 == limit) and not wrap \
                                 and room_left >= 1 and not cancel.is_set():
                             if parser.state == "reasoning" and budget and thought >= budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking
@@ -588,30 +598,37 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                             + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                                                             parse_special=True)
                                 if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
+                                    # Send the progress now. Keep the rejected tail as text until the retry replaces it.
                                     if rewrite:
-                                        discarded = [ev for channel, ev in rejected if channel == "event"]
-                                        rejected.clear()
-                                        retry_evs, dropped = prose, "".join(ev.text or "" for ev in discarded + deferred_evs)
-                                        hold.unsend("".join(ev.text or "" for ev in discarded + ([] if cut_off else deferred_evs)
-                                                            if ev.kind == "content"))
+                                        fallback, rejected = rejected, []
+                                        retry_evs, held_evs = prose, deferred_evs
+                                        hold.unsend("".join(ev.text or "" for ev in
+                                                            [ev for channel, ev in fallback if channel == "event"]
+                                                            + ([] if cut_off else deferred_evs) if ev.kind == "content"))
                                     else:
                                         retry_evs = deferred_evs + hold.split(dead[0])
-                                        dropped = hold.drop()
+                                        held_evs = [Event("content", hold.drop())]
+                                    held_chars = sum(len(ev.text or "") for channel, ev in fallback if channel == "event")
+                                    held_chars += sum(len(ev.text or "") for ev in held_evs)
                                     if lp_channels is not None:
                                         if retry_evs:
-                                            lp_channels.drop_tail(len(dropped))
+                                            held_lp = lp_channels.drop_tail(held_chars)
                                             for item in lp_channels.finish(retry_evs):
                                                 yield "logprobs", item
+                                        else:
+                                            held_lp = lp_channels.pending
+                                        fallback.extend(("logprobs", ("content", entry, None)) for entry in held_lp)
                                         lp_channels.pending.clear()
                                         lp_channels.frame.clear()
+                                    fallback.extend(("event", ev) for ev in held_evs)
                                     for ev in retry_evs:
                                         yield "event", ev
                                     deferred_evs, again = [], RepeatedText(hold.reply_text())
                                     hold.armed = False          # one retry: its own reply goes out as it is written
-                                    markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
+                                    markup_retried = {"reason": kind, "chars": held_chars, "names": names[:3]}
                                     print(f"[server] the reply ended in tool-call markup that is no call ({kind}"
                                           + (f": {', '.join(names[:3])}" if names else "")
-                                          + f"; {len(dropped)} characters held back): writing the reply's end again"
+                                          + f"; {held_chars} characters held back): writing the reply's end again"
                                           " once", flush=True)
                                     eos_dropped = max(0, (n - n_pass0) - len(seg))
                                     # the note replaces any uncounted EOS with its leading turn marker
@@ -760,6 +777,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             yield "logprobs", item
         for ev in last_evs + evs:
             yield "event", ev
+        # a retry that ends in an open call of its own is named in the done line instead
+        if fallback and finish in ("stop", "length") and not left_open:
+            yield from fallback
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}

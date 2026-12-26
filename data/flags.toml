@@ -6,8 +6,8 @@
 # after an edit run `python3 tools/flags/gen.py` and commit what it writes (tools/flags/gen.py --check fails in CI
 # when a written file differs from this table).
 #
-# One section per program; its entries stand in the order of that program's help. An entry is `<name>.<key>`, the
-# name being the flag without its dashes (a short option keeps its dash: "-t").
+# One section per program ([measure] is `tegel bench`); its entries stand in the order of that program's help. An
+# entry is `<name>.<key>`, the name being the flag without its dashes (a short option keeps its dash: "-t").
 #
 #   flag     the facts. No `value`: a switch.
 #            value    the word(s) after the flag as the help shows them: "N", "on|off", "[P]"
@@ -231,12 +231,12 @@ tail-role-token.doc = {type = "token id", default = "-1 (off)", text = "A short 
 short-read.flag = {value = "N", type = "i64", min = 0, default = 64, models = ["qwen4exp"]}
 short-read.help = "--serve: read at most N fresh text tokens through the decode windows instead\nof the batched prompt path (default {default}, 0 = off)"
 short-read.doc = {type = "tokens", default = "64 (`0` = off)", text = "Flash-Next only. A fresh part of at most N tokens is read through decode windows."}
-suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4"]}
+suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5", "nemotronh"]}
 suffix-draft.help = "prompt lookup: draft from an earlier repeat of the last N+ tokens of context\nwhen it pays (default {default}; 0 = MTP only)"
 suffix-draft.doc = {type = "tokens", default = "3 (`0` = the drafter only)", text = "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."}
-spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer"]}
+spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer", "nemotronh"]}
 spec.help = "speculative decoding: verify windows of at most N tokens (the last accepted\ntoken plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\nof acceptance against a threshold adapted per request); 0 or 1 = no\nspeculation (default: the pack's drafter decides, 8 with an MTP drafter\nand 6 with a DSpark or DFly2 one; 0 without a drafter)"
-spec.doc = {type = "integer", default = "8 (MTP; 4 on Mistral 5 Nano), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16; 4 on an old-GPU build). `0` or `1` turns it off. An old-GPU build has no draft layer for Flash-Next and Mistral 5 Nano, and Qwen4-35B-A3B's is the `mtp` pack. Without one, a server of Qwen4-35B-A3B or Flash-Next there drafts only by lookup in the conversation: by default for Qwen4-35B-A3B and for Flash-Next on two cards; Flash-Next on one card when `suffix-draft` or a `spec` above 1 is given."}
+spec.doc = {type = "integer", default = "8 (MTP; 4 on Mistral 5 Nano), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16; 4 on an old-GPU build). `0` or `1` turns it off. An old-GPU build has no draft layer for Flash-Next and Mistral 5 Nano, and Qwen4-35B-A3B's is the `mtp` pack. Without one, a server of Qwen4-35B-A3B, Flash-Next, Mistral 5 Nano or Nemotron Cascade 3 there drafts only by lookup in the conversation: by default for all but Flash-Next, and for Flash-Next on two cards; Flash-Next on one card when `suffix-draft` or a `spec` above 1 is given."}
 drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
 drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\nnot with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp"
 drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
@@ -318,10 +318,10 @@ gap-warnings.flag = {value = "[N|all]", form = "optional", eq = true, type = "cu
 gap-warnings.help = [
   {usage = "--gap-warnings [N|all]", text = "a warning line per decode gap over N ms (50), with its cause;\nall: no per-slot limit; at most 1000 lines an hour (serve path)", pad = 1},
 ]
-gap-warnings.doc = {binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on."}
+gap-warnings.doc = {binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `tegel serve --debug` turns it on."}
 trace-ring.flag = {value = "SECONDS", form = "optional", eq = true, type = "custom"}
 trace-ring.help = "flight recorder: the last SECONDS (at most 60) of trace events,\ndumped to a file on request (serve path)"
-trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."}
+trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `tegel serve --debug` turns it on."}
 trace-dir.flag = {value = "DIR", type = "string"}
 trace-dir.help = "where the trace dumps go (default: basalt-traces, serve path)"
 trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `basalt-traces`)."}
@@ -377,9 +377,9 @@ adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode 
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
-prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
-prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
-prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp", "inkling2", "nemotronh", "mistral5"]}
+prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n{default}; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value.  On GTX 10, GTX 16,\nRTX 20 and RTX 30 cards not set = what the measured times of the CPU, the\ncard and its link give, layer by layer; there every value has the same output"
+prefill-cpu-share.doc = {type = "0 to 1", default = "0.6; on GTX 10, GTX 16, RTX 20 and RTX 30 cards by measured times", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B; on GTX 10 to RTX 30 cards also Inkling 2, Nemotron Cascade 3 and NemoChonk. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. On GTX 10 to RTX 30 cards, not set, each layer gets the share that ends it soonest by the measured times of the CPU, the card and its link, and none where the card is what it waits for; `0` leaves all to the card, another value is that part of the experts not in VRAM, those with the fewest rows first, as far as the CPU's buffers take them. The output there is the same for every value."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
 adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
@@ -420,8 +420,6 @@ diag-gpu-cut.doc = {binary = "CLI, serve", text = "With `gpu-mode split`: the fi
 diag-gpu-ref.flag = {value = "FILE", type = "string"}
 diag-gpu-same.doc = {binary = "serve", text = "Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference."}
 diag-gpu-trace.flag = {value = "FILE", type = "string"}
-diag-host-experts.flag = {value = "F", type = "f64", default = -1.0, models = ["qwen4exp"]}
-diag-host-experts.doc = {binary = "CLI, serve", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B on older cards: of the experts a prompt chunk routes to that are not in VRAM, the CPU computes this part (0 to 1, those with the fewest rows first) in place of the part its measured times give. The output is the same for every value."}
 diag-logits.flag = {value = "FILE", type = "string"}
 diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
 diag-main-card-bits.flag = {models = ["qwen4exp"]}
@@ -429,7 +427,7 @@ diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other 
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
-diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next", "mistral5"]}
+diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next", "mistral5", "nemotronh"]}
 diag-teacher.doc = {binary = "CLI", text = "With `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp"]}
 diag-tensor-link.doc = {binary = "CLI, serve", default = "p2p when the cards have peer access both ways, else host", text = "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."}
@@ -456,7 +454,7 @@ prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions;
 spec-corrupt.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
 spec-corrupt.help = "replace every Nth draft with a wrong token, to test rejection"
 spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
-spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next", "mistral5"]}
+spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next", "mistral5", "nemotronh"]}
 spec-oracle.help = "with --spec N on a pack without a drafter: draft from the expected continuation\nin FILE (the verify exactness test)"
 spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
 version.flag = {command = true}
@@ -521,13 +519,13 @@ web-port.help = "give the page a port of its own: the page, its data, /status an
 web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
-gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
+gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `tegel` and `basalt-bench` take it too. [GPUs](gpus.md)"}
 gpu-mode.flag = {scope = "entry"}
 gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), auto (peer or split by what fits, for a model that chooses), tensor or pool (one replica per GPU)"
-gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"auto\"` (Mistral 5 Nano, old-GPU build), `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
+gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"auto\"` (Mistral 5 Nano, old-GPU build), `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `tegel` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
 gpu-share.flag = {scope = "entry"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu (3,1); default: by the mode"
-gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}
+gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `tegel` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}
 tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true}
 tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
 tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
@@ -742,7 +740,7 @@ seed.help = "sampling seed (N >= 1) sent with every decode request, so the sampl
 seed.doc = {default = "", text = "Seed decode requests and the random part of prefill prompts. `-o json` records the explicit seed as a decimal string for these runs. It does not control quality or KLD checks."}
 community.flag = {section = "community"}
 community.help = "the fixed preset \"community-1\" for the public benchmark table: the three decode\nfixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\nwhere the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\nKV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\ndefault). The decode fixtures and each prefill run in their own fresh engine process, so\nevery number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\nsetup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\nprefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\nPCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\nsummed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\narguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n--model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\nany other option or engine flag would make rows incomparable and is refused"
-community.doc = {default = "", text = "The community preset and its row, which names the model ([community runs](../community.md))."}
+community.doc = {default = "", text = "The community preset and its row, which names the model, for Basalt's own table. Tegel's runs go to Inferometer: [`tegel bench`](../community.md)."}
 submitter.flag = {value = "NAME", type = "string", section = "community"}
 submitter.help = "the name shown in the table, written into the row (required with --community)"
 submitter.doc_in = "community"
@@ -785,6 +783,28 @@ no-windows.doc_in = "logs"
 fixtures.flag = {value = "DIR", type = "string", section = "output"}
 fixtures.doc_in = "engine"
 help.flag = {section = "output"}
+
+[measure]
+endpoint.flag = {value = "URL"}
+endpoint.help = "measure the Tegel server that runs at this address, such as http://127.0.0.1:8080, instead of starting one. A server with a key: add --api-key-file FILE"
+endpoint.doc = {type = "address", default = "none: a server of its own", text = "Measure the Tegel server that runs there, and leave it running. With a key: `--api-key-file FILE` or `--api-key KEY`."}
+profile.flag = {choices = ["quick", "standard", "full"], default = "quick"}
+profile.help = "how much Inferometer measures: quick (default), standard (also asks questions about the quality of the answers) or full (also long contexts and more questions)"
+profile.doc = {type = "`quick`, `standard`, `full`", default = "`quick`", text = "How much is measured. `standard` also asks questions about the quality of the answers, `full` more of them and longer contexts."}
+out.flag = {value = "FILE"}
+out.help = "the result file, a new one that ends with .json (default: tegel-bench-DATE-TIME.json in the current folder); the server's log and the client's other files stand beside it"
+out.doc = {type = "path", default = "`tegel-bench-DATE-TIME.json` here", text = "The result, a new `.json` file. The server's log and the client's other files stand beside it."}
+upload.flag = {action = "on-off"}
+upload.help = "in a terminal the client shows after the run what it would send to Inferometer and asks whether to send it; Enter alone sends nothing. --no-upload: no question, and no request to Inferometer's service. Without a terminal, or with --yes, that is the default, and --upload turns the upload on"
+upload.doc = {type = "switch (`--no-upload`)", default = "on in a terminal without `--yes`", text = "After the run the client shows what it would send and asks. `--no-upload`: no question and no request to Inferometer's service."}
+yes.flag = {action = "switch"}
+yes.help = "nothing is asked: the client takes its own suggestion for each question. The result stays here, unless --upload is given too: then the client SENDS THE RESULT WITHOUT ASKING"
+yes.doc = {type = "switch", default = "off", text = "The client asks nothing and takes its own suggestions. The result stays here; with `--upload` too it is sent **without asking**."}
+fetch-client.flag = {action = "switch"}
+fetch-client.help = "download the inferometer client, or a newer release of Tegel's own copy, without asking: for scripts"
+fetch-client.doc = {type = "switch", default = "off", text = "Download the client, or a newer release of Tegel's own copy, without asking. For scripts."}
+engine-bin.flag = {hidden = true}
+started-in.flag = {hidden = true, default = "."}
 
 [launcher]
 python.flag = {value = "PY", type = "string"}

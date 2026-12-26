@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/expert_card.hpp"
+#include "oldgpu/card_clock.hpp"
 #include "oldgpu/expert_product.hpp"
 
 #include <cuda_runtime.h>
@@ -72,6 +73,7 @@ public:
     int32_t first = 0;                           ///< its first place among every card's
     int32_t lent_from = INT32_MAX;               ///< the first of those that long chunks borrow
     double link = 1.0;                           ///< its share of the uploads, by its link's speed
+    CardClock clock;                             ///< of a long feed's products here
 
 private:
     /// Pairs a launch takes in chunks of up to `rows` rows: any expert's of a chunk, and many experts' of a short one.

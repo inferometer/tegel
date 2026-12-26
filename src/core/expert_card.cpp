@@ -187,6 +187,16 @@ bool ExpertCard::send(const std::vector<Source>& experts, Size size, std::string
     return good(cudaEventRecord(p.copied, stay_), "an expert copy", err) && good(cudaEventRecord(p.read, stay_), "an expert copy", err);
 }
 
+int ExpertCard::on_way() const {
+    int n = 0;
+    for (int i = ahead_ - 1; i >= 0; --i) {   // the copies run in order: with a part, those before it are there
+        const Part& p = ring_[(next_ + static_cast<unsigned>(i)) % static_cast<unsigned>(parts_)];
+        if (cudaEventQuery(p.copied) == cudaSuccess) break;
+        n += static_cast<int>(p.experts.size());
+    }
+    return n;
+}
+
 ExpertCard::Part& ExpertCard::take() {
     --ahead_;
     return ring_[next_++ % static_cast<unsigned>(parts_)];

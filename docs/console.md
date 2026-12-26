@@ -19,8 +19,8 @@ and the `...` menu.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
-The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
-benchmark run as the way to help without money. It never opens by itself.
+The footer has the totals (below) and an info sign that opens About Tegel: Tegel's repository, and Basalt, which it is
+based on.
 
 ## The chat
 
@@ -91,8 +91,8 @@ order does not compare. The prefill prompt starts with a fresh nonce, so the pro
 idle server. A generation row reports decode tokens a second and, with a drafter, the acceptance and the tokens per
 verify pass; rates come from the server's `timings`, else from the wall clock, and the panel says so.
 
-It is one pass, a quick look at this machine. A number to publish comes from `basalt-bench`
-([community runs](community.md)). The result stays with the tab; Salty's `live_state` includes it.
+It is one pass, a quick look at this machine. A number to publish comes from [`tegel bench`](community.md), run in a
+terminal; the Share menu names it. The result stays with the tab; Salty's `live_state` includes it.
 
 ## Share card
 
