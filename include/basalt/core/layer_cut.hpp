@@ -11,10 +11,12 @@ namespace basalt::core {
 struct CutLayer {
     double dense = 0.0;     ///< bytes that must lie on the layer's card
     double experts = 0.0;   ///< bytes it holds as far as there is room; a prompt's chunk has the rest uploaded
+    double work = 1.0;      ///< what one pass of the layer costs a card, in the unit of CutCard::speed
+    double passes = 1.0;    ///< how often a chunk passes the layer: it computes and uploads that often
 };
 struct CutCard {
     double room = 0.0;      ///< bytes for its layers
-    double speed = 0.0;     ///< layers a second it computes for a chunk; 0 where it is not known
+    double speed = 0.0;     ///< work a second it computes for a chunk (layers, where every work is 1); 0 where it is not known
     double link = 0.0;      ///< bytes a second from the host; 0 where it is not known or nothing is uploaded
 };
 
@@ -30,6 +32,8 @@ inline constexpr double kCutKeeps = 0.75;
 /// Where to cut, between layers `from` and `to` - 1.  The cards work on a prompt's chunks at the same time, so the
 /// slower one sets the pace: the cut where it takes the least time, computing or uploading, among those that leave both
 /// cards room for nearly the share of their experts the most even cut gives them.  Without both speeds it is that one.
+/// A card's room goes to its layers as their experts times their passes weigh, as a usage profile deals it: what a layer
+/// lacks is uploaded on every pass.
 inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to) {
     struct Part {
         double share, computing, uploading;
@@ -37,14 +41,40 @@ inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& fi
     };
     const int n = static_cast<int>(layers.size());
     const auto part = [&](int a, int b, const CutCard& card) {
-        double room = card.room, experts = 0.0;
+        double room = card.room, experts = 0.0, work = 0.0, passed = 0.0;
         for (int l = a; l < b; ++l) {
-            room -= layers[static_cast<size_t>(l)].dense;
-            experts += layers[static_cast<size_t>(l)].experts;
+            const CutLayer& layer = layers[static_cast<size_t>(l)];
+            room -= layer.dense;
+            experts += layer.experts;
+            work += layer.work * layer.passes;
+            passed += layer.experts * layer.passes;
         }
+        // the bytes that are on the card when a pass asks for them, summed over the passes: a layer holds at most its own
+        double held = 0.0, left = std::max(room, 0.0);
+        std::vector<char> full(static_cast<size_t>(b - a), 0);
+        for (bool again = true; again && left < experts;) {
+            double weight = 0.0;
+            for (int l = a; l < b; ++l)
+                if (!full[static_cast<size_t>(l - a)]) weight += layers[static_cast<size_t>(l)].experts * layers[static_cast<size_t>(l)].passes;
+            again = false;
+            for (int l = a; l < b && weight > 0.0; ++l) {
+                const CutLayer& layer = layers[static_cast<size_t>(l)];
+                if (full[static_cast<size_t>(l - a)] || left * layer.passes < weight) continue;   // its part, left * experts * passes / weight, is under its size
+                full[static_cast<size_t>(l - a)] = 1, again = true;
+                held += layer.experts * layer.passes, left -= layer.experts;
+                break;
+            }
+            if (again) continue;
+            double squares = 0.0;
+            for (int l = a; l < b; ++l)
+                if (!full[static_cast<size_t>(l - a)])
+                    squares += layers[static_cast<size_t>(l)].experts * layers[static_cast<size_t>(l)].passes * layers[static_cast<size_t>(l)].passes;
+            if (weight > 0.0) held += left * (squares / weight);
+        }
+        const double lacking = left >= experts ? experts - left : passed - held;   // room to spare: nothing is uploaded
         constexpr double kAll = std::numeric_limits<double>::infinity();
         return Part{experts > 0.0 ? room / experts : room < 0.0 ? -kAll : kAll,
-                    (b - a) / card.speed, card.link > 0.0 ? (experts - std::max(room, 0.0)) / card.link : 0.0};
+                    work / card.speed, card.link > 0.0 ? lacking / card.link : 0.0};
     };
     const auto both = [&](int cut) {
         const Part a = part(0, cut, first), b = part(cut, n, second);
