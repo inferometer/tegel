@@ -30,6 +30,31 @@ def test_package_includes_bench_device_helper(tmp_path, windows):
     assert f"bin/basalt-device{suffix}" in executables
 
 
+def test_package_holds_the_pinned_client(tmp_path, monkeypatch):
+    def fetch(release, platform, folder, sha256):
+        assert (release.version, sha256) == (package.INFEROMETER, package.INFEROMETER_SHA256[platform])
+        folder.mkdir()
+        for name in ("inferometer", "ibgpu", *papers):
+            (folder / name).touch()
+    monkeypatch.setattr(package.bench_client, "fetch", fetch)
+    papers = package.bench_client.PAPERS
+    top = f"bin/inferometer-{package.INFEROMETER}/"
+    assert {(rel, exe) for _, rel, exe in package.client(tmp_path, "linux-x64")} == {
+        (top + "inferometer", True), (top + "ibgpu", True), (top + "LICENSE", False), (top + "THIRD_PARTY_NOTICES.md", False)}
+    assert package.client(tmp_path, "windows-arm64") == []
+    papers = ("LICENSE",)
+    (tmp_path / "x").mkdir()
+    with pytest.raises(SystemExit, match="THIRD_PARTY_NOTICES"):
+        package.client(tmp_path / "x", "linux-arm64")
+
+
+def test_a_client_that_differs_from_the_pin_stops_the_packing(tmp_path, monkeypatch):
+    monkeypatch.setattr(package.bench_client, "read_url", lambda url, out, *_: out.write(b"another archive"))
+    with pytest.raises(SystemExit, match="does not match its checksum"):
+        package.client(tmp_path, "linux-x64")
+    assert list(tmp_path.iterdir()) == []
+
+
 def folder(tmp_path):
     a, meta = tmp_path / "a", tmp_path / "meta"
     a.mkdir(); meta.mkdir()

@@ -740,3 +740,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+Inferometer (https://github.com/inferometer/inferometer)
+The benchmark client `inferometer` and its helper `ibgpu`, unchanged programs of its release, in the
+bin/inferometer-VERSION/ folder of Tegel's release archives and container image; they are no part of
+the source tree. That folder's LICENSE (MIT) and THIRD_PARTY_NOTICES.md hold the notices of the client
+and of the libraries in it.
+================================================================================
