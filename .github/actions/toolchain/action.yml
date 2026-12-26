@@ -54,7 +54,7 @@ runs:
       shell: bash
       run: |
         sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
-        sudo apt-get install -y --no-install-recommends ninja-build g++-13
+        sudo apt-get install -y --no-install-recommends ninja-build g++-13 bison flex
         cuda=/usr/local/cuda-${{ steps.cuda.outputs.short }}
         echo "$cuda/bin" >> "$GITHUB_PATH"
         {
@@ -63,6 +63,20 @@ runs:
           echo CXX=g++-13
           echo CUDAHOSTCXX=g++-13
         } >> "$GITHUB_ENV"
+
+    # Ubuntu 22.04's assembler does not know AVX-VNNI-INT8 (vpdpbssd)
+    - name: A newer assembler (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -sSfLO --retry 3 https://ftpmirror.gnu.org/binutils/binutils-2.42.tar.xz
+        echo "f6e4d41fd5fc778b06b7891457b3620da5ecea1006c6a4a41ae998109f85a800  binutils-2.42.tar.xz" | sha256sum -c
+        tar -xf binutils-2.42.tar.xz && cd binutils-2.42
+        ./configure --prefix="$RUNNER_TEMP/gas" --disable-gdb --disable-gdbserver --disable-gprofng --disable-gprof --disable-ld \
+          --disable-gold --disable-sim --disable-nls --disable-werror --without-zstd MAKEINFO=true > configure.log
+        make -s -j "$(nproc)" all-gas > make.log && make -s install-gas >> make.log
+        echo "$RUNNER_TEMP/gas/bin" >> "$GITHUB_PATH"
 
     - name: Cache CUDA toolkit (Windows)
       id: cuda-win-cache
