@@ -20,6 +20,8 @@ a GTX 10 card.
 - **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+- **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
+  prompt has none yet. 601 tokens took 1,203 ms, against 1,172 ms with the fixed rule before (RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f).
 
 Tokens per second for one conversation, the prompt read cold, then 128 tokens written; means of three runs:
 
@@ -150,11 +152,13 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` keeps the tools in the prompt and asks for an answer without them. When the request offers no
   tools, or with `none`, a call stays in the thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
+  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
+  rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
   and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
   The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
+  If the retry stops or hits the token limit without an answer or a call, the original rejected text appears once.
   If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
@@ -192,7 +196,7 @@ rate that falls with the length.
 `--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
 use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
-both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
+both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a community run with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory

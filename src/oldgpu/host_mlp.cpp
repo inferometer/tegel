@@ -34,7 +34,7 @@ size_t lay_out(M& m, F f) {
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-constexpr double kSlow = 2.5;   ///< the CPU's time for an MLP's few rows over a copy's from which the link takes them all
+constexpr double kSlow = 2.5;   ///< the CPU's time for an MLP's single row over a copy's from which the link takes them all
 
 /// `to` follows `seen` by a quarter; the first one sets it.
 void follow(double& to, double seen) { to = to == 0 ? seen : to + (seen - to) / 4; }
@@ -117,9 +117,9 @@ void HostMlps::copied(Place& p) {
 }
 
 bool HostMlps::send_ahead(int i, int rows, bool card, double now, std::string& err) {
-    const Pace& pace = pace_[rows];
+    const struct { double cpu, between; } pace{pace_.cpu_byte(rows), between_[rows]};
     const int n = static_cast<int>(mlps_.size());
-    if (pace.cpu == 0) return true;   // the CPU has not shown its time for so many rows
+    if (pace.cpu == 0) return true;   // the CPU has not shown its time yet
     for (int place = 0; place < 2; ++place) {
         Place& p = places_[place];
         const Place& other = places_[place ^ 1];
@@ -149,22 +149,23 @@ bool HostMlps::few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::str
     const double now = now_s();
     const Held& h = mlps_[static_cast<size_t>(i)];
     if (i <= walk_at_ || rows != walk_rows_) {   // a new walk
-        if (walk_at_ >= 0) walked(walk_rows_, now - walk_from_);
+        if (walk_at_ >= 0 && walk_rows_ == 1) walked(now - walk_from_);
         walk_from_ = now, walk_rows_ = rows;
     }
     walk_at_ = i;
     card = false;
     // While the CPU computes one MLP the link fills both places at most, so a CPU that needs kSlow copies' time has no
-    // part in so many rows: one MLP shows it, and no walk is spent on it.
-    if (Trial& t = trial_[rows]; t.way != kLink && pace_[rows].cpu > kSlow * link_byte_) t = Trial{kLink, kLink, {}, 0, 0};
-    const Way way = trial_[rows].way;
+    // part in single rows: one MLP shows it, and no walk is spent on it.
+    if (rows == 1 && trial_.way != kLink && pace_.timed(1) > kSlow * link_byte_) trial_ = Trial{kLink, kLink, {}, 0, 0};
+    const Way way = rows == 1 ? trial_.way : pace_.way(rows, link_byte_);
     if (way == kCpu) return true;
     if (way == kLink) return card = true, on_card(i, s, m, err);
+    const double cpu = pace_.cpu_byte(rows);
     for (Place& p : places_) {
         if (p.holds != i) continue;
         // there already, or nearer than the CPU's own time for it
         if (cudaEventQuery(p.ready) == cudaSuccess) copied(p), card = true;
-        else card = p.due - now < pace_[rows].cpu * static_cast<double>(h.bytes);
+        else card = p.due - now < cpu * static_cast<double>(h.bytes);
         p.wanted = false;
         if (!card) continue;
         m = h.m;
@@ -176,19 +177,19 @@ bool HostMlps::few(int i, int rows, cudaStream_t s, Mlp& m, bool& card, std::str
     return true;
 }
 
-void HostMlps::walked(int rows, double s) {
-    Trial& t = trial_[rows];
+void HostMlps::walked(double s) {
+    Trial& t = trial_;
     if (t.left == 0) {
         if (++t.settled < kEvery) return;
         t = Trial{kCpu, t.best};   // the trial again, every way timed anew: the CPU by one MLP where it was too slow
-        if (pace_[rows].cpu > kSlow * link_byte_) pace_[rows].cpu = 0;
+        if (pace_.timed(1) > kSlow * link_byte_) pace_.forget(1);
         return;
     }
     if (t.left < kWalks) t.least[t.way] = t.least[t.way] == 0 ? s : std::min(t.least[t.way], s);
     if (--t.left > 0) return;
     // the next way; the link alone only where a copy takes no longer than the CPU: otherwise both together beat it
     Way next = static_cast<Way>(t.way + 1);
-    if (next == kLink && pace_[rows].cpu < link_byte_) next = kWays;
+    if (next == kLink && pace_.timed(1) < link_byte_) next = kWays;
     if (next < kWays) {
         t.way = next, t.left = kWalks;
         return;
@@ -226,10 +227,9 @@ bool HostMlps::run(int i, const float* x, float* y, int rows, int threads, std::
     if (!r.ok()) return err = r.message, false;
     if (rows > kFew) return true;
     // the pace of a few rows: this MLP's time, and the layers' since the MLP before it in the same round
-    Pace& pace = pace_[rows];
-    if (last_ >= 0 && last_ < i && last_rows_ == rows) follow(pace.between, from - left_);
+    if (last_ >= 0 && last_ < i && last_rows_ == rows) follow(between_[rows], from - left_);
     left_ = now_s(), last_ = i, last_rows_ = rows;
-    follow(pace.cpu, (left_ - from) / static_cast<double>(mlps_[static_cast<size_t>(i)].bytes));
+    pace_.cpu_took(rows, (left_ - from) / static_cast<double>(mlps_[static_cast<size_t>(i)].bytes));
     return true;
 }
 

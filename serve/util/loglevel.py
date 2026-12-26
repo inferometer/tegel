@@ -4,6 +4,7 @@ Markers, one per kind of writer:
   engine   basalt <area>: <text>            info
            basalt <area>: warning: <text>   warning
            basalt <area>: error: <text>     error      (older engines: "basalt warning: <text>", "basalt error: <text>")
+  program  tegel <command>: ...              as the engine's (`tegel serve`, `tegel doctor` and `tegel config`)
   server   [server] <text>                  info
            [server] warning: <text>         warning    (a startup block line reads `warning  <text>`)
            [server] error: <text>           error
@@ -19,7 +20,7 @@ STAMP_FORMAT = "%m-%d %H:%M:%S "       # what the server puts before each engine
 STAMP = re.compile(r"\d\d-\d\d \d\d:\d\d:\d\d ")
 INFO, WARN, ERR = "info", "warn", "err"
 _NAMES = {"warning": WARN, "error": ERR}
-ENGINE = re.compile(r"(?P<tag>basalt(?:-[a-z]+)?(?: [\w-]+)*):(?: (?P<lvl>warning|error):)? (?P<text>.*)", re.S)
+ENGINE = re.compile(r"(?P<tag>(?:basalt|tegel)(?:-[a-z]+)?(?: [\w-]+)*):(?: (?P<lvl>warning|error):)? (?P<text>.*)", re.S)
 LEGACY = re.compile(r"basalt (?P<lvl>warning|error): (?P<text>.*)", re.S)
 SERVER = re.compile(r"\[server\] (?:(?P<lvl>warning|error)(?:: | {2,}))?")
 TRACEBACK = "Traceback (most recent call last):"

@@ -8,6 +8,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/routing.hpp"
+#include "oldgpu/window.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -152,6 +153,9 @@ bool Stage::buffers(std::string& err) {
         !take(history_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.conv_floats()), "the recurrent state", err) ||
         (n_attn_ > 0 && !take(kv_, kv_bytes_ / 2, "the KV cache", err)))
         return false;
+    if (s_.window > 1 && !(take(before_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats() + shape_.conv_floats()) * 4, "a window's state", err) &&
+                           take(window_proj_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj()), "a window's state", err)))
+        return false;
     if (!(take(proj_, P * std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)}), what, err) &&
           take(in_, P * std::max(cols, 2 * kv), what, err) && take(steps_, P * static_cast<size_t>(shape_.heads) * 2, what, err) &&
           take(mix_, P * std::max(inner, q), what, err)))
@@ -164,7 +168,7 @@ bool Stage::buffers(std::string& err) {
         if (!take(p, row * static_cast<size_t>(attend_rows_), what, err)) return false;
         parts_ = p;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err))) return false;
+    if (head_.w && (!take(logits_, static_cast<size_t>(s_.window) * static_cast<size_t>(g_.n_vocab), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err))) return false;
     if (s_.first == 0 && !take_host(emb_h_, R * E, err)) return false;
     // the CPU computes experts for a few rows only
     return take_host(ids_h_, R * k, err) && take_host(off_h_, R * k, err) && take_host(h_h_, F * E, err) && take_host(pairs_h_, F * k * E, err);
@@ -218,6 +222,7 @@ bool Stage::open_experts(std::string& err) {
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.stream = stream_;
+    e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
     // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
@@ -253,6 +258,7 @@ bool Stage::open(const Setup& s, std::string& err) {
 
 bool Stage::reset(std::string& err) {
     const core::OnDevice on(s_.device);
+    decoded_ = logit_rows_ = 0;
     std::vector<core::DeviceRegion> r;
     running_state(r);
     for (const core::DeviceRegion& x : r)
@@ -294,10 +300,12 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 bool Stage::mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err) {
     float* scan = scan_ + static_cast<size_t>(l.state) * static_cast<size_t>(shape_.scan_floats());
     float* history = history_ + static_cast<size_t>(l.state) * static_cast<size_t>(shape_.conv_floats());
-    if (!dense_.run(stream_, l.in, x, proj_, rows, cores, err)) return false;
-    mamba_inputs(proj_, l.mamba, shape_, history, rows, in_, steps_, stream_);
+    // a window's rows of the projection stay where keep() finds them
+    float* proj = decoded_ > 1 ? window_proj_ + static_cast<size_t>(l.state) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj()) : proj_;
+    if (!dense_.run(stream_, l.in, x, proj, rows, cores, err)) return false;
+    mamba_inputs(proj, l.mamba, shape_, history, rows, in_, steps_, stream_);
     mamba_scan(in_, steps_, l.mamba.d, shape_, scan, rows, mix_, stream_);
-    mamba_gate_norm(mix_, proj_, l.mamba.norm, g_.rms_eps, shape_, rows, stream_);
+    mamba_gate_norm(mix_, proj, l.mamba.norm, g_.rms_eps, shape_, rows, stream_);
     return dense_.run(stream_, l.out, mix_, out, rows, cores, err);
 }
 
@@ -352,7 +360,10 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
+    if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
     if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
+    decoded_ = prompt ? 0 : rows, logit_rows_ = 0;
+    if (decoded_ > 1 && !copy_state(false, err)) return false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     const int64_t values = static_cast<int64_t>(rows) * g_.n_embd;
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
@@ -379,13 +390,42 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     return false;
 }
 
+bool Stage::copy_state(bool back, std::string& err) {
+    std::vector<core::DeviceRegion> now;
+    state_regions(scan_, history_, n_mamba_, shape_, now);
+    return good(basalt::oldgpu::copy_state(now, before_, back, stream_), "a window's state", err);
+}
+
+bool Stage::keep(int kept, std::string& err) try {
+    if (kept < 1 || kept > decoded_) return err = "rows to keep that the last forward did not decode", false;
+    if (kept == decoded_) return true;
+    decoded_ = kept;
+    const core::OnDevice on(s_.device);
+    if (!copy_state(true, err)) return false;
+    for (const Layer& l : layers_) {   // the kept rows again, from the projection's rows: the scan's bits do not depend on its calls
+        if (l.kind != 'M') continue;
+        const float* proj = window_proj_ + static_cast<size_t>(l.state) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj());
+        mamba_inputs(proj, l.mamba, shape_, history_ + static_cast<size_t>(l.state) * static_cast<size_t>(shape_.conv_floats()), kept, in_, steps_, stream_);
+        mamba_scan(in_, steps_, l.mamba.d, shape_, scan_ + static_cast<size_t>(l.state) * static_cast<size_t>(shape_.scan_floats()), kept, mix_, stream_);
+    }
+    return good(cudaGetLastError(), "a window's state", err);
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
 bool Stage::logits(int row, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    rms_norm(x_ + static_cast<size_t>(row) * static_cast<size_t>(g_.n_embd), output_norm_, 1, g_.n_embd, g_.rms_eps, h_, stream_);
-    if (!dense_.run(stream_, head_, h_, logits_, 1, false, err) ||
-        !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(g_.n_vocab) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err))
-        return false;
-    std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
+    const size_t V = static_cast<size_t>(g_.n_vocab);
+    // a window's rows over one read of the matrix; any other forward's row alone
+    const int rows = decoded_ > 1 ? decoded_ : 1, first = decoded_ > 1 ? 0 : row;
+    if (decoded_ <= 1 || logit_rows_ == 0) {
+        rms_norm(x_ + static_cast<size_t>(first) * static_cast<size_t>(g_.n_embd), output_norm_, rows, g_.n_embd, g_.rms_eps, h_, stream_);
+        if (!dense_.run(stream_, head_, h_, logits_, rows, false, err)) return false;
+        logit_rows_ = decoded_ > 1 ? rows : 0;
+    }
+    if (!good(cudaMemcpyAsync(logits_h_, logits_ + static_cast<size_t>(row - first) * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err)) return false;
+    std::memcpy(host, logits_h_, V * 4);
     return true;
 } catch (const std::exception& e) {
     err = e.what();

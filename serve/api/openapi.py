@@ -2,7 +2,7 @@
 
 The document is written to the routes the server answers; serve/tests/test_openapi.py holds the set of paths and
 operations it must cover, so a route added without a word here fails a test. A request's schema says what a client
-may send, the fields Basalt adds beyond OpenAI's own (the reasoning effort tiers, the thinking switches, the
+may send, the fields Tegel adds beyond OpenAI's own (the reasoning effort tiers, the thinking switches, the
 penalties) with them: a field a generation route's schema does not name is ignored, and the server's log says so
 (`unknown_fields`).
 The pages load Swagger UI and ReDoc from a CDN and ask them for `openapi.json` by a relative URL, so a server
@@ -20,7 +20,7 @@ OPENAPI = "3.1.0"
 
 # Why the server closed the thinking itself; absent when it ended on its own
 _WRAP_UP = {"type": "string", "enum": ["budget", "loop"],
-            "description": "why the server closed the thinking: the token budget, or a repeated token or code block"}
+            "description": "first thinking stop: the token budget, or a loop (repetition, code-block limit or reopening after a forced close)"}
 
 
 def _ref(name: str) -> dict:
@@ -41,13 +41,13 @@ def _sampling() -> dict:
             "rep_pen_slope": {"type": "number", "description": "ignored, with a warning in the log"},
             "grammar": {"type": "string", "description": "a GBNF grammar (--gbnf-grammar on)"},
             "grammar_schema": {"description": "a JSON schema the reply is held to (--gbnf-grammar on)"},
-            "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"}}
+            "session_id": {"type": "string", "description": "Tegel's own: the conversation the request continues"}}
 
 
 def _chat_sampling() -> dict:
     """`_sampling` and what only the chat routes take besides."""
     return {**_sampling(),
-            "relaxed_drafting": {"description": "Basalt's own: this request's --relaxed-drafting threshold, or false"},
+            "relaxed_drafting": {"description": "Tegel's own: this request's --relaxed-drafting threshold, or false"},
             "script_filter": {"type": "string", "enum": ["off", "auto", "ban-cjk", "ban-latin"]},
             "stop": _STOP,
             "stop_sequences": {"type": "array", "items": {"type": "string"}, "description": "Anthropic's `stop`"},
@@ -146,8 +146,8 @@ def _schemas() -> dict:
             "n": {"type": "integer", "enum": [1]}, "return_progress": {"type": "boolean"},
             "ignore_eos": _IGNORE_EOS, "logit_bias": _LOGIT_BIAS,
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
-            "repetition_penalty": {"type": "number", "description": "Basalt's own: the multiplier on the last `penalty_last_n` tokens' picks"},
-            "penalty_last_n": {"type": "integer", "description": "Basalt's own: the window `repetition_penalty` reads"},
+            "repetition_penalty": {"type": "number", "description": "Tegel's own: the multiplier on the last `penalty_last_n` tokens' picks"},
+            "penalty_last_n": {"type": "integer", "description": "Tegel's own: the window `repetition_penalty` reads"},
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "tools": {"type": "array", "items": _ref("ChatTool")},
             "tool_choice": {"description": "\"auto\", \"none\", \"required\", one tool, or `{\"type\": \"allowed_tools\", \"mode\": ..., \"tools\": [...]}`"},
@@ -159,8 +159,8 @@ def _schemas() -> dict:
             "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
             "reasoning": {"type": "object", "description": "`effort` as `reasoning_effort`; `enabled: false` leaves thinking off"},
             "chat_template_kwargs": {"type": "object"},
-            "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
-            "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
+            "thinking": {"type": "boolean", "description": "Tegel's own: the thinking switch a request names"},
+            "thinking_temperature": {"type": "number", "description": "Tegel's own: the thinking block's sampling"},
             "enable_thinking": {"type": "boolean", "description": "llama.cpp's name for `thinking`"}},
             "required": ["messages"], "additionalProperties": True},
         "ChatCompletion": {"type": "object", "properties": {
@@ -400,8 +400,8 @@ def spec(version: str | None = None) -> dict:
     """The document. `version` is the engine's build when the server knows one, else None."""
     return {
         "openapi": OPENAPI,
-        "info": {"title": "Basalt", "version": version or "0",
-                 "summary": "a local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
+        "info": {"title": "Tegel", "version": version or "0",
+                 "summary": "a local inference engine for older NVIDIA cards, based on Basalt: one OpenAI-shaped server, three APIs",
                  "license": {"name": "MIT"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
         "security": [{"bearerAuth": []}, {"apiKey": []}],
@@ -433,7 +433,7 @@ _DOCS = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Basalt API — {title}</title>
+<title>Tegel API — {title}</title>
 {head}
 </head>
 <body>

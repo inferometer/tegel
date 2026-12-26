@@ -2,6 +2,8 @@
 // run by serve/config_check.py without starting the server.
 #include "doctor.hpp"
 
+#include "help.hpp"
+
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
@@ -14,8 +16,8 @@
 namespace basalt::program::cli {
 
 int config_subcommand(int argc, char** argv) {
-    constexpr const char* kTag = "basalt config";
-    const char* usage = "usage: basalt config check FILE [--json] [--python PY]";
+    constexpr const char* kTag = BASALT_PROGRAM " config";
+    const char* usage = "usage: " BASALT_PROGRAM " config check FILE [--json] [--python PY]";
     if (argc < 4 || std::strcmp(argv[2], "check") != 0) {
         basalt::log::error(kTag, "%s", usage);
         return 2;

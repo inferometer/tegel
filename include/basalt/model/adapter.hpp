@@ -106,6 +106,7 @@ struct LoadRequest {
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
+    double prefill_cpu_share = -1.0;  ///< --prefill-cpu-share, 0 to 1 (below 0: not given)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
@@ -702,6 +703,8 @@ public:
     virtual size_t kernel_stack_limit_bytes() const { return 0; }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
+    /// Whether the CPU computes a part of a long prompt's experts that stream (--prefill-cpu-share).
+    virtual bool shares_prompt_experts() const { return false; }
     /// Whether this build has the model's kernels for cards before sm_80 too (GTX 10, GTX 16, RTX 20). A build for older cards
     /// compiles upstream's for sm_80 and sm_86 only, so just a model with a runtime of its own there says yes.
     virtual bool before_sm80() const { return false; }

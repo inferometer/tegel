@@ -54,7 +54,7 @@ void usage(const std::string& engine) {
     // the engine's flags are defined once, in the engine: print its own help
     std::string bin = engine.empty() ? engine_default() : engine;
     if (!bin.empty() && fs::exists(bin)) {
-        std::printf("\nEngine flags (passed to basalt):\n");
+        std::printf("\nEngine flags (passed to tegel):\n");
         std::fflush(stdout);
         if (const auto help = basalt::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
     }

@@ -344,6 +344,27 @@ int read_ahead_cases() {
     UnmapViewOfFile((void*) base);
 #else
     munmap((void*) base, (size_t) bytes);
+    const int again = ::open(path.c_str(), O_RDONLY);
+    (void) fsync(again);
+    (void) posix_fadvise(again, 0, 0, POSIX_FADV_DONTNEED);
+    void* view = mmap(nullptr, (size_t) bytes, PROT_READ, MAP_PRIVATE, again, 0);
+    ::close(again);
+    if (view != MAP_FAILED) {
+        std::vector<unsigned char> in((size_t) bytes / (size_t) sysconf(_SC_PAGE_SIZE) + 1);
+        const auto cached = [&] {
+            (void) mincore(view, (size_t) bytes, in.data());
+            size_t n = 0;
+            for (const unsigned char c : in) n += c & 1;
+            return n;
+        };
+        const bool dropped = cached() == 0;   // a file system in RAM keeps its pages
+        advise_random(view, bytes);
+        (void) *(const volatile unsigned char*) ((const uint8_t*) view + bytes / 2);
+        const bool one = !dropped || cached() == 1;
+        std::printf("read-ahead %-58s -> %s\n", "a touched page of a range advised as random", !dropped ? "not checked here" : one ? "read alone" : "not alone   <-- WRONG");
+        fail |= !one;
+        munmap(view, (size_t) bytes);
+    }
 #endif
     std::error_code ec;
     std::filesystem::remove(path, ec);

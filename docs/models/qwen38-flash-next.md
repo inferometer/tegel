@@ -15,7 +15,7 @@ uv tool run --from huggingface-hub hf download ISTA-DASLab/Qwen3.8-Flash-Next-GS
 ```
 
 The download is 76 GB in two files and the pack 78 GB, so 154 GB of disk while both are there. The pack does not need the GGUFs. Its
-experts take 40 GiB, and those the cards do not hold must fit in the free RAM. The [speeds](../../README.md#speed) were measured
+experts take 40 GiB, and those the cards do not hold must fit in the free RAM. The [speeds](../oldgpu/SPEED.md) were measured
 with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `model`.
 
 - **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
