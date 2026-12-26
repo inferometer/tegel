@@ -78,7 +78,8 @@ runs:
       with:
         cuda: ${{ inputs.cuda-version }}
         method: network
-        sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev"]'
+        # up to 12.9 the compiler's package holds what 13 has as crt and nvvm
+        sub-packages: ${{ startsWith(inputs.cuda-version, '12.') && '["nvcc", "cudart", "cublas_dev", "nvrtc_dev"]' || '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev"]' }}
         use-github-cache: true
 
     - name: Configure cached CUDA environment (Windows)
