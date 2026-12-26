@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Packs a built tree into the release archive: basalt-<tag>-<platform>.tar.gz (linux-*) or .zip (windows-*).
+"""Packs a built tree into the release archive: tegel-<tag>-<platform>-<cards>.tar.gz (linux-*) or .zip (windows-*).
 
-Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
-executables, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
+Run from a tree that has been built (bin/tegel is there). The archive holds one top-level directory with the
+program, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
 pyproject.toml and uv.lock (`uv sync` in the unpacked folder makes the server's environment), the licences and the docs.
 No CUDA libraries and no Python environment are packed. bin/inferometer-VERSION/ is the benchmark client `tegel bench` runs, with
 its helper and licences: the release INFEROMETER pins, downloaded here and checked against the pinned sum.
 
-    python tools/package_release.py --tag v0.3.1 --platform linux-x64 [--root DIR] [--out DIR]
+    python tools/package_release.py --tag v0.10.0-tegel.1 --platform linux-x64 --cards gtx10 [--root DIR] [--out DIR]
     python tools/package_release.py --client-into bin --platform linux-x64      (the client alone, for the container image)
 
-Prints the archive's path.
+Without a tag the archive is named after the commit. Prints the archive's path.
 """
 from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -32,7 +33,8 @@ INFEROMETER_SHA256 = {                      # of the release's archives; Inferom
     "windows-x64": "5e631ee71b9f5418752f8130471041432ea126f9db91e1beca3d168866bc56ec",
 }
 
-EXECUTABLES = ("tegel", "basalt", "basalt-bench", "basalt-device", "basalt-vision")
+EXECUTABLES = ("tegel",)                    # without the image encoder: pictures do not run on old cards yet
+CARDS = ("gtx16-rtx20-rtx30", "gtx10")      # what a build's kernels are for (release.yml)
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "tools/migrations/config_v1_to_v2.py")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
@@ -86,9 +88,10 @@ def client(into: Path, platform: str) -> list[tuple[Path, str, bool]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--tag", help="the release tag, v<major>.<minor>.<patch>")
+    ap.add_argument("--tag", help="the release tag, v<major>.<minor>.<patch>[-<suffix>]; empty: a test build of this commit")
     ap.add_argument("--platform", required=True,
                     choices=("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"))
+    ap.add_argument("--cards", choices=CARDS, help="the cards the program was built for")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
     ap.add_argument("--client-into", type=Path, metavar="DIR", help="only fetch the benchmark client into a folder of DIR")
@@ -96,16 +99,19 @@ def main() -> int:
     if a.client_into:
         client(a.client_into, a.platform)
         return 0
-    if not a.tag:
-        ap.error("--tag is required")
-    if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
-        sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
+    if not a.cards:
+        ap.error("--cards is required")
     cmake_text = (a.root / "CMakeLists.txt").read_text(encoding="utf-8")
     version = re.search(r"project\(basalt VERSION (\S+)", cmake_text)
+    if not a.tag and version:
+        commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=a.root, capture_output=True, text=True, check=True)
+        a.tag = f"v{version.group(1)}-dev.{commit.stdout.strip()}"
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
+        sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
     if not version or a.tag[1:].split("-")[0] != version.group(1):
         sys.exit(f"package_release: tag {a.tag} does not match the CMakeLists version {version and version.group(1)}")
     windows = a.platform.startswith("windows")
-    top = f"basalt-{a.tag}-{a.platform}"
+    top = f"tegel-{a.tag}-{a.platform}-{a.cards}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
     fetched = tempfile.TemporaryDirectory()             # gone when the packing ends

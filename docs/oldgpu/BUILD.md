@@ -322,7 +322,7 @@ cmake --build build-modern --target tegel_arch_coverage && mv bin/tegel basalt-m
 ```
 
 Run the Python tests with pytest from the repository root. `python -m unittest` skips three modules that hold plain test
-functions (`serve/tests/test_signal_isolation.py`, `tools/test_model_metadata.py`, `tools/test_release_manifest.py`), and
+functions (`serve/tests/test_signal_isolation.py`, `tools/test_model_metadata.py`, `tools/test_package_release.py`), and
 the server's own environment has no pytest:
 
 ```sh
