@@ -17,7 +17,7 @@ The last two are dense: they have no experts.
 | Technique | Q4 | FN | NC | NT | IK | 27B | MG |
 |---|---|---|---|---|---|---|---|
 | [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | **COULD** | - | - | - |
-| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | **COULD** (a) | yes | yes | yes | - | - |
+| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | yes (a) | yes | yes | yes | - | - |
 | [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
 | [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
 | [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
@@ -50,7 +50,7 @@ The last two are dense: they have no experts.
 | [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | tried (i) |
 | [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
 
-- (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
+- (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
 - (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
 - (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
@@ -83,8 +83,8 @@ VRAM?
 
 ### 2 CPU computes some of a prompt's experts
 - **What:** in a prompt chunk many experts have only a few rows. The CPU computes those while the link brings the others.
-- **When:** experts are in RAM and the link holds the card up: short turns above all. Expert types IQ4_XS, IQ4_NL, Q4_K, Q4_0 or MXFP4 (`covers()` in
-  `src/oldgpu/prompt_host.cpp`), and a CPU with AVX2.
+- **When:** experts are in RAM and the link holds the card up: short turns above all. Expert types IQ4_XS, IQ4_NL, Q4_K, Q4_0, MXFP4, IQ3_S, IQ3_XXS,
+  IQ2_S, IQ2_XS, IQ2_XXS or Q2_0 (`covers()` in `src/oldgpu/prompt_host.cpp`), and a CPU with AVX2.
 - **Where:** `RoutedExperts::beside()`, `src/oldgpu/host_share.hpp`; Qwen4 `choose_host()` in its own runtime.
 - **Measured,** time to read new tokens in a kept chat, before and after:
 
@@ -93,6 +93,8 @@ VRAM?
   | Qwen4, RTX 3070 | 134 / 704 | 460 / 755 ms | 271 / 562 ms | 632bc045f, b79ed9a39 |
   | Qwen4, GTX 1080 (PCIe x8) | 134 / 404 | 902 / 1,339 ms | 549 / 837 ms | 26b0ec12d, 214b5977c |
   | Inkling, GTX 1080 (PCIe x8), cold | 99 / 399 | 1,528 / 2,798 ms | 1,175 / 2,277 ms | 9a91f20fa, 8dc8f5ae7 |
+  | Flash-Next, RTX 3070 | 134 / 404 / 704 | 1,222 / 1,953 / 2,118 ms | 746 / 1,245 / 1,483 ms | 8fa78bdf2 |
+  | Flash-Next, RTX 3070 with RTX 2070 SUPER, split | 134 / 404 / 704 | 654 / 1,175 / 1,316 ms | 540 / 981 / 1,192 ms | 8fa78bdf2 |
 
 - **How much:** by the measured times of the links, the CPU and the card, so that the slowest of the three ends soonest (`HostShare`). Count the card:
   on a GTX 1080 the experts' products of Inkling took 5.8 s of a 16 s chunk and the uploads 1.8 s, and a share helps there because it takes
@@ -105,7 +107,9 @@ VRAM?
   300 to 8,000 tokens between 2.1 % faster and 0.7 % slower.
 - **By hand:** `--prefill-cpu-share`.
 - **Output:** same bits; the CPU does the card's integer arithmetic.
-- **Gap, Flash-Next:** needs CPU prompt kernels for IQ2, IQ3 and Q2_0. Chunks of several sums have no CPU part either.
+- **Beside a helper** (10): in Qwen4's runtime the CPU's part is chosen first, by what both links bring together, and the two cards divide the rest.
+- **Gap, Qwen4 and Flash-Next:** a chunk with over 20,480 expert outputs (2,560 and 2,048 rows) is added up in several sums, its experts in ascending
+  order. The CPU's experts would lie in all of the sums, and each sum would have to wait for its own.
 
 ### 3 CPU and link share a token's misses
 For each layer of a written token, the CPU computes some missing experts and the link brings the others, so that both end together. It times itself.
@@ -341,7 +345,7 @@ the ones it copies, not for a whole chunk: a system short of RAM drops pages bef
 ### 26 Page-locked memory, huge pages
 The link is fast only from page-locked RAM: `src/oldgpu/ram_experts.*` for experts, `HostMlps` for MLPs. No huge pages there: locking can take ten
 times as long, and reading is hardly faster. Parked chats do use them.
-AVX-512: technique 2 uses it where the CPU has it, for Q4_K, IQ4_XS, Q4_0, IQ4_NL and MXFP4, with the same bits (5eeccecb8). No model run has measured
+AVX-512: technique 2 uses it where the CPU has it, for every type it covers, with the same bits (5eeccecb8, 49764483a). No model run has measured
 it. The CPU's experts in 3 use AVX2 at most.
 
 ## For a new model
