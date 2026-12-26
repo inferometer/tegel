@@ -56,7 +56,7 @@ For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvc
 git clone https://github.com/inferometer/tegel
 cd tegel
 cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
-cmake --build --preset release                                   # bin/tegel, and .venv with the server's Python packages
+cmake --build --preset release                                  # bin/tegel, and .venv with the server's Python packages
 ```
 
 For GTX 10 the first `cmake` line names the older toolkit and its compiler:
