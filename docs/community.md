@@ -10,8 +10,10 @@ bin/tegel bench --model models/Qwen4-35B-A3B-UD-IQ4_XS.basalt
 This starts a server of its own on a free port, waits until the model is loaded, runs the `inferometer` client against it, stops
 the server and shows the result. Stop any other server first: both would share the card's memory. Give the options you serve
 with, so that the numbers are yours: `--gpu`, `--gpu-mode`, `--max-context` and every other option of `tegel serve` and the engine.
-The default, Inferometer's `quick` profile, took 2 minutes after a 12 second start with Qwen4-35B-A3B on an RTX 3070; slower cards need
-more. `--config FILE` takes them from a [config file](configuration/index.md) with one model.
+`--config FILE` takes them from a [config file](configuration/index.md) with one model.
+
+The default, Inferometer's `quick` profile, took 2 minutes after a 12 second start with Qwen4-35B-A3B on an RTX 3070. Slower cards
+need more.
 
 A server that runs already is measured with `bin/tegel bench --endpoint http://127.0.0.1:8080` and keeps running. Nothing else
 should use it meanwhile.
