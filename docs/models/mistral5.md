@@ -16,6 +16,13 @@ a GTX 10 card.
   ones need `split`, and `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
   One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
   ([MEMORY.md](../oldgpu/MEMORY.md)).
+- **Helper or split on two 8 GB cards** (RTX 3070 with RTX 2070 SUPER, 300 tokens written after each prompt, a kept chat with the prompt
+  cache). With a helper at a context of 175,000 a turn comes sooner than on the split at 262,144: 6 to 7 % for 285 new tokens, 12 to
+  14 % for 601, and a cold prompt of 12,000 tokens 4 %; it writes 5.5 % faster. A cold prompt of 60,000 tokens took the helper 19 %
+  longer, since at that context it reads in chunks of 2,048 tokens (57d343f8a). So: a helper and a shorter context for chats of many
+  turns, the split for the full 262,144 or for long prompts read cold. The split reads a cold 60,000 tokens in 36.0 s and 12,000 in
+  10.0 s (e5f195c68). It divides the layers as the cards' free memory does, which is best for writing; `--gpu-share 18,10` gives the
+  faster card more of them and reads the 60,000 tokens in 29.2 s, while a turn of 285 new tokens then takes 3.5 to 6.6 % longer.
 - **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
 - **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain

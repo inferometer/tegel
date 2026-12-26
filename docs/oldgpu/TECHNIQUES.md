@@ -29,7 +29,8 @@ The last two are dense: they have no experts.
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
 | [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
-| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | tried | yes | - | - |
+| [10 Checkpoints inside a prompt without the second card's wait](#10-split-with-overlapping-chunks) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | tried | tried | yes | - | - |
 | [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | yes | **COULD** | **COULD** | **COULD** |
 | [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
@@ -202,6 +203,14 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   `src/models/qwen4exp/oldgpu_help_rule.hpp`, Flash-Next 130 new tokens 1,510 to 882 ms, RTX 3070 with RTX 2070 SUPER (88bc0a08e); the first 9 to 32
   tokens then come 1 to 4 % slower.
 - **Where:** `src/oldgpu/second_stage.hpp` (Nemotron), `behind.*` (27B). NemoChonk has a copy of the first. Same bits.
+- **Checkpoints on the way:** a long prompt leaves checkpoints at chunk ends, and the second card is a chunk behind. Waiting for it there
+  (`settle()`) stops the first card, and afterwards the second waits a chunk for new work. Instead each card copies its running state at
+  that chunk's end, and the checkpoint is taken from the copies while the next chunk runs: `Conversation::sets_aside()` and
+  `aside_copies()` in `src/model/conversation_session.*`. With one copy only one of two chunk ends in a row gets a checkpoint, with two
+  each does. Qwen4 keeps one copy, NemoChonk two (15 MiB a card, in the room the fit counts). NemoChonk, RTX 3070 with RTX 2070 SUPER,
+  context 262,144, a cold prompt of 60,000 tokens: read in 36.0 s, with the wait 42.8 s; 12,000 tokens: 10.0 against 11.5 s; turns in a
+  kept chat equal within 0.3 % (e5f195c68 against 7cbfffeb7). Same bits, and a chat that goes back to any of the checkpoints reads on with
+  the bits of a fresh read. Nemotron, Inkling, the 27B and Muse still wait.
 - **Inkling** runs its core layers three times, so a chunk crosses between the cards five times, through page-locked RAM (`wait()` of
   `second_stage.hpp`), and a long prompt is halved so that both cards work at once. Same bits for every cut. RTX 3070 with RTX 2070 SUPER, 8,191
   tokens: one card 4,122 ms, split 12 + 12 layers 4,686 ms, split 15 + 9 layers 4,017 ms; a token written in 24.2, 18.2 and 18.2 ms. With
@@ -220,8 +229,13 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Measured,** two unequal cards: NemoChonk with `--gpu-share 18,10` in place of its own cut, RTX 3070 with RTX 2070 SUPER: 14 % faster at 2,047 tokens, 17 % at 15,999,
   writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. Inkling, same pair, 8,191 tokens: the chosen cut (15) reads in
   4,066 and 4,058 ms, the best by hand (15) in 4,059, the cut by free VRAM (12) in 4,686 (c66ca724f; the last 81aa438ce).
-- **Gaps:** NemoChonk's helper has no cut, and its split, which it takes at long contexts, cuts by memory: a call with its layers and
-  `ahead = false`, and a test. Nemotron: the same call. The 27B is left: on two 8 GB cards memory leaves one or two cuts to choose from.
+- **NemoChonk's split stays cut by memory.** The rule was built and found the cut that reads fastest (27 of 44 blocks on the RTX 3070, in 5
+  of 5 starts), but there every turn writes slower: each card ranks the experts of its own layers, and a card with more layers holds a
+  smaller part of them (742 places for 9,216 experts against 977 for 7,168), so more tokens miss. Against the cut by memory (22 blocks),
+  context 262,144, both without the wait at checkpoints: a cold 60,000 tokens read in 29.2 against 36.0 s, but a turn of 285 new tokens and 300 written took 3.5 to 6.6 % longer
+  (hits 66.8 against 70.7 %), and still 0.8 to 2.4 % longer at 24 blocks (83de5c715 against 7cbfffeb7). Who mostly reads long prompts sets
+  the cut by hand: `--gpu-share 18,10`.
+- **Gaps:** NemoChonk's helper has no cut. The 27B is left: on two 8 GB cards memory leaves one or two cuts to choose from.
   Muse is left: under 4 % (calculated).
 
 ### 12 Output matrix on both cards
@@ -422,6 +436,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
 | A trial of three ways for each length of Muse's draft windows | 128 tokens took 26 to 29 % longer, RTX 3070 | 16 lengths, each timed by trial walks (1f94cf8b6); the rule in 8 needs none |
 | Muse's FP32 attention asks for four cache cells at a time (27) | GTX 1080: 7,999 tokens read 2.9 % faster, 1,999 tokens 2.0 %, writing equal; two runs each, which differ by up to 3.4 % | its attention is a small part of a prompt there; the drafter's layers were slower with it (5b691cdbf, not merged) |
+| NemoChonk's split cut by the cards' measured rates (11) | 27 of 44 blocks on the RTX 3070: cold 60,000 tokens read 19 % sooner, a turn of 285 new tokens 3.5 to 6.6 % later (83de5c715) | the card with more layers holds a smaller part of their experts, and writing misses more |
 | 16 rows in one pass of a window kernel | slower on RTX 20 and RTX 30 | not traced |
 | One launch for the three steps of a shared expert | 13.3 to 20.8 us, RTX 3070 | not traced |
 | Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |
