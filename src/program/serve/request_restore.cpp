@@ -81,6 +81,9 @@ void Request::respell_prompt() {
                 best = &stored;
             }
         });
+    runtime_.conversations->each_checkpoint_ids(want_cvec, [&](const std::vector<int32_t>& held) {
+        offer(held, [] { return std::string("a checkpoint parked in RAM"); });
+    });
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
