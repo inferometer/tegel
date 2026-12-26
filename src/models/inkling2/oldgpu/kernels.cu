@@ -297,6 +297,11 @@ __global__ void __launch_bounds__(MIX_THREADS) mix_kernel(MixArgs a) {
 // ---- the controllers -------------------------------------------------------------------------------------------------
 
 constexpr int CTRL_ROWS = 4, CTRL_THREADS = 256, CTRL_OUT = 32, CTRL_RANK = 64;
+// The up product of many rows: outputs a block, rows a block, rows of a group, and the fewest rows it takes. From times of
+// 512 rows on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 with the same bits: a block that reads its weights for 4 rows is
+// slower than a warp an output, for 8 rows equal, for 16 faster, for 64 about twice as fast, and past 128 rows little is left.
+constexpr int UP_OUT = 64, UP_ROWS = 128, UP_GROUP = 32, UP_MIN = 16;
+constexpr int WARP_STEPS = 5;   // of warp_sum(); the last four join sums of 2, 4, 8 and 16 lanes
 constexpr int CTRL_DOWN = 8;   // outputs a block of a chunk's down product
 struct CtrlArgs {
     Control c[4];
@@ -359,7 +364,7 @@ __global__ void __launch_bounds__(CTRL_THREADS) ctrl_down_kernel(CtrlArgs a) {
         v[0] * (1.0f / sqrtf(v[2] / (float) n + a.eps)) + v[1] * (1.0f / sqrtf(v[3] / (float) n + a.eps));
 }
 // CTRL_OUT outputs of controller y for four rows (z): a warp four of them, a lane two of the rank's values.
-__global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_kernel(CtrlArgs a) {
+__global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_few_kernel(CtrlArgs a) {
     __shared__ float r[CTRL_ROWS][CTRL_RANK];
     const Control& c = a.c[blockIdx.y];
     const int r0 = blockIdx.z * CTRL_ROWS, n = a.n, rows = min(CTRL_ROWS, a.rows - r0), rank = a.rank;
@@ -385,6 +390,57 @@ __global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_kernel(CtrlArgs a) {
             const size_t i = (size_t) (r0 + t) * n + o;
             const float x = c.cur[i];
             c.out[i] = (x - tanhf(f) * x) + tanhf(g) * c.msg[i];
+        }
+    }
+}
+
+// UP_OUT outputs of controller y for UP_ROWS rows (z): the block's weights lie in shared memory by columns and stay there
+// while its rows pass, UP_GROUP at a time; a thread has an output and every fourth row of a group. Its two sums over the
+// rank add in the order of the kernel above, where a warp has an output: lane l multiplies the rank's values l and l + 32,
+// and the lanes' sums are added 16, 8, 4, 2 and 1 lanes apart. A thread walks the lanes so that each sum meets its partner
+// at once: the bits are the same, and kernels_parity holds a hash of them.
+__global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_kernel(CtrlArgs a) {
+    static_assert(CTRL_RANK == 2 * WARP && CTRL_THREADS == UP_OUT * CTRL_ROWS && UP_GROUP % CTRL_ROWS == 0, "two values a lane, four rows at a time");
+    __shared__ float r[UP_GROUP][CTRL_RANK];
+    __shared__ float gain[CTRL_RANK][UP_OUT], forget[CTRL_RANK][UP_OUT];
+    const Control& c = a.c[blockIdx.y];
+    const int n = a.n, rank = a.rank, o0 = blockIdx.x * UP_OUT;
+    const int first = blockIdx.z * UP_ROWS, last = min(first + UP_ROWS, a.rows);
+    for (int i = threadIdx.x; i < UP_OUT * CTRL_RANK; i += CTRL_THREADS) {
+        const int o = o0 + i / CTRL_RANK, j = i % CTRL_RANK;
+        const bool live = o < n && j < rank;
+        gain[j][i / CTRL_RANK] = live ? c.gain[(size_t) o * rank + j] : 0.0f;
+        forget[j][i / CTRL_RANK] = live ? c.forget[(size_t) o * rank + j] : 0.0f;
+    }
+    const int at = threadIdx.x % UP_OUT, o = o0 + at;
+    for (int r0 = first; r0 < last; r0 += UP_GROUP) {
+        const int rows = min(UP_GROUP, last - r0);
+        __syncthreads();   // the group before is done with r[]
+        for (int i = threadIdx.x; i < UP_GROUP * CTRL_RANK; i += CTRL_THREADS) {
+            const int t = i / CTRL_RANK, j = i % CTRL_RANK;
+            r[t][j] = t < rows && j < rank ? a.work[((size_t) blockIdx.y * a.rows + r0 + t) * rank + j] : 0.0f;
+        }
+        __syncthreads();
+        if (o >= n) continue;
+        for (int t = threadIdx.x / UP_OUT; t < rows; t += CTRL_ROWS) {
+            float g[WARP_STEPS], f[WARP_STEPS];   // sums that wait for their partners, by the lanes they hold
+#pragma unroll
+            for (int k = 0; k < WARP / 2; ++k) {
+                // the lane of step k: the warp's last additions join neighbours, so the lanes come with their bits turned round
+                const int l = (k & 1) << 3 | (k & 2) << 1 | (k & 4) >> 1 | (k & 8) >> 3, m = l + WARP / 2;
+                const float u0 = r[t][l], u1 = r[t][l + WARP], u2 = r[t][m], u3 = r[t][m + WARP];
+                // lane l and the lane 16 on, each as the warp's lane writes its sum
+                const float ga = gain[l][at] * u0 + gain[l + WARP][at] * u1, gb = gain[m][at] * u2 + gain[m + WARP][at] * u3;
+                const float fa = forget[l][at] * u0 + forget[l + WARP][at] * u1, fb = forget[m][at] * u2 + forget[m + WARP][at] * u3;
+                float gs = ga + gb, fs = fa + fb;
+                int level = 0;
+#pragma unroll
+                for (; (k >> level & 1) != 0; ++level) gs += g[level], fs += f[level];
+                g[level] = gs, f[level] = fs;
+            }
+            const size_t i = (size_t) (r0 + t) * n + o;
+            const float x = c.cur[i];
+            c.out[i] = (x - tanhf(f[WARP_STEPS - 1]) * x) + tanhf(g[WARP_STEPS - 1]) * c.msg[i];
         }
     }
 }
@@ -473,7 +529,8 @@ void control_rows(const Control* c, int count, int rows, int n, int rank, float 
     a.n = n, a.rank = rank, a.rows = rows, a.eps = eps, a.work = work;
     if (rows <= CTRL_ROWS) ctrl_down_kernel<1><<<dim3(rank, count, 1), CTRL_THREADS, 0, st>>>(a);
     else ctrl_down_kernel<CTRL_DOWN><<<dim3(blocks(rank, CTRL_DOWN), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
-    ctrl_up_kernel<<<dim3(blocks(n, CTRL_OUT), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
+    if (rows < UP_MIN) ctrl_up_few_kernel<<<dim3(blocks(n, CTRL_OUT), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
+    else ctrl_up_kernel<<<dim3(blocks(n, UP_OUT), count, blocks(rows, UP_ROWS)), CTRL_THREADS, 0, st>>>(a);
     check("control");
 }
 void f32_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t st) {
