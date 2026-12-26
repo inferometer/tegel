@@ -1,7 +1,9 @@
 // tests/core/layer_cut_test.cpp - the layer a two-card split cuts at, from the cards' memory, speeds and links.
 #include "basalt/core/layer_cut.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <vector>
 
 namespace {
 int failed = 0;
@@ -35,6 +37,50 @@ int main() {
     check(slow.uploading > slow.computing, 1, "slow links set the pace");
     const basalt::core::LayerCut quick = basalt::core::layer_cut(moe, {160.0, 1.35, 1e9}, {160.0, 1.0, 1e9}, 1, 40);
     check(quick.uploading > quick.computing, 0, "the cards' work sets the pace");
+    // work and passes: 1.0 of each is the rule as it was, to the bit
+    {
+        std::vector<CutLayer> plain, ones;
+        for (int l = 0; l < 40; ++l) plain.push_back({1.0 + 0.01 * l, 9.0 + 0.3 * (l % 7)}), ones.push_back({plain.back().dense, plain.back().experts, 1.0, 1.0});
+        // the rule before the two fields, as it stood
+        const auto before = [&](const CutCard& card, int a, int b, double& computing, double& uploading) {
+            double room = card.room, experts = 0.0;
+            for (int l = a; l < b; ++l) room -= plain[static_cast<size_t>(l)].dense, experts += plain[static_cast<size_t>(l)].experts;
+            computing = (b - a) / card.speed, uploading = (experts - std::max(room, 0.0)) / card.link;
+        };
+        int others = 0;
+        for (const double room : {120.0, 200.0, 900.0})
+            for (const double link : {7.0, 40.0}) {
+                const CutCard first{room, 1.35, 10.0}, second{room, 1.0, link};
+                for (int at = 1; at < 40; ++at) {
+                    const basalt::core::LayerCut got = basalt::core::layer_cut(ones, first, second, at, at + 1);
+                    double c0, u0, c1, u1;
+                    before(first, 0, at, c0, u0), before(second, at, 40, c1, u1);
+                    others += got.first != at || got.computing != std::max(c0, c1) || got.uploading != std::max(u0, u1);
+                }
+            }
+        check(others, 0, "work 1 and passes 1 give the times of the rule before them");
+    }
+    {
+        // six layers that a chunk passes three times among twelve: their work and their uploads count three times
+        std::vector<CutLayer> looped(12, {1.0, 10.0});
+        for (int l = 3; l < 9; ++l) looped[static_cast<size_t>(l)].passes = 3.0;
+        check(cut(looped, {70.0, 1.0}, {70.0, 1.0}, 1), 6, "equal cards halve the passes, not the layers");
+        const basalt::core::LayerCut even = basalt::core::layer_cut(looped, {70.0, 1.0, 10.0}, {70.0, 1.0, 10.0}, 6, 7);
+        check(even.computing == 12.0, 1, "three passes of three layers and three single ones");
+        // the first card: 6 layers, 64 of 60 bytes fit; with 34 bytes of room after the dense 6, the looped layers hold more
+        const basalt::core::LayerCut tight = basalt::core::layer_cut(looped, {40.0, 1.0, 10.0}, {70.0, 1.0, 10.0}, 6, 7);
+        // room 34 of 60: weights 10, 10, 10, 30, 30, 30; a looped layer's part 34 * 30 / 120 = 8.5, a single one's 2.83; lacking over the passes
+        const double want = (3 * (10.0 - 34.0 * 10.0 / 120.0) + 3 * 3 * (10.0 - 34.0 * 30.0 / 120.0)) / 10.0;
+        check(tight.uploading > want - 1e-9 && tight.uploading < want + 1e-9, 1, "what a looped layer lacks is uploaded on every pass");
+        std::vector<CutLayer> heavy(4, {0.0, 10.0});
+        heavy[0].passes = 9.0;
+        // room 25 of 40: the layer of nine passes would get 25 * 90 / 120 = 18.75, more than its 10: it is whole, the others share 15
+        const basalt::core::LayerCut full = basalt::core::layer_cut(heavy, {25.0, 1.0, 10.0}, {100.0, 1.0, 10.0}, 4, 5);
+        check(full.uploading > 1.5 - 1e-9 && full.uploading < 1.5 + 1e-9, 1, "a layer holds at most its own experts");
+        std::vector<CutLayer> kinds(10, {1.0, 0.0});
+        for (int l = 0; l < 4; ++l) kinds[static_cast<size_t>(l)].work = 4.0;
+        check(cut(kinds, {100.0, 1.0}, {100.0, 1.0}, 1), 3, "layers of more work count as more");
+    }
     using basalt::core::chunk_count, basalt::core::longer_chunks_pay;
     check(static_cast<int>(chunk_count(4608, 2048, 512)), 2, "the last chunk takes what is left when it fits");
     check(static_cast<int>(chunk_count(4609, 2048, 512)), 3, "a chunk more when it does not");
