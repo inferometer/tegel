@@ -176,6 +176,8 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   same kind share the layers evenly. The second reads one prompt chunk while the first reads the next. `--gpu-share` sets the cut.
 - **One card.** The MLPs of the layers without room, spread evenly over the model, stay in page-locked memory. The CPU
   computes them for a single token; for a drafted window or a prompt chunk their matrices cross the bus.
+- **Copies.** Where the reply repeats text of the conversation, the server checks up to 32 copied tokens in one window; the
+  drafter's windows have up to 16.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
 - **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
@@ -202,6 +204,9 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   answer each, `--spec 0`: the even cut (26 and 26 layers) reads the prompt in 2.4 to 2.5 s and decodes at 16.4 tok/s; with all but
   one layer on the first card it is 3.8 s and 14.0 tok/s, with the same text. With `--spec 16` and that full first card one prompt
   gave 23.6 and 25.2 tok/s. The answer repeated parts of the document, so most drafts were kept (412 of 483); other chats gain less.
+- **Copies of 32 tokens** (commit 31a451e29 against 214b5977c): the server on the RTX 3070 alone, context 8,192, 39 MLPs in host
+  memory, asked to write a file of 2,742 tokens again with a change, 900 tokens of reply, two runs each, the same text: the
+  request took 56.5 s before and 47.3 s after. 624 of its 915 tokens came in whole copied windows.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat

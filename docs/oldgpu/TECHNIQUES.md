@@ -225,7 +225,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 ### 22 Lookup drafting
 - **What:** where the reply repeats earlier text, the tokens that followed there are checked in one window. No extra model, no VRAM.
 - **When:** files written again, quoted code. New text gains nothing. A window must cost far less than its rows one by one: 15.
-- **Where:** `src/spec`, `src/model/conversation_session.cpp`; the model gives `window_rows()` and `keep()`.
+- **Where:** `src/spec`, `src/model/conversation_session.cpp`; the model gives `window_rows()` and `keep()`, and `lookup_rows()` where a window of
+  copies may be longer than a drafted one.
 - **Measured,** a file written again / new text, against plain:
 
   | Model | Cards | Repeated | New text | Commit |
@@ -235,6 +236,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   | Flash-Next, 1,900 tokens before | RTX 3070 + RTX 2070 SUPER | x 1.59 | x 0.997 | 5988a11ac |
   | NemoChonk | the same, helper / split | x 1.59 / 1.50 | x 1.00 / 1.01 | 3cf8397c8 |
 
+- **Wider windows of copies:** Muse checks up to 32 copied tokens in one window, 16 before (`kLookup`). With MLPs in host memory a window costs one
+  crossing of them whatever its length. RTX 3070 alone, 39 of 52 MLPs in host memory, the server, a file of 2,742 tokens written again, 900 tokens,
+  two runs each: 56.5 s to 47.3 s for the request, the same text (31a451e29 against 214b5977c). 624 of the 915 tokens came in whole copied
+  windows, 39 of 16 rows before and 20 of 32 after. New text is equal (one card -1.5 %, two cards -0.6 %). The 27B's window has 4 rows.
+- **Sampled and constrained requests** widen their copies by what their own copies earned (`WideCopy`, upstream 8d3a3c66b). Not timed here.
 - **Output:** the same tokens. The bits of a row must not depend on the rows beside it.
 
 ### 23 Keep and replay recurrent state
