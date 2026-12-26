@@ -39,6 +39,7 @@ public:
         n_expert_ = n_expert;
         half_life_ = half_life;
         weight_ = 1.0;
+        kept_ = 0;
         const size_t n = static_cast<size_t>(n_layers * n_expert);
         heat_.assign(n, 0.0);
         slot_.assign(n, kNone);
@@ -75,6 +76,13 @@ public:
         if (weight_ < 1e200) return;
         for (double& h : heat_) h /= weight_;
         weight_ = 1.0;
+        for (Places& p : coldest_) p = {};
+        queue_all();
+    }
+
+    /// The first `places` places keep the experts they have: nothing else has a copy of those.
+    void keep(int64_t places) {
+        kept_ = static_cast<size_t>(places);
         for (Places& p : coldest_) p = {};
         queue_all();
     }
@@ -127,7 +135,7 @@ private:
         places_of(static_cast<size_t>(s)).push({heat_[k], s});
     }
     void queue_all() {
-        for (size_t s = 0; s < owner_.size(); ++s)
+        for (size_t s = kept_; s < owner_.size(); ++s)
             if (owner_[s] != kNobody) places_of(s).push({heat_[owner_[s]], static_cast<int32_t>(s)});
     }
     size_t key(int64_t layer, int64_t expert) const { return static_cast<size_t>(layer * n_expert_ + expert); }
@@ -144,6 +152,7 @@ private:
     std::vector<int32_t> size_;         // by place
     std::vector<int32_t> empty_;        // places without an expert, not lent
     std::vector<uint8_t> lent_;         // by place
+    size_t kept_ = 0;                   // the first places, never given out
     size_t sizes_ = 1;
     std::vector<Places> coldest_;       // by the resident's layer, then the place's size, then its card
     int32_t second_card_ = kNone;

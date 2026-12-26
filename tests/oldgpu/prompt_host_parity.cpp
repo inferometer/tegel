@@ -90,7 +90,8 @@ void compare(mmq::Context& context, QuantFormat f, int w_rows, int cols, const s
             }
             if (f == QuantFormat::IQ4_XS)
                 host::product_iq4_xs(we, w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), mine.data());
-            else if (host::product_scaled(f, we, w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), mine.data()))
+            else if (host::product_scaled(f, we, w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), mine.data()) ||
+                     host::product_low_bit(f, we, w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), mine.data()))
                 ;
             else
                 host::product_q4_k(we, w_rows, cols, codes.data(), reinterpret_cast<const uint16_t*>(scales.data()), mine.data());
@@ -140,6 +141,16 @@ int main() {
         }
         for (const int rows : {1, 3, 17, 70, 129, 600}) compare(context, f, 928, 2688, {rows}, 0, seed += 3), compare(context, f, 2304, 1152, {rows}, 0, seed += 3);
         for (size_t g = 0; g < groups.size(); g += 3) compare(context, f, 2304, 1152, groups[g], g < 11 ? groups[g][0] - 1 : 0, seed += 3);
+    }
+    // the types of two and three bits, in the shapes of Flash-Next's gate and up, and of its down
+    for (const QuantFormat f : {QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::Q2_0}) {
+        const int w_rows = f == QuantFormat::Q2_0 ? 2560 : 1280, cols = f == QuantFormat::Q2_0 ? 640 : 2560;
+        if (!mmq::fits(static_cast<int>(f), w_rows)) {
+            std::printf("  no prompt tiles for %s on this card\n", quant_format_name(f));
+            continue;
+        }
+        for (const int rows : {1, 3, 17, 70, 129, 600}) compare(context, f, w_rows, cols, {rows}, 0, seed += 3);
+        for (size_t g = 0; g < groups.size(); g += 3) compare(context, f, w_rows, cols, groups[g], g < 11 ? groups[g][0] - 1 : 0, seed += 3);
     }
     std::printf("%zu products compared\n", compared);
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");

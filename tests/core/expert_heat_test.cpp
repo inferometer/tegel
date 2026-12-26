@@ -56,6 +56,32 @@ int main() {
         check((got != ExpertHeat::kNone) == (!resident && mine > cold * ExpertHeat::kMargin), "the coldest gives way by the margin");
     }
 
+    // kept places: their experts stay through uses, a rescale, a loan of the others and a copy of the tier
+    ExpertHeat k;
+    const int K = 6;
+    k.open(L, E, S, ranked, {}, 2.0);
+    k.keep(K);
+    const auto stay = [&](const ExpertHeat& of, const char* what) {
+        for (int i = 0; i < K; ++i) check(of.slot_of(ranked[static_cast<size_t>(i)].first, ranked[static_cast<size_t>(i)].second) == i, what);
+    };
+    std::set<int32_t> given;
+    for (int t = 0; t < 20000; ++t) {
+        const int i = K + static_cast<int>(rng() % (L * E - K));
+        k.use(ranked[static_cast<size_t>(i)].first, ranked[static_cast<size_t>(i)].second, k.use_weight(0));
+        k.advance(1);
+        if (const int32_t s = k.take(ranked[static_cast<size_t>(i)].first, ranked[static_cast<size_t>(i)].second); s != ExpertHeat::kNone) given.insert(s);
+    }
+    check(static_cast<int>(given.size()) == S - K && *given.begin() == K, "every place but the kept ones changes hands");
+    stay(k, "a kept place keeps its expert");
+    k.lend(K);
+    ExpertHeat copy = k;
+    k.use(3, 15, k.use_weight(0));
+    copy.use(3, 15, copy.use_weight(0));
+    check(k.take(3, 15) == ExpertHeat::kNone && copy.take(3, 15) == ExpertHeat::kNone, "with all others lent there is no place to take");
+    k.reclaim();
+    check(k.take(3, 15) >= K, "a place that is back is taken");
+    stay(k, "a kept place keeps its expert through a loan");
+
     // two sizes: layers 0 and 2 small, 1 and 3 large
     const std::vector<int32_t> size = {0, 1, 0, 1};
     for (const bool own : {false, true}) {   // own: no expert in a larger place

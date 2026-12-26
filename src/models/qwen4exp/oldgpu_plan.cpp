@@ -566,7 +566,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         else out << " (room for " << gib(options.host_ram_bytes) << ")";
         if (from_file > 0 && cached) out << "; the other " << gib(from_file) << " are read through the page cache";
         else if (from_file > 0)
-            out << "; the other " << gib(from_file) << " come from the SSD for every prompt or turn longer than " << backend_ext::kFewRows << " tokens, again after each " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows)
+            out << "; at least the other " << gib(from_file) << " come from the SSD for every prompt or turn longer than " << backend_ext::kFewRows << " tokens, again after each " << (options.split ? shape::kSplitChunkRows : shape::kChunkRows)
                 << " of them, and about "
                 << (plan.file_bytes_per_token + 500000) / 1000000 << " MB for a generated token";
         if (options.history_ram_bytes > 0) out << "; the K/V takes " << gib(options.history_ram_bytes) << " of RAM before them";

@@ -20,19 +20,17 @@ namespace host = basalt::oldgpu::prompt_host;
 int failures = 0;
 size_t compared = 0;
 
-const char* name_of(QuantFormat f) {
-    return f == QuantFormat::IQ4_XS ? "IQ4_XS" : f == QuantFormat::Q4_K ? "Q4_K" : f == QuantFormat::Q4_0 ? "Q4_0" : f == QuantFormat::IQ4_NL ? "IQ4_NL" : "MXFP4";
-}
-
 using Products = void (*)(const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
 using ScaledProducts = void (*)(const host::ScaledForm&, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
+using LowBitProducts = void (*)(QuantFormat, const uint8_t*, int64_t, int64_t, const uint8_t* const*, int64_t, int, float* const*);
 
-/// The products of one instruction set; `scaled` and `columns` null: the ones prompt_host picks.
+/// The products of one instruction set; `scaled`, `columns` and `low_bit` null: the ones prompt_host picks.
 struct Set {
     const char* name;
     Products iq4_xs, q4_k;
     ScaledProducts scaled = nullptr;
     Products columns = nullptr;
+    LowBitProducts low_bit = nullptr;
 };
 
 /// `n` random rounded rows laid out as the card keeps them (block k of row r at block k * n + r), every code from -127
@@ -62,6 +60,7 @@ void compare(const Set& set, QuantFormat f, int w_rows, int cols, int n, unsigne
     for (int r = 0; r < n; ++r) rows.push_back(rounded.data() + static_cast<size_t>(r) * 144), outs.push_back(out[static_cast<size_t>(r)].data());
     if (f == QuantFormat::IQ4_XS) set.iq4_xs(w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
     else if (f == QuantFormat::Q4_K) set.q4_k(w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
+    else if (set.low_bit != nullptr && host::low_bit_form(f) != nullptr) set.low_bit(f, w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
     else if (set.scaled != nullptr) set.scaled(*host::scaled_form(f), w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
     else host::products(f, w.data(), w_rows, cols, rows.data(), stride, n, outs.data());
 
@@ -76,7 +75,8 @@ void compare(const Set& set, QuantFormat f, int w_rows, int cols, int n, unsigne
         }
         if (f == QuantFormat::IQ4_XS)
             host::product_iq4_xs(w.data(), w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), one.data());
-        else if (host::product_scaled(f, w.data(), w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), one.data()))
+        else if (host::product_scaled(f, w.data(), w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), one.data()) ||
+                 host::product_low_bit(f, w.data(), w_rows, cols, codes.data(), reinterpret_cast<const float*>(scales.data()), one.data()))
             ;
         else
             host::product_q4_k(w.data(), w_rows, cols, codes.data(), reinterpret_cast<const uint16_t*>(scales.data()), one.data());
@@ -85,7 +85,7 @@ void compare(const Set& set, QuantFormat f, int w_rows, int cols, int n, unsigne
     }
     failures += differ != 0;
     compared += static_cast<size_t>(n) * static_cast<size_t>(w_rows);
-    if (differ != 0) std::printf("  FAIL %s %s %d x %d, %d rows: %zu products differ\n", set.name, name_of(f), w_rows, cols, n, differ);
+    if (differ != 0) std::printf("  FAIL %s %s %d x %d, %d rows: %zu products differ\n", set.name, type_name(f), w_rows, cols, n, differ);
 }
 
 void all(const Set& set) {
@@ -103,6 +103,13 @@ void all(const Set& set) {
         counts([&](int n) { compare(set, f, 928, 2688, n, seed += 3), compare(set, f, 2304, 1152, n, seed += 3); });
         for (const int w_rows : {1, 7, 9, 13, 15, 16, 17, 31, 33}) compare(set, f, w_rows, 768, 3, seed += 3);
         for (const int cols : {32, 96, 160, 416}) compare(set, f, 37, cols, 3, seed += 3);
+    }
+    // the types of two and three bits, in the shapes of Flash-Next's gate and up, and of its down
+    for (const QuantFormat f : {QuantFormat::IQ2_XXS, QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S, QuantFormat::Q2_0}) {
+        const bool pairs = f == QuantFormat::Q2_0;
+        counts([&](int n) { compare(set, f, pairs ? 2560 : 640, pairs ? 640 : 2560, n, seed += 3); });
+        for (const int w_rows : {1, 7, 9, 13, 15, 16, 17, 31, 33}) compare(set, f, w_rows, 768, 3, seed += 3);
+        for (const int cols : {64, 192, 320, 832}) if (pairs) compare(set, f, 37, cols, 3, seed += 3);
     }
     for (const int w_rows : {1, 7, 9, 13, 15, 16, 17, 31, 33})
         for (const int n : {1, 5}) {
@@ -183,9 +190,9 @@ void by_columns(const Set& set, int n_out, int cols, int n, int zeros, unsigned 
 
 int main() {
     std::vector<Set> sets{{"picked", host::products_iq4_xs, host::products_q4_k}};
-    if (basalt::kernels::cpu::cpu_avx2_ok()) sets.push_back({"avx2", host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2, host::products_mxfp4_columns_avx2});
+    if (basalt::kernels::cpu::cpu_avx2_ok()) sets.push_back({"avx2", host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2, host::products_mxfp4_columns_avx2, host::products_low_bit_avx2});
     else std::printf("no AVX2: only the product of one row was run\n");
-    if (basalt::kernels::cpu::cpu_avx512_ok()) sets.push_back({"avx512", host::products_iq4_xs_avx512, host::products_q4_k_avx512, host::products_scaled_avx512, host::products_mxfp4_columns_avx512});
+    if (basalt::kernels::cpu::cpu_avx512_ok()) sets.push_back({"avx512", host::products_iq4_xs_avx512, host::products_q4_k_avx512, host::products_scaled_avx512, host::products_mxfp4_columns_avx512, host::products_low_bit_avx512});
     else std::printf("no AVX-512: its products were not run\n");
     // the entry by type takes what covers() names, and nothing else
     if (host::covers(QuantFormat::IQ4_XS) && host::covers(QuantFormat::Q4_K))

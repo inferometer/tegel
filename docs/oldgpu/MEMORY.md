@@ -14,8 +14,8 @@ longest context 5.5 GiB of free VRAM (6 GB) and 7.4 (8 GB; NemoChonk 7.1). `--kv
 times the context, and a K/V in RAM more than that ([LONG_CONTEXT.md](LONG_CONTEXT.md)). VRAM beyond the need holds experts, and each
 GiB of them makes a token faster.
 
-The most used experts lie on the card, the next in RAM, and the others are read from the SSD when they are needed. Experts change
-places as the conversation does. The output is the same wherever an expert lies.
+The most used experts lie on the card, the next in RAM, and the others are read from the SSD when they are needed. The output is the
+same wherever an expert lies.
 
 Mistral 5 Nano has two limits on one 8 GB card. With 7.1 GiB free:
 
@@ -44,9 +44,8 @@ It runs, and how fast depends on the SSD. All 16.3 GiB of experts lie in RAM whe
 about 13. Then a server first sets RAM aside for its conversations, and as many experts as fit in the rest are held. With 11 GB
 for the program, an 8 GB card has 4.3 GiB of the experts, the RAM 8.2, and 3.8 GiB stay on the SSD.
 
-- **A prompt or turn of more than 64 tokens** reads those 3.8 GiB, and again after every 8,192 tokens of it. At 1,000 MB/s that
-  takes 4 seconds, at 200 MB/s 20 (calculated). A longer turn costs no more until 8,192 tokens, so one long message is cheaper
-  than several short ones.
+- **A prompt or turn of more than 64 tokens** reads the ones it uses of those on the SSD, a long one nearly all, and again after every
+  8,192 tokens of it. All 3.8 GiB take 4 seconds at 1,000 MB/s and 20 at 200 MB/s (calculated).
 - **A generated token** reads about 15 MB of experts, and 16 rows of 4 KB of the n-gram table, unless RAM still has them. The
   rows are few, but every token waits for them: what counts is how quickly the SSD answers.
 
@@ -74,6 +73,32 @@ the conversation grows. RAM holds the K/V when the card cannot, or with `--kv-re
 ([LONG_CONTEXT.md](LONG_CONTEXT.md)). In RAM, the SSD had 6.8 GiB of the experts: a prompt
 of 100,000 tokens was read at 175 tokens a second that way, and an answer came at 0.9. Leave `--max-context` at what you use.
 
+## Qwen3.8-Flash-Next with less RAM than its experts need
+
+The IQ3_XXS pack has 40 GiB of experts. All lie in RAM when the system has about 46 GiB available at the start ("available" in `free -g`).
+With less, the experts used most stay on the card or cards and have no copy in RAM. Two cards with 8 GB each make up for about 6 GiB that way
+at a context of 8,192, for 3.6 at 131,072 and for 3.0 at 262,144; one card with 8 GB for about 1 at 8,192. Only what is missing beyond that is
+read from the SSD. The start says so in a line that begins with "RAM holds".
+
+Measured with an RTX 3070 and an RTX 2070 SUPER, `--gpu-mode split`, a context of 8,192 and a Ryzen 5 3600XT, two runs each (8ae1d9bb0): the
+time to the first token of a cold prompt and of turns in a kept chat, and the tokens a second of the 128 written after each.
+
+| RAM lacks | Read from the SSD | Cold, 3,048 tokens | Turn of 134 | Turn of 404 | Turn of 704 |
+|---|---|---|---|---|---|
+| nothing | nothing | 3,524 ms, 44.7 | 540 ms, 44.0 | 914 ms, 46.0 | 1,170 ms, 49.7 |
+| 3 GiB | nothing | 3,532 ms, 42.0 | 564 ms, 42.2 | 922 ms, 43.2 | 1,187 ms, 47.8 |
+| 8 GiB | 1.7 GiB | 3,599 ms, 35.4 | 678 ms, 38.6 | 999 ms, 38.2 | 1,241 ms, 43.5 |
+
+The RTX 3070 alone, one run each:
+
+| RAM lacks | Read from the SSD | Cold, 3,048 tokens | Turn of 134 | Turn of 404 | Turn of 704 |
+|---|---|---|---|---|---|
+| nothing | nothing | 3,560 ms, 35.3 | 740 ms, 34.3 | 1,209 ms, 35.7 | 1,461 ms, 40.6 |
+| 3 GiB | 1.9 GiB | 3,931 ms, 31.1 | 900 ms, 32.8 | 1,321 ms, 32.4 | 1,560 ms, 36.8 |
+| 8 GiB | 6.5 GiB | 4,980 ms, 25.2 | 1,260 ms, 29.9 | 1,633 ms, 29.3 | 1,878 ms, 34.3 |
+| 15 GiB, as on a PC with 32 GB | 14.4 GiB | 5,129 ms, 15.3 | 1,713 ms, 20.8 | 2,434 ms, 20.4 | 2,815 ms, 27.4 |
+
+The rows of 3 and 15 GiB are from c8273170e. A slower SSD makes the lower rows slower.
 ## Getting the most of little RAM
 
 - Keep the pack on the fastest SSD, never on a hard disk or a network drive. Reading does not wear an SSD
@@ -85,6 +110,7 @@ of 100,000 tokens was read at 175 tokens a second that way, and an answer came a
 | Message or symptom | What to change |
 |---|---|
 | "a context of N tokens takes ..." | `--max-context` as the message says, `--kv int8`, or `--kv-resident 20480` |
+| "RAM holds ... of the ... GiB of experts" | the line says how much more free RAM would hold all, or end the reads from the SSD |
 | "... GiB come from the SSD for every prompt or turn ..." | less RAM in use elsewhere, a smaller `--max-context`; `--ram-reserve-mib` (default 2048) sets what stays free |
 | "this file system reads the pack through the page cache only" | the pack on a local drive with a file system that allows direct reads |
 | another program needs the RAM | `--resident-budget-gib N`: at most N GiB of experts are page-locked; `--mmap-experts`: none. The page cache holds others while RAM is free |

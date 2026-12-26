@@ -17,7 +17,7 @@ The last two are dense: they have no experts.
 | Technique | Q4 | FN | NC | NT | IK | 27B | MG |
 |---|---|---|---|---|---|---|---|
 | [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | **COULD** | - | - | - |
-| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | **COULD** (a) | yes | yes | yes | - | - |
+| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | yes (a) | yes | yes | yes | - | - |
 | [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
 | [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
 | [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
@@ -49,8 +49,9 @@ The last two are dense: they have no experts.
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
 | [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | tried (i) |
 | [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
+| [29 Fixed places in a RAM too small for all experts](#29-fixed-places-in-a-ram-too-small-for-all-experts) | yes | yes | (k) | (k) | (k) | - | - |
 
-- (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
+- (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
 - (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
 - (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
@@ -60,6 +61,7 @@ The last two are dense: they have no experts.
 - (h) Only while the model's drafter is loaded. Without one the window is one row.
 - (i) Its tensor-core prompt kernel has it. The FP32 kernel of GTX cards and of a few rows was tried with it: see 27.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
+- (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
 
 ## Experts and the link
 
@@ -83,8 +85,8 @@ VRAM?
 
 ### 2 CPU computes some of a prompt's experts
 - **What:** in a prompt chunk many experts have only a few rows. The CPU computes those while the link brings the others.
-- **When:** experts are in RAM and the link holds the card up: short turns above all. Expert types IQ4_XS, IQ4_NL, Q4_K, Q4_0 or MXFP4 (`covers()` in
-  `src/oldgpu/prompt_host.cpp`), and a CPU with AVX2.
+- **When:** experts are in RAM and the link holds the card up: short turns above all. Expert types IQ4_XS, IQ4_NL, Q4_K, Q4_0, MXFP4, IQ3_S, IQ3_XXS,
+  IQ2_S, IQ2_XS, IQ2_XXS or Q2_0 (`covers()` in `src/oldgpu/prompt_host.cpp`), and a CPU with AVX2.
 - **Where:** `RoutedExperts::beside()`, `src/oldgpu/host_share.hpp`; Qwen4 `choose_host()` in its own runtime.
 - **Measured,** time to read new tokens in a kept chat, before and after:
 
@@ -93,6 +95,8 @@ VRAM?
   | Qwen4, RTX 3070 | 134 / 704 | 460 / 755 ms | 271 / 562 ms | 632bc045f, b79ed9a39 |
   | Qwen4, GTX 1080 (PCIe x8) | 134 / 404 | 902 / 1,339 ms | 549 / 837 ms | 26b0ec12d, 214b5977c |
   | Inkling, GTX 1080 (PCIe x8), cold | 99 / 399 | 1,528 / 2,798 ms | 1,175 / 2,277 ms | 9a91f20fa, 8dc8f5ae7 |
+  | Flash-Next, RTX 3070 | 134 / 404 / 704 | 1,222 / 1,953 / 2,118 ms | 746 / 1,245 / 1,483 ms | 8fa78bdf2 |
+  | Flash-Next, RTX 3070 with RTX 2070 SUPER, split | 134 / 404 / 704 | 654 / 1,175 / 1,316 ms | 540 / 981 / 1,192 ms | 8fa78bdf2 |
 
 - **How much:** by the measured times of the links, the CPU and the card, so that the slowest of the three ends soonest (`HostShare`). Count the card:
   on a GTX 1080 the experts' products of Inkling took 5.8 s of a 16 s chunk and the uploads 1.8 s, and a share helps there because it takes
@@ -105,7 +109,9 @@ VRAM?
   300 to 8,000 tokens between 2.1 % faster and 0.7 % slower.
 - **By hand:** `--prefill-cpu-share`.
 - **Output:** same bits; the CPU does the card's integer arithmetic.
-- **Gap, Flash-Next:** needs CPU prompt kernels for IQ2, IQ3 and Q2_0. Chunks of several sums have no CPU part either.
+- **Beside a helper** (10): in Qwen4's runtime the CPU's part is chosen first, by what both links bring together, and the two cards divide the rest.
+- **Gap, Qwen4 and Flash-Next:** a chunk with over 20,480 expert outputs (2,560 and 2,048 rows) is added up in several sums, its experts in ascending
+  order. The CPU's experts would lie in all of the sums, and each sum would have to wait for its own.
 
 ### 3 CPU and link share a token's misses
 For each layer of a written token, the CPU computes some missing experts and the link brings the others, so that both end together. It times itself.
@@ -351,8 +357,27 @@ the ones it copies, not for a whole chunk: a system short of RAM drops pages bef
 ### 26 Page-locked memory, huge pages
 The link is fast only from page-locked RAM: `src/oldgpu/ram_experts.*` for experts, `HostMlps` for MLPs. No huge pages there: locking can take ten
 times as long, and reading is hardly faster. Parked chats do use them.
-AVX-512: technique 2 uses it where the CPU has it, for Q4_K, IQ4_XS, Q4_0, IQ4_NL and MXFP4, with the same bits (5eeccecb8). No model run has measured
+AVX-512: technique 2 uses it where the CPU has it, for every type it covers, with the same bits (5eeccecb8, 49764483a). No model run has measured
 it. The CPU's experts in 3 use AVX2 at most.
+
+### 29 Fixed places in a RAM too small for all experts
+- **What:** the most used experts of each card stay there for good and have no copy in RAM. RAM holds the others, each in a place of its own that
+  never changes hands, so the link, the CPU, a split's other card and the experts sent for a written token read them as if RAM held all. The
+  rest of the card's places follow the text as before. Only what exceeds both is read from the file, expert by expert.
+- **How many may stay:** the places that neither the K/V of the full context nor a long chunk's buffers (5) ever take.
+- **Where:** `steady_places()` and `hold_rest()` in Qwen4's runtime, `ExpertHeat::keep()`.
+- **Before,** one GiB too little took the CPU's part, the other card's help and the experts sent for a token away together.
+  Flash-Next, RTX 3070 with an RTX 2070 SUPER, split, context 8,192, two runs each, a81888d33 and 8ae1d9bb0:
+
+  | RAM lacks | 134 / 404 / 704 new tokens, before | after | Writing after the turn of 404, before / after |
+  |---|---|---|---|
+  | nothing | 541 / 913 / 1,179 ms | 540 / 914 / 1,170 ms | 45.9 / 46.0 tokens a second |
+  | 3 GiB | 1,194 / 2,503 / 3,049 ms | 564 / 922 / 1,187 ms | 33.2 / 43.2 |
+  | 8 GiB, 1.7 of them read from the drive | 1,194 / 2,504 / 3,054 ms | 678 / 999 / 1,241 ms | 33.0 / 38.2 |
+
+- **Reads of the drive:** once a layer's routes are known, `FileStream::only()` drops the reads ahead that no row needs.
+- **Cost:** the experts that stay cannot make room for others.
+- **Output:** same bits.
 
 ## For a new model
 
@@ -381,3 +406,5 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |
 | CPU share limit raised from 512 to 1,024 pairs | no change (f231390a3) | not traced |
 | A short chat gets a long one's K/V room back after 64 tokens although the server closed its thinking in between (Qwen4 split, context 262,144) | writing 0 to 1 % faster with 7,067 experts' places in place of 4,556 or 6,391; each visit 33 ms longer and the long chat's next first token 41 ms later (11e42a6b0) | the places that come back held the least used experts and start empty |
+| Flash-Next on a split: the CPU also takes experts the tier wants but the other card computes, or any | turns of 134 to 704 new tokens 0 to 3 % faster, or 3 to 9 % slower; one run each (6addbdbee) | few are left on the second card, and the CPU is no faster than the two links |
+| Flash-Next on a split reads 3,048 tokens in one chunk instead of two | 4,314 against 3,606 to 3,614 ms, one run (6addbdbee) | a chunk of over 2,048 rows has neither the CPU's part nor the other card's help |
