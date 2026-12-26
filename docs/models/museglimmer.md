@@ -178,6 +178,8 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   token and for a window of up to 64 rows the CPU computes some of them while the matrices of the others cross the bus; which
   of the two takes an MLP follows the times both took on this machine. A window with too many rows for the CPU crosses the bus
   whole, as every prompt chunk does.
+- **Copies.** Where the reply repeats text of the conversation, the server checks up to 32 copied tokens in one window; the
+  drafter's windows have up to 16.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
 - **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
@@ -210,6 +212,9 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   in host memory): 4.24 to 4.73 tok/s. With `--spec 0` nothing changes (6.0 tok/s on the RTX 3070, 3.7 on the GTX 1080 over 48
   tokens). An MLP of 171 MB crosses the bus in 12.8 ms on that RTX 3070 and in 25.8 ms on the GTX 1080; CPU and bus together take
   6.1 and 11.4 ms for it with 2 rows, 8.2 and 13.8 ms with 4, and from 8 or 9 rows the bus alone is quicker.
+- **Copies of 32 tokens** (commit 31a451e29 against 214b5977c): the server on the RTX 3070 alone, context 8,192, 39 MLPs in host
+  memory, asked to write a file of 2,742 tokens again with a change, 900 tokens of reply, two runs each, the same text: the
+  request took 56.5 s before and 47.3 s after. 624 of its 915 tokens came in whole copied windows.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
 
 ## Chat
