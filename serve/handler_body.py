@@ -76,6 +76,9 @@ _UNREAD_BACKOFF_S = 0.5                             # wait before re-peeking a s
 # authentication and a client has no reason to send them slowly; the per-read deadline (handler.HTTP_BODY_S) alone
 # lets one that sends a byte per read hold its thread for as long as it likes.
 HTTP_HEAD_S = 30.0
+# What a closing connection still takes from its client: this long, and this many bytes.
+CLOSE_DRAIN_S = 0.5
+CLOSE_DRAIN_MAX = 64 << 10
 
 
 class _Deadline(io.RawIOBase):
@@ -122,6 +125,25 @@ def body_reading(shared):
             """The request's reads carry the head's deadline until its headers are in (parse_request)."""
             super().setup()
             self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
+
+        def finish(self):
+            """Ends the answer, then reads what the client still sends: a socket closed with unread bytes resets the
+            connection, and the client may lose the answer (a 413 or 403 sent before the body was read)."""
+            if self.watch_done is not None:
+                self.watch_done.set()
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline, left = time.monotonic() + CLOSE_DRAIN_S, CLOSE_DRAIN_MAX
+                while left > 0 and (wait := deadline - time.monotonic()) > 0:
+                    self.connection.settimeout(wait)
+                    got = self.connection.recv(min(4096, left))
+                    if not got:
+                        break
+                    left -= len(got)
+            except OSError:
+                pass                                        # the client is gone, or says nothing more
+            super().finish()
 
         def parse_request(self):
             try:
