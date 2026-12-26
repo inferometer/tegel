@@ -18,5 +18,8 @@ struct ServerArgs {
 bool read_server_args(int argc, char** argv, ServerArgs& out);
 
 int serve_subcommand(int argc, char** argv);
+// TEGEL-BEGIN
+int bench_subcommand(int argc, char** argv);
+// TEGEL-END
 
 }  // namespace basalt::program::cli

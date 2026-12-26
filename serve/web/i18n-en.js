@@ -261,6 +261,7 @@ window.BASALT_LOCALES.en = {
   "topbar.shareNeeds": "Needs a loaded model with a measured speed",
   "topbar.bestSession": "Best this session",
   "topbar.bench": "Benchmark",
+  "topbar.benchPublish": "To publish a run, in a terminal:",
   "bench.title": "Benchmark",
   "bench.model": "Model",
   "bench.gpu": "GPU",

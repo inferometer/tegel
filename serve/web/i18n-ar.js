@@ -261,6 +261,7 @@ window.BASALT_LOCALES.ar = {
   "topbar.shareNeeds": "تتطلب المشاركة نموذجًا محمّلًا بسرعة مقاسة",
   "topbar.bestSession": "أفضل نتيجة في هذه الجلسة",
   "topbar.bench": "اختبار الأداء",
+  "topbar.benchPublish": "لنشر نتيجة، في الطرفية:",
   "bench.title": "اختبار الأداء",
   "bench.model": "النموذج",
   "bench.gpu": "GPU",

@@ -60,6 +60,13 @@ class ServeLauncher(unittest.TestCase):
         self.assertEqual(self.served("--max-context", "4096", "--parallel", "4", "--config", "c.json"),
                          ["--max-context", "4096", "--parallel", "4", "--config", str(self.dir / "c.json")])
 
+    def test_bench_starts_its_module_and_says_where_it_was_called(self):
+        r = subprocess.run([str(ENGINE), "bench", "m.basalt", "--gpu", "0", "--upload", "--python", str(self.stub)],
+                           capture_output=True, text=True, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text().splitlines(), ["-m", "serve.bench", "--engine-bin", str(ENGINE), "--started-in", str(self.dir),
+                                                             "--model", str(self.dir / "m.basalt"), "--gpu", "0", "--upload"])
+
     @unittest.skipUnless(os.name == "posix", "symlinks")
     def test_every_name_starts_the_same_tree(self):
         # bin/tegel, bin/basalt and a link on the PATH: the server gets the program itself, beside its tree

@@ -4,9 +4,11 @@
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
 executables, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
 pyproject.toml and uv.lock (`uv sync` in the unpacked folder makes the server's environment), the licences and the docs.
-No CUDA libraries and no Python environment are packed.
+No CUDA libraries and no Python environment are packed. bin/inferometer-VERSION/ is the benchmark client `tegel bench` runs, with
+its helper and licences: the release INFEROMETER pins, downloaded here and checked against the pinned sum.
 
     python tools/package_release.py --tag v0.3.1 --platform linux-x64 [--root DIR] [--out DIR]
+    python tools/package_release.py --client-into bin --platform linux-x64      (the client alone, for the container image)
 
 Prints the archive's path.
 """
@@ -16,11 +18,22 @@ import argparse
 import re
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import bench_client  # noqa: E402
+
+INFEROMETER = "0.2.5"
+INFEROMETER_SHA256 = {                      # of the release's archives; Inferometer has none for Windows on Arm
+    "linux-x64": "a66064d599b7df5fe55920767b3694147a56729c9c5f6ea1d820e6a6c6313f7d",
+    "linux-arm64": "010230314fe32011fb8e573370cd870742f6ef8d6035705954b19b0f01a70990",
+    "windows-x64": "5e631ee71b9f5418752f8130471041432ea126f9db91e1beca3d168866bc56ec",
+}
+
 EXECUTABLES = ("tegel", "basalt", "basalt-bench", "basalt-device", "basalt-vision")
-TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
+TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "tools/migrations/config_v1_to_v2.py")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
@@ -54,14 +67,37 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
     return out
 
 
+def client(into: Path, platform: str) -> list[tuple[Path, str, bool]]:
+    """Fetches the pinned client into a folder of `into`; its files as members() lists them."""
+    if platform not in INFEROMETER_SHA256:
+        print(f"package_release: Inferometer has no build for {platform}: packed without it", file=sys.stderr)
+        return []
+    folder = into / f"inferometer-{INFEROMETER}"
+    release = bench_client.Release(INFEROMETER, bench_client.archive_name(INFEROMETER, platform))
+    try:
+        bench_client.fetch(release, platform, folder, INFEROMETER_SHA256[platform])
+    except bench_client.ClientError as e:
+        sys.exit(f"package_release: {e}")
+    lacking = [n for n in bench_client.PAPERS if not (folder / n).is_file()]
+    if lacking:
+        sys.exit(f"package_release: the archive of Inferometer {INFEROMETER} has no {', '.join(lacking)}")
+    return [(p, f"bin/{folder.name}/{p.name}", p.name not in bench_client.PAPERS) for p in sorted(folder.iterdir())]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--tag", required=True, help="the release tag, v<major>.<minor>.<patch>")
+    ap.add_argument("--tag", help="the release tag, v<major>.<minor>.<patch>")
     ap.add_argument("--platform", required=True,
                     choices=("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"))
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
+    ap.add_argument("--client-into", type=Path, metavar="DIR", help="only fetch the benchmark client into a folder of DIR")
     a = ap.parse_args()
+    if a.client_into:
+        client(a.client_into, a.platform)
+        return 0
+    if not a.tag:
+        ap.error("--tag is required")
     if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
         sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
     cmake_text = (a.root / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -72,7 +108,8 @@ def main() -> int:
     top = f"basalt-{a.tag}-{a.platform}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
-    files = members(a.root.resolve(), windows)
+    fetched = tempfile.TemporaryDirectory()             # gone when the packing ends
+    files = members(a.root.resolve(), windows) + client(Path(fetched.name), a.platform)
     if windows:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for src, rel, _ in files:

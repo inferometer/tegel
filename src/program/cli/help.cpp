@@ -29,6 +29,12 @@ void usage() {
                  "    problem is one error line with its fix; the exit code is 1 when there is one, else 0.  --json writes one\n"
                  "    JSON object to standard output instead (docs/configuration/doctor-json.md); --models-dir names the\n"
                  "    folder whose free disk space it reports when no model file is named\n"
+                 // TEGEL-BEGIN
+                 BASALT_PROGRAM " bench MODEL.basalt | --config FILE | --endpoint URL [--profile quick|standard|full] [server args...]\n"
+                 "    measures this machine with the Inferometer benchmark (docs/community.md): starts a server, runs the\n"
+                 "    inferometer client against it and stops it; --endpoint measures one that runs already.  Then it\n"
+                 "    asks whether to upload the result (--no-upload: no question); " BASALT_PROGRAM " bench --help lists the options\n"
+                 // TEGEL-END
                  BASALT_PROGRAM " --version\n"
                  "    prints the engine version\n"
                  BASALT_PROGRAM " config check FILE [--json] [--python PY]\n"

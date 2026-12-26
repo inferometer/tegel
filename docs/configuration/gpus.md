@@ -374,4 +374,4 @@ What such a peer does:
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
-are welcome ([community](../community.md)).
+are welcome: [`tegel bench`](../community.md) makes one.

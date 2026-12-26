@@ -261,6 +261,7 @@ window.BASALT_LOCALES.tr = {
   "topbar.shareNeeds": "Ölçülmüş bir hıza sahip yüklenmiş bir model gerekir",
   "topbar.bestSession": "Bu oturumun en iyisi",
   "topbar.bench": "Benchmark",
+  "topbar.benchPublish": "Bir sonucu yayımlamak için, terminalde:",
   "bench.title": "Benchmark",
   "bench.model": "Model",
   "bench.gpu": "GPU",

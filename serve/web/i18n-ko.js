@@ -261,6 +261,7 @@ window.BASALT_LOCALES.ko = {
   "topbar.shareNeeds": "로드된 모델과 측정된 속도가 필요합니다",
   "topbar.bestSession": "이번 세션 최고",
   "topbar.bench": "벤치마크",
+  "topbar.benchPublish": "결과를 공개하려면 터미널에서:",
   "bench.title": "벤치마크",
   "bench.model": "모델",
   "bench.gpu": "GPU",

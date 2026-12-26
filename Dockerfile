@@ -54,6 +54,10 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MOD
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)"
 
+# TEGEL-BEGIN: the benchmark client of `tegel bench`, the release tools/package_release.py pins
+RUN python3 tools/package_release.py --client-into bin --platform "linux-$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')"
+# TEGEL-END
+
 # ----------------------------------------------------------------- final stage
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 

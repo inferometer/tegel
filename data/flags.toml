@@ -6,8 +6,8 @@
 # after an edit run `python3 tools/flags/gen.py` and commit what it writes (tools/flags/gen.py --check fails in CI
 # when a written file differs from this table).
 #
-# One section per program; its entries stand in the order of that program's help. An entry is `<name>.<key>`, the
-# name being the flag without its dashes (a short option keeps its dash: "-t").
+# One section per program ([measure] is `tegel bench`); its entries stand in the order of that program's help. An
+# entry is `<name>.<key>`, the name being the flag without its dashes (a short option keeps its dash: "-t").
 #
 #   flag     the facts. No `value`: a switch.
 #            value    the word(s) after the flag as the help shows them: "N", "on|off", "[P]"
@@ -742,7 +742,7 @@ seed.help = "sampling seed (N >= 1) sent with every decode request, so the sampl
 seed.doc = {default = "", text = "Seed decode requests and the random part of prefill prompts. `-o json` records the explicit seed as a decimal string for these runs. It does not control quality or KLD checks."}
 community.flag = {section = "community"}
 community.help = "the fixed preset \"community-1\" for the public benchmark table: the three decode\nfixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\nwhere the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\nKV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\ndefault). The decode fixtures and each prefill run in their own fresh engine process, so\nevery number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\nsetup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\nprefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\nPCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\nsummed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\narguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n--model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\nany other option or engine flag would make rows incomparable and is refused"
-community.doc = {default = "", text = "The community preset and its row, which names the model ([community runs](../community.md))."}
+community.doc = {default = "", text = "The community preset and its row, which names the model, for Basalt's own table. Tegel's runs go to Inferometer: [`tegel bench`](../community.md)."}
 submitter.flag = {value = "NAME", type = "string", section = "community"}
 submitter.help = "the name shown in the table, written into the row (required with --community)"
 submitter.doc_in = "community"
@@ -785,6 +785,28 @@ no-windows.doc_in = "logs"
 fixtures.flag = {value = "DIR", type = "string", section = "output"}
 fixtures.doc_in = "engine"
 help.flag = {section = "output"}
+
+[measure]
+endpoint.flag = {value = "URL"}
+endpoint.help = "measure the Tegel server that runs at this address, such as http://127.0.0.1:8080, instead of starting one. A server with a key: add --api-key-file FILE"
+endpoint.doc = {type = "address", default = "none: a server of its own", text = "Measure the Tegel server that runs there, and leave it running. With a key: `--api-key-file FILE` or `--api-key KEY`."}
+profile.flag = {choices = ["quick", "standard", "full"], default = "quick"}
+profile.help = "how much Inferometer measures: quick (default), standard (also asks questions about the quality of the answers) or full (also long contexts and more questions)"
+profile.doc = {type = "`quick`, `standard`, `full`", default = "`quick`", text = "How much is measured. `standard` also asks questions about the quality of the answers, `full` more of them and longer contexts."}
+out.flag = {value = "FILE"}
+out.help = "the result file, a new one that ends with .json (default: tegel-bench-DATE-TIME.json in the current folder); the server's log and the client's other files stand beside it"
+out.doc = {type = "path", default = "`tegel-bench-DATE-TIME.json` here", text = "The result, a new `.json` file. The server's log and the client's other files stand beside it."}
+upload.flag = {action = "on-off"}
+upload.help = "in a terminal the client shows after the run what it would send to Inferometer and asks whether to send it; Enter alone sends nothing. --no-upload: no question, and no request to Inferometer's service. Without a terminal, or with --yes, that is the default, and --upload turns the upload on"
+upload.doc = {type = "switch (`--no-upload`)", default = "on in a terminal without `--yes`", text = "After the run the client shows what it would send and asks. `--no-upload`: no question and no request to Inferometer's service."}
+yes.flag = {action = "switch"}
+yes.help = "nothing is asked: the client takes its own suggestion for each question. The result stays here, unless --upload is given too: then the client SENDS THE RESULT WITHOUT ASKING"
+yes.doc = {type = "switch", default = "off", text = "The client asks nothing and takes its own suggestions. The result stays here; with `--upload` too it is sent **without asking**."}
+fetch-client.flag = {action = "switch"}
+fetch-client.help = "download the inferometer client, or a newer release of Tegel's own copy, without asking: for scripts"
+fetch-client.doc = {type = "switch", default = "off", text = "Download the client, or a newer release of Tegel's own copy, without asking. For scripts."}
+engine-bin.flag = {hidden = true}
+started-in.flag = {hidden = true, default = "."}
 
 [launcher]
 python.flag = {value = "PY", type = "string"}

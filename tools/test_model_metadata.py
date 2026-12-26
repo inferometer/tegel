@@ -1,7 +1,7 @@
 """docs/models/models.json, which other sites read: well formed, and each value that the engine source or the docs hold is
 derived from there and compared. What the source holds: the registry table (the names, `type`), each model's adapter
 (`gpu_modes` for `maxGpus`, `kv_formats` for `recommend.kv`), data/flags.toml (which architectures take --kv) and the
-single-card refusal of a model that has one. What the docs hold (README.md's model table, docs/models/index.md):
+single-card refusal of a model that has one. What the docs hold (docs/models/index.md):
 `maxContext`, `input`, `pack` and one name of `packs`. No source holds `expertsInRam` beyond "a dense model has no experts",
 nor `recommend.context` beyond "at most `maxContext`"; those two are choices."""
 import json
@@ -105,16 +105,6 @@ def flags():
     return tomllib.loads(read("data/flags.toml"))
 
 
-def readme_rows():
-    """guide file -> (context cell, pack cell) of README.md's model table."""
-    rows = {}
-    for line in read("README.md").splitlines():
-        hit = re.match(r"\| \[[^\]]+\]\(docs/models/([^)#]+)\) \| ([^|]*) \| [^|]*\| [^|]*\| ([^|]*)\|", line)
-        if hit:
-            rows[hit.group(1)] = (hit.group(2).strip(), hit.group(3))
-    return rows
-
-
 def index_columns():
     """guide file -> {row name -> cell} of the table in docs/models/index.md."""
     rows = {}
@@ -166,21 +156,15 @@ def test_kv_flag_is_declared_for_the_architectures_that_take_it():
 
 
 def test_context_and_pack_follow_the_docs():
-    readme = readme_rows()
+    columns = index_columns()
     for m in MODELS:
-        context, pack = readme[m["guide"]]
-        size = re.match(r"(\d+)([KM])\b", context)
-        if size:  # README states the length as 262K or 1M; a model whose pack states its own length has no number
-            per = 1000 if size.group(2) == "K" else 1024 * 1024  # 262K is 262,144
-            assert round(m["maxContext"] / per) == int(size.group(1)), m["id"]
-        else:
-            assert "own" in context, (m["id"], context)
-        linked = re.findall(r"https://huggingface\.co/[^)\s]+", pack)
+        column = columns[m["guide"]]
+        linked = re.findall(r"https://huggingface\.co/[^)\s]+", column["Packs"])
         if m["pack"] is None:
             assert not linked, m["id"]
         else:
             assert m["pack"] in linked, m["id"]
-        numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", index_columns()[m["guide"]]["Context"])
+        numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", column["Context"])
         if numbers:
             assert m["maxContext"] == int(numbers[-1].replace(",", "")), m["id"]
 

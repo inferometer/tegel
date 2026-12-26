@@ -261,6 +261,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.shareNeeds": "Нужна загруженная модель с измеренной скоростью",
   "topbar.bestSession": "Лучшее за сессию",
   "topbar.bench": "Бенчмарк",
+  "topbar.benchPublish": "Чтобы опубликовать результат, в терминале:",
   "bench.title": "Бенчмарк",
   "bench.model": "Модель",
   "bench.gpu": "GPU",
