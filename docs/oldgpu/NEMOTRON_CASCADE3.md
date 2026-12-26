@@ -110,14 +110,14 @@ is written. A run whose cards have no tensor cores stores their second matrix by
 ([TECHNIQUES.md](TECHNIQUES.md#1-skip-the-zeros-after-a-squared-relu)). GTX 1080 8 GB (PCIe x8), Ryzen 5 3600XT, greedy, context 8,192, two
 runs each in the order old, new, new, old, the same tokens in all:
 
-| | 90e0f81ca | 8b2dc61da |
+| | 90e0f81ca | 961c559d9 |
 |---|---|---|
-| 2,048 tokens read cold | 2,942 ms | 2,967 ms |
+| 2,048 tokens read cold | 2,944 ms | 2,957 ms |
 | 128 tokens written after them | 44.0 tok/s | 52.7 tok/s |
-| 2,048 tokens read after that answer | 2,543 ms | 2,654 ms |
-| 600 tokens written after them | 58.2 tok/s | 71.1 tok/s |
-| 8,000 tokens read cold | 11,667 ms | 11,448 ms |
-| 128 tokens written after them | 37.7 tok/s | 44.9 tok/s |
+| 2,048 tokens read after that answer | 2,544 ms | 2,643 ms |
+| 600 tokens written after them | 58.1 tok/s | 70.8 tok/s |
+| 8,000 tokens read cold | 11,671 ms | 11,460 ms |
+| 128 tokens written after them | 37.7 tok/s | 44.8 tok/s |
 
 A prompt right after an answer is read 4 % slower, since the places the answer turned to columns are turned back as the prompt meets them;
 the answer's gain is many times that. RTX cards keep both matrices by rows: their long prompts would pay more for the turns than the zeros
