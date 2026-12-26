@@ -33,12 +33,11 @@ has never run on a card.
 
 ## Quickstart
 
-There are no prebuilt archives yet, so the first step builds Tegel from source.
-
 ### What you need
 
-- Linux x86-64, a CPU with AVX2, and an NVIDIA card of the table below. Windows: Basalt runs there, but Tegel has not been built or
-  tested on it for these cards yet. WSL2 has not been tried either.
+- Linux x86-64 (Ubuntu 22.04, Debian 12, Fedora 36 or newer), a CPU with AVX2, and an NVIDIA card with this driver: 580 or newer for GTX
+  16, RTX 20 and RTX 30, 535 or newer for GTX 10. Windows is experimental: the program is built for it, but nobody has run a model with
+  it on a card yet. WSL2 has not been tried.
 - 32 GB of RAM for the pack of this example. With 24 GB (21.5 GiB free) it wrote about 12 % slower, and with 16 GB (14 GiB free) the
   start was refused, both with an 8 GB card imitated on a larger one (6ee00e193).
 - With 16 GB of RAM take the smaller and less accurate UD-IQ1_S: put its name in place of UD-IQ4_XS in the steps below (44 GB of disk).
@@ -46,46 +45,20 @@ There are no prebuilt archives yet, so the first step builds Tegel from source.
   the first prompt of 5,500 tokens took 26 s instead of 10 (two NVMe drives as one; b1aa53c65). The
   converter itself needs 1.2 GiB.
 - 70 GB of free disk: 32 GB of downloads and the pack made from them.
-- Ninja, Git, and CMake 3.30 or newer. Ubuntu 24.04 has CMake 3.28, which stops at the presets with `Unrecognized "version" field`.
-  With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, `uv tool install cmake` gets a current one.
-- The toolkit and compiler of your card. NVIDIA's packages `cuda-toolkit-13-0` and `cuda-toolkit-12-9`
-  ([archive](https://developer.nvidia.com/cuda-toolkit-archive)) install into `/usr/local`:
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), which gets Python and the server's packages.
 
-| Card | Driver | CUDA toolkit | Compiler |
-|---|---|---|---|
-| RTX 20, RTX 30, GTX 16 | 580 or newer | 13.0 or newer | GCC 13 or newer |
-| GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
+### 1. Get Tegel
 
-GTX 16 cards build like RTX 20, not like GTX 10. They have no tensor cores and read prompts as a GTX 10 does
-([tensor types](docs/oldgpu/TENSOR_TYPES.md#kernels-any-model-can-call)). Of all cards with less than 8 GB, only the GTX 1660 SUPER
-has run a model so far.
-
-On Ubuntu 25.04 and newer (glibc 2.41 on), one header of CUDA 12.9 and 13.0 needs a small patch before the build:
-[the command](docs/oldgpu/TOOLCHAIN.md#7-the-cuda-header-patch-for-glibc-241-or-newer). Ubuntu 24.04 does not need it.
-
-### 1. Build
-
-For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvcc` on the `PATH`:
+Download the archive for your card from the [releases](https://github.com/inferometer/tegel/releases): `gtx16-rtx20-rtx30` or `gtx10`, for
+Linux or Windows. Unpack it, and in its folder:
 
 ```sh
-git clone https://github.com/inferometer/tegel
-cd tegel
-cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
-cmake --build --preset release                                  # bin/tegel, and .venv with the server's Python packages
+uv sync                 # the server's Python packages, into .venv
+bin/tegel doctor        # checks the driver, the card and the packages
 ```
 
-For GTX 10 the first `cmake` line names the older toolkit and its compiler:
-
-```sh
-cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
-    -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=61-real
-```
-
-`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
-30. A Tesla P100 takes `60-real` in place of `61-real`.
-
-The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/tegel doctor` then
-checks the driver, the card, cuBLAS and the Python packages.
+[The install page](docs/install.md) has the details, also for Windows. To compile Tegel yourself, or for a GTX 10 beside an RTX card, see
+[build from source](#build-from-source).
 
 ### 2. Get a model
 
@@ -98,7 +71,7 @@ uv tool run --from huggingface-hub hf download unsloth/Qwen4-35B-A3B-GGUF --incl
     --compat-bf16 --no-vision --name Qwen4-35B-A3B --out models/Qwen4-35B-A3B-UD-IQ4_XS.basalt
 ```
 
-The GGUF files can go afterwards. If the build fetched `uv` itself, use the path the configure printed after `made by`.
+The GGUF files can go afterwards.
 
 The example leaves out the model's draft layer, so it drafts only where the reply repeats text of the conversation. On old
 cards that layer is a [pack of its own](docs/models/qwen4-35b-a3b.md#drafting).
@@ -129,6 +102,49 @@ When the terminal says `loaded`, open <http://127.0.0.1:8080> and press Chat, or
 A longer context, a second card and every other setting: [configuration](docs/configuration/index.md) and
 [multi-GPU](docs/configuration/gpus.md). For developers: [the old-GPU build](docs/oldgpu/BUILD.md) and
 [its container](docs/oldgpu/TOOLCHAIN.md).
+
+## Build from source
+
+This takes the place of step 1 above. It needs:
+
+- Ninja, Git, and CMake 3.30 or newer. Ubuntu 24.04 has CMake 3.28, which stops at the presets with `Unrecognized "version" field`.
+  `uv tool install cmake` gets a current one.
+- The toolkit and compiler of your card. NVIDIA's packages `cuda-toolkit-13-0` and `cuda-toolkit-12-9`
+  ([archive](https://developer.nvidia.com/cuda-toolkit-archive)) install into `/usr/local`:
+
+| Card | Driver | CUDA toolkit | Compiler |
+|---|---|---|---|
+| RTX 20, RTX 30, GTX 16 | 580 or newer | 13.0 or newer | GCC 13 or newer |
+| GTX 10, Tesla P100 | 535 or newer | 12.9 (CUDA 13 cannot compile for them) | GCC 13 or 14 |
+
+GTX 16 cards build like RTX 20, not like GTX 10. They have no tensor cores and read prompts as a GTX 10 does
+([tensor types](docs/oldgpu/TENSOR_TYPES.md#kernels-any-model-can-call)). Of all cards with less than 8 GB, only the GTX 1660 SUPER
+has run a model so far.
+
+On Ubuntu 25.04 and newer (glibc 2.41 on), one header of CUDA 12.9 and 13.0 needs a small patch before the build:
+[the command](docs/oldgpu/TOOLCHAIN.md#7-the-cuda-header-patch-for-glibc-241-or-newer). Ubuntu 24.04 does not need it.
+
+For RTX 20, RTX 30 and GTX 16, with the toolkit in `/usr/local/cuda` or its `nvcc` on the `PATH`:
+
+```sh
+git clone https://github.com/inferometer/tegel
+cd tegel
+cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5"      # leave the option out for every model
+cmake --build --preset release                                  # bin/tegel, and .venv with the server's Python packages
+```
+
+For GTX 10 the first `cmake` line names the older toolkit and its compiler:
+
+```sh
+cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+    -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=61-real
+```
+
+`61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
+30. A Tesla P100 takes `60-real` in place of `61-real`.
+
+The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/tegel doctor` then
+checks the driver, the card, cuBLAS and the Python packages.
 
 ## Speed
 

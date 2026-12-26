@@ -1,69 +1,50 @@
-# Install Basalt from a release
+# Install Tegel from a release
 
-For a GTX 10, RTX 20 or RTX 30 card there is no release archive: [build from source](../README.md#quickstart).
-The program is then `bin/tegel`. `bin/basalt` is a second name for it and works too. The archives below are Basalt's and hold only `basalt`.
-
-This walkthrough uses one Blackwell GPU and an x64 computer. For an Arm64 computer use the [Arm64 guide](arm64.md).
-Use a terminal on Linux or PowerShell on Windows. Run one command at a time and stop at the first error.
+The archives hold the compiled program, the server, the converter for GGUF files, and Inferometer's client for `tegel bench`. They need
+no compiler and no CUDA toolkit, only NVIDIA's driver. For an RTX 50 card use [Basalt](https://github.com/jesdga95/basalt).
 
 ## 1. Check your computer
 
-Run `nvidia-smi`. If it cannot see your card, install or update the NVIDIA driver first. Check the GPU, driver,
-CUDA 13 runtime libraries and operating system against the [platform requirements](platforms.md).
-The CUDA version in the driver report alone does not tell you whether cuBLAS is installed.
+- **Card and driver:** run `nvidia-smi`. It shows the card and the driver's version.
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), reopen the terminal and run `uv --version`.
-The release contains a compiled engine. You can skip the compiler and CMake steps.
+  | Card | Archive | Driver |
+  |---|---|---|
+  | GTX 16, RTX 20, RTX 30 | `gtx16-rtx20-rtx30` | 580 or newer |
+  | GTX 10, Tesla P100 | `gtx10` | 535 or newer |
 
-## 2. Extract the engine
+  A PC with a GTX 10 and an RTX card needs a [build from source](../README.md#build-from-source) to use both.
+- **System:** Linux x86-64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later), or Windows 10 or 11, 64 bit.
+- **CPU:** AVX2, which nearly every PC since 2015 has.
+- **RAM and disk:** the [README](../README.md#what-you-need) has the numbers for the first model.
+- **uv:** install [uv](https://docs.astral.sh/uv/getting-started/installation/) and open a new terminal. `uv --version` should answer.
 
-Open [Releases](https://github.com/jesdga95/basalt/releases/latest) and expand **Assets**. Choose the archive
-whose name contains `windows-x64` or `linux-x64` for your system. Skip the source code downloads.
-Use **Extract All** on Windows or your archive manager on Linux. Open a terminal in the extracted folder
-where you see `bin`, `serve`, `pyproject.toml` and `uv.lock` together (v0.8.0 onward).
+**Windows is experimental.** Its archives are compiled and started by GitHub, but nobody has run a model with them on a card yet. Tell
+us how it goes in the [issues](https://github.com/inferometer/tegel/issues), good or bad.
 
-Run `uv sync` there. This creates a private Python environment in `.venv`. Leave it in place.
-Check the installation before downloading a model.
+## 2. Unpack
 
-| System | Command |
-| --- | --- |
-| Windows | `.\bin\basalt.exe doctor` |
-| Linux | `./bin/basalt doctor` |
+Take the archive for your card and system from the [releases](https://github.com/inferometer/tegel/releases). To check the
+download, compare it with `SHA256SUMS` on the same page: `sha256sum FILE` on Linux, `Get-FileHash FILE` in PowerShell.
 
-Resolve any failed check first. If Windows reports a missing cuBLAS DLL, check that the CUDA 13 library folder
-is on PATH and reopen PowerShell after changing it.
-
-## 3. Load one model
-
-Check free disk space against the [pack size](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/main).
-In the same folder, run the download command below. It creates the `models` folder.
+Unpack it, open a terminal in the new folder (it holds `bin`, `serve` and `pyproject.toml`) and run:
 
 ```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
+uv sync
 ```
 
-Create a plain text file named `basalt_config.json` next to `pyproject.toml`. On Windows, show file extensions
-and check that the name does not end in `.txt`. Paste the following into the file and save it.
+This makes the server's Python environment in `.venv`; leave it there. Then check the installation:
 
-```json
-{
-  "version": 2,
-  "models": [{"model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192}],
-  "server": {"port": 8080}
-}
-```
+| System | Command |
+|---|---|
+| Linux | `bin/tegel doctor` |
+| Windows | `.\bin\tegel.exe doctor` |
 
-| System | Start the server |
-| --- | --- |
-| Windows | `.\bin\basalt.exe serve --config basalt_config.json` |
-| Linux | `./bin/basalt serve --config basalt_config.json` |
+It says what is missing. That cuBLAS is not installed is no fault: Tegel does not need it on these cards.
 
-## 4. Check that it works
+## 3. Go on
 
-Leave the terminal open. Visit <http://127.0.0.1:8080/health> in a browser. The server can answer before the
-weights are ready. Refresh until `loaded` is true. If the server exits, look for the first error in the terminal.
-For a missing pack, check the filename inside `models` against the path in the JSON file.
+Get a model and start the server as the [README](../README.md#2-get-a-model) shows. On Windows write `.\bin\tegel.exe` for `bin/tegel`
+and `.venv\Scripts\python.exe` for `.venv/bin/python`, and put each command on one line, without the `\` at the line ends.
 
-Set your OpenAI-compatible client's base URL to `http://127.0.0.1:8080/v1` and model to `qwen4`.
-Or send the [sample request](../README.md#4-chat) from a second terminal. Stop the server with Ctrl+C
-in the first terminal. Next time, reopen the same folder and run only the start command in step 3.
+**To update,** unpack the new archive beside the old folder and run `uv sync` in it. The `.basalt` files and `basalt_config.json` can be
+used again.
