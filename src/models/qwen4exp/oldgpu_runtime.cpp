@@ -4686,6 +4686,12 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     const bool stream_misses = misses > 0 && (!cpu_rows || miss_slots >= kStreamRows * misses);
     if (stream_misses && tier_.valid()) cpu_misses_.resize(cpu_misses_.size() - misses);
     if (!stream_misses && !from_file.empty()) fetch(li, from_file);
+    if (stream_misses && !ram_whole_) {   // the drive reads no more that no row needs
+        std::vector<size_t> needed;
+        for (const int32_t x : from_file) needed.push_back(expert_key(li, x));
+        std::sort(needed.begin(), needed.end());
+        file_.only(expert_key(li, 0), expert_key(li + 1, 0), needed);
+    }
     if (tier_.valid())
         for (int r = 0; r < rows; ++r) {
             const double w = heat_.use_weight(r) * (cpu_rows ? 1.0 : kPromptHeat);

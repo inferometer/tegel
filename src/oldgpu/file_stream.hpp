@@ -76,6 +76,14 @@ public:
         }
         cv_.notify_all();
     }
+    /// Of those added with a key in [from, to) that are not read yet only `keys` stay, which rise.
+    void only(size_t from, size_t to, const std::vector<size_t>& keys) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        const auto rest = wants_.begin() + static_cast<std::ptrdiff_t>(std::max(next_, cursor_));
+        wants_.erase(std::remove_if(rest, wants_.end(), [&](const Item& it) {
+            return it.want.key >= from && it.want.key < to && !std::binary_search(keys.begin(), keys.end(), it.want.key);
+        }), wants_.end());
+    }
     /// The expert's bytes once they have landed; nullptr when it was not added, or with `err` when a read failed. Those added
     /// before it are given up: `leave(part)` queues the copies out of a part that is about to be filled again.
     template <class Leave>

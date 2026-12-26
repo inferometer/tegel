@@ -52,15 +52,18 @@ int main() {
             };
             size_t key = 0;
             for (int layer = 0; layer < 8; ++layer) {
-                const size_t end = key + 1 + rng() % 50;
+                const size_t first = key, end = key + 1 + rng() % 50;
                 std::vector<FileStream::Want> wants;
                 std::vector<size_t> added, missing;
                 for (; key < end; ++key) (rng() % 5 != 0 ? added : missing).push_back(key);
                 for (const size_t k : added) wants.push_back({k, offset(k), kBytes});
                 s.add(wants);
                 const uint32_t skip = rng() % 4;   // of four
-                for (const size_t k : added) {
-                    if (rng() % 4 < skip) continue;
+                std::vector<size_t> needed;
+                for (const size_t k : added)
+                    if (rng() % 4 >= skip) needed.push_back(k);
+                if (rng() % 2 == 0) s.only(first, end, needed);
+                for (const size_t k : needed) {
                     const uint8_t* at = s.take(k, leave, err);
                     check(at != nullptr && err.empty(), "an expert that was added arrives");
                     queued.push_back({k, at});
