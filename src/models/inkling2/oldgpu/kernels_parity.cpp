@@ -363,6 +363,17 @@ void test_control(int count) {
     }
 }
 
+constexpr uint64_t kNoBits = 0xcbf29ce484222325ull;
+/// `h` with the bits of `v` after it.
+uint64_t fold(uint64_t h, const Floats& v) {
+    for (const float x : v) {
+        uint32_t b;
+        std::memcpy(&b, &x, 4);
+        for (int i = 0; i < 4; ++i) h = (h ^ (b >> 8 * i & 0xff)) * 0x100000001b3ull;
+    }
+    return h;
+}
+
 /// The controllers' bits, as the first kernels gave them: every card computes the same.
 void test_control_bits() {
     constexpr int count = 4, rows = 6;
@@ -380,15 +391,12 @@ void test_control_bits() {
     Control c[count];
     for (int j = 0; j < count; ++j) c[j] = {cur.p + j * n, msg.p + j * n, down.p + j * kRank * 2 * kEmbd, gain.p + j * kRank * kEmbd, forget.p + j * kRank * kEmbd, y.p + j * n};
     control_rows(c, count, rows, kEmbd, kRank, kEps, work.p, nullptr);
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (const float x : y.host()) {
-        uint32_t b;
-        std::memcpy(&b, &x, 4);
-        for (int i = 0; i < 4; ++i) h = (h ^ (b >> 8 * i & 0xff)) * 0x100000001b3ull;
-    }
+    const uint64_t h = fold(kNoBits, y.host());
     failures += h != kBits;
     std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of the first kernels", static_cast<unsigned long long>(h));
 }
+
+uint64_t chunk_bits = kNoBits;   ///< of every prompt attention so far, without tensor cores
 
 /// Rows [pos, pos + rows) over a cache every cell of which holds its position's key and value.
 void test_attend(int64_t pos, int rows, int window) {
@@ -453,6 +461,7 @@ void test_attend(int64_t pos, int rows, int window) {
     }
     run(y.p, 0, rows, Way::Chunk);
     check("prompt attention, " + what, picked(y), ref, 7.5e-3);
+    chunk_bits = fold(chunk_bits, y.host());
     if (!basalt::oldgpu::attention::has_cores()) return;
     run(y.p, 0, rows, Way::Cores);   // rounds queries, weights and values to FP16
     check("prompt attention on tensor cores, " + what, picked(y), ref, 7.5e-3);
@@ -468,6 +477,7 @@ int main() {
         cudaDeviceProp p;
         good(cudaGetDeviceProperties(&p, d));
         std::printf("%s\n", p.name);
+        rng.seed(11);   // every card gets the same inputs
         test_rows();
         test_clips(0.0f, 0.0f, 0), test_clips(0.1f, 8192.0f, 8188), test_clips(0.1f, 8192.0f, 100000);
         for (const bool fresh : {true, false}) test_conv(fresh);
@@ -480,6 +490,11 @@ int main() {
         test_control_bits();
         test_attend(0, 5, 0), test_attend(0, 5, 1024), test_attend(1020, 9, 1024), test_attend(1500, 40, 1024), test_attend(5000, 9, 0);
         test_attend(0, 512, 1024), test_attend(1400, 512, 1024), test_attend(3000, 512, 0);
+        // as the first kernel gave them, on every card
+        constexpr uint64_t kChunkBits = 0x66f92b9e81a2c6b5;
+        failures += chunk_bits != kChunkBits;
+        std::printf("  %s %-52s %016llx\n", chunk_bits == kChunkBits ? "ok  " : "FAIL", "prompt attention, the bits of the first kernel", static_cast<unsigned long long>(chunk_bits));
+        chunk_bits = kNoBits;
     }
     std::printf("%s\n", failures == 0 ? "all ok" : (std::to_string(failures) + " checks FAILED").c_str());
     return failures == 0 ? 0 : 1;

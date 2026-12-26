@@ -47,6 +47,7 @@ The last two are dense: they have no experts.
 | [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
 | [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
+| [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | **COULD** (i) |
 
 - (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -56,6 +57,7 @@ The last two are dense: they have no experts.
 - (f) Never timed with this model.
 - (g) On by default with two cards. One card was not measured, so there it is off by default.
 - (h) Only while the model's drafter is loaded. Without one the window is one row.
+- (i) Its tensor-core prompt kernel has it. The FP32 kernel of GTX cards and of a few rows does not: see 27.
 
 ## Experts and the link
 
@@ -208,6 +210,30 @@ Code: `src/oldgpu/attend_cores.*` (27B); the other models have kernels of their 
 ### 18 Routes written straight to host memory
 The router's kernel writes its choice into page-locked memory, and no copy waits in the queue. A small gain: Qwen4 on a GTX 1080 0.8 to 1.5 %
 (0bd9727e0). Same bits. Code: Qwen4's runtime, `route()` of Inkling.
+
+### 27 Ask for several cache cells before the first is used
+- **What:** a kernel that walks a K/V cache reads the cells of its next step into registers before it computes with those of this step. A warp
+  waits for every read it uses, so one read at a time inside the loop leaves the card idle. A position in a ring is computed once a step, not
+  with a 64-bit modulo a cell.
+- **When:** FP32 attention over a long cache: prompts on GTX 10 and GTX 16 cards, and on every card of a run that has one (14).
+- **Where:** `next.fetch()` in `src/oldgpu/attend.cu` (27B), `read(k0 + kTileKeys)` in Nemotron's `prompt_kernel`, `ahead[]` in
+  `src/models/inkling2/oldgpu/attend.cu`.
+- **Measured,** Inkling 2 Mini on a GTX 1080 (PCIe 3.0 x8, 180 W): the kernel alone 80.8 to 37.6 ms for 512 rows at position 7,600. A cold prompt of
+  1,999 tokens read 17 % faster (7,737 to 6,593 ms), one of 8,191 tokens 29 % faster (35.4 to 27.4 s). Same bits. More threads a block without
+  it gave the kernel 1.37 times at best.
+- **Qwen4 and Flash-Next** have it in every FP32 kernel that walks the cache (read in the source, not timed): `qsa_union_fp32_kernel` for prompts
+  reads a stage's keys and values one stage ahead and looks its pool rows up two ahead, `qsa_attn_scores_kernel` and `qsa_attn_few_kernel` for a
+  few rows read 8 cells before the first product, `qsa_attn_tile_kernel` reads the next 8 values, and `qsa_select_scores_kernel` holds its
+  index keys while the rows pass.
+- **Tried, NemoChonk:** its `idx_scores_kernel` and `attend_kernel` read a cell and use it in the same step. With 4 or 8 cells ahead, on a GTX 1080
+  with 5,000 keys and the top 2,048: the index scores stay at 0.060 ms for 11 rows, the attention gets slower, 0.366 to 0.47 ms for 11 rows and
+  0.085 to 0.128 ms for one. Same bits. Its chosen keys lie apart and a block's 256 keys are few, so no warp was waiting.
+- **Gap, Muse Glimmer:** `attend_kernel` of `src/models/museglimmer/oldgpu/kernels.cu` serves a few rows on every card and whole prompts on GTX
+  cards. With 4 cells ahead on a GTX 1080, 16 rows: 0.461 to 0.398 ms in a window layer at position 5,000 and 1.352 to 1.096 ms in a global layer
+  at 6,000, same bits; the drafter's layers (4 query heads a key head) get slower, 0.563 to 0.623 ms, and must keep the old loop. Not in a
+  model run yet: by these times attention is about a fifth of a 3,171-token read there, so the gain would be 3 to 5 % of it, more for a longer
+  prompt.
+- **How to find it** on a card without counters: time the kernel alone with the reads moved, bits frozen by a hash of the old kernel's outputs.
 
 ## Memory for the chat
 

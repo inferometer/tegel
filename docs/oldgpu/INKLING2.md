@@ -58,6 +58,10 @@ The model has run on these cards:
   and on the CPU.
 - A longer prompt rounds the activations for the integer products and uses FP16 tensor cores for attention. All its tokens are computed that
   way. When a GTX 10 card takes part, attention is FP32 on every card.
+- That FP32 attention asks for a step's cache cells before it uses the first, since commit 025286502. On a GTX 1080 (PCIe 3.0 x8, 180 W, Ryzen 5 2600)
+  a cold prompt of 1,999 tokens was read 17 % faster (7,726 and 7,748 ms before, 6,606 and 6,579 ms after, `--max-context 4096`, 128 tokens
+  written) and one of 8,191 tokens 29 % faster (35.3 and 35.5 s before, 27.4 and 27.5 s after, `--max-context 16384`), with the same tokens,
+  the same logits and the same speed of writing. Before: 214b5977c. Not measured on GTX 16 cards or beside an RTX card.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
