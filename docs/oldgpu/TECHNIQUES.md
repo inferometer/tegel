@@ -27,9 +27,9 @@ The last two are dense: they have no experts.
 | [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
 | [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes (b) |
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
-| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | **COULD** | yes | yes |
+| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes |
 | [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
-| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | - | **COULD** | **COULD** |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
 | [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
 | [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
@@ -169,8 +169,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   `src/models/qwen4exp/oldgpu_help_rule.hpp`, Flash-Next 130 new tokens 1,510 to 882 ms, RTX 3070 with RTX 2070 SUPER (88bc0a08e); the first 9 to 32
   tokens then come 1 to 4 % slower.
 - **Where:** `src/oldgpu/second_stage.hpp` (Nemotron), `behind.*` (27B). NemoChonk has a copy of the first. Same bits.
-- **Gap, Inkling:** it runs its layers several times, so a chunk crosses between the cards more than once. Without a split the idle-card help and 11
-  have nothing to work on.
+- **Inkling** runs its core layers three times, so a chunk crosses between the cards five times, through page-locked RAM (`wait()` of
+  `second_stage.hpp`), and a long prompt is halved so that both cards work at once. Same bits for every cut. RTX 3070 with RTX 2070 SUPER, 8,191
+  tokens: one card 4,893 ms, split 12 + 12 layers 5,040 ms, split 15 + 9 layers 4,385 ms; 128 tokens written in 3,347, 2,377 and 2,497 ms
+  (bafa04ea1). Its cut is still the one by free VRAM: 11 is the gap, and `core::layer_cut()` must first count a layer as often as a chunk
+  passes it.
 
 ### 11 Cut the layers by measured speed
 - **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`.

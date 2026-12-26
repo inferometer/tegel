@@ -1,6 +1,8 @@
-// src/models/inkling2/oldgpu/stage.hpp - the model on one card: its weights, a conversation's state, and the forward over a
-// prompt chunk's rows or a few decoded ones. The core layers run several times a token, each time with a cache and
-// convolution state of their own, and from the second on they read the pass before through their controllers.
+// src/models/inkling2/oldgpu/stage.hpp - the model's layers on one card, all of them or those before or from a cut: their
+// weights, a conversation's state, and the forward over a prompt chunk's rows or a few decoded ones. The core layers run
+// several times a token, each time with a cache and convolution state of their own, and from the second on they read the
+// pass before through their controllers. With a cut inside the core a token's rows go from card to card once a pass: a
+// stage runs its layers of one pass at a time (runs), and hands on the residual streams the other card has not got yet.
 #pragma once
 
 #include "models/inkling2/oldgpu/kernels.hpp"
@@ -25,12 +27,17 @@ using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExper
 class Stage {
 public:
     static constexpr int kFewRows = 64;    ///< a prompt read of at most this many has the bits of single rows
+    static constexpr int kPiece = Dense::kPiece;   ///< rows the attention takes at once
+    static constexpr int kRows = 6;        ///< chunk buffers: the mixed blocks, the running row, the last pass
 
     struct Setup {
         const Pack* pack = nullptr;
         const uint8_t* file = nullptr;     ///< the pack in host memory
         int device = 0;
         int helper = -1;                   ///< a card that computes routed experts for this one
+        int first = 0, last = 0;           ///< the stage's layers [first, last)
+        int part = 0;                      ///< 0, or 1 for the stage behind a cut
+        int other = -1;                    ///< the card of the other stage
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
@@ -40,28 +47,65 @@ public:
     bool open(const Setup& s, std::string& err);
     bool reset(std::string& err);
 
-    /// The tokens' rows at positions pos0 .., moving the state past them. `cores`: with a long prompt read's products, whose
-    /// sums round otherwise than a row's; every chunk of such a read takes them.
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
-    /// The logits of row `row` of the last forward.
-    bool logits(int row, float* host, std::string& err);
+    /// A feed's residual streams by the numbers of the buffers they lie in, which the stages of a split count alike.
+    struct Streams {
+        int cur = 0, n_blocks = 0, n_bank = 0, before_core = 0;
+        int blocks[kRows] = {}, bank[kRows] = {};   ///< the streams a visit mixes; the last pass's, its output at the end
+        bool used[kRows] = {};
+        uint8_t held[kRows] = {};                   ///< bit p: the stage of part p has what was written there last
+        int fresh();
+        void wrote(int i, int part) { held[i] = static_cast<uint8_t>(1 << part); }
+        /// Before a visit: a pass after the first starts from the prelude again and reads what the last one left, and the
+        /// layer after the core lets that go.
+        void enter(const Geometry& g, const Visit& v);
+        /// After its attention, which wrote a stream of its own in a block's first layer: the stream the experts write next.
+        void attended(bool boundary, int to);
+        /// The streams the stage of `part` has not got, in the buffers' order.
+        int lacking(int part, int out[kRows]) const;
+    };
+    /// What a stage runs of a feed.
+    struct Rows {
+        Streams* streams = nullptr;
+        const int32_t* tokens = nullptr;   ///< for the run that begins with the model's first layer
+        int at = 0;                        ///< the first row's place in the chunk's buffers: two parts of a feed lie side by side
+        int feed = 0;                      ///< the rows of all its parts: they share the buffers, whose size follows from it
+        int run = 0;                       ///< which of the stage's runs()
+        bool prompt = false;
+        bool cores = false;                ///< with a long prompt read's products, whose sums round otherwise than a row's; every chunk of such a read takes them
+        float* across = nullptr;           ///< the stage gives the streams the other one lacks here afterwards; null: give_rows() does, or nobody reads them
+    };
+    /// Its layers' visits in a row: one, or one a pass with the cut inside the core.
+    int runs() const { return static_cast<int>(runs_.size()); }
+    /// The most streams a stage hands the other when layer `cut` begins the second one.
+    static int most_across(const Geometry& g, int cut);
+    /// The other stage's streams for the next forward lie in `across`.
+    bool take_rows(const float* across, int rows, std::string& err);
+    /// The rows at positions pos0 .. through run `how.run`, moving its state past them.
+    bool forward(int rows, int64_t pos0, const Rows& how, std::string& err);
+    /// After a forward: the streams the other stage lacks, in `across` when it returns.
+    bool give_rows(float* across, const Rows& how, int rows, std::string& err);
+    bool drain(std::string& err);
+    /// The logits of the row at place `row` of the buffers, after the feed's last run.
+    bool logits(const Streams& t, int row, float* host, std::string& err);
 
+    /// The convolutions' inputs and the windows' rings, layer by layer and pass by pass: a saved chat's bytes do not depend on
+    /// where the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
     /// The caches outside it, one row of FP16 values a position, and the bytes of a row: the full layers' keys and values.
     struct Cells {
+        int slot = 0;                      ///< the visit's
         uint16_t *k = nullptr, *v = nullptr;
     };
     std::vector<Cells> full_cells() const;
     size_t cell_bytes() const { return static_cast<size_t>(g_.n_head_kv) * static_cast<size_t>(g_.head_dim) * sizeof(uint16_t); }
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
+    int layers() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     const RoutedExperts& experts() const { return experts_; }
 
 private:
-    static constexpr int kPiece = Dense::kPiece;   ///< rows the attention takes at once
     static constexpr int kAttendRows = 8;          ///< decoded rows an attention launch takes
-    static constexpr int kRows = 6;                ///< chunk buffers: the mixed blocks, the running row, the last pass
     enum Stream { kQ, kK, kV, kFfn, kStreams };
 
     struct Layer {
@@ -95,8 +139,8 @@ private:
     bool buffers(std::string& err);
 
     bool embed(const int32_t* tokens, int rows, std::string& err);
-    /// The blocks and `cur` at chunk row `at`, weighed by `n_query` queries.
-    Mix states(const float* query, int n_query, size_t at) const;
+    /// The blocks and the running row at float `at` of the buffers, weighed by `n_query` queries.
+    Mix states(const Streams& t, const float* query, int n_query, size_t at) const;
     /// The last pass's messages for streams [first, first + n), into msg_ of the same numbers.
     Mix messages(const Layer& w, int first, int n, size_t at) const;
     /// Puts messages through the controllers of streams [first, first + n): cur into ctl_, normed by `norm` into `out`.
@@ -104,8 +148,6 @@ private:
     /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
     bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err);
     bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err);
-    float* fresh();
-    void release(const float* p);
     /// A chunk's rows, for `rows` of them, from `at` on; from null it only counts.
     struct ChunkRows {
         float* rows[kRows] = {};
@@ -115,9 +157,13 @@ private:
     };
     ChunkRows chunk_rows(uint8_t* at, int rows) const;
     void use_rows(const ChunkRows& c);
-    /// Before a forward of `rows` rows, with no work on the stream: a chunk over kPiece rows has its rows in places the
-    /// experts lend, a shorter one in the stage's own.
+    /// Before a feed of `rows` rows, with no work on the stream: one over kPiece rows has its rows in places the experts lend,
+    /// a shorter one in the stage's own.
     bool ready(int rows, std::string& err);
+    float* stream_at(int i) const { return rows_[i] + base_; }   ///< of the forward's rows
+    float* cur() const { return stream_at(t_->cur); }
+    /// Queues the copies of the other stage's streams from the memory take_rows() named.
+    bool land(int rows, std::string& err);
 
     Setup s_;
     Geometry g_;
@@ -125,8 +171,9 @@ private:
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
-    std::vector<Layer> layers_;
-    std::vector<Slot> slots_;
+    std::vector<Layer> layers_;                    ///< by layer; the stage's own are loaded
+    std::vector<Slot> slots_;                      ///< by visit, likewise
+    std::vector<std::pair<int, int>> runs_;        ///< visits [first, second)
     Matrix head_;
     const float *embed_norm_ = nullptr, *output_norm_ = nullptr, *output_mix_ = nullptr;
     Dense::Room dense_room_;
@@ -144,9 +191,9 @@ private:
     bool lends_ = false;
     int chunk_rows_ = 0;                 ///< rows the buffers in use hold
     float* rows_[kRows] = {};
-    bool used_[kRows] = {};
-    std::vector<const float*> blocks_, bank_;   ///< the residual streams a visit mixes; the last pass's, its output at the end
-    float* cur_ = nullptr;
+    Streams* t_ = nullptr;               ///< the forward's
+    size_t base_ = 0;                    ///< its first row's float in the buffers
+    const float* across_ = nullptr;
     float *ffn_in_ = nullptr, *logit_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr, *ffn_out_ = nullptr;
     // a piece's rows
     float *in_[4] = {}, *msg_[4] = {}, *ctl_[4] = {}, *control_work_ = nullptr;
