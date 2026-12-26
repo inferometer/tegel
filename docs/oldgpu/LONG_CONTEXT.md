@@ -8,7 +8,7 @@ the experts' last places give way, 2,048 tokens at a time. So a large `--max-con
 short chat follows a long one, the experts get the room back once an answer has written 64 tokens in a row. The server closes a thinking
 that reached its budget with a prompt of its own, and the count begins again there, so a short answer may not get that far. Little is lost by
 that: measured with Qwen4-35B-A3B-UD-IQ4_XS on an RTX 3070 with an RTX 2070 SUPER (`--gpu-mode split`, `--max-context 262144`), a short chat
-after one of 54,000 tokens wrote 98.3 to 98.9 tokens a second with the room back (7,067 experts' places in place of 6,391) and 98.2
+after one of 54,000 tokens wrote 98.3 to 98.9 tokens a second with the room back (7,067 experts' places in place of 6,391) and 98.2 to 98.7
 without, and after one of 198,000 tokens 97.7 to 98.0 (7,067 in place of 4,556) against 97.0 to 97.5. Giving the room back took about
 30 ms of the answer, and the long chat's next first token then came 40 ms later (560 against 518 ms at 54,000 tokens). So it pays only
 for a short chat that goes on for some hundreds of tokens. The memory stays with the engine all the time, so
