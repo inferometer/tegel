@@ -231,6 +231,7 @@ public:
     void reading(int64_t tokens) override { reading_ = tokens, read_from_ = -1; }
     void coming(std::span<const int32_t> tokens) override;
     bool hold(int64_t positions) override;
+    bool refused() const override { return refused_; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
@@ -662,6 +663,8 @@ private:
     int64_t read_to_ = 0;    // where the prompt being read ends, 0 for generated tokens
     int64_t written_ = 0;    // tokens generated since the last prompt
     int64_t places_ = 0;     // the tier's places that the K/V has not taken
+    bool refused_ = false;   // the last growth failed with the pages back under the experts and the cells as they were
+    bool created_said_ = false;
     bool ready_cells(int64_t positions, bool give_back);
     /// The places in the first `mapped` bytes of the tier, with room for what a kernel reads past the last.
     int64_t places_in(int64_t mapped) const {
@@ -2202,10 +2205,11 @@ bool OldGpuQwen4Runtime::end_loan() {
 bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
     const int64_t want = std::min((positions + kCellsPast + kCellsStep - 1) / kCellsStep * kCellsStep, kv_cells_);
     const bool less = give_back && tier_.segmented() && kv_.backed() - want >= 2 * kCellsStep;
+    refused_ = false;
     if (want <= kv_.backed() && !less) return true;
     if (!end_loan() || !drain() || (tier_.valid() && !uploads_.collect(true, err_))) return false;
     core::KvReservoir& pages = kv_pool_.reservoir;
-    bool ok = true;
+    bool ok = true, lacking = false;
     if (less) {
         kv_.trim(want, kv_pool_);
     } else {
@@ -2213,12 +2217,26 @@ bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
         if (!keep_lent(places_in(keep))) return false;   // reads the places before their pages go
         heat_.lend(places_in(keep));
         bool refused = false;
-        ok = tier_.shrink(keep, err_, &pages) && kv_.back(want, kv_pool_, stream_, refused, err_);
+        ok = tier_.shrink(keep, err_, &pages);
+        // --diag-kv-fail N: the Nth growth of the run fails here, once, where a card that cannot map the pages would
+        if (ok && o_.diag_kv_fail > 0 && --o_.diag_kv_fail == 0) err_ = "--diag-kv-fail made this growth fail", ok = false, lacking = true;
+        if (ok) lacking = !(ok = kv_.back(want, kv_pool_, stream_, refused, err_));
+        if (ok && !created_said_ && pages.owned_pages() > pages.floor_pages()) {
+            created_said_ = true;
+            basalt::log::warn("basalt generate", "CUDA%d: the K/V took %.0f MiB of new memory from the card at %lld positions: the experts' places did not cover its step",
+                              dev_index_, static_cast<double>((pages.owned_pages() - pages.floor_pages()) * pages.granule()) / 1048576.0, static_cast<long long>(want));
+        }
     }
     if (less || !ok) {   // the pages the K/V does not have go to the experts; an expert brings its zero tail
         std::string why;
-        if (!tier_.grow(tier_.mapped_bytes() + static_cast<int64_t>(pages.free_bytes()), why, &pages) && ok) err_ = why, ok = false;
+        if (!tier_.grow(tier_.mapped_bytes() + static_cast<int64_t>(pages.free_bytes()), why, &pages)) {
+            lacking = false;
+            if (ok) err_ = why, ok = false;
+        }
     }
+    // only the room was lacking: the cells are as they were and the pages are the experts' again, so the request can be refused
+    if ((refused_ = lacking && kv_.usable()))
+        err_ = "the K/V could not grow to " + std::to_string(positions) + " tokens on CUDA" + std::to_string(dev_index_) + ": " + err_;
     places_ = places_in(tier_.mapped_bytes());
     heat_.reclaim(0, places_);
     return ok;
@@ -5371,11 +5389,12 @@ std::vector<model::ConversationCells> OldGpuQwen4Runtime::cells(int64_t position
 }
 
 bool OldGpuQwen4Runtime::hold(int64_t positions) {
+    refused_ = false;
     if (!settle()) return false;
     for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
         const core::OnDevice on(r->dev_index_);
         if (r->ready_cells(positions, false)) continue;
-        err_ = r->err_;
+        err_ = r->err_, refused_ = r->refused_;   // a card before it may keep the cells it has grown: no position has moved
         return false;
     }
     return true;

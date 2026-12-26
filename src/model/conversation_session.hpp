@@ -103,8 +103,11 @@ public:
     virtual void aside_state(core::RunningState& s) const { (void) s; }
     /// The layers' cells below `positions`; none for a runtime whose conversations cannot be parked.
     virtual std::vector<ConversationCells> cells(int64_t positions) const { (void) positions; return {}; }
-    /// Room for the cells below `positions`, before a restore writes them.
+    /// Room for the cells below `positions` on every card, before a restore writes them or a request computes them: nothing
+    /// of the conversation moves. False with error(); refused() then says whether only the room was lacking.
     virtual bool hold(int64_t positions) { (void) positions; return true; }
+    /// The last hold() failed for lack of room alone and left the conversation as it was: the request ends, the engine serves on.
+    virtual bool refused() const { return false; }
     /// The positions behind one pooled row of cells().
     virtual int64_t pooled_cells() const { return 1; }
     /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have

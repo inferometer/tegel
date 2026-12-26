@@ -123,6 +123,9 @@ struct Options : CommonOptions {
     /// missed experts read over PCIe, no CPU share), a window's on the CPU pool (the windows see no expert in VRAM), so
     /// placements that differ (a split and its reference on one card) compute the same rows
     bool diag_fixed_experts = false;
+    /// --diag-kv-fail N: on an old-GPU build the Nth growth of the K/V fails once, as on a card that cannot map the pages (0: off).
+    /// The runtime counts it down.
+    int diag_kv_fail = 0;
     /// gpu-mode peer: the expert tier's cards after the main one (the first is `peer_device`; -1 and empty: none), from
     /// the run's cards (CommonOptions::gpus)
     int peer_device = -1;
