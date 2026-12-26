@@ -1,0 +1,289 @@
+# Speed techniques, and which model has which
+
+What makes models faster on GTX 10, RTX 20 and RTX 30 cards, and where it is still missing. Read it when you bring up a model, and when a change makes
+one model faster: another may have the same gap. A new technique or a new model updates the table.
+
+Numbers come from runs, with the commit where it is known. "Calculated" is an estimate from sizes and rates, not a result. A number of one model or
+card is no promise for another one.
+
+## The table
+
+Read from the code, not from runs. **yes**: the model's old-GPU path uses it. **COULD**: it fits the model, and the model does not have it. These are
+the gaps. **-**: it does not apply; the section says why. **tried**: built and measured, without a gain.
+
+Q4 = Qwen4-35B-A3B, FN = Qwen3.8-Flash-Next, NC = NemoChonk, NT = Nemotron Cascade 3, IK = Inkling 2 Mini, 27B = Qwen3.8-27B, MG = Muse Glimmer 1.5.
+The last two are dense: they have no experts.
+
+| Technique | Q4 | FN | NC | NT | IK | 27B | MG |
+|---|---|---|---|---|---|---|---|
+| [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | **COULD** | - | - | - |
+| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | **COULD** (a) | yes | yes | yes | - | - |
+| [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
+| [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
+| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | **COULD** | - | - |
+| [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | **COULD** | yes | yes |
+| [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
+| [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
+| [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
+| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | tried (b) |
+| [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
+| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | **COULD** | yes | yes |
+| [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | **COULD** | **COULD** | - | **COULD** | **COULD** |
+| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
+| [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
+| [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
+| [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes |
+| [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - |
+| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | **COULD** | **COULD** | **COULD** (e) | **COULD** (e) |
+| [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
+| [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
+| [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
+| [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
+| [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** |
+| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | **COULD** | **COULD** | yes (h) | yes (h) |
+| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | **COULD** | **COULD** | yes | - |
+| [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes |
+| [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
+| [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
+| [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
+
+- (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
+- (b) Off since 1f94cf8b6: timing each of up to 16 window lengths cost more than it won. A rule without trials is open.
+- (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
+- (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
+- (e) A greedy token is found on the card already. A sampled one copies every logit.
+- (f) Never timed with this model.
+- (g) On by default with two cards. One card was not measured, so there it is off by default.
+- (h) Only while the model's drafter is loaded. Without one the window is one row.
+
+## Experts and the link
+
+On one 8 GB card most experts lie in RAM. Then the link and the RAM set the speed, not the card. First look at the start line: how many experts are in
+VRAM?
+
+### 1 Skip the zeros after a squared ReLU
+- **What:** a squared ReLU makes every negative hidden value zero. With the second (down) matrix stored by columns, the columns of the zeros are
+  neither read nor multiplied.
+- **When:** the MLP or expert has an ungated ReLU. Gated ones (Q4, FN, IK, 27B, MG) give practically no exact zeros. Count the zeros first. The type
+  must have a value of its own for each weight: MXFP4 and Q8_0 have kernels, IQ types cannot.
+- **Where:** experts `src/oldgpu/down_by_column.*`, `mxfp4_by_column.*` and `src/backend/common/cpu_expert_rows_by_column.cpp`; Q8_0 `has_columns()`
+  and `lay()` in `src/oldgpu/dense.*`.
+- **Measured, NemoChonk:** 84 % zeros on average, 65 % in the lowest layer. One expert on a Ryzen 5 3600XT: 112 to 83 us at 84 % zeros, 123 to 114 at
+  65 %. On an older Zen+ CPU 50 % zeros were slower by columns, 150 to 160 us (69456171a). RTX 2070, the down half of 10 experts at 90 % zeros: 26 us,
+  where up and down by rows take 241 (85dcb1c3d).
+- **Output:** same bits. Only decoding uses it; tensor-core products read rows, so the matrix is turned back for them.
+- **Gap, Nemotron:** its experts (Q4_0) and its shared expert (Q8_0) both end in a squared ReLU. Its share of zeros is unknown: count that first. The
+  Q8_0 form exists, but `has_columns()` refuses matrices with padding behind them, as this one has. Q4_0 needs a new kernel for card and CPU. Those
+  down matrices are 0.63 of the 2.76 GB a token reads (calculated).
+
+### 2 CPU computes some of a prompt's experts
+- **What:** in a prompt chunk many experts have only a few rows. The CPU computes those while the link brings the others.
+- **When:** experts are in RAM and the link holds the card up: short turns above all. Expert types IQ4_XS, IQ4_NL, Q4_K, Q4_0 or MXFP4 (`covers()` in
+  `src/oldgpu/prompt_host.cpp`), and a CPU with AVX2.
+- **Where:** `RoutedExperts::beside()`, `src/oldgpu/host_share.hpp`; Qwen4 `choose_host()` in its own runtime.
+- **Measured,** time to read new tokens in a kept chat, before and after:
+
+  | Model, card | New tokens | Before | After | Commits |
+  |---|---|---|---|---|
+  | Qwen4, RTX 3070 | 134 / 704 | 460 / 755 ms | 271 / 562 ms | 632bc045f, b79ed9a39 |
+  | Qwen4, GTX 1080 (PCIe x8) | 134 / 404 | 902 / 1,339 ms | 549 / 837 ms | 26b0ec12d, 214b5977c |
+  | Inkling, GTX 1080 (PCIe x8), cold | 99 / 399 | 1,528 / 2,798 ms | 1,175 / 2,277 ms | 9a91f20fa, 8dc8f5ae7 |
+
+- **Limit:** a share that costs the CPU over twice the uploads it saves goes to the link (`kMostLinks`, 1876ee8a6). Without that, Nemotron read 8,000
+  tokens in 2.49 instead of 2.08 s on an RTX 3070. The limit also costs: Inkling
+  reads 6,600 tokens 2.5 % slower with it on a GTX 1080, and Nemotron reads 9 to 12 % slower than at 26b0ec12d on an RTX 2070 SUPER alone, likely by it
+  (214b5977c, both cards on PCIe 3.0 x8). A rule from measured times is open.
+- **Output:** same bits; the CPU does the card's integer arithmetic.
+- **Gap, Flash-Next:** needs CPU prompt kernels for IQ2, IQ3 and Q2_0. Chunks of several sums have no CPU part either.
+
+### 3 CPU and link share a token's misses
+For each layer of a written token, the CPU computes some missing experts and the link brings the others, so that both end together. It times itself.
+Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtime. Same bits.
+
+### 4 Read ahead over the link
+- **What:** while a layer's attention or recurrence runs, the link already brings the experts it will most likely use.
+- **Where:** `RoutedExperts::read_ahead()`; for dense MLPs in RAM `HostMlps::on_card()`, which brings the next MLP too.
+- **Measured:** room for all the uploads of a long chunk gave Flash-Next 5.7 % at 8,192 tokens, RTX 3070 with RTX 2070 SUPER (cfbd72eb7). Same bits.
+
+### 5 Lend expert places to long chunks
+- **What:** the buffers of a chunk over 512 rows lie in places that hold experts while the model writes.
+- **Where:** `own_rows` and `lent_bytes` of the tier's setup, `ready()` and `lent()` in `src/oldgpu/experts.*`. Copy
+  `src/models/nemotronh/oldgpu/stage.cpp`.
+- **Measured:** NemoChonk writes 6 to 7 % faster (c9582208d against 62ae3983a). Nemotron on two RTX 3070 4 % faster after 2,048 and 8,000 tokens
+  (e65fc3b5d). Same bits.
+- **Gap, Inkling:** its stage never calls `ready()`. About 200 to 270 places more on 8 GB (calculated).
+
+### 6 Longer chunks where the link is the limit
+- **What:** one upload of an expert serves all rows of a chunk. Twice the rows is about half the uploads a token.
+- **When:** the uploads of a chunk take longer than its kernels. On a GTX 10 the card is often the limit, and then it brings little. Needs 5 first, or
+  the buffers push experts out.
+- **Where:** `kChunk` and `kLongChunk` in each `model.hpp`. NemoChonk and Qwen4 (one card) read 8,192 rows, Flash-Next 4,096, 27B and Muse 512, or
+  2,048 with MLPs in RAM. Nemotron and Inkling stop at 4,096.
+- **Output:** same bits by rule: the arithmetic follows the feed's length, never the chunk. Test it with two chunk sizes.
+
+### 7 Expert swaps and a start profile
+- **What:** `core::ExpertHeat` counts uses, and hot experts replace cold ones. A profile in `data/profiles` says which start on the card.
+- **Where:** the shared tier; `src/oldgpu/expert_ranking.hpp` reads the profile. NemoChonk and Inkling have copies of that code.
+- **Gap, Nemotron:** no profile is recorded, so it starts with experts by number. That costs only the first answers.
+
+### 8 Divide a hosted MLP between CPU and link
+- **What:** a dense model that does not fit keeps MLPs in RAM. The CPU computes a part of the rows, the card the rest.
+- **When:** CPU and link are of similar speed for that number of rows. `HostMlps` measures it.
+- **Measured** (`src/oldgpu/host_mlp.*`): Muse, plain: GTX 1080 (PCIe x8) 2.80 to 3.60 tok/s, RTX 3070 alone 4.87 to 5.85. 27B on an RTX 3070 with drafts 4.26 to 7.40
+  (fc8622e5b against 4fa51568e). Same bits.
+
+## Two cards
+
+### 9 A second card as helper
+- **What:** `--gpu-mode peer`: the main card runs every layer, the second one holds and computes experts.
+- **When:** the main card lacks many experts. Each result comes back through RAM, so wide rows and long chunks can lose.
+- **Where:** the `helper` of the tier's setup, `src/oldgpu/expert_side.*`; see `src/models/mistral5/oldgpu/model.cpp`.
+- **Measured,** RTX 3070 with RTX 2070 SUPER, NemoChonk, helper against split: 821 against 384 tok/s at 2,047 tokens, 2,278 against 1,298 at 15,999
+  (4fa51568e). But at a context of 196,608 a cold read is 27 % slower. Inkling on two RTX 3070 writes at 50 instead of 31 tok/s and reads 8,192 tokens
+  about 7 % slower. Same bits.
+- **Gap, Nemotron:** no reading gain is expected, since its split already holds 70 % of the experts (calculated).
+
+### 10 Split with overlapping chunks
+- **What:** the second card runs the later layers. While it reads one chunk, the first card reads the next.
+- **When:** the prompt has more than one chunk. With a single chunk the cards take turns. There the idle card can compute experts for the other:
+  `src/models/qwen4exp/oldgpu_help_rule.hpp`, Flash-Next 130 new tokens 1,510 to 882 ms, RTX 3070 with RTX 2070 SUPER (88bc0a08e); the first 9 to 32
+  tokens then come 1 to 4 % slower.
+- **Where:** `src/oldgpu/second_stage.hpp` (Nemotron), `behind.*` (27B). NemoChonk has a copy of the first. Same bits.
+- **Gap, Inkling:** it runs its layers several times, so a chunk crosses between the cards more than once. Without a split the idle-card help and 11
+  have nothing to work on.
+
+### 11 Cut the layers by measured speed
+- **What:** the cut that lets both cards end together, not the one that fills their memory. **Where:** `core::layer_cut()`.
+- **Measured,** two unequal cards: NemoChonk with `--gpu-share 18,10` in place of its own cut, RTX 3070 with RTX 2070 SUPER: 14 % faster at 2,047 tokens, 17 % at 15,999,
+  writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. For Muse under 4 % (calculated).
+
+### 12 Output matrix on both cards
+- **What:** each card multiplies a part of the output matrix. **When:** two cards and a large vocabulary.
+- **Where:** `src/models/mistral5/oldgpu/head_part.*`, and Qwen4's runtime. Not shared yet: the third user should move it to `src/oldgpu`.
+- **Measured:** Qwen4 12.9 to 12.3 ms a greedy token, RTX 3070 with RTX 2070 SUPER. Same tokens.
+- **Gap:** Nemotron's matrix has 374 MB, Muse's 681 MiB. About 0.5 ms of Nemotron's 11.4 ms a token (calculated).
+
+## The card's own work
+
+### 13 Integer products for prompts
+- **What:** above 64 new tokens activations are rounded to 8 bits (16 against Q8_0 weights). RTX cards multiply on tensor cores, GTX 10 and GTX 16
+  with byte dot products (dp4a). Up to 64 tokens and all written ones stay exact FP32.
+- **Where:** `src/prefill/mmq`, through `Dense` and `RowExperts`. [Tensor types](TENSOR_TYPES.md) lists what is covered.
+- **Output:** changes it. It needs a KL comparison for each model. The model's `reading()` decides by the length of the feed alone, so that chunks,
+  cards and placement do not change the bits.
+
+### 14 Prompt attention on tensor cores
+FP16 attention for long feeds on RTX cards. With a GTX card in the run every card uses FP32, for equal bits. Changes the output, as 13 does.
+Code: `src/oldgpu/attend_cores.*` (27B); the other models have kernels of their own.
+
+### 15 One read of the weights for a few rows
+- **What:** two to four rows of a draft window, or a short turn, are multiplied in one pass over the weights.
+- **Where:** `src/oldgpu/q8_window.*` for Q8_0, `row_product` for the other types. `Dense` calls both. Qwen4 has its own.
+- **Measured:** 18,432 x 3,072 in Q8_0, 4 rows: RTX 3070 577 to 213 us, RTX 2070 659 to 251 (106beb148). Same bits.
+
+### 16 Recurrence beside the next products
+- **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
+- **When:** the model has a recurrent layer, and a trace shows the card nearly idle in it.
+- **Where:** `gdp_pieces()` in `src/models/mistral5/oldgpu/stage.cpp` (ab4d0d320): it was 489 of 4,171 ms of a chunk there. Its gain alone was not
+  measured. Same bits.
+- **Gap:** trace first. Nemotron's scan is a small part of a written token; its part of a chunk is unknown, as it is for Q4, FN and 27B.
+
+### 17 Short list of logits from the card
+- **What:** the card finds the highest logits. The host copies and searches these, not the whole vocabulary.
+- **Where:** `src/oldgpu/top_logits.*`; the model implements `likeliest()` and `shortlist()`.
+- **Measured:** Qwen4 on a GTX 1080, sampled: 34.5 to 39.1 tok/s, with a faster routing step in the same change (b585fd4a2). Same picks.
+- **Gap, Nemotron:** copying and choosing took 1.6 of 19.5 ms a token in an early build on an RTX 3070.
+
+### 18 Routes written straight to host memory
+The router's kernel writes its choice into page-locked memory, and no copy waits in the queue. A small gain: Qwen4 on a GTX 1080 0.8 to 1.5 %
+(0bd9727e0). Same bits. Code: Qwen4's runtime, `route()` of Inkling.
+
+## Memory for the chat
+
+### 19 K/V that grows with the chat
+- **What:** K/V takes VRAM as the chat grows. Until then experts use that room.
+- **When:** a large `--max-context`, and experts missing on the card. A dense model has no expert places to give back.
+- **Where:** `core::PooledKv`, `core::KvReservoir`, used in Qwen4's runtime only.
+- **Measured:** Qwen4, context 131,072: GTX 1080 Ti 3,296 to 5,043 experts at the start, 49.6 to 51.6 tok/s. Two cards 91.9 and 93.0 to 95.2 and 95.6
+  tok/s (79fe2b438, 6629b6519). Same bits.
+- **Gap, NemoChonk:** 9,248 bytes a token, 350 expert places at 128K. About 5 % in writing there (calculated).
+
+### 20 K/V in RAM and in INT8
+- **K/V in RAM:** pays only where attention reads a few chosen blocks of the past: Qwen4, Flash-Next, NemoChonk. Full attention reads every cell for
+  every token, over the link. Code: `src/models/qwen4exp/oldgpu_history.*`, `--kv-resident`. GTX 1080 with 120,000 tokens in use: 39.9 to 42.3 tok/s,
+  but 45.4 to 44.3 at 4,000. Same bits.
+- **K/V in INT8:** half the room. It changes the output and needs a KL comparison.
+
+### 21 Park chats in RAM
+- **What:** another chat comes, and the first one's K/V and state wait in RAM. Its next turn reads only the new text.
+- **Where:** the model implements `cells()` and `copy_cells()`; the server does the rest. Same bits as a chat that stayed.
+- **Gap, 27B and Muse:** neither has the two calls. A second chat then costs a full new read of the first.
+
+## Drafting
+
+### 22 Lookup drafting
+- **What:** where the reply repeats earlier text, the tokens that followed there are checked in one window. No extra model, no VRAM.
+- **When:** files written again, quoted code. New text gains nothing. A window must cost far less than its rows one by one: 15.
+- **Where:** `src/spec`, `src/model/conversation_session.cpp`; the model gives `window_rows()` and `keep()`.
+- **Measured,** a file written again / new text, against plain:
+
+  | Model | Cards | Repeated | New text | Commit |
+  |---|---|---|---|---|
+  | Qwen4, 1,900 tokens before | RTX 3070 | x 1.76 | x 0.996 | 5988a11ac |
+  | the same | GTX 1080 (PCIe x8) | x 1.71 | x 1.006 | 5988a11ac |
+  | Flash-Next, 1,900 tokens before | RTX 3070 + RTX 2070 SUPER | x 1.59 | x 0.997 | 5988a11ac |
+  | NemoChonk | the same, helper / split | x 1.59 / 1.50 | x 1.00 / 1.01 | 3cf8397c8 |
+
+- **Output:** the same tokens. The bits of a row must not depend on the rows beside it.
+
+### 23 Keep and replay recurrent state
+- **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
+  again over the kept rows. 22 and 24 need it.
+- **When:** the model has a recurrence, convolution tails or ring buffers. Muse has none that need it.
+- **Where:** `Stage::keep()` of `mistral5` and `qwen35`. Nemotron needs its Mamba state, Inkling its tails and rings.
+
+### 24 The model's own drafter
+- **Have it:** Qwen4 (`--mtp`), 27B (MTP layer), Muse (DFlash 2). 27B on RTX 3070 with RTX 2070 SUPER, 640 tokens before: 21.9 to 35.2 tok/s
+  (15ebd9db8). Qwen4 on a GTX 1080: code 18.7 % faster, prose 6.5 % slower. The policy must be able to stop.
+- **Gaps:** a pack with a drafter is refused for Flash-Next. NemoChonk's release has a draft block, its GGUF does not. Inkling's drafter runs only on
+  newer cards; on one 8 GB card a loss is calculated. Nemotron's pack has none.
+- **Part of the output matrix:** a draft needs only frequent tokens. 27B reads the first 65,536 rows, Qwen4 a list. Muse's drafter reads all 202,048.
+
+## Disk, RAM and CPU
+
+### 25 Read n-gram rows ahead
+Qwen4 and Flash-Next look up a large table on disk for each token. The rows of the coming chunk are read while the present one runs. 15,835 tokens,
+GTX 1080 Ti, SATA SSD: 24.0 to 20.6 s (79fe2b438, 63096198a). No other model has such a table.
+
+### 26 Page-locked memory, huge pages
+The link is fast only from page-locked RAM: `src/oldgpu/ram_experts.*` for experts, `HostMlps` for MLPs. No huge pages there: locking can take ten
+times as long, and reading is hardly faster. Parked chats do use them.
+AVX-512: the old-GPU paths use AVX2 at most, for every model. Technique 2 and the CPU's experts in 3 could use AVX-512 where the CPU has it. No model run has
+measured it.
+
+## For a new model
+
+1. **Start with the shared parts:** `Dense`, `RoutedExperts` with `RowExperts`, `HostMlps`, `SecondStage`, `top_logits`, `cells.hpp`. They bring 2, 3,
+   4, 7, 8, 13, 15 and 26. Nemotron is the shortest example with experts, Qwen3.8-27B without.
+2. **Fix the arithmetic first:** exact up to 64 tokens, rounded above, decided by the feed's length (13, 14). Compare with a reference before any
+   speed work.
+3. **Look at the model:** ungated ReLU (1)? Recurrent state (16, 23)? Sparse attention (20)? A drafter in the release (24)? Large vocabulary (12, 17)?
+4. **Take what needs no new kernel:** 17, 5, 21, then 6.
+5. **Draft:** 23, then 22, then 24.
+6. **Two cards:** 10 and 9, then 11 and 12.
+7. **Trace one long read and one written token,** then write new kernels for the part that is the limit: link, RAM or card.
+8. **Fill in the model's column** and add what did not work below.
+
+## Tried, no gain
+
+| What | Result | Why |
+|---|---|---|
+| Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
+| A long prompt leaves the expert tier alone | first 25 tokens 3 to 22 % slower | likely: the answer needs the prompt's experts |
+| First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
+| Muse's draft windows divided between CPU and link | 128 tokens took 26 to 29 % longer, RTX 3070 | too many window lengths to time each (1f94cf8b6) |
+| 16 rows in one pass of a window kernel | slower on RTX 20 and RTX 30 | not traced |
+| One launch for the three steps of a shared expert | 13.3 to 20.8 us, RTX 3070 | not traced |
+| Hyper-connections read in one launch on GTX 10 | 1 to 2 % slower | RTX cards do use it |
+| CPU share limit raised from 512 to 1,024 pairs | no change (f231390a3) | not traced |

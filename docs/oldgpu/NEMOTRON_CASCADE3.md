@@ -69,3 +69,17 @@ to 66 rows, 25 ms of CPU for 6 ms of uploads, and the card, not the links, bound
 would cost the CPU more than twice its uploads (`HostShare::kMostLinks`): 8,000 tokens read in 2.08 s and 14,000 in 4.21 s, against 2.13 s
 and 4.20 s at ef487d22c, and a turn of 300 new tokens keeps its gain, 0.48 s instead of 0.89 s (two runs each, 64 tokens written, same
 texts). The 64 tokens after the 8,000-token read are written 3 % slower than at ef487d22c (17.9 against 17.4 ms a token).
+
+**Known limit: the same rule makes an RTX 2070 SUPER alone (PCIe 3.0 x8) read 9 to 12 % slower.** Prompts read cold, 214b5977c against
+26b0ec12d, the version before, same texts, one card alone:
+
+| Card | Prompt | Context | 26b0ec12d | 214b5977c | Time |
+|---|---|---|---|---|---|
+| RTX 2070 SUPER 8 GB, PCIe 3.0 x8 | 2,048 | 32,768 | 1,982 and 1,978 ms | 2,217 and 2,218 ms | +12 % |
+| the same | 14,000 | 32,768 | 7,808 and 7,877 ms | 8,552 and 8,554 ms | +9 % |
+| RTX 3070 8 GB, PCIe 4.0 x8 | 2,048 | 16,384 | 1,027, 976 and 960 ms | 981, 981 and 981 ms | even |
+| the same | 8,000 | 16,384 | 2,609 and 2,472 ms | 2,069 and 2,067 ms | -19 % |
+| the same | 14,000 | 16,384 | 4,780 and 4,690 ms | 4,196 and 4,200 ms | -11 % |
+
+The likely cause is that over the slower link the refused share would still have helped; no run with the limit off has tested that on this
+card. On the RTX 3070 writing is even: 256 tokens within 1.1 %, three runs each. A rule from measured times, in place of the fixed number, is open.
