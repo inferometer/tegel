@@ -352,6 +352,12 @@ double Model::off_card_expert_share() const {
     return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
 }
 
+void Model::rest() {
+    std::string dropped;   // the next feed() meets what failed here
+    if (!settle()) return;
+    for (Stage* s : stages_) (void) s->rest(dropped);
+}
+
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));

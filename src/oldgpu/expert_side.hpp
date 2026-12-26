@@ -57,8 +57,8 @@ public:
 
     /// A new layer: the work launched before has run.
     void begin();
-    /// The groups' products, `blobs` naming each one's expert on this card.
-    bool launch(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err);
+    /// The groups' products, `blobs` naming each one's expert on this card; `ram_form`: they lie in their form in RAM.
+    bool launch(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, bool ram_form, std::string& err);
     /// The pairs of a layer whose experts the CPU may compute in host memory beside this card's work (ExpertProduct).
     int beside_pairs(int layer) const { return now_->product->beside_pairs(layer); }
     /// Starts them, before the layer's launches; `blobs`: each group's expert in host memory.

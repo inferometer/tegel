@@ -53,6 +53,8 @@ public:
     bool drain(std::string& err);
     /// The layers over `rows` rows from position pos0, moving the state past them.
     bool forward(int rows, int64_t pos0, Rows how, std::string& err);
+    /// Between requests: the experts lie again as a prompt reads them.
+    bool rest(std::string& err);
     /// The logits of row `row` of the last forward (the last stage).
     bool logits(int row, float* host, std::string& err);
 

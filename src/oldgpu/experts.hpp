@@ -70,6 +70,9 @@ public:
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
     /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).
     bool begin(bool prompt, bool rounded, std::string& err);
+    /// Between requests, with no work on the stage's stream: the places that tokens turned to RAM's form start on their way
+    /// back, behind which the next request's work waits no longer than a prompt would have turned them itself.
+    bool rest(std::string& err);
     /// Before a layer runs a second time in one forward: waits for the experts that took places or went back to RAM since.
     bool settle(std::string& err) { return !moved_ || settle_arrivals(err); }
     /// After its layers.
@@ -145,7 +148,9 @@ private:
     /// Waits for the copies of stay().
     bool settle_arrivals(std::string& err);
     /// Puts the cards' experts into the form that the coming products read.
-    bool turn(bool ram_form, std::string& err);
+    /// The products of the experts `g` in `places` of the side's card, each read in the form it lies in there.
+    bool launch_held(ExpertSide& side, const ExpertSide::Rows& rows, bool prompt, std::vector<Group>& g, const std::vector<const uint8_t*>& blobs,
+                     const std::vector<int32_t>& places, std::string& err);
     /// Takes note of begin()'s uploads that have landed; `wait`: of all of them.
     bool land(bool wait, std::string& err);
     size_t key(int layer, int expert) const { return static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert); }
@@ -184,6 +189,7 @@ private:
     HostShare host_share_[2];
     int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
+    bool feed_ram_form_ = false;                 ///< this feed's uploaded experts lie in RAM's form on the card
     int64_t slots_ = 0;                          ///< every card's places, the main card's first
     bool lending_ = false;                       ///< since the last ready()
     uint8_t* lent_at_ = nullptr;                 ///< the owner's

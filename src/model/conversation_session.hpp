@@ -65,6 +65,8 @@ public:
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
     virtual bool settle() = 0;
+    /// No request is running: work the next one would otherwise wait for may start now. It must not hold up a request that comes.
+    virtual void rest() {}
     /// The logits after token `row` of the last feed(), whose work has settled.
     virtual bool logits(int row, std::vector<float>& out) = 0;
     /// The likeliest token after token `row` of the last feed(), the lowest among equals, for a runtime that finds it without

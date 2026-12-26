@@ -44,7 +44,7 @@ size_t ExpertSide::part(const Setup& s) {
 uint64_t ExpertSide::buffer_bytes(const Setup& s, int rows) {
     return s.model->bytes(most_pairs(s, rows), rows * s.model->shape().n_used, s.rounds) + (s.helper ? (helper_floats(s, rows) * 4 + 255) / 256 * 256 : 0);
 }
-uint64_t ExpertSide::bytes(const Setup& s) { return core::ExpertCard::ring_bytes(own_parts(s), part(s)) + 2 * scratch(s) + buffer_bytes(s, s.own_rows); }
+uint64_t ExpertSide::bytes(const Setup& s) { return core::ExpertCard::ring_bytes(own_parts(s), part(s)) + 4 * scratch(s) + buffer_bytes(s, s.own_rows); }
 uint64_t ExpertSide::lent_bytes(const Setup& s) {
     return s.own_rows < s.max_rows ? buffer_bytes(s, s.max_rows) + static_cast<uint64_t>(std::max(0, s.parts - own_parts(s))) * part(s) + core::ExpertCache::kReadPast : 0;
 }
@@ -111,7 +111,7 @@ void ExpertSide::begin() {
     now_->product->begin();
 }
 
-bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, std::string& err) {
+bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::vector<const uint8_t*>& blobs, bool ram_form, std::string& err) {
     if (g.empty()) return true;
     const core::OnDevice on(s_.device);
     if (s_.helper && !std::exchange(has_x_, true)) move_rows(r.host_x, now_->x, nullptr, r.rows, n_in_, s_.stream);
@@ -119,7 +119,7 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     const size_t most = static_cast<size_t>(now_->most);
     std::vector<ExpertProduct::Work> work;
     ExpertProduct::Launch l;
-    l.layer = r.layer, l.work = &work, l.packed = s_.helper, l.ram_form = card.ram_form();
+    l.layer = r.layer, l.work = &work, l.packed = s_.helper, l.ram_form = ram_form;
     l.x = s_.helper ? now_->x : r.x;
     for (size_t at = 0; at < g.size();) {
         const unsigned o = lands ? next_out_++ % kOuts : 0;
