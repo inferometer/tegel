@@ -216,7 +216,7 @@ public:
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
         if (!same_shapes(layers, kv)) return other_cells();
-        if (!c_.hold(positions)) return {Status::Error, c_.error()};
+        if (Result r = kv_back(positions); !r.ok()) return r;
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (parts_of(kv[i])[j]->size() < layers[i].parts[j].bytes) return other_cells();
@@ -227,6 +227,12 @@ public:
                     }))
                     return no_copy();
         return {};
+    }
+    /// The cells of a request's positions, asked before its read and before each of its windows: a runtime that lacks the
+    /// room refuses the request and keeps what it held.
+    Result kv_back(int64_t positions) override {
+        if (c_.hold(positions)) return {};
+        return {c_.refused() ? Status::Refused : Status::Error, c_.error()};
     }
     bool streams_cells() const override { return !c_.cells(1).empty(); }
     int64_t disk_row_cells() const override { return c_.pooled_cells(); }
@@ -256,7 +262,7 @@ public:
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
         if (!same_shapes(layers, shapes) || kv.layers() != layers.size()) return other_cells();
-        if (!c_.hold(positions)) return {Status::Error, c_.error()};
+        if (Result r = kv_back(positions); !r.ok()) return r;
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (kv.bytes(i, static_cast<int>(j)) != layers[i].parts[j].bytes) return other_cells();
