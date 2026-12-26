@@ -48,6 +48,7 @@ The last two are dense: they have no experts.
 | [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
 | [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | **COULD** (i) |
+| [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
 
 - (a) Only layers with both expert types in IQ4_NL get it. Its IQ2, IQ3 and Q2_0 experts have no CPU prompt kernel.
 - (b) Off since 1f94cf8b6: timing each of up to 16 window lengths cost more than it won. A rule without trials is open.
@@ -57,6 +58,7 @@ The last two are dense: they have no experts.
 - (f) Never timed with this model.
 - (g) On by default with two cards. One card was not measured, so there it is off by default.
 - (h) Only while the model's drafter is loaded. Without one the window is one row.
+- (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 - (i) Its tensor-core prompt kernel has it. The FP32 kernel of GTX cards and of a few rows does not: see 27.
 
 ## Experts and the link
@@ -224,6 +226,20 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   model run yet: by these times attention is about a fifth of a 3,171-token read there, so the gain would be 3 to 5 % of it, more for a longer
   prompt.
 - **How to find it** on a card without counters: time the kernel alone with the reads moved, bits frozen by a hash of the old kernel's outputs.
+
+### 28 A block keeps its weights while many rows pass
+- **What:** a small FP32 product that a chunk repeats for every row (Inkling's controllers: 2,304 outputs of rank 64, four of them a looped
+  layer) read its weights again for every four rows. Now a block lays the weights of 64 outputs into shared memory, by columns so that a warp's
+  lanes read side by side, and keeps them while up to 128 rows pass. A thread has an output and adds the products in the order the old kernel's
+  warp added them, so the bits are the same.
+- **When:** 16 rows or more. For 4 rows a block the new kernel is slower than the old one, for 8 equal: fewer rows keep the old kernel.
+- **Where:** `ctrl_up_kernel` in `src/models/inkling2/oldgpu/kernels.cu`.
+- **Measured:** four controllers over 512 rows, both of their kernels: RTX 3070 2.7 to 1.2 ms, RTX 2070 SUPER 3.7 to 1.6 ms, GTX 1080 7.2 to 3.9 ms.
+  Inkling on a GTX 1080 (PCIe 3.0 x8, 180 W) read a cold prompt of 1,999 tokens 4.0 % faster (6,585 to 6,331 ms) and one of 8,191 tokens 4.0 %
+  faster (27.4 to 26.4 s); writing unchanged (8f95abf37).
+- **What did not help,** each with the same bits: a thread an output with the weights read from the card's memory row by row (slower, 2.9 to
+  4.7 ms on the RTX 3070), more rows for one read of the weights by the old kernel's warps (no gain), outputs written side by side (no gain).
+- **How the bits were kept:** a hash of the old kernel's outputs in the kernel test, written before the kernel was changed.
 
 ## Memory for the chat
 
