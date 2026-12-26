@@ -29,9 +29,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   same bits, while the others are copied: on a GTX 1080 (PCIe 3.0 x8, Ryzen 5 2600) a cold prompt of 99 to 399 tokens was read
   19 to 23 % sooner (1,528 to 1,175 ms at 99 tokens, 2,798 to 2,277 ms at 399; commit 8dc8f5ae7 against 9a91f20fa, two runs each),
   one of 699 or 1,999 tokens as before. Not measured on other cards.
-- **Known limit:** a CPU share that takes over twice the time of the uploads it saves goes to the link (`HostShare::kMostLinks`). On that
-  GTX 1080 this makes a read of 6,600 tokens 2.5 % slower: 28.0 and 28.1 s with the limit, 27.4 and 27.4 s in a test build without it
-  (214b5977c, same texts). On an RTX 3070 (PCIe 4.0 x8) 8,192 tokens read as fast as before the limit.
+  Longer chunks have a CPU share too where it helps, by measured times
+  ([LONG_CONTEXT.md](LONG_CONTEXT.md#the-cpus-part-of-a-long-prompts-experts)): on that GTX 1080 6,600 tokens are read in 27.0 s,
+  against 27.9 s before it (8b0b0b82f and 214b5977c, two runs each, same texts).
 - **A second card as helper** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only.
 - **A second card with layers of its own** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest, each with
   its K/V, its state and its experts. The core's three passes go from card to card through page-locked RAM, and a long prompt is cut in

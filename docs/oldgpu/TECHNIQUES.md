@@ -94,10 +94,16 @@ VRAM?
   | Qwen4, GTX 1080 (PCIe x8) | 134 / 404 | 902 / 1,339 ms | 549 / 837 ms | 26b0ec12d, 214b5977c |
   | Inkling, GTX 1080 (PCIe x8), cold | 99 / 399 | 1,528 / 2,798 ms | 1,175 / 2,277 ms | 9a91f20fa, 8dc8f5ae7 |
 
-- **Limit:** a share that costs the CPU over twice the uploads it saves goes to the link (`kMostLinks`, 1876ee8a6). Without that, Nemotron read 8,000
-  tokens in 2.49 instead of 2.08 s on an RTX 3070. The limit also costs: Inkling
-  reads 6,600 tokens 2.5 % slower with it on a GTX 1080, and Nemotron reads 9 to 12 % slower than at 26b0ec12d on an RTX 2070 SUPER alone, likely by it
-  (214b5977c, both cards on PCIe 3.0 x8). A rule from measured times is open.
+- **How much:** by the measured times of the links, the CPU and the card, so that the slowest of the three ends soonest (`HostShare`). Count the card:
+  on a GTX 1080 the experts' products of Inkling took 5.8 s of a 16 s chunk and the uploads 1.8 s, and a share helps there because it takes
+  products off the card. A fixed limit (twice the uploads' time) won 18 % for Nemotron on an RTX 3070 and lost 12 to 14 % on an RTX 2070
+  SUPER ([NEMOTRON_CASCADE3.md](NEMOTRON_CASCADE3.md#the-cpus-share-in-long-chunks)).
+- **Two traps:** timing every launch with events made a long read 1.0 % slower on a GTX 1080, so one layer in seven is timed. And what is sent
+  ahead of a layer's routes cannot go to the CPU any more: do not credit the links with a head start.
+- **Limit:** the links count with their speed at the start. Where they bring less, the share is not the best one: NemoChonk's first 601
+  tokens after a start read 2.6 % slower than at 214b5977c (1,203 against 1,172 ms, RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f), other prompts of
+  300 to 8,000 tokens between 2.1 % faster and 0.7 % slower.
+- **By hand:** `--prefill-cpu-share`.
 - **Output:** same bits; the CPU does the card's integer arithmetic.
 - **Gap, Flash-Next:** needs CPU prompt kernels for IQ2, IQ3 and Q2_0. Chunks of several sums have no CPU part either.
 

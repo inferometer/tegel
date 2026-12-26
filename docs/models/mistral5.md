@@ -20,6 +20,8 @@ a GTX 10 card.
 - **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+- **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
+  prompt has none yet. 601 tokens took 1,203 ms, against 1,172 ms with the fixed rule before (RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f).
 
 Tokens per second for one conversation, the prompt read cold, then 128 tokens written; means of three runs:
 
