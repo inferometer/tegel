@@ -188,9 +188,9 @@ cards: at most half of it, and none that leaves less than 11 GiB available. What
 In a pack with experts of several sizes each size keeps the number of card places it starts with: a hot expert replaces one of
 its own size only.
 
-NemoChonk's prompt chunks over 512 tokens borrow the last places of each card for their buffers. The experts there leave the
+The prompt chunks of NemoChonk and Nemotron over 512 tokens borrow the last places of each card for their buffers. The experts there leave the
 card, keep their copies in RAM, and generation fills the places again as it uses experts. The start line says how many places
-are lent. Nemotron and Inkling do not lend yet: their prompt buffers stay on the card.
+are lent. Inkling does not lend yet: its prompt buffers stay on the card.
 
 ## What was run
 

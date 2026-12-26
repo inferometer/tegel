@@ -1,5 +1,7 @@
 # Tegel
 
+<p align="center"><img src="assets/tegel-mark.svg" alt="Tegel" width="160"></p>
+
 Tegel is a fork of [Basalt](https://github.com/jesdga95/basalt) for older NVIDIA cards: GTX 10, GTX 16, RTX 20 and RTX 30 (Pascal,
 Turing and Ampere, sm_61, sm_75, sm_80 and sm_86). A mixture-of-experts model runs with one card of 8 GB, Qwen4 also
 with 6 GB: the card holds the dense weights, the context and as many experts as fit, system RAM holds the other experts, and the CPU
@@ -132,7 +134,8 @@ own](docs/oldgpu/SPEED.md).
 - **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
   [SSD wear](docs/oldgpu/SSD_WEAR.md), [speed](docs/oldgpu/SPEED.md).
 - **Settings:** [configuration](docs/configuration/index.md), [several cards](docs/configuration/gpus.md), [API](docs/api.md).
-- **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [contributing](CONTRIBUTING.md).
+- **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [speed techniques by model](docs/oldgpu/TECHNIQUES.md),
+  [contributing](CONTRIBUTING.md).
 
 The rest of `docs/` comes from Basalt. Its ready packs and its requirements are for RTX 50 cards (Blackwell).
 
