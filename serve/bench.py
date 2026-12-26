@@ -8,7 +8,7 @@ The first two start a server of their own on a free port of this PC, wait until 
 against it and stop the server again. Every option not listed here is one of tegel serve's or the engine's. --endpoint
 measures a Tegel server that runs already and leaves it running.
 
-After the run the client shows the result and asks whether to upload it: only a yes sends it. --no-upload keeps it on this PC."""
+After the run, with the server stopped, the client shows the result and asks whether to upload it: only a yes sends it. --no-upload keeps it on this PC."""
 from __future__ import annotations
 
 import argparse
@@ -41,6 +41,7 @@ CLIENT_KEY = "INFEROMETER_ENGINE_API_KEY"   # where the client reads the key, wh
 STOP_S = 60                                 # seconds a server gets to end its engine
 CLIENT_STOP_S = 10                          # seconds the client gets to write what it has after Ctrl+C
 SERVICE = ("INFEROMETER_SERVER", "INFEROMETER_BASE_URL")    # where the client reads another service's address
+SERVICE_URL = "https://api.inferometer.fyi"                 # its own; named, it makes a run ask for a challenge
 LOG_TAIL = 15
 
 
@@ -242,7 +243,9 @@ def measure(client: str, base: str, a, out: Path, key: str = "", command: str | 
             words += ["--gpus", cards]
         else:
             say("which cards the engine uses is not known: the result will name every card of this PC")
-    words += [flag for flag, on in (("--upload", a.upload), ("--yes", a.yes)) if on]
+    if a.upload and not any(os.environ.get(k, "").strip() for k in SERVICE):
+        words += ["--server", SERVICE_URL]
+    words += ["--yes"] if a.yes else []
     say_unknown(doc, asked=not a.yes)
     # an address of the service makes the client ask it for a challenge even in a run that stays here
     env = {k: v for k, v in os.environ.items() if a.upload or k not in SERVICE}
@@ -309,7 +312,11 @@ def bench(a, rest: list[str]) -> int:
     if code != 0:
         raise BenchError(f"the client ended with an error (exit code {code})" + (f"; what it measured is in {out}" if out.exists() else ""))
     whole = complete(out)
-    if not a.upload:                                # with --upload the client has shown its preview
+    if a.upload:                                    # only now, so the model does not wait in memory for an answer
+        sent = run_client([client, "upload", str(out), *(["--yes"] if a.yes else [])], dict(os.environ))
+        if sent != 0:
+            raise BenchError(f"the upload ended with an error (exit code {sent}); the result is in {out}")
+    else:
         subprocess.run([client, "upload", str(out), "--dry-run"], stdin=subprocess.DEVNULL)
         say(f"nothing was sent. To upload this run, after a question: {client} upload {out}")
     if not whole:
