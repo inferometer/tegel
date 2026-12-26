@@ -65,12 +65,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 
 ## Other ways to help
 
-- Cannot contribute code? Add a benchmark run from your hardware to the community table (details in [community runs](docs/community.md)):
-  1. Run `basalt-bench --community --model PACK --submitter YourName`. It writes the row to its own file under `docs/community/runs/` ([building](docs/building.md)).
-  2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
-  3. Commit the new or changed file.
-  4. Open a pull request; the `community` workflow runs the same check.
-  5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
+- Cannot contribute code? Measure your PC with `tegel bench --model PACK --upload`: the run goes to [Inferometer](https://inferometer.fyi) after a preview and your yes ([how](docs/community.md)).
 - Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
 - A few hours of remote access to a machine speeds up development.
 - Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.

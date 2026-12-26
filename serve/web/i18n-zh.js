@@ -263,6 +263,7 @@ window.BASALT_LOCALES.zh = {
   "topbar.shareNeeds": "需要已加载且有测速结果的模型",
   "topbar.bestSession": "本次会话最佳",
   "topbar.bench": "基准测试",
+  "topbar.benchPublish": "要发布结果，请在终端中运行：",
   "bench.title": "基准测试",
   "bench.model": "模型",
   "bench.gpu": "GPU",

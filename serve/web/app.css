@@ -130,6 +130,8 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi .ic { color: var(--fg-3); }
 .pp .mi .tx { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .pp .mi .tx > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp .mi.nt { padding-top: 8px; padding-bottom: 8px; border-radius: 0; box-shadow: inset 0 1px var(--basalt-800); color: var(--fg-3); font-size: 12px; }
+.pp .mi.nt code { font-family: var(--font-mono); color: var(--fg-2); direction: ltr; unicode-bidi: isolate; user-select: all; }
 .pp .mi.lng .ic { color: var(--fg); }
 .pp .mi.lng { min-height: 32px; padding-left: 34px; }
 .pp .mi.lng[aria-checked="true"] { color: var(--fg); }

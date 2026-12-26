@@ -241,7 +241,8 @@ const BTBar = (function () {
   function sharePop(v) {
     const can = !v.off && !v.none && !!shareData();
     return pp(" r sm", `<button type="button" class="mi" data-k="s:best" data-act="best"${can ? "" : ` disabled title="${esc(t("topbar.shareNeeds"))}"`}><span class="tx">${esc(t("topbar.bestSession"))}</span></button>`
-      + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
+      + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`
+      + `<div class="mi nt"><span class="tx">${esc(t("topbar.benchPublish"))}<code>bin/tegel bench</code></span></div>`, t("topbar.share"));
   }
   function markup() {
     if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Tegel</span></a>${verTag()}<span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;

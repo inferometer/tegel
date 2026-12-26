@@ -263,6 +263,7 @@ window.BASALT_LOCALES.hu = {
   "topbar.shareNeeds": "Betöltött modell kell hozzá, mért sebességgel",
   "topbar.bestSession": "Legjobb ebben a munkamenetben",
   "topbar.bench": "Benchmark",
+  "topbar.benchPublish": "Eredmény közzétételéhez, terminálban:",
   "bench.title": "Benchmark",
   "bench.model": "Modell",
   "bench.gpu": "GPU",

@@ -263,6 +263,7 @@ window.BASALT_LOCALES.it = {
   "topbar.shareNeeds": "Serve un modello caricato con una velocità misurata",
   "topbar.bestSession": "Migliore di questa sessione",
   "topbar.bench": "Benchmark",
+  "topbar.benchPublish": "Per pubblicare un risultato, in un terminale:",
   "bench.title": "Benchmark",
   "bench.model": "Modello",
   "bench.gpu": "GPU",

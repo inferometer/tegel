@@ -25,6 +25,7 @@ FLAG_KEYS = {
                "hidden", "forward"},
 }
 FORMS = {"optional", "two", "list"}
+TYPES["measure"], FLAG_KEYS["measure"] = TYPES["server"], FLAG_KEYS["server"]     # both are read by argparse
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "on-off", "optional"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
@@ -54,9 +55,9 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: flag.{k} is not a fact of a {section} flag")
             kind = flag.get("type")
             if "value" in flag:
-                if section != "server" and kind is None:
+                if section not in ("server", "measure") and kind is None:
                     out.append(f"{where}: a flag with a value needs a type")
-            elif kind is not None and section != "server":   # the server's value is its metavar; argparse needs none
+            elif kind is not None and section not in ("server", "measure"):   # the server's value is its metavar; argparse needs none
                 out.append(f"{where}: a switch has no type")
             if kind is not None and kind not in TYPES[section]:
                 out.append(f"{where}: type {kind} is not one of {', '.join(sorted(TYPES[section]))}")

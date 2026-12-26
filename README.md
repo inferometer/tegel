@@ -129,6 +129,12 @@ Tokens per second. Drafting guesses text that repeats, and Inferometer 0.2.5 wri
 new text gets: about 97 without drafts. Other cards, from a GTX 1660 SUPER to an RTX 2080 Ti, so far have [short tests of our
 own](docs/oldgpu/SPEED.md).
 
+Measure your own PC with Inferometer; nothing is uploaded unless you say so ([how](docs/community.md)):
+
+```sh
+bin/tegel bench --config basalt_config.json
+```
+
 ## Documentation
 
 - **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),

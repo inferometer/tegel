@@ -52,6 +52,32 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
     return true;
 }
 
+// TEGEL-BEGIN: `tegel bench` starts serve/bench.py the way `tegel serve` starts the server. No checks here: the server it
+// starts makes them. The working directory changes, so the module is told where the command was given.
+int bench_subcommand(int argc, char** argv) {
+    ServerArgs sa;
+    if (!read_server_args(argc, argv, sa)) return 2;
+    for (const std::string& p : sa.problems) basalt::log::error(BASALT_PROGRAM " bench", "%s", p.c_str());
+    if (!sa.problems.empty()) return 2;
+    const std::string exe = basalt::platform::module_path(), root = basalt::platform::install_root();
+    std::string here;
+    if (exe.empty() || root.empty() || !basalt::platform::absolute_path(".", here)) {
+        basalt::log::error(BASALT_PROGRAM " bench", "cannot find this binary, the directory above it or the current directory");
+        return 1;
+    }
+    if (sa.python.empty()) sa.python = basalt::platform::python_interpreter(root);
+    if (basalt::platform::set_working_dir(root) != 0) {
+        basalt::log::error(BASALT_PROGRAM " bench", "cannot enter %s", root.c_str());
+        return 1;
+    }
+    std::vector<std::string> args = {sa.python, "-m", "serve.bench", "--engine-bin", exe, "--started-in", here};
+    args.insert(args.end(), sa.args.begin(), sa.args.end());
+    basalt::platform::exec_replacing(args);
+    basalt::log::error(BASALT_PROGRAM " bench", "cannot run %s: %s", sa.python.c_str(), std::strerror(errno));
+    return 1;
+}
+// TEGEL-END
+
 /// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
 /// over this binary.  The server gets `--engine-bin` and the arguments with their model and config paths made absolute;
 /// a MODEL.basalt argument stands for `--model MODEL.basalt`. The checks of `basalt doctor` run first, and a problem
