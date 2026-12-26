@@ -1,14 +1,18 @@
 // src/models/inkling2/oldgpu/model.cpp - see model.hpp.
 #include "models/inkling2/oldgpu/model.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/layer_cut.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/inkling2/meta.hpp"
+#include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -42,6 +46,44 @@ bool rank_experts(const std::string& profile, const Geometry& g, std::vector<std
     return true;
 }
 
+/// A split's layers for core::layer_cut(): what each keeps on its card (its weights and a conversation's state, with a
+/// context of `context` positions), its experts, how often a token passes it, and the weights a row meets in a pass, which
+/// is its work at a card's product rate.
+std::vector<core::CutLayer> cut_layers(const Pack& p, int64_t context, int chunk) {
+    const Geometry& g = p.geo;
+    const double E = g.n_embd, kv = static_cast<double>(g.n_head_kv) * g.head_dim, qd = static_cast<double>(g.n_head) * g.head_dim;
+    const double ring = static_cast<double>(std::min<int64_t>(g.window + std::min(chunk, Stage::kPiece), context));
+    std::vector<core::CutLayer> layers(static_cast<size_t>(g.n_layers));
+    for (const auto& [name, t] : p.tensors)
+        if (name.rfind("blk.", 0) == 0)
+            if (const int l = std::atoi(name.c_str() + 4); l >= 0 && l < g.n_layers) layers[static_cast<size_t>(l)].dense += static_cast<double>(t.bytes);
+    for (int l = 0; l < g.n_layers; ++l) {
+        core::CutLayer& c = layers[static_cast<size_t>(l)];
+        const bool full = !g.swa[static_cast<size_t>(l)];
+        c.passes = g.looped(l) ? g.loop_passes : 1;
+        c.dense += c.passes * (2.0 * (kv + E) * (kTaps - 1) + (full ? static_cast<double>(context) : ring) * kv) * 4.0;
+        c.experts = static_cast<double>(p.experts[static_cast<size_t>(l)].blob_bytes) * g.n_expert;
+        c.work = E * (2.0 * qd + g.n_head * (g.rel + 1.0) + 2.0 * kv + (full ? 2.0 * kTaps * g.n_head_kv : 0.0)) + qd * E + E * g.n_expert +
+                 3.0 * g.n_used * E * g.n_ff_exp;
+        if (c.passes > 1.0) c.work += (c.passes - 1.0) / c.passes * 16.0 * E * g.gate_rank;   // the controllers of the passes after the first
+    }
+    return layers;
+}
+
+/// What a card does in a second (oldgpu/card_rates.hpp), with a chunk's products as every card of the run computes them.
+struct Rates {
+    double product = 0.0, link = 0.0;
+};
+Rates rates_of(const Pack& p, const uint8_t* file, int device, bool half_cores) {
+    const Geometry& g = p.geo;
+    const core::OnDevice on(device);
+    Rates r;
+    r.link = basalt::oldgpu::link_rate(nullptr);
+    if (const TensorRef* t = p.find(g.loop_start, "attn_q.weight"))
+        r.product = basalt::oldgpu::product_rate(nullptr, t->type, file + t->offset, g.n_head * g.head_dim, g.n_embd, true, half_cores);
+    return r;
+}
+
 }  // namespace
 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -66,6 +108,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const bool split = cards.size() > 1 && req.gpus.mode == program::GpuMode::Split;
     if (cards.size() > 1 && !split && !req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
     Stage::Setup s;
+    double link_there = 0.0;   // the second card's, where a cut by the rates timed it
     s.pack = &pack_;
     s.file = map_.data();
     s.device = cards.empty() ? 0 : cards.front().device;
@@ -76,10 +119,28 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
-    if (split) {   // the layers divide as the shares do
-        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(cards[0].free) / static_cast<double>(cards[0].free + cards[1].free);
+    if (split) {
         if (req.gpus.diag_cut >= g.n_layers) return fail("--diag-gpu-cut " + std::to_string(req.gpus.diag_cut) + ": the model has " + std::to_string(g.n_layers) + " layers");
-        s.last = req.gpus.diag_cut > 0 ? req.gpus.diag_cut : std::clamp(static_cast<int>(std::lround(share * g.n_layers)), 1, g.n_layers - 1);
+        if (req.gpus.diag_cut > 0) {
+            s.last = req.gpus.diag_cut;
+        } else if (req.gpus.given.size() == 2) {   // the layers divide as the shares do
+            s.last = std::clamp(static_cast<int>(std::lround(req.gpus.given[0] * g.n_layers)), 1, g.n_layers - 1);
+        } else {
+            // by what the cards do in a second: the slower of the two, computing or waiting for its link, sets a prompt's pace
+            const bool half_cores = core::devices_tensor_cores({cards[0].device, cards[1].device});
+            const Rates here = rates_of(pack_, map_.data(), cards[0].device, half_cores), there = rates_of(pack_, map_.data(), cards[1].device, half_cores);
+            const double rows = std::min(chunk_, std::max(Stage::kPiece, (chunk_ / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece));   // a part of a chunk
+            const TensorRef* head = pack_.find("output.weight");
+            // beside its layers a stage keeps the buffers of a piece's rows; the head is the second card's
+            const double beside = 32.0 * Stage::kPiece * g.n_embd * sizeof(float) + static_cast<double>(s.keep_free);
+            const auto room = [&](const model::GpuCards::Card& c, double more) { return std::max(0.0, static_cast<double>(c.free) - beside - more); };
+            const core::LayerCut cut = core::layer_cut(cut_layers(pack_, context_, chunk_), {room(cards[0], 0.0), here.product / rows, here.link},
+                                                       {room(cards[1], head != nullptr ? static_cast<double>(head->bytes) : 0.0), there.product / rows, there.link}, 1, g.n_layers);
+            s.last = cut.first, s.link = here.link, link_there = there.link;
+            basalt::log::info("basalt inkling2", "layers below %d on card %d, the others on card %d: their products run at %.0f and %.0f G weights a second, their links at %.1f and %.1f GB/s; "
+                              "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms", cut.first, cards[0].device, cards[1].device, 1e-9 * here.product, 1e-9 * there.product,
+                              1e-9 * here.link, 1e-9 * there.link, static_cast<int>(rows), 1e3 * cut.computing, 1e3 * cut.uploading);
+        }
         s.other = cards[1].device;
     } else if (cards.size() > 1) {
         s.helper = cards[1].device;
@@ -91,6 +152,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const int cut = s.last;
         s.first = cut, s.last = g.n_layers, s.part = 1;
         s.device = cards[1].device, s.other = cards[0].device;
+        s.link = link_there;
         second_ = std::make_unique<basalt::oldgpu::SecondStage<Stage>>();
         const size_t most = static_cast<size_t>(std::max(first_rows(chunk_, true), chunk_ - first_rows(chunk_, true)));
         if (!second_->open(s, static_cast<size_t>(Stage::most_across(g, cut)) * most * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
