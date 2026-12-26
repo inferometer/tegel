@@ -45,11 +45,12 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   | One card (RTX 3070) | 24 | 4,893 ms | 3,347 ms |
   | Helper | 24, 0 | 6,932 ms | 2,286 ms |
   | Split, default | 12, 12 | 5,040 and 5,035 ms | 2,377 ms |
+  | Split, `--gpu-share 14,10` | 14, 10 | 4,144 ms | 2,409 ms |
   | Split, `--gpu-share 15,9` | 15, 9 | 4,385 ms | 2,497 ms |
   | Split, `--gpu-share 18,6` | 18, 6 | 4,437 ms | 2,601 ms |
 
   The helper writes fastest and reads a long prompt slower than one card. The split writes nearly as fast and, with the right cut, reads
-  faster than one card. In the default split the second card copied 17.4 GB of experts over its slower link while the first card waited
+  faster than one card. These runs are older than the faster controllers below, with which one card reads the same prompt in 4,282 ms. In the default split the second card copied 17.4 GB of experts over its slower link while the first card waited
   (one traced read).
 - **Where to cut:** the layers divide as the cards' free VRAM does, unless `--gpu-share A,B` says otherwise (`--gpu-share 15,9` gives the first
   card 15 of the 24 layers). That default is not the fastest cut on unequal links: a card uploads the experts it has no room for with every
@@ -88,7 +89,8 @@ The model has run on these cards:
 - The controllers of the looped layers keep a block's weights for up to 128 rows of a chunk, since commit 8f95abf37, with the same bits. Their
   kernels take half the time for 512 rows (RTX 3070 2.7 to 1.2 ms, GTX 1080 7.2 to 3.9 ms). On the GTX 1080 above a cold prompt of 1,999 tokens
   was read 4.0 % faster (6,586 and 6,584 ms before, 6,307 and 6,355 ms after) and one of 8,191 tokens 4.0 % faster (27.3 and 27.6 s before,
-  26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing.
+  26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing. On an RTX 3070 alone (PCIe 4.0 x8, Ryzen 5 3600XT,
+  `--max-context 16384`) the 8,191 tokens were read 13.5 % faster: 4,823 and 4,895 ms before, 4,284 and 4,280 ms after, same tokens.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 

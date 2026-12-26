@@ -239,7 +239,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **Where:** `ctrl_up_kernel` in `src/models/inkling2/oldgpu/kernels.cu`.
 - **Measured:** four controllers over 512 rows, both of their kernels: RTX 3070 2.7 to 1.2 ms, RTX 2070 SUPER 3.7 to 1.6 ms, GTX 1080 7.2 to 3.9 ms.
   Inkling on a GTX 1080 (PCIe 3.0 x8, 180 W) read a cold prompt of 1,999 tokens 4.0 % faster (6,585 to 6,331 ms) and one of 8,191 tokens 4.0 %
-  faster (27.4 to 26.4 s); writing unchanged (8f95abf37).
+  faster (27.4 to 26.4 s); on an RTX 3070 the 8,191 tokens 13.5 % faster (4,859 to 4,282 ms); writing unchanged (8f95abf37).
 - **What did not help,** each with the same bits: a thread an output with the weights read from the card's memory row by row (slower, 2.9 to
   4.7 ms on the RTX 3070), more rows for one read of the weights by the old kernel's warps (no gain), outputs written side by side (no gain).
 - **How the bits were kept:** a hash of the old kernel's outputs in the kernel test, written before the kernel was changed.
