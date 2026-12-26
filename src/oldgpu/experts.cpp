@@ -347,7 +347,6 @@ bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
 bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
     for (const auto& side : sides_) side->card.forget_ahead();
     std::fill(sent_.begin(), sent_.end(), int8_t{-1});
-    sent_ahead_ = 0;
     if (rows < kAheadRows) return true;
     std::vector<int32_t> e;   // an expert in the file would hold up the host, and one still on its way to RAM is not there yet
     for (int32_t i = 0; i < n_expert_; ++i) {
@@ -387,7 +386,6 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
                 part.push_back(source(layer, e[at]));
                 sent_[static_cast<size_t>(e[at])] = static_cast<int8_t>(to);
             }
-            sent_ahead_ += static_cast<int>(part.size());
             if (!sides_[to]->card.send(part, size(layer), err)) return false;
         }
     }
@@ -449,7 +447,7 @@ std::vector<RoutedExperts::Group> RoutedExperts::beside(std::vector<Group>& comi
             if (in_ram(key(layer, g.expert))) rows.push_back(static_cast<int32_t>(g.pairs.size()));
         std::sort(rows.begin(), rows.end(), std::greater<>());
         const int n = static_cast<int>(rows.size());
-        l.busy_us = static_cast<double>(std::ssize(coming) - n - (sent_ahead_ - on_way)) / rate;   // the links had the layer's other work as a start
+        l.busy_us = static_cast<double>(std::ssize(coming) - n) / rate;
         ahead_ = share.to_link(rows.data(), n, l);
         refused = ahead_ == n;
         if (refused && share.due(rows.data(), n, l)) ahead_ = std::max(0, n - share.threads());   // some stay for the CPU

@@ -187,7 +187,6 @@ private:
     HostShares host_share_;                      ///< of a long feed's experts off the cards
     int timed_rows_ = 0;                         ///< the chunk's of the layer whose products the cards' clocks have; 0: none
     unsigned clocked_ = 0;                       ///< layers that could have been timed
-    int sent_ahead_ = 0;                         ///< experts read_ahead sent of the layer to come
     int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
     int64_t slots_ = 0;                          ///< every card's places, the main card's first

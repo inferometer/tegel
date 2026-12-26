@@ -103,8 +103,6 @@ int main() {
         HostShare::Layer busy = plain;
         busy.busy_us = 4000.0;
         check(s.to_link(turn.data(), 68, busy) < first, "a link that is busy first gets fewer");
-        busy.busy_us = -3000.0;
-        check(s.to_link(turn.data(), 68, busy) > first, "a link that had a start gets more");
         check(s.to_link(turn.data(), 2, plain) == 2, "two experts are not worth the card's steps");
         s.took(40, 120, 3, kBytes, 1e6, 300.0);
         check(s.to_link(turn.data(), 68, plain) <= first + 8, "one slow layer does not turn the division over");

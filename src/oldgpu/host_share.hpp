@@ -35,7 +35,7 @@ public:
     struct Layer {
         uint64_t bytes = 0;       ///< an expert's
         double link_us = 0.0;     ///< an expert's upload
-        double busy_us = 0.0;     ///< what the link brings first; below 0: the time it has had already
+        double busy_us = 0.0;     ///< what the link brings first
         int64_t experts = 0;      ///< all of the layer's that have rows, those on the card included
         int64_t rows = 0;         ///< theirs
         int64_t most_rows = 0;    ///< the CPU takes at a time
