@@ -83,6 +83,20 @@ int main() {
         // all of a model on one card, as a choice between one card and two asks: 4 layers of 10 bytes, room for 25 of them
         const basalt::core::CutPart whole = basalt::core::cut_part(std::vector<CutLayer>(4, {0.0, 10.0}), 0, 4, {25.0, 2.0, 5.0});
         check(whole.computing == 2.0 && whole.uploading == 3.0 && whole.share == 0.625 && whole.time() == 3.0, 1, "one card's times for every layer");
+        // a card whose kernels wait for its experts pays both times; with room to spare nothing is taken off
+        const basalt::core::CutPart waits = basalt::core::cut_part(std::vector<CutLayer>(4, {0.0, 10.0}), 0, 4, {25.0, 2.0, 5.0, 0.0, false});
+        check(waits.computing == 2.0 && waits.uploading == 3.0 && waits.time() == 5.0, 1, "kernels that wait for the uploads add their times");
+        check(basalt::core::cut_part(std::vector<CutLayer>(4, {0.0, 10.0}), 0, 4, {60.0, 2.0, 5.0, 0.0, false}).time() == 2.0, 1, "room to spare takes nothing off");
+        // 10 of the 25 bytes lent to a chunk: those experts are uploaded too, and the card's share of them stays what its room holds
+        const basalt::core::CutPart lent = basalt::core::cut_part(std::vector<CutLayer>(4, {0.0, 10.0}), 0, 4, {25.0, 2.0, 5.0, 10.0});
+        check(lent.uploading == 5.0 && lent.share == 0.625, 1, "experts in lent places are uploaded");
+        // equal cards, the second on a link 20 times slower: beside its kernels the uploads leave the cut at 20 of 40 layers; where
+        // the kernels wait for them, the second card's 20 + 12 s become 17 + 5.4 at cut 23, against the first card's 23 + 0.9
+        {
+            const std::vector<CutLayer> all(40, {1.0, 10.0});
+            check(cut(all, {160.0, 1.0, 100.0}, {160.0, 1.0, 5.0}, 1), 20, "uploads beside the kernels do not move an even cut");
+            check(cut(all, {160.0, 1.0, 100.0, 0.0, false}, {160.0, 1.0, 5.0, 0.0, false}, 1), 23, "a card that waits for a slow link takes fewer layers");
+        }
         const basalt::core::LayerCut none = basalt::core::layer_cut(std::vector<CutLayer>(4, {30.0, 10.0}), {100.0, 1.0, 1.0}, {20.0, 1.0, 1.0}, 1, 4);
         check(none.share < 0.0, 1, "a card without room for one layer: no cut fits");
         check(tight.share > 0.0 && tight.share < 1.0, 1, "a cut that fits says what part of the experts the cards hold");

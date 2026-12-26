@@ -18,6 +18,8 @@ struct CutCard {
     double room = 0.0;      ///< bytes for its layers
     double speed = 0.0;     ///< work a second it computes for a chunk (layers, where every work is 1); 0 where it is not known
     double link = 0.0;      ///< bytes a second from the host; 0 where it is not known or nothing is uploaded
+    double lent = 0.0;      ///< bytes of its experts' places that a chunk's buffers take: those experts are uploaded like the ones without a place
+    bool ahead = true;      ///< its uploads run beside its kernels, the slower of the two sets its time; false: its kernels wait for them, the times add
 };
 
 struct LayerCut {
@@ -25,13 +27,15 @@ struct LayerCut {
     double computing = 0.0;   ///< time the slower card's layers take for a chunk
     double uploading = 0.0;   ///< time a chunk's experts take to reach the card that waits longest for them
     double share = 0.0;       ///< of its layers' experts, what the card with the smaller part holds; below 0: a card lacks room for its layers
-    double time() const { return std::max(computing, uploading); }
+    double pace = 0.0;        ///< time the slower card takes for a chunk, computing and uploading as CutCard::ahead says
+    double time() const { return pace; }
 };
 
 /// Layers [a, b) on one card: the share of their experts its room holds, and a chunk's times there.
 struct CutPart {
     double share = 0.0, computing = 0.0, uploading = 0.0;
-    double time() const { return std::max(computing, uploading); }
+    bool ahead = true;   ///< CutCard::ahead
+    double time() const { return ahead ? std::max(computing, uploading) : computing + std::max(uploading, 0.0); }
 };
 /// A card's room goes to its layers as their experts times their passes weigh, as a usage profile deals it: what a layer
 /// lacks is uploaded on every pass.
@@ -45,7 +49,7 @@ inline CutPart cut_part(const std::vector<CutLayer>& layers, int a, int b, const
         passed += layer.experts * layer.passes;
     }
     // the bytes that are on the card when a pass asks for them, summed over the passes: a layer holds at most its own
-    double held = 0.0, left = std::max(room, 0.0);
+    double held = 0.0, left = std::max(room - card.lent, 0.0);
     std::vector<char> full(static_cast<size_t>(b - a), 0);
     for (bool again = true; again && left < experts;) {
         double weight = 0.0;
@@ -68,32 +72,36 @@ inline CutPart cut_part(const std::vector<CutLayer>& layers, int a, int b, const
     }
     const double lacking = left >= experts ? experts - left : passed - held;   // room to spare: nothing is uploaded
     constexpr double kAll = std::numeric_limits<double>::infinity();
-    return {experts > 0.0 ? room / experts : room < 0.0 ? -kAll : kAll, work / card.speed, card.link > 0.0 ? lacking / card.link : 0.0};
+    return {experts > 0.0 ? room / experts : room < 0.0 ? -kAll : kAll, work / card.speed, card.link > 0.0 ? lacking / card.link : 0.0, card.ahead};
 }
 
 /// The least part of the experts a card gives up for speed: a cut that costs more of them slows down decoding.
 inline constexpr double kCutKeeps = 0.75;
 
 /// Where to cut, between layers `from` and `to` - 1.  The cards work on a prompt's chunks at the same time, so the
-/// slower one sets the pace: the cut where it takes the least time, computing or uploading, among those that leave both
+/// slower one sets the pace: the cut where it takes the least time, computing and uploading, among those that leave both
 /// cards room for nearly the share of their experts the most even cut gives them.  Without both speeds it is that one.
 inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to) {
     using Part = CutPart;
     const int n = static_cast<int>(layers.size());
     const auto part = [&](int a, int b, const CutCard& card) { return cut_part(layers, a, b, card); };
+    struct Both {
+        double share, computing, uploading, pace;
+        double time() const { return pace; }
+    };
     const auto both = [&](int cut) {
         const Part a = part(0, cut, first), b = part(cut, n, second);
-        return Part{std::min(a.share, b.share), std::max(a.computing, b.computing), std::max(a.uploading, b.uploading)};
+        return Both{std::min(a.share, b.share), std::max(a.computing, b.computing), std::max(a.uploading, b.uploading), std::max(a.time(), b.time())};
     };
     int best = from;
     for (int cut = from + 1; cut < to; ++cut)
         if (both(cut).share > both(best).share) best = cut;
     const double even = both(best).share;
-    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best, 0.0, 0.0, even};
+    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best, 0.0, 0.0, even, 0.0};
     const double enough = even >= 1.0 ? 1.0 : kCutKeeps * even;
     for (int cut = from; cut < to; ++cut)
-        if (const Part p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
-    return {best, both(best).computing, both(best).uploading, both(best).share};
+        if (const Both p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
+    return {best, both(best).computing, both(best).uploading, both(best).share, both(best).pace};
 }
 
 /// Chunks a prompt of `tokens` makes at `rows` each, when up to `spare` more rows join the last one.
