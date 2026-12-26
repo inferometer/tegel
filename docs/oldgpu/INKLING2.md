@@ -38,7 +38,10 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   that chunk, so more experts fit: 1,140 in place of 956 on a GTX 1080 with `--max-context 4096`. There (PCIe 3.0 x8, 180 W, Ryzen 5 2600)
   600 tokens after a prompt of 1,999 were written 8.0 % sooner (23,360 to 21,628 ms) and 256 tokens after one of 159 6.8 % sooner
   (9,466 to 8,860 ms), and that prompt was read 6.9 % sooner; the 1,999 tokens were read 1.3 % later (7,752 to 7,855 ms), since the
-  experts that left come back over the link. Commit ba2175732 against 214b5977c, two runs each, same tokens. Not measured on other cards.
+  experts that left come back over the link. Commit ba2175732 against 214b5977c, two runs each, same tokens. On an RTX 3070 alone
+  (PCIe 4.0 x8, Ryzen 5 3600XT, `--max-context 4096`, the same commits, two runs each): 600 tokens after a prompt of 1,999 were written
+  10.7 % sooner (17,583 to 15,883 ms), 256 after one of 159 8.3 % sooner (6,321 to 5,838 ms), and the 1,999 tokens were read in 1,571 ms
+  before and 1,567 ms after.
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 

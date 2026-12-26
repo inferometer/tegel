@@ -114,11 +114,12 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   (e65fc3b5d). Same bits.
   Inkling 2 Mini on a GTX 1080 (PCIe 3.0 x8, 180 W), context 4,096: 1,140 experts in VRAM in place of 956, 600 tokens after a prompt of 1,999
   written 8.0 % faster, 256 after one of 159 6.8 % faster, and the 1,999 tokens read 1.3 % slower (ba2175732 against 214b5977c). Same bits.
+  On an RTX 3070 alone (PCIe 4.0 x8), same commits and context: 600 tokens after 1,999 written 10.7 % faster, 256 after 159 8.3 % faster, the
+  1,999 tokens read as before.
 - **Cost:** a chunk over 512 rows empties the lent places, and their experts come back over the link while it is read. Where the card is
   the limit of a read this is hidden; Inkling's read above pays 0.1 s for it.
 - **Check the profile first:** without the recorded start profile the same change gave Inkling 1.8 % (the extra places took experts that are
   rarely used). A program copied out of its tree finds no profile: pass `--expert-profile`.
-- **Gap, Inkling:** its stage never calls `ready()`. About 200 to 270 places more on 8 GB (calculated).
 
 ### 6 Longer chunks where the link is the limit
 - **What:** one upload of an expert serves all rows of a chunk. Twice the rows is about half the uploads a token.
