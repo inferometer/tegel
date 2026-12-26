@@ -24,7 +24,52 @@ struct LayerCut {
     int first = 0;            ///< the second card's first layer
     double computing = 0.0;   ///< time the slower card's layers take for a chunk
     double uploading = 0.0;   ///< time a chunk's experts take to reach the card that waits longest for them
+    double share = 0.0;       ///< of its layers' experts, what the card with the smaller part holds; below 0: a card lacks room for its layers
+    double time() const { return std::max(computing, uploading); }
 };
+
+/// Layers [a, b) on one card: the share of their experts its room holds, and a chunk's times there.
+struct CutPart {
+    double share = 0.0, computing = 0.0, uploading = 0.0;
+    double time() const { return std::max(computing, uploading); }
+};
+/// A card's room goes to its layers as their experts times their passes weigh, as a usage profile deals it: what a layer
+/// lacks is uploaded on every pass.
+inline CutPart cut_part(const std::vector<CutLayer>& layers, int a, int b, const CutCard& card) {
+    double room = card.room, experts = 0.0, work = 0.0, passed = 0.0;
+    for (int l = a; l < b; ++l) {
+        const CutLayer& layer = layers[static_cast<size_t>(l)];
+        room -= layer.dense;
+        experts += layer.experts;
+        work += layer.work * layer.passes;
+        passed += layer.experts * layer.passes;
+    }
+    // the bytes that are on the card when a pass asks for them, summed over the passes: a layer holds at most its own
+    double held = 0.0, left = std::max(room, 0.0);
+    std::vector<char> full(static_cast<size_t>(b - a), 0);
+    for (bool again = true; again && left < experts;) {
+        double weight = 0.0;
+        for (int l = a; l < b; ++l)
+            if (!full[static_cast<size_t>(l - a)]) weight += layers[static_cast<size_t>(l)].experts * layers[static_cast<size_t>(l)].passes;
+        again = false;
+        for (int l = a; l < b && weight > 0.0; ++l) {
+            const CutLayer& layer = layers[static_cast<size_t>(l)];
+            if (full[static_cast<size_t>(l - a)] || left * layer.passes < weight) continue;   // its part, left * experts * passes / weight, is under its size
+            full[static_cast<size_t>(l - a)] = 1, again = true;
+            held += layer.experts * layer.passes, left -= layer.experts;
+            break;
+        }
+        if (again) continue;
+        double squares = 0.0;
+        for (int l = a; l < b; ++l)
+            if (!full[static_cast<size_t>(l - a)])
+                squares += layers[static_cast<size_t>(l)].experts * layers[static_cast<size_t>(l)].passes * layers[static_cast<size_t>(l)].passes;
+        if (weight > 0.0) held += left * (squares / weight);
+    }
+    const double lacking = left >= experts ? experts - left : passed - held;   // room to spare: nothing is uploaded
+    constexpr double kAll = std::numeric_limits<double>::infinity();
+    return {experts > 0.0 ? room / experts : room < 0.0 ? -kAll : kAll, work / card.speed, card.link > 0.0 ? lacking / card.link : 0.0};
+}
 
 /// The least part of the experts a card gives up for speed: a cut that costs more of them slows down decoding.
 inline constexpr double kCutKeeps = 0.75;
@@ -32,50 +77,10 @@ inline constexpr double kCutKeeps = 0.75;
 /// Where to cut, between layers `from` and `to` - 1.  The cards work on a prompt's chunks at the same time, so the
 /// slower one sets the pace: the cut where it takes the least time, computing or uploading, among those that leave both
 /// cards room for nearly the share of their experts the most even cut gives them.  Without both speeds it is that one.
-/// A card's room goes to its layers as their experts times their passes weigh, as a usage profile deals it: what a layer
-/// lacks is uploaded on every pass.
 inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& first, const CutCard& second, int from, int to) {
-    struct Part {
-        double share, computing, uploading;
-        double time() const { return std::max(computing, uploading); }
-    };
+    using Part = CutPart;
     const int n = static_cast<int>(layers.size());
-    const auto part = [&](int a, int b, const CutCard& card) {
-        double room = card.room, experts = 0.0, work = 0.0, passed = 0.0;
-        for (int l = a; l < b; ++l) {
-            const CutLayer& layer = layers[static_cast<size_t>(l)];
-            room -= layer.dense;
-            experts += layer.experts;
-            work += layer.work * layer.passes;
-            passed += layer.experts * layer.passes;
-        }
-        // the bytes that are on the card when a pass asks for them, summed over the passes: a layer holds at most its own
-        double held = 0.0, left = std::max(room, 0.0);
-        std::vector<char> full(static_cast<size_t>(b - a), 0);
-        for (bool again = true; again && left < experts;) {
-            double weight = 0.0;
-            for (int l = a; l < b; ++l)
-                if (!full[static_cast<size_t>(l - a)]) weight += layers[static_cast<size_t>(l)].experts * layers[static_cast<size_t>(l)].passes;
-            again = false;
-            for (int l = a; l < b && weight > 0.0; ++l) {
-                const CutLayer& layer = layers[static_cast<size_t>(l)];
-                if (full[static_cast<size_t>(l - a)] || left * layer.passes < weight) continue;   // its part, left * experts * passes / weight, is under its size
-                full[static_cast<size_t>(l - a)] = 1, again = true;
-                held += layer.experts * layer.passes, left -= layer.experts;
-                break;
-            }
-            if (again) continue;
-            double squares = 0.0;
-            for (int l = a; l < b; ++l)
-                if (!full[static_cast<size_t>(l - a)])
-                    squares += layers[static_cast<size_t>(l)].experts * layers[static_cast<size_t>(l)].passes * layers[static_cast<size_t>(l)].passes;
-            if (weight > 0.0) held += left * (squares / weight);
-        }
-        const double lacking = left >= experts ? experts - left : passed - held;   // room to spare: nothing is uploaded
-        constexpr double kAll = std::numeric_limits<double>::infinity();
-        return Part{experts > 0.0 ? room / experts : room < 0.0 ? -kAll : kAll,
-                    work / card.speed, card.link > 0.0 ? lacking / card.link : 0.0};
-    };
+    const auto part = [&](int a, int b, const CutCard& card) { return cut_part(layers, a, b, card); };
     const auto both = [&](int cut) {
         const Part a = part(0, cut, first), b = part(cut, n, second);
         return Part{std::min(a.share, b.share), std::max(a.computing, b.computing), std::max(a.uploading, b.uploading)};
@@ -84,11 +89,11 @@ inline LayerCut layer_cut(const std::vector<CutLayer>& layers, const CutCard& fi
     for (int cut = from + 1; cut < to; ++cut)
         if (both(cut).share > both(best).share) best = cut;
     const double even = both(best).share;
-    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best};
+    if (!(first.speed > 0.0) || !(second.speed > 0.0) || even <= 0.0) return {best, 0.0, 0.0, even};
     const double enough = even >= 1.0 ? 1.0 : kCutKeeps * even;
     for (int cut = from; cut < to; ++cut)
         if (const Part p = both(cut); p.share >= enough && p.time() < both(best).time()) best = cut;
-    return {best, both(best).computing, both(best).uploading};
+    return {best, both(best).computing, both(best).uploading, both(best).share};
 }
 
 /// Chunks a prompt of `tokens` makes at `rows` each, when up to `spare` more rows join the last one.

@@ -80,6 +80,12 @@ int main() {
         std::vector<CutLayer> kinds(10, {1.0, 0.0});
         for (int l = 0; l < 4; ++l) kinds[static_cast<size_t>(l)].work = 4.0;
         check(cut(kinds, {100.0, 1.0}, {100.0, 1.0}, 1), 3, "layers of more work count as more");
+        // all of a model on one card, as a choice between one card and two asks: 4 layers of 10 bytes, room for 25 of them
+        const basalt::core::CutPart whole = basalt::core::cut_part(std::vector<CutLayer>(4, {0.0, 10.0}), 0, 4, {25.0, 2.0, 5.0});
+        check(whole.computing == 2.0 && whole.uploading == 3.0 && whole.share == 0.625 && whole.time() == 3.0, 1, "one card's times for every layer");
+        const basalt::core::LayerCut none = basalt::core::layer_cut(std::vector<CutLayer>(4, {30.0, 10.0}), {100.0, 1.0, 1.0}, {20.0, 1.0, 1.0}, 1, 4);
+        check(none.share < 0.0, 1, "a card without room for one layer: no cut fits");
+        check(tight.share > 0.0 && tight.share < 1.0, 1, "a cut that fits says what part of the experts the cards hold");
     }
     using basalt::core::chunk_count, basalt::core::longer_chunks_pay;
     check(static_cast<int>(chunk_count(4608, 2048, 512)), 2, "the last chunk takes what is left when it fits");
