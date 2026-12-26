@@ -42,6 +42,7 @@ struct RamRoom {
     uint64_t experts = 0;             ///< of it, what experts may page-lock: at most --resident-budget-gib
     /// Whether the page cache has room for `off` bytes of experts that are on no card. Else those not held are read around it.
     bool caches(uint64_t off) const { return mapped || room >= off; }
+    uint64_t available = 0;           ///< what the system calls available now
     uint64_t conversations = 0;       ///< set aside before that: a server's checkpoints, and one parked conversation of a full context or what share_ram()'s bound leaves of it
 };
 /// `all`: the bytes of all experts; when they fit, conversations get what they leave. `history`: a K/V that will take RAM before them and has not yet.
