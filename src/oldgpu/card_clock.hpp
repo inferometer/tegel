@@ -1,6 +1,6 @@
 // src/oldgpu/card_clock.hpp - the time a card's kernels of one layer take, without their waits for uploads: a pair of events
 // around each group of launches that follows such a wait.  Such an event holds the card up for a moment (all launches timed
-// made a long read 1 % slower on a GTX 1080), so owners time some of the layers (HostShare::time_card).
+// made a long read 1 % slower on a GTX 1080), so owners time one layer in kEvery.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -14,6 +14,7 @@ namespace basalt::oldgpu {
 
 class CardClock {
 public:
+    static constexpr int kEvery = 7;   ///< not a divisor of the usual numbers of layers, so that every layer gets its turn
     CardClock() = default;
     ~CardClock() { close(); }
     CardClock(const CardClock&) = delete;

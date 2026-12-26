@@ -20,8 +20,6 @@ public:
     static constexpr double kMostSlow = 64.0;    ///< against the first guess
     static constexpr double kWorth = 0.01;       ///< the part of a layer's time a share has to save: less is noise
     static constexpr int kAgain = 8, kMostAgain = 256;   ///< layers without a share until the CPU is timed anew
-    static constexpr int kFirst = 4;             ///< times that count alike, before the later ones are followed
-    static constexpr int kTimed = 7;             ///< one layer in so many has the card timed: not a divisor of the usual numbers of layers
     static constexpr double kLook = 0.005;       ///< the part of those layers' time that may cost
 
     /// `threads`: the CPU's, each of which computes whole experts, so a share of few leaves some idle. `part`: the CPU's part
@@ -92,23 +90,16 @@ public:
             // layer right that something else held up
             const bool looked = std::exchange(looks_, false);
             if (!looked || now < 0.8 * slow_) wait_ = kAgain;
-            slow_ = std::min(kMostSlow, looked ? std::min(now, 4.0 * slow_) : follow(slow_, now, taken_));
+            slow_ = std::min(kMostSlow, looked ? std::min(now, 4.0 * slow_) : follow(slow_, now));
         }
-        steps_us_ = follow(steps_us_, steps_us, taken_);
-        taken_ = std::min(taken_ + 1, kFirst);
-    }
-    /// Once a layer: whether to time the card's products of this one. Not the very first, in which everything runs for the
-    /// first time, then a few in a row.
-    bool time_card() {
-        const unsigned n = layers_++;
-        return part_ < 0.0 && n > 0 && (n <= static_cast<unsigned>(kFirst) || n % kTimed == 0);
+        steps_us_ = follow(steps_us_, steps_us);
     }
     /// A card needed `us` for launches of `experts` with `rows` rows in all, its waits for the link not counted.
     void card_took(int64_t experts, int64_t rows, double us) {
         if (experts > 0) card_.add(static_cast<double>(experts), static_cast<double>(rows), us);
     }
     /// Of the time two cards took for a layer, the part of the one that took longer; 1 with one card.
-    void card_part(double part) { card_part_ = follow(card_part_, part, parts_), parts_ = std::min(parts_ + 1, kFirst); }
+    void card_part(double part) { card_part_ = part_known_ ? follow(card_part_, part) : part, part_known_ = true; }
 
 private:
     /// The layer's time with nothing on the CPU.
@@ -134,10 +125,7 @@ private:
     };
 
     /// One layer held up by something else counts for little: a time above twice the usual one is taken as that.
-    /// Of the first ones, `n` before this, nothing is usual yet: their mean.
-    static double follow(double usual, double now, int n) {
-        return n < kFirst ? usual + (now - usual) / (n + 1) : usual + (std::min(now, 2.0 * usual) - usual) / 4.0;
-    }
+    static double follow(double usual, double now) { return usual + (std::min(now, 2.0 * usual) - usual) / 4.0; }
     /// The experts of a look, and their rows.
     std::pair<int, int64_t> look(const int32_t* rows, int n, const Layer& l) const {
         int some = 0;
@@ -156,8 +144,7 @@ private:
     double steps_us_ = kStepsUs;
     PerExpert card_;
     double card_part_ = 1.0;
-    int taken_ = 0, parts_ = 0;         // times of the CPU and of the cards' parts, up to kFirst
-    unsigned layers_ = 0;               // that time_card() was asked for
+    bool part_known_ = false;
     int without_ = 0, wait_ = kAgain;   // layers without a share, and how many of them until the next look
     double without_us_ = 0.0;           // their time
     bool due_ = false, looks_ = false;   // a look is to come, or under way
