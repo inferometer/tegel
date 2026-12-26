@@ -151,8 +151,8 @@ class Http(unittest.TestCase):
 
         loads = json.loads
         reader = SimpleNamespace(**{**vars(json), "loads": lambda text: Body(loads(text))})
-        # read, but for the monitor's page or the check of a value alone
-        unused = {RAW: {"stop_sequences"}, MESSAGES: {"response_format"}, RESPONSES: {"response_format"}}
+        # read, but for the monitor's page or the check of a value alone; Messages limits its calls in tool_choice
+        unused = {RAW: {"stop_sequences"}, MESSAGES: {"response_format", "parallel_tool_calls"}, RESPONSES: {"response_format"}}
         for path in (CHAT, RAW, MESSAGES, RESPONSES):
             read.clear()
             with self.subTest(path=path), mock.patch.object(serve.handler, "json", reader):
