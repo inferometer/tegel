@@ -32,6 +32,7 @@ private:
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
+    bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     int window_rows() const override { return window_; }
     bool keep(int64_t position) override;
     double off_card_expert_share() const override;
@@ -57,6 +58,7 @@ private:
     std::unique_ptr<Stage> first_;
     std::unique_ptr<basalt::oldgpu::SecondStage<Stage>> second_;
     std::vector<Stage*> stages_;         ///< first_ and the second card's
+    std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last layers; it reads and writes the last stage's host memory
     int64_t pos_ = 0;
     int last_rows_ = 0;
     int decoded_ = 0;                    ///< rows of the last feed, if it decoded them
