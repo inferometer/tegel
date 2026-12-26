@@ -71,6 +71,45 @@ std::vector<core::CutLayer> cut_layers(const Pack& p, int64_t context, int chunk
     return layers;
 }
 
+/// The turn gpu-mode auto compares what two cards can do by: a long chat that grows reads little and writes much.
+constexpr int kTurnRead = 2000, kTurnWritten = 500;
+
+/// Seconds a mode is estimated to take for that turn's prompt and for its answer, by the cards' rates. The times count
+/// every expert as used alike, though a usage profile sets the most used on the cards, so they are too high for writing,
+/// for every mode alike: they rank the modes and forecast none. A card's attention is not in them.
+struct Turn {
+    double read = 0.0, write = 0.0;
+    double all() const { return read + write; }
+};
+/// Rows of a prompt in `parts` that follow each other, each as long as the slower of computing and uploading takes.
+double read_time(double row, double uploading, int parts) { return parts * std::max(row * kTurnRead / parts, uploading); }
+/// A token computes one row and brings up, of what a chunk's rows lack, the experts it uses.
+double write_time(const Geometry& g, double row, double uploading) { return kTurnWritten * (row + uploading * g.n_used / g.n_expert); }
+
+/// Every layer on a card with `room` for them, at `product` weights a second and `link` bytes a second.
+Turn turn_one(const Geometry& g, const std::vector<core::CutLayer>& layers, double room, double product, double link) {
+    const core::CutPart p = core::cut_part(layers, 0, g.n_layers, {room, product, link});   // computing: of a row
+    return {read_time(p.computing, p.uploading, 1), write_time(g, p.computing, p.uploading)};
+}
+/// The layers below `cut` on the first card: a prompt over a piece goes in two parts, one on each card at a time.
+Turn turn_split(const Geometry& g, const std::vector<core::CutLayer>& layers, int cut, const core::CutCard& first, const core::CutCard& second) {
+    const core::CutPart a = core::cut_part(layers, 0, cut, first), b = core::cut_part(layers, cut, g.n_layers, second);
+    return {read_time(std::max(a.computing, b.computing), std::max(a.uploading, b.uploading), kTurnRead > Stage::kPiece ? 2 : 1),
+            write_time(g, a.computing + b.computing, a.uploading + b.uploading)};
+}
+/// Every layer on the first card, and experts on a helper with `helper_room` for them: it computes the part of the experts
+/// that it holds, whose rows and results cross both links through host memory.
+Turn turn_helper(const Geometry& g, const std::vector<core::CutLayer>& layers, const core::CutCard& first, const core::CutCard& helper) {
+    double experts = 0.0, routed = 0.0, visits = 0.0;   // bytes; the experts' weights a row meets; a token's visits
+    for (const core::CutLayer& l : layers)
+        experts += l.experts, routed += l.passes * 3.0 * g.n_used * g.n_embd * g.n_ff_exp, visits += l.passes;
+    const core::CutPart all = core::cut_part(layers, 0, g.n_layers, {first.room + helper.room, first.speed, first.link + helper.link});
+    const double there = experts > 0.0 ? std::min(1.0, helper.room / experts) : 0.0;   // the part of the experts' work on the helper
+    const double here = all.computing - there * routed / first.speed, away = there * routed / helper.speed;
+    const double crossing = visits * g.n_embd * sizeof(float) * (1.0 + g.n_used * there) * (1.0 / first.link + 1.0 / helper.link);   // a row's
+    return {std::max({here * kTurnRead, away * kTurnRead, all.uploading + crossing * kTurnRead}), write_time(g, here + away + crossing, all.uploading)};
+}
+
 /// What a card does in a second (oldgpu/card_rates.hpp), with a chunk's products as every card of the run computes them.
 struct Rates {
     double product = 0.0, link = 0.0;
@@ -148,23 +187,28 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms", 1e-9 * here.product, 1e-9 * there.product, 1e-9 * here.link, 1e-9 * there.link,
                           cut, cards[0].device, rows, 1e3 * c.computing, 1e3 * c.uploading);
         if (choose) {
-            // a chunk on the main card alone, with that card's own products, against its parts one after the other through both
+            // the modes by the turn's estimate, the main card alone with that card's own products
             const bool own_cores = core::devices_tensor_cores({cards[0].device});
             const Rates alone = own_cores == half_cores ? here : rates_of(pack_, map_.data(), cards[0].device, own_cores);
-            const core::CutPart one = core::cut_part(layers, 0, g.n_layers, {room(cards[0], head_bytes), alone.product / chunk_, alone.link});
-            const double split_ms = 1e3 * c.time() * chunk_ / rows, one_ms = 1e3 * one.time();
-            char text[256];
-            if (c.share <= 0.0) {
-                ways = {Way::Helper, Way::One}, why = "no cut leaves both cards room for their layers";
-            } else if (!(c.computing > 0.0) || !(one.computing > 0.0)) {
+            const bool timed = here.product > 0.0 && there.product > 0.0 && alone.product > 0.0 && here.link > 0.0 && there.link > 0.0;
+            if (!timed) {
                 ways = {Way::Split, Way::Helper, Way::One}, why = "the cards' rates could not be timed";
             } else {
-                // the second card's layers must not make a prompt slower than the main card reads it alone; where they
-                // would, the second card still holds and computes experts, which is what writing gains from
-                const bool faster = split_ms <= one_ms;
-                ways = faster ? std::vector<Way>{Way::Split, Way::Helper, Way::One} : std::vector<Way>{Way::Helper, Way::One};
-                std::snprintf(text, sizeof text, "a split reads %d prompt tokens in an estimated %.0f ms, card %d alone in %.0f ms", chunk_, split_ms, cards[0].device, one_ms);
+                const double room_here = room(cards[0], head_bytes);
+                Turn turns[3];
+                turns[static_cast<int>(Way::One)] = turn_one(g, layers, room_here, alone.product, alone.link);
+                turns[static_cast<int>(Way::Helper)] = turn_helper(g, layers, {room_here, here.product, here.link}, {room(cards[1], 0.0), there.product, there.link});
+                turns[static_cast<int>(Way::Split)] = turn_split(g, layers, cut, {room(cards[0], 0.0), here.product, here.link}, {room(cards[1], head_bytes), there.product, there.link});
+                ways = {Way::One, Way::Helper};
+                if (c.share > 0.0) ways.push_back(Way::Split);   // a cut leaves both cards room for their layers
+                std::stable_sort(ways.begin(), ways.end(), [&](Way a, Way b) { return turns[static_cast<int>(a)].all() < turns[static_cast<int>(b)].all(); });
+                char text[320];
+                int at = std::snprintf(text, sizeof text, "%d tokens read and %d written, estimated", kTurnRead, kTurnWritten);
+                for (const Way w : ways)
+                    at += std::snprintf(text + at, sizeof text - static_cast<size_t>(at), "%s %s %.1f + %.1f s", w == ways.front() ? "" : ",", names[static_cast<int>(w)],
+                                        turns[static_cast<int>(w)].read, turns[static_cast<int>(w)].write);
                 why = text;
+                if (!(c.share > 0.0)) why += "; no cut leaves both cards room for their layers";
             }
         }
     }
