@@ -42,7 +42,7 @@ public:
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
-        double link = 0.0;                 ///< bytes a second from the host to the card where the model timed it (RoutedExperts::Setup::link)
+        double link[2] = {0.0, 0.0};       ///< bytes a second from the host to the card and to the helper, where the model timed them (RoutedExperts::Setup::link)
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
     };
     ~Stage();

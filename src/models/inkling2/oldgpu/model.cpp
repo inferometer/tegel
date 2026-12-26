@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -105,10 +106,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     map_ = std::move(*map);
 
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
-    const bool split = cards.size() > 1 && req.gpus.mode == program::GpuMode::Split;
-    if (cards.size() > 1 && !split && !req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
+    const bool two = cards.size() > 1, choose = two && req.gpus.mode == program::GpuMode::Auto;
+    if (two && req.gpus.mode == program::GpuMode::Peer && !req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
+    if (req.gpus.diag_cut >= g.n_layers) return fail("--diag-gpu-cut " + std::to_string(req.gpus.diag_cut) + ": the model has " + std::to_string(g.n_layers) + " layers");
     Stage::Setup s;
-    double link_there = 0.0;   // the second card's, where a cut by the rates timed it
     s.pack = &pack_;
     s.file = map_.data();
     s.device = cards.empty() ? 0 : cards.front().device;
@@ -119,46 +120,84 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
-    if (split) {
-        if (req.gpus.diag_cut >= g.n_layers) return fail("--diag-gpu-cut " + std::to_string(req.gpus.diag_cut) + ": the model has " + std::to_string(g.n_layers) + " layers");
-        if (req.gpus.diag_cut > 0) {
-            s.last = req.gpus.diag_cut;
-        } else if (req.gpus.given.size() == 2) {   // the layers divide as the shares do
-            s.last = std::clamp(static_cast<int>(std::lround(req.gpus.given[0] * g.n_layers)), 1, g.n_layers - 1);
-        } else {
-            // by what the cards do in a second: the slower of the two, computing or waiting for its link, sets a prompt's pace
-            const bool half_cores = core::devices_tensor_cores({cards[0].device, cards[1].device});
-            const Rates here = rates_of(pack_, map_.data(), cards[0].device, half_cores), there = rates_of(pack_, map_.data(), cards[1].device, half_cores);
-            const double rows = std::min(chunk_, std::max(Stage::kPiece, (chunk_ / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece));   // a part of a chunk
-            const TensorRef* head = pack_.find("output.weight");
-            // beside its layers a stage keeps the buffers of a piece's rows; the head is the second card's
-            const double beside = 32.0 * Stage::kPiece * g.n_embd * sizeof(float) + static_cast<double>(s.keep_free);
-            const auto room = [&](const model::GpuCards::Card& c, double more) { return std::max(0.0, static_cast<double>(c.free) - beside - more); };
-            const core::LayerCut cut = core::layer_cut(cut_layers(pack_, context_, chunk_), {room(cards[0], 0.0), here.product / rows, here.link},
-                                                       {room(cards[1], head != nullptr ? static_cast<double>(head->bytes) : 0.0), there.product / rows, there.link}, 1, g.n_layers);
-            s.last = cut.first, s.link = here.link, link_there = there.link;
-            basalt::log::info("basalt inkling2", "layers below %d on card %d, the others on card %d: their products run at %.0f and %.0f G weights a second, their links at %.1f and %.1f GB/s; "
-                              "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms", cut.first, cards[0].device, cards[1].device, 1e-9 * here.product, 1e-9 * there.product,
-                              1e-9 * here.link, 1e-9 * there.link, static_cast<int>(rows), 1e3 * cut.computing, 1e3 * cut.uploading);
+
+    // What two cards do together, in the order to try: gpu-mode auto goes on to the next where one does not start.
+    enum class Way { One, Helper, Split };
+    const char* const names[] = {"one card", "peer", "split"};
+    std::vector<Way> ways = {!two ? Way::One : req.gpus.mode == program::GpuMode::Peer ? Way::Helper : Way::Split};
+    int cut = 0;
+    double links[2] = {0.0, 0.0};   // the cards', where the rates were timed
+    std::string why;
+    if (two && ways.front() == Way::Split && req.gpus.diag_cut > 0) {
+        cut = req.gpus.diag_cut, why = "--diag-gpu-cut sets the cut";
+    } else if (two && ways.front() == Way::Split && req.gpus.given.size() == 2) {   // the layers divide as the shares do
+        cut = std::clamp(static_cast<int>(std::lround(req.gpus.given[0] * g.n_layers)), 1, g.n_layers - 1), why = "--gpu-share sets the cut";
+    } else if (two && ways.front() == Way::Split) {
+        // by what the cards do in a second: the slower of the two, computing or waiting for its link, sets a prompt's pace
+        const bool half_cores = core::devices_tensor_cores({cards[0].device, cards[1].device});
+        const Rates here = rates_of(pack_, map_.data(), cards[0].device, half_cores), there = rates_of(pack_, map_.data(), cards[1].device, half_cores);
+        const int rows = std::min(chunk_, std::max(Stage::kPiece, (chunk_ / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece));   // a part of a chunk
+        const TensorRef* head = pack_.find("output.weight");
+        // beside its layers a stage keeps the buffers of a piece's rows; the head is the last card's
+        const double beside = 32.0 * Stage::kPiece * g.n_embd * sizeof(float) + static_cast<double>(s.keep_free), head_bytes = head != nullptr ? static_cast<double>(head->bytes) : 0.0;
+        const auto room = [&](const model::GpuCards::Card& c, double more) { return std::max(0.0, static_cast<double>(c.free) - beside - more); };
+        const std::vector<core::CutLayer> layers = cut_layers(pack_, context_, chunk_);
+        const core::LayerCut c = core::layer_cut(layers, {room(cards[0], 0.0), here.product / rows, here.link}, {room(cards[1], head_bytes), there.product / rows, there.link}, 1, g.n_layers);
+        cut = c.first, links[0] = here.link, links[1] = there.link;
+        basalt::log::info("basalt inkling2", "the cards' products run at %.0f and %.0f G weights a second, their links at %.1f and %.1f GB/s: with layers below %d on card %d, "
+                          "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms", 1e-9 * here.product, 1e-9 * there.product, 1e-9 * here.link, 1e-9 * there.link,
+                          cut, cards[0].device, rows, 1e3 * c.computing, 1e3 * c.uploading);
+        if (choose) {
+            // a chunk on the main card alone, with that card's own products, against its parts one after the other through both
+            const bool own_cores = core::devices_tensor_cores({cards[0].device});
+            const Rates alone = own_cores == half_cores ? here : rates_of(pack_, map_.data(), cards[0].device, own_cores);
+            const core::CutPart one = core::cut_part(layers, 0, g.n_layers, {room(cards[0], head_bytes), alone.product / chunk_, alone.link});
+            const double split_ms = 1e3 * c.time() * chunk_ / rows, one_ms = 1e3 * one.time();
+            char text[256];
+            if (c.share <= 0.0) {
+                ways = {Way::Helper, Way::One}, why = "no cut leaves both cards room for their layers";
+            } else if (!(c.computing > 0.0) || !(one.computing > 0.0)) {
+                ways = {Way::Split, Way::Helper, Way::One}, why = "the cards' rates could not be timed";
+            } else {
+                // the second card's layers must not make a prompt slower than the main card reads it alone; where they
+                // would, the second card still holds and computes experts, which is what writing gains from
+                const bool faster = split_ms <= one_ms;
+                ways = faster ? std::vector<Way>{Way::Split, Way::Helper, Way::One} : std::vector<Way>{Way::Helper, Way::One};
+                std::snprintf(text, sizeof text, "a split reads %d prompt tokens in an estimated %.0f ms, card %d alone in %.0f ms", chunk_, split_ms, cards[0].device, one_ms);
+                why = text;
+            }
         }
-        s.other = cards[1].device;
-    } else if (cards.size() > 1) {
-        s.helper = cards[1].device;
     }
-    first_ = std::make_unique<Stage>();
-    if (!first_->open(s, err_)) return fail(err_);
-    stages_ = {first_.get()};
-    if (split) {
-        const int cut = s.last;
-        s.first = cut, s.last = g.n_layers, s.part = 1;
-        s.device = cards[1].device, s.other = cards[0].device;
-        s.link = link_there;
+    const auto open = [&](Way way) {
+        Stage::Setup first = s;
+        first.link[0] = links[0];
+        if (way == Way::Split) first.last = cut, first.other = cards[1].device;
+        if (way == Way::Helper) first.helper = cards[1].device, first.link[1] = links[1];
+        first_ = std::make_unique<Stage>();
+        if (!first_->open(first, err_)) return false;
+        stages_ = {first_.get()};
+        if (way != Way::Split) return true;
+        Stage::Setup later = s;
+        later.first = cut, later.part = 1, later.link[0] = links[1];
+        later.device = cards[1].device, later.other = cards[0].device;
         second_ = std::make_unique<basalt::oldgpu::SecondStage<Stage>>();
         const size_t most = static_cast<size_t>(std::max(first_rows(chunk_, true), chunk_ - first_rows(chunk_, true)));
-        if (!second_->open(s, static_cast<size_t>(Stage::most_across(g, cut)) * most * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
+        if (!second_->open(later, static_cast<size_t>(Stage::most_across(g, cut)) * most * static_cast<size_t>(g.n_embd), err_)) return false;
         stages_.push_back(&second_->stage);
-        if (first_->runs() != second_->stage.runs()) return fail("the cut leaves the cards unequal turns");
+        if (first_->runs() != second_->stage.runs()) return err_ = "the cut leaves the cards unequal turns", false;
+        return true;
+    };
+    Way way = ways.front();
+    for (size_t i = 0; i < ways.size(); ++i) {
+        way = ways[i];
+        if (open(way)) break;
+        if (i + 1 == ways.size()) return fail(err_);
+        basalt::log::warn("basalt inkling2", "gpu-mode auto: %s does not start (%s)", names[static_cast<int>(way)], err_.c_str());
+        stages_.clear(), second_.reset(), first_.reset();
     }
+    const bool split = way == Way::Split;
+    if (choose) basalt::log::info("basalt inkling2", "gpu-mode auto: %s%s%s", names[static_cast<int>(way)], why.empty() ? "" : ": ", why.c_str());
+    else if (split) basalt::log::info("basalt inkling2", "layers below %d on card %d, the others on card %d%s%s", cut, cards[0].device, cards[1].device, why.empty() ? "" : ": ", why.c_str());
     for (const Stage* t : stages_) {
         const auto& experts = t->experts();
         const std::string layers = split ? std::to_string(t->layers()) + " layers, " : std::string();
@@ -166,7 +205,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<long long>(experts.slots()), static_cast<long long>(experts.total()), static_cast<double>(experts.bytes()) / kGiB,
                           static_cast<double>(experts.held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB);
     }
-    if (s.helper >= 0)
+    if (way == Way::Helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt inkling2", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
                               static_cast<long long>(side->card.places()), 100.0 * side->link);
