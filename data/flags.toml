@@ -796,12 +796,12 @@ profile.doc = {type = "`quick`, `standard`, `full`", default = "`quick`", text =
 out.flag = {value = "FILE"}
 out.help = "the result file, a new one that ends with .json (default: tegel-bench-DATE-TIME.json in the current folder); the server's log and the client's other files stand beside it"
 out.doc = {type = "path", default = "`tegel-bench-DATE-TIME.json` here", text = "The result, a new `.json` file. The server's log and the client's other files stand beside it."}
-upload.flag = {action = "switch"}
-upload.help = "after the run, let the client show what it would send to Inferometer and ask whether to send it"
-upload.doc = {type = "switch", default = "off", text = "After the run the client shows what it would send and asks. Without it nothing is sent."}
+upload.flag = {action = "on-off"}
+upload.help = "in a terminal the client shows after the run what it would send to Inferometer and asks whether to send it; Enter alone sends nothing. --no-upload: no question, and no request to Inferometer's service. Without a terminal, or with --yes, that is the default, and --upload turns the upload on"
+upload.doc = {type = "switch (`--no-upload`)", default = "on in a terminal without `--yes`", text = "After the run the client shows what it would send and asks. `--no-upload`: no question and no request to Inferometer's service."}
 yes.flag = {action = "switch"}
-yes.help = "nothing is asked: the client takes its own suggestion for each question, and with --upload it SENDS THE RESULT WITHOUT ASKING"
-yes.doc = {type = "switch", default = "off", text = "The client asks nothing and takes its own suggestions. With `--upload` it sends the result **without asking**."}
+yes.help = "nothing is asked: the client takes its own suggestion for each question. The result stays here, unless --upload is given too: then the client SENDS THE RESULT WITHOUT ASKING"
+yes.doc = {type = "switch", default = "off", text = "The client asks nothing and takes its own suggestions. The result stays here; with `--upload` too it is sent **without asking**."}
 fetch-client.flag = {action = "switch"}
 fetch-client.help = "download the inferometer client, or a newer release of Tegel's own copy, without asking: for scripts"
 fetch-client.doc = {type = "switch", default = "off", text = "Download the client, or a newer release of Tegel's own copy, without asking. For scripts."}

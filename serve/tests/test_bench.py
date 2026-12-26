@@ -5,8 +5,9 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -45,6 +46,13 @@ if mode == "wait":
 if mode == "fail":
     print("boom", file=sys.stderr); sys.exit(1)
 write(mode != "part")
+service = os.environ.get("INFEROMETER_SERVER")          # as the real client: an address alone makes it ask for a challenge
+def post(path):
+    urllib.request.urlopen(urllib.request.Request(service + path, data=b"", method="POST")).read()
+if service:
+    post("/v1/challenges")
+if "--upload" in args and ("--yes" in args or input("Upload exactly this? [y/N]: ") in ("y", "yes")):
+    post("/v1/submissions")
 """
 # bin/tegel: `serve` starts the server of this tree, as the launcher does
 TEGEL = """#!{python}
@@ -73,16 +81,34 @@ class Pc:
     def mode(self, name):
         (self.bin / "mode").write_text(name)
 
-    def start(self, *args):
-        env = {**os.environ, "HOME": str(self.folder / "home"), "PATH": "/usr/bin:/bin"}
+    def start(self, *args, terminal=None, service=""):
+        env = {**os.environ, "HOME": str(self.folder / "home"), "PATH": "/usr/bin:/bin", "INFEROMETER_SERVER": service}
+        streams = dict.fromkeys(("stdin", "stdout", "stderr"), terminal) if terminal is not None else \
+            {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
         return subprocess.Popen([sys.executable, "-m", "serve.bench", "--engine-bin", str(self.bin / "tegel"), "--started-in",
-                                 str(self.folder), *args], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
+                                 str(self.folder), *args], cwd=ROOT, env=env, text=True, **streams)
 
     def run(self, *args):
         p = self.start(*args)
         text = p.communicate(timeout=90)[0]
         return p.returncode, text
+
+    def run_in_terminal(self, typed, *args, service=""):
+        ours, theirs = os.openpty()
+        p = self.start(*args, terminal=theirs, service=service)
+        os.close(theirs)
+        os.write(ours, typed.encode())
+        text = b""
+        while True:
+            try:
+                block = os.read(ours, 4096)
+            except OSError:                             # the last program has closed the terminal
+                break
+            if not block:
+                break
+            text += block
+        os.close(ours)
+        return p.wait(60), text.decode()
 
     def calls(self):
         f = self.bin / "calls"
@@ -117,14 +143,54 @@ def test_a_run(pc):
     assert "nothing was sent" in text and pc.server_gone()
 
 
+@pytest.fixture
+def service():
+    """Inferometer's service on loopback: the paths it was asked for."""
+    asked = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_a):
+            pass
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", asked
+    httpd.shutdown()
+    httpd.server_close()
+
+
+CHALLENGE, UPLOAD = "/v1/challenges", "/v1/submissions"
+
+
 @posix
-def test_upload_and_yes_are_the_clients_own(pc):
-    assert pc.run("--mock-engine", "--upload")[0] == 0
+@pytest.mark.parametrize("typed,args,asked,flags", [
+    ("y\n", [], [CHALLENGE, UPLOAD], ["--upload"]),     # a terminal: the question, and a yes sends it
+    ("\n", [], [CHALLENGE], ["--upload"]),              # Enter alone does not
+    ("\n", ["--no-upload"], [], []),
+    ("\n", ["--yes"], [], ["--yes"]),                   # nobody would be asked, so nothing is sent
+    ("\n", ["--yes", "--upload"], [CHALLENGE, UPLOAD], ["--upload", "--yes"])])
+def test_upload_in_a_terminal(pc, service, typed, args, asked, flags):
+    code, text = pc.run_in_terminal(typed, "--mock-engine", *args, service=service[0])
+    assert code == 0, text
+    assert service[1] == asked
     run = next(c for c in pc.calls() if c[0] == "run")
-    assert run[-1] == "--upload" and "--yes" not in run and not any(c[0] == "upload" for c in pc.calls())
-    code, text = pc.run("--mock-engine", "--yes", "--profile", "standard", "--out", "s.json")
-    run = [c for c in pc.calls() if c[0] == "run"][-1]
-    assert code == 0 and run[-1] == "--yes" and "--upload" not in run and "standard" in run
+    assert [w for w in run if w in ("--upload", "--yes")] == flags
+    assert ("for a challenge" in text) == ("--upload" in flags) and ("WITHOUT A QUESTION" in text) == (len(flags) == 2)
+    assert ("nothing was sent" in text) == ("--upload" not in flags) == any(c[0] == "upload" for c in pc.calls())
+
+
+@posix
+@pytest.mark.parametrize("args,asked", [([], []), (["--yes"], []), (["--no-upload"], []), (["--upload", "--yes"], [CHALLENGE, UPLOAD])])
+def test_upload_without_a_terminal(pc, service, args, asked):
+    p = pc.start("--mock-engine", "--profile", "standard", *args, service=service[0])
+    text = p.communicate(timeout=90)[0]
+    assert p.returncode == 0, text
+    assert service[1] == asked and "standard" in next(c for c in pc.calls() if c[0] == "run")
 
 
 @posix

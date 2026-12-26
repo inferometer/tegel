@@ -8,7 +8,7 @@ The first two start a server of their own on a free port of this PC, wait until 
 against it and stop the server again. Every option not listed here is one of tegel serve's or the engine's. --endpoint
 measures a Tegel server that runs already and leaves it running.
 
-The result stays on this PC. With --upload the client shows what it would send and asks."""
+After the run the client shows the result and asks whether to upload it: only a yes sends it. --no-upload keeps it on this PC."""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,7 @@ ABOUT = {"quick": "2 to 5 minutes once the model has loaded", "standard": "15 to
 CLIENT_KEY = "INFEROMETER_ENGINE_API_KEY"   # where the client reads the key, which keeps it out of the process list
 STOP_S = 60                                 # seconds a server gets to end its engine
 CLIENT_STOP_S = 10                          # seconds the client gets to write what it has after Ctrl+C
+SERVICE = ("INFEROMETER_SERVER", "INFEROMETER_BASE_URL")    # where the client reads another service's address
 LOG_TAIL = 15
 
 
@@ -243,7 +244,9 @@ def measure(client: str, base: str, a, out: Path, key: str = "", command: str | 
             say("which cards the engine uses is not known: the result will name every card of this PC")
     words += [flag for flag, on in (("--upload", a.upload), ("--yes", a.yes)) if on]
     say_unknown(doc, asked=not a.yes)
-    return run_client(words, {**os.environ, CLIENT_KEY: key} if key else dict(os.environ))
+    # an address of the service makes the client ask it for a challenge even in a run that stays here
+    env = {k: v for k, v in os.environ.items() if a.upload or k not in SERVICE}
+    return run_client(words, {**env, CLIENT_KEY: key} if key else env)
 
 
 def complete(out: Path) -> bool:
@@ -282,9 +285,17 @@ def bench(a, rest: list[str]) -> int:
     if out.suffix != ".json" or out.exists() or not out.parent.is_dir():
         raise ValueError(f"--out {out}: give a new file that ends with .json, in a folder that exists")
     terminal = sys.stdin.isatty() and sys.stderr.isatty()
+    if a.upload is None:                            # --yes alone must not send: the client would not ask
+        a.upload = terminal and not a.yes
     client = bench_client.client_for(a.engine_bin, ask if terminal else None, a.fetch_client, say)
     say(f"Inferometer's {a.profile} profile, {ABOUT[a.profile]}"
         + ("; --profile standard also asks questions about the quality of the answers" if a.profile == "quick" else ""))
+    if a.upload:
+        say("it first asks Inferometer's service for a challenge, a random number that picks some of the questions. After the run "
+            + ("the result is uploaded WITHOUT A QUESTION (--upload --yes)" if a.yes else "it shows the result and asks whether to upload it")
+            + "; --no-upload keeps everything on this PC")
+    else:
+        say("the result stays on this PC, and nothing is asked of Inferometer's service")
     try:
         if base:
             code = measure(client, base, a, out, key)

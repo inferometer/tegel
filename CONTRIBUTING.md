@@ -65,7 +65,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 
 ## Other ways to help
 
-- Cannot contribute code? Measure your PC with `tegel bench --model PACK --upload`: the run goes to [Inferometer](https://inferometer.fyi) after a preview and your yes ([how](docs/community.md)).
+- Cannot contribute code? Measure your PC with `tegel bench --model PACK`: the run goes to [Inferometer](https://inferometer.fyi) after a preview and your yes ([how](docs/community.md)).
 - Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
 - A few hours of remote access to a machine speeds up development.
 

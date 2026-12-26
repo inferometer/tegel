@@ -26,8 +26,8 @@ should use it meanwhile.
 | `--profile` | `quick`, `standard`, `full` | `quick` | How much is measured. `standard` also asks questions about the quality of the answers, `full` more of them and longer contexts. |
 | `--endpoint` | address | none: a server of its own | Measure the Tegel server that runs there, and leave it running. With a key: `--api-key-file FILE` or `--api-key KEY`. |
 | `--out` | path | `tegel-bench-DATE-TIME.json` here | The result, a new `.json` file. The server's log and the client's other files stand beside it. |
-| `--upload` | switch | off | After the run the client shows what it would send and asks. Without it nothing is sent. |
-| `--yes` | switch | off | The client asks nothing and takes its own suggestions. With `--upload` it sends the result **without asking**. |
+| `--upload` | switch (`--no-upload`) | on in a terminal without `--yes` | After the run the client shows what it would send and asks. `--no-upload`: no question and no request to Inferometer's service. |
+| `--yes` | switch | off | The client asks nothing and takes its own suggestions. The result stays here; with `--upload` too it is sent **without asking**. |
 | `--fetch-client` | switch | off | Download the client, or a newer release of Tegel's own copy, without asking. For scripts. |
 
 The exit code is 0 only for a complete run. A run with missing tests, a server that did not start or a failed client gives 1, wrong
@@ -35,15 +35,17 @@ options 2, Ctrl+C 130. After Ctrl+C the server is stopped too.
 
 ## Upload
 
-Nothing is sent by itself. With `--upload` the client shows what it would send after the run and asks; only a yes sends it. Without
-`--upload` the same preview is shown, nothing is sent, and the last lines name the command that uploads the run later. A run
-started with `--upload` first fetches a challenge from Inferometer, a random number that picks extra questions; without it the
-site marks the run as unchallenged.
+In a terminal the client shows the result after the run, with everything it would send, and asks whether to upload it. Only `y` or
+`yes` sends it; Enter alone does not. Before the run it asks Inferometer's service for a challenge, a random number that picks some of
+the questions; the site marks a run without one as unchallenged. That request holds nothing about you or your PC.
+
+With `--no-upload` nothing is asked of that service and the same preview is shown. The last lines then name the command that
+uploads the run later. Without a terminal, or with `--yes`, a run stays here too unless you give `--upload`.
 
 What a run holds: the measured speeds, the answers to the benchmark's own questions, the hardware (cards, CPU, RAM, operating
-system), the model, its file name and its quantization, Tegel's version and commit, and the start command. Tegel gives the client
-the start command without anything private: paths are cut to the name of the model file, and a host, an alias, a folder or another
-free text becomes a word such as `DIR`. Keys are left out. The site's own rules are in
+system), the time of the run with your time zone, the model, its file name and its quantization, Tegel's version and commit, and the
+start command. Tegel gives the client the start command without anything private: paths are cut to the name of the model file, and
+a host, an alias, a folder or another free text becomes a word such as `DIR`. Keys are left out. The site's own rules are in
 [Inferometer's README](https://github.com/inferometer/inferometer#privacy), with how to delete a run.
 
 The client asks for what the model file does not say, often the base model. The quantization comes from the model's name: correct

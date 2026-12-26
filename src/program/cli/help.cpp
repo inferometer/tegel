@@ -32,8 +32,8 @@ void usage() {
                  // TEGEL-BEGIN
                  BASALT_PROGRAM " bench MODEL.basalt | --config FILE | --endpoint URL [--profile quick|standard|full] [server args...]\n"
                  "    measures this machine with the Inferometer benchmark (docs/community.md): starts a server, runs the\n"
-                 "    inferometer client against it and stops it; --endpoint measures one that runs already.  Nothing is\n"
-                 "    uploaded without --upload; " BASALT_PROGRAM " bench --help lists the options\n"
+                 "    inferometer client against it and stops it; --endpoint measures one that runs already.  Then it\n"
+                 "    asks whether to upload the result (--no-upload: no question); " BASALT_PROGRAM " bench --help lists the options\n"
                  // TEGEL-END
                  BASALT_PROGRAM " --version\n"
                  "    prints the engine version\n"
