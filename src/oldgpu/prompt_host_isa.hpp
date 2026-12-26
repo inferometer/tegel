@@ -37,7 +37,8 @@ struct ScaledForm {
 /// The form of `f`, or null: a type that is not one of these.
 const ScaledForm* scaled_form(backend::QuantFormat f);
 void products_scaled_avx2(const ScaledForm& form, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
-void products_mxfp4_columns_avx2(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
+/// A form with an order by columns: MXFP4 or Q4_0.
+void products_columns_avx2(const ScaledForm& form, const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 
 void products_scaled_avx512(const ScaledForm& form, const uint8_t* w, int64_t w_rows, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);
 void products_mxfp4_columns_avx512(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out);

@@ -126,10 +126,10 @@ bool products(backend::QuantFormat f, const uint8_t* w, int64_t w_rows, int64_t 
     return true;
 }
 
-bool products_mxfp4_columns(const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
-    if (!covers(backend::QuantFormat::MXFP4)) return false;
-    if (kernels::cpu::cpu_avx512_ok()) products_mxfp4_columns_avx512(w, n_out, cols, rows, stride, n, out);
-    else products_mxfp4_columns_avx2(w, n_out, cols, rows, stride, n, out);
+bool products_columns(backend::QuantFormat f, const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+    if ((f != backend::QuantFormat::MXFP4 && f != backend::QuantFormat::Q4_0) || !covers(f)) return false;
+    if (f == backend::QuantFormat::MXFP4 && kernels::cpu::cpu_avx512_ok()) products_mxfp4_columns_avx512(w, n_out, cols, rows, stride, n, out);
+    else products_columns_avx2(*scaled_form(f), w, n_out, cols, rows, stride, n, out);
     return true;
 }
 bool covers(backend::QuantFormat f) {

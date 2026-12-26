@@ -44,12 +44,13 @@ bool launched(const char* what, std::string& err) {
 
 size_t scale_tail(int up_type, int down_type) { return up_type == kNvfp4 && down_type == kNvfp4 ? 4 * sizeof(float) : 0; }
 
-bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items,
-                 mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
+namespace {
+
+/// The first product and the activation of row_experts' items, which has some; `p` is then ready for the second.
+bool hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items, mx::Item* on_card, const mx::Runs& runs,
+            const float* x, float* h, Step& p, std::string& err) {
     const int n = runs.items();
-    if (n <= 0) return true;
     if (err = experts_refused(l.up_type, l.down_type, e.gated); !err.empty()) return false;
-    Step p{};
     p.act = act;
     if (n <= kItemsInLaunch) {
         std::copy_n(items, n, p.few);
@@ -62,6 +63,22 @@ bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, Exp
     p.scales = l.down_at + static_cast<size_t>(e.n_in) * (e.n_ff / backend::lowbit::block_elems(QuantFormat::NVFP4)) * backend::lowbit::block_bytes(QuantFormat::NVFP4);
     p.up_from_gate = e.gated ? l.up_at : 0, p.at = e.gated ? 0 : l.up_at, p.cols = e.n_in, p.n_out = e.n_ff, p.x = x, p.out = h;
     if (runs.n8 != 0 || !launch(l.up_type, s, p, runs)) return err = "experts of type " + std::to_string(l.up_type) + " or this width have no FP32 product", false;
+    return true;
+}
+
+}  // namespace
+
+bool row_hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items, mx::Item* on_card, const mx::Runs& runs,
+                const float* x, float* h, std::string& err) {
+    Step p{};
+    return runs.items() <= 0 || (hidden(s, e, l, act, items, on_card, runs, x, h, p, err) && launched("the experts' first products", err));
+}
+
+bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items,
+                 mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
+    if (runs.items() <= 0) return true;
+    Step p{};
+    if (!hidden(s, e, l, act, items, on_card, runs, x, h, p, err)) return false;
     p.up_from_gate = 0, p.at = l.down_at, p.cols = e.n_ff, p.n_out = e.n_in, p.x = h, p.out = out, p.down = true;
     if (!launch(l.down_type, s, p, runs)) return err = "experts of type " + std::to_string(l.down_type) + " or this width have no FP32 product", false;
     return launched("the experts' products", err);

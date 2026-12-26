@@ -103,7 +103,10 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) threads.push_back(std::atoi(argv[i]));
     if (threads.empty()) threads = {1, 6};
     std::vector<Isa> sets;
-    for (const Isa& set : {Isa{"AVX2", basalt::kernels::cpu::cpu_avx2_ok(), host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2, host::products_mxfp4_columns_avx2},
+    for (const Isa& set : {Isa{"AVX2", basalt::kernels::cpu::cpu_avx2_ok(), host::products_iq4_xs_avx2, host::products_q4_k_avx2, host::products_scaled_avx2,
+                                [](const uint8_t* w, int64_t n_out, int64_t cols, const uint8_t* const* rows, int64_t stride, int n, float* const* out) {
+                                    host::products_columns_avx2(*host::scaled_form(QuantFormat::MXFP4), w, n_out, cols, rows, stride, n, out);
+                                }},
                            Isa{"AVX-512", basalt::kernels::cpu::cpu_avx512_ok(), host::products_iq4_xs_avx512, host::products_q4_k_avx512, host::products_scaled_avx512, host::products_mxfp4_columns_avx512}})
         if (set.there) sets.push_back(set);
     if (sets.empty()) return std::printf("no vector code for this CPU\n"), 0;

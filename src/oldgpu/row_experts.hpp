@@ -29,8 +29,8 @@ public:
     bool ram_form_on_card() const override { return by_column_; }
 
 private:
-    std::vector<std::shared_ptr<DownByColumn>> forms_;   ///< by layer: after a squared ReLU, an MXFP4 down matrix by columns
-    bool by_column_ = false;                     ///< the cards have a product for every layer's
+    std::vector<std::shared_ptr<DownByColumn>> forms_;   ///< by layer: after a squared ReLU, an MXFP4 or Q4_0 down matrix by columns
+    bool by_column_ = false;                     ///< the cards have a product by columns for every layer's
     ExpertActivation act_;
     const char* who_;
     bool half_cores_;
@@ -44,6 +44,9 @@ size_t scale_tail(int up_type, int down_type);
 /// travel with the launches; more are copied to `on_card`, from page-locked memory that stays as it is until then.
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items,
                  backend::mx::Item* on_card, const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
+/// Its first half alone: h[i], for a second product of another kind (q4_by_column.hpp).
+bool row_hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items, backend::mx::Item* on_card,
+                const backend::mx::Runs& runs, const float* x, float* h, std::string& err);
 /// x = max(cap tanh(x / cap), 0)^2, or max(x, 0)^2 with cap 0, n values.
 bool relu2_values(cudaStream_t s, float* x, int64_t n, float cap, std::string& err);
 

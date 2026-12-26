@@ -122,6 +122,8 @@ private:
     bool mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool shared_expert(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
+    /// The shared experts' second matrices by columns, or by rows for a long prompt's int8 products.
+    bool lay_downs(bool cores, std::string& err);
     /// Copies the recurrent state to `before_`, or back.
     bool copy_state(bool back, std::string& err);
     bool head(int row, HeadPart* rest, std::string& err);
@@ -152,6 +154,8 @@ private:
     float* window_proj_ = nullptr;
     int decoded_ = 0;                              ///< rows of the last forward, if it decoded them
     int logit_first_ = 0, logit_rows_ = 0;         ///< the rows of the last forward whose logits logits_ holds, and the other card's part
+
+    uint8_t* spare_ = nullptr;                     ///< room for a shared expert's second matrix in its other form (lay_downs)
 
     // a chunk's rows (use_rows)
     uint8_t* own_rows_ = nullptr;                  ///< the stage's own: a chunk's, or kPiece where the longer ones are lent

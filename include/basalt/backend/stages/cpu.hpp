@@ -42,7 +42,7 @@ struct CpuExpertPlan {
     const uint8_t* const* blobs = nullptr;
     bool gated = true;
     /// Every expert's down matrix lies by column (expert_math::ByColumn): hidden values of zero then cost nothing.
-    /// MXFP4 only, n_embd and n_ff multiples of 32.
+    /// MXFP4 or Q4_0 only, n_embd and n_ff multiples of 32.
     bool down_by_column = false;
     /// Gated only: right behind every expert's down matrix lie four FP32 {s_gate, s_up, s_down, 0}, as in an NVFP4 pack.
     /// The gate and up values take their scales before the activation, the hidden values take s_down after it.

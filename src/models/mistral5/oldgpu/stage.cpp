@@ -261,11 +261,13 @@ bool Stage::buffers(std::string& err) {
     for (const Block& b : blocks_) {
         if (!has_columns(b.down)) continue;
         size_t& n = largest[b.kind == Kind::Mlp ? 0 : 1];
-        n = std::max<size_t>(n, matrix_bytes(b.down.type, b.down.n_out, b.down.n_in));
+        n = std::max<size_t>(n, other_form_bytes(b.down));
         dense_room_.columns_out = std::max(dense_room_.columns_out, b.down.n_out);
     }
     for (int i = 0; i < 2; ++i)
-        if (largest[i] > 0 && !take(spare_[i], largest[i], "room for a matrix's other form", err)) return false;
+        if (largest[i] > 0 && !(take(spare_[i], largest[i], "room for a matrix's other form", err) &&
+                                (counting_ || good(cudaMemset(spare_[i], 0, largest[i]), "room for a matrix's other form", err))))   // a count takes no memory
+            return false;
     if (counting_) counted_.add(dense_room_.bytes());
     state_at_ = state_layout(d);
     const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) &&
