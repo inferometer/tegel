@@ -67,6 +67,10 @@ The model has run on these cards:
   a cold prompt of 1,999 tokens was read 17 % faster (7,726 and 7,748 ms before, 6,606 and 6,579 ms after, `--max-context 4096`, 128 tokens
   written) and one of 8,191 tokens 29 % faster (35.3 and 35.5 s before, 27.4 and 27.5 s after, `--max-context 16384`), with the same tokens,
   the same logits and the same speed of writing. Before: 214b5977c. Not measured on GTX 16 cards or beside an RTX card.
+- The controllers of the looped layers keep a block's weights for up to 128 rows of a chunk, since commit 8f95abf37, with the same bits. Their
+  kernels take half the time for 512 rows (RTX 3070 2.7 to 1.2 ms, GTX 1080 7.2 to 3.9 ms). On the GTX 1080 above a cold prompt of 1,999 tokens
+  was read 4.0 % faster (6,586 and 6,584 ms before, 6,307 and 6,355 ms after) and one of 8,191 tokens 4.0 % faster (27.3 and 27.6 s before,
+  26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 

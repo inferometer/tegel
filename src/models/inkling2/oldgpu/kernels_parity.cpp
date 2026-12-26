@@ -391,6 +391,29 @@ void test_control_bits() {
     Control c[count];
     for (int j = 0; j < count; ++j) c[j] = {cur.p + j * n, msg.p + j * n, down.p + j * kRank * 2 * kEmbd, gain.p + j * kRank * kEmbd, forget.p + j * kRank * kEmbd, y.p + j * n};
     control_rows(c, count, rows, kEmbd, kRank, kEps, work.p, nullptr);
+    {   // a chunk of many rows that repeat the six: each has its row's bits in every block and group of the up product
+        constexpr int many = 300;
+        const Floats one_cur = cur.host(), one_msg = msg.host(), want = y.host();
+        const size_t big = static_cast<size_t>(many) * kEmbd, row = kEmbd * sizeof(float);
+        Floats lc(count * big), lm(count * big);
+        for (int j = 0; j < count; ++j)
+            for (int r = 0; r < many; ++r) {
+                std::memcpy(&lc[j * big + static_cast<size_t>(r) * kEmbd], &one_cur[j * n + static_cast<size_t>(r % rows) * kEmbd], row);
+                std::memcpy(&lm[j * big + static_cast<size_t>(r) * kEmbd], &one_msg[j * n + static_cast<size_t>(r % rows) * kEmbd], row);
+            }
+        const Dev<float> lcd(lc), lmd(lm);
+        Dev<float> lw(count * many * kRank), ly(count * big);
+        Control d[count];
+        for (int j = 0; j < count; ++j) d[j] = {lcd.p + j * big, lmd.p + j * big, c[j].down, c[j].gain, c[j].forget, ly.p + j * big};
+        control_rows(d, count, many, kEmbd, kRank, kEps, lw.p, nullptr);
+        const Floats got = ly.host();
+        int others = 0;
+        for (int j = 0; j < count; ++j)
+            for (int r = 0; r < many; ++r)
+                others += std::memcmp(&got[j * big + static_cast<size_t>(r) * kEmbd], &want[j * n + static_cast<size_t>(r % rows) * kEmbd], row) != 0;
+        failures += others != 0;
+        std::printf("  %s controllers, %d rows that repeat six: %d with other bits\n", others == 0 ? "ok" : "FAIL", many, others);
+    }
     const uint64_t h = fold(kNoBits, y.host());
     failures += h != kBits;
     std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of the first kernels", static_cast<unsigned long long>(h));
