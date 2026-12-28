@@ -58,6 +58,9 @@ CASES = [
     ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
     ("gemma4", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
+    ("inkling2", [], None, "image_full_size=false"),
+    ("inkling2", ["--image-full-size"], None, "image_full_size=true"),
+    ("gemma4", ["--image-full-size"], 2, "unknown argument: --image-full-size"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two

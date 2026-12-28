@@ -77,7 +77,7 @@ private:
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
-    static constexpr int kPictureCells = 4096;   ///< the card encodes pictures of up to so many cells (2,560 x 2,560 pixels), the CPU larger ones
+    static constexpr int kPictureCells = 4096;   ///< the card encodes pictures of up to so many cells (2,560 x 2,560 pixels); a larger one is scaled to it, or read by the CPU with --image-full-size
     /// One part's streams and rows.
     struct Part {
         Stage::Streams* streams = nullptr;
@@ -103,6 +103,7 @@ private:
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     basalt::oldgpu::PatchPictures pictures_;   ///< the encoder, with --vision
     bool picture_loan_ = false;                ///< it may have the experts' last places
+    bool picture_full_ = false;                ///< --image-full-size: a picture of more than kPictureCells cells is not scaled down
     const char* kv_name() const { return zha_ ? "zha" : kv_ == Kv::Int8 ? "int8" : "fp16"; }
     Kv kv_ = Kv::Fp16;         ///< how the caches hold keys and values (--kv)
     bool zha_ = false;         ///< --kv zha: the full layers have an index instead

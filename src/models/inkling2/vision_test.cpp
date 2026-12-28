@@ -58,6 +58,14 @@ int main(int argc, char** argv) {
     check_plan(4096, 4096, 103, 103, false);       // the model card's largest picture
     check_plan(4120, 4120, 103, 103, false);       // the budget exactly
     check_plan(16000, 40, 400, 1, false);          // long and thin: few cells
+    {   // a smaller limit (an old-GPU build's card encoder): a phone's photo is scaled to whole cells within it, one below it is not
+        ImagePlan p;
+        std::string err;
+        const bool ok = plan_image(4000, 3000, p, err, 4096);
+        expect(ok && p.scaled && p.cells() <= 4096 && p.cells() > 3800 && p.w == p.cols * kCell && p.h == p.rows * kCell && p.cols > p.rows,
+               "plan 4000x3000 within 4096 cells: " + std::to_string(p.cols) + " x " + std::to_string(p.rows));
+        expect(plan_image(2560, 2560, p, err, 4096) && !p.scaled && p.cells() == 4096, "plan 2560x2560 within 4096 cells is its own size");
+    }
     // past the budget: scaled to the largest whole cells that fit, the aspect kept (smart_resize: floor after the scale)
     check_plan(4121, 4120, 103, 103, true, 4120, 4120);
     check_plan(7260, 5052, 123, 85, true, 4920, 3400);

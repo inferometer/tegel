@@ -129,6 +129,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
+    picture_full_ = req.image_full_size;
     if (req.vision) {
         // the tower waits in RAM; the first card's last expert places are what a picture borrows
         if (g.image_token < 0 || g.image_token >= g.n_vocab) return fail("--vision: the pack names no image token");
@@ -290,6 +291,13 @@ bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>
     std::vector<uint8_t> alpha;
     ImagePlan plan;
     if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha) || !plan_image(img.w, img.h, plan, err_)) return false;
+    if (!picture_full_ && plan.cols * plan.rows > kPictureCells) {
+        // more cells than the card encodes: the CPU would take minutes, so the picture is scaled as the release scales one over its own limit
+        const int cells = plan.cols * plan.rows;
+        if (!plan_image(img.w, img.h, plan, err_, kPictureCells)) return false;
+        basalt::log::warn("basalt inkling2", "picture of %d x %d pixels (%d cells) scaled to %d x %d (%d cells), the most the card encodes; --image-full-size reads it whole on the CPU, in minutes",
+                          img.w, img.h, cells, plan.w, plan.h, plan.cols * plan.rows);
+    }
     if (!alpha.empty() || plan.scaled) prepared = encoder_input(img, alpha, plan);
     if (!settle()) return false;
     const core::OnDevice on(first_->device());

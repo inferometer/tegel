@@ -33,8 +33,9 @@ struct ImagePlan {
 };
 
 /// The plan of a w x h picture: at its own size when its cells fit kMaxCells, else scaled to the largest whole cells that
-/// do (smart_resize's arithmetic). False with `err` for an empty picture.
-bool plan_image(int w, int h, ImagePlan& p, std::string& err);
+/// do (smart_resize's arithmetic). False with `err` for an empty picture. `max_cells`: a smaller limit than the
+/// release's, scaled to in the same way (an old-GPU build's card encoder).
+bool plan_image(int w, int h, ImagePlan& p, std::string& err, int max_cells = kMaxCells);
 
 /// The picture the encoder reads: `src` with its transparency (`alpha`, w * h values; empty when it has none) over the
 /// reference processor's checkerboard (8-pixel squares of 204 and 153), scaled to the plan's size when it says so

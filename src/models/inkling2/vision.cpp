@@ -3,7 +3,7 @@
 
 namespace basalt::models::inkling2 {
 
-bool plan_image(int w, int h, ImagePlan& p, std::string& err) {
+bool plan_image(int w, int h, ImagePlan& p, std::string& err, int max_cells) {
     if (w <= 0 || h <= 0) {
         err = "an empty image";
         return false;
@@ -13,12 +13,12 @@ bool plan_image(int w, int h, ImagePlan& p, std::string& err) {
     p.h = h;
     p.cols = (w + kCell - 1) / kCell;
     p.rows = (h + kCell - 1) / kCell;
-    if ((int64_t) p.cols * p.rows <= kMaxCells) return true;
+    if ((int64_t) p.cols * p.rows <= max_cells) return true;
     vision::Geometry g;
     g.patch = kCell / 2;
     g.merge = 2;
     g.min_tokens = 1;
-    g.max_tokens = kMaxCells;
+    g.max_tokens = max_cells;
     const vision::Size s = vision::fit_size(w, h, g);
     p.w = s.w;
     p.h = s.h;
