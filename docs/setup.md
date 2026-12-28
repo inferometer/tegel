@@ -135,7 +135,7 @@ bin/tegel tune --undo          # the settings from before it
 ```
 
 The engine sets most things by itself at each start. Tune measures what it does not, or what it can only calculate. It first lists what it
-will try, and what not and why, and tries it in this order:
+will try, with the rest in one line (with `--full` also why), and tries it in this order:
 
 | Setting | Choices | Tried where |
 |---|---|---|
