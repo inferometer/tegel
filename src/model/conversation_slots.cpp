@@ -56,6 +56,7 @@ public:
     void aside_state(int copy, core::RunningState& s) const override { if (on()) c_.aside_state(copy, s); }
     std::vector<ConversationCells> cells(int64_t positions) const override { return on() ? c_.cells(positions) : std::vector<ConversationCells>{}; }
     bool hold(int64_t positions) override { return on() && c_.hold(positions); }
+    void trim(int64_t positions) override { if (on()) c_.trim(positions); }
     bool refused() const override { return on() && c_.refused(); }
     std::vector<ModelSession::CardKv> card_kv() const override { return on() ? c_.card_kv() : std::vector<ModelSession::CardKv>{}; }
 

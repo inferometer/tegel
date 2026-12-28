@@ -93,7 +93,7 @@ Rates rates_of(const Pack& p, const uint8_t* file, int device, bool half_cores) 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "inkling2: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "inkling2: at most " + std::to_string(kMostChats) + " slots on this card"};
     if (req.vision) return {model::Status::NotImplemented, "inkling2: this card's runtime reads no images"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
@@ -120,6 +120,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.context = context_;
     s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    s.chats = std::max(1, req.sessions);
     s.cpu_share = req.prefill_cpu_share;
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
@@ -222,10 +223,36 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "inkling2: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, kv_name(kv_)));
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv_name(kv_)));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_conversation_session(*slots_.back(), kv_name(kv_)));
+    }
     return {};
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true);
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    chats_[static_cast<size_t>(chat_)] = {pos_, read_to_, written_, long_read_};
+    for (Stage* s : stages_) s->select(slot);
+    const Chat& c = chats_[static_cast<size_t>(slot)];
+    pos_ = c.pos, read_to_ = c.read_to, written_ = c.written, long_read_ = c.long_read;
+    chat_ = slot;
+    last_rows_ = 0;   // the chunk's buffers hold another conversation's rows by now
+    return true;
 }
 
 bool Model::reset() {

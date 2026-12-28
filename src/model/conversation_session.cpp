@@ -263,6 +263,7 @@ public:
         if (c_.hold(positions)) return {};
         return {c_.refused() ? Status::Refused : Status::Error, c_.error()};
     }
+    void kv_trim(int64_t positions) override { c_.trim(positions); }
     bool streams_cells() const override { return !c_.cells(1).empty(); }
     int64_t disk_row_cells() const override { return c_.pooled_cells(); }
     Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) override {

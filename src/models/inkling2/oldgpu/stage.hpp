@@ -43,6 +43,7 @@ public:
         Kv kv = Kv::Fp16;                  ///< every cache's, the windows' rings included
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        int chats = 1;                     ///< conversations the stage holds side by side (select)
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         double link[2] = {0.0, 0.0};       ///< bytes a second from the host to the card and to the helper, where the model timed them (RoutedExperts::Setup::link)
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
@@ -55,8 +56,11 @@ public:
 
     /// Room in the full layers' caches for the first `positions` positions (RoutedExperts::hold_kv); moves_kv(): whether
     /// anything has to move for it, which nothing of the stage may run beside.
-    bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back); }
+    bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back, &kv_now()); }
     bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// Conversation `chat` of Setup::chats becomes the one the stage works on: its state and its caches. Launches queued
+    /// before it keep the conversation they were made for.
+    void select(int chat);
 
     /// A feed's residual streams by the numbers of the buffers they lie in, which the stages of a split count alike.
     struct Streams {
@@ -115,7 +119,8 @@ public:
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
     /// The caches' bytes on the card now, and at the full context.
-    uint64_t kv_bytes() const { return rings_bytes_ + kv_.backing(); }
+    /// Of all its conversations; most_kv_bytes(): when they hold one whole context between them, past which none grows.
+    uint64_t kv_bytes() const;
     uint64_t most_kv_bytes() const { return kv_bytes() + kv_.growth(kv_positions_); }
     const RoutedExperts& experts() const { return experts_; }
 
@@ -195,12 +200,22 @@ private:
     Dense::Room dense_room_;
     Dense dense_;
     core::SharedKvPool kv_pool_;
-    core::PooledKv kv_;                  ///< the full layers' caches, which take the experts' last places as they grow
+    core::PooledKv kv_;                  ///< the full layers' caches, which take the experts' last places as they grow; the first conversation's
     std::unique_ptr<RowExperts> expert_model_;
     RoutedExperts experts_;
 
-    // the conversation
+    // the conversation the stage works on
     uint8_t* state_ = nullptr;           ///< the convolutions' inputs and the windows' rings
+    /// A conversation that waits: its state and where its visits' caches lie. `kv`: the caches of every one but the first.
+    struct Chat {
+        core::PooledKv kv;
+        uint8_t* state = nullptr;
+        std::vector<Slot> slots;
+    };
+    std::vector<std::unique_ptr<Chat>> chats_;     ///< by conversation, where the stage holds several
+    int chat_ = 0;
+    core::PooledKv& kv_now() { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
+    const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     size_t state_bytes_ = 0;
     uint64_t rings_bytes_ = 0;
     int64_t kv_positions_ = 0;           ///< that the full layers' caches back at the full context

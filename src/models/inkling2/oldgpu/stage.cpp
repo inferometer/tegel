@@ -196,31 +196,47 @@ bool Stage::buffers(std::string& err) {
     rings_bytes_ = window * rings;
     kv_positions_ = s_.context + basalt::oldgpu::kKvPast;
     slots_.resize(g_.visits.size());
-    uint8_t* state = state_;
-    const auto place = [&](const Visit& v) {
-        Slot& s = slots_[static_cast<size_t>(v.slot)];
-        auto* c = reinterpret_cast<float*>(state);
-        s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
-        state += conv * 4;
-        const bool swa = g_.swa[static_cast<size_t>(v.layer)];
-        if (!swa) {
-            for (uint8_t** c : {&s.k, &s.v})
-                if ((*c = static_cast<uint8_t*>(kv_.add(cell_bytes(), kv_positions_, err))) == nullptr) return false;
+    // one conversation's visits: their convolution inputs and rings in `state`, the full layers' caches in `cells`
+    const auto lay = [&](uint8_t* state, std::vector<Slot>& slots, core::PooledKv& cells) {
+        const auto place = [&](const Visit& v) {
+            Slot& s = slots[static_cast<size_t>(v.slot)];
+            auto* c = reinterpret_cast<float*>(state);
+            s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
+            state += conv * 4;
+            const bool swa = g_.swa[static_cast<size_t>(v.layer)];
+            if (!swa) {
+                for (uint8_t** c : {&s.k, &s.v})
+                    if ((*c = static_cast<uint8_t*>(cells.add(cell_bytes(), kv_positions_, err))) == nullptr) return false;
+                return true;
+            }
+            s.k = state, s.v = s.k + ring * cell_bytes(), s.ring = static_cast<int>(ring);
+            state += rings;
             return true;
-        }
-        s.k = state, s.v = s.k + ring * cell_bytes(), s.ring = static_cast<int>(ring);
-        state += rings;
+        };
+        for (int l = s_.first; l < s_.last; ++l)   // by layer, a core layer's passes together: see running_state()
+            for (const Visit& v : g_.visits)
+                if (v.layer == l && !place(v)) return false;
         return true;
     };
-    for (int l = s_.first; l < s_.last; ++l)   // by layer, a core layer's passes together: see running_state()
-        for (const Visit& v : g_.visits)
-            if (v.layer == l && !place(v)) return false;
+    if (!lay(state_, slots_, kv_)) return false;
     if (!kv_.empty()) {
         kv_pool_.pool.set_budget(UINT64_MAX);
         std::string none;
         bool refused = false;
         (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
         if (!kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions_), kv_pool_, stream_, refused, err)) return false;
+    }
+    // the conversations beside the first: a state each from the start, and caches that take the experts' places as they grow
+    chats_.resize(static_cast<size_t>(s_.chats > 1 ? s_.chats : 0));
+    for (size_t i = 1; i < chats_.size(); ++i) {
+        chats_[i] = std::make_unique<Chat>();
+        Chat& c = *chats_[i];
+        c.slots.resize(g_.visits.size());
+        bool refused = false;
+        if (!take(c.state, state_bytes_, "a further conversation's state", err) || !lay(c.state, c.slots, c.kv) ||
+            !good(cudaMemsetAsync(c.state, 0, state_bytes_, stream_), "clearing a further conversation's state", err) ||
+            (!c.kv.empty() && !c.kv.back(std::min(basalt::oldgpu::kKvStep, kv_positions_), kv_pool_, stream_, refused, err)))
+            return false;
     }
     const char* what = "the chunk's buffers";
     const size_t H = s_.helper >= 0 ? R : std::min(R, static_cast<size_t>(kFewRows));   // rows with experts off the card
@@ -311,9 +327,12 @@ bool Stage::open(const Setup& s, std::string& err) {
         for (Matrix* m : {&w.q, &w.k, &w.v, &w.gate, &w.rel, &w.sink, &w.out, &w.k_taps, &w.v_taps})
             if (m->w != nullptr) dense_.load(*m);
     RoutedExperts::Setup e;
-    e.later_bytes = state_bytes_;   // the server's own copy of the state, which a checkpoint leaves by
+    e.later_bytes = state_bytes_ * static_cast<uint64_t>(std::max(1, s.chats));   // the server's own copy of each conversation's state, which a checkpoint leaves by
     if (!experts_setup(e, err)) return false;
-    if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
+    if (!kv_.empty()) {
+        e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
+        for (size_t i = 1; i < chats_.size(); ++i) e.more_kv.push_back(&chats_[i]->kv);
+    }
     // Beside the K/V of the whole context the stage needs rows of its own for a piece, and a long chunk's in places the
     // experts lend. The most rows that fit; the count leaves out what the driver rounds each of the tier's allocations up to.
     constexpr uint64_t kRounding = 16 * backend::WeightMemory::kPage;
@@ -341,9 +360,24 @@ bool Stage::open(const Setup& s, std::string& err) {
 
 bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
     const core::OnDevice on(s_.device);
-    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (experts_.hold_kv(positions, give_back, refused, err, &kv_now())) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on CUDA" + std::to_string(s_.device) + ": " + err;
     return false;
+}
+
+void Stage::select(int chat) {
+    if (chat == chat_ || chats_.empty()) return;
+    if (!chats_[static_cast<size_t>(chat_)]) chats_[static_cast<size_t>(chat_)] = std::make_unique<Chat>();   // the first one's caches stay kv_
+    Chat &from = *chats_[static_cast<size_t>(chat_)], &to = *chats_[static_cast<size_t>(chat)];
+    from.state = state_, from.slots.swap(slots_);
+    state_ = to.state, slots_.swap(to.slots);
+    chat_ = chat;
+}
+
+uint64_t Stage::kv_bytes() const {
+    uint64_t n = rings_bytes_ * std::max<size_t>(1, chats_.size()) + kv_.backing();
+    for (size_t i = 1; i < chats_.size(); ++i) n += chats_[i]->kv.backing();
+    return n;
 }
 
 bool Stage::reset(std::string& err) {

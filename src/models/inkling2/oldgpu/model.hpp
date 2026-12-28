@@ -9,6 +9,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
 #include "models/inkling2/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/second_stage.hpp"
@@ -19,7 +20,7 @@
 
 namespace basalt::models::inkling2::oldgpu {
 
-class Model final : public model::LoadedModel, private model::Conversation {
+class Model final : public model::LoadedModel, private model::Conversation, private model::ConversationSlots {
 public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
@@ -41,6 +42,7 @@ private:
     void restored(int64_t position) override { pos_ = position, read_to_ = 0; }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
     bool refused() const override { return refused_; }
+    void trim(int64_t positions) override;
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
@@ -51,12 +53,21 @@ private:
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
+    /// With several slots: the conversation the calls above work on. The one before keeps its position, state and cells;
+    /// the rows of its last feed are gone.
+    bool select(int slot) override;
+
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
     bool hold_kv(int64_t positions, bool give_back);
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
+
+public:
+    static constexpr int kMostChats = 4;  ///< conversations side by side (--max-running)
+
+private:
     /// One part's streams and rows.
     struct Part {
         Stage::Streams* streams = nullptr;
@@ -83,6 +94,14 @@ private:
     int64_t read_to_ = 0;      ///< where that read ends: its room is asked for once, before its first chunk
     int64_t written_ = 0;      ///< tokens decoded since the last prompt
     bool refused_ = false;     ///< the last hold_kv() lacked only room
+    /// A conversation that waits while another one runs.
+    struct Chat {
+        int64_t pos = 0, read_to = 0, written = 0;
+        bool long_read = false;
+    };
+    std::vector<Chat> chats_;  ///< by slot, with several
+    int chat_ = 0;             ///< the one the members above are of
+    std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< each slot's view of the model, which its session serves
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     std::string err_;
 };

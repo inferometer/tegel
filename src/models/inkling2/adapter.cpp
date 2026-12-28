@@ -68,7 +68,7 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }   // peer: the second card holds and computes experts; split: it runs the later layers; auto: by the cards' rates
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "inkling2: no dry run for this card's runtime"; }
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return oldgpu::Model::kMostChats; }   // conversations side by side, each in turn (oldgpu/model.hpp)
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}}; }
 #else
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
