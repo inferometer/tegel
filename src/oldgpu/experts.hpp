@@ -91,9 +91,10 @@ public:
     /// whether only the room was lacking and everything is as it was. `kv`: another conversation's K/V of the same pool
     /// and the same caches (one of Setup::more_kv); null is Setup::kv. All of them together take no
     /// more places than one K/V of the whole context: past that a growth is refused.
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, core::PooledKv* kv = nullptr);
+    /// `left`: with give_back, whatever it has past `positions` goes, not only from two steps on: its conversation left the card.
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, core::PooledKv* kv = nullptr, bool left = false);
     /// Whether hold_kv() has anything to do.
-    bool moves_kv(int64_t positions, bool give_back, const core::PooledKv* kv = nullptr) const;
+    bool moves_kv(int64_t positions, bool give_back, const core::PooledKv* kv = nullptr, bool left = false) const;
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
     /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).

@@ -65,8 +65,9 @@ public:
 
     /// Room in the full layers' caches for the first `positions` positions (RoutedExperts::hold_kv); moves_kv(): whether
     /// anything has to move for it, which nothing of the stage may run beside.
-    bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back, &kv_now()); }
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// `left`: RoutedExperts::hold_kv()'s, for a conversation that left the card.
+    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return experts_.moves_kv(positions, give_back, &kv_now(), left); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
     /// Conversation `chat` of Setup::chats becomes the one the stage works on: its state and its caches. Launches queued
     /// before it keep the conversation they were made for.
     void select(int chat);

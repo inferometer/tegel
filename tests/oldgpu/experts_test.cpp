@@ -453,6 +453,13 @@ void two_kvs(int helper, const Named& model, const std::vector<uint8_t>& section
     for (int again = 0; ok && again < 2; ++again)
         ok = b.tier.hold_kv(kMost, false, refused, b.err) && b.tier.slots() == b.tier.steady() && use() && b.tier.hold_kv(1, true, refused, b.err) && use();
     check(ok && b.tier.slots() == first, "one of them alone grows to the whole context twice " + b.err);
+    // a step is too little to give back while its conversation may go on; one that left the card gives it at once
+    ok = b.tier.hold_kv(kKvStep, false, refused, b.err, &other) && b.tier.moves_kv(1, true, &other, true) && !b.tier.moves_kv(1, true, &other) &&
+         !b.tier.hold_kv(kMost, false, refused, why) && refused;
+    check(ok, "a step that the other keeps is missing for the whole context " + b.err);
+    ok = b.tier.hold_kv(1, true, refused, b.err, &other, true) && !b.tier.moves_kv(1, true, &other, true) && b.tier.hold_kv(kMost, false, refused, b.err) &&
+         b.tier.slots() == b.tier.steady() && use() && marked(others, 1, 100);
+    check(ok, "a conversation that left the card gave its step back, and the other one grew to the whole context " + b.err);
 }
 
 /// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.

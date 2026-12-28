@@ -275,15 +275,18 @@ bool RoutedExperts::lend(Loan to, std::string& err) {
     return true;
 }
 
-bool RoutedExperts::moves_kv(int64_t positions, bool give_back, const core::PooledKv* kv) const {
+bool RoutedExperts::moves_kv(int64_t positions, bool give_back, const core::PooledKv* kv, bool left) const {
     if (kv == nullptr) kv = s_.kv;
-    return s_.kv != nullptr && !sides_.empty() && kv_moves(*kv, sides_[0]->card.cache(), kv_step(positions, s_.kv_positions), give_back);
+    if (s_.kv == nullptr || sides_.empty()) return false;
+    const core::ExpertCache& tier = sides_[0]->card.cache();
+    const int64_t want = kv_step(positions, s_.kv_positions);
+    return kv_moves(*kv, tier, want, give_back) || (left && give_back && tier.segmented() && kv->backed() > want);
 }
 
-bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, core::PooledKv* kv) {
+bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, core::PooledKv* kv, bool left) {
     refused = false;
     if (kv == nullptr) kv = s_.kv;
-    if (!moves_kv(positions, give_back, kv)) return true;
+    if (!moves_kv(positions, give_back, kv, left)) return true;
     ExpertSide& side = *sides_[0];
     core::ExpertCache& places = side.card.cache();
     // with several K/Vs the places below those one whole context's K/V takes never leave: a long chunk's buffers lie there

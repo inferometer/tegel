@@ -272,7 +272,8 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
 
 void Model::trim(int64_t positions) {
     // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it
-    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true);
+    // with several, what this one has past `positions` is another's room at once: a conversation that left the card keeps its first step
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true, true);
 }
 
 bool Model::select(int slot) {
@@ -303,11 +304,11 @@ int Model::first_rows(int n, bool prompt) const {
     return std::min(n, (n / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece);
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
+bool Model::hold_kv(int64_t positions, bool give_back, bool left) {
     refused_ = false;
     for (Stage* s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        if (!s->moves_kv(positions, give_back, left)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_, left)) return false;   // a card before it may keep the cells it has grown
         basalt::log::info("basalt inkling2", "card %d: a K/V for %lld tokens, %lld experts have a place", s->device(), static_cast<long long>(positions), static_cast<long long>(s->experts().slots()));
     }
     return true;
