@@ -1,7 +1,7 @@
 // src/oldgpu/experts_layout.cpp - see experts_layout.hpp.
 #include "oldgpu/experts_layout.hpp"
 
-#include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/lowbit_geometry.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/row_types.hpp"
@@ -10,6 +10,38 @@
 #include <vector>
 
 namespace basalt::oldgpu {
+
+namespace {
+
+/// The layer's place in an expert and its bytes checked; `why` continues "layer N's ".
+bool layer_of(const ExpertShape& s, int up_type, int down_type, uint64_t file_at, uint64_t blob_bytes, ExpertLayer& out, std::string& why) {
+    if (why = experts_refused(up_type, down_type, s.gated); !why.empty()) return false;
+    const auto whole = [](int type, int cols) {
+        const int elems = backend::lowbit::block_elems(backend::quant_format_from_type(static_cast<uint16_t>(type)));
+        return elems <= 0 || cols % elems == 0;   // a type without blocks of a fixed count is left to the byte count below
+    };
+    if (!whole(up_type, s.n_in) || !whole(down_type, s.n_ff))
+        return why = "experts have rows of " + std::to_string(s.n_in) + " and " + std::to_string(s.n_ff) + " values, which are not whole blocks of their types", false;
+    const uint64_t up = prefill::mmq::matrix_bytes(up_type, s.n_ff, s.n_in), down = prefill::mmq::matrix_bytes(down_type, s.n_in, s.n_ff);
+    const uint64_t want = (s.gated ? 2 : 1) * up + down + scale_tail(up_type, down_type);
+    if (up == 0 || down == 0 || blob_bytes != want) return why = "experts have " + std::to_string(blob_bytes) + " bytes; their matrices take " + std::to_string(want), false;
+    out.up_type = up_type, out.down_type = down_type;
+    out.file_at = file_at, out.bytes = static_cast<size_t>(blob_bytes);
+    out.up_at = s.gated ? static_cast<size_t>(up) : 0, out.down_at = out.up_at + static_cast<size_t>(up);
+    out.tail = prefill::mmq::read_past_bytes(down_type, s.n_ff);
+    return true;
+}
+
+}  // namespace
+
+bool add_expert_layer(ExpertShape& shape, int number, int up_type, int down_type, uint64_t file_at, uint64_t blob_bytes, std::string& err) {
+    ExpertLayer l;
+    std::string why;
+    if (shape.n_in < 1 || shape.n_ff < 1) return err = "layer " + std::to_string(number) + "'s experts have no widths to check them by", false;
+    if (!layer_of(shape, up_type, down_type, file_at, blob_bytes, l, why)) return err = "layer " + std::to_string(number) + "'s " + why, false;
+    shape.layers.push_back(l);
+    return true;
+}
 
 bool read_experts_layout(const std::string& text, const LayoutAsk& ask, ExpertShape& out, std::string& err) {
     const auto fail = [&](const std::string& why) { return err = "experts.layout: " + why, false; };
@@ -31,19 +63,8 @@ bool read_experts_layout(const std::string& text, const LayoutAsk& ask, ExpertSh
         if (l < 0 || l >= ask.layers) return fail(layer + " is not one of the " + std::to_string(ask.layers) + " layers with experts");
         if (seen[static_cast<size_t>(l)]) return fail(layer + " is listed twice");
         if (up != gu) return fail(layer + "'s gate and up rows have two types (" + std::to_string(gu) + ", " + std::to_string(up) + "): the tier holds one for both");
-        if (const std::string why = experts_refused(static_cast<int>(gu), static_cast<int>(dt), ask.gated); !why.empty()) return fail(layer + "'s " + why);
-        const auto row_bytes = [](long long type, int cols) { return backend::common::cpu_detail::format_row_bytes(backend::quant_format_from_type(static_cast<uint16_t>(type)), cols); };
-        const int64_t up_row = row_bytes(gu, ask.n_in), down_row = row_bytes(dt, ask.n_ff);
-        if (up_row <= 0 || down_row <= 0) return fail(layer + ": rows of " + std::to_string(ask.n_in) + " and " + std::to_string(ask.n_ff) + " values are not whole blocks of its types");
-        const uint64_t one = static_cast<uint64_t>(ask.n_ff) * static_cast<uint64_t>(up_row);
-        const uint64_t want = one * (ask.gated ? 2 : 1) + static_cast<uint64_t>(ask.n_in) * static_cast<uint64_t>(down_row) + scale_tail(static_cast<int>(gu), static_cast<int>(dt));
-        if (by != want) return fail(layer + "'s experts have " + std::to_string(by) + " bytes; their matrices take " + std::to_string(want));
+        if (std::string why; !layer_of(out, static_cast<int>(gu), static_cast<int>(dt), off, by, out.layers[static_cast<size_t>(l)], why)) return fail(layer + "'s " + why);
         if (off + static_cast<uint64_t>(ask.n_expert) * by > ask.section_bytes) return fail(layer + " reaches past the section's " + std::to_string(ask.section_bytes) + " bytes");
-        ExpertLayer& e = out.layers[static_cast<size_t>(l)];
-        e.up_type = static_cast<int>(gu), e.down_type = static_cast<int>(dt);
-        e.file_at = off, e.bytes = static_cast<size_t>(by);
-        e.up_at = ask.gated ? static_cast<size_t>(one) : 0, e.down_at = e.up_at + static_cast<size_t>(one);
-        e.tail = prefill::mmq::read_past_bytes(e.down_type, ask.n_ff);
         seen[static_cast<size_t>(l)] = true;
     }
     for (int l = 0; l < ask.layers; ++l)

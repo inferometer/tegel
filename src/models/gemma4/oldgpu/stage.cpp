@@ -7,6 +7,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/gemma4/oldgpu/row_math.hpp"
 #include "oldgpu/chunk_buffers.hpp"
+#include "oldgpu/experts_layout.hpp"
 #include "oldgpu/growing_kv.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/rows.hpp"
@@ -214,11 +215,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
         shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
         for (int i = s_.first; i < s_.last; ++i) {
             const ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
-            if (err = basalt::oldgpu::experts_refused(p.gu_type, p.d_type, true); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
-            const uint64_t up = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
-            if (const uint64_t want = 2 * up + down + basalt::oldgpu::scale_tail(p.gu_type, p.d_type); p.blob_bytes != want)
-                return err = "layer " + std::to_string(i) + "'s experts have " + std::to_string(p.blob_bytes) + " bytes, their types take " + std::to_string(want), false;
-            shape.layers.push_back({p.gu_type, p.d_type, p.offset, p.blob_bytes, up, 2 * up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp)});
+            if (!basalt::oldgpu::add_expert_layer(shape, i, p.gu_type, p.d_type, p.offset, p.blob_bytes, err)) return false;
         }
         basalt::oldgpu::ExpertActivation act;
         act.gelu = true;
