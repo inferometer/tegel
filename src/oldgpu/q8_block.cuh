@@ -4,6 +4,7 @@
 // THIRD_PARTY_LICENSES). From 7 rows on a tile stages a span in shared memory for the int8 tensor cores.
 #pragma once
 
+#include "basalt/kernels/dp4a.hpp"
 #include "oldgpu/q8_rows.hpp"
 #include "oldgpu/row_grid.cuh"
 
@@ -415,7 +416,7 @@ ROW_FN float q8_unit(const uint8_t* b, int g) {
 /// A group's exact sum with the 32 codes c0, c1.
 template <QuantFormat F>
 ROW_FN int q8_whole(const uint32_t (&w)[8], const int (&f)[2], const uint4& c0, const uint4& c1) {
-    const auto dot = [](uint32_t a, uint32_t x, int sum) { return __dp4a(static_cast<int>(a), static_cast<int>(x), sum); };
+    const auto dot = [](uint32_t a, uint32_t x, int sum) { return DP4A(static_cast<int>(a), static_cast<int>(x), sum); };
     const int first = dot(w[3], c0.w, dot(w[2], c0.z, dot(w[1], c0.y, dot(w[0], c0.x, 0))));
     if constexpr (Q8Span<F>::kHalves) return f[0] * first + f[1] * dot(w[7], c1.w, dot(w[6], c1.z, dot(w[5], c1.y, dot(w[4], c1.x, 0))));
     return f[0] * dot(w[7], c1.w, dot(w[6], c1.z, dot(w[5], c1.y, dot(w[4], c1.x, first))));
@@ -423,7 +424,7 @@ ROW_FN int q8_whole(const uint32_t (&w)[8], const int (&f)[2], const uint4& c0, 
 
 /// What the codes c0, c1 of a group add up to, its first 16 values times m[0] and the others times m[1].
 ROW_FN int q8_sums(const int (&m)[2], const uint4& c0, const uint4& c1) {
-    const auto sum = [](uint32_t x, int to) { return __dp4a(0x01010101, static_cast<int>(x), to); };
+    const auto sum = [](uint32_t x, int to) { return DP4A(0x01010101, static_cast<int>(x), to); };
     return m[0] * sum(c0.w, sum(c0.z, sum(c0.y, sum(c0.x, 0)))) + m[1] * sum(c1.w, sum(c1.z, sum(c1.y, sum(c1.x, 0))));
 }
 
@@ -574,7 +575,7 @@ __global__ void __launch_bounds__(128) q8_tile_kernel(const uint8_t* __restrict_
                         int sums[4];   // of the codes: [row][first 16, last 16], the four threads of a row together
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
-                            sums[i] = __dp4a(0x01010101, a[(i >> 1) + 2 * (i & 1)], 0);
+                            sums[i] = DP4A(0x01010101, a[(i >> 1) + 2 * (i & 1)], 0);
                             sums[i] += __shfl_xor_sync(0xFFFFFFFFu, sums[i], 1), sums[i] += __shfl_xor_sync(0xFFFFFFFFu, sums[i], 2);
                         }
 #pragma unroll
