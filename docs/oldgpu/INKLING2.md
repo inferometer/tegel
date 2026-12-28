@@ -141,8 +141,8 @@ The model has run on these cards:
 
 ### A longer chat than the card holds
 
-`--kv zha` (experimental, off by default) is only for a chat that does not fit on the card with int8. **Answers change more than with
-int8.** Where int8 fits, use int8; the start says so.
+`--kv zha` (experimental, off by default) is a trade for chats of 100,000 tokens and more on a small card, for one who accepts the loss it
+brings, most of all in dialogue. **int8 stays the recommendation** wherever it fits; the start says so.
 
 - **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
   summaries of every 64. A token reads the recent ones, the first 64 and up to 256 of the other chunks of 64, those that their summaries rank
