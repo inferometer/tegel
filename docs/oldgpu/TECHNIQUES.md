@@ -69,7 +69,7 @@ The last two are dense: they have no experts.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 - (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
 - (l) Only in a run whose cards have no tensor cores (GTX 10, GTX 16): see 1.
-- (m) `--kv zha`, off by default. It changes the output, and neither its accuracy nor its speed is measured here.
+- (m) `--kv zha`, off by default. It changes the output about three times as much as INT8; its speed is not measured here.
 
 ## Experts and the link
 
@@ -554,7 +554,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **Full attention with its K/V in RAM, `--kv zha`:** the card holds summaries of every 64 keys, and a row reads only the chunks they rank best.
   For chats too long for the card; it changes the output more than INT8. The method and most kernels are CrownedSilverFox's (PolyStrata #336, commit
   8d510bf9e, MIT, after arXiv 2610.42112). Code: `src/oldgpu/zha*`, which takes any model with 128 values a head and three query heads for a
-  key/value head ([INKLING2.md](INKLING2.md#a-longer-chat-than-the-card-holds)). Not measured yet.
+  key/value head ([INKLING2.md](INKLING2.md#a-longer-chat-than-the-card-holds), with its accuracy).
 
 ### 21 Park chats in RAM
 - **What:** another chat comes, and the first one's K/V and state wait in RAM. Its next turn reads only the new text.

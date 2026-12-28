@@ -147,8 +147,21 @@ Where int8 fits, use int8; the start says so.
   summaries of every 64. A token reads the recent ones, the first 64 and the 16 % of the other chunks that their summaries rank best, at
   most 256. Every other chunk counts as its best summary. The windows stay in fp16.
 - **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
-- **Accuracy and speed here: not measured yet.** Its author reports for PolyStrata on an RTX 4060 a KL divergence of 0.0156, the same
-  likeliest token in 97.1 % of the rows at 32K, and codes found in chats up to 1,024K. Those are that program's figures, not this one's.
+- **Accuracy (measured):** about three times as far from fp16 as int8. The mean KL divergence from fp16 over the last 512 rows of four public
+  texts (a manual, a language reference, library code twice), read cold on an RTX A4000 (1bd090a43); +- is the standard error over the texts:
+
+  | Tokens | int8 | zha | Same likeliest token, int8 | zha |
+  |---|---|---|---|---|
+  | 16,000 | 0.0042 +- 0.0007 | 0.0125 +- 0.0025 | 98.6 % | 97.3 % |
+  | 32,000 | 0.0034 +- 0.0010 | 0.0148 +- 0.0059 | 98.3 % | 97.0 % |
+  | 60,000 | 0.0035 +- 0.0006 | 0.0086 +- 0.0016 | 98.3 % | 97.6 % |
+
+  The text's own likelihood did not change measurably (+0.000 +- 0.003 for all rows). **Limits:** four texts and no conversations; it is the
+  distance from fp16, which is not exact itself. Beyond 60,000 tokens only this is tested: ten access codes in two texts of 130,700 tokens, at 5 to
+  95 % of their depth, and it named all ten.
+- **Speed: not measured yet.**
+- Its author reports for PolyStrata on an RTX 4060 a KL divergence of 0.0156, the same likeliest token in 97.1 % of the rows at 32K, and codes
+  found in chats up to 1,024K. Those are that program's figures with other rows, no comparison.
 - **Not yet:** more than one chat at a time, and the layers divided between two cards; both stop the start. A second card can compute
   experts. The context ends at 524,288 tokens.
 
