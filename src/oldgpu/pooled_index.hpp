@@ -34,6 +34,28 @@ struct Shape {
     int sec_h = 0, sec_w = 0;
 };
 
+/// The cells a row at position `pos` attends in a sparse layer that keeps `keep` groups of `pool` positions beside the
+/// row's own group: every position up to its own while it has no more complete groups than `keep` before its own
+/// (selects false, count = pos + 1), else keep * pool listed cells and the 1 to pool cells of its own group.
+struct RowCells {
+    int32_t groups = 0;   ///< complete groups before the row's own
+    int32_t tail0 = 0;    ///< first position of its own group
+    int32_t tail_n = 0;   ///< positions of its own group up to the row
+    int32_t count = 0;    ///< cells it attends
+    bool selects = false;
+};
+constexpr RowCells row_cells(int64_t pos, int keep, int pool) {
+    RowCells c;
+    c.groups = static_cast<int32_t>(pos / pool), c.tail0 = c.groups * pool, c.tail_n = static_cast<int32_t>(pos - c.tail0 + 1);
+    c.selects = c.groups > keep;
+    c.count = c.selects ? keep * pool + c.tail_n : static_cast<int32_t>(pos + 1);
+    return c;
+}
+/// The most cells any row attends: what a list's stride and the attention's scratch must hold. A model whose `keep`
+/// counts the row's own group (Hy4's kpool_select_tail) has top_k of them, one that keeps top_k / pool groups beside
+/// its own has top_k + pool.
+constexpr int most_cells(int keep, int pool) { return (keep + 1) * pool; }
+
 /// The value and gate rows of `rows` positions pos[r] into rings of `ring` positions (cell pos % ring, ring a multiple of
 /// pool): k [rows][dim] normed by k_norm [dim], times w_value and w_gate [dim][dim] (FP32, row o is output o).
 void raw_rows(const Shape& s, const float* k, const float* k_norm, const float* w_value, const float* w_gate, const int32_t* pos, int rows, int ring,

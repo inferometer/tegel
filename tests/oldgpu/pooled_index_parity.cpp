@@ -5,6 +5,8 @@
 #include "oldgpu/pooled_index.hpp"
 #include "parity_card.hpp"
 
+#include <utility>
+
 using namespace basalt::oldgpu;
 using namespace parity;
 namespace {
@@ -15,6 +17,21 @@ void host_part() {
     index::select_reference(s, 10, 4, 2, 20, 3, cells);
     const int32_t want[11] = {2, 3, 4, 5, 8, 9, 10, 11, 20, 21, 22};   // groups 1, 2, 4 (the 3s) and 5 (the first 2)
     check(std::memcmp(cells, want, sizeof want) == 0, "the reference takes the lower group among equal scores, in group order, then the tail");
+    // a row's cells: never more than most_cells(), which some row reaches, with the row's own group among top_k (Hy4's
+    // files: keep = top_k / pool - 1) and beside it (keep = top_k / pool); a row's list holds what select() writes
+    for (const auto& [keep, pool] : {std::pair<int, int>{511, 4}, {512, 4}, {3, 4}, {4, 4}, {7, 1}, {2, 8}}) {
+        const int most = index::most_cells(keep, pool);
+        int over = 0, top = 0, wrong = 0;
+        for (int64_t p = 0; p < int64_t{6} * most; ++p) {
+            const index::RowCells c = index::row_cells(p, keep, pool);
+            over += c.count > most, top = std::max(top, c.count);
+            wrong += c.groups != p / pool || c.tail0 != c.groups * pool || c.tail_n < 1 || c.tail_n > pool || c.tail0 + c.tail_n - 1 != p;
+            wrong += c.selects != (p / pool > keep) || c.count != (c.selects ? keep * pool + c.tail_n : p + 1);
+        }
+        check(over == 0 && top == most && wrong == 0, "keep " + std::to_string(keep) + " groups of " + std::to_string(pool) + ": a row attends at most " +
+                                                          std::to_string(most) + " cells, and one attends as many");
+    }
+    check(index::most_cells(2048 / 4 - 1, 4) == 2048 && index::most_cells(2048 / 4, 4) == 2052, "the most cells of Hy4's indexer with and without its tail among top_k");
 }
 
 void keys_and_scores(const index::Shape& s, int rows, int ring, bool pictures, unsigned seed) {

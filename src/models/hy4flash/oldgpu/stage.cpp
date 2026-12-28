@@ -239,10 +239,10 @@ bool Stage::buffers(std::string& err) {
         !mem_.take(raw_values_, std::max<size_t>(static_cast<size_t>(n_sparse_) * kRawRing * D, 4), "the indexer's rows", err) ||
         !mem_.take(raw_gates_, std::max<size_t>(static_cast<size_t>(n_sparse_) * kRawRing * D, 4), "the indexer's rows", err))
         return false;
-    // a row that selects reads keep groups and its own: idx_top_k cells at most
-    cells_stride_ = g_.idx_top_k + g_.idx_pool;
+    // a row reads at most keep groups and its own: idx_top_k cells where the tail counts among the top_k, idx_pool more where not
+    cells_stride_ = index::most_cells(keep_groups(), g_.idx_pool);
     score_cap_ = std::max<int64_t>(s_.context / g_.idx_pool + 8, int64_t{4} << 20);
-    const size_t most_cells = static_cast<size_t>(std::max(g_.window, g_.idx_top_k));
+    const size_t most_cells = static_cast<size_t>(std::max(g_.window, cells_stride_));
     const size_t big1 = std::max<size_t>({2 * static_cast<size_t>(most_ff_), has_engram_ ? (hyper::kStreams + 1) * E : 0, E});
     const int own = s_.lends ? kPiece : s_.chunk;
     uint8_t* work = nullptr;
@@ -473,7 +473,7 @@ bool Stage::engram(const Layer& l, int rows, bool cores, std::string& err) {
 bool Stage::select(const Layer& l, int r0, int rows, int64_t pos0, std::string&) {
     const index::Shape is = index_shape();
     const Cache c = cache(l.state);
-    const int keep = g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0);
+    const int keep = keep_groups();
     const size_t HD = static_cast<size_t>(g_.idx_heads) * g_.idx_dim;
     for (int r = 0; r < rows;) {
         // rows in a launch share the stride of the last one's groups
@@ -524,7 +524,7 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
         if (g1 >= g0)
             index::pool(is, raw_values_ + st, raw_gates_ + st, l.cmp_ape, l.cmp_norm, kRawRing, static_cast<int>(g0 * P), static_cast<int>(g1 - g0 + 1),
                         reinterpret_cast<uint16_t*>(this->cache(l.state).pooled), stream_);
-        const int keep = g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0);
+        const int keep = keep_groups();
         if (last / P > keep) {   // some row has more groups before its own than it keeps
             if (!dense_.run(stream_, l.idx_q, qan_, iq_, rows, cores, err)) return false;
             mla::Shape turn;
@@ -534,7 +534,7 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
             if (!select(l, r0, rows, pos0, err)) return false;
         }
         cl = {c_.sp_first + r0, c_.sp_count + r0, cells_, cells_stride_};
-        most = static_cast<int>(std::min<int64_t>(last + 1, g_.idx_top_k));
+        most = static_cast<int>(std::min<int64_t>(last + 1, cells_stride_));
     } else {
         cl = {c_.win_first + r0, c_.win_count + r0, nullptr, 0};
         most = static_cast<int>(std::min<int64_t>(pos0 + rows, g_.window));
@@ -605,16 +605,16 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     chunk_pos_ = pos0;
     logits_row_ = -1;
     // the rows' positions and the cells they attend, once for all layers
-    const int keep = g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0);
+    const int keep = keep_groups();
     int32_t* h = ints_h_;
     const size_t R = static_cast<size_t>(rows);
     for (int r = 0; r < rows; ++r) {
-        const int64_t p = pos0 + r, first = std::max<int64_t>(0, p + 1 - g_.window), pools = p / g_.idx_pool, tail0 = pools * g_.idx_pool;
-        const bool selects = pools > keep;
+        const int64_t p = pos0 + r, first = std::max<int64_t>(0, p + 1 - g_.window);
+        const index::RowCells sp = index::row_cells(p, keep, g_.idx_pool);
         h[r] = static_cast<int32_t>(p);
         h[R + r] = static_cast<int32_t>(first), h[2 * R + r] = static_cast<int32_t>(p + 1 - first);
-        h[3 * R + r] = selects ? -1 : 0, h[4 * R + r] = static_cast<int32_t>(selects ? keep * g_.idx_pool + (p - tail0 + 1) : p + 1);
-        h[5 * R + 3 * r] = static_cast<int32_t>(pools), h[5 * R + 3 * r + 1] = static_cast<int32_t>(tail0), h[5 * R + 3 * r + 2] = static_cast<int32_t>(p - tail0 + 1);
+        h[3 * R + r] = sp.selects ? -1 : 0, h[4 * R + r] = sp.count;
+        h[5 * R + 3 * r] = sp.groups, h[5 * R + 3 * r + 1] = sp.tail0, h[5 * R + 3 * r + 2] = sp.tail_n;
     }
     const std::pair<int32_t*, size_t> ints[] = {{c_.pos, 0}, {c_.win_first, R}, {c_.win_count, 2 * R}, {c_.sp_first, 3 * R}, {c_.sp_count, 4 * R}};
     for (const auto& [to, at] : ints)

@@ -164,6 +164,8 @@ private:
     int ring_cells() const { return g_.window + kAttend; }
     basalt::oldgpu::mla::Shape mla_shape(const Layer& l) const;
     basalt::oldgpu::index::Shape index_shape() const;
+    /// Groups a sparse row keeps beside its own: where the model counts the row's own group among top_k, one less.
+    int keep_groups() const { return g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0); }
 
     void copy_engram(float* to, const float* from, int rows) const;
     bool engram(const Layer& l, int rows, bool cores, std::string& err);
