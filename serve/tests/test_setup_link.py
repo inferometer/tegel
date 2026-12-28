@@ -196,7 +196,8 @@ def test_the_experts_the_program_does_not_read():
     def why(*types):
         return table.experts_refused([["Q8_0"] * 3, list(types)], GROUPS)
     assert why("Q4_K", "Q4_K", "IQ2_S") == "" and "Q2_0" in why("Q2_0", "Q2_0", "Q8_0")
-    assert "gate rows in IQ2_S" in why("IQ2_S", "IQ2_XXS", "Q4_K") and "NVFP4 with Q8_0" in why("NVFP4", "NVFP4", "Q8_0")
+    assert why("IQ2_S", "IQ2_XXS", "Q4_K") == "" and "Q8_0 with Q2_0" in why("Q8_0", "Q2_0", "Q8_0")
+    assert "NVFP4 with Q8_0" in why("NVFP4", "NVFP4", "Q8_0") and "NVFP4 with Q8_0" in why("NVFP4", "Q8_0", "Q8_0")
 
 
 def test_the_arguments_come_from_the_family():

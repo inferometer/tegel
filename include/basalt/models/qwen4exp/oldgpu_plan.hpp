@@ -36,7 +36,8 @@ struct ExpertsLayoutSummary {
     int64_t n_layers = 0;
     int64_t n_expert = 0;
     uint64_t total_bytes = 0;
-    std::vector<backend::QuantFormat> gate_up_fmt;
+    std::vector<backend::QuantFormat> gate_up_fmt;   ///< of a layer's up rows, and of its gate rows unless gate_fmt has them
+    std::vector<backend::QuantFormat> gate_fmt;
     std::vector<backend::QuantFormat> down_fmt;
     std::vector<uint64_t> blob_bytes;
     std::vector<uint64_t> offsets;   ///< of each layer in the section, each at the end of the one before
@@ -46,10 +47,11 @@ struct ExpertsLayoutSummary {
     bool uniform(backend::QuantFormat* gu = nullptr, backend::QuantFormat* down = nullptr,
                  uint64_t* blob = nullptr) const;
     uint64_t expert_count() const;
+    backend::QuantFormat gate(size_t layer) const { return gate_fmt.empty() ? gate_up_fmt[layer] : gate_fmt[layer]; }
 };
 
 /// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not `first`, `first` + 1
-/// and so on, types are unknown, the totals disagree, or the experts of one layer or their gate and up rows differ in type.
+/// and so on, types are unknown, the totals disagree, or the experts of one layer differ in type.
 bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first = 0);
 
 /// Format roles and byte census of a Qwen4 pack needed by the old-GPU planner.  Populated from a `.basalt`

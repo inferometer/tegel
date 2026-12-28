@@ -159,13 +159,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
-        long long l, gu, dt;
+        long long l, gu, dt, up;
         unsigned long long off, by;
         if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= g.n_layers || seen[(size_t) l] || by == 0) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
+        if (!(ls >> up)) up = gu;   // a column of its own only where a layer has two types
+        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by, (int) up};
         seen[(size_t) l] = true;
     }
     for (int l = 0; l < g.n_layers; ++l)
