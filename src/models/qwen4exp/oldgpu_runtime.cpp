@@ -53,6 +53,7 @@
 #include "oldgpu/parts.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/side_queues.hpp"
 #include "oldgpu/top_logits.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "program/cli/tokens.hpp"
@@ -1056,7 +1057,10 @@ private:
     bool row_products(std::initializer_list<backend_ext::RowProduct> p, const char* what) {
         return row_products(p.begin(), static_cast<int>(p.size()), what);
     }
-    bool row_products(const backend_ext::RowProduct* p, int n, const char* what);
+    /// In the runtime's queue, or in `in`.
+    bool row_products(const backend_ext::RowProduct* p, int n, const char* what, cudaStream_t in = nullptr);
+    basalt::oldgpu::SideQueues side_;   // two for the experts of a few tokens, the last for the shared expert
+    static constexpr int kSharedQueue = basalt::oldgpu::SideQueues::kQueues - 1;
     /// Over `tokens` packed rows of x into packed rows of out.
     static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out, int tokens,
                                            backend_ext::RowPost post = backend_ext::RowPost::Plain);
@@ -1134,6 +1138,7 @@ void OldGpuQwen4Runtime::cleanup() {
             if (*e != nullptr) (void) cudaEventDestroy(*e);
             *e = nullptr;
         }
+        side_.close();
         if (up_stream_ != nullptr) (void) cudaStreamDestroy(up_stream_);
         up_stream_ = nullptr;
         for (cudaEvent_t* e : {&routed_ready_, &layers_done_}) {
@@ -2430,6 +2435,7 @@ void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
 bool OldGpuQwen4Runtime::drain() {
     cudaError_t e = up_stream_ != nullptr ? cudaStreamSynchronize(up_stream_) : cudaSuccess;
     if (e == cudaSuccess) e = cudaStreamSynchronize(stream_);
+    if (e == cudaSuccess) e = side_.wait();
     if (e != cudaSuccess) err_ = std::string("work on the card: ") + cuda_text(e);
     return e == cudaSuccess;
 }
@@ -3645,8 +3651,8 @@ backend_ext::RowProduct OldGpuQwen4Runtime::product(const WeightPlan& w, const f
     return p;
 }
 
-bool OldGpuQwen4Runtime::row_products(const backend_ext::RowProduct* p, int n, const char* what) {
-    return check_result(ext_.row_products(device_, {p, n, backend::Stream::from_native(reinterpret_cast<void*>(stream_))}), what);
+bool OldGpuQwen4Runtime::row_products(const backend_ext::RowProduct* p, int n, const char* what, cudaStream_t in) {
+    return check_result(ext_.row_products(device_, {p, n, backend::Stream::from_native(reinterpret_cast<void*>(in != nullptr ? in : stream_))}), what);
 }
 
 /// row_write_ completed: the residual, and with `plan` the normed stack at the head of the scratch.
@@ -3753,6 +3759,14 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
     return row_hc_read(d_R_, L.hc_ffn, d_mixed_, d_hc_inject2_, rows) && run_row_moe(L, rows, prompt);
 }
 
+/// An expert's matrices for row_experts.
+basalt::oldgpu::ExpertLayer in_rows(const ExpertLayoutRow& ex) {
+    basalt::oldgpu::ExpertLayer l;
+    l.gate_type = static_cast<int>(ex.gate_fmt), l.up_type = static_cast<int>(ex.up_fmt), l.down_type = static_cast<int>(ex.down_fmt);
+    l.up_at = ex.gate_bytes, l.down_at = ex.gu_bytes;
+    return l;
+}
+
 /// run_moe_layer for up to kRowTokens tokens.  The shared expert's inputs run while the host routes.
 bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     using Clock = std::chrono::steady_clock;
@@ -3778,6 +3792,13 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     glu.x = gate;
     glu.aux = up;
     glu.out = act;
+    const backend_ext::RowProduct shared_in[3] = {product(L.shared.gate, d_mixed_, gate, rows), product(L.shared.up, d_mixed_, up, rows),
+                                                  product(L.shared.gate_vec, d_mixed_, shared_gate, rows)};
+    const backend_ext::RowProduct shared_down = product(L.shared.down, act, d_shared_out_, rows);
+    // beside the experts, but on RTX cards not beside a single token's of IQ1 to IQ3: it gained nothing or lost there, a GTX 10 gained a tenth
+    const ExpertLayoutRow& types = own ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
+    const bool beside = rows > 1 || device_.caps().cc_major < 7 || !basalt::oldgpu::runs_share_launch(in_rows(types));
+    const cudaStream_t shared_queue = beside ? side_[kSharedQueue] : stream_;
     // straight to the host: the scores, the activations for the experts the CPU may run, and what the next layer's router says
     // of this layer's input
     backend_ext::RowProduct to_host[3] = {product(L.router.weight, d_mixed_, h_router_logits_, rows),
@@ -3785,11 +3806,9 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     if (guess) to_host[2] = product(layers_[static_cast<size_t>(li + 1)].router.weight, d_mixed_, h_router_logits_ + rows * E, rows);
     if (!row_products(to_host, own ? 1 : guess ? 3 : 2, "router") ||
         !queued(cudaEventRecord(routed_ready_, stream_), "router event") ||
-        !row_products({product(L.shared.gate, d_mixed_, gate, rows), product(L.shared.up, d_mixed_, up, rows),
-                       product(L.shared.gate_vec, d_mixed_, shared_gate, rows)},
-                      "shared expert inputs") ||
-        !row_products({glu}, "shared expert activation") || !row_products({product(L.shared.down, act, d_shared_out_, rows)}, "shared expert") ||
-        !run_beside() || !queued(cudaEventSynchronize(routed_ready_), "router"))
+        !queued(beside ? side_.after(kSharedQueue, routed_ready_) : cudaSuccess, "shared expert's queue") ||
+        !row_products(shared_in, 3, "shared expert inputs", shared_queue) || !row_products(&glu, 1, "shared expert activation", shared_queue) ||
+        !row_products(&shared_down, 1, "shared expert", shared_queue) || !run_beside() || !queued(cudaEventSynchronize(routed_ready_), "router"))
         return false;
     if (share_.link() && !own && stage_end_layer_ == li - 1) share_.stages_took(li, micros(stage_end_));
     std::vector<int32_t> ids;
@@ -3892,6 +3911,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
             return false;
         end_visits();
     }
+    if (beside && !queued(side_.join(stream_, kSharedQueue), "shared expert's queue")) return false;
     flights_.forget(li);
     stage_end_ = Clock::now();
     stage_end_layer_ = li;
@@ -3926,14 +3946,6 @@ std::vector<size_t> OldGpuQwen4Runtime::coldest_in_ram(size_t n) const {
     return v;
 }
 
-/// An expert's matrices for row_experts.
-basalt::oldgpu::ExpertLayer in_rows(const ExpertLayoutRow& ex) {
-    basalt::oldgpu::ExpertLayer l;
-    l.gate_type = static_cast<int>(ex.gate_fmt), l.up_type = static_cast<int>(ex.up_fmt), l.down_type = static_cast<int>(ex.down_fmt);
-    l.up_at = ex.gate_bytes, l.down_at = ex.gu_bytes;
-    return l;
-}
-
 bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
     constexpr int kMost = basalt::oldgpu::kItemsInLaunch;
     const ExpertLayoutRow& ex = li == gm_.n_layers ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
@@ -3949,7 +3961,7 @@ bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
         }
         backend::mx::Runs runs;
         runs.n4 = count[0], runs.n2 = count[1], runs.n1 = count[2];
-        if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_)) return false;
+        if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_, &side_)) return false;
         h += n * gm_.n_ff;
     } while (at[0] < l.runs[0].size() || at[1] < l.runs[1].size() || at[2] < l.runs[2].size());
     return true;
@@ -6292,6 +6304,7 @@ bool OldGpuQwen4Runtime::start() {
             err_ = std::string("cannot create event: ") + cuda_text(e);
             return false;
         }
+    if (const cudaError_t e = side_.open(); e != cudaSuccess) return err_ = std::string("cannot create the side queues: ") + cuda_text(e), false;
     timing_ = basalt::core::diagnostics().decode_timing;
     half_cores_ = core::device_tensor_cores();
     return parse_pack();

@@ -63,6 +63,7 @@ The last two are dense: they have no experts.
 | [38 The first of two cards works ahead on drafts](#38-the-first-of-two-cards-works-ahead-on-drafts) | tried | (o) | (o) | (o) | (o) | (o) | yes |
 | [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | - | - | - | - | - | - | replaced by 40 |
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
+| [42 Experts of a few tokens in several queues](#42-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -593,6 +594,34 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   to the byte: 3.92 to 2.50, 3.23 to 2.68 and 3.09 to 2.67 ms at 19,968 x 6,656, and 1.34 to 1.38 times as far from the FP32 rows.
   Not in the tree: it needs a switch a model and that model's gate. Muse's gate with this entry is not in yet, and Qwen4's files
   with Q3_K experts have had no check.
+
+### 42 Experts of a few tokens in several queues
+- **What:** the launches of a written token's or a draft window's experts are short of blocks, and in one queue (a CUDA stream) each waits for the
+  one before to end. Launches that need nothing of each other now go into queues of their own, and the card works on several at once: the shared
+  expert beside the routed ones, and the experts that 4, 2 and 1 tokens share each with their two products in a queue. Events tie them to the
+  main queue: the shared expert starts when the router is done, and the next launch of the main queue waits for all of them.
+- **When:** a queue for each length of run for types whose runs need a launch each (IQ4, K types, Q8_0, FP); IQ1 to IQ3 have one launch for all
+  lengths (15). The shared expert goes beside, except on RTX cards for a single token whose experts are IQ1 to IQ3.
+- **Not** the big dense products or the hyper-connections: such a launch fills the card or its memory link alone.
+- **Where:** `src/oldgpu/side_queues.hpp`; `row_experts()` takes the queues as an argument; `run_row_moe()` in Qwen4's runtime.
+- **Kernels of one layer alone,** with a shared expert, us, one queue to several (0-0-8: no expert read by 4 or 2 tokens, 8 by one):
+
+  | Experts, rows, runs of 4-2-1 | RTX A4000 | RTX 3070 | RTX 2070 SUPER | GTX 1080 |
+  |---|---|---|---|---|
+  | IQ4_XS and Q4_K, 1 row, 0-0-8 | 79 to 64 | 61 to 52 | 67 to 59 | 118 to 109 |
+  | the same, 2 rows, 0-2-12 | 128 to 101 | 100 to 77 | 118 to 98 | 241 to 207 |
+  | the same, 4 rows, 1-7-14 | 210 to 166 | 163 to 131 | 198 to 181 | 411 to 373 |
+  | the same, 8 rows, 5-8-14 | 271 to 233 | 216 to 181 | 278 to 255 | 578 to 525 |
+  | IQ3_XXS and IQ3_S, 1 row, shared expert beside | 77 to 75 | 61 to 70 | 81 to 82 | 153 to 137 |
+  | the same, 4 rows | 177 to 167 | 137 to 132 | 197 to 186 | 352 to 322 |
+  | the same, 8 rows | 236 to 235 | 189 to 177 | 277 to 259 | 493 to 460 |
+
+- **In the engine,** RTX A4000 at 140 W, Qwen4-35B-A3B-UD-IQ4_XS, 384 tokens written, order base new new base, equal texts, tok/s. After 2,000
+  tokens: plain 79.8 and 79.7 to 82.4 and 82.5; windows with every draft right, of 2 rows 128.5 and 128.2 to 135.8 and 135.9, of 4 178.9 and 178.5
+  to 188.3 and 188.4, of 8 230.5 and 230.1 to 240.0 and 240.4. After 1,500 tokens with the block drafter: chat 91.4 and 91.3 to 95.6 and 95.5, code
+  132.9 and 132.6 to 139.1 and 139.2, documentation 169.8 and 169.7 to 177.9 and 177.9, a novel 85.5 and 85.5 to 89.4 and 89.4. Measured on ab6fe2ca8.
+- **Output:** same bits (97 tokens' logits, plain and in windows of 2, 4 and 8 rows).
+- **Gap:** where the card waits for the CPU's experts it saves nothing. Models on `RoutedExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
