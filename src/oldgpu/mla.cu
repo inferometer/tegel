@@ -1,5 +1,6 @@
 // src/oldgpu/mla.cu - see mla.hpp. Plain FP32 for every family.
 #include "oldgpu/mla.hpp"
+#include "oldgpu/latent.cuh"
 #include "oldgpu/mla_math.hpp"
 
 #include <cuda_fp16.h>
@@ -12,6 +13,8 @@
 namespace basalt::oldgpu::mla {
 namespace {
 
+using latent::axis_pos, latent::Turn, latent::warp_tree;
+
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr int kBatch = 64;   // cells whose weights a block holds at once
 
@@ -19,22 +22,6 @@ void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-__device__ __forceinline__ float warp_tree(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-    return v;   // lane 0 has the sum
-}
-/// The block's sum of every thread's `v`: the lanes of a warp pairwise, the warps in order. Every thread gets it.
-__device__ __forceinline__ float block_sum(float v, float* red) {
-    v = warp_tree(v);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    float r = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kWarps; ++i) r += red[i];
-    __syncthreads();
-    return r;
-}
 __device__ __forceinline__ float block_max(float v, float* red) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -47,18 +34,6 @@ __device__ __forceinline__ float block_max(float v, float* red) {
     return r;
 }
 
-struct Turn {
-    float inv[kMostRot / 2];   ///< base^(-2i / rot)
-    const int32_t* cell_pos;
-    int sec_h, sec_w;
-};
-__device__ __forceinline__ int axis_pos(const Turn& t, int pos, int i) {
-    if (t.cell_pos == nullptr) return pos;
-    const int32_t* p = t.cell_pos + static_cast<size_t>(pos) * 3;
-    if (i % 3 == 1 && i < 3 * t.sec_h) return p[1];
-    if (i % 3 == 2 && i < 3 * t.sec_w) return p[2];
-    return p[0];
-}
 /// Pair i of a row at `pos`.
 __device__ __forceinline__ void turn_pair(const Turn& t, int pos, int i, float x0, float x1, float& o0, float& o1) {
     const float theta = static_cast<float>(axis_pos(t, pos, i)) * t.inv[i];
@@ -98,7 +73,7 @@ __global__ void __launch_bounds__(kThreads) store_kernel(const float* __restrict
     const float* x = kv + static_cast<size_t>(r) * ld;
     float ss = 0.0f;
     for (int c = t; c < rank; c += kThreads) ss = fmaf(x[c], x[c], ss);
-    ss = block_sum(ss, red);
+    ss = latent::block_sum(ss, red, kWarps);
     const float rs = 1.0f / sqrtf(ss / static_cast<float>(rank) + eps);
     for (int c = t; c < rank; c += kThreads) lat[c] = (x[c] * rs) * norm_w[c];
     if (t < rot / 2) turn_pair(turn, p, t, x[rank + 2 * t], x[rank + 2 * t + 1], rp[2 * t], rp[2 * t + 1]);
@@ -189,7 +164,7 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restric
             s[j] = p;
             sum += p;
         }
-        sum = block_sum(sum, red) + expf(sinks[h0 + h] - top);
+        sum = latent::block_sum(sum, red, kWarps) + expf(sinks[h0 + h] - top);
         if (t == 0) inv[h] = 1.0f / sum;
     }
     __syncthreads();
@@ -228,10 +203,7 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restric
 
 Turn turn_of(const Shape& s) {
     if (s.rot < 0 || s.rot > kMostRot || s.rot % 2 != 0) throw std::invalid_argument("mla: up to 64 rotated values, in pairs");
-    Turn t{};
-    for (int i = 0; i < s.rot / 2; ++i) t.inv[i] = std::pow(s.base, -static_cast<float>(2 * i) / static_cast<float>(s.rot));
-    t.cell_pos = s.cell_pos, t.sec_h = s.sec_h, t.sec_w = s.sec_w;
-    return t;
+    return latent::turn_of(s);
 }
 void check_shape(const Shape& s) {
     if (s.rank < 256 || s.rank > kMostRank || s.rank % 256 != 0 || s.heads < 8 || s.heads % 8 != 0)

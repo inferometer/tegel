@@ -1,5 +1,6 @@
 // src/oldgpu/pooled_index.cu - see pooled_index.hpp.
 #include "oldgpu/pooled_index.hpp"
+#include "oldgpu/latent.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -11,26 +12,12 @@
 namespace basalt::oldgpu::index {
 namespace {
 
+using latent::axis_pos, latent::block_sum, latent::Turn, latent::turn_of, latent::warp_tree;
+
 constexpr int kSelThreads = 1024;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-__device__ __forceinline__ float warp_tree(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-    return v;
-}
-/// A block of `dim` threads (whole warps): the sum of every thread's v, warps in order.
-__device__ __forceinline__ float block_sum(float v, float* red, int warps) {
-    v = warp_tree(v);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    float r = 0.0f;
-    for (int i = 0; i < warps; ++i) r += red[i];
-    __syncthreads();
-    return r;
 }
 
 // A block of dim threads a row: thread o computes output o of both products, element after element.
@@ -48,19 +35,6 @@ __global__ void __launch_bounds__(kMostDim) raw_kernel(const float* __restrict__
     for (int c = 0; c < dim; ++c) v = fmaf(rv[c], xn[c], v), g = fmaf(rg[c], xn[c], g);
     const size_t cell = static_cast<size_t>(pos[r] % ring);
     values[cell * dim + o] = v, gates[cell * dim + o] = g;
-}
-
-struct Turn {
-    float inv[32];
-    const int32_t* cell_pos;
-    int sec_h, sec_w;
-};
-__device__ __forceinline__ int axis_pos(const Turn& t, int pos, int i) {
-    if (t.cell_pos == nullptr) return pos;
-    const int32_t* p = t.cell_pos + static_cast<size_t>(pos) * 3;
-    if (i % 3 == 1 && i < 3 * t.sec_h) return p[1];
-    if (i % 3 == 2 && i < 3 * t.sec_w) return p[2];
-    return p[0];
 }
 
 // A block of dim threads a group.
@@ -212,13 +186,6 @@ void check_shape(const Shape& s) {
         s.rot < 0 || s.rot > 64 || s.rot % 2 != 0 || s.rot > s.dim)
         throw std::invalid_argument("pooled_index: keys of 32 to 256 values in whole 32s, up to 16 heads of 128, groups of up to 8");
 }
-Turn turn_of(const Shape& s) {
-    Turn t{};
-    for (int i = 0; i < s.rot / 2; ++i) t.inv[i] = std::pow(s.base, -static_cast<float>(2 * i) / static_cast<float>(s.rot));
-    t.cell_pos = s.cell_pos, t.sec_h = s.sec_h, t.sec_w = s.sec_w;
-    return t;
-}
-
 }  // namespace
 
 void raw_rows(const Shape& s, const float* k, const float* k_norm, const float* w_value, const float* w_gate, const int32_t* pos, int rows, int ring, float* values,
