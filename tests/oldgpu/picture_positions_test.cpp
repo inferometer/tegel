@@ -3,6 +3,8 @@
 #include "basalt/vision/mrope_positions.hpp"
 #include "oldgpu/picture_positions.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -40,6 +42,29 @@ void one(const Case& c, int64_t after) {
         for (size_t i = 0; i < got.size(); ++i) same = same && got[i] == want[static_cast<size_t>(from) * 3 + i];
     }
     check(same, std::string(c.name) + ": every cell, from every cell on");
+    // the rotary table's rows: each pair's angle from its own axis, as the reference's positions give it; a text's rows are a
+    // text table's bits; a position past the table's last row takes the last
+    const int pairs = 12, axis[pairs] = {0, 1, 2, 0, 1, 2, 0, 1, 0, 0, 0, 0};
+    const double theta = 10000.0;
+    bool turns = true;
+    for (const int64_t last : {cells + 100, cells / 2}) {
+        for (const int64_t from : {int64_t{0}, cells / 3}) {
+            std::vector<float> rows(static_cast<size_t>(cells - from) * pairs * 2);
+            basalt::oldgpu::picture_turns(pics, from, cells, theta, pairs, axis, last, rows.data());
+            for (int64_t cell = from; cell < cells; ++cell)
+                for (int i = 0; i < pairs; ++i) {
+                    const double p = static_cast<double>(std::min<int64_t>(want[static_cast<size_t>(cell) * 3 + static_cast<size_t>(axis[i])], last));
+                    const double ang = p * std::pow(theta, -static_cast<double>(i) / pairs);
+                    const float* got = &rows[(static_cast<size_t>(cell - from) * pairs + static_cast<size_t>(i)) * 2];
+                    turns = turns && got[0] == static_cast<float>(std::cos(ang)) && got[1] == static_cast<float>(std::sin(ang));
+                    if (pics.empty()) {   // a text's table by the cell's own number
+                        const double text = static_cast<double>(std::min(cell, last)) * std::pow(theta, -static_cast<double>(i) / pairs);
+                        turns = turns && got[0] == static_cast<float>(std::cos(text)) && got[1] == static_cast<float>(std::sin(text));
+                    }
+                }
+        }
+    }
+    check(turns, std::string(c.name) + ": the rotary rows by axis");
 }
 }  // namespace
 

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -35,6 +36,23 @@ inline void picture_positions(std::span<const Picture> pics, int64_t from, int64
         const Picture& q = pics[k];
         const int64_t p = q.start + shift, j = c - q.start;
         if (q.grid()) pos[0] = p, pos[1] = p + j / q.nx, pos[2] = p + j % q.nx;
+    }
+}
+
+/// The rotary table's rows of the cells [from, end): out[((c - from) * pairs + i) * 2] = cos and sin of the cell's position on
+/// axis[i] (0 t, 1 h, 2 w) times theta^(-i / pairs), a position past `last` taken as `last`. Without pictures these are the
+/// bits of a text's table made the same way (double cos and sin of position x step, rounded to float).
+inline void picture_turns(std::span<const Picture> pics, int64_t from, int64_t end, double theta, int pairs, const int* axis, int64_t last, float* out) {
+    std::vector<int64_t> at(static_cast<size_t>(std::max<int64_t>(end - from, 0)) * 3);
+    picture_positions(pics, from, end, at.data());
+    for (int i = 0; i < pairs; ++i) {
+        const double step = std::pow(theta, -static_cast<double>(i) / pairs);
+        const size_t a = static_cast<size_t>(std::clamp(axis[i], 0, 2));
+        for (int64_t c = 0; c < end - from; ++c) {
+            const double p = static_cast<double>(std::min(at[static_cast<size_t>(c) * 3 + a], last));
+            float* const o = out + (static_cast<size_t>(c) * static_cast<size_t>(pairs) + static_cast<size_t>(i)) * 2;
+            o[0] = static_cast<float>(std::cos(p * step)), o[1] = static_cast<float>(std::sin(p * step));
+        }
     }
 }
 

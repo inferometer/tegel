@@ -434,17 +434,9 @@ bool Model::place_rows(int64_t to) {
         const kernels::RopeSpec& rope = pack_.geo.rope;
         const int half = rope.rot / 2;
         turn_rows_.resize(static_cast<size_t>(end - from) * static_cast<size_t>(half) * 2);
-        std::vector<int64_t> at(static_cast<size_t>(end - from) * 3);
-        basalt::oldgpu::picture_positions(pics_, from, end, at.data());
-        for (int i = 0; i < half; ++i) {
-            const double step = std::pow(static_cast<double>(rope.theta), -static_cast<double>(i) / half);
-            const int axis = std::clamp<int>(rope.axis[i], 0, 2);
-            for (int64_t c = 0; c < end - from; ++c) {
-                const double p = static_cast<double>(std::min<int64_t>(at[static_cast<size_t>(c) * 3 + static_cast<size_t>(axis)], context_ - 1));
-                float* const out = turn_rows_.data() + (static_cast<size_t>(c) * static_cast<size_t>(half) + static_cast<size_t>(i)) * 2;
-                out[0] = static_cast<float>(std::cos(p * step)), out[1] = static_cast<float>(std::sin(p * step));
-            }
-        }
+        int axis[128];
+        for (int i = 0; i < half; ++i) axis[i] = rope.axis[i];
+        basalt::oldgpu::picture_turns(pics_, from, end, static_cast<double>(rope.theta), half, axis, context_ - 1, turn_rows_.data());
         for (const auto& s : stages_)
             if (!s->turns(from, end, turn_rows_.data(), err_)) return false;
     }
