@@ -186,13 +186,18 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   every card and on the CPU. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores. How the model is spread over cards and host memory changes
   no bit.
-- **Pictures and video** (`--vision`, new: built for GTX 10, RTX 20 and RTX 30 cards, the kernel test and the first pictures
-  have not run on a card yet). The pack needs the public projector file (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` of the GGUF's
+- **Pictures and video** (`--vision`, new: built for GTX 10, RTX 20 and RTX 30 cards; no picture has been answered right on a
+  card yet, and video has not run). The tower's kernels agree with its CPU steps on an RTX 2070 SUPER (a small tower of random
+  weights), and the CPU steps agree with llama.cpp's encoder on the release's projector (rows of a 448 x 448 and a 672 x 448
+  picture, median cosine 0.998). A first run on an RTX A4000 kept the text's bits with and without `--vision` and took 1.3 to
+  2.0 s for a picture of 308 to 391 cells, but misread the pictures: two mistakes in the layout, mended since. The pack needs the public projector file (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` of the GGUF's
   repository, 2.06 GB): `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`. Its weights wait in RAM. While a
   request's pictures are read the tower takes free memory of the first card, a layer's matrices at a time, and nothing between
   requests; the plan keeps a picture of 1,024 cells' room free (about 0.3 GiB, calculated) unless `--vram-reserve-mib` is given, which then
   says what stays free. A picture that finds no room is read by the CPU in FP32, which is slow. A picture's products round their
-  activations as a long prompt's do; the attention and everything else of the tower are FP32.
+  activations as a long prompt's do; the attention and everything else of the tower are FP32. The projector file holds a
+  head's rotary pairs side by side (llama.cpp's converter moves them there) and, as release 1.5 asks, a patch reads the
+  position table at its own row and column; Basalt's encoder for its own packs still reads the table as release 1.0 did.
 - **Limits.** One request at a time, FP16 keys and values.
 
 What has run with the whole model, a pack of 15.1 GB with the older drafter file, with 4,096 tokens of context:

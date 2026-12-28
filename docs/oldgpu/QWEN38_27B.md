@@ -133,10 +133,17 @@ One conversation at a time, no `--kv` but fp16, no `--kv-resident`, no rope scal
 
 ## Pictures and video
 
-New, and not run on a card yet: `--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
+`--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
 0.93 GB; `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`). The tower's weights wait in RAM. A request's pictures are
-encoded on the first card: in its free memory when 256 MiB more than the encoder needs are free, else in the end of the KV cache, whose
-cells of the conversation wait in RAM meanwhile and come back before the model runs; a KV cache smaller than the encoder's need (about
-1.1 GiB, 17,000 positions) leaves the CPU encoder. Picture cells take the three-axis rotary positions of the release, and a saved
+encoded on the first card, on every card family and without cuBLAS: in its free memory when 256 MiB more than the encoder needs are
+free, else in the end of the KV cache, whose cells of the conversation wait in RAM meanwhile and come back before the model runs; a KV
+cache smaller than the encoder's need leaves the CPU encoder. The tower's layers stream through the region, so the need follows the
+picture (Qwen4's encoder, the same code: 211 MiB for 256 cells, 339 MiB for 1,024). Picture cells take the three-axis rotary positions of the release, and a saved
 conversation names its pictures, so states of a start with `--vision` and of one without do not mix. Video comes as groups of two frames
 through the same encoder.
+
+Measured on an RTX A4000 (UD-IQ3_XXS, context 32,768, the encoder before its layers streamed): three drawn pictures with known answers
+(counted shapes, a number and a word to read, the tallest of four bars) answered right in three placements each, a picture encoded on
+the card in 166 to 186 ms with 1,105 MiB borrowed, and the text's logits the same bits with and without `--vision` at 4,000 and at 64
+tokens. Not run yet: video, a saved conversation with pictures, the loan from the KV cache (the card had the memory free), a GTX 10
+card.
