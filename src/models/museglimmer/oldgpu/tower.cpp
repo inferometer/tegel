@@ -3,6 +3,7 @@
 
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 #include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
@@ -67,6 +68,7 @@ struct Tower::Plan {
     int gh = 0, gw = 0, n = 0, cells = 0, pool = 1;
     std::vector<int32_t> order, at;          ///< window order's raster patches, and each raster patch's row
     std::vector<int32_t> window, whole;      ///< [n][2]: a row's keys in a window layer, in a full one
+    std::vector<int32_t> window_blocks, whole_blocks;   ///< [count][4]: up to 64 query rows and their keys' rows (tower_kernels.hpp's attend_cores)
 };
 
 Tower::Tower() = default;
@@ -152,6 +154,7 @@ void Tower::widen(const Staged& s, std::vector<float>& out) const {
 bool Tower::open(const Geometry& g, const Tensors& file, bool on_card, bool pinned, bool half_cores, int threads, std::string& err) {
     g_ = g;
     threads_ = std::max(1, threads), card_ = on_card, half_cores_ = half_cores;
+    half_attention_ = on_card && core::device_tensor_cores();
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width;
     // the patch embedding: frame 0's taps, then frame 1's, each [W][3][14][14]
     PackTensor p0, p1;
@@ -245,6 +248,12 @@ bool Tower::plan(const Rgb& a, const Rgb* b, int pool, Plan& p, std::string& err
         at += len;
     }
     for (int i = 0; i < p.n; ++i) p.whole[static_cast<size_t>(i) * 2] = 0, p.whole[static_cast<size_t>(i) * 2 + 1] = p.n;
+    const auto blocks = [](std::vector<int32_t>& to, int k0, int k1) {
+        for (int q = k0; q < k1; q += tower::kQueryRows) to.insert(to.end(), {q, std::min(q + tower::kQueryRows, k1), k0, k1});
+    };
+    at = 0;
+    for (const int len : windows) blocks(p.window_blocks, at, at + len), at += len;
+    blocks(p.whole_blocks, 0, p.n);
     return true;
 }
 
@@ -388,7 +397,7 @@ bool Tower::on_host(const Rgb& a, const Rgb* b, int pool, std::vector<float>& ou
 namespace {
 /// The region of a frame of n patches: every buffer's place in it.
 struct Carve {
-    uint64_t slice, patch_w, table, norms, inv, order, at, window, whole, rgb, x, att, big, h, c, bytes;
+    uint64_t slice, patch_w, table, norms, inv, order, at, window, whole, window_blocks, whole_blocks, rgb, x, att, big, h, c, bytes;
     size_t big_floats;
 };
 Carve carve(const vision::Geometry& g, uint64_t slice_bytes, int n) {
@@ -407,6 +416,7 @@ Carve carve(const vision::Geometry& g, uint64_t slice_bytes, int n) {
     r.norms = take(4 * W * 4);
     r.inv = take(24 * 4);
     r.order = take(N * 4), r.at = take(N * 4), r.window = take(N * 8), r.whole = take(N * 8);
+    r.window_blocks = take(N * 16), r.whole_blocks = take(N * 16);                    // a block has a row at least
     r.rgb = take(2 * N * 14 * 14 * 3);
     r.x = take(N * W * 4);
     r.att = take(std::max(N * W, m * 4 * W) * 4);                       // the attention's rows; the embedding; the shuffled rows
@@ -479,6 +489,7 @@ bool Tower::on_card(const Rgb& a, const Rgb* b, int pool, uint8_t* base, bool co
         !up(r.norms, norms.data(), norms.size() * 4, "the tower's weights") || !up(r.inv, inv_freq_, sizeof inv_freq_, "the tower's tables") ||
         !up(r.order, p.order.data(), p.order.size() * 4, "the window order") || !up(r.at, p.at.data(), p.at.size() * 4, "the window order") ||
         !up(r.window, p.window.data(), p.window.size() * 4, "the windows") || !up(r.whole, p.whole.data(), p.whole.size() * 4, "the windows") ||
+        !up(r.window_blocks, p.window_blocks.data(), p.window_blocks.size() * 4, "the windows") || !up(r.whole_blocks, p.whole_blocks.data(), p.whole_blocks.size() * 4, "the windows") ||
         !up(r.rgb, a.px.data(), frame, "the picture") || (b != nullptr && !up(r.rgb + frame, b->px.data(), frame, "the picture")))
         return false;
     float *x = F32(r.x), *att = F32(r.att), *big = F32(r.big), *h = F32(r.h), *c = F32(r.c);
@@ -510,7 +521,11 @@ bool Tower::on_card(const Rgb& a, const Rgb* b, int pool, uint8_t* base, bool co
                 return false;
             tower::turn(c, bq, bk, bv, I32(r.order), F32(r.inv), p.gw, r0, rc, H, q, k, v, s);
         }
-        tower::attend(q, k, v, I32(g_.full[static_cast<size_t>(l)] ? r.whole : r.window), n, H, att, s);
+        const bool full = g_.full[static_cast<size_t>(l)];
+        if (cores && half_attention_)   // a picture's own arithmetic on cards with FP16 tensor cores; a test's FP32 products keep FP32 here too
+            tower::attend_cores(q, k, v, I32(full ? r.whole_blocks : r.window_blocks), static_cast<int>((full ? p.whole_blocks : p.window_blocks).size() / 4), H, att, s);
+        else
+            tower::attend(q, k, v, I32(full ? r.whole : r.window), n, H, att, s);
         for (int r0 = 0; r0 < n; r0 += kPiece) {
             const int rc = std::min(kPiece, n - r0);
             if (!dense_->run(s, mo, att + static_cast<size_t>(r0) * W, c, rc, cores, err)) return false;

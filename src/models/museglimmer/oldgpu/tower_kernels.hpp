@@ -38,6 +38,12 @@ void turn(const float* g, const float* bq, const float* bk, const float* bv, con
           float* k, float* v, cudaStream_t s);
 /// out[i] = the heads' softmax(q[i] k[j] / sqrt(96)) v[j] over the rows j of [range[2 i], range[2 i + 1]).
 void attend(const float* q, const float* k, const float* v, const int32_t* range, int n, int heads, float* out, cudaStream_t s);
+/// The same on FP16 tensor cores (RTX 20 and later; never launched elsewhere): q, k, v round to FP16 on their way in, a
+/// tile's weights round to FP16 before they meet the values, sums and the softmax's state are FP32. `blocks` [count][4]:
+/// query rows [q0, q1), at most kQueryRows of them, over the key rows [k0, k1). The kernel is Basalt's attention_k for this
+/// tower (src/models/museglimmer/vision/kernels.cu), reading FP32 rows of all heads instead of FP16 rows by head.
+constexpr int kQueryRows = 64;
+void attend_cores(const float* q, const float* k, const float* v, const int32_t* blocks, int count, int heads, float* out, cudaStream_t s);
 /// x[r][c] += g[r][c] + bias[c]; ld: from one row of g to the next.
 void add_bias(float* x, const float* g, const float* bias, int rows, int cols, int ld, cudaStream_t s);
 /// x = gelu(x + bias) with the erf GELU, `rows` rows of `cols`; bias null: none.

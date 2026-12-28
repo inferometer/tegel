@@ -60,7 +60,8 @@ public:
     /// The same on the CPU, in FP32 throughout.
     bool on_host(const Rgb& a, const Rgb* b, int pool, std::vector<float>& rows, std::string& err) const;
     /// The same on the card in the region `at` of region_bytes() of the frame's patches. `cores`: the products round their
-    /// rows as a long prompt's do (dense.hpp); false: FP32 products, for tests.
+    /// rows as a long prompt's do (dense.hpp) and, on a card with FP16 tensor cores, the attention rounds q, k, v and its
+    /// weights to FP16; false: FP32 products and attention, for tests.
     bool on_card(const Rgb& a, const Rgb* b, int pool, uint8_t* at, bool cores, std::vector<float>& rows, std::string& err);
     /// The region is the model's again; the card holds nothing of the tower.
     void done();
@@ -91,6 +92,7 @@ private:
     Geometry g_;
     int threads_ = 1;
     bool card_ = false, half_cores_ = false, last_on_card_ = false;
+    bool half_attention_ = false;   ///< the card has FP16 tensor cores: a picture's attention runs on them
     std::vector<Layer> layers_;
     Staged fc1_, fc2_, proj_;
     uint64_t slice_ = 0;                 ///< bytes of a layer's slice (the largest; an adapter matrix fits too)
