@@ -2,7 +2,7 @@
 
 An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on a runtime of its own,
 `src/models/qwen35/oldgpu`, with the shared kernels of `src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
-`qwen35moe` still uses the older path.
+The routed-expert variant `qwen35moe` runs on the same runtime, not yet with a real model: [Qwen3.6-35B-A3B on old cards](QWEN36_35B.md).
 
 ## Pack
 

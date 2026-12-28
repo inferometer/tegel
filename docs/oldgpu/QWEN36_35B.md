@@ -1,0 +1,118 @@
+# Qwen3.6-35B-A3B on GTX 10, RTX 20 and RTX 30 cards
+
+An old-GPU build runs [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe`) on the runtime of the dense Qwen models,
+`src/models/qwen35/oldgpu`, with the routed experts in the shared expert tier of `src/oldgpu`. The upstream runtime needs FP4 tensor cores and
+a 24 GB card.
+
+**Status: not yet run on the real model.** No file of it was on the machines when this was written, so there is no speed figure and no
+comparison with llama.cpp on this page. What was run is a synthetic model of the same kinds of layers at small sizes ([Checked](#checked)).
+Every number below that is not from that test is calculated from tensor sizes, and says so.
+
+## Pack
+
+A llama.cpp GGUF converts without a change to a value when its projections are quantized, which all the small files are. Every projection, the
+experts and the token embedding keep the type and the bytes the GGUF has; the router stays FP32. In the toolkit's folder, after a build with
+`qwen35` and `qwen35moe` in `BASALT_MODELS`:
+
+```sh
+.venv/bin/python tools/convert/convert.py --gguf models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf \
+    --out models/Qwen3.6-35B-A3B-UD-IQ2_M.basalt --compat-bf16
+.venv/bin/python tools/convert/convert.py --verify models/Qwen3.6-35B-A3B-UD-IQ2_M.basalt \
+    --gguf models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf
+bin/tegel serve models/Qwen3.6-35B-A3B-UD-IQ2_M.basalt
+```
+
+- The pack has the GGUF's size, so twice that on disk while both are there.
+- `--compat-bf16` is needed only where a file stores the 32-row a and b projections of the GDN layers in F16 (Unsloth's UD files do for the
+  27B); they are then rounded to BF16. Without the flag such a file is refused with the tensors' names. Nothing else is rounded.
+- The experts go to the pack's `experts` section, a blob [gate | up | down] an expert, as for the other mixture-of-experts models. A file whose
+  gate and up rows differ in type is refused: the tier holds one type for both. None of the ten files whose headers were read does.
+- **Drafter.** A GGUF with the next-token layer as its last block (`nextn_predict_layers` 1) brings it along. For a file without it,
+  `--mtp-source FILE` takes the layer from a GGUF that holds it alone. Its 256 experts become the layer behind the model's 40 in `experts`
+  and are placed like any other layer's. A pack without them does not draft. Conversion with `--mtp-source` was tested on synthetic files
+  only: the published drafter file has not been read by this converter.
+- `--mmproj` is refused: this runtime reads no pictures yet.
+- A pack made from the BF16 checkpoint for Blackwell cards (NVFP4 experts) is not read by this runtime's CPU path and has its drafter's
+  experts in a section of their own: convert a GGUF.
+
+## Which file for which card
+
+Calculated from the tensor tables of the files (read from their headers) and from the memory the cards usually have free; not measured. The
+share is of the experts' bytes; the rest stays in RAM, page-locked, and the CPU computes it or it is sent to the card when used.
+
+| GGUF | file | experts | on one 8 GB card, 32K context | 8 GB, 128K | 12 GB, 128K | two 8 GB cards, 128K |
+| --- | --- | --- | --- | --- | --- | --- |
+| UD-IQ1_M (unsloth) | 10.1 GB | 7.8 GiB | 59 % | 35 % | 87 % | all |
+| UD-IQ2_XXS (unsloth) | 10.8 GB | 8.4 GiB | 54 % | 33 % | 81 % | all |
+| UD-IQ2_M (unsloth) | 11.5 GB | 9.1 GiB | 50 % | 30 % | 75 % | all |
+| UD-Q2_K_XL (unsloth) | 12.3 GB | 9.8 GiB | 47 % | 28 % | 69 % | 97 % |
+| UD-IQ3_XXS (unsloth) | 13.2 GB | 10.4 GiB | 42 % | 24 % | 63 % | 89 % |
+| UD-IQ4_XS (unsloth) | 17.7 GB | 14.1 GiB | 28 % | 15 % | 44 % | 63 % |
+
+The shares count the K/V at its full size for the context. A conversation starts with less of it backed, so a short one has more experts on the
+card than the table says.
+
+## Cards
+
+- **One card:** every layer on it, the experts that fit by the start order (`--expert-profile`, else expert by expert through the layers),
+  the others in RAM. The log line `card N: layers A to B, experts: M of T in VRAM` says what was placed.
+- **Two cards:** `--gpu 0,1` with `--gpu-mode split` (the layers divided, each card with the experts of its own layers), `--gpu-mode peer`
+  (every layer on the first card, the second holds and computes experts) or `--gpu-mode auto`. `auto` takes the split when both cards then
+  hold every expert of their layers beside the K/V of the whole context, else the helper card, and falls back to the split when the first
+  card alone has room for fewer than 1,024 prompt tokens at a time. That rule is calculated from bytes; the 1,024 is NemoChonk's measured
+  figure, borrowed. Which is faster for this model has not been measured.
+- A long prompt is read 2,048 tokens at a time where the card has the room, else in halves of that down to 512.
+
+`--max-context` is 16,384 unless given, up to the model's 262,144. The K/V is FP16, the model's authors name no other, and takes 20,480 bytes
+a position over the 10 attention layers (2.4 GiB at 128K), 22,528 with the drafter. It is backed 2,048 positions at a time as the
+conversation grows and takes the places of the least used experts when it does; a short conversation gives them back.
+
+## Output
+
+- Generated tokens, and a prompt piece of up to 64 tokens, are computed in FP32. An expert gives the same bits on the card, on a helper card
+  and on the CPU, so the output does not depend on where the experts lie or on how much of the K/V is backed.
+- A longer prompt piece rounds the activations for the integer products and uses FP16 tensor cores for attention where every card has them, as
+  for the dense model. The router's product is rounded with the others, so two experts whose scores are very close can change places
+  against the FP32 path. That follows the piece's length alone.
+- The router takes the 8 largest of 256 scores, the lower index among equals, and weights them by their softmax divided by the sum of the
+  chosen eight. The shared expert is added with the weight sigmoid(x · g). This is the model's definition as llama.cpp's `qwen35moe` graph
+  and Basalt's `moe_apply` have it.
+- No option skips an expert or a layer.
+
+## Drafting
+
+With the drafter in the pack, `--spec N` checks windows of up to 8 tokens; without `--spec` the window is 4, the dense model's measured
+choice, until this model's own is measured. `--spec 0` turns drafting off. A draft never changes the text. The drafter's layer routes through
+its own experts, which take places in the tier by their use like the others.
+
+## Checked
+
+`qwen35_oldgpu_moe_test` runs the runtime on three synthetic packs (`tools/convert/make_tiny_qwen35moe_packs.py`: a GDN layer and an attention
+layer of width 256, 2 experts used a row, random Q8_0 weights). On an RTX 3070 (sm_86), with 8 experts a layer:
+
+- A pack whose experts are all one MLP, with a shared expert that adds next to nothing, gives the logits of the dense model with that MLP,
+  which the dense runtime computes: 40 prompt rows and 8 written tokens within 1e-5 of the logits' size, and written tokens up to
+  position 2,140, past the first step of the growing K/V, within 2.4e-6.
+- With different experts: a prompt of 40 tokens has the same bits read at once, read in parts of 7 and 33, and written token by token. A
+  prompt of 2,100 tokens with 4 tokens written behind it has the same bits in two reads. A prompt of 6,200 tokens is read.
+- Windows of the drafter's own drafts, of right tokens and of wrong ones write the 41 tokens that plain decoding writes; 30 draft rows
+  were kept.
+- **Experts off the card were not tested.** The card kept as full as the runtime allows still held all 16 experts, so the comparison
+  of the two placements compared a placement with itself. The pack now has 64 experts a layer to force it; that version of the test
+  was built for all three card families and had not had its turn on a card when this page was written. The test prints a `skip` line
+  when a card still holds every expert.
+
+`oldgpu_routing_parity` checks the gated sum against a double-precision definition and the card against the host, bit for bit, and
+`oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; the first passed on an RTX 3070 and an RTX 2070 SUPER, the second on an RTX 3070.
+The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
+
+Not checked: the real model in any way; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
+expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
+
+**Owed before any speed figure:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written
+tokens; KL divergence against llama.cpp on the same GGUF, FP32 path and long-prompt path; the same text with `--spec 0` and `--spec 8`.
+
+## Flags
+
+All exist for other models: `--max-context`, `--spec` (0 to 8), `--expert-profile`, `--prefill-cpu-share`, `--vram-reserve-mib` (512 MiB
+unless given, the other expert runtimes' figure), `--gpu`, `--gpu-mode`, `--gpu-share` (a split's cut). `--kv` takes `fp16` only.
