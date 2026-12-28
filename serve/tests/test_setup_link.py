@@ -268,7 +268,12 @@ def test_from_a_link_to_the_settings(link_pc, site, tiny, tmp_path):
 @posix
 def test_the_part_for_pictures_is_added_to_the_pack(link_pc, site, tiny, tmp_path, monkeypatch):
     from tools.model_file import ModelFile, append_section
-    part = bytes(range(256)) * 40
+    from tools.gguf_writer import GGUFWriter
+    w = GGUFWriter()
+    w.add("general.architecture", "clip")
+    w.add_raw("v.x", [2500], "F32", bytes(10000))
+    w.write(tmp_path / "mm")
+    part = (tmp_path / "mm").read_bytes()
     source = {"repo": "a/Tiny-GGUF", "revision": COMMIT, "files": [{"path": "mm.gguf", "bytes": len(part), "sha256": hashlib.sha256(part).hexdigest()}]}
     known = [{**m, "pictures": {"card-mib": [10, 20], "source": source}} if m["arch"] == "qwen35" else m for m in table.load()]
     monkeypatch.setattr(table, "load", lambda: known)

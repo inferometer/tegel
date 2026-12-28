@@ -64,7 +64,7 @@ ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], i
     using S = Span<F, kSpan / 32, Round>;
     // The loads for a turn are issued at the end of the one before.  In its own turn the compiler puts each load just before
     // its use, to save registers, and the thread waits for every load in turn instead of once for all.
-    constexpr int kGroups = kSpan / 32, kHeld = V <= 2 ? kGroups : kGroups / 2;
+    constexpr int kGroups = kSpan / 32, kHeld = V <= 2 ? kGroups : V <= 4 ? kGroups / 2 : kGroups / 4;
     S s[M];
     float4 xk[V][kHeld];
     const auto load = [&](int span) {
@@ -76,9 +76,10 @@ ROW_FN void dot_tile(const uint8_t* const (&w)[M], const float* const (&x)[V], i
 #pragma unroll
         for (int m = 0; m < M; ++m) share_span(s[m], t);
         add_groups<kHeld>(s, xk, 0, a);
-        if constexpr (kHeld < kGroups) {
-            load_x<kHeld>(x, span * kSpan, kHeld, t, xk);
-            add_groups<kHeld>(s, xk, kHeld, a);
+#pragma unroll
+        for (int g = kHeld; g < kGroups; g += kHeld) {
+            load_x<kHeld>(x, span * kSpan, g, t, xk);
+            add_groups<kHeld>(s, xk, g, a);
         }
     };
     if (spans > 0) {

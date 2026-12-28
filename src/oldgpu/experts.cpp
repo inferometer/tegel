@@ -124,7 +124,10 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
     const auto whole_kv = [&] {   // the K/V of the whole context, where no expert's place will give way for it
         bool refused = false;
         const core::OnDevice on(s_.device);
-        return s_.kv == nullptr || s_.kv->back(s_.kv_positions, *s_.kv_pool, s_.stream, refused, err);
+        if (s_.kv == nullptr) return true;
+        for (core::PooledKv* more : s_.more_kv)
+            if (!more->back(s_.kv_positions, *s_.kv_pool, s_.stream, refused, err)) return false;
+        return s_.kv->back(s_.kv_positions, *s_.kv_pool, s_.stream, refused, err);
     };
     if (n_layers_ == 0) return whole_kv() && (borrowed(s_, 0) == 0 || (lent_at_ = set_apart(s_.device, borrowed(s_, 0), err)) != nullptr);
     const auto place = [&](int layer) { return place_bytes(layout(layer)); };
@@ -156,7 +159,12 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         int64_t left = 0;
         if (!left_on(0, left)) return false;
         const int64_t n = places_of(0, left).second;
-        if (n + later <= left || n < later + static_cast<int64_t>(borrowed(s_, 0)) + kTailSpare + sizes.back()) {
+        int64_t every_kv = later;   // each conversation's K/V whole: only where all of them have room beside every expert
+        for (const core::PooledKv* more : s_.more_kv) every_kv += static_cast<int64_t>(more->growth(s_.kv_positions));
+        if (n + every_kv <= left || n < later + static_cast<int64_t>(borrowed(s_, 0)) + kTailSpare + sizes.back()) {
+            if (every_kv > left)
+                return err = "card " + std::to_string(s_.device) + " lacks " + std::to_string((every_kv - left + (1 << 20) - 1) >> 20) + " MiB for the whole K/V of " +
+                             std::to_string(1 + s_.more_kv.size()) + " conversations, and its experts' places are too few to lend it: fewer conversations or a shorter context fit", false;
             if (!whole_kv()) return false;
             later = 0;
         }
@@ -208,12 +216,13 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
             if (!side.lend(at, err)) return false;
         }
         if (i == 0 && s_.picture_bytes > 0) {
-            // the encoder's places end where a long chunk's do and begin no later; too few of them: the CPU encodes
+            // the encoder's places end where a long chunk's do and begin no later: as many as it asks for, or all there are
+            // (picture_room() says how much that is)
             const core::ExpertCache& places = side.card.cache();
             const int64_t want = static_cast<int64_t>(s_.picture_bytes + kLentGap);
             int32_t p = side.lent_from < side.first + end ? side.lent_from - side.first : end;
             while (p > 0 && places.bytes_of(end) - places.bytes_of(p) < want) --p;
-            if (places.bytes_of(end) - places.bytes_of(p) >= want) {
+            if (places.bytes_of(end) - places.bytes_of(p) > static_cast<int64_t>(kLentGap)) {
                 side.picture_from = side.first + p, side.lent_to = side.first + end;
                 picture_at_ = side.card.place(p) + kLentGap, picture_room_ = static_cast<uint64_t>(places.bytes_of(end) - places.bytes_of(p)) - kLentGap;
             }
@@ -280,15 +289,26 @@ bool RoutedExperts::lend(Loan to, uint64_t need, std::string& err) {
     return true;
 }
 
-bool RoutedExperts::moves_kv(int64_t positions, bool give_back) const {
-    return s_.kv != nullptr && !sides_.empty() && kv_moves(*s_.kv, sides_[0]->card.cache(), kv_step(positions, s_.kv_positions), give_back);
+bool RoutedExperts::moves_kv(int64_t positions, bool give_back, const core::PooledKv* kv, bool left) const {
+    if (kv == nullptr) kv = s_.kv;
+    if (s_.kv == nullptr || sides_.empty()) return false;
+    const core::ExpertCache& tier = sides_[0]->card.cache();
+    const int64_t want = kv_step(positions, s_.kv_positions);
+    return kv_moves(*kv, tier, want, give_back) || (left && give_back && tier.segmented() && kv->backed() > want);
 }
 
-bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, core::PooledKv* kv, bool left) {
     refused = false;
-    if (!moves_kv(positions, give_back)) return true;
+    if (kv == nullptr) kv = s_.kv;
+    if (!moves_kv(positions, give_back, kv, left)) return true;
     ExpertSide& side = *sides_[0];
     core::ExpertCache& places = side.card.cache();
+    // with several K/Vs the places below those one whole context's K/V takes never leave: a long chunk's buffers lie there
+    if (const int64_t want = kv_step(positions, s_.kv_positions); !s_.more_kv.empty() && want > kv->backed() &&
+        end_of(0) - places_in(places, places.mapped_bytes() - static_cast<int64_t>(kv->growth(want))) > taken_most_) {
+        refused = true;
+        return err = "the conversations' K/V together would pass one whole context's room on the card", false;
+    }
     const core::OnDevice on(side.device());
     // nothing may be on its way into a place or out of one; a long chunk's buffers lie before the places that move
     if (!good(cudaStreamSynchronize(side.stream()), "the experts' work", err) || !settle_arrivals(err) || !land(true, err)) return false;
@@ -301,7 +321,7 @@ bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, st
         heat_.lend(at, all);
         std::fill(owner_.begin() + at, owner_.begin() + all, kNobody);
     };
-    const bool ok = move_kv(*s_.kv, *s_.kv_pool, places, m, err);
+    const bool ok = move_kv(*kv, *s_.kv_pool, places, m, err);
     refused = m.refused;
     const int64_t live = places_in(places, places.mapped_bytes());
     taken_ = all - live;
