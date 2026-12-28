@@ -133,7 +133,7 @@ def test_a_model_that_runs_only_with_short_chats_is_offered_and_not_recommended(
     presets = table.presets(big, pc)
     assert [p["id"] for p in presets] == ["recommended", "roomy"] and {p["settings"]["max-context"] for p in presets} == {f["context"]}
     assert presets[0]["title"] == "The longest chat that fits" and "vram-reserve-mib" not in presets[1]["settings"]
-    advice = words.against("Qwen3.8-27B", f)
+    advice = words.against("Qwen3.8-27B", f, table.whole(big, pc))
     assert f"only with chats of up to {f['context'] >> 10}K tokens" in advice and "GB of it run from RAM, and it writes very slowly." in advice
     assert table.fit(by_id("qwen38-27b/UD-Q3_K_XL"), report(G1660))["fit"] == table.NO                     # not even a short one
 
@@ -152,6 +152,18 @@ def test_a_model_that_would_crawl_is_advised_against_with_one_that_fits(tmp_path
     assert basis.endswith("VRAM is that of both cards together.") and two["Muse Glimmer 1.5"]["fit"] == table.SLOW
     texts = [words.preset(p) for p in table.presets(by_id("qwen4/UD-IQ4_XS"), report(R3070, R2070))]
     assert [("over both cards" in t) for t in texts] == [True, False, False]
+
+
+def test_a_dense_model_is_offered_with_the_chats_that_leave_all_of_it_on_the_cards():
+    big, pc = by_id("qwen38-27b/UD-IQ3_XXS"), report(R3070, R2070)
+    long, faster, _ = table.presets(big, pc)
+    n = faster["settings"]["max-context"]
+    assert (long["title"], faster["id"], faster["title"]) == ("Long chats", "whole", "Faster, shorter chats") and long["settings"]["max-context"] == table.CONTEXT
+    assert table.WHOLE <= n and table.fit(big, pc, context=n)["hosted"] == 0 < table.fit(big, pc, context=n + table.STEP)["hosted"]
+    assert words.preset(faster).startswith(f"Up to {n >> 10}K tokens, all of the model on the cards. ")
+    assert f"With chats of up to {n >> 10}K tokens all of it is in VRAM" in words.against("Qwen3.8-27B", long["fit"], faster["fit"])
+    assert table.whole(big, report(R3070)) is None and table.whole(by_id("qwen4/UD-IQ4_XS"), pc) is None
+    assert table.whole(by_id("qwen38-27b/UD-Q3_K_XL"), pc) is None                                      # only with chats too short to be of use
 
 
 def test_a_chat_counts_in_the_format_that_the_program_takes():
