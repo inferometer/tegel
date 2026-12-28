@@ -1,7 +1,8 @@
 // tests/oldgpu/types_bench.cu - the speed of each quantized type's products on one card: a few rows (oldgpu::row_product)
 // and a prompt's tiles (prefill::mmq), over enough copies of a matrix to miss every cache.
 //
-//     types_bench [type ...]        a line a type; GB/s are of packed weights
+//     types_bench [OUTxIN] [type ...]   a line a type; GB/s are of packed weights.  A prompt's tiles also give the bits of
+//                                       their result and how far its first 16 rows are from the FP32 rows' (relative, a row)
 #include "oldgpu/row_product.hpp"
 
 #include "basalt/prefill/moe_mmq.hpp"
@@ -9,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -128,6 +130,22 @@ int main(int argc, char** argv) {
                 uint32_t sum = 2166136261u;
                 for (const uint32_t v : got) sum = (sum ^ v) * 16777619u;
                 std::printf(" | %d rows, %d-bit codes %.3f ms, bits %08x", kPrompt, wide ? 16 : 8, ms, sum);
+                if (!basalt::oldgpu::row_product(nullptr, f, w, kOut, kIn, x, y, kOut, 16, err)) std::printf("%s\n", err.c_str()), std::exit(1);
+                std::vector<float> exact(size_t{16} * kOut);
+                ck(cudaMemcpy(exact.data(), y, exact.size() * 4, cudaMemcpyDeviceToHost));
+                double mean = 0.0, worst = 0.0;
+                for (int r = 0; r < 16; ++r) {
+                    double d2 = 0.0, e2 = 0.0;
+                    for (int o = 0; o < kOut; ++o) {
+                        float t;
+                        std::memcpy(&t, &got[size_t(r) * kOut + o], 4);
+                        const double e = exact[size_t(r) * kOut + o];
+                        d2 += (t - e) * (t - e), e2 += e * e;
+                    }
+                    const double off = std::sqrt(d2 / e2);
+                    mean += off / 16, worst = std::max(worst, off);
+                }
+                std::printf(", off %.3e worst %.3e", mean, worst);
                 if (!wide) for (const int n : {2, 4, 8, 16}) {   // a window's
                     const int32_t few[2] = {0, n};
                     ck(cudaMemcpy(bounds, few, 8, cudaMemcpyHostToDevice));

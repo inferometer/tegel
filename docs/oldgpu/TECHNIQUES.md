@@ -560,6 +560,23 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   5,120 x 17,408 (long rows, few of them) 3 and 4 rows of the IQ types are 3 to 15 % slower than the chains on the RTX A4000 and
   faster from 5; Q4_K and Q6_K from 4. A third place for the copies was slower at 4 to 8 rows.
 
+### 42 Q3_K's prompt tile in the layout of Q8_0
+- **What:** a Q3_K value is d sc (q - 4) with sc in -32 to 31 and q in 0 to 7, so sc (4 - q) is a byte, exactly. The loader
+  stores that byte and the tile is Q8_0's: one product a group of 32 values where the type's own layout took two, with a float
+  scale a block. From llama.cpp ca6e2e460 (ggml-cuda `mmq-load-tiles.cuh`, MIT).
+- **When:** every prompt product of a Q3_K matrix on cards with int8 tensor cores. The legacy profile and the byte-dot instances
+  of GTX 16 keep the type's layout (`MMQ_KEEP_LAYOUTS`, `MMQ_DOTS`).
+- **Where:** `src/prefill/mmq/mmq_load_tiles.cuh`, `mmq_config.cuh` (`MMQ_BYTES_OR`), `mmq.cuh`.
+- **Kernel alone,** 512 rows, RTX A4000 at 140 W, base and this, twice each (`oldgpu_types_bench`): 17,408 x 5,120 2.303 and
+  2.308 to 2.001 and 2.009 ms; 19,968 x 6,656 3.242 and 3.328 to 2.66 and 2.91 ms.
+- **Output:** the integers are the same and the float scale is applied once a block instead of twice, so the bits change and
+  the distance to the FP32 rows does not (5.348e-3 of a row before and after, random weights). The 27B's gate with this, 30 and
+  the more types of 40 together: [figures](QWEN38_27B.md). GTX 1660 Ti: the same bits as before.
+- **Gap:** llama.cpp has the same step for Q2_K, IQ2_XS and IQ2_S (f863e4313, 18e1bd7e5, 9a618ae3f), which rounds their values
+  to the byte: 3.92 to 2.50, 3.23 to 2.68 and 3.09 to 2.67 ms at 19,968 x 6,656, and 1.34 to 1.38 times as far from the FP32 rows.
+  Not in the tree: it needs a switch a model and that model's gate. Muse's gate with this entry is not in yet, and Qwen4's files
+  with Q3_K experts have had no check.
+
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
 - **When:** the model has a recurrent layer, and a trace shows the card nearly idle in it.
