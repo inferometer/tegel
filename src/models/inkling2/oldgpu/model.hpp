@@ -13,6 +13,7 @@
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/second_stage.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +34,9 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
+    /// With --kv zha the rows of a tile choose together, so a read is cut only where tiles end.
+    int block_rows() const override { return zha_ ? zha::kTile : 1; }
+    int next_rows(int64_t left) const override { return static_cast<int>(std::min<int64_t>(left, chunk_ - pos_ % block_rows())); }
     static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
     void reading(int64_t tokens, bool rounded) override { long_read_ = rounded, read_to_ = pos_ + tokens; }
     void stop_when(std::function<bool()> stop) override {
@@ -47,7 +51,7 @@ private:
     bool refused() const override { return refused_; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
-    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
+    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override;
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
@@ -84,7 +88,9 @@ private:
     int last_rows_ = 0;
     bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    const char* kv_name() const { return zha_ ? "zha" : kv_ == Kv::Int8 ? "int8" : "fp16"; }
     Kv kv_ = Kv::Fp16;         ///< how the caches hold keys and values (--kv)
+    bool zha_ = false;         ///< --kv zha: the full layers have an index instead
     int64_t read_to_ = 0;      ///< where that read ends: its room is asked for once, before its first chunk
     int64_t written_ = 0;      ///< tokens decoded since the last prompt
     bool refused_ = false;     ///< the last hold_kv() lacked only room
