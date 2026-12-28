@@ -29,6 +29,11 @@ __global__ void q8_codes_kernel(const float* __restrict__ x, int n_in, Q8Codes t
 #pragma unroll
     for (int i = 0; i < 8; ++i) c[i >> 2] |= (static_cast<uint32_t>(static_cast<int>(rintf(v[i] * to_code))) & 255u) << (8 * (i & 3));
     *reinterpret_cast<uint2*>(to.codes + row + s + 8 * lane) = make_uint2(c[0], c[1]);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int w = 2 * (lane & 3) + i;   // the word's place in its group
+        *reinterpret_cast<uint32_t*>(to.quarters + row + s + 4 * (16 * (w & 3) + 2 * (lane >> 2) + (w >> 2))) = c[i];
+    }
     if ((lane & 3) == 0) to.d[(row + s) / kGroup + (lane >> 2)] = most / 127.0f;
 }
 
@@ -43,9 +48,10 @@ struct Call {
     int64_t ld_out;
     int device;
     bool tile;   ///< windows of kTileFrom rows and more on the int8 tensor cores
+    bool few;    ///< windows of kFewFrom rows and more by q8_few_kernel
 };
 
-constexpr int kTileFrom = 7;
+constexpr int kTileFrom = 7, kFewFrom = 3;
 
 /// A type's table on a card, made at its first product there and kept; the types that read their grids in place have none.
 template <QuantFormat F>
@@ -72,7 +78,7 @@ const uint16_t* table(int device) {
 template <QuantFormat F, int V>
 int chains(const Call& c, const uint16_t* t, int at) {
     const int n = std::min(V, c.rows - at);
-    const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup)};
+    const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), nullptr};
     row::q8_chain_kernel<F, V><<<dim3(static_cast<unsigned>(c.n_out)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
     return at + n;
 }
@@ -81,9 +87,18 @@ template <QuantFormat F>
 bool pick(const Call& c) {
     const uint16_t* t = table<F>(c.device);
     if (t == nullptr) return false;
+    static_assert(row::kQ8FewRows == row::kQ8TileRows);
     for (int at = 0; at < c.rows;) {
-        if (const int n = std::min(c.rows - at, row::kQ8TileRows); c.tile && n >= kTileFrom) {
-            const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup)};
+        const int n = std::min(c.rows - at, row::kQ8TileRows);
+        const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), c.x.quarters + static_cast<int64_t>(at) * c.n_in};
+        if (c.few && n >= kFewFrom) {
+            const dim3 blocks(static_cast<unsigned>((c.n_out + 15) / 16));
+            if (n > 8) row::q8_few_kernel<F, 2><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+            else row::q8_few_kernel<F, 1><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+            at += n;
+            continue;
+        }
+        if (c.tile && n >= kTileFrom) {
             row::q8_tile_kernel<F><<<dim3(static_cast<unsigned>((c.n_out + 31) / 32)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
@@ -136,10 +151,11 @@ bool q8_rows_take(QuantFormat f, int64_t n_in) {
     }
 }
 
-uint64_t q8_codes_bytes(int rows, int64_t n_in) { return static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_in + n_in / 8); }
+uint64_t q8_codes_bytes(int rows, int64_t n_in) { return static_cast<uint64_t>(rows) * static_cast<uint64_t>(2 * n_in + n_in / 8); }
 
 Q8Codes q8_codes_at(void* p, int rows, int64_t n_in) {
-    return {static_cast<int8_t*>(p), reinterpret_cast<float*>(static_cast<int8_t*>(p) + static_cast<int64_t>(rows) * n_in)};
+    const auto codes = static_cast<int8_t*>(p);
+    return {codes, reinterpret_cast<float*>(codes + 2 * static_cast<int64_t>(rows) * n_in), codes + static_cast<int64_t>(rows) * n_in};
 }
 
 cudaError_t q8_codes(cudaStream_t s, const float* x, int rows, int n_in, const Q8Codes& to) {
@@ -152,9 +168,10 @@ cudaError_t q8_product_by(cudaStream_t s, QuantFormat f, const uint8_t* w, int n
     if (const cudaError_t e = cudaGetDevice(&device); e != cudaSuccess) return e;
     if (const cudaError_t e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device); e != cudaSuccess) return e;
     if (const cudaError_t e = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device); e != cudaSuccess) return e;
-    const bool cores = 10 * major + minor >= 75;
-    if (tile > 0 && !cores) return cudaErrorNotSupported;
-    const Call c{s, w, static_cast<int64_t>(n_in / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f), n_out, n_in, x, rows, out, ld_out, device, tile != 0 && cores};
+    const bool cores = 10 * major + minor >= 75, copies = major >= 8;   // int8 tensor cores; copies to shared memory without a register
+    if ((tile == 1 && !cores) || (tile == 2 && !copies)) return cudaErrorNotSupported;
+    const Call c{s, w, static_cast<int64_t>(n_in / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f), n_out, n_in, x, rows, out, ld_out, device,
+                 tile == 1 || (tile < 0 && cores), tile == 2 || (tile < 0 && copies)};
     return dispatch(f, c) ? cudaGetLastError() : cudaErrorInvalidValue;
 }
 
