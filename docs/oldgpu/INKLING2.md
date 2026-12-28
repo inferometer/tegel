@@ -106,6 +106,7 @@ The 8 visits of the full-attention layers keep every position: 32 KiB a token wi
   does. **It costs accuracy, so fp16 is the default.** Against exact arithmetic (the mean KL divergence of the last 512 rows of a text, RTX 2070
   SUPER, b7956fb2a and later with the same kernels): 0.0078 for int8 and 0.0049 for fp16 at 8,192 tokens (three texts), 0.0080 and 0.0054
   at 32,768 (two texts). The likeliest token stays the same in 96.7 % and 97.7 % of the rows at 8,192, and in 98.4 % and 98.5 % at 32,768.
+  In three chats int8 stayed nearer to fp16 than on texts, 0.001 against 0.004 ([figures](../precision/inkling2.md#int8-in-chats-on-older-cards)).
   A chat stored on disk with one format is read again by a server with the other.
 - **Not in RAM:** a token's attention reads the whole cache. At 131,072 tokens int8 that is 2.3 GB, about 0.18 s for each
   token over a link of 13 GB/s (calculated).
@@ -140,8 +141,8 @@ The model has run on these cards:
 
 ### A longer chat than the card holds
 
-`--kv zha` (experimental, off by default) is for a chat that does not fit on the card with int8. **Answers change more than with int8.**
-Where int8 fits, use int8; the start says so.
+`--kv zha` (experimental, off by default) is only for a chat that does not fit on the card with int8. **Answers change more than with
+int8, in chats clearly so.** Where int8 fits, use int8; the start says so.
 
 - **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
   summaries of every 64. A token reads the recent ones, the first 64 and the 16 % of the other chunks that their summaries rank best, at
@@ -167,13 +168,10 @@ Where int8 fits, use int8; the start says so.
 
   A GTX 1080 is no worse: 0.0115 and 0.0175 at 16,000 and 32,000 for three of the texts, where the A4000 has 0.0147 and 0.0174.
   These texts' own likelihood did not change measurably (+0.000 +- 0.003 for all rows).
-- **Limits:** three chats and four texts, the replies written by another model or by people; it is the distance from fp16, which is not exact itself. Beyond 60,000 tokens only this is tested: ten access codes in two texts of 130,700 tokens, at 5 to
-  95 % of their depth, and it named all ten.
+- **Limits:** three chats and four texts, with replies by another model or by people, and distances from fp16, which is not exact itself.
+  Beyond 60,000 tokens only ten access codes were asked for, in two texts of 130,700 tokens at 5 to 95 % of their depth: all ten were named.
 - **Speed: not measured yet.**
-- Its author reports for PolyStrata on an RTX 4060 a KL divergence of 0.0156, the same likeliest token in 97.1 % of the rows at 32K, and codes
-  found in chats up to 1,024K. Those are that program's figures with other rows, no comparison.
-- **Not yet:** more than one chat at a time, and the layers divided between two cards; both stop the start. A second card can compute
-  experts. The context ends at 524,288 tokens.
+- **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
 
 The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
 [arXiv 2610.42112](https://arxiv.org/abs/2610.42112)): most kernels are adapted from it. New here: a choice that does not depend on
@@ -299,4 +297,4 @@ more than one chunk, the second card. The second card gives the same output as o
 
 ## Not there yet
 
-One conversation at a time, no images, no drafting, `--kv` fp16 or int8 only.
+One conversation at a time, no images, no drafting, `--kv` fp16, int8 or zha only.
