@@ -15,6 +15,8 @@ if(BUILD_TESTING)
     basalt_gpu_test(MUST_RUN NAME oldgpu_${t} COMMAND oldgpu_${t})
     set_tests_properties(oldgpu_${t} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  add_library(oldgpu_staged_build OBJECT tests/oldgpu/staged_build.cpp)   # compiled, never run: staged_model.hpp with a stage
+  target_link_libraries(oldgpu_staged_build PRIVATE tegel_oldgpu model warnings)
   target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings)
   target_link_libraries(oldgpu_head_part_test PRIVATE model warnings)
   target_link_libraries(oldgpu_cell_copies_test PRIVATE model warnings)

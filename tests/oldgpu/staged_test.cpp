@@ -1,0 +1,229 @@
+// tests/oldgpu/staged_test.cpp - the shared conversation of staged runtimes (src/oldgpu/staged.hpp) and the laying of
+// stages on cards (lay.hpp), on the host: a stage whose "layers" add its number to every row, one card and two, with the
+// second stage behind a thread as on the cards. A prompt fed in chunks, in pieces and token by token must end in the same
+// rows, a kept window in the rows of the shorter one, and the arithmetic a feed gets must follow the read, not the call.
+#include "fake_stage.hpp"
+#include "oldgpu/lay.hpp"
+#include "oldgpu/staged.hpp"
+
+#include <condition_variable>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+
+using namespace basalt;
+using namespace basalt::oldgpu;
+using basalt::oldgpu::test::FakeStage, basalt::oldgpu::test::kWidth;
+namespace {
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (!ok) ++failures;
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+}
+
+/// SecondStage's interface over ordinary memory.
+class FakeSecond {
+public:
+    ~FakeSecond() {
+        if (!worker_.joinable()) return;
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        worker_.join();
+    }
+    bool open(const FakeStage::Setup& s, size_t floats, std::string& err) {
+        for (auto& b : rows_) b.resize(floats);
+        if (!stage.open(s, err)) return false;
+        worker_ = std::thread([this] { work(); });
+        return true;
+    }
+    float* buffer(std::string& err) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return queued_ - done_ < 2; });
+        if (!failed_.empty()) return err = failed_, nullptr;
+        return rows_[queued_ % 2].data();
+    }
+    int64_t queue(int rows, int64_t pos, Feed how) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        jobs_[queued_ % 2] = {rows, pos, how};
+        cv_.notify_all();
+        return queued_++;
+    }
+    bool settle(std::string& err) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return queued_ == done_; });
+        if (failed_.empty()) return true;
+        return err = std::exchange(failed_, {}), false;
+    }
+    FakeStage stage;
+
+private:
+    struct Job {
+        int rows = 0;
+        int64_t pos = 0;
+        Feed how = Feed::prompt;
+    };
+    void work() {
+        std::unique_lock<std::mutex> lock(mu_);
+        for (;;) {
+            cv_.wait(lock, [&] { return stop_ || done_ < queued_; });
+            if (stop_) return;
+            const Job j = jobs_[done_ % 2];
+            const float* in = rows_[done_ % 2].data();
+            const bool skip = !failed_.empty();
+            lock.unlock();
+            std::string err;
+            const bool ok = skip || (stage.take_rows(in, j.rows, err) && stage.forward(j.rows, j.pos, j.how, err) && stage.drain(err));
+            lock.lock();
+            if (!ok) failed_ = err;
+            ++done_;
+            cv_.notify_all();
+        }
+    }
+    std::vector<float> rows_[2];
+    int64_t queued_ = 0, done_ = 0;
+    Job jobs_[2];
+    bool stop_ = false;
+    std::string failed_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+};
+
+class Model final : public StagedOn<FakeStage, FakeSecond> {
+public:
+    bool open(bool two, int chunk, int window, int64_t context, int64_t kv_room = 0) {
+        FakeStage::Setup a, b;
+        a.first = 0, a.last = two ? 2 : 5, a.context = context, a.kv_room = kv_room;
+        b = a, b.device = 1, b.first = 2, b.last = 5;
+        context_ = context, chunk_ = chunk, window_ = window;
+        return open_stages(a, two ? &b : nullptr, static_cast<size_t>(chunk) * kWidth, err_);
+    }
+    int64_t vocab() const override { return kWidth; }
+    const FakeStage& first() const { return *first_; }
+    const FakeStage& last() const { return *stages_.back(); }
+};
+
+std::vector<int32_t> tokens(int n) {
+    std::vector<int32_t> t(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) t[static_cast<size_t>(i)] = (i * 37 + 11) % 101;
+    return t;
+}
+
+/// Reads `t` in feeds of `step` as one read and returns the last row's logits and the states.
+bool read(Model& m, const std::vector<int32_t>& t, int step, bool rounded, std::vector<float>& out, int64_t state[2]) {
+    m.reading(static_cast<int64_t>(t.size()), rounded);
+    for (size_t at = 0; at < t.size(); at += static_cast<size_t>(step)) {
+        const int n = static_cast<int>(std::min(t.size() - at, static_cast<size_t>(step)));
+        if (!m.feed(t.data() + at, n, true)) return false;
+    }
+    if (!m.settle()) return false;
+    const int last = static_cast<int>((t.size() - 1) % static_cast<size_t>(step));
+    if (!m.logits(last, out)) return false;
+    state[0] = m.first().state_, state[1] = m.last().state_;
+    return true;
+}
+
+void conversation(bool two) {
+    const std::string cards = two ? "two cards: " : "one card: ";
+    const std::vector<int32_t> t = tokens(300);
+    std::vector<float> whole, pieces, single;
+    int64_t sw[2], sp[2], ss[2];
+    Model a, b, c;
+    expect(a.open(two, 512, 8, 4096) && read(a, t, 512, true, whole, sw), cards + "a prompt in one chunk");
+    expect(b.open(two, 512, 8, 4096) && read(b, t, 100, true, pieces, sp), cards + "the same in chunks of 100");
+    expect(c.open(two, 512, 8, 4096) && read(c, t, 1, true, single, ss), cards + "the same token by token");
+    expect(whole == pieces && whole == single && sw[0] == sp[0] && sw[1] == sp[1] && sw[1] == ss[1], cards + "the rows and states do not depend on the feeds");
+    expect(a.position() == 300 && a.first().hows[2] == 300 && a.first().hows[1] == 0 && c.last().hows[2] == 300, cards + "every row of a long read is rounded, however few a feed has");
+    expect(a.first().holds == 1 && c.first().holds == 1, cards + "the read's room is asked for once");
+
+    // a short read is exact, a decoded window too
+    Model d;
+    std::vector<float> few;
+    int64_t sd[2];
+    const std::vector<int32_t> s(t.begin(), t.begin() + 40);
+    expect(d.open(two, 512, 8, 4096) && read(d, s, 40, false, few, sd) && d.first().hows[1] == 40 && d.first().hows[2] == 0, cards + "a read of 40 tokens is exact");
+    // a window of 8 of which 3 stay equals a window of 3
+    Model e;
+    std::vector<float> kept, three;
+    expect(e.open(two, 512, 8, 4096) && read(e, s, 40, false, few, sd), cards + "a second model at the same place");
+    const std::vector<int32_t> w = {5, 6, 7, 8, 9, 10, 11, 12};
+    expect(d.feed(w.data(), 8, false) && d.keep(43) && d.position() == 43 && d.logits(2, kept), cards + "a window of 8, kept to 3");
+    expect(!d.logits(3, kept), cards + "no logits of a dropped row");
+    expect(d.logits(2, kept) && e.feed(w.data(), 3, false) && e.logits(2, three) && kept == three && d.last().state_ == e.last().state_ && d.first().state_ == e.first().state_,
+           cards + "the kept window is the shorter one");
+    expect(!d.keep(30) && d.feed(w.data(), 8, true) && d.position() == 51, cards + "a position before the window is refused, and the conversation goes on");
+    expect(!e.feed(t.data(), 9, false) && e.position() == 43, cards + "a window over --spec is refused");
+
+    // the counts
+    const model::WeightPlaces p = a.weight_places();
+    const uint64_t n = two ? 2 : 1;
+    expect(p.experts_vram == 300 * n && p.experts_ram == 200 * n && p.experts_file == 100 * n && a.weights_in_file() == 100 * n, cards + "the weights' places are the stages' sums");
+    expect(a.expert_counts().hits == static_cast<int64_t>(5 * n) && a.card_experts().size() == n && a.card_kv().size() == n, cards + "counts by card");
+    expect(std::abs(a.off_card_expert_share() - 0.75) < 1e-12, cards + "the share off the cards");
+    core::RunningState rs;
+    a.running_state(rs);
+    expect(rs.regions.size() == 1 && rs.peer_regions.size() == (two ? 1u : 0u) && rs.peer_device == (two ? 1 : -1), cards + "the running state by card");
+
+    // no room: refused, and nothing has moved
+    Model f;
+    expect(f.open(two, 512, 8, 200) && !f.feed(t.data(), 201, true) && f.position() == 0, cards + "a feed past the context");
+    // a stopped read fails with the stop's error
+    Model g;
+    expect(g.open(two, 512, 8, 4096), cards + "open");
+    g.stop_when([] { return true; });
+    g.reading(300, true);
+    const bool fed = g.feed(t.data(), 300, true);
+    expect((!fed || !g.settle()) && g.error() == model::kReadStopped, cards + "a stopped read ends with its error");
+    g.stop_when({});
+    expect(g.reset() && g.position() == 0 && read(g, t, 512, true, single, ss) && single == whole, cards + "and the next read after a reset is whole");
+}
+
+void laying() {
+    using Setup = FakeStage::Setup;
+    // bytes: fixed + rows * per_row + context * per_position <= free; a helper is worth it when the helper card is there
+    const auto fits = [](const Setup& s, std::string& why, std::string&) {
+        const uint64_t need = s.fixed + static_cast<uint64_t>(s.chunk) * s.per_row + static_cast<uint64_t>(s.context) * s.per_position;
+        if (need > s.free) why = "the layers take " + std::to_string(need) + " and " + std::to_string(s.free) + " are free";
+        return true;
+    };
+    const auto cut = [](Setup& a, Setup& b) { a.last = b.first = 2, b.device = 1, a.fixed /= 2, b.fixed /= 2; };
+    const auto run = [&](LayAsk ask, uint64_t free, Laid& out, Setup& a, Setup& b) {
+        a = {}, b = {};
+        a.last = 5, a.free = free, a.per_row = 100, a.fixed = 400000, a.per_position = 4;
+        std::string err;
+        return lay(ask, a, b, fits, cut, out, err);
+    };
+    LayAsk ask;
+    ask.context = 131072;
+    Laid out;
+    Setup a, b;
+    expect(run(ask, 2000000, out, a, b) && out.refusal.empty() && out.cards == Laid::Cards::one && out.chunk == 4096, "lay: one card with room takes the long chunk");
+    expect(run(ask, 1150000, out, a, b) && out.refusal.empty() && out.chunk == 2048 && out.warned.size() == 1, "lay: less room halves the chunk and warns");
+    expect(run(ask, 900000, out, a, b) && out.refusal.find("--max-context 111616 is the most that fits") != std::string::npos && out.refusal.find("--gpu 0,1") != std::string::npos,
+           "lay: no room is refused with the context that fits");
+    ask.two = true, ask.helper_device = 1;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && out.chunk == 4096, "lay: two cards with room take the helper");
+    expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && a.last == 2 && b.first == 2 && b.device == 1 && out.chunk == b.chunk,
+           "lay: a main card too small for the helper's chunk divides the layers");
+    expect(!out.told.empty() && out.told.front().find("gpu-mode auto: split") == 0, "lay: and says why");
+    ask.mode = LayAsk::Mode::peer;
+    expect(run(ask, 900000, out, a, b) && out.refusal.find("--gpu-mode peer:") == 0, "lay: a forced helper that does not fit is refused");
+    ask.mode = LayAsk::Mode::split;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split, "lay: a forced split");
+    ask.mode = LayAsk::Mode::peer, ask.share_given = true;
+    expect(run(ask, 2000000, out, a, b) && !out.refusal.empty(), "lay: --gpu-share with a helper is refused");
+}
+
+}  // namespace
+
+int main() {
+    conversation(false);
+    conversation(true);
+    laying();
+    std::printf("%s\n", failures ? "FAILED" : "all ok");
+    return failures ? 1 : 0;
+}
