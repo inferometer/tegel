@@ -21,8 +21,12 @@
 #                 repo, revision, licence, files as below, pack, pack-bytes and convert; `on` then gets `mtp`, the pack's name
 #                 measured: what it changed, in percent of the tokens written a second, from .. to, for each use the setup asks for;
 #                 `on` names the cards; the first one with the same number of cards, and with the card's arch where it names some, counts
+#   pictures      where its runtime reads pictures: the projector GGUF that is added to the finished pack for that, in files, and card-mib,
+#                 what a picture of 256 tokens and one of the most it can have (4,096) borrow of the main card while they are read
+#   chats         where its runtime writes several chats at once (`max-running`): the most, and card-mib, the card memory each further one takes
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
+#   note          what else to know before it is chosen, shown behind how it fits
 #   expert-types, memory   as `convert.py --headers-only` plans them from the files' headers
 #   speed         of a dense model that does not fit in VRAM, where it was measured: write, tokens a second on such cards; `on` names them,
 #                 cards, arch and vram-gib are what must be the same
@@ -36,7 +40,7 @@ about = "By Alibaba, 35B, for chat, code and agents"
 arch = "qwen4exp"
 gguf = ["qwen4exp", 2048, 41]
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
-revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+revision = "b068eeccbecff93347583944ec4d42bca763b8ce"
 licence = "apache-2.0"
 takes = { context-kib = 21.9, history-kib = 20, card-mib = 584, lent-mib = 410 }
 disk = { state-mib = 63 }
@@ -62,14 +66,32 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [18, 28], chat = [12, 13], stories = [0, 3] },
 ]
 
+[models.pictures]
+card-mib = [211, 851]
+files = [
+    { path = "mmproj-BF16.gguf", to = "Qwen4-35B-A3B-mmproj-BF16.gguf", bytes = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
+]
+
 [[models.sizes]]
 quant = "UD-IQ1_S"
-pack-bytes = 21984255228
-expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
-memory = { card = 1531040256, table = 286064640, experts = 7398752256, mlp = 0, ngram = 11520258048 }
+note = "Clearly less accurate, for PCs where nothing larger starts"
+pack = "Qwen4-35B-A3B-UD-IQ1_S-v3.5.basalt"            # a pack of the file before Unsloth Dynamic v3.5 keeps its name
+pack-bytes = 22605017107
+expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_M", "IQ2_XS", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ1_S", "IQ2_XS", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
+memory = { card = 1674695168, table = 286064640, experts = 7876902912, mlp = 0, ngram = 11520258048 }
 files = [
-    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", bytes = 9752076384, sha256 = "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee" },
-    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", to = "UD-IQ1_S-v3.5/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", bytes = 10373881952, sha256 = "defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053" },
+    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", to = "UD-IQ1_S-v3.5/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-IQ3_XXS"
+pack-bytes = 29534008148
+expert-types = [["IQ3_S", "IQ3_S", "IQ3_S"], ["IQ3_S", "IQ3_S", "IQ4_XS"], ["IQ3_S", "IQ3_S", "Q4_K"], ["IQ3_XXS", "IQ3_XXS", "IQ3_S"]]
+memory = { card = 2054713856, table = 349634560, experts = 14361296896, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", bytes = 17301864544, sha256 = "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4" },
+    { path = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
 [[models.sizes]]
@@ -83,13 +105,24 @@ files = [
 ]
 
 [[models.sizes]]
+quant = "UD-Q4_K_XL"
+pack-bytes = 37222167297
+expert-types = [["Q4_K", "Q4_K", "Q5_K"], ["Q4_K", "Q4_K", "Q6_K"], ["Q5_K", "Q5_K", "Q6_K"]]
+memory = { card = 2521944576, table = 540344320, experts = 21390950400, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 25096552544, sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce" },
+    { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
 quant = "UD-Q6_K"
+pack = "Qwen4-35B-A3B-UD-Q6_K-v3.5.basalt"             # a pack of the file before Unsloth Dynamic v3.5 keeps its name
 pack-bytes = 51231141527
 expert-types = [["Q5_K", "Q5_K", "Q6_K"], ["Q6_K", "Q6_K", "Q6_K"]]
 memory = { card = 2521944576, table = 417177600, experts = 25283264512, mlp = 0, ngram = 21760487424 }
 files = [
-    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", bytes = 29186981984, sha256 = "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a" },
-    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
+    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", to = "UD-Q6_K-v3.5/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", bytes = 29186981984, sha256 = "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745" },
+    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", to = "UD-Q6_K-v3.5/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
 ]
 
 [[models.sizes]]
@@ -116,6 +149,12 @@ takes = { context-kib = 25.9, history-kib = 24, card-mib = 666, lent-mib = 1640 
 convert = ["--compat-bf16", "--no-vision"]
 two-cards = "split"
 context = 262144
+
+[models.pictures]
+card-mib = [216, 861]
+files = [
+    { path = "mmproj-Qwen3.8-Flash-Next-BF16.gguf", bytes = 907543008, sha256 = "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0" },
+]
 
 [[models.sizes]]
 quant = "GSQ-RCO-IQ3_XXS"
@@ -188,6 +227,7 @@ gguf = ["inkling2_loop", 2304, 24]
 repo = "ggml-org/Inkling-2-Mini-GGUF"
 revision = "0bdc580634ceac4c4d921f452777bf44228de9af"
 takes = { context-kib = 34, card-mib = 1230, lent-mib = 1000 }
+chats = { most = 4, card-mib = 584 }
 convert = ["--workers", "4"]
 two-cards = "auto"
 context = 1048576

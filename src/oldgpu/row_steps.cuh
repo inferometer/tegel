@@ -9,6 +9,7 @@
 #include "oldgpu/row_grid.cuh"
 
 #include <algorithm>
+#include <type_traits>
 #include <utility>
 
 namespace basalt::oldgpu {
@@ -31,6 +32,14 @@ struct ExpertStep {
     __device__ __forceinline__ mx::Item item(int i) const { return many != nullptr ? many[i] : few[i]; }
 };
 
+/// One of a gated expert's first two matrices, whose types differ: the gate rows' values go to `out`, then the up rows' step
+/// makes them the activated ones.
+struct ApartStep : ExpertStep {
+    bool up;
+};
+/// Launches it in any type but NVFP4, which false is for.
+bool launch_apart(backend::QuantFormat f, cudaStream_t s, const ApartStep& p, const mx::Runs& r);
+
 /// Launches the step in NVFP4, MXFP4 or MXFP8; false for another type.
 bool launch_fp(backend::QuantFormat f, cudaStream_t s, const ExpertStep& p, const mx::Runs& r);
 
@@ -39,6 +48,15 @@ namespace {
 namespace em = backend::expert_math;
 using backend::QuantFormat;
 using Step = ExpertStep;
+
+/// p.row_bytes of rows in this type; false for a width they do not have.
+bool sized(QuantFormat f, ExpertStep& p) {
+    const bool plain = f == QuantFormat::F32 || f == QuantFormat::F16 || f == QuantFormat::BF16;
+    const int elems = plain ? 1 : backend::lowbit::block_elems(f), bytes = f == QuantFormat::F32 ? 4 : plain ? 2 : backend::lowbit::block_bytes(f);
+    if (elems == 0 || p.cols % std::max(elems, 32) != 0) return false;
+    p.row_bytes = static_cast<int64_t>(p.cols / elems) * bytes;
+    return true;
+}
 
 constexpr int kThreads = 128, kRows = kThreads / row::kRowThreads;   ///< of a block
 
@@ -59,8 +77,8 @@ __device__ __forceinline__ float activated(float g, float u, const ExpertActivat
 }
 
 /// J rows of one expert. Eight threads own a matrix row; a gated expert's gate row and its up row are neighbours.
-template <QuantFormat F, int J>
-__global__ void step_kernel(Step s) {
+template <QuantFormat F, int J, class S>
+__global__ void step_kernel(S s) {
     const int t = threadIdx.x, group = static_cast<int>(blockIdx.x) * kRows + t / row::kRowThreads, i = s.first + static_cast<int>(blockIdx.y) * J;
     const bool gated = s.up_from_gate != 0, up = gated && (group & 1);
     const int r = gated ? group >> 1 : group;
@@ -79,19 +97,17 @@ __global__ void step_kernel(Step s) {
         const float other = __shfl_down_sync(0xffffffffu, v[j], row::kRowThreads);
         if (!lead) continue;
         const size_t to = s.down ? item[j].dst : i + j;
-        s.out[to * s.n_out + r] = s.down ? v[j] : gated ? activated(v[j], other, s.act) : activated(v[j], s.act);
+        if constexpr (std::is_same_v<S, ApartStep>) s.out[to * s.n_out + r] = s.up ? activated(s.out[to * s.n_out + r], v[j], s.act) : v[j];
+        else s.out[to * s.n_out + r] = s.down ? v[j] : gated ? activated(v[j], other, s.act) : activated(v[j], s.act);
     }
 }
 
-/// step_kernel for a type that is read through shared memory. Four threads own a row, with M = 2 a gate row and its up row.
-template <QuantFormat F, int M, int J>
-__global__ void __launch_bounds__(kThreads) grid_step_kernel(Step s) {
-    __shared__ row::BlockRoom<F, M, kThreads> room;
-    room.fill();
-    __syncthreads();
+/// Block `block` of an expert's matrix for the J tokens from item i on, in a type that is read through shared memory. Four threads own
+/// a row, with M = 2 a gate row and its up row.
+template <QuantFormat F, int M, int J, class S>
+__device__ __forceinline__ void grid_step_block(const S& s, row::BlockRoom<F, M, kThreads>& room, int block, int i) {
     constexpr int kGroups = row::kBlockGroups;
-    const int t = threadIdx.x, first = (static_cast<int>(blockIdx.x) * (kThreads / 32) + (t >> 5)) * kGroups, r = first + ((t & 31) >> 2);
-    const int i = s.first + static_cast<int>(blockIdx.y) * J;
+    const int t = threadIdx.x, first = (block * (kThreads / 32) + (t >> 5)) * kGroups, r = first + ((t & 31) >> 2);
     if (first >= s.n_out) return;
     mx::Item item[J];
     const float* x[J];
@@ -107,22 +123,58 @@ __global__ void __launch_bounds__(kThreads) grid_step_kernel(Step s) {
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const size_t to = s.down ? item[j].dst : i + j;
-        if constexpr (M == 2 && F == QuantFormat::NVFP4) s.out[to * s.n_out + r] = activated(v[0][j], v[1][j], s.act, reinterpret_cast<const float*>(item[0].blob + s.scales));
+        if constexpr (std::is_same_v<S, ApartStep>) s.out[to * s.n_out + r] = s.up ? activated(s.out[to * s.n_out + r], v[0][j], s.act) : v[0][j];
+        else if constexpr (M == 2 && F == QuantFormat::NVFP4) s.out[to * s.n_out + r] = activated(v[0][j], v[1][j], s.act, reinterpret_cast<const float*>(item[0].blob + s.scales));
         else s.out[to * s.n_out + r] = s.down ? v[0][j] : M == 2 ? activated(v[0][j], v[M - 1][j], s.act) : activated(v[0][j], s.act);
     }
 }
 
-template <QuantFormat F>
-void launch(cudaStream_t s, Step p, const mx::Runs& r) {
+/// step_kernel for such a type.
+template <QuantFormat F, int M, int J, class S>
+__global__ void __launch_bounds__(kThreads) grid_step_kernel(S s) {
+    __shared__ row::BlockRoom<F, M, kThreads> room;
+    room.fill();
+    __syncthreads();
+    grid_step_block<F, M, J>(s, room, static_cast<int>(blockIdx.x), s.first + static_cast<int>(blockIdx.y) * J);
+}
+/// `n2` runs of 2 and then runs of 1, each of `blocks` blocks. It holds no more registers than the kernel for runs of 2 alone; with runs
+/// of 4 it would hold twice as many, and half the blocks would find room on the card.
+template <QuantFormat F, int M, class S>
+__global__ void __launch_bounds__(kThreads) grid_runs_kernel(S s, int n2, int blocks) {
+    __shared__ row::BlockRoom<F, M, kThreads> room;
+    room.fill();
+    __syncthreads();
+    const int run = static_cast<int>(blockIdx.x) / blocks, block = static_cast<int>(blockIdx.x) % blocks;
+    if (run < n2) grid_step_block<F, M, 2>(s, room, block, 2 * run);
+    else grid_step_block<F, M, 1>(s, room, block, run + n2);
+}
+
+/// Runs of 1 and longer ones in one launch, those of 4 as two of 2: apart, a few runs of a length leave most of the card idle.
+template <QuantFormat F, class S>
+void launch_together(cudaStream_t s, const S& p, const mx::Runs& r) {
+    constexpr int kOf = kThreads / 4;
+    const int n2 = r.n2 + 2 * r.n4, blocks = (p.n_out + kOf - 1) / kOf;
+    const auto all = static_cast<unsigned>(blocks * (n2 + r.n1));
+    if constexpr (!std::is_same_v<S, ApartStep>)
+        if (p.up_from_gate) return void(grid_runs_kernel<F, 2, S><<<all, kThreads, 0, s>>>(p, n2, blocks));
+    grid_runs_kernel<F, 1, S><<<all, kThreads, 0, s>>>(p, n2, blocks);
+}
+
+template <QuantFormat F, class S>
+void launch(cudaStream_t s, S p, const mx::Runs& r) {
+    constexpr bool kApart = std::is_same_v<S, ApartStep>;
+    if constexpr (requires { row::Packed<F>::kEntries; })
+        if (r.n1 > 0 && r.n2 + r.n4 > 0) return launch_together<F>(s, p, r);   // without runs of 1 it took 2 to 7 % longer
     const auto runs = [&]<int J>(int n) {
         const auto blocks = [&](int rows, int of) { return dim3(static_cast<unsigned>((rows + of - 1) / of), static_cast<unsigned>(n)); };
         if (n <= 0) return;
         if constexpr (requires { row::Packed<F>::kEntries; }) {
             constexpr int kOf = kThreads / 4;
-            if (p.up_from_gate) grid_step_kernel<F, 2, J><<<blocks(p.n_out, kOf), kThreads, 0, s>>>(p);
-            else grid_step_kernel<F, 1, J><<<blocks(p.n_out, kOf), kThreads, 0, s>>>(p);
+            if constexpr (!kApart)
+                if (p.up_from_gate) grid_step_kernel<F, 2, J, S><<<blocks(p.n_out, kOf), kThreads, 0, s>>>(p);
+            if (kApart || !p.up_from_gate) grid_step_kernel<F, 1, J, S><<<blocks(p.n_out, kOf), kThreads, 0, s>>>(p);
         } else {
-            step_kernel<F, J><<<blocks(p.n_out * (p.up_from_gate ? 2 : 1), kRows), kThreads, 0, s>>>(p);
+            step_kernel<F, J, S><<<blocks(p.n_out * (p.up_from_gate ? 2 : 1), kRows), kThreads, 0, s>>>(p);
         }
         p.first += J * n;
     };

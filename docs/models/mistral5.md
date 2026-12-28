@@ -31,7 +31,16 @@ a GTX 10 card.
   helper's: `fp16` at a context of 151,552, where the helper fits too, takes 15.9 s for the same turns, and on the split `fp8` is no faster.
   `fp8` changes the output. The loss on the next token stayed within the limit set for it up to 60,000 tokens, but the KLD against `fp16` was over its
   limit at 60,000 (0.00602 against 0.00504), so `fp16` is the default. 120,000 tokens were seen on two texts only, longer ones on none ([figures](../precision/mistral5.md#old-gpu-build---kv-fp8-against-fp16)).
-- **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
+- **Pictures** (the release reads images, no video): written and compiled, **not yet run with the model**. A pack made from the GGUF
+  holds no image tower; the public projector (`mmproj-BF16.gguf` of Unsloth's page, 3.4 GB) is attached as it is with
+  `tools/convert/convert.py --mmproj mmproj-BF16.gguf --into PACK --undo-dir DIR`, and the start takes `--vision dynamic`. The tower
+  (3.1 GiB) then waits in RAM; a picture is encoded on the first card in the last places of its experts (0.3 GiB for a picture of
+  448 x 336 pixels, 0.9 GiB for the largest, 1,540 x 1,540; calculated), which keep a copy in RAM, or on the CPU when the places
+  are too few. No cuBLAS: the products are the engine's own, FP16 inputs on tensor cores and FP32 without, the attention FP32. The
+  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
+  CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
+  the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
+- **One request at a time** and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first

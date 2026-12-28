@@ -1,6 +1,7 @@
 // tests/program/spill_test.cpp - which conversations SessionRuntime::spill_to_disk writes to a disk tier on this machine's
 // temporary folder (CPU only): each once after its last turn, also with a budget too small for all of them; one larger than
 // the writer's queue, from the session and at the exit from RAM; none any more once a line waits.
+#include "park_mount.hpp"
 #include "session_runtime.hpp"
 
 #include "model/conversation_session.hpp"
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -176,6 +178,26 @@ void a_line_waits() {
     CHECK(s.pause() == 2 && s.stats().files == 2);
 }
 
+/// A conversation that another one's return pushed out of RAM is on disk for its next turn, not between the two tiers.
+void pushed_out_by_a_return() {
+    Server s(64 << 20, 64);
+    const auto image = [&](int i) {
+        basalt::core::SavedConversation c;
+        std::string e;
+        CHECK(s.rt->capture(c, s.rt->bs[(size_t) i].ids, {}, {}, s.rt->bs[(size_t) i].cvec, e));
+        return c;
+    };
+    s.rt->conversations = basalt::core::ConversationCache(image(0).bytes() * 3 / 2, 4);   // room for one
+    s.rt->conversations->set_spill(true);
+    std::optional<basalt::core::SavedConversation> lent = image(0);
+    CHECK(s.rt->conversations->put(image(1)));
+    CHECK(s.found(1) == 0);
+    repark_refused(*s.rt->conversations, lent, 2);
+    s.rt->store_spilled();
+    CHECK(s.found(1) == kTokens && s.found(0) == 0);
+    CHECK(s.rt->conversations->take_spilled().empty() && s.stats().written == 1);
+}
+
 /// Servers whose K/V has another format, or whose state is of another form (a drafter's context), share a folder: neither finds,
 /// counts as stored or removes the other's.
 void two_formats() {
@@ -204,6 +226,7 @@ int main() {
     small_budget(1);
     above_the_queue();
     a_line_waits();
+    pushed_out_by_a_return();
     std::printf("spill_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail != 0;
 }

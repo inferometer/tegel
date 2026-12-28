@@ -53,7 +53,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
     const bool cores = core::devices_tensor_cores({setups.front().device, setups.back().device});
-    for (Stage::Setup& s : setups) s.half_cores = cores;
+    for (Stage::Setup& s : setups) s.half_cores = s.few_codes = cores;   // few_codes: unless an MLP goes to host memory, below
     /// The bytes setup i leaves free on its card, below 0 when it does not fit.
     const auto left = [&](size_t i, int64_t& out) {
         const uint64_t need = Stage::need(setups[i], err_);
@@ -97,6 +97,9 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         }
         s.hosted = lo;
     }
+    // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
+    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; }))
+        for (Stage::Setup& s : setups) s.few_codes = false;
     return true;
 }
 

@@ -21,6 +21,13 @@ inline void emit_err(const char* fmt, ...) {
     basalt::protocol::emit_text("ERR " + text + "\n");
 }
 
+/// The engine asks the server for media rows it no longer holds; the server sends them and the request goes on. The same
+/// line as a refusal for the server, no error in the log.
+inline void emit_rows_needed(const std::string& need) {
+    basalt::log::info("basalt serve", "%s: asked of the server", need.c_str());
+    basalt::protocol::emit_text("ERR " + need + "\n");
+}
+
 /// Only for a request that ends the engine. The server must retire this child before a caller can retry.
 inline void emit_engine_exit(const std::string& message) {
     emit_err("engine_exit: %s", message.c_str());

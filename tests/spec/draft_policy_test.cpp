@@ -29,6 +29,12 @@
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
 //  16. an untimed policy always drafts.
 //  21. with a gain asked for, drafting that gains less than it pauses, and drafting that gains more goes on.
+// Windows of whole tiles (whole_tiles_above), with the round times of a card where rows 5 to 8 come at a step, and of one where they
+// are dearer for their tokens than 4 rows:
+//  22. only 1 to 4 and 8 rows are taken; a middling copy leaves 8 after the trials its long match promised; one that holds takes 8
+//      where it pays;
+//  23. where it does not, all of a long copy's rounds cost less than 1 % more than with a cap of 4;
+//  24. a drafter is asked for 3 drafts, for 7 after three windows of 4 that kept all, and not again once no window took them.
 // Between replies (new_reply):
 //  20. the copies of a file written again do not make the next reply try useless ones for longer than after a start.
 #include "basalt/spec/draft_policy.hpp"
@@ -472,6 +478,41 @@ int run_draft_policy_test() {
         again.new_reply();
         check(again.choose_window(nullptr, 0, 3, 3).t == 4, "a file written again after a file starts with full windows");
     }
+    {
+        constexpr double kPays[9] = {0, 12.9, 16.7, 20.4, 24.0, 31.6, 33.9, 36.1, 37.3}, kDear[9] = {0, 22.0, 34.0, 46.0, 58.0, 100.0, 112.0, 122.0, 130.0};
+        // a copy of 4,000 tokens whose drafts hold with chance q: its time, and in `seen` the windows by width
+        const auto copy = [](int cap, const double (&ms)[9], double q, int (&seen)[9]) {
+            DraftPolicy p(cap, 0.03, true, 1.0);
+            p.whole_tiles_above(4);
+            std::mt19937 rng(7);
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            double all = 0.0;
+            for (int t = 1; t <= 4; ++t) p.observe_cost(t, ms[t]);
+            for (int left = 4000; left > 0;) {
+                const DraftPolicy::Pick w = p.choose_window(nullptr, 0, cap - 1, 40);
+                int a = 0;
+                while (a < w.t - 1 && u(rng) < q) ++a;
+                p.observe(w.lookup, w.t, a, 40, ms[w.t]);
+                ++seen[w.t], all += ms[w.t], left -= a + 1;
+            }
+            return all;
+        };
+        int pays[9] = {}, dear[9] = {}, middling[9] = {}, narrow[9] = {};
+        const double wide_ms = copy(8, kPays, 0.99, pays), narrow_ms = copy(4, kPays, 0.99, narrow);
+        check(pays[5] + pays[6] + pays[7] == 0 && pays[8] > 400 && wide_ms < 0.85 * narrow_ms, "tiles: a copy that holds takes 8 rows where they pay");
+        copy(8, kPays, 0.6, middling);
+        check(middling[5] + middling[6] + middling[7] == 0 && middling[8] <= 2, "tiles: a middling copy tries them twice at most");
+        const double dear_ms = copy(8, kDear, 0.99, dear), best_ms = copy(4, kDear, 0.99, narrow);
+        check(dear[8] >= 2 && dear_ms < 1.01 * best_ms, "tiles: where they are dear, trying them costs under 1 %");
+        DraftPolicy p(8, 0.03, true, 1.0);
+        const bool before = p.drafts(7, 7) == 7;   // without whole tiles as asked
+        p.whole_tiles_above(4);
+        const float sure[7] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+        int asked[6];
+        for (int& n : asked) n = p.drafts(7, 7), p.observe_window(sure, 4, 3, 24.0);
+        check(before && asked[0] == 3 && asked[2] == 3 && asked[3] == 7 && asked[5] == 3 && p.drafts(2, 7) == 2, "tiles: a drafter is asked for a tile's drafts after windows that kept all");
+        std::printf("  tiles: %.0f against %.0f ms where they pay (%d of 8 rows), %.0f against %.0f where not (%d), middling copy %d\n", wide_ms, narrow_ms, pays[8], dear_ms, best_ms, dear[8], middling[8]);
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
@@ -611,6 +652,35 @@ int run_held_copy_test() {
     check(widest == kRegular && brief <= 6 * 26.0, "a copy of a few tokens is not read as a prompt");
     h.new_reply();
     check(h.streak() == 0 && h.width(kRegular, kWidest) == kRegular, "a new reply starts its streak over");
+    {
+        HeldCopy e;   // the first wide window breaks off: the next is tried after twice the streak
+        for (int i = 0; i < 16; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        const int tried = e.width(kRegular, kWidest);
+        e.observe(true, kRegular, tried, 2, 400.0);
+        for (int i = 0; i < 16; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        const int again = e.width(kRegular, kWidest);
+        for (int i = 0; i < 16; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        check(tried == 64 && again == kRegular && e.width(kRegular, kWidest) == 128, "a first wide window that broke off doubles the wait for the next");
+    }
+    {
+        HeldCopy e = h;   // the measured one: the copy's source, or the reply's limit, ends in a few tokens
+        for (int i = 0; i < 100; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        check(e.width(kRegular, 10) <= 10 && e.width(kRegular, kRegular) == kRegular && e.width(kRegular, 2) == kRegular,
+              "a window never passes the end of what there is to copy");
+        const int before = e.streak();
+        e.observe(false, kRegular, kRegular, kRegular - 1, 30.0);
+        check(e.streak() == before, "a drafter's window whose drafts held leaves the streak");
+        e.observe(false, kRegular, kRegular, 1, 30.0);
+        check(e.streak() == 0, "a drafter's window that broke off ends it");
+        for (int i = 0; i < 100; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        e.observe(false, kRegular, 1, 0, 8.0);
+        check(e.streak() == 0, "a plain round ends it");
+    }
+    {
+        HeldCopy e;   // rounds that are not timed (a cold window, a policy without times) widen nothing
+        for (int i = 0; i < 200; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 0.0);
+        check(e.streak() == 800 && e.width(kRegular, kWidest) == kRegular, "untimed rounds widen nothing");
+    }
     HeldCopy slow;   // wide windows that cost twice the regular windows of their tokens never pay
     for (int i = 0; i < 40; ++i) slow.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
     for (const int rows : {64, 128}) slow.observe(true, kRegular, rows, rows - 1, rows * 6.5 * 2.0);

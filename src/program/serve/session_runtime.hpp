@@ -264,6 +264,8 @@ public:
     void relax_note_forced(int) {}
     int accept_drafts(int T);
     int tree_acc_ = -1;
+    int copied_n_ = 0;     // the tokens of the lookup proposal a held copy's window was cut from; 0: no such window
+    int kept_rows_ = 0;    // the window's rows the session kept
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
     bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }
@@ -317,7 +319,7 @@ public:
                                           std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
                 return true;
         }
-        const int n = drafts_ahead(T - e0, max_window());   // forced prompt rows are not drafts the window used
+        const int n = rt_.policy->drafts(drafts_ahead(T - e0, max_window()), max_window() - 1);   // forced prompt rows are not drafts the window used
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);

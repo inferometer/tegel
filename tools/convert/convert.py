@@ -12,6 +12,7 @@
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --out DRAFTER.basalt [--draft-vocab IDS] [--name NAME] [--force]
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --mmproj FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint DEEPSEEK_V41_DIR --out MODEL.basalt [--stream-shards] [--name NAME] [--workers N] [--force]
@@ -877,9 +878,12 @@ def main():
         add_dense_i8(a)
         return
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp or --roll-back, and nothing else")
-        if a.drafter:
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + bool(a.mmproj) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp, --mmproj or --roll-back, and nothing else")
+        if a.mmproj:
+            from vision_attach import add_vision
+            add_vision(a, source_record, die)
+        elif a.drafter:
             from dflash2_attach import add_dflash2
             add_dflash2(a, source_record)
         elif a.dmtp:

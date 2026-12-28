@@ -327,6 +327,7 @@ Flow Request::restore() {
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
+                runtime_.store_spilled();
                 runtime_.release_park_heap();
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
@@ -550,6 +551,7 @@ Flow Request::restore() {
                 runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size(), recycle_limit);
             }
         } else (void) runtime_.conversations->put(std::move(*incoming));
+        runtime_.store_spilled();   // what its return pushed out
     } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);

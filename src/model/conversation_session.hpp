@@ -95,6 +95,8 @@ public:
     virtual bool shortlist(int row, int n, float temperature, ShortList& out) { (void) row; (void) n; (void) temperature; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
+    /// ModelSession::every_window_to().
+    virtual int every_window_to() const { return 0; }
     /// The same for a feed() whose tokens are copies of the conversation, which need no drafter: at least window_rows(). A runtime
     /// whose further rows cost little takes more of them, and the server weighs each window's length by the times it measures.
     virtual int lookup_rows() const { return window_rows(); }
@@ -102,6 +104,10 @@ public:
     virtual bool lookup_held() const { return false; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
     virtual bool keep(int64_t position) { return position == this->position(); }
+    /// After a feed() of more than window_rows() tokens: keep(), also at the feed's end, with the last kept token computed
+    /// again in the bits of single rows. That token is then row 0 of logits(), and the rows before it are gone. The token
+    /// behind a copy is no copy: it is chosen from this row. It may be called again for an earlier position.
+    virtual bool keep_exact(int64_t position) { return keep(position); }
     /// Whether draft() has a drafter behind it.
     virtual bool drafts() const { return false; }
     /// Up to `n` tokens expected after `anchor`, the token at position(), each with its estimated chance to be right; `need`
@@ -141,6 +147,9 @@ public:
     virtual bool hold(int64_t positions) { (void) positions; return true; }
     /// The last hold() failed for lack of room alone and left the conversation as it was: the request ends, the engine serves on.
     virtual bool refused() const { return false; }
+    /// The room of the cells past `positions` goes where another conversation of the runtime can take it (0: this one left
+    /// the card). A runtime of one conversation gives room back by its own rule.
+    virtual void trim(int64_t positions) { (void) positions; }
     /// The positions behind one pooled row of cells().
     virtual int64_t pooled_cells() const { return 1; }
     /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have
@@ -155,6 +164,27 @@ public:
             if (!copy_cells(p.device, to_host ? p.host : p.card, to_host ? p.card : p.host, p.bytes, to_host)) return false;
         return true;
     }
+    /// Whether the runtime reads pictures: then the calls below have bodies. A call that fails leaves its reason in error().
+    virtual bool takes_pictures() const { return false; }
+    /// The token a picture's positions hold in a prompt: what a feed() finds there where no ids were given for them.
+    virtual int32_t picture_token() const { return -1; }
+    /// ModelSession::encode_image().
+    virtual bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
+        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
+        return false;
+    }
+    /// ModelSession::reads_patches() and encode_patches(), which let the server send video.
+    virtual bool reads_patches() const { return false; }
+    virtual bool encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
+        (void) patches; (void) w; (void) h; (void) rows;
+        return false;
+    }
+    /// A request's pictures are encoded: the encoder gives back what it borrowed.
+    virtual void pictures_done() {}
+    /// Until the next call, which names none: the prompt feed()s find these pictures' rows at their positions, ascending, and
+    /// take each row in place of its token's embedding. The rows stay where they are meanwhile. A picture stays part of the
+    /// conversation (its grid places the positions after it) until a reset() or a feed() below its start.
+    virtual void pictures(std::span<const PrefillImageSpan> spans) { (void) spans; }
     /// ModelSession::weights_in_file().
     virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;

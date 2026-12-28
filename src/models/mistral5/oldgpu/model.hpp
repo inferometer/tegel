@@ -1,10 +1,16 @@
 // src/models/mistral5/oldgpu/model.hpp - the model on cards without FP8 tensor cores: the pack mapped in host memory, a
 // stage of blocks per card, and the one conversation they hold.
+//
+// With --vision the release's image tower (the public projector file as the pack's vision/mmproj section) waits in RAM: a
+// picture is encoded on the first card in the experts' last places, or on the CPU when they are too few, and its block of
+// rows ([IMG] rows the encoder's, [IMG_BREAK] after a line and [IMG_END] after the last from the token rows) stands in for
+// the token rows of its cells. The cells are placed as a text's, so a state names no picture.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "models/mistral5/oldgpu/pictures.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
 
@@ -103,6 +109,13 @@ private:
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
+    bool takes_pictures() const override { return pictures_.opened(); }
+    int32_t picture_token() const override { return pack_.geo.img_token; }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    void pictures_done() override { (void) end_pictures(); }
+    void pictures(std::span<const model::PrefillImageSpan> spans) override { first_->pictures(spans); }
+    /// The encoder's places are the experts' again.
+    bool end_pictures();
 
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
@@ -129,6 +142,8 @@ private:
     int aside_next_ = -1;              ///< the copy the next prompt feed leaves of the state at its end
     int64_t aside_job_[2] = {-1, -1};  ///< by copy, the second card's chunk that leaves it
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    Pictures pictures_;                        ///< the encoder, with --vision
+    bool picture_loan_ = false;                ///< it may have the experts' last places
     std::string err_;
 };
 

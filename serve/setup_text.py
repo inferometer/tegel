@@ -11,7 +11,7 @@ from serve import setup_disk as disk
 
 GB = 1e9
 HEADINGS = {"check": "Checking this PC", "choose": "Which model?", "look": "Looking at Hugging Face", "inspect": "Getting the model",
-            "confirm": "Ready to download", "use": "What is it for?", "download": "Getting the model", "convert": "Getting the model",
+            "confirm": "Ready to download", "use": "What should it do?", "download": "Getting the model", "convert": "Getting the model",
             "verify": "Getting the model", "settings": "How should it run?", "ready": "Tegel is set up", "start": "Starting Tegel",
             "running": "Tegel is running", "failed": "That did not work"}
 STAGES = {"This PC": ("check",), "Model": ("choose", "look", "inspect", "confirm", "use", "download", "convert", "verify"), "Settings": ("settings",),
@@ -92,6 +92,14 @@ def drafter(source: dict | None) -> dict:
     return {"title": "Use the drafter", "text": text}
 
 
+def pictures(size: int, card_mib: list[int], there: bool) -> dict:
+    """`there`: the model's file has the part already."""
+    part = (f"The part for that is in the model's file already: {gb(size)} that stay in RAM." if there else
+            f"That takes one more part of {gb(size)}, which is added to the model's file and stays in RAM.")
+    return {"title": "Read pictures too", "text": f"This model can also read pictures that you send it. {part} While a picture is read, it borrows "
+            f"{card_mib[0]} to {card_mib[1]} MB of card memory, depending on the picture's size."}
+
+
 def tokens(n: int) -> str:
     return f"{n >> 10}K" if n % 1024 == 0 else f"{n:,}"
 
@@ -124,6 +132,9 @@ def preset(p: dict) -> str:
         text = (f"Also up to {tokens(p['settings']['max-context'])} tokens" + (", with the chat in RAM" if p["fit"]["history"] else "")
                 + (f". Keeps 1 GB of {card} card free and u" if p["spare"] else ". U") + "nloads the model after 10 minutes without a question")
         return text + rest(p)
+    if p["id"] == "whole":
+        cards = "the cards" if len(p["fit"]["cards"]) > 1 else "the card"
+        return f"Up to {tokens(p['settings']['max-context'])} tokens, all of the model on {cards}. {takes(p['fit'])}" + rest(p)
     text = f"A chat can have up to {tokens(p['settings']['max-context'])} tokens. {takes(p['fit'], len(p['fit']['cards']) > 1 and p['id'] == 'recommended')}" + (", with the chat in RAM" if p["fit"]["history"] else "")
     return text + rest(p)
 
@@ -145,14 +156,16 @@ def basis(context: int, cards: int) -> str:
     return f"VRAM and RAM are those for a chat of up to {tokens(context)} tokens." + (" VRAM is that of both cards together." if cards > 1 else "")
 
 
-def against(name: str, f: dict) -> str:
-    """What to know before a model is taken that runs only with shorter chats or very slowly."""
+def against(name: str, f: dict, whole: dict | None) -> str:
+    """What to know before a model is taken that runs only with shorter chats or very slowly. `whole`: setup_models.whole()."""
     out, wrote = [], measured(f)
     if f["verdict"] == "short":
         out.append(f"{name} runs on this PC only with chats of up to {tokens(f['context'])} tokens. The instructions and tools of a coding agent alone "
                    "can fill much of that. Setup sets this limit.")
     if "crawl" in (f["verdict"], f.get("slower")):
         out.append(f"{name} does not fit in VRAM: {memory(f['over'])} of it run from RAM, and it writes very slowly{wrote and ', ' + wrote}.")
+    if whole:
+        out.append(f"With chats of up to {tokens(whole['context'])} tokens all of it is in VRAM, and it writes faster: that is a choice in the settings.")
     return " ".join(out)
 
 
@@ -238,13 +251,19 @@ def download(m: dict, models_dir: str) -> str:
     return downloads([(m["download_bytes"], m["pack_bytes"])])
 
 
-def downloads(parts: list[tuple[int, int]]) -> str:
-    """`parts`: of each file that is still to be made, the bytes to download and those of the file."""
-    load, made = sum(p[0] for p in parts), " and ".join(gb(p[1]) for p in parts)
-    if not parts:
+def downloads(parts: list[tuple[int, int]], added: int | None = None) -> str:
+    """`parts`: of each file that is still to be made, the bytes to download and those of the file. `added`: the bytes to download of the
+    part for pictures, None where it is not to be added."""
+    load, made = sum(p[0] for p in parts) + (added or 0), " and ".join(gb(p[1]) for p in parts)
+    steps = [f"downloads {gb(load)}"] if load else []
+    if parts:
+        steps.append(f"makes {'files' if len(parts) > 1 else 'a file'} of {made} from {'it' if load else 'them'}")
+    if added is not None:
+        steps.append("adds the part for pictures")
+    if not steps:
         return ""
-    files = f"{'files' if len(parts) > 1 else 'a file'} of {made}"
-    return f"Downloads {gb(load)} and makes {files} from it" if load else f"The files are downloaded. Makes {files} from them"
+    text = " and ".join([", ".join(steps[:-1]), steps[-1]] if len(steps) > 1 else steps)
+    return ("" if load else "The files are downloaded. ") + text[0].upper() + text[1:]
 
 
 def unchecked(pack: str) -> str:

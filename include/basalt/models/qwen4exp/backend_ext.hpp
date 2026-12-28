@@ -695,6 +695,9 @@ struct RoutedExpertsPlan {
     backend::QuantFormat down_fmt = backend::QuantFormat::Unknown;     ///< [n_embd][n_ff], right after up
     int n_embd = 0;
     int n_ff = 0;
+    backend::QuantFormat gate_fmt = backend::QuantFormat::Unknown;     ///< of the gate rows when not gate_up_fmt
+    backend::QuantFormat gate() const { return gate_fmt == backend::QuantFormat::Unknown ? gate_up_fmt : gate_fmt; }
+    bool mixed() const { return gate() != gate_up_fmt; }
 };
 
 /// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
@@ -728,6 +731,7 @@ struct PromptExpertsArgs {
     const int32_t* rows = nullptr;           ///< device [n_items]: each item's row of x
     const int32_t* bounds = nullptr;         ///< device [n_experts + 1]: expert e has items [bounds[e], bounds[e + 1])
     const void* const* gate_up = nullptr;    ///< device [n_experts]
+    const void* const* up = nullptr;         ///< device [n_experts]: the up rows, for a mixed() plan
     const void* const* down = nullptr;       ///< device [n_experts]
     float* out = nullptr;                    ///< device [n_items][n_embd]
     int n_experts = 0;
@@ -805,7 +809,9 @@ struct RouteRowsArgs {
 // One to kRowTokens tokens: the steps of a layer in few launches.  Every result has the bits of the ops above.
 // ---------------------------------------------------------------------------------------------------------------
 
-inline constexpr int kRowTokens = 4;
+inline constexpr int kRowTokens = 8;
+/// Up to here a kernel of its own takes each count of tokens; five to kRowTokens cost nearly the same.
+inline constexpr int kEveryRowCount = 4;
 
 /// What a product's sums s[r] = w[r] . x become, for each token.
 enum class RowPost : uint8_t {
@@ -830,6 +836,7 @@ struct RowProduct {
     const float* x = nullptr;
     float* out = nullptr;
     RowPost post = RowPost::Plain;
+    bool as_bf16 = false;   ///< HcPlan::as_bf16
     float scale = 1.0f;
     const float* aux = nullptr;
     float* state = nullptr;
@@ -839,8 +846,7 @@ struct RowProduct {
     int x_stride = 0;    ///< in floats, like the others; a multiple of 4
     int out_stride = 0;
     int aux_stride = 0;
-    uint8_t token[kRowTokens] = {0, 1, 2, 3};
-    bool as_bf16 = false;   ///< HcPlan::as_bf16
+    uint8_t token[kRowTokens] = {0, 1, 2, 3, 4, 5, 6, 7};
 };
 
 /// Up to kRowProducts independent products in one launch: none may read what another writes.

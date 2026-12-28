@@ -162,22 +162,22 @@ against 16 bits everywhere, ± one standard error:
 
 No difference is more than 2.2 of its errors, so no row is shown to be better than 16 bits.
 
-Since 28 December 2026 the attention of such a feed rounds queries and softmax weights to FP16 once instead of twice. It and `--kv int8` were measured against the exact FP32 arithmetic of short feeds (`UD-IQ4_XS`, RTX 2070; equal bits on an RTX A4000), each minus the program before with `--kv fp16`: the last 128 rows of 136 conversations (17,408 rows),
-and 995 rows spread over each of nine texts cut at 16,000 and at 32,000 tokens (8,955 rows). The project's limit, with 95 % confidence on one side: KLD at most +0.002, top-1 at least -0.3 points.
-One rounding stays inside it everywhere. int8 K/V does not at 16,000 tokens and does at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
+For one release (28 December 2026) the attention of such a feed rounded queries and softmax weights to FP16 once instead of twice. It and `--kv int8` were measured against the exact FP32 arithmetic of short feeds (`UD-IQ4_XS`; RTX 2070 and rented sm_86 cards, equal bits), each minus the program before with `--kv fp16`: the last 128 rows of 136 conversations (17,408 rows), and 995 rows spread over each of nine texts cut at 16,000 and 32,000 tokens and of eight cut at 60,000. The project's limit, with 95 % confidence on one side: KLD at most +0.002, top-1 at least -0.3 points.
+One rounding passes up to 32,000 tokens and FAILS at 60,000, so the attention has two halves again. int8 K/V fails at 16,000 tokens and passes at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
 
 | Text | One rounding: KLD | at most | top-1, points | at least | `--kv int8`: KLD | at most | top-1, points | at least |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 136 conversations | -0.0004 | +0.0004 | +0.08 | -0.10 | -0.0003 | +0.0009 | +0.03 | -0.18 |
 | 16,000 tokens | -0.0015 | +0.0005 | +0.01 | -0.16 | +0.0012 | **+0.0029** | -0.08 | -0.28 |
 | 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 | -0.0005 | +0.0006 | +0.29 | +0.04 |
+| 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** | not measured | | | |
+
+At 60,000 tokens the released arithmetic (two halves, `--kv fp16`) was also compared with the exact one directly, on 16 other texts from public sources (4 chats, 6 of code, 6 of prose), 4,995 rows a text in five places, each after a cold read that ends 1,000 tokens before it (79,920 rows, rented RTX A4000). The real next token decides whether anything is lost: its NLL is 1.5056 after a read against 1.5032 exact, +0.0024 nats with a one-sided 95 % bound of +0.0067 (bootstrap over texts), and it is the first choice in 73.95 % against 73.94 % of rows. A long read predicts differently from the exact arithmetic, not measurably worse. KLD against the exact rows is 0.0149 on 14 of the texts (same first choice in 97.2 %) and 0.28 and 0.27 (79 % and 82 %) on the two that are one user turn of many news articles: there the model predicts poorly in either arithmetic (5.96 nats a token, the real token first in 27 % of rows), and flat distributions differ much in KLD. No BF16 rows exist at this depth, so these figures are against the pack's exact arithmetic, not against the BF16 model. A change of the long read's arithmetic is judged at 60,000 tokens on these 16 texts with the limits above. Calculated from the spread of the first series, that test passes half the time at a true loss of about 0.1 points of first choice or +0.0013 KLD; the two article texts widen that for KLD by an amount not yet measured.
 
 On RTX cards the GDN recurrence of such a feed also takes 16 rows at once, its products on the FP16 tensor cores with the state
 in FP32, the hyper-connections' products take rows and weights in FP16 there in place of the integer codes, and the
 products with BF16 matrices run there in FP16 in place of FP32 (the last three rows; with a GTX card in the run every card
-keeps a row after the other, the integer products and FP32).
-
-Flash-Next keeps 16 bits, the row form, the integer products and FP32: its outputs with the others are not measured.
+keeps a row after the other, the integer products and FP32). Flash-Next keeps 16 bits, the row form, the integer products and FP32: its outputs with the others are not measured.
 
 ### KV cache
 

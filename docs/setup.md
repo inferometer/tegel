@@ -24,8 +24,8 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the
-   cards, the memory left free and the port. The settings are written to
-   `basalt_config.json`. A file that is there already is never replaced without asking, and the old one is kept beside it.
+   cards, the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2.md) (more than one
+   was run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
    is something to tune; Enter alone means later. The page only shows the command for it.
 
@@ -34,9 +34,25 @@ setup ends by itself after ten minutes without a page and without work.
 
 ## Which size is recommended
 
-A 4-bit file (IQ4, Q4), the smallest of them, if it fits this PC with a chat of 128K tokens and leaves 2 GB of RAM free. If it does not, the
-next smaller class that fits. A larger file is never recommended, but it stays in the list with its numbers. Fewer
+A 4-bit file (IQ4, Q4), the smallest of them, if it fits this PC with a chat of 128K tokens and leaves 2 GB of RAM free. If it does not, a
+3-bit file that fits. A larger file is never recommended, but it stays in the list with its numbers. Fewer
 of its experts fit in VRAM, so it writes slower.
+
+A file under 3 bits, such as UD-IQ1_S of Qwen4, is never recommended: it is clearly less accurate. Where no larger file fits well, setup
+selects the smallest one of 3 bits or more that starts, without recommending it, and says how much of it is read from the SSD. Only where
+none of those starts does it select the smaller one.
+
+For Qwen4-35B-A3B that means (calculated for a chat of 128K tokens, with 13 of 16 GB of RAM free, 20.5 of 24, or 27 of 32):
+
+| VRAM | 16 GB of RAM | 24 GB of RAM | 32 GB of RAM or more |
+|---|---|---|---|
+| 6 GB | UD-IQ3_XXS, 5.1 GB read from the SSD | UD-IQ3_XXS, recommended | UD-IQ4_XS, recommended |
+| 8 GB | UD-IQ3_XXS, 3.3 GB read from the SSD | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+| 10 GB | UD-IQ3_XXS, 1.2 GB read from the SSD | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+| 12 GB | UD-IQ3_XXS, recommended | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+| 16 GB, or two cards of 8 GB | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+
+How fast UD-IQ3_XXS writes while it reads from the SSD has not been measured.
 
 Setup recommends a smaller file before a shorter context: the instructions and tools of a coding agent alone can fill much of 32K.
 If a file fits only with a shorter one, of 8K at least, it stands under "Not recommended on this PC" with the longest chat that does fit. It can be
@@ -48,6 +64,7 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
 
 - **VRAM:** the model without its experts, the conversation, and the program's buffers; with two cards, on both together. VRAM beyond
   that holds experts, and RAM then needs less. If the conversation of Qwen4-35B-A3B or Qwen3.8-Flash-Next does not fit, [it lies in RAM](oldgpu/LONG_CONTEXT.md), and the numbers show it there.
+  Setup also puts it there (`kv-resident`) where it would fit but leave no VRAM for experts, and RAM has room for both, as with 6 GB of VRAM.
 - **RAM:** the experts that are not in VRAM, and 4 GB beside them: 2 GB for the program and 2 GB that it leaves free. It is compared with what
   is free now, so closing other programs can change the answer.
 - **Slower: ... read from the SSD:** the experts do not all fit in RAM, and the missing ones are read when they are needed.
@@ -57,7 +74,8 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
 - **Very slow here:** more than a third of such a model runs from RAM. Setup advises against it, names a model that fits, and sets it up if you
   say so. The speed stands there if it was measured on such a card: Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 wrote 3.1 to 3.7 tok/s and read
   149 to 172 (prompts of 2,048 and 8,192 tokens, 64 written, `max-context` 16,896, with and without its drafter, one run each, 28 December 2026,
-  commit ec3e3d813). With a longer `max-context` more of it lies in RAM.
+  commit ec3e3d813). With a longer `max-context` more of it lies in RAM. Where chats of 36K tokens or more leave all of the
+  model in VRAM, "Faster, shorter chats" is a choice in the settings, with the longest such chat.
 - **Not recommended: ... does not fit, ... does:** the file runs only with chats of up to the second length, and the numbers are for that one.
 - **Does not fit:** even that is not enough, and the size cannot be chosen. About 0.6 GB of each card count as taken by the driver and a desktop.
 
@@ -68,7 +86,7 @@ This is setup's sum, from the files' sizes. When the pack is made, setup asks th
 asked about too. If they fit only once other programs give back the cards' memory, setup says how much. So far only Nemotron Cascade 3 has
 such an answer on cards before RTX 40; for the other models setup's sum stands.
 
-Qwen4-35B-A3B also has an n-gram table that stays in the file: 11 GB in the two smaller sizes, 20 GB in the others. A token waits for its
+Qwen4-35B-A3B also has an n-gram table that stays in the file: 11 GB in the sizes up to UD-Q4_K_XL, 20 GB in UD-Q6_K and Q8_0. A token waits for its
 rows unless RAM has kept them, so RAM beyond the shown number still helps.
 
 [What each model needs](oldgpu/MEMORY.md) has more on this.
@@ -95,6 +113,19 @@ tools), `max-context` 131072 on one card and 262144 on two:
 This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the GTX 1080 commit 42d5c6c1b. There the drafter costs a story
 2 %, so setup leaves it off for stories on a GTX 10 card.
 
+## Pictures
+
+Qwen4-35B-A3B and Qwen3.8-Flash-Next can read pictures that you send them. Setup asks whether you want that; Enter alone means no. For a yes it
+downloads one more file of 0.9 GB, the BF16 `mmproj` of the model's repository, adds it to the model's own file and sets `vision` to `dynamic`.
+Nothing else in that file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
+
+The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it about 215 MiB for a picture of 256 tokens,
+340 MiB for one of 1,024 and 860 MiB for the largest, 4,096 (the last is calculated from the others). [Pictures](oldgpu/PICTURES.md) has the
+times, what was tested, and the command to do it by hand.
+
+For a model you have already, start setup again and choose it under "On this PC". To turn it off, take `vision` out of the settings file.
+A chat kept on disk is read again from the start after such a change.
+
 ## Tune
 
 ```sh
@@ -105,7 +136,7 @@ bin/tegel tune --undo          # the settings from before it
 ```
 
 The engine sets most things by itself at each start. Tune measures what it does not, or what it can only calculate. It first lists what it
-will try, and what not and why, and tries it in this order:
+will try, with the rest in one line (with `--full` also why), and tries it in this order:
 
 | Setting | Choices | Tried where |
 |---|---|---|
@@ -181,6 +212,22 @@ second SSD. The terminal takes any folder; for another one than the page shows, 
 
 To turn it off again, take `conversation-cache-disk-mib` out of the settings file. The files stay: delete the folder while Tegel is not running.
 [SSD wear](oldgpu/SSD_WEAR.md) says what is written and when.
+
+## A newer version of a file you have
+
+Setup names each file by its version on Hugging Face and its checksum. When the list moves to a newer version, the pack you have stays as it is,
+is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
+
+On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
+offers this changed four. How often each picks the same next token as the full-precision model was measured on
+[136 conversations](oldgpu/TENSOR_TYPES.md#choosing-a-pack):
+
+- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`: 85.9 %. It is 0.6 GB larger than the one before, and in 20 of its 40 layers the
+  experts' gate rows are in another type than their up rows.
+- UD-IQ3_XXS and UD-Q4_K_XL are the new files: 93.9 % and 95.7 %. Setup did not offer the ones before.
+- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before. It has not been measured.
+
+UD-IQ4_XS (94.8 %) and Q8_0 (not measured) are the same files as before.
 
 ## Another model from Hugging Face
 

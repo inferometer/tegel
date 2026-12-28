@@ -30,6 +30,8 @@ SOFTWARE.
 PolyStrata (https://github.com/VecSzn/PolyStrata), commit fc96949d0
 Qwen4's attention history in RAM behind recent blocks on the card, after --kv-block-cache, in src/models/qwen4exp/oldgpu_history.*
 Inkling 2's attention and layer steps for older cards, in src/models/inkling2/oldgpu
+Attention through an index of summaries, in src/oldgpu/zha*, from src/poly/inkling2_zha.cu and .hpp of pull request #336 by CrownedSilverFox as of commit 8d510bf9e
+Inkling 2 Mini's reference queries for it, data/zha/inkling-2-mini-refs-c64-r4.bin, unchanged, from the same pull request, commit 006ca1f79
 ================================================================================
 
 MIT License
@@ -91,7 +93,9 @@ the GBNF grammar engine and the JSON-schema-to-grammar builder, reworked from sr
   common/json-schema-to-grammar.cpp into include/basalt/program/grammar/ and src/program/grammar/;
 the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unicode.cpp
   (unicode_regex_split_custom_qwen35, by Kabir Potdar) and src/unicode-data.cpp (unicode_ranges_flags) at commit
-  f5027fb21 into src/program/tokenizer/
+  f5027fb21 into src/program/tokenizer/;
+the form of a few rows' products with 8-bit activations and the grid types' readers, reworked from
+  ggml/src/ggml-cuda/mmvq.cu and vecdotq.cuh at commit 237d04487 into src/oldgpu/q8_block.cuh and q8_rows.cu
 Both projects publish the same licence text, reproduced once below.
 ================================================================================
 

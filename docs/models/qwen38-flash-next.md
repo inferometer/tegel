@@ -20,7 +20,8 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
 
 - **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
 - **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
-- **One request at a time** (`max-running` 1), and text only: `vision` is refused.
+- **One request at a time** (`max-running` 1). [Pictures and video](../oldgpu/PICTURES.md) with `"vision": "dynamic"`, once the
+  projector is added to the pack.
 - **No draft layer.** None has been run with this model on these cards, and a pack that carries a drafter, as Basalt's own
   do, is refused. A server drafts by lookup in the conversation instead ([Qwen4's page](qwen4-35b-a3b.md#drafting) describes
   it): on by default on two cards, where it was measured, and on one card only with `--suffix-draft 3` or `--spec 4`, since
@@ -37,7 +38,7 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
   583 ms, after 404 in 865 and 867, after 704 in 1,106 and 1,109, and after a cold prompt of 3,048 tokens in 3,346 and 3,365 (84a0f8668).
   Before, with 81aa438ce, it was 720 and 724, 1,010 and 1,022, 1,207 and 1,213, and 4,224 and 4,285. With less free RAM:
   [MEMORY.md](../oldgpu/MEMORY.md#qwen38-flash-next-with-less-ram-than-its-experts-need).
-- **Not Unsloth's `UD-IQ1_S`:** one of its layers has gate and up rows of different types, which these cards' code does not read.
+- **Unsloth's `UD-IQ1_S`** has not been run on these cards. One of its layers has gate and up rows of different types, which they read.
 
 The rest of this page describes Blackwell cards.
 

@@ -53,6 +53,15 @@ public:
     /// drafting phase is judged by all its rounds and ends when it is behind them, and every reply begins as a probe.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0, double gain = 0.0);
 
+    /// Above `rows` a runtime's kernels take whole tiles, and the widths between cost nearly what the next one does: only 8, 16 and 32
+    /// rows are taken there. On a machine where a row costs a token such a window loses much, so it is not found out by losing: until
+    /// it has been timed twice it is tried only where its drafts promise nearly all of it, its rounds are its price as they are, and
+    /// one dearer for its tokens than a window of `rows` is timed again only after a wait that doubles.
+    void whole_tiles_above(int rows) { every_ = rows; }
+    /// The drafts to ask for where a loop would ask for `n` of a drafter and a window has room for `most`. With whole tiles: those of a
+    /// window up to `rows`, as a drafter's further rows cost time too, or a tile's once the last windows kept every row they had.
+    int drafts(int n, int most);
+
     struct Pick {
         bool lookup = false;
         int t = 1;                      // window size (1 + drafts)
@@ -118,7 +127,15 @@ private:
     Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
+    bool offered(int t, int most, double e) const;   // a width to weigh, where `most` rows can be had and `e` tokens are expected of t
+    void observe_tile(int t, double round_ms);
+    bool dear_tile(int t) const;                     // timed, and dearer for its tokens than a window of every_
+
     int max_t_;
+    int every_ = kMaxT;                                    // up to here every width is taken
+    std::array<long, kMaxT + 1> rest_{};                   // of a width above: the rounds its price stands, at least kStale
+    int whole_ = 0;                                        // windows of every_ rows or more in a row that kept all of them
+    bool asked_ = false, asked_next_ = false;              // a tile's drafts were asked for: for this window, for the next
     double margin_;
     double gain_;
     bool timed_;
@@ -182,13 +199,14 @@ private:
 /// weighed by the tokens they are expected to commit per millisecond, a break charged with the kept rows' second read, against
 /// the measured rate of the copies in regular windows. The cost of a width is the line through the wide windows measured on
 /// this machine; before two widths are measured it is taken as flat, and the first wide window is tried when the copy has held
-/// for a quarter of the widest. The streak is the reply's own; the times outlive it.
+/// for a quarter of the widest, twice as long after each one that broke off. A drafter's window whose drafts all held leaves
+/// the streak as it is. The streak is the reply's own; the times outlive it.
 class HeldCopy {
 public:
     /// The rows of the next copy window: `regular`, the window the policy chose, or a wider one up to `widest`.
     int width(int regular, int widest) const;
     /// After a round: whether its drafts were a copy, its rows `t` (wide above `regular`), the drafts accepted and its time
-    /// (0: not timed).
+    /// (0: not timed, which widens nothing).
     void observe(bool copied, int regular, int t, int accepted, double round_ms);
     void new_reply() { streak_ = 0; }
 
@@ -197,6 +215,7 @@ public:
 
 private:
     int streak_ = 0;                       // copied tokens accepted in a row
+    int tried_ = 0;                        // wide windows that broke off before one was measured
     double tok_ = 0.0, ms_ = 0.0;          // regular copy rounds: decayed sums of their tokens and time
     double n_ = 0.0, w_ = 0.0, t_ = 0.0, ww_ = 0.0, wt_ = 0.0;   // wide windows that held: decayed sums for the line
 };

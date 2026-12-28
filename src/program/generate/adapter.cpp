@@ -270,6 +270,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     std::vector<float> conf((size_t) cap);
     std::vector<float> diag_rows;
     basalt::spec::DraftPolicy policy(cap, 0.03, sess->timed_windows() && !reproducible, sess->off_card_expert_share());   // as the server's
+    if (sess->every_window_to() > 0) policy.whole_tiles_above(sess->every_window_to());
     basalt::kernels::SamplerParams window_sp = sampling;
     int64_t made = 0, windows = 0, offered = 0, accepted = 0, differ = 0;
     std::vector<int64_t> offered_at((size_t) cap, 0), accepted_at((size_t) cap, 0);   // by draft position (1 = the first draft)
@@ -295,7 +296,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
                 ++n_draft;
             }
         } else if (cap > 1 && policy.draft_next()) {
-            basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
+            basalt::model::Result dres = sess->draft_begin(next, pos, policy.drafts(cap - 1, cap - 1));
             if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, [&](const float* c, int j, int m) { return policy.may_verify(c, j, m); });
             if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
                 if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
@@ -419,6 +420,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.max_context = o.max_context;
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
+    lreq.image_full_size = o.image_full_size;
     lreq.expert_profile = o.expert_profile;
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
