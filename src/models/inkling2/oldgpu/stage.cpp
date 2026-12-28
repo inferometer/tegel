@@ -13,6 +13,7 @@
 #include "oldgpu/growing_kv.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/rows.hpp"
+#include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -428,17 +429,12 @@ int Stage::most_across(const Geometry& g, int cut) {
 bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     const TensorRef* t = s_.pack->find("token_embd.weight");
     const int E = g_.n_embd;
-    const uint64_t row = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, 1, E) : 0;
-    if (t == nullptr || (t->type != basalt::oldgpu::kQ8 && t->type != basalt::oldgpu::kBf16) || t->bytes != row * static_cast<uint64_t>(g_.n_vocab))
+    const basalt::oldgpu::TokenRows table{t != nullptr ? t->type : -1, t != nullptr ? s_.file + t->offset : nullptr, g_.n_vocab, E};
+    if (t == nullptr || (t->type != basalt::oldgpu::kQ8 && t->type != basalt::oldgpu::kBf16) || t->bytes != table.row_bytes() * static_cast<uint64_t>(g_.n_vocab))
         return err = "the pack's token_embd is neither Q8_0 nor BF16 [n_vocab][n_embd]", false;
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
-        float* to = emb_h_ + static_cast<size_t>(r) * E;
-        if (t->type == basalt::oldgpu::kQ8)
-            for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
-        else
-            for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
+        table.row(tokens[r], 1.0f, emb_h_ + static_cast<size_t>(r) * E);
     }
     if (!good(cudaMemcpyAsync(ffn_in_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
     const Norm n{ffn_in_, embed_norm_, cur()};
