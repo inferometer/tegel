@@ -149,6 +149,12 @@ convert = ["--compat-bf16", "--no-vision"]
 two-cards = "split"
 context = 262144
 
+[models.pictures]
+card-mib = [216, 861]
+files = [
+    { path = "mmproj-Qwen3.8-Flash-Next-BF16.gguf", bytes = 907543008, sha256 = "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0" },
+]
+
 [[models.sizes]]
 quant = "GSQ-RCO-IQ3_XXS"
 pack-bytes = 78093451755
