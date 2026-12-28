@@ -426,9 +426,11 @@ void two_kvs(int helper, const Named& model, const std::vector<uint8_t>& section
     check(ok && both < first && both > b.tier.steady() && marked(b.cells, kEach, 0) && marked(others, kEach, 100),
           "two K/Vs grew in turn into " + std::to_string(first - both) + " of " + std::to_string(first) + " places and kept their rows " + b.err);
     std::string why;
-    ok = !b.tier.hold_kv(kMost, false, refused, why, &other) && refused && b.tier.slots() == both && other.backed() == kEach && use() &&
-         marked(b.cells, kEach, 0) && marked(others, kEach, 100);
-    check(ok, "more than one whole context's room is refused and nothing moves " + b.err);
+    const int64_t backed = other.backed();
+    const bool held = b.tier.hold_kv(kMost, false, refused, why, &other);
+    check(!held && refused, "more than one whole context's room is refused " + why);
+    ok = b.tier.slots() == both && other.backed() == backed && use() && marked(b.cells, kEach, 0) && marked(others, kEach, 100);
+    check(ok, "and nothing moved: " + std::to_string(b.tier.slots()) + " places, " + std::to_string(other.backed()) + " positions " + b.err);
     ok = b.tier.hold_kv(1, true, refused, b.err) && b.tier.slots() > both && marked(others, kEach, 100) && use() &&
          b.tier.hold_kv(kEach + 3 * kKvStep, false, refused, b.err, &other) && marked(others, kEach, 100) && use();
     check(ok, "what one gave back the other took, with its rows kept " + b.err);
