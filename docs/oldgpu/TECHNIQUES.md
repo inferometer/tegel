@@ -544,7 +544,7 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   Those products run on the FP16 tensor cores with FP32 sums; the state stays FP32.
 - **When:** RTX cards, feeds in the prompt arithmetic (over 64 tokens). Not with a GTX card in the run, which keeps the row form on
   every card. Changes the output, as 13 does: the rounding differs, and it depends on where the 16s begin.
-- **Where:** `src/models/qwen4exp/backend_ext_gdn_chunk.*`, chosen by `shape::gdn_in_chunks`. The chunked form is the one of
+- **Where:** `src/oldgpu/gdn_chunk.*`, chosen by `shape::gdn_in_chunks`. The chunked form is the one of
   `src/kernels/cuda/gdn_prompt.cu` for newer cards, here with FP16 products of 8 values a step, which RTX 20 has.
 - **Measured:** the 35B-A3B's GDN of 512 rows, kernels alone: RTX 2070 SUPER 2,795 to 2,493 us, RTX 3070 1,807 to 1,459 us; against
   the row form 2.9e-4 of the output's rms. Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
@@ -555,8 +555,12 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   arithmetic of the kernels it replaces, so the bits are the same. Measured, RTX 3070, 8,192 tokens, synced stages: GDN 0.058 to
   0.052 ms a token, the read 3,241 to 3,279 and 3,304 tok/s. The row form of GTX cards keeps its passes: it reads the projections
   while it writes its output, so there is no second buffer for convolved rows.
+- **The 27B** reads prompts with it too (`src/models/qwen35/oldgpu/stage.cpp`; its buffers hold the history by row and the two
+  gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
+  of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine
+  and its gate it was measured together with 42 and the 27B's more types of 40: [figures](QWEN38_27B.md).
 - **Gap:** Flash-Next has the kernels (3 value heads a key head are tested) and keeps the row form until its outputs are measured.
-  NemoChonk's and 27B's recurrences have other forms.
+  NemoChonk's recurrence has another form.
 
 ### 31 Hyper-connection products on tensor cores
 - **What:** a read of Qwen4's hyper-connections multiplies the normalized residual (8,192 wide) by two matrices of few outputs
