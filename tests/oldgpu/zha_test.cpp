@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -156,11 +157,11 @@ double dot(const float* q, const Row& k) {
     for (int i = 0; i < kDim; ++i) s += q[i] * k[i];
     return s / std::sqrt(static_cast<double>(kDim));
 }
-/// The same with fp16 factors, as a prompt's scores have them: which chunk is the last one chosen can depend on it.
-double dot_halves(const float* q, const Row& k) {
-    double s = 0.0;
-    for (int i = 0; i < kDim; ++i) s += as_half(q[i] / std::sqrt(static_cast<double>(kDim))) * as_half(k[i]);
-    return s;
+/// A query's factors in fp16, as a prompt's scores have them: which chunk is the last one chosen can depend on it.
+std::array<float, kDim> in_halves(const float* q) {
+    std::array<float, kDim> y;
+    for (int i = 0; i < kDim; ++i) y[i] = static_cast<float>(as_half(q[i] / std::sqrt(static_cast<double>(kDim))) * std::sqrt(static_cast<double>(kDim)));
+    return y;
 }
 
 class Reference {
@@ -169,6 +170,7 @@ public:
     /// Rows [t0, t1) choose together: one, or a tile of a prompt.
     std::vector<double> attend(int64_t t0, int64_t t1, const float* q, const float* rel, const float* sinks) {
         std::vector<double> out;
+        const bool prompt = t1 - t0 > 1;
         const auto far = [](int64_t p) { return static_cast<int>(std::max<int64_t>(1, p + 1 - kRecent) / kChunk) - 1; };
         for (int g = 0; g < kHeads; ++g) {
             const int n = std::max(0, far(t1 - 1));
@@ -179,13 +181,14 @@ public:
             for (int64_t p = t0; p < t1; ++p)
                 for (int h = 0; h < kPer; ++h) {
                     const float* x = query(q, p - t0, g, h);
+                    const std::array<float, kDim> halves = in_halves(x);
                     std::vector<double> s(static_cast<size_t>(n) + 1, kNone);
                     std::vector<int> which(static_cast<size_t>(n) + 1, 0);
                     double top = kNone;
                     for (int i = 1; i <= far(p); ++i) {
                         for (int r = 0; r < kRefs; ++r) {
                             const Sum& y = sums_[g][static_cast<size_t>(i)][r];
-                            if (const double v = (t1 - t0 > 1 ? dot_halves(x, y.k) : dot(x, y.k)) + y.bias; v > s[i]) s[i] = v, which[i] = r;
+                            if (const double v = (prompt ? dot(halves.data(), y.k16) : dot(x, y.k)) + y.bias; v > s[i]) s[i] = v, which[i] = r;
                         }
                         top = std::max(top, s[i]);
                     }
@@ -198,19 +201,19 @@ public:
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return mark[a] > mark[b]; });
             std::vector<bool> chosen(static_cast<size_t>(n) + 1, false);
             for (int i = 0; i < want; ++i) chosen[static_cast<size_t>(order[i])] = true;
+            std::map<std::pair<int64_t, int>, std::array<Row, 2>> held;   // a position's key and value, in 4 or 8 bits
             for (int64_t p = t0; p < t1; ++p)
                 for (int h = 0; h < kPer; ++h) {
                     const size_t at = static_cast<size_t>(p - t0) * kPer + h, head = static_cast<size_t>(p - t0) * kHeads * kPer + g * kPer + h;
                     std::vector<std::pair<double, const Row*>> terms;
-                    std::vector<Row> held;
-                    held.reserve(static_cast<size_t>(kChunk) * (want + 2) + kRecent + kChunk);
                     const int64_t first = std::max<int64_t>(1, p + 1 - kRecent) / kChunk * kChunk;
                     const auto key = [&](int64_t j, int most) {
-                        double s = dot(query(q, p - t0, g, h), rounded(cell(c_.k, j, g), most));
+                        const auto [row, fresh] = held.try_emplace({j, most});
+                        if (fresh) row->second = {rounded(cell(c_.k, j, g), most), rounded(cell(c_.v, j, g), most)};
+                        double s = dot(query(q, p - t0, g, h), row->second[0]);
                         if (p - j < kRecent)
                             for (int i = 0; i < kRel; ++i) s += static_cast<double>(rel[head * kRel + i]) * c_.table[static_cast<size_t>(p - j) * kRel + i];
-                        held.push_back(rounded(cell(c_.v, j, g), most));
-                        terms.emplace_back(s, &held.back());
+                        terms.emplace_back(s, &row->second[1]);
                     };
                     const int own_far = std::max(0, far(p));
                     // a chunk that a tile's first row reads as a recent one lies in the ring for all its rows
@@ -243,7 +246,7 @@ public:
 
 private:
     struct Sum {
-        Row k{}, v{};
+        Row k{}, v{}, k16{};   ///< k16: the key as a prompt's products read it
         double bias = 0.0;
     };
     static const float* query(const float* q, int64_t row, int g, int h) { return q + (static_cast<size_t>(row) * kHeads * kPer + g * kPer + h) * kDim; }
@@ -272,6 +275,7 @@ private:
                 for (int i = 0; i < kDim; ++i) a[i] /= all, b[i] /= all;
                 made[r].bias = high + std::log(all) - dot(q, a);
                 made[r].k = rounded(a, 7), made[r].v = rounded(b, 7);
+                for (int i = 0; i < kDim; ++i) made[r].k16[i] = as_half(made[r].k[i]);
             }
             sums_[g].push_back(made);
         }
@@ -289,17 +293,25 @@ double off_by(const std::vector<float>& x, const std::vector<double>& y) {
     return x.size() == y.size() && all > 0.0 && std::isfinite(e) ? std::sqrt(e / all) : INFINITY;
 }
 
-void against_reference(Chat& c, int64_t pos, bool cores, const char* what) {
-    constexpr int layer = 1;
+/// What a prompt's tile at `pos` and the token after it should give.
+struct Expected {
+    int64_t pos;
+    std::vector<double> tile, token;
+    Expected(Chat& c, int64_t pos) : pos(pos) {
+        Reference ref(c, kLayer);
+        c.ask(pos, kTile), tile = ref.attend(pos, pos + kTile, c.q.data(), c.rel.data(), c.sinks.data());
+        c.ask(pos + kTile, 1), token = ref.attend(pos + kTile, pos + kTile + 1, c.q.data(), c.rel.data(), c.sinks.data());
+    }
+    static constexpr int kLayer = 1;
+};
+
+void against_reference(Chat& c, const Expected& e, bool cores, const char* what) {
     Bench b(c, c.n, cores, true);
-    Reference ref(c, layer);
-    b.read(c, layer, 0, pos, kRows);
-    const std::string where = std::string(what) + " at " + std::to_string(pos) + (cores ? ", tensor cores" : ", plain");
-    const std::vector<float> tile = b.feed(c, layer, pos, kTile, true);
-    const double t = off_by(tile, ref.attend(pos, pos + kTile, c.q.data(), c.rel.data(), c.sinks.data()));
+    b.read(c, e.kLayer, 0, e.pos, kRows);
+    const std::string where = std::string(what) + " at " + std::to_string(e.pos) + (cores ? ", tensor cores" : ", plain");
+    const double t = off_by(b.feed(c, e.kLayer, e.pos, kTile, true), e.tile);
     check(t < (cores ? 1e-2 : 5e-3), "a prompt's tile " + where + ": off by " + std::to_string(t));
-    const std::vector<float> one = b.feed(c, layer, pos + kTile, 1, false);
-    const double o = off_by(one, ref.attend(pos + kTile, pos + kTile + 1, c.q.data(), c.rel.data(), c.sinks.data()));
+    const double o = off_by(b.feed(c, e.kLayer, e.pos + kTile, 1, false), e.token);
     check(o < 2e-3, "a written token " + where + ": off by " + std::to_string(o));
 }
 
@@ -348,12 +360,13 @@ int main() {
     const bool has_cores = prop.major * 10 + prop.minor >= 75;
     std::printf("%s\n", prop.name);
     Chat few(9000, 1, false, false), means(9000, 2, false, true), equal(9000, 3, true, false), many(110000, 4, false, false);
+    const Expected none(few, 256), first(few, 1088), some(few, 8320), mean(means, 8320), most(many, 109056);
     for (int cores = 0; cores <= (has_cores ? 1 : 0); ++cores) {
-        against_reference(few, 256, cores != 0, "before any chunk is far");
-        against_reference(few, 1088, cores != 0, "with the first ones");
-        against_reference(few, 8320, cores != 0, "few chunks");
-        against_reference(means, 8320, cores != 0, "plain means");
-        against_reference(many, 109056, cores != 0, "more than a choice takes");
+        against_reference(few, none, cores != 0, "before any chunk is far");
+        against_reference(few, first, cores != 0, "with the first ones");
+        against_reference(few, some, cores != 0, "few chunks");
+        against_reference(means, mean, cores != 0, "plain means");
+        against_reference(many, most, cores != 0, "more than a choice takes");
         same_bits(few, 8000, cores != 0, "few chunks");
         same_bits(equal, 8000, cores != 0, "equal chunks");
     }
