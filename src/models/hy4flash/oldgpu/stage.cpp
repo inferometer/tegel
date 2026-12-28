@@ -498,11 +498,12 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
     const mla::Shape ms = mla_shape(l);
     const int W = g_.kv_lora + g_.rope_dim, Q = g_.qk_dim, plain = Q - g_.rope_dim;
     const int64_t q = static_cast<int64_t>(l.heads) * Q, v = static_cast<int64_t>(l.heads) * g_.v_dim;
-    if (!dense_.run(stream_, l.q_a, x, qa_, rows, cores, err)) return false;
-    add_norm(qa_, nullptr, l.q_a_norm, rows, g_.q_lora, g_.rms_eps, qan_, stream_);
-    if (!dense_.run(stream_, l.q_b, qan_, qb_, rows, cores, err) || !dense_.run(stream_, l.kv_a, x, kva_, rows, cores, err) ||
-        !dense_.run(stream_, l.gate, x, gate_, rows, cores, err, true))
+    // the products of the normed rows one behind the other: a long prompt rounds the rows once for all of them
+    if (!dense_.run(stream_, l.q_a, x, qa_, rows, cores, err) || !dense_.run(stream_, l.kv_a, x, kva_, rows, cores, err, true) ||
+        !dense_.run(stream_, l.gate, x, gate_, rows, cores, err, true) || (l.sparse && !dense_.run(stream_, l.idx_k, x, ik_, rows, cores, err, true)))
         return false;
+    add_norm(qa_, nullptr, l.q_a_norm, rows, g_.q_lora, g_.rms_eps, qan_, stream_);
+    if (!dense_.run(stream_, l.q_b, qan_, qb_, rows, cores, err)) return false;
     // the rows' cells first: a row attends itself, and the rows of its piece before it
     mla::Cache cache;
     if (l.sparse) cache = {this->cache(l.state).kv, s_.fp8_kv ? mla::Row::fp8 : mla::Row::fp16, 0};
@@ -517,7 +518,6 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
         const index::Shape is = index_shape();
         const int D = g_.idx_dim;
         const size_t st = static_cast<size_t>(l.state) * kRawRing * D;
-        if (!dense_.run(stream_, l.idx_k, x, ik_, rows, cores, err)) return false;
         index::raw_rows(is, ik_, l.idx_k_norm, l.cmp_value, l.cmp_gate, pos, rows, kRawRing, raw_values_ + st, raw_gates_ + st, stream_);
         const int64_t last = pos0 + rows - 1, P = g_.idx_pool;
         const int64_t g0 = pos0 >= P - 1 ? (pos0 - (P - 1) + P - 1) / P : 0, g1 = last >= P - 1 ? (last - (P - 1)) / P : -1;   // groups whose last position is among the rows
