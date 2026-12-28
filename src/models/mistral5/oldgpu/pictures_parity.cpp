@@ -16,6 +16,8 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <thread>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -271,9 +273,40 @@ void host_against_plain(const Pictures& pics) {
     }
 }
 
+/// A projector file (llama.cpp's, the release's weights) with rows of `width`: the card's encoder against the CPU's.
+void real_tower(const std::string& path, int width) {
+    Pictures pics;
+    std::string err;
+    if (!pics.open(basalt::core::FileRange(path), width, static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2)), err))
+        return expect(false, "opening " + path + ": " + err);
+    void* lent = nullptr;
+    const Pictures::Room room = [&](uint64_t bytes) {
+        if (lent == nullptr && cudaMalloc(&lent, bytes) != cudaSuccess) lent = nullptr;
+        return static_cast<uint8_t*>(lent);
+    };
+    for (const auto& [cols, rows] : {std::pair{12, 9}, std::pair{6, 4}}) {
+        ImagePlan p;
+        p.cols = cols, p.rows = rows;
+        const std::vector<float> planar = normal(static_cast<size_t>(3) * p.w() * p.h());
+        std::vector<float> card, cpu;
+        const std::string name = std::to_string(cols) + " x " + std::to_string(rows) + " cells, the release's tower";
+        if (!pics.encode(planar, p, room, card, err) || !pics.encode_host(planar, p, false, cpu, err)) { expect(false, name + ": " + err); continue; }
+        expect(pics.borrowed() > 0, name + ": encoded on the card (" + std::to_string(pics.borrowed() >> 20) + " MiB borrowed)");
+        close(card, cpu, 2e-2, name + ", card against CPU");
+    }
+    pics.done();
+    cudaFree(lent);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) != "--host") {   // PROJECTOR.gguf WIDTH: the release's weights on card 0
+        if (cudaSetDevice(0) != cudaSuccess) return std::printf("no CUDA device\n"), 77;
+        real_tower(argv[1], std::atoi(argv[2]));
+        std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
+        return failures ? 1 : 0;
+    }
     const bool host_only = argc > 1 && std::string(argv[1]) == "--host";
     int devices = 0;
     if (!host_only && (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)) return std::printf("no CUDA device\n"), 77;

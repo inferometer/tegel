@@ -37,7 +37,9 @@ a GTX 10 card.
   (3.1 GiB) then waits in RAM; a picture is encoded on the first card in the last places of its experts (0.3 GiB for a picture of
   448 x 336 pixels, 0.9 GiB for the largest, 1,540 x 1,540; calculated), which keep a copy in RAM, or on the CPU when the places
   are too few. No cuBLAS: the products are the engine's own, FP16 inputs on tensor cores and FP32 without, the attention FP32. The
-  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070); nothing was compared on the release's weights yet.
+  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
+  CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
+  the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
 - **One request at a time** and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.

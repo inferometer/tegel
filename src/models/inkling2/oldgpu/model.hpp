@@ -87,13 +87,15 @@ private:
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
-
 public:
     static constexpr int kMostChats = 4;  ///< conversations side by side (--max-running)
     static constexpr int kSlotsRows = kMostChats;   ///< rows of a pass that holds several of them: a written token of each
 
 private:
-    static constexpr int kPictureCells = 4096;   ///< the card encodes pictures of up to so many cells (2,560 x 2,560 pixels), the CPU larger ones
+    static constexpr int kCpuCells = 1024;     ///< where no card encodes, a larger picture is scaled to so many cells (the CPU takes seconds a hundred cells)
+    int picture_cells_ = 0;                    ///< the most cells of a picture the first card encodes in the places its experts lend, the release's limit at most; 0: the CPU encodes
+    /// Sets picture_cells_ from what the first stage's experts lend, and says it.
+    void note_picture_limit();
     /// One part's streams and rows.
     struct Part {
         Stage::Streams* streams = nullptr;
@@ -118,6 +120,7 @@ private:
     bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
     basalt::oldgpu::PatchPictures pictures_;   ///< the encoder, with --vision
     bool picture_loan_ = false;                ///< it may have the experts' last places
+    bool picture_full_ = false;                ///< --image-full-size: a picture of more cells than the card encodes is not scaled down
     const char* kv_name() const { return zha_ ? "zha" : kv_ == Kv::Int8 ? "int8" : "fp16"; }
     Kv kv_ = Kv::Fp16;         ///< how the caches hold keys and values (--kv)
     bool zha_ = false;         ///< --kv zha: the full layers have an index instead

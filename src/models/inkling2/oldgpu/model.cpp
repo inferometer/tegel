@@ -132,6 +132,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
+    picture_full_ = req.image_full_size;
     if (req.vision) {
         // the tower waits in RAM; the first card's last expert places are what a picture borrows
         if (g.image_token < 0 || g.image_token >= g.n_vocab) return fail("--vision: the pack names no image token");
@@ -139,11 +140,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         std::string why;
         if (!pictures_.open(pack_.vision, kProjector, g.n_embd, true, static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2)), why))
             return fail("--vision: " + why);
-        s.picture_bytes = pictures_.card_bytes(kPictureCells);
-        basalt::log::info("basalt inkling2", "pictures: the vision tower waits in RAM (%.2f GiB page-locked); %s", static_cast<double>(pictures_.host_bytes()) / kGiB,
-                          s.picture_bytes > 0 ? ("a picture of up to " + std::to_string(kPictureCells) + " cells borrows " + std::to_string(s.picture_bytes >> 20) + " MiB of card " +
-                                                 std::to_string(s.device) + " from the experts, a larger one is encoded on the CPU").c_str()
-                                              : "the CPU encodes (the card encoder needs FP16 tensor cores and cuBLAS)");
+        // the most a picture asks for; the first card's experts lend it, or what they have (note_picture_limit)
+        s.picture_bytes = pictures_.card_bytes(kMaxCells);
     }
 
     // What two cards do together, in the order to try: gpu-mode auto goes on to the next where one does not start.
@@ -202,6 +200,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (way == Way::Helper) first.helper = cards[1].device, first.link[1] = links[1];
         first_ = std::make_unique<Stage>();
         if (!first_->open(first, err_)) return false;
+        note_picture_limit();
         stages_ = {first_.get()};
         chunk_ = first_->chunk();
         if (way != Way::Split) return true;
@@ -350,6 +349,14 @@ bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>
     std::vector<uint8_t> alpha;
     ImagePlan plan;
     if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha) || !plan_image(img.w, img.h, plan, err_)) return false;
+    if (const int most = picture_cells_ > 0 ? picture_cells_ : kCpuCells; !picture_full_ && plan.cols * plan.rows > most) {
+        // more cells than the card encodes: the CPU would take minutes, so the picture is scaled as the release scales one over its own limit
+        const int cells = plan.cols * plan.rows;
+        if (!plan_image(img.w, img.h, plan, err_, most)) return false;
+        basalt::log::warn("basalt inkling2", "picture of %d x %d pixels (%d cells) scaled to %d x %d (%d cells), %s; --image-full-size reads it at its own size, on the CPU in minutes where the card has no room",
+                          img.w, img.h, cells, plan.w, plan.h, plan.cols * plan.rows,
+                          picture_cells_ > 0 ? "the most the card's experts have room for" : "no card encodes here and the CPU is slow");
+    }
     if (!alpha.empty() || plan.scaled) prepared = encoder_input(img, alpha, plan);
     if (!settle()) return false;
     const core::OnDevice on(first_->device());
@@ -369,6 +376,21 @@ bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>
     grid = {plan.cols, plan.rows};
     if (rows.size() != static_cast<size_t>(n_rows) * static_cast<size_t>(pack_.geo.n_embd)) return err_ = "the vision tower's rows are not the model's width", false;
     return true;
+}
+
+void Model::note_picture_limit() {
+    picture_cells_ = 0;
+    if (!pictures_.opened()) return;
+    const uint64_t room = first_->picture_room();
+    const int lo = picture_cells_ = pictures_.most_tokens(room, kMaxCells);
+    if (lo > 0)
+        basalt::log::info("basalt inkling2", "pictures: the vision tower waits in RAM (%.2f GiB page-locked); card %d encodes a picture of up to %d cells in up to %.0f MiB that its experts "
+                          "lend while it is read (they keep %.2f GiB of copies in RAM)%s",
+                          static_cast<double>(pictures_.host_bytes()) / kGiB, first_->device(), lo, static_cast<double>(pictures_.card_bytes(lo)) / 1048576.0,
+                          static_cast<double>(room) / kGiB, lo < kMaxCells ? "; a larger one is scaled down to that" : "");
+    else
+        basalt::log::warn("basalt inkling2", "pictures: card %d's experts have no room to lend the encoder: the CPU encodes, slowly, and a picture of more than %d cells is scaled down",
+                          first_->device(), kCpuCells);
 }
 
 bool Model::end_pictures() {
