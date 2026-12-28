@@ -4,19 +4,69 @@
 // THIRD_PARTY_LICENSES). From 7 rows on a tile stages a span in shared memory for the int8 tensor cores.
 #pragma once
 
-#include "oldgpu/int_block.cuh"
 #include "oldgpu/q8_rows.hpp"
+#include "oldgpu/row_grid.cuh"
 
 namespace basalt::oldgpu::row {
 
 inline constexpr int kGroup = 32;   ///< values with one scale
+
+/// d * (2 f + 1) for the float forms, 2 f + 1 here.
+ROW_FN int odd(uint32_t f) { return static_cast<int>(2 * (f & 15u) + 1); }
+
+/// at(b, grid, g, l, v, f): the values 32 g + 8 l to 32 g + 8 l + 7 of the span at b are v's signed bytes times f, in steps of
+/// unit(b): the types IQ1_S and IQ1_M, whose table has 16 bits an entry (row_grid.cuh).
+template <QuantFormat F>
+struct IntSpan;
+
+template <QuantFormat F>
+struct IntGrid1 {   // eight times -1, 0 or 1, and one more or less
+    ROW_FN static void values(uint32_t e, bool lower, uint32_t (&v)[2]) {
+        const uint32_t sel = (e | (e << 14)) & 0x33333333u, levels = lower ? 0x0007FFF7u : 0x000901F9u;
+        v[0] = __byte_perm(levels, 0u, sel), v[1] = __byte_perm(levels, 0u, sel >> 16);
+    }
+    ROW_FN static float unit(const uint8_t* b) { return Packed<F>::unit_of(b) * 0.125f; }
+};
+
+template <>
+struct IntSpan<QuantFormat::IQ1_S> : IntGrid1<QuantFormat::IQ1_S> {
+    ROW_FN static void at(const uint8_t* b, const uint16_t* grid, int s, int l, uint32_t (&v)[2], int& f) {
+        const uint32_t h = u16(b + 34 + 2 * s);
+        values(grid[b[2 + 4 * s + l] | (turned(h, 8 - 3 * l) & 0x700u)], (h & 0x8000u) != 0, v);
+        f = static_cast<int>(2 * ((h >> 12) & 7u) + 1);
+    }
+};
+template <>
+struct IntSpan<QuantFormat::IQ1_M> : IntGrid1<QuantFormat::IQ1_M> {
+    ROW_FN static void at(const uint8_t* b, const uint16_t* grid, int g, int l, uint32_t (&v)[2], int& f) {
+        const uint32_t h = static_cast<uint32_t>(b[32 + 2 * g + (l >> 1)]) >> (4 * (l & 1));
+        const uint32_t s = u16(b + 48 + 2 * (g >> 1)) >> (6 * (g & 1) + 3 * (l >> 1));
+        values(grid[b[4 * g + l] | ((h & 7u) << 8)], (h & 8u) != 0, v);
+        f = static_cast<int>(2 * (s & 7u) + 1);
+    }
+};
+/// c[row][col] = the sum over 32 bytes of a[row][] b[][col]: rows g and g + 8 of 16, columns 2 l and 2 l + 1 of 8, on thread 4 g + l.
+/// a: the thread's bytes 4 l to 4 l + 3 of rows g (a[0]) and g + 8 (a[1]), and 16 further (a[2], a[3]); b: of column g, likewise.
+ROW_FN void mma_bytes(int (&c)[4], const int (&a)[4], const int (&b)[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(b[1]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b[1]));
+#endif
+}
+
 
 /// group(b, table, g, w, f): the values 32 g to 32 g + 31 of the span at b, an even address in device memory, are the signed
 /// bytes of w's eight words times f[0], or the first 16 times f[0] and the others times f[1] (kHalves), in steps of unit(b).
 /// The types IQ2_XXS to IQ3_S read their grids as llama.cpp's vec_dot_*_q8_1 do (ggml-cuda/vecdotq.cuh, MIT): a word of four
 /// values straight from the table, signs by a byte-wise compare and subtract; the factors stay whole numbers here.
 template <QuantFormat F>
-struct Q8Span : IntSpan<F> {   // the types without a reader of their own: four of int_block.cuh's, with its table
+struct Q8Span : IntSpan<F> {   // IQ1_S and IQ1_M: four of the readers above, with the type's table
     static constexpr bool kHalves = F == QuantFormat::IQ1_M, kTable = true;
     static constexpr int kBytes = Packed<F>::kBytes;
     ROW_FN static void group(const uint8_t* b, const uint16_t* table, int g, uint32_t (&w)[8], int (&f)[2]) {
@@ -560,7 +610,7 @@ __global__ void __launch_bounds__(128) q8_tile_kernel(const uint8_t* __restrict_
             out[static_cast<int64_t>(r) * ld_out + o] = (quarter[0][i] + quarter[1][i]) + (quarter[2][i] + quarter[3][i]);
 }
 
-/// A table's entries in device memory, for the types that read int_block.cuh's table (IQ1_S, IQ1_M).
+/// A table's entries in device memory, for the types that read a table (IQ1_S, IQ1_M).
 template <QuantFormat F>
 __global__ void q8_table_kernel(uint16_t* table) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

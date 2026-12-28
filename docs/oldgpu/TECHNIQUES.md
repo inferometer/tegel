@@ -55,8 +55,8 @@ The last two are dense: they have no experts.
 | [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
 | [29 Fixed places in a RAM too small for all experts](#29-fixed-places-in-a-ram-too-small-for-all-experts) | yes | yes | (k) | (k) | (k) | - | - |
 | [35 Small tables on the card, not in host memory](#35-small-tables-on-the-card-not-in-host-memory) | yes | yes | yes | yes | yes | - | - |
-| [37 Written rows in 16 bits](#37-written-rows-in-16-bits) | (m) | (m) | (m) | (m) | (m) | (m) | yes |
-| [38 Windows of 16-bit rows on the int8 tensor cores](#38-windows-of-16-bit-rows-on-the-int8-tensor-cores) | (m) | (m) | (m) | (m) | (m) | (m) | yes |
+| [37 Written rows in 16 bits](#37-written-rows-in-16-bits) | - | - | - | - | - | - | replaced by 39 |
+| [38 Windows of 16-bit rows on the int8 tensor cores](#38-windows-of-16-bit-rows-on-the-int8-tensor-cores) | - | - | - | - | - | - | replaced by 39 |
 | [39 Written rows in 8 bits, read where the weights lie](#39-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | (m) | yes |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
@@ -362,6 +362,8 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   windows (Basalt-Ampere 4aaccf2ab: 38 tokens in 258 ms on the RTX 3070 with windows of 8 rows); the code is Tegel's own.
 
 ### 37 Written rows in 16 bits
+- **Replaced by 39,** which is faster at every window but the widest and has one kernel family less; the code is gone (it is in
+  4578300d9 and 14f05f2d6 with its test). What follows is the record of what it did.
 - **What:** most of an FP32 product with weights of the types IQ1 to IQ3 is turning their table entries into floats. The entries stay signed bytes
   instead, the activations become 16-bit codes (two bytes, a scale every 256 values), and byte dot products add 256 values up exactly. One
   float step follows per 256 values, so a row's bits are its own, alone and in a window.
@@ -379,6 +381,7 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   difference +0.00001, first choice right 89.87 and 89.85 %. With 8-bit codes, on 36 of them: +0.00275 over FP32, more than the limit of +0.002.
 
 ### 38 Windows of 16-bit rows on the int8 tensor cores
+- **Replaced by 39,** whose tile stages a span the same way; the code is gone (0d855cd0e has it with its test). The record:
 - **What:** a drafted window is several rows of activations against the same weights, and 37 pays a byte dot product for each row. The int8
   tensor cores take 16 rows at once: a thread decodes its 8 weights straight into the product's weight registers, the window's codes of a
   span wait in shared memory, and a group of 32 values is one product for each of the two bytes of a code. The sums are those of 37, exact

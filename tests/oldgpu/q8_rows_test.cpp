@@ -1,8 +1,7 @@
 // tests/oldgpu/q8_rows_test.cpp - oldgpu::q8_product against the same arithmetic written plainly from its definition
 // (q8_rows.hpp): every type it takes, 1 to 64 rows, bit for bit, so a row's result cannot depend on the rows beside it.
-// --times [N_OUT N_IN]: also the time of 1 to 16 rows under steady load at 4096 x 4096 or at that shape, beside the FP32 rows' and
-// the 16-bit rows'. Type names at the end: those types alone.
-#include "oldgpu/int_rows.hpp"
+// --times [N_OUT N_IN]: also the time of 1 to 16 rows under steady load at 4096 x 4096 or at that shape, beside the FP32 rows'.
+// Type names at the end: those types alone.
 #include "oldgpu/q8_rows.hpp"
 #include "oldgpu/row_product.hpp"
 
@@ -145,8 +144,7 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, boo
     std::fill(x.begin(), x.begin() + 256, 0.0f);   // a span without a value
     const std::vector<float> want = bits ? reference(f, w, n_out, n_in, x, kRows) : std::vector<float>();
     const size_t ld = static_cast<size_t>(n_out) + 3;   // the rows of out stand apart
-    const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4), room(basalt::oldgpu::q8_codes_bytes(kRows, n_in)),
-        room16(basalt::oldgpu::int_codes_bytes(kRows, n_in));
+    const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4), room(basalt::oldgpu::q8_codes_bytes(kRows, n_in));
     const auto weights = static_cast<const uint8_t*>(dw.p);
     const auto codes = basalt::oldgpu::q8_codes_at(room.p, kRows, n_in);
     size_t wrong = 0;
@@ -193,12 +191,8 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, boo
     };
     if (times) {
         std::string err;
-        const bool has16 = basalt::oldgpu::int_rows_take(f, n_in);
-        const auto codes16 = basalt::oldgpu::int_codes_at(room16.p, kRows, n_in);
-        if (has16) ck(basalt::oldgpu::int_codes(nullptr, static_cast<const float*>(dx.p), kRows, n_in, codes16));
         ck(basalt::oldgpu::q8_codes(nullptr, static_cast<const float*>(dx.p), kRows, n_in, codes));
         time("FP32 rows", [&](int n) { basalt::oldgpu::row_product(nullptr, f, weights, n_out, n_in, static_cast<const float*>(dx.p), static_cast<float*>(dy.p), n_out, n, err); });
-        if (has16) time("16 bits  ", [&](int n) { ck(basalt::oldgpu::int_product(nullptr, f, weights, n_out, n_in, codes16, n, static_cast<float*>(dy.p), n_out)); });
         time("8 bits   ", [&](int n) { ck(basalt::oldgpu::q8_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 0)); });
         if (g_cores) time("its tile ", [&](int n) { ck(basalt::oldgpu::q8_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 1)); });
         time("its codes", [&](int n) { ck(basalt::oldgpu::q8_codes(nullptr, static_cast<const float*>(dx.p), n, n_in, codes)); });
