@@ -8,6 +8,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/inkling2/meta.hpp"
+#include "models/inkling2/vision.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
 
@@ -95,7 +96,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "inkling2: one slot only on this card"};
-    if (req.vision) return {model::Status::NotImplemented, "inkling2: this card's runtime reads no images"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -130,6 +130,19 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
+    if (req.vision) {
+        // the tower waits in RAM; the first card's last expert places are what a picture borrows
+        if (g.image_token < 0 || g.image_token >= g.n_vocab) return fail("--vision: the pack names no image token");
+        const core::OnDevice on(s.device);
+        std::string why;
+        if (!pictures_.open(pack_.vision, kProjector, g.n_embd, true, static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2)), why))
+            return fail("--vision: " + why);
+        s.picture_bytes = pictures_.card_bytes(kPictureCells);
+        basalt::log::info("basalt inkling2", "pictures: the vision tower waits in RAM (%.2f GiB page-locked); %s", static_cast<double>(pictures_.host_bytes()) / kGiB,
+                          s.picture_bytes > 0 ? ("a picture of up to " + std::to_string(kPictureCells) + " cells borrows " + std::to_string(s.picture_bytes >> 20) + " MiB of card " +
+                                                 std::to_string(s.device) + " from the experts, a larger one is encoded on the CPU").c_str()
+                                              : "the CPU encodes (the card encoder needs FP16 tensor cores and cuBLAS)");
+    }
 
     // What two cards do together, in the order to try: gpu-mode auto goes on to the next where one does not start.
     enum class Way { One, Helper, Split };
@@ -193,6 +206,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (way != Way::Split) return true;
         Stage::Setup later = s;
         later.first = cut, later.part = 1, later.link[0] = links[1];
+        later.picture_bytes = 0;   // the encoder works on the first card
         later.device = cards[1].device, later.other = cards[0].device;
         second_ = std::make_unique<basalt::oldgpu::SecondStage<Stage>>();
         const size_t most = static_cast<size_t>(std::max(first_rows(s.chunk, true), s.chunk - first_rows(s.chunk, true)));
@@ -250,6 +264,7 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
+    if (!end_pictures()) return false;
     pos_ = read_to_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
@@ -271,8 +286,44 @@ bool Model::hold_kv(int64_t positions, bool give_back) {
     return true;
 }
 
+bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    namespace vision = basalt::vision;
+    vision::Image img, prepared;   // the decoded picture is what the encoder reads unless it has alpha or is scaled
+    std::vector<uint8_t> alpha;
+    ImagePlan plan;
+    if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha) || !plan_image(img.w, img.h, plan, err_)) return false;
+    if (!alpha.empty() || plan.scaled) prepared = encoder_input(img, alpha, plan);
+    if (!settle()) return false;
+    const core::OnDevice on(first_->device());
+    const auto room = [this](uint64_t want) {
+        std::string why;
+        picture_loan_ = true;
+        uint8_t* at = first_->lend_pictures(want, why);
+        if (at == nullptr && !why.empty()) basalt::log::warn("basalt inkling2", "pictures: the experts' places were not lent (%s)", why.c_str());
+        return at;
+    };
+    std::string why;
+    if (!pictures_.encode_padded(prepared.rgb.empty() ? img : prepared, plan.cells(), room, rows, why)) {
+        (void) end_pictures();
+        return err_ = why, false;
+    }
+    n_rows = plan.cells();
+    grid = {plan.cols, plan.rows};
+    if (rows.size() != static_cast<size_t>(n_rows) * static_cast<size_t>(pack_.geo.n_embd)) return err_ = "the vision tower's rows are not the model's width", false;
+    return true;
+}
+
+bool Model::end_pictures() {
+    if (!picture_loan_) return true;
+    picture_loan_ = false;
+    const core::OnDevice on(first_->device());
+    pictures_.done();
+    return first_->end_pictures(err_);
+}
+
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (!end_pictures()) return false;
     if (!prompt) read_to_ = 0;
     written_ = prompt ? 0 : written_ + n;
     if (!hold_kv(std::max(pos_ + n, read_to_), written_ >= kLongAnswer)) return false;

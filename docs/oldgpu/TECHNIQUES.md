@@ -810,8 +810,17 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     | the last 32 rows | 0.0016, 0.0039 | 100 %, 100 % | 0.00008, 0.00019 | 0 of 21 |
     | the last 64 rows (what is built) | 0.0006, 0.0014 | 100 %, 100 % | 0.00004, 0.00007 | 0 of 21 |
 
-    Over all rows from the first copied stretch on (27,603) the KLD is 0.00002. The first two forms did not hold the limits on the row behind
-    a copy, which is why the 64 rows are read again; that form was chosen after the limits had failed twice, so the flag stays off by default.
+    The first two forms did not hold the limits on the row behind a copy, which is why the 64 rows are read again. On these 21 texts that form
+    held them; on all 42 texts (35 with copied stretches, 173 ends of a copy) it does not hold the one for the likeliest token:
+
+    | The built form, 42 texts | Rows | KLD, bound | the same token, bound |
+    |---|---|---|---|
+    | The row behind a copy | 173 | 0.0008, 0.0014 | 99.4 %, 98.4 % (one row) |
+    | Rows 1 to 31 behind it | 4,546 | 0.00008, 0.00017 | 100 %, 100 % |
+    | All rows from the first copied stretch | 60,032 | 0.00003, 0.00004 | 99.995 %, 99.990 % (three rows) |
+
+    3 of the 42 replies part from the one written without the flag (one at the row behind a copy, two elsewhere); before the rows were read
+    again 6 of 42 did. So the flag stays off by default: it is for those who take a reply that may differ in a token for the speed.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it

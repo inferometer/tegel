@@ -302,6 +302,36 @@ another text.
 Not compared with llama.cpp: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of
 more than one chunk, the second card. The second card gives the same output as one card alone.
 
+## Pictures
+
+The release reads images, no video. The pack needs the release's projector (`mmproj-Inkling-2-Mini-BF16.gguf` of ggml-org's
+page, 642 MB), which a pack made without it takes afterwards, byte for byte; the converter refuses a projector of another model:
+
+```sh
+.venv/bin/python tools/convert/convert.py --mmproj models/mmproj-Inkling-2-Mini-BF16.gguf --into models/Inkling-2-Mini-IQ4_NL.basalt --undo-dir models/undo
+```
+
+Start with `--vision dynamic`. The encoder's weights (0.6 GB) wait in RAM. For a picture the encoder runs on the main card in
+memory that the experts' last places lend, as a long chunk's buffers do, and the places are filled again before the prompt is read;
+the experts of those places keep a copy in RAM, which is what `--vision` costs at rest, and no VRAM (2,494 instead of 2,496 experts
+stayed on a 16 GB card). A picture's rows take the place of its cells' token rows as they are, without the embedding norm, as
+upstream does. A pack without the projector, or a start without `--vision`, refuses a picture and reads text with the same bits as
+before.
+
+**The limit is 4,096 cells** of 40 pixels, 2,560 x 2,560 pixels for example. Up to there the card encodes: it borrows 671 MiB for a
+picture of 196 cells, 792 MiB for 1,024 and 1,052 MiB for 4,096. A larger picture, or a card with too few expert places to lend, is
+encoded on the CPU, which never fails for memory but is far slower: 208 s for a picture of 4,480 cells (Core i7-13700), against about
+a second on the card for 4,096. Keep pictures below the limit.
+
+Measured on one RTX A4000 and on two (split layers and helper), IQ4_NL, commit 1e879bedd: three drawn pictures with known answers
+were all answered right in every mode (three red circles and two blue squares; a number and a code word read from the picture; the
+tallest of four bars), with the same tokens on one card and on two; a picture of 192 cells was encoded in 0.1 s with 792 MiB
+borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. That commit's encoder used
+cuBLAS for its products. Since then the products are the engine's own, on every card and without cuBLAS (FP16 tensor cores on RTX
+cards, FP32 rows and FP32 attention on GTX 10): on an RTX 3070 their rows differ from the CPU encoder's by 0.9 and 1.0 % of the rows'
+norm for pictures of 196 and 1,024 cells, encoded in 30 and 167 ms. The answers were not asked again with these products, and no
+picture has been read on a GTX 10 or RTX 20 card yet.
+
 ## Not there yet
 
-One conversation at a time, no images, no drafting, `--kv` fp16, int8 or zha only.
+One conversation at a time, no video, no drafting, `--kv` fp16, int8 or zha only.

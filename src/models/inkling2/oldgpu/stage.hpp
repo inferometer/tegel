@@ -15,11 +15,13 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +49,7 @@ public:
         bool zha = false;                  ///< the full layers read their keys through an index (oldgpu/zha.hpp) and have no cache; on one stage only
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
+        uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         double link[2] = {0.0, 0.0};       ///< bytes a second from the host to the card and to the helper, where the model timed them (RoutedExperts::Setup::link)
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
@@ -63,6 +66,14 @@ public:
     /// anything has to move for it, which nothing of the stage may run beside.
     bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back); }
     bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+
+    /// Conversation::pictures(), for the stage with the model's first layer: a picture's rows stand in for the embeddings of
+    /// its cells as they are, without the embedding norm.
+    void pictures(std::span<const model::PrefillImageSpan> spans) { spans_ = spans; }
+    /// With no feed under way: the experts' last places for a picture encoder (RoutedExperts::lend_pictures), until
+    /// end_pictures() gives them back and the chunk's buffers are where they were.
+    uint8_t* lend_pictures(uint64_t bytes, std::string& err);
+    bool end_pictures(std::string& err);
 
     /// A feed's residual streams by the numbers of the buffers they lie in, which the stages of a split count alike.
     struct Streams {
@@ -168,7 +179,9 @@ private:
     zha::Shape index_shape(int64_t context) const;
     bool open_index(std::string& err);
 
-    bool embed(const int32_t* tokens, int rows, std::string& err);
+    bool embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
+    /// The row that stands at `cell` in place of its token's embedding, null for a text cell.
+    const float* picture_row(int64_t cell) const;
     /// The blocks and the running row at float `at` of the buffers, weighed by `n_query` queries.
     Mix states(const Streams& t, const float* query, int n_query, size_t at) const;
     /// The last pass's messages for streams [first, first + n), into msg_ of the same numbers.
@@ -194,6 +207,7 @@ private:
     /// Before a feed of `rows` rows, with no work on the stream: one over kPiece rows has its rows in places the experts lend,
     /// a shorter one in the stage's own.
     bool ready(int rows, std::string& err);
+    uint64_t lent_bytes(int held) const;   ///< what a chunk whose buffers hold `held` rows borrows of the experts' places
     float* stream_at(int i) const { return rows_[i] + base_; }   ///< of the forward's rows
     float* cur() const { return stream_at(t_->cur); }
     /// Queues the copies of the other stage's streams from the memory take_rows() named.
@@ -203,6 +217,7 @@ private:
     Geometry g_;
     Way chunk_way_ = Way::Chunk;         ///< a long chunk's attention
     basalt::oldgpu::ReadStop stop_;
+    std::span<const model::PrefillImageSpan> spans_;   ///< of the read under way
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;

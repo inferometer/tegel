@@ -4,6 +4,10 @@
 //
 // A split's second card works behind the first. A prompt feed over 512 tokens goes in two parts, so that each card has one
 // of them while the other card has the other: with the cut inside the core a part changes cards five times.
+//
+// With --vision the release's image tower (the pack's vision/mmproj section) waits in RAM: a picture is encoded on the
+// first card in the experts' last places, or on the CPU when they are too few or the card has no encoder, and its rows
+// stand in for the embeddings of its cells. The text model places no cell by a picture, so a state names none.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
@@ -11,6 +15,7 @@
 #include "model/conversation_session.hpp"
 #include "models/inkling2/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
+#include "oldgpu/pictures.hpp"
 #include "oldgpu/second_stage.hpp"
 
 #include <algorithm>
@@ -58,6 +63,13 @@ private:
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
+    bool takes_pictures() const override { return pictures_.opened(); }
+    int32_t picture_token() const override { return pack_.geo.image_token; }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    void pictures_done() override { (void) end_pictures(); }
+    void pictures(std::span<const model::PrefillImageSpan> spans) override { first_->pictures(spans); }
+    /// The encoder's places are the experts' again.
+    bool end_pictures();
 
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
     bool hold_kv(int64_t positions, bool give_back);
@@ -65,6 +77,7 @@ private:
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time: beside a helper card, and elsewhere
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
+    static constexpr int kPictureCells = 4096;   ///< the card encodes pictures of up to so many cells (2,560 x 2,560 pixels), the CPU larger ones
     /// One part's streams and rows.
     struct Part {
         Stage::Streams* streams = nullptr;
@@ -88,6 +101,8 @@ private:
     int last_rows_ = 0;
     bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    basalt::oldgpu::PatchPictures pictures_;   ///< the encoder, with --vision
+    bool picture_loan_ = false;                ///< it may have the experts' last places
     const char* kv_name() const { return zha_ ? "zha" : kv_ == Kv::Int8 ? "int8" : "fp16"; }
     Kv kv_ = Kv::Fp16;         ///< how the caches hold keys and values (--kv)
     bool zha_ = false;         ///< --kv zha: the full layers have an index instead

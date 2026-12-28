@@ -169,14 +169,14 @@ private:
 class Bench {
 public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0)
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, uint64_t pictures = 0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         if (kv_positions > 0) {
@@ -339,6 +339,31 @@ void lending_by_rows(const Named& model, const std::vector<uint8_t>& section, co
           "a shorter chunk borrows fewer places: " + std::to_string(third) + ", " + std::to_string(half) + " and " + std::to_string(whole) + " " + b.err);
 }
 
+/// A picture's encoder borrows the last places, then a chunk of the same prompt borrows its own, shorter and longer ones.
+void pictures_then_chunks(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    constexpr uint64_t kPictures = 14u << 20;   // more than the longest chunk: its places begin no later
+    Bench b(0, -1, model, section, path, 130.0, UINT64_MAX, kLent, 0, 0, kPictures);
+    const auto all = [](int j) { return j; };
+    const auto& side = *b.tier.sides()[0];
+    const auto lent = [&] { return side.lent_to - side.lent_now; };
+    const auto encode = [&] {
+        uint8_t* at = b.tier.lend_pictures(kPictures, b.err);
+        std::vector<uint8_t> v(kPictures);
+        return at != nullptr && cudaMemset(at, 0xee, kPictures) == cudaSuccess && cudaMemcpy(v.data(), at, kPictures, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               std::all_of(v.begin(), v.end(), [](uint8_t x) { return x == 0xee; });
+    };
+    bool ok = b.forward(1, false, false, all) && encode();
+    const int32_t picture = lent();
+    ok &= b.forward(kRows / 3, true, true, all);
+    const int32_t third = lent();
+    ok &= b.forward(1, false, false, all) && encode() && lent() == picture && b.forward(kRows, true, true, all);
+    const int32_t whole = lent();
+    // from a chunk's loan straight to the encoder's, and back to a chunk
+    ok &= encode() && lent() == picture && b.forward(kRows / 3, true, true, all) && lent() == third && b.forward(1, false, false, all) && lent() == 0;
+    check(ok && third > 0 && third < whole && whole <= picture,
+          "a picture's places go back before a chunk takes its own: " + std::to_string(picture) + ", then " + std::to_string(third) + " and " + std::to_string(whole) + " " + b.err);
+}
+
 /// A chunk borrows places while experts from the file are still on their way there.
 void late_lending(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     Bench b(0, -1, model, section, path, 130.0, 150u << 20, kLent);
@@ -468,6 +493,7 @@ int main() {
     moving(-1, large, section, path.string(), 150u << 20, kLent, 130.0);
     if (cards > 1) moving(1, large, section, path.string(), UINT64_MAX, kLent, 115.0);
     lending_by_rows(large, section, path.string());
+    pictures_then_chunks(large, section, path.string());
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
     std::printf("a K/V that grows\n");

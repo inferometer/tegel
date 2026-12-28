@@ -40,6 +40,7 @@ public:
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
         uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
+        uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card (lend_pictures); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
         int device = 0;
@@ -77,6 +78,10 @@ public:
     /// experts used next take them.
     bool ready(int rows, uint64_t bytes, std::string& err);
     uint8_t* lent() const { return lent_at_ + (s_.lent_bytes - lent_now_); }
+    /// The main card's last places for a picture encoder, at least `bytes`, with no work on the stage's streams: their experts
+    /// leave the card as a long chunk's do, and the next ready() gives the places back, empty. Null without `err`: they are too
+    /// few, and nothing has moved.
+    uint8_t* lend_pictures(uint64_t bytes, std::string& err);
     /// The places that long chunks borrow, on every card.
     int64_t lendable() const;
     /// The places that stay when the K/V backs the whole context.
@@ -141,7 +146,7 @@ private:
     /// The place after side i's last.
     int64_t end_of(size_t i) const { return i + 1 < sides_.size() ? sides_[i + 1]->first : slots_; }
     /// Whether an expert in the place keeps its copy in RAM, as the place may be lent or taken.
-    bool lendable(int32_t slot) const { return slot >= side_of(slot).lent_from; }
+    bool lendable(int32_t slot) const { const ExpertSide& s = side_of(slot); return slot >= std::min(s.lent_from, s.picture_from); }
     ExpertSide& side_of(int32_t slot) const { return *sides_[sides_.size() > 1 && slot >= sides_[1]->first ? 1 : 0]; }
     bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }
     uint8_t* on_card(int32_t slot) const { ExpertSide& s = side_of(slot); return s.card.place(slot - s.first); }
@@ -216,7 +221,13 @@ private:
     bool feed_ram_form_ = false;                 ///< this feed's uploaded experts lie in RAM's form on the card
     int64_t slots_ = 0;                          ///< every card's places, the main card's first, those the K/V has taken included
     int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
-    uint64_t lent_now_ = 0;                      ///< bytes of the owner's buffers since the last ready()
+    enum class Loan { None, Chunk, Pictures };
+    /// Gives the last places to a long chunk's buffers of `need` bytes or to the picture encoder, or back to the experts.
+    bool lend(Loan to, uint64_t need, std::string& err);
+    Loan loan_ = Loan::None;                     ///< since the last ready() or lend_pictures()
+    uint64_t lent_now_ = 0;                      ///< bytes of the owner's buffers while a chunk has the loan
+    uint8_t* picture_at_ = nullptr;              ///< the encoder's memory while it has the loan, and its bytes; null: too few places
+    uint64_t picture_room_ = 0;
     uint8_t* lent_at_ = nullptr;                 ///< the owner's, of the longest chunk
     static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them
     std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card with room for it beside every expert, or for too few experts to lend
