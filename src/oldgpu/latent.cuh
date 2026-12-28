@@ -28,6 +28,18 @@ __device__ __forceinline__ float block_sum(float v, float* red, int warps) {
     return r;
 }
 
+/// The largest of every thread's `v`, likewise.
+__device__ __forceinline__ float block_max(float v, float* red, int warps) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float r = red[0];
+    for (int i = 1; i < warps; ++i) r = fmaxf(r, red[i]);
+    __syncthreads();
+    return r;
+}
+
 inline constexpr int kMostPairs = 32;   ///< rotated pairs of a row
 
 /// How a row's pairs turn: pair i by position * inv[i]; a picture's cell by its t, h or w.

@@ -250,7 +250,7 @@ bool Stage::buffers(std::string& err) {
     if (!(mem_.take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && mem_.take(qa_, A * g_.q_lora, what, err) && mem_.take(qan_, A * g_.q_lora, what, err) &&
           mem_.take(qb_, A * H * g_.qk_dim, what, err) && mem_.take(gate_, A * H * g_.v_dim, what, err) && mem_.take(kva_, A * W, what, err) &&
           mem_.take(qcur_, A * H * W, what, err) && mem_.take(osum_, A * H * g_.kv_lora, what, err) &&
-          mem_.take(work, mla::attend_work_bytes(static_cast<int>(H), static_cast<int>(most_cells), static_cast<int>(A)), what, err) &&
+          mem_.take(work, mla::attend_cores_work_bytes(static_cast<int>(H), static_cast<int>(most_cells), static_cast<int>(A)), what, err) &&
           mem_.take(big1_, P * big1, what, err) && mem_.take(big2_, P * static_cast<size_t>(most_ff_), what, err)))
         return false;
     attend_work_ = work;
@@ -528,7 +528,10 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
         cl = {c_.win_first + r0, c_.win_count + r0, nullptr, 0};
         most = static_cast<int>(std::min<int64_t>(pos0 + rows, g_.window));
     }
-    mla::attend(ms, cache, qcur_, cl, l.sinks, rows, most, attend_work_, osum_, stream_);
+    // a long prompt's rows on the FP16 tensor cores where every card of the run has them and the rows are FP16 (the
+    // window layers' always are); else, and for decoded rows and short prompts, the exact FP32 sums
+    if (cores && s_.half_cores && mla::attend_cores_ok(cache)) mla::attend_cores(ms, cache, qcur_, cl, l.sinks, rows, most, attend_work_, osum_, stream_);
+    else mla::attend(ms, cache, qcur_, cl, l.sinks, rows, most, attend_work_, osum_, stream_);
     // the latent sums through each head's value matrix, gated, and out
     basalt::oldgpu::heads_product(l.v_b, osum_, g_.kv_lora, static_cast<int64_t>(l.heads) * g_.kv_lora, qb_, g_.v_dim, v, rows, stream_);
     gate_sigmoid(gate_, qb_, static_cast<int64_t>(rows) * v, stream_);

@@ -1,6 +1,7 @@
 // src/oldgpu/mla.cu - see mla.hpp. Plain FP32 for every family.
 #include "oldgpu/mla.hpp"
 #include "oldgpu/latent.cuh"
+#include "oldgpu/mla_cells.cuh"
 #include "oldgpu/mla_math.hpp"
 
 #include <cuda_fp16.h>
@@ -20,18 +21,6 @@ constexpr int kBatch = 64;   // cells whose weights a block holds at once
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-__device__ __forceinline__ float block_max(float v, float* red) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    float r = red[0];
-#pragma unroll
-    for (int i = 1; i < kWarps; ++i) r = fmaxf(r, red[i]);
-    __syncthreads();
-    return r;
 }
 
 /// Pair i of a row at `pos`.
@@ -112,12 +101,6 @@ __global__ void rotate_kernel(const float* in, int64_t in_head, int64_t in_row, 
 }
 
 // ---- attend -------------------------------------------------------------------------------------------------------------
-__device__ __forceinline__ int cell_of(const Cells& c, int ring, int r, int j) {
-    const int first = c.first[r];
-    if (first < 0) return c.list[static_cast<size_t>(r) * c.stride + j];
-    return ring > 0 ? (first + j) % ring : first + j;
-}
-
 // A block per row (y) and HB heads (x). `work` holds a score, then a weight, for each (row, head, cell).
 template <class R, int HB>
 __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restrict__ q, const uint8_t* __restrict__ cache, Cells cells, int ring,
@@ -157,7 +140,7 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restric
         float* s = wr + static_cast<size_t>(h) * most;
         float top = -INFINITY;
         for (int j = t; j < n; j += kThreads) top = fmaxf(top, s[j]);
-        top = fmaxf(block_max(top, red), sinks[h0 + h]);
+        top = fmaxf(latent::block_max(top, red, kWarps), sinks[h0 + h]);
         float sum = 0.0f;
         for (int j = t; j < n; j += kThreads) {
             const float p = expf(s[j] - top);

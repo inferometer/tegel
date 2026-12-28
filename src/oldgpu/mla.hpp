@@ -81,6 +81,15 @@ size_t attend_work_bytes(int heads, int cells, int rows);
 /// order, then + exp(sink - largest)), and the weighted sum cell after cell with one FMA each, divided by that sum.
 void attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream);
 
+/// attend() for the rows of a long prompt on FP16 tensor cores (mla_cores.cu): the same cells, sinks and outputs, with
+/// the queries as two FP16 halves and the weights rounded to FP16 once. The values agree with attend() within a bound,
+/// not bit for bit; a row still has the same bits in any call. Queries must lie within FP16's range (65,504).
+/// Whether the current card and this cache take it: FP16 tensor cores (sm_75 and later) and FP16 rows.
+bool attend_cores_ok(const Cache& c);
+/// Its scratch: attend()'s and a float for each row and head, so one buffer of this size serves both.
+size_t attend_cores_work_bytes(int heads, int cells, int rows);
+void attend_cores(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream);
+
 // ---- host references (host pointers, double precision inside) -----------------------------------------------------------
 
 /// Value e of a cached row as the kernels read it.

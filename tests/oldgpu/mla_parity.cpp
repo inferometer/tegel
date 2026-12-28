@@ -1,7 +1,8 @@
 // tests/oldgpu/mla_parity.cpp - the latent attention (src/oldgpu/mla.hpp). On the host: the E4M3 codes against a table
 // built from the format's definition, the FP8 scale. Then on every visible card: the cache rows against the reference
 // (FP16 and FP8 rows, text and picture positions, a ring), the rotation, the attention against the reference over a
-// ring and over lists with sinks, and a row's bits independent of the rows beside it. Exit 77 without a card when the
+// ring and over lists with sinks, a row's bits independent of the rows beside it, and on cards with FP16 tensor cores
+// the same attention on them within the bound of its rounded weights. Exit 77 without a card when the
 // host part passed.
 #include "oldgpu/mla.hpp"
 #include "oldgpu/mla_math.hpp"
@@ -169,6 +170,29 @@ void run(const Case& c, unsigned seed) {
         differ += std::memcmp(got.data(), out.data() + static_cast<size_t>(r) * s.heads * s.rank, got.size() * 4) != 0;
     }
     check(differ == 0, name + ": a row alone has the bits it has among others");
+
+    // the tensor-core form: a bound against the reference, and a row's bits its own
+    if (!mla::attend_cores_ok(cache)) return;
+    Dev<float> work_c(mla::attend_cores_work_bytes(s.heads, c.cap, R) / sizeof(float)), d_cores(static_cast<size_t>(R) * s.heads * s.rank);
+    mla::attend_cores(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work_c.p, d_cores.p, nullptr);
+    cu(cudaDeviceSynchronize(), "attend_cores");
+    const std::vector<float> got_c = d_cores.get();
+    // The scores keep FP32's precision through the query's two halves. A weight rounds within 2^-11 of itself, so an output
+    // moves by at most 2^-11 of the largest latent value among the cells; a tenth more for the scores' and the sums' own rounding.
+    double v_max = 0.0, err_c = 0.0;
+    for (size_t cell = 0; cell < cells; ++cell)
+        for (int e = 0; e < s.rank; ++e) v_max = std::max(v_max, std::abs(static_cast<double>(mla::row_value_host(h_cache.data() + cell * rb, c.row, s.rank, s.rot, e))));
+    for (size_t i = 0; i < got_c.size(); ++i) err_c = !(std::abs(got_c[i] - want[i]) <= 1e300) ? INFINITY : std::max(err_c, std::abs(got_c[i] - want[i]));
+    check(err_c <= 1.1 * v_max / 2048.0, name + ": attention on tensor cores against the reference, worst error " + std::to_string(err_c) + " with a bound of " +
+                                             std::to_string(1.1 * v_max / 2048.0));
+    int differ_c = 0;
+    for (int r = 0; r < R; r += std::max(1, R / 5)) {
+        const mla::Cells one{d_first.p + r, d_count.p + r, d_list.p + static_cast<size_t>(r) * c.cap, c.cap};
+        mla::attend_cores(ds, cache, d_q.p + static_cast<size_t>(r) * s.heads * W, one, d_sinks.p, 1, c.cap, work_c.p, d_one.p, nullptr);
+        const std::vector<float> got = d_one.get();
+        differ_c += std::memcmp(got.data(), got_c.data() + static_cast<size_t>(r) * s.heads * s.rank, got.size() * 4) != 0;
+    }
+    check(differ_c == 0, name + ": on tensor cores a row alone has the bits it has among others");
 }
 
 }  // namespace
