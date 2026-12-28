@@ -1,7 +1,7 @@
 // src/oldgpu/pictures.hpp - the picture encoder of a model whose tower reads the shared preprocessor's patches
 // (basalt/vision/preprocess.hpp): the tower's weights wait in RAM and hold nothing of the card. A picture is encoded on the
-// card in memory the model lends for it, or on the CPU when the model has none to lend or the card encoder cannot run;
-// both give the same rows.
+// card in memory the model lends for it, with the products of picture_products.hpp (no cuBLAS), or on the CPU when the
+// model has none to lend.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
@@ -22,8 +22,8 @@ public:
     /// At least so many bytes of the current card for the encoder until done(), or null: the model has none to lend.
     using Room = std::function<uint8_t*(uint64_t bytes)>;
 
-    /// Opens the projector in the pack's `section` and stages its weights. `width`: the model's. `on_card`: the card has
-    /// the encoder's kernels. `threads`: the CPU encoder's.
+    /// Opens the projector in the pack's `section` and stages its weights. `width`: the model's (0: any). `on_card`: false keeps
+    /// every picture on the CPU. `threads`: the CPU encoder's.
     bool open(const core::FileRange& section, const char* projector, int width, bool on_card, int threads, std::string& err);
     bool opened() const { return cpu_ != nullptr; }
     /// RAM the staged weights hold.

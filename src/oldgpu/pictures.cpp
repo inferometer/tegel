@@ -1,18 +1,14 @@
 // src/oldgpu/pictures.cpp - see pictures.hpp.
 #include "oldgpu/pictures.hpp"
 
+#include "oldgpu/picture_products.hpp"
+
 #include "basalt/log.hpp"
-#include "basalt/platform/cublas_library.hpp"
 
 #include <algorithm>
 #include <chrono>
 
 namespace basalt::oldgpu {
-
-namespace {
-// a region no smaller than a typical picture's, so that a request's pictures share one
-constexpr int kUsualTokens = 1024;
-}  // namespace
 
 bool PatchPictures::open(const core::FileRange& section, const char* projector, int width, bool on_card, int threads, std::string& err) {
     if (section.empty() || section.bytes == 0) {
@@ -20,13 +16,14 @@ bool PatchPictures::open(const core::FileRange& section, const char* projector, 
         return false;
     }
     if (!mmproj_.open(section, err, projector)) return false;
-    if (mmproj_.hp().proj != width) {
+    if (width > 0 && mmproj_.hp().proj != width) {
         err = "the vision tower's rows are " + std::to_string(mmproj_.hp().proj) + " wide, the model's " + std::to_string(width);
         return false;
     }
     auto cpu = std::make_unique<vision::CpuEncoder>();
     if (!cpu->init(mmproj_, threads, true, false, err)) return false;
-    if (on_card && platform::cublas_library().loaded) {
+    if (on_card) {
+        use_picture_products();
         auto card = std::make_unique<vision::CudaEncoder>();
         if (!card->stage(mmproj_, true, err) || !card->create(err)) return false;
         card_ = std::move(card);
@@ -43,16 +40,13 @@ bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canva
     const int tokens = std::max(1, (canvas.w / cell) * (canvas.h / cell));
     const auto t0 = std::chrono::steady_clock::now();
     const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-    if (card_ && tokens_ < tokens) {
+    if (card_ && tokens_ < tokens) {   // a region for this picture; a smaller one before it goes back first
         done();
-        const int want = std::max(tokens, kUsualTokens);
-        for (const int n : {want, tokens}) {
-            const uint64_t bytes = card_->arena_bytes(n);
-            uint8_t* at = bytes > 0 && room ? room(bytes) : nullptr;
-            if (at == nullptr) continue;
-            if (!card_->attach(at, bytes, n, err)) return false;
-            tokens_ = n, borrowed_ = bytes;
-            break;
+        const uint64_t bytes = card_->arena_bytes(tokens);
+        uint8_t* at = bytes > 0 && room ? room(bytes) : nullptr;
+        if (at != nullptr) {
+            if (!card_->attach(at, bytes, tokens, err)) return false;
+            tokens_ = tokens, borrowed_ = bytes;
         }
     }
     if (tokens_ >= tokens) {

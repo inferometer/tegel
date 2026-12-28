@@ -6213,7 +6213,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
 bool OldGpuQwen4Runtime::open_pictures() {
     const unsigned cores = std::thread::hardware_concurrency();
     std::string why;
-    if (!pictures_.open(model_file_.range("vision/mmproj"), "qwen3vl_merger", static_cast<int>(gm_.n_embd), core::device_tensor_cores(),
+    if (!pictures_.open(model_file_.range("vision/mmproj"), "qwen3vl_merger", static_cast<int>(gm_.n_embd), true,
                         static_cast<int>(std::max(1u, cores / 2)), why)) {
         err_ = "--vision: " + why;
         return false;
