@@ -280,11 +280,11 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
     for (int i = s_.first; i < s_.last; ++i) {
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
-        if (err = basalt::oldgpu::experts_refused(p.gu_type, p.d_type, true); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
-        const uint64_t up = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
-        if (const uint64_t want = 2 * up + down + basalt::oldgpu::scale_tail(p.gu_type, p.d_type); p.blob_bytes != want)
+        if (err = basalt::oldgpu::experts_refused(p.up_type, p.d_type, true, p.gu_type); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
+        const uint64_t gate = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), up = prefill::mmq::matrix_bytes(p.up_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
+        if (const uint64_t want = gate + up + down + basalt::oldgpu::scale_tail(p.up_type, p.d_type); p.blob_bytes != want)
             return err = "layer " + std::to_string(i) + "'s experts have " + std::to_string(p.blob_bytes) + " bytes, their types take " + std::to_string(want), false;
-        shape.layers.push_back({p.gu_type, p.d_type, p.offset, p.blob_bytes, up, 2 * up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp)});
+        shape.layers.push_back({p.up_type, p.d_type, p.offset, p.blob_bytes, gate, gate + up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp), p.gu_type});
     }
     expert_model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{g_.gate_softcap, g_.up_softcap}, "inkling2",
                                                   chunk_way_ == Way::Cores);

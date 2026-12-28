@@ -81,10 +81,8 @@ def runs(model: dict, report: dict) -> bool:
 def experts_refused(types: list[list[str]], groups: list[list[str]]) -> str:
     """What the program does not read of the experts, by doctor's `expert_types`; empty when it reads all."""
     for gate, up, down in types:
-        if gate != up:
-            return f"one of its layers has the experts' gate rows in {gate} and their up rows in {up}, and Tegel reads only layers where both are the same"
-        if not any(up in g and down in g for g in groups):
-            return f"Tegel does not read experts in {up}" + (f" with {down}" if down != up else "")
+        if not any({gate, up, down} <= set(g) for g in groups):
+            return "Tegel does not read experts in " + " with ".join(dict.fromkeys((gate, up, down)))
     return ""
 
 

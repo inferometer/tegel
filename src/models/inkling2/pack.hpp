@@ -62,6 +62,7 @@ struct TensorRef {
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    int up_type = 0;                       ///< of the up rows; gu_type is the gate rows'
 };
 
 struct Pack {

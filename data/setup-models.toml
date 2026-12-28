@@ -36,7 +36,7 @@ about = "By Alibaba, 35B, for chat, code and agents"
 arch = "qwen4exp"
 gguf = ["qwen4exp", 2048, 41]
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
-revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+revision = "b068eeccbecff93347583944ec4d42bca763b8ce"
 licence = "apache-2.0"
 takes = { context-kib = 21.9, history-kib = 20, card-mib = 584, lent-mib = 410 }
 disk = { state-mib = 63 }
@@ -64,12 +64,23 @@ measured = [
 
 [[models.sizes]]
 quant = "UD-IQ1_S"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"   # the accuracy of the newer file, with gate rows in IQ1 and up rows in IQ2_XS, is not measured yet
 pack-bytes = 21984255228
 expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
 memory = { card = 1531040256, table = 286064640, experts = 7398752256, mlp = 0, ngram = 11520258048 }
 files = [
     { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", bytes = 9752076384, sha256 = "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee" },
     { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-IQ3_XXS"
+pack-bytes = 29534008148
+expert-types = [["IQ3_S", "IQ3_S", "IQ3_S"], ["IQ3_S", "IQ3_S", "IQ4_XS"], ["IQ3_S", "IQ3_S", "Q4_K"], ["IQ3_XXS", "IQ3_XXS", "IQ3_S"]]
+memory = { card = 2054713856, table = 349634560, experts = 14361296896, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", bytes = 17301864544, sha256 = "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4" },
+    { path = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
 [[models.sizes]]
@@ -84,12 +95,13 @@ files = [
 
 [[models.sizes]]
 quant = "UD-Q6_K"
+pack = "Qwen4-35B-A3B-UD-Q6_K-v3.5.basalt"             # a pack of the file before Unsloth Dynamic v3.5 keeps its name
 pack-bytes = 51231141527
 expert-types = [["Q5_K", "Q5_K", "Q6_K"], ["Q6_K", "Q6_K", "Q6_K"]]
 memory = { card = 2521944576, table = 417177600, experts = 25283264512, mlp = 0, ngram = 21760487424 }
 files = [
-    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", bytes = 29186981984, sha256 = "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a" },
-    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
+    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", to = "UD-Q6_K-v3.5/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", bytes = 29186981984, sha256 = "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745" },
+    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", to = "UD-Q6_K-v3.5/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
 ]
 
 [[models.sizes]]
