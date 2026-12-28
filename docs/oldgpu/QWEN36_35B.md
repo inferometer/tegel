@@ -107,11 +107,17 @@ layer of width 256, 8 or 64 experts, 2 used a row, random Q8_0 weights). On an R
 
 The same checks passed on an RTX 2070 SUPER (sm_75), with 77 % of the experts off the card in the third.
 
+After the long chunks' buffers moved out of the stage's own memory, the test passed again on the RTX 3070 (25 checks), with two additions:
+what `--gpu-mode auto` asks of a card, to the byte, and a card that holds 23 % of the experts while it reads 1,024 tokens at a time, which
+gave the bits of the card that holds all. In every load of that run the long chunks' buffers had memory of their own: the tiny pack's
+experts are too few to borrow places from, and the test's output says so. Experts' places borrowed for a chunk have therefore not run in
+this runtime (the shared tier's code for it is tested with Nemotron Cascade 3 and NemoChonk).
+
 `oldgpu_routing_parity` checks the gated sum against a double-precision definition and the card against the host, bit for bit, and
 `oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; both passed on an RTX 3070 and an RTX 2070 SUPER.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
-Not checked: the real model in any way; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
+Not checked: the real model in any way; long chunks' buffers in borrowed places (above); an RTX 20 card since that change; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
 expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
 
 **Owed before any speed figure:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written
