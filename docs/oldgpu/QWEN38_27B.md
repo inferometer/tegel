@@ -63,8 +63,9 @@ The arithmetic goes by how many prompt tokens are read in one go, which is what 
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
 - Up to 64 tokens, and every generated token, have one of two arithmetics, fixed when the model loads. With every MLP on RTX 20 or
-  RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 8 bits, a scale every 32 values, and add up in integers
-  ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other products are FP32. With MLPs in host memory
+  RTX 30 cards, the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of 8 bits, a scale
+  every 32 values, and add up in integers ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other
+  products are FP32. With MLPs in host memory
   or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
   layers are cut, and with or without drafting.
   UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
@@ -75,6 +76,16 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   +0.002); first choice right 91.07 and 91.06 %, bound -0.09 points (limit -0.3); the 5 conversations of 16,000 tokens and more:
   +0.00049 and 0.00. The BF16 reference was made layer by layer with the release's own code (transformers 5.27.1, its sha256
   4afa81d7b148e83f); the conversations' replies are Muse Glimmer's words, not this model's, the same for both sides.
+  That was with the types IQ1 to IQ3 only. With IQ4, the K types and the head in 8 bits too, the prompt's recurrence in chunks
+  ([30](TECHNIQUES.md#30-recurrence-in-chunks-on-tensor-cores)) and Q3_K's re-laid tile (42), the same card, file and settings,
+  before, llama.cpp b13708, after, after, llama.cpp, before (5524375f57b2, and 574bc54175fe, a build that also held the add and
+  norm in one launch and a read-ahead for BF16 rows that is not in the tree): reading 2,048 tokens 711 and 733 tok/s before, 808
+  and 806 after, llama.cpp 776 and 765; reading 8,192: 707 and 710, 779 and 778, llama.cpp 776 and 770. Writing after 2,048
+  tokens: 42.38 and 43.87 ms a token before, 40.10 and 40.25 after, llama.cpp 39.63 and 40.37; after 8,192: 44.21 and 44.79, 41.16
+  and 41.19, llama.cpp 40.93 and 41.33. The price of the three together against the rows before, same reference and
+  conversations: KL divergence 0.05646 against 0.05624, bound of the difference +0.00037; first choice right 90.99 and 91.06 %,
+  bound -0.18 points; the 5 conversations of 16,000 tokens and more: bound -0.00047 and -0.07 points. The gate ran on UD-IQ3_XXS:
+  a type that only another file of this model holds passed the kernel test and no gate of its own.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.

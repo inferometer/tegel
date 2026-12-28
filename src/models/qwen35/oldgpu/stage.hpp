@@ -20,6 +20,7 @@
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
 #include "oldgpu/gdn.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 #include "oldgpu/host_mlp.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
@@ -283,6 +284,7 @@ private:
     float *raw_log_ = nullptr, *h_log_ = nullptr, *ab_log_ = nullptr;   ///< [recurrent layers][window rows]
     float *turns_ = nullptr;
     void* attend_scratch_ = nullptr;
+    uint8_t* gdn_chunks_ = nullptr;   ///< the scratch of gdn_chunk.hpp for a piece; null: the row form reads prompts too
     float* hidden_ = nullptr;                ///< the last forward's rows through the output norm, the last stage's
     int64_t forward_pos_ = 0;
     int forward_rows_ = 0;                   ///< 0: hidden_ holds none

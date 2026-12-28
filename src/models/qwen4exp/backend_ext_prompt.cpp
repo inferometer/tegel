@@ -1,7 +1,7 @@
 // src/models/qwen4exp/backend_ext_prompt.cpp - see backend_ext_prompt.hpp.
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_bf16_cores.hpp"
-#include "models/qwen4exp/backend_ext_gdn_chunk.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_hc_chunk.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
@@ -99,7 +99,7 @@ void load_prompt(const Products& p) {
         tiles(e.down_fmt, e.n_embd, true);
     }
     load_block_kernels();
-    if (p.gdn_chunks) load_gdn_chunk();
+    if (p.gdn_chunks) basalt::oldgpu::load_gdn_chunk();
     if (p.hc_cores) load_hc_chunk();
     if (p.bf16_cores) load_bf16_cores();
     load_qsa_kernels(a.kv_mode);
