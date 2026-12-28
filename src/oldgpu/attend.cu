@@ -63,10 +63,11 @@ __device__ __forceinline__ float norm_turn(const float* x, const float* norm, fl
 /// A block a head of a row.
 __global__ void store_kernel(Shape s, Cache c, const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ k_norm, int64_t pos0) {
     const int t = threadIdx.x, g = blockIdx.x;
-    const size_t r = blockIdx.y, from = (r * s.kv_heads + g) * kDim, to = (g * c.cells + pos0 + r) * kDim + t;
+    const size_t r = blockIdx.y, from = (r * s.kv_heads + g) * kDim;
+    const int64_t to = (pos0 + static_cast<int64_t>(r)) * kDim + t;
     const float x = norm_turn(k + from, k_norm, s.eps, reinterpret_cast<const float2*>(s.turn) + (pos0 + r) * (s.rot / 2), s.rot / 2);
-    c.k[to] = __half_as_ushort(__float2half_rn(x));
-    c.v[to] = __half_as_ushort(__float2half_rn(v[from + t]));
+    head_keys(c, g)[to] = __half_as_ushort(__float2half_rn(x));
+    head_values(c, g)[to] = __half_as_ushort(__float2half_rn(v[from + t]));
 }
 __global__ void queries_kernel(Shape s, const float* __restrict__ qg, const float* __restrict__ q_norm, int64_t pos0, float* __restrict__ q) {
     const size_t r = blockIdx.y, i = r * s.heads + blockIdx.x;
@@ -154,8 +155,8 @@ __global__ void attend_kernel(Shape s, Cache c, const float* __restrict__ q, int
                                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
-    const uint4* keys = reinterpret_cast<const uint4*>(c.k + (g * c.cells + k0) * kDim);
-    const uint4* values = reinterpret_cast<const uint4*>(c.v + (g * c.cells + k0) * kDim);
+    const uint4* keys = reinterpret_cast<const uint4*>(head_keys(c, g) + k0 * kDim);
+    const uint4* values = reinterpret_cast<const uint4*>(head_values(c, g) + k0 * kDim);
     float o[K][8] = {}, top[K / 2], sum[K / 2] = {};
 #pragma unroll
     for (int i = 0; i < K / 2; ++i) top[i] = -FLT_MAX;

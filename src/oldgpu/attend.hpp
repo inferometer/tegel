@@ -14,11 +14,20 @@ constexpr int kMaxPer = 8;       ///< query heads a key/value head has at most
 constexpr int kFewRows = 64;     ///< up to here a row's bits are its own, on every card
 
 /// A layer's cache: FP16 [kv_heads][cells][256], keys normed and turned to their positions.
+/// A cache whose heads were reserved one by one (a K/V that grows, core::PooledKv) names the way from a head to the next:
+/// k_next and v_next values (of 16 bits) from head g's first cell to head g + 1's, which may be negative; 0: the heads lie end
+/// to end. Heads reserved apart lie at one distance only when there are two of them, which is what such a cache may have.
 struct Cache {
     uint16_t *k = nullptr, *v = nullptr;
     int64_t cells = 0;
+    int64_t k_next = 0, v_next = 0;
     static size_t values(int kv_heads, int64_t cells) { return static_cast<size_t>(kv_heads) * static_cast<size_t>(cells) * kDim; }   ///< of k, and of v
 };
+#if defined(__CUDACC__)
+/// Head g's first key and its first value, in a kernel.
+__device__ __forceinline__ uint16_t* head_keys(const Cache& c, int g) { return c.k + static_cast<int64_t>(g) * (c.k_next != 0 ? c.k_next : c.cells * kDim); }
+__device__ __forceinline__ uint16_t* head_values(const Cache& c, int g) { return c.v + static_cast<int64_t>(g) * (c.v_next != 0 ? c.v_next : c.cells * kDim); }
+#endif
 struct Shape {
     int heads = 0, kv_heads = 0;
     float eps = 0.0f;                ///< of the norms

@@ -39,4 +39,12 @@ void route_rows_host(const RouteRule& rule, const float* logits, int rows, int32
 void combine_pairs(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k, int n, float* out,
                    void* stream);
 
+/// combine_pairs for a layer with a shared expert whose share a gate decides (Qwen3.6): out[r] = the sum above, then one more
+/// FMA, + sigmoid(gate[r * gate_stride]) * extra[r], with extra [rows][n] on the card; `out` may be `extra`. The gate's logit
+/// is a float of each row of the router's product (RouteRule::stride). The sigmoid is expert_math's 1 / one_plus_exp_neg, so
+/// combine_pairs_gated_host, with every pair in host memory at `pairs`, gives the card's bits.
+void combine_pairs_gated(const float* e, const float* host, const uint8_t* off, const float* w, const float* gate, int gate_stride, const float* extra,
+                         int rows, int k, int n, float* out, void* stream);
+void combine_pairs_gated_host(const float* pairs, const float* w, const float* gate, int gate_stride, const float* extra, int rows, int k, int n, float* out);
+
 }  // namespace basalt::oldgpu

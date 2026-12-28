@@ -283,7 +283,29 @@ void attend(int rows, int64_t pos0) {
         return same;
     };
     expect(shares(false, few), name + ": a share of the heads alone has the bits it has among all");
+    /// Heads reserved apart, as a K/V that grows a head at a time has them (Cache::k_next, v_next): the second head's cells
+    /// begin past the first's, by another way for the keys than for the values.
+    const size_t head = attention::Cache::values(1, cells), gap_k = 3 * n(D) + 2, gap_v = 7 * n(D);
+    Dev<uint16_t> a_ck(n(kv) * (head + gap_k)), a_cv(n(kv) * (head + gap_v));
+    attention::Cache apart{a_ck.p, a_cv.p, cells};
+    apart.k_next = static_cast<int64_t>(head + gap_k), apart.v_next = static_cast<int64_t>(head + gap_v);
+    attention::store(s, apart, d_k.p, d_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
+    const auto with_apart = [&](bool cores) {
+        attention::queries(s, d_qg.p, d_qn.p, pos0, rows, q.p, nullptr);
+        attention::attend(s, apart, q.p, d_qg.p, pos0, rows, cores, scratch.p, out.p, nullptr);
+        return out.host();
+    };
+    {
+        const std::vector<uint16_t> all_k = ck.host(), all_v = cv.host(), got_k = a_ck.host(), got_v = a_cv.host();
+        bool same = true;
+        for (size_t h = 0; h < n(kv); ++h)
+            same = same && std::memcmp(got_k.data() + h * (head + gap_k), all_k.data() + h * head, head * 2) == 0 &&
+                   std::memcmp(got_v.data() + h * (head + gap_v), all_v.data() + h * head, head * 2) == 0;
+        expect(same, name + ": heads reserved apart hold the cells of heads end to end");
+    }
+    expect(with_apart(false) == few, name + ": heads reserved apart give the same bits");
     if (!attention::has_cores()) return;
+    expect(with_apart(true) == [&] { run(0, rows, true); return out.host(); }(), name + ", a prompt's: heads reserved apart give the same bits");
     run(0, rows, true);
     const Floats prompt = out.host();
     expect_near(prompt, want, 2e-3, name + ", a prompt's");

@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,108 @@ void host_tables() {
     }
 }
 
+// Qwen3.6's layer: softmax over 256 logits of a product that carries the shared expert's gate as float 256 of each row, the
+// 8 largest over their sum; then the pairs' weighted sum and the gated shared expert. Against the model's definition in
+// double precision (Basalt's kernels/moe_ffn.hpp: probabilities over all experts, the chosen ones divided by their sum,
+// which its clamp at 2^-14 never reaches with 8 of 256).
+void host_gated() {
+    std::mt19937 rng(36u);
+    std::normal_distribution<float> bell(0.0f, 3.0f);
+    const int rows = 64, n = 256, k = 8, stride = 257, width = 96;
+    std::vector<float> l(static_cast<size_t>(rows) * stride);
+    for (float& v : l) v = bell(rng);
+    RouteRule u;
+    u.gate = Gate::softmax, u.n_expert = n, u.k = k, u.stride = stride;
+    std::vector<int32_t> ids(static_cast<size_t>(rows) * k);
+    std::vector<float> w(ids.size()), pairs(ids.size() * width), extra(static_cast<size_t>(rows) * width), out(extra.size());
+    route_rows_host(u, l.data(), rows, ids.data(), w.data());
+    for (float& v : pairs) v = bell(rng);
+    for (float& v : extra) v = bell(rng);
+    combine_pairs_gated_host(pairs.data(), w.data(), l.data() + n, stride, extra.data(), rows, k, width, out.data());
+    double worst_w = 0.0, worst = 0.0;
+    bool order = true;
+    for (int r = 0; r < rows; ++r) {
+        const float* row = l.data() + static_cast<size_t>(r) * stride;
+        double top = -1e30, all = 0.0, chosen = 0.0;
+        for (int e = 0; e < n; ++e) top = std::max(top, static_cast<double>(row[e]));
+        for (int e = 0; e < n; ++e) all += std::exp(row[e] - top);
+        for (int j = 0; j < k; ++j) {
+            const int32_t id = ids[static_cast<size_t>(r) * k + j];
+            chosen += std::exp(row[id] - top) / all;
+            if (j > 0) order = order && row[id] <= row[ids[static_cast<size_t>(r) * k + j - 1]];
+            int larger = 0;
+            for (int e = 0; e < n; ++e) larger += row[e] > row[id];
+            order = order && larger <= j;
+        }
+        order = order && chosen > 1.0 / 16384.0;
+        const double share = 1.0 / (1.0 + std::exp(-static_cast<double>(row[n])));
+        for (int j = 0; j < k; ++j) worst_w = std::max(worst_w, std::fabs(std::exp(row[ids[static_cast<size_t>(r) * k + j]] - top) / all / chosen - w[static_cast<size_t>(r) * k + j]));
+        for (int i = 0; i < width; ++i) {
+            double want = 0.0;
+            for (int j = 0; j < k; ++j) want += static_cast<double>(w[static_cast<size_t>(r) * k + j]) * pairs[(static_cast<size_t>(r) * k + j) * width + i];
+            want += share * extra[static_cast<size_t>(r) * width + i];
+            worst = std::max(worst, std::fabs(want - out[static_cast<size_t>(r) * width + i]));
+        }
+    }
+    check(order, "Qwen3.6's rule: the 8 largest of 256, largest first, their sum above the clamp");
+    check(worst_w < 2e-6, "Qwen3.6's rule: weights are the probabilities over their sum (worst " + std::to_string(worst_w) + ")");
+    check(worst < 2e-4, "the gated sum: pairs by their weights plus sigmoid(gate) times the shared expert (worst " + std::to_string(worst) + ")");
+    std::vector<float> in_place = extra;   // out may be extra
+    combine_pairs_gated_host(pairs.data(), w.data(), l.data() + n, stride, in_place.data(), rows, k, width, in_place.data());
+    check(std::memcmp(in_place.data(), out.data(), out.size() * 4) == 0, "the gated sum in place");
+}
+
+// The card's gated sum against the host's, bit for bit: pairs on the card and in mapped host memory, out apart and in place.
+void card_gated(int device) {
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    std::mt19937 rng(3600u + static_cast<unsigned>(device));
+    std::normal_distribution<float> bell(0.0f, 4.0f);
+    for (const int k : {1, 8, 16})
+        for (const int width : {256, 2048, 2304})
+            for (const int rows : {1, 7, 700}) {
+                const int stride = 257;
+                const size_t P = static_cast<size_t>(rows) * k, N = static_cast<size_t>(width);
+                std::vector<float> pairs(P * N), w(P), gate(static_cast<size_t>(rows) * stride), extra(static_cast<size_t>(rows) * N), want(extra.size()), got(extra.size());
+                std::vector<uint8_t> off(P);
+                for (float& v : pairs) v = bell(rng);
+                for (float& v : w) v = 0.1f * bell(rng);
+                for (float& v : gate) v = 3.0f * bell(rng);   // far tails of the sigmoid too
+                for (float& v : extra) v = bell(rng);
+                for (uint8_t& o : off) o = rng() % 3 == 0;
+                combine_pairs_gated_host(pairs.data(), w.data(), gate.data() + 256, stride, extra.data(), rows, k, width, want.data());
+                float *de = nullptr, *dw = nullptr, *dg = nullptr, *dx = nullptr, *dout = nullptr, *mapped = nullptr;
+                uint8_t* doff = nullptr;
+                cu(cudaMalloc(reinterpret_cast<void**>(&de), P * N * 4), "pairs");
+                cu(cudaHostAlloc(reinterpret_cast<void**>(&mapped), P * N * 4, cudaHostAllocMapped), "host pairs");
+                cu(cudaMalloc(reinterpret_cast<void**>(&dw), P * 4), "weights");
+                cu(cudaMalloc(reinterpret_cast<void**>(&dg), gate.size() * 4), "gate");
+                cu(cudaMalloc(reinterpret_cast<void**>(&dx), extra.size() * 4), "extra");
+                cu(cudaMalloc(reinterpret_cast<void**>(&dout), extra.size() * 4), "out");
+                cu(cudaMalloc(reinterpret_cast<void**>(&doff), P), "off");
+                // a pair lies where `off` says, and rubbish in the other place
+                std::vector<float> on_card(P * N, 1e30f);
+                std::fill(mapped, mapped + P * N, -1e30f);
+                for (size_t p = 0; p < P; ++p) std::copy_n(pairs.data() + p * N, N, (off[p] ? mapped : on_card.data()) + p * N);
+                cu(cudaMemcpy(de, on_card.data(), P * N * 4, cudaMemcpyHostToDevice), "upload");
+                cu(cudaMemcpy(dw, w.data(), P * 4, cudaMemcpyHostToDevice), "upload");
+                cu(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice), "upload");
+                cu(cudaMemcpy(dx, extra.data(), extra.size() * 4, cudaMemcpyHostToDevice), "upload");
+                cu(cudaMemcpy(doff, off.data(), P, cudaMemcpyHostToDevice), "upload");
+                const std::string name = "card " + std::to_string(device) + ": the gated sum, k " + std::to_string(k) + ", width " + std::to_string(width) + ", rows " + std::to_string(rows);
+                combine_pairs_gated(de, mapped, doff, dw, dg + 256, stride, dx, rows, k, width, dout, stream);
+                cu(cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, stream), "out");
+                cu(cudaStreamSynchronize(stream), "sync");
+                check(std::memcmp(got.data(), want.data(), got.size() * 4) == 0, name);
+                combine_pairs_gated(de, mapped, doff, dw, dg + 256, stride, dx, rows, k, width, dx, stream);
+                cu(cudaMemcpyAsync(got.data(), dx, got.size() * 4, cudaMemcpyDeviceToHost, stream), "out");
+                cu(cudaStreamSynchronize(stream), "sync");
+                check(std::memcmp(got.data(), want.data(), got.size() * 4) == 0, name + ", in place");
+                cudaFree(de), cudaFree(dw), cudaFree(dg), cudaFree(dx), cudaFree(dout), cudaFree(doff), cudaFreeHost(mapped);
+            }
+    cudaStreamDestroy(stream);
+}
+
 void card_parity(int device) {
     cudaStream_t stream = nullptr;
     cu(cudaStreamCreate(&stream), "stream");
@@ -138,6 +241,7 @@ void card_parity(int device) {
 
 int main() {
     host_tables();
+    host_gated();
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) {
         std::printf("routing_parity: no card; the host tables %s\n", failures == 0 ? "passed" : "FAILED");
@@ -149,6 +253,7 @@ int main() {
         cu(cudaGetDeviceProperties(&prop, c), "properties");
         std::printf("card %d: %s\n", c, prop.name);
         card_parity(c);
+        card_gated(c);
     }
     std::printf("routing_parity: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;

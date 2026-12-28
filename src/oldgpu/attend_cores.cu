@@ -78,7 +78,7 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
     // while the softmax runs a lane has a query, which reads the cells up to its own row's
     const int over = warp % kOver, query = warp / kOver * 32 + lane;
     const int64_t own = pos0 + min(first + query, all - 1) / per + 1, end = pos0 + (min(first + kCoreQueries, all) - 1) / per + 1;
-    const uint16_t *ck = c.k + g * c.cells * kDim, *cv = c.v + g * c.cells * kDim;
+    const uint16_t *ck = head_keys(c, g), *cv = head_values(c, g);
     float top = -FLT_MAX, sum = 0.0f;
     float o[2][4][4] = {};     // [16 queries][8 values]
     for (int64_t k0 = 0; k0 < end; k0 += kKeys) {

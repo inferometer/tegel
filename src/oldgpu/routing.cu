@@ -153,6 +153,26 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
     }
 }
 
+// combine_kernel with the gated term; a thread reads extra's value before it writes out's, so the two may be one buffer
+__global__ void combine_gated_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
+                                     const float* __restrict__ w, const float* __restrict__ gate, int gate_stride, const float* extra, int k, int n,
+                                     float* out) {
+    const size_t r = blockIdx.x;
+    const float* from[kMost];
+    float wj[kMost];
+    for (int j = 0; j < k; ++j) {
+        const size_t p = r * k + j;
+        from[j] = (off[p] ? host : e) + p * n;
+        wj[j] = w[p];
+    }
+    const float share = 1.0f / backend::expert_math::one_plus_exp_neg(gate[r * static_cast<size_t>(gate_stride)]);
+    for (int i = threadIdx.x; i < n; i += kThreads) {
+        float s = 0.0f;
+        for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
+        out[r * n + i] = fmaf(share, extra[r * n + i], s);
+    }
+}
+
 }  // namespace
 
 void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids, float* weights,
@@ -177,6 +197,14 @@ void combine_pairs(const float* e, const float* host, const uint8_t* off, const 
     if (k > kMost) throw std::runtime_error("combine_pairs: too many experts a row");
     combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, n, out);
     check("combine_pairs");
+}
+
+void combine_pairs_gated(const float* e, const float* host, const uint8_t* off, const float* w, const float* gate, int gate_stride, const float* extra,
+                         int rows, int k, int n, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMost || gate_stride < 1) throw std::runtime_error("combine_pairs_gated: too many experts a row, or no gate");
+    combine_gated_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, gate, gate_stride, extra, k, n, out);
+    check("combine_pairs_gated");
 }
 
 }  // namespace basalt::oldgpu

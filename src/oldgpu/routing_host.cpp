@@ -53,4 +53,17 @@ void route_rows_host(const RouteRule& u, const float* logits, int rows, int32_t*
     }
 }
 
+void combine_pairs_gated_host(const float* pairs, const float* w, const float* gate, int gate_stride, const float* extra, int rows, int k, int n, float* out) {
+    if (k < 1 || k > 16 || gate_stride < 1) throw std::runtime_error("combine_pairs_gated: too many experts a row, or no gate");
+    const size_t N = static_cast<size_t>(n), K = static_cast<size_t>(k);
+    for (size_t r = 0; r < static_cast<size_t>(rows); ++r) {
+        const float share = 1.0f / em::one_plus_exp_neg(gate[r * static_cast<size_t>(gate_stride)]);
+        for (size_t i = 0; i < N; ++i) {
+            float s = 0.0f;
+            for (size_t j = 0; j < K; ++j) s = std::fmaf(w[r * K + j], pairs[(r * K + j) * N + i], s);
+            out[r * N + i] = std::fmaf(share, extra[r * N + i], s);
+        }
+    }
+}
+
 }  // namespace basalt::oldgpu
