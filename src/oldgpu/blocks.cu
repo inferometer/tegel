@@ -36,18 +36,32 @@ __device__ __forceinline__ float block_max(float x) {
     return over_block(x, [](float a, float b) { return fmaxf(a, b); });
 }
 
-/// A block a row, a thread every 256th value.
+/// A block a row, a thread every 256th value. The loops have the widest row's length, so that a thread's values are
+/// registers and its reads are all under way at once: with the row's own length they went one after the other.
 __global__ void add_norm_kernel(float* __restrict__ x, const float* __restrict__ update, const float* __restrict__ weight, int n, float eps, float* __restrict__ out, int ld_out) {
+    constexpr int kMost = kLimit / kThreads;
     const int t = threadIdx.x, k = n / kThreads;
     const size_t at = static_cast<size_t>(blockIdx.x) * n + t;
-    float v[kLimit / kThreads], sum = 0.0f;
-    for (int i = 0; i < k; ++i) v[i] = x[at + i * kThreads];
-    if (update != nullptr)
-        for (int i = 0; i < k; ++i) x[at + i * kThreads] = v[i] += update[at + i * kThreads];
-    for (int i = 0; i < k; ++i) sum = fmaf(v[i], v[i], sum);
+    float v[kMost], u[kMost], w[kMost], sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kMost; ++i) v[i] = i < k ? x[at + i * kThreads] : 0.0f;
+#pragma unroll
+    for (int i = 0; i < kMost; ++i) w[i] = i < k ? weight[i * kThreads + t] : 0.0f;
+    if (update != nullptr) {
+#pragma unroll
+        for (int i = 0; i < kMost; ++i) u[i] = i < k ? update[at + i * kThreads] : 0.0f;
+#pragma unroll
+        for (int i = 0; i < kMost; ++i)
+            if (i < k) x[at + i * kThreads] = v[i] += u[i];
+    }
+#pragma unroll
+    for (int i = 0; i < kMost; ++i)
+        if (i < k) sum = fmaf(v[i], v[i], sum);
     const float inv = 1.0f / sqrtf(block_sum(sum) / static_cast<float>(n) + eps);
     float* to = out + static_cast<size_t>(blockIdx.x) * ld_out + t;
-    for (int i = 0; i < k; ++i) to[i * kThreads] = v[i] * inv * weight[i * kThreads + t];
+#pragma unroll
+    for (int i = 0; i < kMost; ++i)
+        if (i < k) to[i * kThreads] = v[i] * inv * w[i];
 }
 
 __global__ void add_kernel(float* __restrict__ x, const float* __restrict__ update, int64_t count) {

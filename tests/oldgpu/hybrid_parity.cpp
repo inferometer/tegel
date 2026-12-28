@@ -2,6 +2,7 @@
 // visible card, and the bits of rows that come in one call or in several.
 #include "oldgpu/attend.hpp"
 #include "oldgpu/blocks.hpp"
+#include "backend/common/mx_gemm.hpp"
 #include "oldgpu/gdn.hpp"
 
 #include <cuda_fp16.h>
@@ -355,6 +356,28 @@ void bench() {
         line("gated delta net, the inputs", [&](int rows) { gdn::inputs(s, w, raw.p, history.p, rows, h.p, nullptr); });
         line("gated delta net, the scan", [&](int rows) { gdn::scan(s, w, h.p, ab.p, state.p, state.p, rows, o.p, nullptr); });
         line("gated delta net, the close", [&](int rows) { gdn::close(s, w, z.p, rows, o.p, nullptr); });
+        {   // the two gates' rows: BF16, 2 HV x E
+            const std::vector<float> wf = normal(n(2 * HV) * E, 0.0f, 0.02f);
+            std::vector<uint16_t> wb(wf.size());
+            for (size_t i = 0; i < wf.size(); ++i) {
+                uint32_t b;
+                std::memcpy(&b, &wf[i], 4);
+                wb[i] = static_cast<uint16_t>(b >> 16);
+            }
+            Dev<uint16_t> dw(wb);
+            Dev<float> gx(normal(n(kMost) * E)), gy(n(kMost) * n(2 * HV));
+            basalt::backend::mx::Bf16 m{dw.p, 2 * HV, E, 0};
+            basalt::backend::mx::bf16_top(wb.data(), m);
+            std::string err;
+            line("the gates' BF16 rows", [&](int rows) { basalt::backend::mx::bf16_rows(nullptr, m, gx.p, gy.p, rows, err); });
+            uint32_t bits = 2166136261u;
+            for (const float f : gy.host()) {
+                uint32_t b;
+                std::memcpy(&b, &f, 4);
+                bits = (bits ^ b) * 16777619u;
+            }
+            std::printf("  the gates' BF16 rows, bits of %d rows: %08x\n", kMost, bits);
+        }
     }
     {
         Dev<float> turn(n(kDepth + kMost) * 64), norm(normal(attention::kDim, 1.0f, 0.1f));
@@ -372,6 +395,18 @@ void bench() {
     }
     Dev<float> x(normal(n(kMost) * E)), u(x.n), w(normal(E)), gate(normal(n(kMost) * 17408)), up(gate.n);
     line("add and norm", [&](int rows) { basalt::oldgpu::add_norm(x.p, u.p, w.p, rows, E, 1e-6f, up.p, nullptr); });
+    {   // the bits of one call on fresh rows, to compare two builds
+        Dev<float> fx(normal(n(kMost) * E)), fu(normal(n(kMost) * E)), fo(fx.n);
+        basalt::oldgpu::add_norm(fx.p, fu.p, w.p, kMost, E, 1e-6f, fo.p, nullptr);
+        uint32_t bits = 2166136261u;
+        for (const Floats& v : {fx.host(), fo.host()})
+            for (const float f : v) {
+                uint32_t b;
+                std::memcpy(&b, &f, 4);
+                bits = (bits ^ b) * 16777619u;
+            }
+        std::printf("  add and norm, bits of %d rows: %08x\n", kMost, bits);
+    }
     line("SwiGLU", [&](int rows) { basalt::oldgpu::swiglu(gate.p, up.p, static_cast<int64_t>(rows) * 17408, nullptr); });
     cudaEventDestroy(a), cudaEventDestroy(b);
 }
