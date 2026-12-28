@@ -129,4 +129,14 @@ MLPs in host memory (not timed). With 131,072 none starts, and the error says ho
 
 ## Not there yet
 
-One conversation at a time, no images, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
+
+## Pictures and video
+
+New, and not run on a card yet: `--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
+0.93 GB; `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`). The tower's weights wait in RAM. A request's pictures are
+encoded on the first card: in its free memory when 256 MiB more than the encoder needs are free, else in the end of the KV cache, whose
+cells of the conversation wait in RAM meanwhile and come back before the model runs; a KV cache smaller than the encoder's need (about
+1.1 GiB, 17,000 positions) leaves the CPU encoder. Picture cells take the three-axis rotary positions of the release, and a saved
+conversation names its pictures, so states of a start with `--vision` and of one without do not mix. Video comes as groups of two frames
+through the same encoder.
