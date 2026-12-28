@@ -13,6 +13,7 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRef
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.prompt import CLIP_KEY, CTX_SLACK, LIMIT_KEY, REPLY_KEY, PromptText
+from serve.read_ahead import watched
 from serve.markup import TOOL_RETRY_MIN_ROOM, RepeatedText, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -47,6 +48,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         self.monitor = primary.monitor
         self.request_ctx = primary.request_ctx
 
+    @watched
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None, stream_tools: bool = True, pin_session: bool = False, on_taken=None) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).

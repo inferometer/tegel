@@ -1,6 +1,7 @@
 """A single run: one request on the engine's request line."""
 from __future__ import annotations
 
+import contextlib
 import queue
 import time
 
@@ -80,6 +81,18 @@ class EngineSolo:
                 ids, max_new = [*ids, *out], int(max_new) - len(out)
                 if max_new < 1:
                     return
+
+    def read_ahead(self, prompt: PromptText, drop: int) -> None:
+        """How the next prompt will begin, all but its last `drop` tokens. The engine reads that while no request is there,
+        and answers nothing."""
+        run, words = self._run, f"ahead={int(drop)}"
+        if self.info.get("text_prompt"):
+            payload = f"GENT 1 {words} {len(prompt.text.encode('utf-8'))}{prompt.header_words()}\n{prompt.text}"
+        else:
+            payload = f"GEN 1 {words} {','.join(str(int(t)) for t in prompt.ids())}\n"
+        with contextlib.suppress(OSError, ValueError, AttributeError), run.wlock:    # an engine that ended needs nothing
+            run.proc.stdin.write(payload)
+            run.proc.stdin.flush()
 
     def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session, stamps=None):
         run = self._run

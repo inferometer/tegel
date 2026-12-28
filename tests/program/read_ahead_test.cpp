@@ -33,7 +33,7 @@ struct Case {
     std::vector<uint64_t> cells() const { return {s.model.cell.begin(), s.model.cell.begin() + (std::ptrdiff_t) s.rt->live.size()}; }
     /// The server's word on how the next prompt begins, and the idle engine.
     void foresee(const Tokens& next) {
-        s.rt->in_lines.push_back(Server::line("GEN 1 ahead=1", next));
+        s.rt->in_lines.push_back(Server::line("GEN 1 ahead=2", with(next, {5, 5})));
         check(s.rt->dispatch() == Flow::next, "the word on the next prompt is taken");
         s.rt->read_ahead();
     }

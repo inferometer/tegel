@@ -53,6 +53,7 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
 }  // namespace
 
 bool Runtime::is_request_line(const std::string& line) {
+    if (line.rfind("GEN 1 ahead=", 0) == 0) return false;   // nobody waits for it (read_ahead.hpp)
     return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
            line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
            line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
