@@ -145,6 +145,30 @@ The model has run on these cards:
 - Results from other pairs of cards are welcome on Inferometer: [`tegel bench`](../community.md) takes the same flags and uploads the
   run. Trouble with a pair goes to the [issues](https://github.com/inferometer/tegel/issues).
 
+## Several chats at once
+
+- **`--max-running N`** (2 to 4, with `--serve`) holds N conversations on the cards and runs their requests at the same
+  time. Without the flag, or with 1, nothing changes: one conversation, the same bits, the same memory.
+- **What a chat owns:** its position, its convolution inputs, its windows' rings and its caches of the full layers. A change
+  of chat swaps which of them the layers work on and copies nothing.
+- **How they run:** the requests take turns, one window of tokens each, so the chats share the speed of one. It is for
+  several clients that should not wait for each other's whole answers, not for more tokens a second. A prompt is still
+  read in one piece: the others wait for it.
+- **Same output:** a chat gives the tokens it gives alone. Checked on a GTX 1080 (PCIe 3.0 x8, 180 W) with
+  `--max-running 3 --max-context 32768`: three chats of two turns each, prompts of 289 to 5,252 tokens, 48 tokens written,
+  greedy; all six answers were the ones the same chats got one after the other on a start without the flag.
+- **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
+  first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context 912 of the 3,072 experts were in VRAM
+  with three chats, 1,154 with one: 121 experts (0.55 GiB) a further chat, and experts found on the card for 60 to 65 % of
+  a token's uses in place of 68 to 80 %.
+- **The caches share one context:** all chats together hold at most the K/V of one whole `--max-context` in the experts'
+  last places; a growth past that is refused before anything moves (the tier's test). Where every expert fits beside
+  one whole K/V but not beside N, the chats still share that one context's room, and the memory beside the experts stays
+  unused.
+- **Not measured yet:** the speed of one chat on a start with several, RTX cards, two cards, `--kv int8`, and chats that
+  together need more K/V than one context's (the server then parks idle chats or lets the request wait, as for any model
+  with slots; not run here).
+
 ## Output
 
 - Generated tokens, and prompts that add up to 64 tokens to a conversation, are computed in FP32, with the same bits on the card
@@ -206,4 +230,4 @@ more than one chunk, the second card. The second card gives the same output as o
 
 ## Not there yet
 
-One conversation at a time, no images, no drafting, `--kv` fp16 or int8 only.
+At most four conversations at a time, which take turns ([several chats](#several-chats-at-once)); no images, no drafting, `--kv` fp16 or int8 only.
