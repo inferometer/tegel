@@ -117,6 +117,12 @@ public:
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
+    /// Before running_state() is read for a save: what the runtime holds back of it joins it. False with error().
+    virtual bool saving() { return true; }
+    /// After restored(): the bytes that running_state() gave as RunningState::head for that state.
+    virtual void restored_head(const uint8_t* head) { (void) head; }
+    /// Words for what running_state() depends on beside the model and its size: a state on disk of other words is not read.
+    virtual std::string state_form() const { return {}; }
     /// Whether feed() can leave a copy of the recurrent state behind, so that a checkpoint inside a prompt need not settle():
     /// aside() asks for it at the end of the next one, and aside_state() gives it from the feed() after that on, until the
     /// next copy.

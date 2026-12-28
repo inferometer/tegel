@@ -417,6 +417,7 @@ private:
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
+    std::vector<int32_t> unused_copy_;   // the lookup's proposal where the policy chose another window
     basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;

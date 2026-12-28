@@ -36,6 +36,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
 
@@ -65,6 +66,12 @@ public:
     void new_reply();
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
+
+    /// A lookup proposal the drafter's window was preferred to: its `k` tokens beside the `n` that window committed, up to
+    /// the first that differs. A rate that learned from the lookup's own windows alone would stand still after a miss: the
+    /// drafter then runs before every window, and its drafts, as good in a copy, keep the lookup out. Not for a proposal
+    /// whose first token was not the drafter's: the policy was not asked about it.
+    void observe_unused(const int32_t* copy, int k, const int32_t* kept, int n, int match, bool sampled = false);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     int window(const float* chance, int n) const;

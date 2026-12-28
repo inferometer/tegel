@@ -85,7 +85,7 @@ Save this as `basalt_config.json`, start the server, and open <http://127.0.0.1:
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-UD-IQ4_XS.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
+  "models": [{ "model": "models/Qwen4-35B-A3B-UD-IQ4_XS.basalt", "alias": "qwen4", "gpu": 0, "kv": "fp16", "max-context": 131072 }],
   "server": { "port": 8080 }
 }
 ```
@@ -93,6 +93,9 @@ Save this as `basalt_config.json`, start the server, and open <http://127.0.0.1:
 ```sh
 bin/tegel serve --config basalt_config.json
 ```
+
+The room for the 131,072 tokens is taken as a chat grows, so a short chat loses little speed to them. A card with 6 GB takes a smaller
+`max-context`; the message at the start says how much fits.
 
 ## Build from source
 

@@ -52,6 +52,7 @@ int64_t SessionRequest::most_rows() const {
 // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+    unused_copy_.clear();
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room), widest = rt_.session().policy_window();
@@ -85,7 +86,10 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool sampled = sampled_copies();
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, sampled);
-    if (!pk.lookup) return;
+    if (!pk.lookup) {
+        unused_copy_.assign(sbuf_.begin(), sbuf_.begin() + k);
+        return;
+    }
     T = std::min(pk.t, most);
     from_sfx = true;
     // a copy that has held, in a session whose wider windows take a prompt's way
@@ -227,6 +231,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        rt_.policy->observe_unused(unused_copy_.data(), (int) unused_copy_.size(), outv.data(), a + 1, sfx_match, sampled_copies());
     } else {
         if (T <= basalt::spec::DraftPolicy::kMaxT) rt_.policy->observe_cost(T, ms);   // a longer series says nothing about its cost
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)

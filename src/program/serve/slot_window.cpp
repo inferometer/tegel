@@ -84,6 +84,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                 if (pk.lookup) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
+                } else {
+                    w.unused_copy.assign(sl.sbuf.begin(), sl.sbuf.begin() + k);
                 }
             }
         }
@@ -470,6 +472,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
             !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
             sl.wide_copy.observe(s.max_window(), s.policy_window(), w.from_sfx, w.match, T, a);
+        if (!w.from_grammar) bpolicy->observe_unused(w.unused_copy.data(), (int) w.unused_copy.size(), w.out.data(), a + 1, w.match, sampled_copies(b));
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {

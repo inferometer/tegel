@@ -645,6 +645,25 @@ int run_held_copy_test() {
     for (const int rows : {64, 128}) slow.observe(true, kRegular, rows, rows - 1, rows * 6.5 * 2.0);
     for (int i = 0; i < 40; ++i) slow.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
     check(slow.width(kRegular, kWidest) == kRegular, "wide windows slower than regular ones are left");
+    {   // one copy that broke off must not leave the drafter running before every window of the next copy
+        DraftPolicy p(4, 0.03, true, 0.1, 0.03);
+        const float ch[3] = {0.99f, 0.99f, 0.99f};
+        for (int i = 0; i < 60; ++i) p.observe_window(ch, 1 + i % 4, i % 4, cost(1 + i % 4) + 2.0);
+        p.observe(true, 4, 0, 40, cost(4) + 2.0);
+        p.new_reply();
+        check(p.lookup_rate(40) < 0.90 && !p.choose_window(ch, 3, 3, 40).lookup, "after a miss the drafter keeps the window");
+        const int32_t text[4] = {5, 6, 7, 8}, other[4] = {5, 6, 9, 8};
+        int rounds = 0;
+        for (; rounds < 100 && p.lookup_rate(40) < 0.90; ++rounds) p.observe_unused(text, 3, text, 4, 40);
+        check(rounds > 1 && rounds < 6, "copies that were not used but held bring the rate back in a few windows");
+        const double before = p.lookup_rate(40);
+        p.observe_unused(text, 3, other, 4, 40);
+        check(p.lookup_rate(40) < before, "one that did not hold lowers it");
+        const double held = p.lookup_rate(40);
+        p.observe_unused(text, 0, text, 4, 40);
+        p.observe_unused(text, 3, text, 4, 0);
+        check(p.lookup_rate(40) == held, "no proposal, or a series, says nothing");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

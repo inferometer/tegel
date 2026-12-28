@@ -343,6 +343,16 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     }
 }
 
+void DraftPolicy::observe_unused(const int32_t* copy, int k, const int32_t* kept, int n, int match, bool sampled) {
+    const int most = std::min(k, n);
+    if (match <= 0 || most <= 0) return;
+    const auto held = std::mismatch(copy, copy + most, kept).first - copy;
+    LookupCount& c = lookups_[sampled ? 1 : 0];
+    const int b = bucket(match);
+    c.ok[b] = kDecay * c.ok[b] + (double) held;
+    c.bad[b] = kDecay * c.bad[b] + (held < most ? 1.0 : 0.0);
+}
+
 bool DraftPolicy::draft_next() {
     if (!timed_) return true;
     ++regime_round_;
