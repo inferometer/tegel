@@ -43,18 +43,7 @@ bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canva
     const int tokens = std::max(1, (canvas.w / cell) * (canvas.h / cell));
     const auto t0 = std::chrono::steady_clock::now();
     const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-    if (card_ && tokens_ < tokens) {
-        done();
-        const int want = std::max(tokens, kUsualTokens);
-        for (const int n : {want, tokens}) {
-            const uint64_t bytes = card_->arena_bytes(n);
-            uint8_t* at = bytes > 0 && room ? room(bytes) : nullptr;
-            if (at == nullptr) continue;
-            if (!card_->attach(at, bytes, n, err)) return false;
-            tokens_ = n, borrowed_ = bytes;
-            break;
-        }
-    }
+    if (!fit(tokens, room, err)) return false;
     if (tokens_ >= tokens) {
         if (!card_->encode(patches, canvas, rows)) { err = "the vision encoder failed: " + card_->last_error(); return false; }
         log::info("basalt vision", "picture of %d tokens encoded on the card in %.0f ms, %.0f MiB borrowed", tokens, ms(), (double) borrowed_ / 1048576.0);
@@ -63,6 +52,37 @@ bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canva
     borrowed_ = 0;
     if (!cpu_->encode(patches, canvas, rows)) { err = "the vision encoder failed on the CPU"; return false; }
     log::info("basalt vision", "picture of %d tokens encoded on the CPU in %.0f ms", tokens, ms());
+    return true;
+}
+
+bool PatchPictures::fit(int tokens, const Room& room, std::string& err) {
+    if (!card_ || tokens_ >= tokens) return true;
+    done();
+    const int want = std::max(tokens, kUsualTokens);
+    for (const int n : {want, tokens}) {
+        const uint64_t bytes = card_->arena_bytes(n);
+        uint8_t* at = bytes > 0 && room ? room(bytes) : nullptr;
+        if (at == nullptr) continue;
+        if (!card_->attach(at, bytes, n, err)) return false;
+        tokens_ = n, borrowed_ = bytes;
+        break;
+    }
+    return true;
+}
+
+bool PatchPictures::encode_padded(const vision::Image& img, int cells, const Room& room, std::vector<float>& rows, std::string& err) {
+    if (!opened()) { err = "started without --vision"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    if (!fit(cells, room, err)) return false;
+    if (tokens_ >= cells) {
+        if (!card_->encode_padded(img, rows)) { err = "the vision encoder failed: " + card_->last_error(); return false; }
+        log::info("basalt vision", "picture of %d tokens encoded on the card in %.0f ms, %.0f MiB borrowed", cells, ms(), (double) borrowed_ / 1048576.0);
+        return true;
+    }
+    borrowed_ = 0;
+    if (!cpu_->encode_padded(img, rows)) { err = "the vision encoder failed on the CPU"; return false; }
+    log::info("basalt vision", "picture of %d tokens encoded on the CPU in %.0f ms", cells, ms());
     return true;
 }
 
