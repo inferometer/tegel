@@ -49,6 +49,7 @@ struct EngramInfo {
     uint64_t file_offset = 0;      ///< absolute offset of row 0
     uint64_t rows = 0;
     uint32_t row_bytes = 96;       ///< F8_E4M3 values, one byte each
+    int type = 43;                 ///< the rows' type id: 43 F8_E4M3; an old-card build also reads 30 (BF16) and 20 (IQ4_NL)
     int row_values = 96;
     std::vector<int> layers;
     int n_gram = 3, n_head = 8, pad_token_id = 0;

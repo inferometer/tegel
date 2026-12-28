@@ -1,10 +1,10 @@
 # cmake/oldgpu_kept.cmake - which of Basalt's files a build for older cards compiles (fork-owned).
 #
-# Basalt's sources stay in the tree as they are, so that merging it stays easy. Qwen4, Mistral 5, Inkling 2 and Muse Glimmer
-# run on Tegel's own runtimes here, so Basalt's engine and kernels for them could only be compiled, never run.
+# Basalt's sources stay in the tree as they are, so that merging it stays easy. Qwen4, Mistral 5, Inkling 2, Muse Glimmer and
+# Hy4-flash run on Tegel's own runtimes here, so Basalt's engine and kernels for them could only be compiled, never run.
 #
 #   A kernel file (.cu) of Basalt's is compiled when it is listed in TEGEL_KEPT_KERNELS, a C++ file in the folder of one of
-#   these four models when it is listed in TEGEL_KEPT_SOURCES. Everything else is as Basalt has it. Tegel's own files need
+#   these models when it is listed in TEGEL_KEPT_SOURCES. Everything else is as Basalt has it. Tegel's own files need
 #   no entry: src/oldgpu, src/backend, src/models/nemotronh, and names with `oldgpu` or `backend_ext`.
 #
 # After a merge a new file of Basalt's is therefore left out by itself. When something here needs it, the link names the
@@ -54,8 +54,8 @@ set(TEGEL_KEPT_KERNELS
   src/models/ernie55/*.cu
   src/models/gemma4/*.cu
   src/models/glm5next/*.cu
-  src/models/hy4flash/*.cu
   # what Tegel's runtimes take from the four models
+  src/models/hy4flash/kernels/ops.cu   # the peer library's swiglu_split_clamped
   src/models/inkling2/kernels/dflash2.cu
   src/models/mistral5/kernels/ops.cu
   src/models/mistral5/kernels/sdsa.cu
@@ -67,6 +67,13 @@ set(TEGEL_KEPT_KERNELS
   src/models/qwen4exp/kernels/rope.cu)
 
 set(TEGEL_KEPT_SOURCES
+  src/models/hy4flash/adapter.cpp
+  src/models/hy4flash/context_policy_test.cpp
+  src/models/hy4flash/pack.cpp
+  src/models/hy4flash/pretok_hy4.cpp
+  src/models/hy4flash/pretok_test.cpp
+  src/models/hy4flash/vision.cpp
+  src/models/hy4flash/vision_test.cpp
   src/models/inkling2/adapter.cpp
   src/models/inkling2/dflash2.cpp
   src/models/inkling2/pack.cpp
@@ -110,7 +117,8 @@ set(TEGEL_TEST_FILES
 # Test programs of nothing but files that are left out: not defined here, nor their tests. A new one of Basalt's stops `all` at its
 # link: add its name.
 set(TEGEL_TESTS_LEFT_OUT
-  bf16_gemv_parity conversation_snapshot_test cvec_parity dec_commit_parity dec_gdn_parity dec_moe_parity
+  bf16_gemv_parity conversation_snapshot_test hy4flash_dfly_parity hy4flash_dfly_real hy4flash_dfly_test hy4flash_kernels_parity
+  cvec_parity dec_commit_parity dec_gdn_parity dec_moe_parity
   dec_moe_peer_tile_parity decode_cluster_parity dense_tc_parity dequant_bf16_test dequant_f16_parity dm_table_put_parity
   expert_dispatch_test gdn_head_split_parity gdn_parity gr_parity hc8_parity hc_fused_parity head_topk_parity i8p_head_parity
   inkling2_dspark_parity inkling2_experts_parity inkling2_kernels_parity inkling2_kv_int8_parity inkling2_kv_nvfp4_parity
@@ -137,7 +145,7 @@ function(_tegel_left_out source out)
     if(source MATCHES "^src/.*\\.cu$")
       set(kept FALSE)
       set(list ${TEGEL_KEPT_KERNELS})
-    elseif(source MATCHES "^src/models/(inkling2|mistral5|museglimmer|qwen4exp)/.*\\.cpp$")
+    elseif(source MATCHES "^src/models/(hy4flash|inkling2|mistral5|museglimmer|qwen4exp)/.*\\.cpp$")
       set(kept FALSE)
       set(list ${TEGEL_KEPT_SOURCES})
     endif()
