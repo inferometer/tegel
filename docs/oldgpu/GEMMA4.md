@@ -51,8 +51,7 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   takes 64 queries of a window layer's key head, or 32 of a full layer's, through their keys once, with the softmax kept
   running. Queries, the keys a full layer derives from its values and the softmax weights are rounded to FP16; the sums
   are FP32. Calculated, not measured: a window layer's row reads 0.64 MB of cells in place of 8.2 MB. On GTX cards a
-  long prompt keeps the FP32 kernel. `BASALT_GEMMA4_ATTEND=fp32` in the environment keeps it on RTX cards too, for the
-  comparison this kernel still owes; it is not a setting.
+  long prompt keeps the FP32 kernel.
 - **Experts.** The router's eight of 128 a token. Up to 64 rows are computed exactly in FP32, on the card for the experts
   it holds and on the CPU for the others; longer pieces of a prompt go through the shared tier's rounded products. No
   expert is ever left out. The router's result goes to the host first and the dense MLP of the same layer is computed while

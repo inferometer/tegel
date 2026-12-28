@@ -294,10 +294,7 @@ bool Stage::open(const Setup& s, std::string& err) {
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
         return false;
     mem_.room.codes = mem_.room.codes && s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
-    // BASALT_GEMMA4_ATTEND=fp32 keeps a long prompt's attention on the FP32 kernel: for the comparison the tensor-core
-    // kernel owes (its speed, and the KLD of its rounding), not a setting
-    const char* way = std::getenv("BASALT_GEMMA4_ATTEND");
-    chunk_cores_ = s.half_cores && attend_cores() && !(way != nullptr && std::string(way) == "fp32");
+    chunk_cores_ = s.half_cores && attend_cores();
     if (!dense_.open(mem_.room, err)) return false;
     for (Layer& l : layers_)
         for (Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
