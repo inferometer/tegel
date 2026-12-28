@@ -1,5 +1,5 @@
 // src/models/qwen4exp/backend_ext_row_products.cuh - row_products' kernel: the products of a layer for one
-// to four tokens.  Every sum keeps its order and every product its rounding.
+// to eight tokens.  Every sum keeps its order and every product its rounding.
 #pragma once
 
 #include "models/qwen4exp/backend_ext_row_products.hpp"
@@ -88,16 +88,17 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 
 constexpr QuantFormat kAnyFormat = QuantFormat::Unknown;
 
-/// Block `block` of a product with V tokens: kProductRows * weight_rows() consecutive rows.  Posts that join rows give a warp all the
+/// Block `block` of a product with V tokens, V = 8 for 5 to 8: kProductRows * weight_rows() consecutive rows.  Posts that join rows give a warp all the
 /// rows they join.  Only: the products' format where the kernel knows it, for one token.
 template <int V, bool Ahead, bool Rare, QuantFormat Only = kAnyFormat>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
-    const int tid = threadIdx.x;
+    const int tid = threadIdx.x, n = V > 4 ? p.tokens : V;   // a further token's sums are the last one's, and go nowhere
     if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
         const int i = block * kProductThreads + tid;
         if (i >= p.rows) return;
 #pragma unroll
         for (int k = 0; k < V; ++k) {
+            if (k >= n) break;
             const float v = p.x[k * p.x_stride + i];
             p.out[k * p.out_stride + i] = p.post == RowPost::Copy ? v : math::silu(v) * p.aux[k * p.aux_stride + i];
         }
@@ -105,14 +106,15 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
     }
     const float* x[V];
 #pragma unroll
-    for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k] * static_cast<int64_t>(p.x_stride);
+    for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k < n ? k : n - 1] * static_cast<int64_t>(p.x_stride);
     float s[V];
     if (!Rare && Only == kAnyFormat && lanes) {
         const int r = block * kLaneRows + (tid >> 5);
         product_dot_lanes(p, x, r < p.rows ? r : 0, s);
         if (r >= p.rows || (tid & 31) != 0) return;
 #pragma unroll
-        for (int k = 0; k < V; ++k) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
+        for (int k = 0; k < V; ++k)
+            if (k < n) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
         return;
     }
     constexpr int M = weight_rows(V, Ahead, row::kBeforeSm70);
@@ -150,6 +152,7 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
             float h0 = h[0], h1 = h[1], h2 = h[2];
 #pragma unroll
             for (int k = 0; k < V; ++k) {
+                if (k >= n) break;
                 float sum = fmaf(h0, w[0], 0.0f);
                 sum = fmaf(h1, w[1], sum);
                 sum = fmaf(h2, w[2], sum);
@@ -164,6 +167,7 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
         }
 #pragma unroll
         for (int k = 0; k < V; ++k) {
+            if (k >= n) break;
             float* out = p.out + k * p.out_stride;
             switch (p.post) {
                 case RowPost::Plain:
@@ -194,6 +198,8 @@ __global__ void row_products_kernel(ProductsKernelArgs<P> a) {
     while (static_cast<int>(blockIdx.x) >= a.end[k]) ++k;
     const RowProduct& p = a.p[k];
     const int block = static_cast<int>(blockIdx.x) - (k > 0 ? a.end[k - 1] : 0);
+    if constexpr (V > kNarrowTokens && !row::kBeforeSm70)   // no card before sm_70 gets one
+        if (p.tokens > kNarrowTokens) return run_product<V, Ahead, Rare>(p, block, a.lanes[k]);
     if constexpr (V >= 4)
         if (p.tokens == 4) return run_product<4, Ahead, Rare>(p, block, a.lanes[k]);
     if constexpr (V >= 3)

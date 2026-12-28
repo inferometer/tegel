@@ -255,6 +255,7 @@ public:
     void stop_when(std::function<bool()> stop) override {
         for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) r->stop_.when(stop);
     }
+    int every_window_to() const override { return backend_ext::kEveryRowCount; }
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
     int lookup_rows() const override { return std::max(window_rows(), copy_rows_); }
     bool lookup_held() const override { return copy_rows_ > window_rows(); }
@@ -836,6 +837,8 @@ private:
     float* d_index_before_ = nullptr;    // [QSA layer][idx_block][idx_key_dim]
     float* d_index_raw_ = nullptr;       // [QSA layer][kRowTokens][idx_key_dim]
     float* d_ple_before_ = nullptr;
+    /// Rows whose logits have room at once: a window's, or of a short part of a prompt.
+    int logit_room() const { return windows_ ? kRowTokens : kRowTokens / 2; }
     int64_t gdn_log_floats() const { return 2 * kRowTokens * (gm_.ssm_conv_channels + gm_.ssm_v_heads); }
     float* gdn_state(const LayerRuntime& L, float* all) const {
         return all + static_cast<uint64_t>(L.gdn_slot) * (gdn_state_bytes_ / sizeof(float));
@@ -2578,7 +2581,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         return false;
     }
     d_head_mixed_ = alloc_dev<float>((kRowTokens + 1) * N, "head mixed");   // the last row is the draft layer's
-    d_logits_ = alloc_dev<float>(kRowTokens * static_cast<size_t>(std::max<int64_t>(head_rows_, 1)), "logits");
+    d_logits_ = alloc_dev<float>(logit_room() * static_cast<size_t>(std::max<int64_t>(head_rows_, 1)), "logits");
     d_best_ = alloc_dev<backend_ext::RowBest>(kRowTokens, "likeliest tokens");
     d_top_ = alloc_dev<TopLogit>(kRowTokens * top_room(kMostTop), "highest logits");
     if (!own_.hc_lo || !own_.hc_rs || !d_head_mixed_ || !d_logits_ || !d_best_ || !d_top_)
@@ -2672,7 +2675,7 @@ bool OldGpuQwen4Runtime::allocate_host_tables() {
     h_route_src_ = alloc_host<int32_t>(R * K, "pinned routing sources");
     h_items_ = alloc_host<backend::mx::Item>(R * K, "pinned expert items");
     h_router_logits_ = alloc_host<float>(R * static_cast<size_t>(gm_.n_expert) + static_cast<size_t>(routes_floats(chunk_rows_)), "pinned router logits");   // and routes, as on the card
-    h_logits_ = alloc_host<float>(kRowTokens * static_cast<size_t>(n_vocab_), "pinned logits");
+    h_logits_ = alloc_host<float>(logit_room() * static_cast<size_t>(n_vocab_), "pinned logits");
     h_best_ = alloc_host<backend_ext::RowBest>(kRowTokens, "pinned likeliest tokens");
     h_top_ = alloc_host<TopLogit>(kRowTokens * top_room(kMostTop), "pinned highest logits");
     if (head_peer_ != nullptr) {
@@ -3183,7 +3186,7 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
         return false;
     }
     // a decoded chunk's logits are always drawn from, and the launch that opens the head takes the last write along
-    if (few && !(prompt ? row_open(d_R_, rows) : launch_logits(0, rows))) return false;
+    if (few && !(prompt || rows > logit_room() ? row_open(d_R_, rows) : launch_logits(0, rows))) return false;
     if (!layers_ended(rows)) return false;
     if (mtp_ != nullptr && !mtp_follow(pos0, rows, prompt)) return false;
     if (block_ != nullptr && !block_follow(pos0, rows, prompt)) return false;
@@ -3838,7 +3841,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
         }
         (flight != nullptr ? n_link : n_card) += n;
         Launch& to = flight != nullptr && !flights_.landed(*flight) ? landing_ : here_;
-        for (int k = 0, len = kRowTokens; len > 0; len /= 2)
+        for (int k = 0, len = 4; len > 0; len /= 2)
             for (; n - k >= len; k += len) {
                 auto& run = to.runs[len == 4 ? 0 : len == 2 ? 1 : 2];
                 run.insert(run.end(), sharing + k, sharing + k + len);
@@ -3928,15 +3931,24 @@ basalt::oldgpu::ExpertLayer in_rows(const ExpertLayoutRow& ex) {
 }
 
 bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
-    constexpr int kMost = kRowTokens * backend_ext::kRowSlots;
-    static_assert(kRowTokens == 4 && kMost <= basalt::oldgpu::kItemsInLaunch);
+    constexpr int kMost = basalt::oldgpu::kItemsInLaunch;
     const ExpertLayoutRow& ex = li == gm_.n_layers ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
-    backend::mx::Item items[kMost];
-    backend::mx::Item* end = items;
-    for (const auto& r : l.runs) end = std::copy(r.begin(), r.end(), end);
-    backend::mx::Runs runs;
-    runs.n4 = static_cast<int>(l.runs[0].size()) / 4, runs.n2 = static_cast<int>(l.runs[1].size()) / 2, runs.n1 = static_cast<int>(l.runs[2].size());
-    return basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_);
+    // as many whole runs a launch as travel in its arguments
+    size_t at[3] = {};
+    do {
+        backend::mx::Item items[kMost];
+        int n = 0, count[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            const size_t run = size_t{4} >> k, take = std::min((l.runs[k].size() - at[k]) / run, static_cast<size_t>(kMost - n) / run);
+            std::copy_n(l.runs[k].begin() + static_cast<std::ptrdiff_t>(at[k]), take * run, items + n);
+            count[k] = static_cast<int>(take), at[k] += take * run, n += static_cast<int>(take * run);
+        }
+        backend::mx::Runs runs;
+        runs.n4 = count[0], runs.n2 = count[1], runs.n1 = count[2];
+        if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_)) return false;
+        h += n * gm_.n_ff;
+    } while (at[0] < l.runs[0].size() || at[1] < l.runs[1].size() || at[2] < l.runs[2].size());
+    return true;
 }
 
 /// `link_rate`: bytes a microsecond, as the tier's fill had it or the start measured it.
@@ -5056,8 +5068,8 @@ bool OldGpuQwen4Runtime::compute_logits(int row) {
         return false;
     }
     if (row < logits_from_ || row >= logits_from_ + logits_under_way_) {
-        const bool few = last_rows_ <= kRowTokens && !copied_;
-        if (!launch_logits(few ? 0 : row, few ? last_rows_ : copied_ && !head_alone_ ? std::min(kRowTokens, last_rows_ - row) : 1)) return false;
+        const bool few = last_rows_ <= logit_room() && !copied_;
+        if (!launch_logits(few ? 0 : row, few ? last_rows_ : copied_ && !head_alone_ ? std::min(logit_room(), last_rows_ - row) : 1)) return false;
     }
     const int rows = std::exchange(logits_under_way_, 0);
     if (!best_found(rows)) return false;
@@ -5084,9 +5096,12 @@ bool OldGpuQwen4Runtime::run_head(int rows) {
         if (!row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, rows)}, "head")) return false;
     } else {
         const WeightPlan& w = head_plan_.weight;
-        const cudaError_t e = head_short_.run(stream_, static_cast<const uint8_t*>(w.data), product(w, d_head_mixed_, d_logits_, rows).as_bf16, static_cast<int>(head_rows_),
-                                              static_cast<int>(gm_.n_embd), d_head_mixed_, rows, o_.head_shortlist, d_logits_);
-        if (e != cudaSuccess) return err_ = std::string("head shortlist: ") + cuda_text(e), false;
+        constexpr int kMost = basalt::oldgpu::HeadShortlist::kMostRows;
+        for (int r = 0; r < rows; r += kMost) {
+            const cudaError_t e = head_short_.run(stream_, static_cast<const uint8_t*>(w.data), product(w, d_head_mixed_, d_logits_, rows).as_bf16, static_cast<int>(head_rows_),
+                                                  static_cast<int>(gm_.n_embd), d_head_mixed_ + r * gm_.n_embd, std::min(kMost, rows - r), o_.head_shortlist, d_logits_ + r * head_rows_);
+            if (e != cudaSuccess) return err_ = std::string("head shortlist: ") + cuda_text(e), false;
+        }
     }
     return find_best(d_logits_, rows, head_rows_);
 }
@@ -6681,13 +6696,14 @@ int OldGpuQwen4Runtime::generate() {
     produced.push_back(next);
     int64_t windows = 0, drafts = 0, drafts_kept = 0;
     spec::DraftPolicy policy(kRowTokens, 0.03, !o_.reproducible, 1.0, draft_gain());
+    policy.whole_tiles_above(every_window_to());
     int32_t ids[kRowTokens] = {};
     float chance[kRowTokens] = {};
     int made = 0;   // drafts for the next window
     const auto need = [&](int j, int n) { return policy.may_verify(chance, j - 1, n); };
     const auto draft_ahead = [&]() {
         const int64_t room = std::min(o_.max_new - static_cast<int64_t>(produced.size()), o_.max_context - position_) - 1;
-        if (draft(static_cast<int32_t>(produced.back()), static_cast<int>(std::min<int64_t>(window_rows() - 1, room)), need, ids, chance, made)) return true;
+        if (draft(static_cast<int32_t>(produced.back()), static_cast<int>(std::min<int64_t>(policy.drafts(window_rows() - 1, window_rows() - 1), room)), need, ids, chance, made)) return true;
         basalt::log::error("basalt generate", "old-GPU Qwen4 runtime: draft: %s", err_.c_str());
         return false;
     };

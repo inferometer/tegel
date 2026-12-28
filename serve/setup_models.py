@@ -312,6 +312,8 @@ def gains(model: dict, cards: list[dict]) -> dict:
 def refused(model: dict, report: dict, settings: dict) -> dict | None:
     """fits() of a person's own settings, where it says no by more than the part that it may be wrong by."""
     some = {**report, "usable_gpus": [int(i) for i in settings["gpu"].split(",")]}
+    if (more := settings.get("max-running", 1) - 1) and "chats" in model:
+        model = {**model, "takes": {**model["takes"], "card-mib": model["takes"]["card-mib"] + more * model["chats"]["card-mib"]}}
     f = fits(model, some, 0, None, settings["max-context"], 0)
     over = {"vram": (f["vram"], f["vram_free"]), "ram": (f.get("ram", 0), f["ram_free"])}.get(f["verdict"])
     return f if over and over[0] > (1 + NEAR) * over[1] else None
@@ -325,6 +327,10 @@ def details(model: dict, cards: list[dict], settings: dict) -> list[dict]:
         choices = [settings["gpu"], *(str(c["index"]) for c in cards)]
         out.append({"key": "gpu", "label": "Cards (" + ", ".join(f"{c['index']}: {short_name(c)}" for c in cards) + ")",
                     "value": settings["gpu"], "choices": list(dict.fromkeys(choices))})
+    if chats := model.get("chats"):
+        each = f"each further one takes about {chats['card-mib'] / 1024:.1f} GB of card memory" + ("; on two cards they take turns" if len(cards) > 1 else "")
+        out.append({"key": "max-running", "label": f"Chats that write at the same time ({each})", "value": settings.get("max-running", 1),
+                    "min": 1, "max": chats["most"]})
     out += [{"key": "vram-reserve-mib", "label": "Card memory left free, in MiB (0: the model's own choice)",
              "value": settings.get("vram-reserve-mib", 0), "min": 0, "max": 8192},
             {"key": "ram-reserve-mib", "label": "RAM left free, in MiB", "value": settings.get("ram-reserve-mib", 2048), "min": 1024, "max": 65536},
@@ -349,4 +355,4 @@ def changed(settings: dict, fields: list[dict], changes: dict) -> dict:
         out[key] = value
     if "," not in out["gpu"]:
         out.pop("gpu-mode", None)
-    return {k: v for k, v in out.items() if not (v == 0 and k in ("vram-reserve-mib", "idle-unload"))}
+    return {k: v for k, v in out.items() if v != {"vram-reserve-mib": 0, "idle-unload": 0, "max-running": 1}.get(k)}
