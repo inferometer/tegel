@@ -30,8 +30,13 @@ __device__ __forceinline__ void hc_open_stream(const RowHcOpenArgs& a, int c) {
 #pragma unroll
             for (int u = 0; u < U; ++u) bo[u] = 0.0f;
             if (a.bo != nullptr) load(bo, a.bo);
+            float ahead[U];   // the next expert's output, on its way while this one's is added
+            if (a.n_slots > 0) load(ahead, a.slots[0]);
+#pragma unroll 1
             for (int k = 0; k < a.n_slots; ++k) {
-                load(in, a.slots[k]);
+#pragma unroll
+                for (int u = 0; u < U; ++u) in[u] = ahead[u];
+                if (k + 1 < a.n_slots) load(ahead, a.slots[k + 1]);
 #pragma unroll
                 for (int u = 0; u < U; ++u) bo[u] = fmaf(a.weights[k], in[u], bo[u]);
             }
@@ -54,7 +59,14 @@ __device__ __forceinline__ void hc_open_stream(const RowHcOpenArgs& a, int c) {
     const float rs = math::rsqrt_f32(ss / static_cast<float>(N) + a.eps);
     const float* norm = a.norm + static_cast<int64_t>(c) * N;
     float* xn = a.xn + static_cast<int64_t>(c) * N;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) xn[d] = R[d] * norm[d] * rs;
+    for (int d0 = threadIdx.x; d0 < N; d0 += U * kStep) {
+        float v[U], scale[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) v[u] = d0 + u * kStep < N ? R[d0 + u * kStep] : 0.0f, scale[u] = d0 + u * kStep < N ? norm[d0 + u * kStep] : 0.0f;
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+            if (d0 + u * kStep < N) xn[d0 + u * kStep] = v[u] * scale[u] * rs;
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda
