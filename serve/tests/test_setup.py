@@ -330,6 +330,30 @@ def test_changes_are_checked():
             table.changed(settings, fields, bad)
 
 
+def test_several_chats_are_offered_where_the_runtime_writes_them_together():
+    def fields(name, *cards):
+        settings = {**table.presets(by_id(name), report(*cards))[0]["settings"], "port": 8080}
+        return settings, table.details(by_id(name), cards, settings)
+    assert not any(f["key"] == "max-running" for f in fields("qwen4/UD-IQ4_XS", R3070)[1])
+    settings, offered = fields("inkling2/IQ4_NL", R3070)
+    field = next(f for f in offered if f["key"] == "max-running")
+    assert (field["value"], field["max"]) == (1, 4) and "0.6 GB" in field["label"] and "take turns" not in field["label"]
+    assert "take turns" in next(f for f in fields("inkling2/IQ4_NL", R3070, R2070)[1] if f["key"] == "max-running")["label"]
+    assert "max-running" not in table.changed(settings, offered, {"max-running": 1})
+    assert table.changed(settings, offered, {"max-running": 3})["max-running"] == 3
+    with pytest.raises(ValueError):
+        table.changed(settings, offered, {"max-running": 5})
+
+
+def test_further_chats_count_as_card_memory():
+    model, pc = by_id("inkling2/IQ4_NL"), report(R3070)
+    settings = {**table.presets(model, pc)[0]["settings"], "max-context": 65536}
+    needs = [table.vram({**model, "takes": {**model["takes"], "card-mib": 1230 + n * 584}}, [R3070], 65536) for n in (0, 3)]
+    tight = {**R3070, "vram_mib": round(sum(needs) / 2 / table.MIB / (1 + table.NEAR)) + table.DRIVER // table.MIB}
+    assert table.refused(model, report(tight), settings) is None
+    assert table.refused(model, report(tight), {**settings, "max-running": 4})["verdict"] == "vram"
+
+
 # ---- the download
 
 class Hub(BaseHTTPRequestHandler):
@@ -600,6 +624,8 @@ def test_a_pack_that_is_there_comes_first(pc, tmp_path, monkeypatch):
     rows = arrive(pc, "choose")["models"]
     assert [(m["id"], m["installed"]) for m in rows] == [("flash-next/GSQ-RCO-IQ3_XXS", True), ("qwen4", False)]    # and not a second time below
     pc.begin(rows[0]["size"])
+    arrive(pc, "use")
+    pc.answer("mix", False)
     arrive(pc, "settings")
     pc.back()
     (tmp_path / "models/q.basalt").unlink()

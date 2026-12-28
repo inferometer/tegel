@@ -24,8 +24,8 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the
-   cards, the memory left free and the port. The settings are written to
-   `basalt_config.json`. A file that is there already is never replaced without asking, and the old one is kept beside it.
+   cards, the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2.md) (more than one
+   was run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
    is something to tune; Enter alone means later. The page only shows the command for it.
 
@@ -115,12 +115,13 @@ This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the G
 
 ## Pictures
 
-Qwen4-35B-A3B can read pictures that you send it. Setup asks whether you want that; Enter alone means no. For a yes it downloads one more file
-of 903 MB, `mmproj-BF16.gguf` from the model's repository, adds it to the model's own file and sets `vision` to `dynamic`. Nothing else in that
-file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
+Qwen4-35B-A3B and Qwen3.8-Flash-Next can read pictures that you send them. Setup asks whether you want that; Enter alone means no. For a yes it
+downloads one more file of 0.9 GB, the BF16 `mmproj` of the model's repository, adds it to the model's own file and sets `vision` to `dynamic`.
+Nothing else in that file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
 
-The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it 211 MiB for a picture of 256 tokens,
-339 MiB for one of 1,024 and about 850 MiB for the largest, 4,096 (the last is calculated from the others). [Pictures](oldgpu/PICTURES.md) has the times, what was tested, and the command to do it by hand.
+The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it about 215 MiB for a picture of 256 tokens,
+340 MiB for one of 1,024 and 860 MiB for the largest, 4,096 (the last is calculated from the others). [Pictures](oldgpu/PICTURES.md) has the
+times, what was tested, and the command to do it by hand.
 
 For a model you have already, start setup again and choose it under "On this PC". To turn it off, take `vision` out of the settings file.
 A chat kept on disk is read again from the start after such a change.
@@ -218,14 +219,15 @@ Setup names each file by its version on Hugging Face and its checksum. When the 
 is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
 
 On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
-offers this changed four. [How accurate they are](oldgpu/TENSOR_TYPES.md) has been measured for all but UD-Q6_K:
+offers this changed four. How often each picks the same next token as the full-precision model was measured on
+[136 conversations](oldgpu/TENSOR_TYPES.md#choosing-a-pack):
 
-- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`. It is 0.6 GB larger, and in 20 of its 40 layers the experts' gate rows are in another
-  type than their up rows.
-- UD-IQ3_XXS and UD-Q4_K_XL are the new files. Setup did not offer the ones before.
-- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before.
+- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`: 85.9 %. It is 0.6 GB larger than the one before, and in 20 of its 40 layers the
+  experts' gate rows are in another type than their up rows.
+- UD-IQ3_XXS and UD-Q4_K_XL are the new files: 93.9 % and 95.7 %. Setup did not offer the ones before.
+- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before. It has not been measured.
 
-UD-IQ4_XS and Q8_0 are the same files as before.
+UD-IQ4_XS (94.8 %) and Q8_0 (not measured) are the same files as before.
 
 ## Another model from Hugging Face
 

@@ -1,8 +1,13 @@
 // src/model/conversation_session.cpp - see conversation_session.hpp.
 #include "model/conversation_session.hpp"
 
+#include "model/conversation_slots.hpp"
+
+#include "basalt/core/diag.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +27,7 @@ auto parts_of(Kv& k) { return std::array{&k.k, &k.v, &k.k_scale, &k.v_scale, &k.
 
 class Session final : public ModelSession {
 public:
-    Session(Conversation& c, std::string kv) : c_(c), kv_(std::move(kv)) {}
+    Session(Conversation& c, std::string kv, ConversationSlots* slots = nullptr, int slot = 0) : c_(c), slots_(slots), slot_(slot), kv_(std::move(kv)) {}
 
     Result prefill_chunk(const PrefillRequest& r) override {
         // the first yes stands for this read: a layer that heard it has stopped, whatever the caller answers next
@@ -141,11 +146,38 @@ public:
     bool prefill_row_logits() const override { return true; }
 
     Result decode_window(const DecodeRequest& r) override {
+        if (Result s = window_begin(r); !s.ok()) return s;
+        if (!c_.feed(r.tokens, r.n_tokens, false)) return {Status::Error, c_.error()};
+        return window_end(r);
+    }
+
+    /// The windows of several conversations of one runtime in one pass, where it has one; else each in its turn.
+    Result decode_batch(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
+        if (slots_ == nullptr || slots_->slots_rows() <= 0 || n < 2) return ModelSession::decode_batch(sessions, reqs, n);
+        std::vector<SlotRows> rows;
+        for (int i = 0; i < n; ++i) {
+            Session& s = static_cast<Session&>(*sessions[i]);   // sessions of one model: all are of this class and runtime
+            if (Result began = s.window_begin(reqs[i]); !began.ok()) return began;
+            rows.push_back({s.slot_, reqs[i].tokens, reqs[i].n_tokens});
+        }
+        if (!slots_->feed_slots(rows)) return {Status::Error, c_.error()};
+        for (int i = 0; i < n; ++i)
+            if (Result ended = static_cast<Session&>(*sessions[i]).window_end(reqs[i]); !ended.ok()) return ended;
+        return {};
+    }
+    int batch_rows() const override { return slots_ != nullptr ? slots_->slots_rows() : 0; }
+
+    /// A window's place: the conversation stands where it starts.
+    Result window_begin(const DecodeRequest& r) {
         if (r.n_tokens < 1 || r.n_tokens > c_.lookup_rows())
             return {Status::NotImplemented, "this runtime decodes up to " + std::to_string(c_.lookup_rows()) + " tokens at a time"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
         as_kept_ = std::min(as_kept_, r.pos);
-        if (!c_.feed(r.tokens, r.n_tokens, false)) return {Status::Error, c_.error()};
+        return {};
+    }
+
+    /// The window's tokens were fed: its rows' picks.
+    Result window_end(const DecodeRequest& r) {
         window_from_ = r.pos;
         again_ = -1;
         rows_.assign(static_cast<size_t>(r.n_tokens), {});
@@ -158,6 +190,11 @@ public:
             if (Result s = draw(row, nullptr, bias_.empty() ? nullptr : bias_.data(), token); !s.ok()) return s;
             if (r.next_token != nullptr) *r.next_token = token;
             if (r.row_tokens != nullptr) r.row_tokens[row] = token;
+            if (!logit_hash_) continue;
+            const std::vector<float>* l = row_logits(row);
+            if (l == nullptr) return {Status::Error, c_.error()};
+            log::raw("LH %d %lld %016llx\n", slot_, static_cast<long long>(r.pos + row),
+                     static_cast<unsigned long long>(core::fnv1a64(reinterpret_cast<const uint8_t*>(l->data()), l->size() * sizeof(float))));
         }
         if (c_.lookup_held() && r.n_tokens > c_.window_rows() && r.row_tokens != nullptr)
             if (Result s = end_of_copy(r); !s.ok()) return s;
@@ -219,6 +256,7 @@ public:
     }
 
     int max_window() const override { return c_.window_rows(); }
+    int every_window_to() const override { return c_.every_window_to(); }
     int max_lookup_window() const override { return c_.lookup_rows(); }
     bool lookup_held() const override { return c_.lookup_held(); }
     bool copy_drafts() const override { return c_.window_rows() > 1; }
@@ -236,8 +274,12 @@ public:
         return c_.draft(anchor_, std::min(n_drafts_, max_n), more, ids, conf, n) ? Result{} : Result{Status::Error, c_.error()};
     }
 
-    Result decode_kept(ModelSession* const*, const int* kept, int) override {
-        return c_.keep(window_from_ + kept[0]) ? Result{} : Result{Status::Error, c_.error()};
+    Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override {
+        for (int i = 0; i < n; ++i) {
+            Session& s = static_cast<Session&>(*sessions[i]);
+            if (!s.c_.keep(s.window_from_ + kept[i])) return {Status::Error, s.c_.error()};
+        }
+        return {};
     }
 
     size_t running_bytes() const override {
@@ -339,6 +381,7 @@ public:
         if (c_.hold(positions)) return {};
         return {c_.refused() ? Status::Refused : Status::Error, c_.error()};
     }
+    void kv_trim(int64_t positions) override { c_.trim(positions); }
     bool streams_cells() const override { return !c_.cells(1).empty(); }
     int64_t disk_row_cells() const override { return c_.pooled_cells(); }
     int64_t prompt_block_rows() const override { return c_.block_rows(); }
@@ -589,6 +632,9 @@ private:
     }
 
     Conversation& c_;
+    ConversationSlots* slots_ = nullptr;     // the runtime's conversations, where this one is one of several
+    int slot_ = 0;
+    const bool logit_hash_ = core::exp_flag("concur9_logit_hash") != 0;   // a hash of every decoded row's logits, on stderr
     std::string kv_;
     int64_t aside_at_[2] = {-1, -1};         // the positions of the states the conversation set aside, by copy, not yet taken
     std::vector<float> bias_;
@@ -624,6 +670,10 @@ bool draw_short(Conversation& c, int row, const kernels::SamplerParams& p, const
 
 std::unique_ptr<ModelSession> make_conversation_session(Conversation& c, std::string kv) {
     return std::make_unique<Session>(c, std::move(kv));
+}
+
+std::unique_ptr<ModelSession> make_slot_session(Conversation& view, ConversationSlots& slots, int slot, std::string kv) {
+    return std::make_unique<Session>(view, std::move(kv), &slots, slot);
 }
 
 }  // namespace basalt::model

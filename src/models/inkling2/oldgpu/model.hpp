@@ -13,6 +13,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
 #include "models/inkling2/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/pictures.hpp"
@@ -25,7 +26,7 @@
 
 namespace basalt::models::inkling2::oldgpu {
 
-class Model final : public model::LoadedModel, private model::Conversation {
+class Model final : public model::LoadedModel, private model::Conversation, private model::ConversationSlots {
 public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
@@ -54,6 +55,7 @@ private:
     void restored(int64_t position) override { pos_ = position, read_to_ = 0; }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
     bool refused() const override { return refused_; }
+    void trim(int64_t positions) override;
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override;
@@ -71,12 +73,25 @@ private:
     /// The encoder's places are the experts' again.
     bool end_pictures();
 
+    /// With several slots: the conversation the calls above work on. The one before keeps its position, state and cells;
+    /// the rows of its last feed are gone.
+    bool select(int slot) override;
+    /// Written rows of several conversations in one forward, on one card: the attention a conversation at a time, the experts
+    /// of all rows together.
+    int slots_rows() const override { return second_ ? 0 : kSlotsRows; }
+    bool feed_slots(std::span<const model::SlotRows> rows) override;
+
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
-    bool hold_kv(int64_t positions, bool give_back);
+    bool hold_kv(int64_t positions, bool give_back, bool left = false);
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
+public:
+    static constexpr int kMostChats = 4;  ///< conversations side by side (--max-running)
+    static constexpr int kSlotsRows = kMostChats;   ///< rows of a pass that holds several of them: a written token of each
+
+private:
     static constexpr int kCpuCells = 1024;     ///< where no card encodes, a larger picture is scaled to so many cells (the CPU takes seconds a hundred cells)
     int picture_cells_ = 0;                    ///< the most cells of a picture the first card encodes in the places its experts lend, the release's limit at most; 0: the CPU encodes
     /// Sets picture_cells_ from what the first stage's experts lend, and says it.
@@ -103,7 +118,6 @@ private:
     int64_t pos_ = 0;
     int last_rows_ = 0;
     bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
-    basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     basalt::oldgpu::PatchPictures pictures_;   ///< the encoder, with --vision
     bool picture_loan_ = false;                ///< it may have the experts' last places
     bool picture_full_ = false;                ///< --image-full-size: a picture of more cells than the card encodes is not scaled down
@@ -113,6 +127,22 @@ private:
     int64_t read_to_ = 0;      ///< where that read ends: its room is asked for once, before its first chunk
     int64_t written_ = 0;      ///< tokens decoded since the last prompt
     bool refused_ = false;     ///< the last hold_kv() lacked only room
+    /// A conversation that waits while another one runs.
+    struct Chat {
+        int64_t pos = 0, read_to = 0, written = 0;
+        bool long_read = false;
+    };
+    std::vector<Chat> chats_;  ///< by slot, with several
+    /// A conversation's rows of the last feed_slots(), in last_[0]'s streams; none after a feed of its own or of another's.
+    struct SlotsRow {
+        int at = 0, rows = 0;
+    };
+    std::vector<SlotsRow> together_;             ///< by slot; empty: the last feed was one conversation's
+    std::vector<Stage::Piece> pieces_;           ///< of the feed_slots() under way
+    std::vector<int32_t> pieces_tokens_;
+    int chat_ = 0;             ///< the one the members above are of
+    std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< each slot's view of the model, which its session serves
+    basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     std::string err_;
 };
 
