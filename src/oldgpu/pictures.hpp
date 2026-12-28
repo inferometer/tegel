@@ -34,6 +34,8 @@ public:
     bool encode_padded(const vision::Image& img, int cells, const Room& room, std::vector<float>& rows, std::string& err);
     /// What the card encoder asks of `room` for a picture of `tokens` rows; 0: this engine encodes on the CPU alone.
     uint64_t card_bytes(int tokens) const { return card_ ? card_->arena_bytes(tokens) : 0; }
+    /// The most rows of a picture, `cap` at most, whose region fits `room` bytes of the card; 0: none, the CPU encodes.
+    int most_tokens(uint64_t room, int cap) const;
     /// The region is the model's again. With no work of the encoder on the card.
     void done();
     /// The bytes the last pictures borrowed of the card, 0: they were encoded on the CPU.

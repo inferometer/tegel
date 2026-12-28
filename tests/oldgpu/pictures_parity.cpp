@@ -1,6 +1,7 @@
 // tests/oldgpu/pictures_parity.cpp - a drawn picture's rows from the card encoder (Tegel's products, no cuBLAS) against the
 // CPU encoder's, with a tower's projector file: oldgpu_pictures_parity MMPROJ.gguf [TOKENS ...] (default 256 and 1024).
-// Qwen's tower, or the class-token tower of Inkling 2 (a picture at its own size).
+// Qwen's tower, or the class-token tower of Inkling 2 (a picture at its own size; above 2,048 cells the card alone,
+// unless the size is written with a c after it: 4096c).
 // Prints both times; a row may differ by the rounding of the products' sums.
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,7 +41,7 @@ basalt::vision::Image drawn(int side) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: oldgpu_pictures_parity MMPROJ.gguf [TOKENS ...]\n");
+        std::fprintf(stderr, "usage: oldgpu_pictures_parity MMPROJ.gguf [TOKENS | TOKENSc | PICTURE.png ...]\n");
         return 2;
     }
     std::vector<int> sizes;
@@ -57,9 +60,26 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "open: %s; %s\n", err.c_str(), other.c_str());
             return 1;
         }
-        for (const int size : sizes) {
-            const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(std::abs(size))))), cells = side * side;
-            const basalt::vision::Image img = basalt::vision::to_canvas(drawn(700), {side * 40, side * 40});
+        for (int at = 0; at < static_cast<int>(sizes.size()); ++at) {
+            // TOKENSc: against the CPU however large (minutes above 2,048 cells)
+            const int size = sizes[static_cast<size_t>(at)];
+            // PICTURE.png: that picture at its own size, against the CPU
+            const std::string arg = at + 2 < argc ? argv[at + 2] : "";
+            const bool named = arg.find('.') != std::string::npos;
+            const bool with_cpu = named || std::abs(size) <= 2048 || (!arg.empty() && arg.back() == 'c');
+            const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(std::abs(size)))));
+            basalt::vision::Image img;
+            if (named) {
+                std::ifstream in(arg, std::ios::binary);
+                const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (!basalt::vision::decode_image(bytes.data(), bytes.size(), img, err)) {
+                    std::fprintf(stderr, "%s: %s\n", arg.c_str(), err.c_str());
+                    return 1;
+                }
+            } else {
+                img = basalt::vision::to_canvas(drawn(700), {side * 40, side * 40});
+            }
+            const int cells = named ? ((img.w + 39) / 40) * ((img.h + 39) / 40) : side * side;
             std::vector<float> card, cpu;
             void* region = nullptr;
             const auto room = [&](uint64_t bytes) -> uint8_t* {
@@ -71,6 +91,15 @@ int main(int argc, char** argv) {
             if (ok) ok = padded.encode_padded(img, cells, room, card, err);   // again: the first one loaded the kernels
             padded.done();
             cudaFree(region);
+            if (!with_cpu) {   // the CPU would take minutes: the card's rows are checked to be numbers, the smaller sizes against the CPU
+                bool finite = ok && card.size() == static_cast<size_t>(cells) * (card.size() / static_cast<size_t>(cells)) && !card.empty();
+                double sum = 0.0;
+                for (size_t i = 0; finite && i < card.size(); ++i) finite = std::isfinite(card[i]), sum += std::fabs(card[i]);
+                std::printf("picture of %d cells, class-token tower: %zu values on the card alone, mean size %.4g -> %s%s\n", cells, card.size(),
+                            card.empty() ? 0.0 : sum / static_cast<double>(card.size()), finite ? "ok" : "FAILED   <-- WRONG", err.empty() ? "" : (" (" + err + ")").c_str());
+                failures |= !finite;
+                continue;
+            }
             ok = ok && padded.encode_padded(img, cells, {}, cpu, err) && card.size() == cpu.size() && !card.empty();
             double worst = 0.0, diff2 = 0.0, norm2 = 0.0;
             bool finite = true;
