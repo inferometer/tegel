@@ -97,8 +97,12 @@ public:
         uint64_t expert_bytes = 0;           ///< theirs in the pack
     };
     static bool need(const Setup& s, Need& n, std::string& err);
-    /// The experts fill() finds room for in `left` bytes of the stage's card, and their bytes there.
+    /// The experts fill() finds room for in `left` bytes of the stage's card, and their bytes there: a place is larger than
+    /// the expert's bytes in the pack (RoutedExperts::places).
     static bool residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes, std::string& err);
+    /// Whether a card with `free` bytes holds the stage and a place for every expert of its layers; `bytes`: the places'.
+    /// What `--gpu-mode auto` asks before it divides the layers. False with `err` when the stage cannot be counted.
+    static bool holds_all(const Setup& s, uint64_t free, bool& all, uint64_t& bytes, std::string& err);
     bool reset(std::string& err);
 
     /// The rows' residuals from host memory, and to it (which waits for the work queued).

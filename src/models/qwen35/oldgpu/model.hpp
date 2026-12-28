@@ -24,6 +24,9 @@ public:
     int64_t context() const override { return context_; }
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// The routed-expert variant's part of a pack whose tensors and geometry `pack` has: where its experts lie, and the pack
+    /// mapped for them (model_experts.cpp).
+    static bool open_experts(const std::string& path, Pack& pack, platform::MappedFile& map, std::string& err);
 
 private:
     int64_t vocab() const override { return pack_.geo.n_vocab; }
@@ -68,7 +71,6 @@ private:
     /// The cards' layers for this request, first_[i] to first_[i + 1].
     bool place(const model::LoadRequest& req, std::vector<Stage::Setup>& setups);
     /// The same for the routed-expert variant: one card, a helper card or a split (model_experts.cpp).
-    bool open_experts(const std::string& path);
     bool lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>& setups);
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed (oldgpu/staged.hpp).
     bool hold_kv(int64_t positions, bool give_back) {
@@ -94,6 +96,7 @@ private:
     int64_t read_to_ = 0;                ///< where the prompt read under way ends: its K/V room is asked for once
     int64_t written_ = 0;                ///< tokens decoded since the last prompt
     bool refused_ = false;               ///< the last hold_kv() lacked only room
+    bool auto_split_ = false;            ///< --gpu-mode auto divided the layers because the plan gave every expert a place
     Stage::Rows how_ = Stage::Rows::prompt;   ///< the prompt being read, by its length alone
     int64_t fed_pos_ = 0;                ///< of the last feed()
     int fed_rows_ = 0;

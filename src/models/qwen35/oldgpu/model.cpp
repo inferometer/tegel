@@ -114,7 +114,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const bool moe = pack_.moe();
     if (moe) {
         desc_.n_expert = pack_.geo.moe_experts, desc_.n_expert_used = pack_.geo.moe_used, desc_.n_ff_exp = pack_.geo.moe_ff, desc_.n_expert_shared = 1;
-        if (!open_experts(req.paths.front())) return fail(err_);
+        if (!open_experts(req.paths.front(), pack_, map_, err_)) return fail(err_);
     }
     const int64_t longest = pack_.geo.context_length;
     context_ = req.max_context > 0 ? req.max_context : longest > 0 ? std::min(kContext, longest) : kContext;
@@ -145,6 +145,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                               s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
                               static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
                               gib(t.kv_bytes()).c_str(), s.helper >= 0 ? ", a helper card for experts" : "", s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+            // the plan's promise against what the card gave: the free memory it was calculated from may have moved since
+            if (auto_split_ && t.experts().slots() < t.experts().total())
+                basalt::log::warn("basalt qwen35", "gpu-mode auto divided the layers expecting a place for every expert, and card %d has %lld of %lld: --gpu-mode peer may be the faster one",
+                                  s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
             continue;
         }
         basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s", s.device, s.first, s.last - 1, s.hosted,

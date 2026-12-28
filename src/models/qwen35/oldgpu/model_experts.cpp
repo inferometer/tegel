@@ -3,8 +3,9 @@
 //
 // Two cards (oldgpu/lay.hpp): `peer`, every layer on the first card and the second one a helper that holds and computes
 // experts, or `split`, the layers divided and each card with the experts of its own layers. Without --gpu-mode the split is
-// taken when both cards then hold every expert of their layers beside the K/V of the whole context (no expert crosses the
-// link, and a pass hands its rows over once), else the helper. That rule is calculated from bytes, not measured; the
+// taken when both cards then have a place for every expert of their layers beside the K/V of the whole context (no expert
+// crosses the link, and a pass hands its rows over once), else the helper. That rule is calculated from the tier's places
+// (Stage::holds_all), not measured; the
 // shortest chunk a helper is still taken with (1,024 rows) is NemoChonk's measured one, borrowed. --gpu-mode decides otherwise.
 #include "models/qwen35/oldgpu/model.hpp"
 
@@ -57,7 +58,7 @@ int capability(int device) {
 
 }  // namespace
 
-bool Model::open_experts(const std::string& path) {
+bool Model::open_experts(const std::string& path, Pack& pack_, platform::MappedFile& map_, std::string& err_) {
     const dense::Geometry& g = pack_.geo;
     core::ModelFile file;
     if (!file.open(path, err_)) return false;
@@ -152,11 +153,14 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
         Stage::Setup a = first, b = first;
         a.context = b.context = context_, a.chunk = b.chunk = ask.chunk;
         cut(a, b);
-        Stage::Need na, nb;
-        if (!Stage::need(a, na, err_) || !Stage::need(b, nb, err_)) return false;
-        const bool all = na.main + na.later + a.keep_free + na.expert_bytes <= free[0] && nb.main + nb.later + b.keep_free + nb.expert_bytes <= free[1];
-        ask.helper_first = !all;
-        if (all) basalt::log::info("basalt qwen35", "gpu-mode auto: split, both cards hold every expert of their layers (%s and %s)", gib(na.expert_bytes).c_str(), gib(nb.expert_bytes).c_str());
+        // asked of the tier, not of the experts' bytes in the pack: a place is rounded up, has the room its last loads read
+        // past, and fill() keeps more free
+        bool all_a = false, all_b = false;
+        uint64_t in_a = 0, in_b = 0;
+        if (!Stage::holds_all(a, free[0], all_a, in_a, err_) || !Stage::holds_all(b, free[1], all_b, in_b, err_)) return false;
+        ask.helper_first = !(all_a && all_b);
+        auto_split_ = all_a && all_b;
+        if (auto_split_) basalt::log::info("basalt qwen35", "gpu-mode auto: split, both cards have places for every expert of their layers by the plan (%s and %s)", gib(in_a).c_str(), gib(in_b).c_str());
     }
     basalt::oldgpu::Laid laid;
     Stage::Setup later;

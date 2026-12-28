@@ -192,6 +192,18 @@ bool Stage::residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes
     return true;
 }
 
+bool Stage::holds_all(const Setup& s, uint64_t free, bool& all, uint64_t& bytes, std::string& err) {
+    Need n;
+    int64_t held = 0;
+    all = false, bytes = 0;
+    if (!need(s, n, err)) return false;
+    const uint64_t takes = n.main + n.later + s.keep_free;
+    if (takes > free) return true;
+    if (!residents(s, free - takes, held, bytes, err)) return false;
+    all = held == n.experts;
+    return true;
+}
+
 basalt::oldgpu::ExpertTally Stage::tally() const { return moe() ? basalt::oldgpu::tally_of(experts_) : basalt::oldgpu::ExpertTally{}; }
 
 bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {

@@ -1,5 +1,6 @@
 // tests/models/qwen35/oldgpu_moe_test.cpp - the old cards' runtime of the routed-expert variant (qwen35moe) on tiny synthetic
-// packs (tools/convert/make_tiny_qwen35moe_packs.py DIR; the folder is the argument or BASALT_TINY_QWEN35MOE). No real model.
+// packs (tools/convert/make_tiny_qwen35moe_packs.py DIR; the folder is the argument, which the build makes and ctest passes,
+// or BASALT_TINY_QWEN35MOE). No real model.
 //
 //   same against dense   a layer whose experts are all the dense model's MLP, with a shared expert that adds next to nothing,
 //                        gives the dense model's logits: prompt rows and written tokens, also past the first K/V step, where
@@ -7,13 +8,18 @@
 //   moe                  different experts: a short prompt has the same bits in one call, in pieces and as written tokens; a
 //                        long prompt the same bits in two reads; with almost no room for experts on the card (most computed
 //                        on the CPU or sent up) the same bits as with all of them there, short and long
+//   auto rule            what --gpu-mode auto asks of a card (Stage::holds_all): the experts' bytes in the pack are not room
+//                        enough for their places, the places' bytes and what the tier keeps free are, to the byte
 //   drafter              the next-token layer drafts through its own experts; windows of drafts, right ones and wrong ones,
 //                        write the tokens plain decoding writes
 //
 // One card. Exits 77 without a card or the packs.
+#include "basalt/core/device.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
+#include "models/qwen35/meta.hpp"
 #include "models/qwen35/oldgpu/model.hpp"
 
 #include <cuda_runtime.h>
@@ -63,7 +69,6 @@ struct Run {
         return r.ok() && sessions.size() == 1;
     }
     model::ModelSession& s() { return *sessions.front(); }
-
     /// Reads tokens [from, from + n) of `t`, a part of a piece of `piece` tokens; the logits after each row to `rows`.
     bool read(const std::vector<int32_t>& t, int from, int n, int piece, Rows* rows) {
         model::PrefillRequest r;
@@ -222,6 +227,48 @@ void pieces_and_places(const std::string& dir) {
     if (ok && few_rows != whole) std::printf("     off by %s of their size\n", num(apart(few_rows, whole)).c_str());
 }
 
+/// What --gpu-mode auto asks of each card before it divides the layers.
+void auto_rule(const std::string& dir) {
+    namespace q = models::qwen35;
+    const std::string path = dir + "/moe.basalt";
+    std::string err;
+    core::ModelFile file;
+    q::oldgpu::Pack pack;
+    platform::MappedFile map;
+    if (!file.open(path, err) || !file.load_meta(err) || !file.register_gguf_view(err)) return check(false, "the pack opens: " + err);
+    pack.file = std::make_unique<GgufFile>(path);
+    for (const TensorInfo& t : pack.file->tensors()) pack.tensors[t.name] = &t;
+    pack.geo = q::geometry(*pack.file, err);
+    if (!err.empty() || !q::oldgpu::Model::open_experts(path, pack, map, err)) return check(false, "the pack's experts open: " + err);
+    q::oldgpu::Stage::Setup s;
+    s.pack = &pack, s.file = map.data();
+    s.last = pack.geo.n_layers;
+    s.context = 8192, s.chunk = 2048;
+    s.keep_free = 64ull << 20;
+    for (int32_t l = 0; l < pack.geo.n_layers; ++l)
+        for (int32_t e = 0; e < pack.geo.moe_experts; ++e) s.ranked.emplace_back(l, e);
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+    s.least_cc = major * 10 + minor;
+    s.half_cores = core::devices_tensor_cores({0});
+    q::oldgpu::Stage::Need n;
+    if (!q::oldgpu::Stage::need(s, n, err)) return check(false, "the stage is counted: " + err);
+    const uint64_t beside = n.main + n.later + s.keep_free;
+    bool all = true;
+    uint64_t places = 0, some = 0;
+    bool ok = q::oldgpu::Stage::holds_all(s, beside + n.expert_bytes, all, some, err);
+    check(ok && !all, "a card with room for the experts' bytes in the pack does not hold them all: " + std::to_string(n.experts) + " experts, " + std::to_string(n.expert_bytes) + " bytes");
+    ok = q::oldgpu::Stage::holds_all(s, beside + (1ull << 40), all, places, err);
+    check(ok && all && places > n.expert_bytes, "their places take more, " + std::to_string(places) + " bytes");
+    const uint64_t enough = beside + places + core::ExpertCache::kReadPast;
+    ok = q::oldgpu::Stage::holds_all(s, enough, all, some, err);
+    check(ok && all && some == places, "a card with the places' bytes and what the tier keeps free holds them all");
+    ok = q::oldgpu::Stage::holds_all(s, enough - 1, all, some, err);
+    check(ok && !all, "with a byte less it does not");
+    ok = q::oldgpu::Stage::holds_all(s, beside - 1, all, some, err);
+    check(ok && !all && some == 0, "nor a card the stage itself does not fit");
+}
+
 void drafter(const std::string& dir) {
     const std::string pack = dir + "/moe.basalt";
     const std::vector<int32_t> t = text(40, 23);
@@ -294,6 +341,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) std::printf("card 0: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
     same_as_dense(dir);
     pieces_and_places(dir);
+    auto_rule(dir);
     drafter(dir);
     std::printf("qwen35_oldgpu_moe_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
