@@ -2,10 +2,10 @@
 // the latest ones and a summary of every 64, and a row reads exactly the chunks its summaries rank best. The other chunks
 // count as their summary, so the output differs from attention over every key: an option, never a default.
 //
-// The method and most of the arithmetic are adapted from PolyStrata pull request #336 by CrownedSilverFox, "Inkling 2's full
-// layers through a ZHA index" (src/poly/inkling2_zha.cu and .hpp as of commit 8d510bf9e, MIT; see THIRD_PARTY_LICENSES),
-// after ZHA, arXiv 2610.42112. Written new: the ordered choices, whose sums do not depend on when a thread ran, the
-// tiles counted from position 0, the pool, the staging, the layouts and this interface. zha_*.cu name what each one took.
+// The method and most of the arithmetic are adapted from PolyStrata pull request #336 by CrownedSilverFox (as of commit
+// 8d510bf9e, MIT; its files are named in THIRD_PARTY_LICENSES), after ZHA, arXiv 2610.42112. Written new: the ordered choices,
+// whose sums do not depend on when a thread ran, the tiles counted from position 0, the pool, the staging, the layouts and
+// this interface. zha_*.cu name what each one took.
 //
 // A model gives fp16 keys and values, reference queries for the summaries, and its heads' queries. Nothing here waits for the
 // card: positions are numbers the caller has.

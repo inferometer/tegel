@@ -97,7 +97,7 @@ def pictures(size: int, card_mib: list[int], there: bool) -> dict:
     part = (f"The part for that is in the model's file already: {gb(size)} that stay in RAM." if there else
             f"That takes one more part of {gb(size)}, which is added to the model's file and stays in RAM.")
     return {"title": "Read pictures too", "text": f"This model can also read pictures that you send it. {part} While a picture is read, it borrows "
-            f"{card_mib[0]} to {card_mib[1]} MB of card memory."}
+            f"{card_mib[0]} to {card_mib[1]} MB of card memory, more for a larger one."}
 
 
 def tokens(n: int) -> str:
@@ -132,6 +132,9 @@ def preset(p: dict) -> str:
         text = (f"Also up to {tokens(p['settings']['max-context'])} tokens" + (", with the chat in RAM" if p["fit"]["history"] else "")
                 + (f". Keeps 1 GB of {card} card free and u" if p["spare"] else ". U") + "nloads the model after 10 minutes without a question")
         return text + rest(p)
+    if p["id"] == "whole":
+        cards = "the cards" if len(p["fit"]["cards"]) > 1 else "the card"
+        return f"Up to {tokens(p['settings']['max-context'])} tokens, all of the model on {cards}. {takes(p['fit'])}" + rest(p)
     text = f"A chat can have up to {tokens(p['settings']['max-context'])} tokens. {takes(p['fit'], len(p['fit']['cards']) > 1 and p['id'] == 'recommended')}" + (", with the chat in RAM" if p["fit"]["history"] else "")
     return text + rest(p)
 
@@ -153,14 +156,16 @@ def basis(context: int, cards: int) -> str:
     return f"VRAM and RAM are those for a chat of up to {tokens(context)} tokens." + (" VRAM is that of both cards together." if cards > 1 else "")
 
 
-def against(name: str, f: dict) -> str:
-    """What to know before a model is taken that runs only with shorter chats or very slowly."""
+def against(name: str, f: dict, whole: dict | None) -> str:
+    """What to know before a model is taken that runs only with shorter chats or very slowly. `whole`: setup_models.whole()."""
     out, wrote = [], measured(f)
     if f["verdict"] == "short":
         out.append(f"{name} runs on this PC only with chats of up to {tokens(f['context'])} tokens. The instructions and tools of a coding agent alone "
                    "can fill much of that. Setup sets this limit.")
     if "crawl" in (f["verdict"], f.get("slower")):
         out.append(f"{name} does not fit in VRAM: {memory(f['over'])} of it run from RAM, and it writes very slowly{wrote and ', ' + wrote}.")
+    if whole:
+        out.append(f"With chats of up to {tokens(whole['context'])} tokens all of it is in VRAM, and it writes faster: that is a choice in the settings.")
     return " ".join(out)
 
 
