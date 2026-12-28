@@ -74,7 +74,8 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
 - **Very slow here:** more than a third of such a model runs from RAM. Setup advises against it, names a model that fits, and sets it up if you
   say so. The speed stands there if it was measured on such a card: Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 wrote 3.1 to 3.7 tok/s and read
   149 to 172 (prompts of 2,048 and 8,192 tokens, 64 written, `max-context` 16,896, with and without its drafter, one run each, 28 December 2026,
-  commit ec3e3d813). With a longer `max-context` more of it lies in RAM.
+  commit ec3e3d813). With a longer `max-context` more of it lies in RAM. Where chats of 36K tokens or more leave all of the
+  model in VRAM, "Faster, shorter chats" is a choice in the settings, with the longest such chat.
 - **Not recommended: ... does not fit, ... does:** the file runs only with chats of up to the second length, and the numbers are for that one.
 - **Does not fit:** even that is not enough, and the size cannot be chosen. About 0.6 GB of each card count as taken by the driver and a desktop.
 
@@ -118,8 +119,8 @@ Qwen4-35B-A3B can read pictures that you send it. Setup asks whether you want th
 of 903 MB, `mmproj-BF16.gguf` from the model's repository, adds it to the model's own file and sets `vision` to `dynamic`. Nothing else in that
 file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
 
-The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it 211 MiB for a picture of 256 tokens and
-339 MiB for one of 1,024. [Pictures](oldgpu/PICTURES.md) has the times, what was tested, and the command to do it by hand.
+The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it 211 MiB for a picture of 256 tokens,
+339 MiB for one of 1,024 and about 850 MiB for the largest, 4,096 (the last is calculated from the others). [Pictures](oldgpu/PICTURES.md) has the times, what was tested, and the command to do it by hand.
 
 For a model you have already, start setup again and choose it under "On this PC". To turn it off, take `vision` out of the settings file.
 A chat kept on disk is read again from the start after such a change.
@@ -134,7 +135,7 @@ bin/tegel tune --undo          # the settings from before it
 ```
 
 The engine sets most things by itself at each start. Tune measures what it does not, or what it can only calculate. It first lists what it
-will try, and what not and why, and tries it in this order:
+will try, with the rest in one line (with `--full` also why), and tries it in this order:
 
 | Setting | Choices | Tried where |
 |---|---|---|
