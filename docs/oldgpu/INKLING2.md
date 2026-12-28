@@ -147,8 +147,17 @@ Where int8 fits, use int8; the start says so.
   summaries of every 64. A token reads the recent ones, the first 64 and the 16 % of the other chunks that their summaries rank best, at
   most 256. Every other chunk counts as its best summary. The windows stay in fp16.
 - **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
-- **Accuracy (measured):** about three times as far from fp16 as int8. The mean KL divergence from fp16 over the last 512 rows of four public
-  texts (a manual, a language reference, library code twice), read cold on an RTX A4000 (1bd090a43); +- is the standard error over the texts:
+- **Accuracy in chats (measured):** 9 to 26 times as far from fp16 as int8, and the replies' own likelihood gets worse. Three public chats that
+  grew turn by turn on an RTX A4000 (1bd090a43), the first 48 tokens of 19 to 45 replies each; +- is the standard error over the replies:
+
+  | Chat | KL divergence from fp16, int8 | zha | Same likeliest token, int8 | zha | Negative log likelihood, zha |
+  |---|---|---|---|---|---|
+  | A coding agent, 34,911 tokens | 0.0009 | 0.0081 +- 0.0033 | 99.3 % | 98.2 % | +0.005 +- 0.005 |
+  | A coding agent, 38,243 tokens | 0.0012 | 0.0111 +- 0.0064 | 99.4 % | 97.2 % | +0.016 +- 0.008 |
+  | Two people over many days, 23,303 tokens | 0.0008 | 0.0207 +- 0.0019 | 98.6 % | 93.3 % | +0.024 +- 0.010 |
+
+- **Accuracy in plain texts (measured):** about three times as far from fp16 as int8. The last 512 rows of four public texts (a manual, a
+  language reference, library code twice), read cold on the same card; +- is the standard error over the texts:
 
   | Tokens | int8 | zha | Same likeliest token, int8 | zha |
   |---|---|---|---|---|
@@ -157,8 +166,8 @@ Where int8 fits, use int8; the start says so.
   | 60,000 | 0.0035 +- 0.0006 | 0.0086 +- 0.0016 | 98.3 % | 97.6 % |
 
   A GTX 1080 is no worse: 0.0115 and 0.0175 at 16,000 and 32,000 for three of the texts, where the A4000 has 0.0147 and 0.0174.
-  The text's own likelihood did not change measurably (+0.000 +- 0.003 for all rows). **Limits:** four texts and no conversations; it is the
-  distance from fp16, which is not exact itself. Beyond 60,000 tokens only this is tested: ten access codes in two texts of 130,700 tokens, at 5 to
+  These texts' own likelihood did not change measurably (+0.000 +- 0.003 for all rows).
+- **Limits:** three chats and four texts, the replies written by another model or by people; it is the distance from fp16, which is not exact itself. Beyond 60,000 tokens only this is tested: ten access codes in two texts of 130,700 tokens, at 5 to
   95 % of their depth, and it named all ten.
 - **Speed: not measured yet.**
 - Its author reports for PolyStrata on an RTX 4060 a KL divergence of 0.0156, the same likeliest token in 97.1 % of the rows at 32K, and codes
