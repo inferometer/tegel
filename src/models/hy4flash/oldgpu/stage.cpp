@@ -481,7 +481,7 @@ bool Stage::select(const Layer& l, int r0, int rows, int64_t pos0, std::string&)
         const auto stride_of = [&](int m) { return ((pos0 + r + m - 1) / g_.idx_pool + 3) / 4 * 4; };
         while (r + n < rows && stride_of(n + 1) * (n + 1) <= score_cap_) ++n;
         const int64_t stride = stride_of(n);
-        if (stride > keep) {
+        if ((pos0 + r + n - 1) / g_.idx_pool > keep) {   // the last row's groups: a launch whose rows all read every cell has nothing to select
             index::scores(is, iq_ + static_cast<size_t>(r) * HD, iw_ + static_cast<size_t>(r) * g_.idx_heads, 1.0f, reinterpret_cast<const uint16_t*>(c.pooled),
                           c_.meta + static_cast<size_t>(r0 + r) * 3, n, keep, scores_, stride, stream_);
             index::select(scores_, stride, c_.meta + static_cast<size_t>(r0 + r) * 3, n, keep, g_.idx_pool, cells_ + static_cast<size_t>(r) * cells_stride_, cells_stride_, stream_);

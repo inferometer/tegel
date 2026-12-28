@@ -98,8 +98,10 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)   // sm_61, sm_75, sm_86: Tegel's runtime (src/models/hy4flash/oldgpu)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
     bool before_sm80() const override { return true; }
-    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time
-        return {model::Flag::max_running, model::Flag::resident_budget_gib};
+    std::vector<model::Flag> unread_flags() const override {
+        using F = model::Flag;
+        // one conversation at a time; the prompt chunk is the layout's (lay.hpp), not --diag-rows
+        return {F::max_running, F::resident_budget_gib, F::diag_rows};
     }
     bool shares_prompt_experts() const override { return true; }
 #else

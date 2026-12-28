@@ -84,7 +84,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "hy4flash: one slot only on this card"};
     if (req.vision) return {model::Status::NotImplemented, "hy4flash: this card's runtime reads no images yet"};
-    if (req.draft) return {model::Status::NotImplemented, "hy4flash: this card's runtime has no drafter yet (DFly2 and DFly2.1 are not ported); start without --draft"};
     if (!req.kv.empty() && req.kv != "fp16" && req.kv != "fp8") return {model::Status::Refused, "hy4flash: --kv " + req.kv + ": this card's runtime keeps fp16 rows (the default) or fp8"};
     if (req.ple_io != "direct") return {model::Status::NotImplemented, "hy4flash: --ple-io " + req.ple_io + ": this card's runtime reads the Engram table from the file (direct)"};
     if (req.route.tail_skip != 0) return {model::Status::Refused, "hy4flash: this runtime skips no experts"};
@@ -127,6 +126,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
     s.window = window_ = std::clamp(req.spec, 1, kWindow);
+    // A window verifies drafts whoever makes them: the program's, copied from the context (--suffix-draft), work here. The
+    // model's own drafters do not: DFly2 and DFly2.1 are not ported.
+    if (req.draft) basalt::log::warn("basalt hy4flash", "this card's runtime has no DFly drafter yet: windows of %d verify only the drafts copied from the context", window_);
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(kReserveMib, platform::gpu_memory_pages());
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
