@@ -68,8 +68,8 @@ the helper.
 
 ## K/V
 
-FP16 rows by default: the checkpoint is BF16 and names no K/V rounding. `--kv fp8` stores the latent as E4M3 with a scale a row,
-the row vLLM serves this model with (8,640 against 14,592 bytes a position); it changes the output a little, upstream measured
+FP16 rows by default: the checkpoint is BF16 and names no K/V rounding. `--kv fp8` stores the latent as E4M3 with a power-of-two scale
+for each 128 values (four a row), the row vLLM serves this model with (8,640 against 14,592 bytes a position); it changes the output a little, upstream measured
 +0.0043 KLD on its cards, and it is off unless asked for. The window layers' rings are always FP16.
 
 The sparse layers' rows start small and grow into the places of experts as the chat gets longer.
