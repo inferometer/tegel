@@ -25,7 +25,7 @@ public:
     /// Opens the projector in the pack's `section` and stages its weights. `width`: the model's (0: any). `on_card`: false keeps
     /// every picture on the CPU. `threads`: the CPU encoder's.
     bool open(const core::FileRange& section, const char* projector, int width, bool on_card, int threads, std::string& err);
-    bool opened() const { return cpu_ != nullptr; }
+    bool opened() const { return opened_; }
     /// RAM the staged weights hold.
     uint64_t host_bytes() const;
     /// A picture's or a video group's patch rows of a `canvas` to its rows of the model's width, a row for each 2 x 2 patches.
@@ -39,6 +39,8 @@ private:
     vision::Mmproj mmproj_;
     std::unique_ptr<vision::CudaEncoder> card_;
     std::unique_ptr<vision::CpuEncoder> cpu_;
+    bool opened_ = false;
+    int threads_ = 1;
     int tokens_ = 0;          ///< the merged tokens the region in use is laid out for, 0: none
     uint64_t borrowed_ = 0;
 };
