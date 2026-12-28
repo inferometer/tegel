@@ -162,9 +162,15 @@ against 16 bits everywhere, ± one standard error:
 
 No difference is more than 2.2 of its errors, so no row is shown to be better than 16 bits.
 
-Since 28 December 2026 the attention of such a feed rounds queries and softmax weights to FP16 once instead of twice. Over the last 128
-rows of 136 conversations (17,408 rows, the same pack, card and K/V), against the exact FP32 arithmetic of short feeds: KLD +0.00017 ±
-0.00067 before and -0.00026 ± 0.00063 with it, top-1 -0.01 ± 0.11 and +0.08 ± 0.12 points.
+For one release (28 December 2026) the attention of such a feed rounded queries and softmax weights to FP16 once instead of twice. It and `--kv int8` were measured against the exact FP32 arithmetic of short feeds (`UD-IQ4_XS`; RTX 2070 and rented sm_86 cards, equal bits), each minus the program before with `--kv fp16`: the last 128 rows of 136 conversations (17,408 rows), and 995 rows spread over each of nine texts cut at 16,000 and 32,000 tokens and of eight cut at 60,000. The project's limit, with 95 % confidence on one side: KLD at most +0.002, top-1 at least -0.3 points.
+One rounding passes up to 32,000 tokens and FAILS at 60,000, so the attention has two halves again. int8 K/V fails at 16,000 tokens and passes at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
+
+| Text | One rounding: KLD | at most | top-1, points | at least | `--kv int8`: KLD | at most | top-1, points | at least |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 136 conversations | -0.0004 | +0.0004 | +0.08 | -0.10 | -0.0003 | +0.0009 | +0.03 | -0.18 |
+| 16,000 tokens | -0.0015 | +0.0005 | +0.01 | -0.16 | +0.0012 | **+0.0029** | -0.08 | -0.28 |
+| 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 | -0.0005 | +0.0006 | +0.29 | +0.04 |
+| 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** | not measured | | | |
 
 On RTX cards the GDN recurrence of such a feed also takes 16 rows at once, its products on the FP16 tensor cores with the state
 in FP32, the hyper-connections' products take rows and weights in FP16 there in place of the integer codes, and the
@@ -177,7 +183,7 @@ Flash-Next keeps 16 bits, the row form, the integer products and FP32: its outpu
 
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
 +0.0016 ± 0.0012 on chat and +0.0006 ± 0.0015 on multilingual, top-1 +0.05 ± 0.11 and +0.08 ± 0.11 points. The multilingual gap to
-BF16 comes from the NVFP4 weights, not the cache.
+BF16 comes from the NVFP4 weights, not the cache. The old-GPU runtime's int8 against fp16 is in the table under [Activations](#activations).
 
 `--kv nvfp4` against `--kv int8` on one pack converted from RadixArk's NVFP4 checkpoint before the published pack's format
 (Q6_K and Q8_0 dense projections), over the quality suite's `qwen4-35b-a3b/` reference in

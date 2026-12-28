@@ -68,7 +68,7 @@ This is setup's sum, from the files' sizes. When the pack is made, setup asks th
 asked about too. If they fit only once other programs give back the cards' memory, setup says how much. So far only Nemotron Cascade 3 has
 such an answer on cards before RTX 40; for the other models setup's sum stands.
 
-Qwen4-35B-A3B also has an n-gram table that stays in the file: 11 GB in the two smaller sizes, 20 GB in the others. A token waits for its
+Qwen4-35B-A3B also has an n-gram table that stays in the file: 11 GB in the sizes up to UD-Q4_K_XL, 20 GB in UD-Q6_K and Q8_0. A token waits for its
 rows unless RAM has kept them, so RAM beyond the shown number still helps.
 
 [What each model needs](oldgpu/MEMORY.md) has more on this.
@@ -81,18 +81,19 @@ those that did not. For Qwen4-35B-A3B it is a file of its own. Setup names its r
 from it and sets it as `mtp`. It takes about 0.2 GB of the card. Muse Glimmer and Qwen3.8-27B have theirs in the model's file, and `spec` turns it on or off.
 
 For Qwen4-35B-A3B these are the figures behind it, in tokens written a second without / with the drafter. Both have lookup on, which repeats
-text from the chat and is on by default. One PC, two starts each, 256 tokens written (400 with tools), `max-context` 131072 on one card and
-262144 on two:
+text from the chat and is on by default. The RTX cards are in one PC, the GTX 1080 in another. Two starts each, 256 tokens written (400 with
+tools), `max-context` 131072 on one card and 262144 on two:
 
-| Text | RTX 3070 | RTX 2070 SUPER | both |
-|---|---|---|---|
-| A question on code, 4,151 new tokens in a chat of 17,492 | 84 / 111 | 76 / 94 | 99 / 126 |
-| A coding assistant with tools explains a file, 1,913 new tokens | not measured | not measured | 103 / 130 |
-| A coding assistant with tools writes a file, 2,937 new tokens | not measured | not measured | 108 / 129 |
-| A chat question, about 340 new tokens in the same chat | 83 / 99 | 78 / 84 | 96 / 108 |
-| A story, about 320 new tokens in the same chat | 86 / 92 | 80 / 82 | 97 / 98 |
+| Text | GTX 1080 | RTX 2070 SUPER | RTX 3070 | both RTX |
+|---|---|---|---|---|
+| A question on code, 4,151 new tokens in a chat of 17,492 | 47 / 54 | 76 / 94 | 84 / 111 | 99 / 126 |
+| A coding assistant with tools explains a file, 1,913 new tokens | not measured | not measured | not measured | 103 / 130 |
+| A coding assistant with tools writes a file, 2,937 new tokens | not measured | not measured | not measured | 108 / 129 |
+| A chat question, about 340 new tokens in the same chat | 45 / 49 | 78 / 84 | 83 / 99 | 96 / 108 |
+| A story, about 320 new tokens in the same chat | 47 / 46 | 80 / 82 | 86 / 92 | 97 / 98 |
 
-This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2.
+This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the GTX 1080 commit 42d5c6c1b. There the drafter costs a story
+2 %, so setup leaves it off for stories on a GTX 10 card.
 
 ## Tune
 
@@ -180,6 +181,21 @@ second SSD. The terminal takes any folder; for another one than the page shows, 
 
 To turn it off again, take `conversation-cache-disk-mib` out of the settings file. The files stay: delete the folder while Tegel is not running.
 [SSD wear](oldgpu/SSD_WEAR.md) says what is written and when.
+
+## A newer version of a file you have
+
+Setup names each file by its version on Hugging Face and its checksum. When the list moves to a newer version, the pack you have stays as it is,
+is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
+
+On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
+offers this changed four. How accurate the new files are has not been measured yet:
+
+- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`. It is 0.6 GB larger, and in 20 of its 40 layers the experts' gate rows are in another
+  type than their up rows.
+- UD-IQ3_XXS and UD-Q4_K_XL are the new files. Setup did not offer the ones before.
+- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before.
+
+UD-IQ4_XS and Q8_0 are the same files as before.
 
 ## Another model from Hugging Face
 

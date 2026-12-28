@@ -25,7 +25,7 @@ Several models share one server. A request's `model` field picks one, and one is
   limit and DeepSeek overrides it with 4 GiB.
 - `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
-  `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
+  `queue-timeout`, `turn-order`, `lazy`, `open`, `debug`, `request-lines`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
@@ -121,6 +121,23 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   [running](../running.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
   loaded model; its answer is the model used last's, with each loaded model's in `models`.
 - `idle-sleep` and `idle-unload` apply to each model on its own. `POST /v1/unload` ends the model it names and keeps the others.
+
+## Turn order
+
+A model that runs one request at a time (`max-running` 1) serves the requests that wait for it in this order, so that
+several agents on one server do not make a short turn wait behind every long read:
+
+1. a request that a later one has passed (`turn-passes` 1), the oldest first;
+2. the chat the model served last, when its next request already waits (its cache is still on the card);
+3. the request with the least to read: its prompt less the start it shares with a chat served before.
+
+A client session's requests keep their order among themselves (the session headers of [running](../running.md)), a request
+that left gives its place up, and a request that waits alone goes at once: with one client nothing changes. What a request
+has to read is an estimate from the prompts the server handed to the model before, in blocks of about a thousand tokens;
+the model itself decides what it reuses. `turn-order first-come` keeps arrival order, and so does `turn-passes 0`; a larger `turn-passes` lets more short turns
+go before a long read, which suits many small requests and makes the long one wait longer. The limit counts turns and not seconds, so it means the same on a slow card and a fast one. The
+order moves waiting from short turns to long ones; it does not make the model faster. With `max-queue` or `queue-timeout` set, requests wait in the
+router's queue, which stays first come first served.
 
 ## Queue limits
 

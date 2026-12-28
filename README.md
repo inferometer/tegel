@@ -39,7 +39,7 @@ has never run on a card.
   16, RTX 20 and RTX 30, 535 or newer for GTX 10. Windows is experimental: the program is built for it, but nobody has run a model with
   it on a card yet. WSL2 has not been tried.
 - 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller
-  one, UD-IQ1_S, which is less accurate.
+  one: UD-IQ1_S, which is less accurate, or UD-IQ3_XXS where the card has 12 GB.
   [What the RAM does](docs/oldgpu/MEMORY.md).
 - 70 GB of free disk for that model: 32 GB of downloads and Tegel's own file made from them. The downloads can go afterwards.
 
@@ -85,7 +85,7 @@ Save this as `basalt_config.json`, start the server, and open <http://127.0.0.1:
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-UD-IQ4_XS.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
+  "models": [{ "model": "models/Qwen4-35B-A3B-UD-IQ4_XS.basalt", "alias": "qwen4", "gpu": 0, "kv": "fp16", "max-context": 131072 }],
   "server": { "port": 8080 }
 }
 ```
@@ -93,6 +93,9 @@ Save this as `basalt_config.json`, start the server, and open <http://127.0.0.1:
 ```sh
 bin/tegel serve --config basalt_config.json
 ```
+
+The room for the 131,072 tokens is taken as a chat grows, so a short chat loses little speed to them. A card with 6 GB takes a smaller
+`max-context`; the message at the start says how much fits.
 
 ## Build from source
 

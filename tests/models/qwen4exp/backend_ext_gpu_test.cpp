@@ -925,8 +925,10 @@ void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vect
 }
 
 struct ExpertShape {
-    QuantFormat gu, down;
+    QuantFormat gu, down;   ///< gu: of the up rows, and of the gate rows unless `other`
     int N, F;
+    QuantFormat other = QuantFormat::Unknown;
+    QuantFormat gate() const { return other == QuantFormat::Unknown ? gu : other; }
 };
 /// `some`, and every type an expert may have for which `reads` holds, on both sides; prints which `what` runs.
 std::vector<ExpertShape> with_every_type(std::vector<ExpertShape> some, const char* what, const std::function<bool(QuantFormat)>& reads) {
@@ -1354,16 +1356,20 @@ void test_prompt_products(bool coarse) {
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
         "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}, core::device_tensor_cores()); });   // the others run as in test_routed_experts
+    // gate rows of another type: with the up rows' rounded input, and with their own
+    for (const QuantFormat gate : {QuantFormat::IQ1_M, QuantFormat::IQ1_S}) shapes.push_back({QuantFormat::IQ2_XS, QuantFormat::IQ2_XXS, 2048, 512, gate});
+    shapes.push_back({QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512, QuantFormat::Q5_K});
     if (core::device_tensor_cores())   // MXFP8 rows and integer products in one expert
         shapes.insert(shapes.end(), {{QuantFormat::MXFP8, QuantFormat::MXFP8, 2560, 640}, {QuantFormat::MXFP8, QuantFormat::Q8_0, 2048, 512}, {QuantFormat::IQ4_XS, QuantFormat::MXFP8, 2048, 512}});
     for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;
-        const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
+        const int64_t up_at = oldgpu_test::row_bytes(sh.gate(), sh.N) * sh.F, gb = up_at + oldgpu_test::row_bytes(sh.gu, sh.N) * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
         const int64_t step = gb + db + 256;   // zeros after each down matrix
         std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
         for (int e = 0; e < n_expert; ++e) {
             const auto g = expert_rows(sh.gu, 2 * sh.F, sh.N), d = expert_rows(sh.down, sh.N, sh.F);
-            std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
+            std::memcpy(blobs.data() + e * step, sh.gate() == sh.gu ? g.data() : expert_rows(sh.gate(), sh.F, sh.N).data(), static_cast<size_t>(up_at));
+            std::memcpy(blobs.data() + e * step + up_at, g.data() + (g.size() - static_cast<size_t>(gb - up_at)), static_cast<size_t>(gb - up_at));
             std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
             expert_tail(sh, e, blobs.data() + e * step + gb + db);
         }
@@ -1377,7 +1383,7 @@ void test_prompt_products(bool coarse) {
         cp.n_embd = sh.N;
         cp.n_ff = sh.F;
         cp.n_expert = n_expert;
-        cp.gate_up_fmt = sh.gu;
+        cp.gate_up_fmt = sh.gu, cp.gate_fmt = sh.other;
         cp.down_fmt = sh.down;
         cp.gate_up_weights = blobs.data();
         cp.down_weights = blobs.data() + gb;
@@ -1396,7 +1402,7 @@ void test_prompt_products(bool coarse) {
 
         const uint8_t* dblobs = dev(blobs);
         std::vector<int32_t> item_rows, bounds{0};
-        std::vector<const void*> gate_up, down;
+        std::vector<const void*> gate_up, up, down;
         std::vector<float> want;
         int64_t max_rows = 0;
         for (int e = 0; e < n_expert; ++e) {
@@ -1410,6 +1416,7 @@ void test_prompt_products(bool coarse) {
             max_rows = std::max<int64_t>(max_rows, end - bounds.back());
             bounds.push_back(end);
             gate_up.push_back(dblobs + e * step);
+            up.push_back(dblobs + e * step + up_at);
             down.push_back(dblobs + e * step + gb);
         }
         ext::PromptExpertsArgs a;
@@ -1417,6 +1424,7 @@ void test_prompt_products(bool coarse) {
         a.rows = dev(item_rows);
         a.bounds = dev(bounds);
         a.gate_up = dev(gate_up);
+        a.up = dev(up);
         a.down = dev(down);
         a.out = dev_zero<float>(want.size());
         a.n_experts = static_cast<int>(gate_up.size());
@@ -1437,9 +1445,9 @@ void test_prompt_products(bool coarse) {
             }
         };
         with_parts(a, 0, a.n_experts);
-        const ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F};
+        const ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F, sh.other};
         run(ops->prompt_experts(*device, p, a), "prompt_experts");
-        const std::string name = std::string("prompt experts ") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
+        const std::string name = std::string("prompt experts ") + (p.mixed() ? backend::quant_format_name(sh.other) + std::string("+") : "") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
         const std::vector<float> all = fetch(a.out, want.size());
         compare_rounded(name, all, want, sh.gu == QuantFormat::MXFP8 && sh.down == QuantFormat::MXFP8 ? 1e-4 : 1e-3, 0.03);   // FP16 rounds less than 8 bits
         for (int e = 0; e < a.n_experts; ++e) {   // each expert in a launch of its own
@@ -1448,6 +1456,7 @@ void test_prompt_products(bool coarse) {
             one.rows = a.rows + from;
             one.bounds = dev(std::vector<int32_t>{0, n});
             one.gate_up = a.gate_up + e;
+            one.up = a.up + e;
             one.down = a.down + e;
             one.out = a.out + static_cast<int64_t>(from) * sh.N;
             one.n_experts = 1;

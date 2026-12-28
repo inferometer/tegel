@@ -251,7 +251,7 @@ bool Stage::ready(int rows, std::string& err) {
 
 bool Stage::buffers(std::string& err) {
     const size_t R = static_cast<size_t>(s_.chunk), P = static_cast<size_t>(std::min(s_.chunk, kPiece)), E = static_cast<size_t>(g_.n_embd);
-    const size_t k = static_cast<size_t>(g_.n_used), L = static_cast<size_t>(g_.n_latent), ctx = static_cast<size_t>(s_.context);
+    const size_t k = static_cast<size_t>(g_.n_used), L = static_cast<size_t>(g_.n_latent);
     const GdpShape& d = g_.gdp;
     const size_t cc = static_cast<size_t>(d.conv_cols()), q = static_cast<size_t>(g_.n_head) * g_.head_dim, iq = static_cast<size_t>(g_.idx_heads) * g_.idx_dim;
     const size_t widest = std::max<size_t>({static_cast<size_t>(g_.n_ff), cc + static_cast<size_t>(d.out_cols()), q + 2 * static_cast<size_t>(g_.head_dim)});
@@ -271,10 +271,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     if (counting_) counted_.add(dense_room_.bytes());
     state_at_ = state_layout(d);
-    const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) &&
-                       take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
-                       take(idx_, static_cast<size_t>(n_sdsa_) * ctx * kIdxRowBytes, "the indexer's keys", err);
-    if (!state) return false;
+    if (!take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) || !caches(err)) return false;
     if (s_.window > 1) {
         const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
         if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
@@ -290,7 +287,6 @@ bool Stage::buffers(std::string& err) {
         else if (backend::WeightMemory::instance().alloc(&v, bytes) == cudaSuccess) owned_.push_back(v), aside_ = static_cast<uint8_t*>(v);
         else (void) cudaGetLastError();
     }
-    kv_bytes_ = static_cast<uint64_t>(n_sdsa_) * ctx * (kKvRowBytes + kIdxRowBytes);
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
     const int own = s_.lends ? kPiece : s_.chunk;
@@ -321,6 +317,36 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
+bool Stage::caches(std::string& err) {
+    const uint64_t rows[] = {kv_row_bytes(s_.fp8_kv), kIdxRowBytes};
+    if (counting_) {
+        constexpr uint64_t kPage = backend::WeightMemory::kPage;   // each cache ends on a page of its own
+        for (const uint64_t row : rows) counted_.add(static_cast<uint64_t>(n_sdsa_) * ((static_cast<uint64_t>(kv_positions()) * row + kPage - 1) / kPage * kPage));
+        return true;
+    }
+    for (int l = 0; l < n_sdsa_; ++l) {
+        void* at[2] = {};
+        for (int i = 0; i < 2; ++i)
+            if ((at[i] = kv_.add(rows[i], kv_positions(), err)) == nullptr) return false;
+        caches_.push_back({static_cast<uint8_t*>(at[0]), static_cast<uint8_t*>(at[1]), s_.fp8_kv});
+    }
+    if (kv_.empty()) return true;
+    kv_pool_.pool.set_budget(UINT64_MAX);
+    std::string none;
+    bool refused = false;
+    (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
+    return kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions()), kv_pool_, stream_, refused, err);
+}
+
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+    const core::OnDevice on(s_.device);
+    refused = false;
+    if (!drain(err)) return false;
+    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
+    return false;
+}
+
 RoutedExperts::Setup Stage::experts_setup() {
     RoutedExperts::Setup e;
     if (n_moe_ > 0)
@@ -339,6 +365,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = expert_stream_;
+    if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions();
     e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);

@@ -58,7 +58,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int64_t available = std::min<int64_t>(room, sl.limit.of(sl.max_new) - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int widest = s.max_lookup_window();
+        const int widest = s.policy_window();
         // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
         int copy_cap = 0, series_cap = 0;
         if ((!greedy || constrained) && widest > most && available > most) {
@@ -84,6 +84,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                 if (pk.lookup) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
+                } else {
+                    w.unused_copy.assign(sl.sbuf.begin(), sl.sbuf.begin() + k);
                 }
             }
         }
@@ -469,7 +471,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     if (fin == nullptr) {
         if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
             !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
-            sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
+            sl.wide_copy.observe(s.max_window(), s.policy_window(), w.from_sfx, w.match, T, a);
+        if (!w.from_grammar) bpolicy->observe_unused(w.unused_copy.data(), (int) w.unused_copy.size(), w.out.data(), a + 1, w.match, sampled_copies(b));
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {

@@ -1,5 +1,5 @@
 // src/oldgpu/gqa.cu - see gqa.hpp.
-#include "oldgpu/gqa.hpp"
+#include "oldgpu/gqa_part.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -23,25 +23,6 @@ __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
-}
-
-/// Sums N values (a power of two, at most 32) over the warp, each into its own lanes: lane l ends with the sum of value
-/// l * N / 32 in v[0].
-template <int N, int O = 16>
-__device__ __forceinline__ void warp_scatter_sum(float* v, int lane) {
-    if constexpr (N > 1) {
-        constexpr int H = N / 2;
-        const bool up = lane & O;
-#pragma unroll
-        for (int i = 0; i < H; ++i) {
-            const float mine = up ? v[i + H] : v[i], theirs = up ? v[i] : v[i + H];
-            v[i] = mine + __shfl_xor_sync(0xffffffffu, theirs, O);
-        }
-        warp_scatter_sum<H, O / 2>(v, lane);
-    } else if constexpr (O > 0) {
-        v[0] += __shfl_xor_sync(0xffffffffu, v[0], O);
-        warp_scatter_sum<1, O / 2>(v, lane);
-    }
 }
 
 // ---- rows -------------------------------------------------------------------------------------------------------------
@@ -118,20 +99,25 @@ __global__ void prepare_kernel(Prepare p) {
 
 // ---- attention --------------------------------------------------------------------------------------------------------
 
-/// The keys row r sees: [lo, hi).
-struct Span {
-    int64_t lo, hi;
-};
-__host__ __device__ __forceinline__ Span span_of(const Attend& a, int64_t r) {
-    const int64_t pos = a.pos0 + r, lo = a.sh.window > 0 ? pos - a.sh.window + 1 : 0;
-    return {lo > a.first ? lo : a.first, (a.last >= 0 ? a.last : pos) + 1};
+/// use(i, load(i)) for i = first, first + step, ... in [from, to), in this order; the loads of `Ahead` of them are under way
+/// before the first is waited for.
+template <int Ahead, typename Load, typename Use>
+__device__ __forceinline__ void read_ahead(int first, int step, int from, int to, const Load& load, const Use& use) {
+    if constexpr (Ahead == 1) {
+        for (int i = first; i < to; i += step)
+            if (i >= from) use(i, load(i));
+    } else {
+        for (int at = first; at < to; at += Ahead * step) {
+            decltype(load(at)) held[Ahead];
+#pragma unroll
+            for (int j = 0; j < Ahead; ++j)
+                if (at + j * step >= from && at + j * step < to) held[j] = load(at + j * step);
+#pragma unroll
+            for (int j = 0; j < Ahead; ++j)
+                if (at + j * step >= from && at + j * step < to) use(at + j * step, held[j]);
+        }
+    }
 }
-/// A block's part of one row and key head: per query head the largest score, the sum of exp(score - largest), the values' sum.
-template <int G>
-struct Part {
-    float m[G], l[G];
-    float o[G][kDim];
-};
 
 /// Block (row and key head, chunk of kKeys positions from chunk c0 on).
 template <int G>
@@ -153,10 +139,12 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
     const __half* values = static_cast<const __half*>(a.kv.v) + (cell * n_kv + head) * kDim;
     __syncthreads();
 
+    // Most of a block's time is the wait for its reads.  With four query heads a key head there are more blocks than the card
+    // runs at once, and they fill each other's waits.
+    constexpr int kAhead = G == 4 ? 1 : 4, kValues = G == 4 ? 1 : 8;
     // scores: a warp a key, lane l the key's values 4 l .. 4 l + 3
-    for (int i = warp; i < to; i += kWarps) {
-        if (i < from) continue;
-        const uint2 raw = reinterpret_cast<const uint2*>(keys + static_cast<size_t>(i) * n_kv * kDim)[lane];
+    const auto four = [=](int i) { return reinterpret_cast<const uint2*>(keys + static_cast<size_t>(i) * n_kv * kDim)[lane]; };
+    read_ahead<kAhead>(warp, kWarps, from, to, four, [&](int i, const uint2& raw) {
         const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&raw.x)), y = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
         float s[G];
 #pragma unroll
@@ -166,7 +154,7 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
         }
         warp_scatter_sum<G>(s, lane);
         if (lane % (32 / G) == 0) p[i][lane * G / 32] = s[0];
-    }
+    });
     __syncthreads();
     // softmax: query head g on threads g, g + G, ..., each with every (kThreads / G)th key
     const int g = t % G;
@@ -200,9 +188,9 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
     float o[G];
 #pragma unroll
     for (int j = 0; j < G; ++j) o[j] = 0.0f;
-    for (int i = t / kDim; i < to; i += 2) {
-        if (i < from) continue;
-        const float v = __half2float(values[static_cast<size_t>(i) * n_kv * kDim + d]);
+    const auto value = [=](int i) { return static_cast<__half>(values[static_cast<size_t>(i) * n_kv * kDim + d]); };
+    read_ahead<kValues>(t / kDim, 2, from, to, value, [&](int i, const __half& raw) {
+        const float v = __half2float(raw);
 #pragma unroll
         for (int j = 0; j < G / 4; ++j) {
             const float4 w = reinterpret_cast<const float4*>(p[i])[j];
@@ -211,7 +199,7 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
             o[4 * j + 2] = fmaf(w.z, v, o[4 * j + 2]);
             o[4 * j + 3] = fmaf(w.w, v, o[4 * j + 3]);
         }
-    }
+    });
     if (t >= kDim)
 #pragma unroll
         for (int j = 0; j < G; ++j) half[d][j] = o[j];
@@ -219,23 +207,6 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
     if (t < kDim)
 #pragma unroll
         for (int j = 0; j < G; ++j) out.o[j][d] = o[j] + half[d][j];
-}
-
-/// A block a (query head, row), a thread a value: the chunks in the order of their keys, then the gate.
-template <int G>
-__global__ void merge_kernel(Attend a, int64_t c0, int chunks, const Part<G>* __restrict__ parts) {
-    const int head = blockIdx.x, g = head % G, t = threadIdx.x;
-    const size_t r = blockIdx.y, at = (r * a.sh.n_head + head) * kDim + t;
-    const Span see = span_of(a, r);
-    const Part<G>* p = parts + (r * a.sh.n_kv + head / G) * chunks - c0;
-    float top = -INFINITY, l = 0.0f, o = 0.0f;
-    for (int64_t c = see.lo / kKeys; c <= (see.hi - 1) / kKeys; ++c) top = fmaxf(top, p[c].m[g]);
-    for (int64_t c = see.lo / kKeys; c <= (see.hi - 1) / kKeys; ++c) {
-        const float f = expf(p[c].m[g] - top);
-        l = fmaf(f, p[c].l[g], l);
-        o = fmaf(f, p[c].o[g][t], o);
-    }
-    a.out[at] = a.gate ? o / l / (1.0f + expf(-a.gate[at])) : o / l;
 }
 
 int64_t chunks_of(int64_t keys) { return (keys + kKeys - 1) / kKeys + 1; }   // the first may start anywhere in its chunk

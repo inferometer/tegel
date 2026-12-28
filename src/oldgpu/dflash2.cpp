@@ -59,8 +59,8 @@ bool Dflash2::buffers(std::string& err) {
     const size_t R = static_cast<size_t>(s_.chunk), P = static_cast<size_t>(s_.piece > 0 ? s_.piece : s_.chunk), B = static_cast<size_t>(d_.block), E = static_cast<size_t>(width_);
     const size_t q = static_cast<size_t>(d_.n_head) * d_.hd, kv = static_cast<size_t>(d_.n_kv) * d_.hd, ff = static_cast<size_t>(d_.n_ff);
     const char* what = "the drafter's buffers";
-    // a chunk's rows join before any of them is read, so the ring holds the window and a chunk
-    const int64_t cap = (d_.window + std::max<int64_t>(s_.chunk, gqa::kKeys) + gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys;
+    // a chunk's rows join before any of them is read; behind the window a few more cells, for windows whose last rows are dropped
+    const int64_t cap = (std::max<int64_t>(d_.window, s_.chunk) + 2 * gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys;
     for (Layer& l : layers_)
         if (!mem_.cells(l.kv, cap, kv, err)) return false;
     const size_t V = static_cast<size_t>(s_.head_rows > 0 ? s_.head_rows : vocab_), parts = static_cast<size_t>(gqa::top_parts(static_cast<int64_t>(V)));

@@ -196,7 +196,8 @@ def test_the_experts_the_program_does_not_read():
     def why(*types):
         return table.experts_refused([["Q8_0"] * 3, list(types)], GROUPS)
     assert why("Q4_K", "Q4_K", "IQ2_S") == "" and "Q2_0" in why("Q2_0", "Q2_0", "Q8_0")
-    assert "gate rows in IQ2_S" in why("IQ2_S", "IQ2_XXS", "Q4_K") and "NVFP4 with Q8_0" in why("NVFP4", "NVFP4", "Q8_0")
+    assert why("IQ2_S", "IQ2_XXS", "Q4_K") == "" and "Q8_0 with Q2_0" in why("Q8_0", "Q2_0", "Q8_0")
+    assert "NVFP4 with Q8_0" in why("NVFP4", "NVFP4", "Q8_0") and "NVFP4 with Q8_0" in why("NVFP4", "Q8_0", "Q8_0")
 
 
 def test_the_arguments_come_from_the_family():
@@ -337,6 +338,11 @@ def test_a_pack_of_a_link_is_there_the_next_time(link_pc, site, tiny, tmp_path, 
     assert size["installed"] and not size["estimate"]
     again.begin(size["id"])
     arrive(again, "settings")
+    (tmp_path / "models/a--Tiny-Q8_0.basalt").rename(tmp_path / "models/Tiny-Q8_0.basalt")      # a pack whose name the table had once
+    row = guided.Setup(link_pc.engine_bin, link_pc.models_dir, link_pc.config)
+    row.check()
+    first = arrive(row, "choose")["models"][0]
+    assert (first["installed"], first["title"], first["about"], first["verdict"]) == (True, "Q8_0", "Tiny-Q8_0.basalt", "Fits")
 
 
 @posix

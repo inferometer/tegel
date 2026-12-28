@@ -459,6 +459,8 @@ class Router(RouterStatus):
             result = "not loaded"
             if wake:
                 for replica in replicas:
+                    if replica in self.primary and not replica.external_sleep and not replica.loaded():
+                        continue
                     result = replica.wake()
                     if result != "awake":
                         break

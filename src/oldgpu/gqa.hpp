@@ -66,6 +66,8 @@ struct Attend {
 size_t attend_scratch_bytes(int rows, int64_t keys, int n_kv);
 /// In FP32: a row's bits are its own in any call.
 void attend_rows(const Attend& a, int rows, void* scratch, void* stream);
+/// The same for a prompt's rows, 16 query heads per key head: other bits, a row's again its own in any call, and the same scratch.
+void attend_prompt(const Attend& a, int rows, void* scratch, void* stream);
 
 /// The drafter's two-tap grouped convolution along a block's rows: out[r][i] = (dyn[r][i / group] + base[0][i]) x[r][i] +
 /// (dyn[r][groups + i / group] + base[1][i]) x[r - 1][i], nothing before row 0; dyn at `ld_dyn` floats a row.
