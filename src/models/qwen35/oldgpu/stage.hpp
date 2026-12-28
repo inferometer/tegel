@@ -49,6 +49,7 @@ public:
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
+        bool few_codes = false;              ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
     };
     Stage() = default;
     ~Stage();

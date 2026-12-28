@@ -256,7 +256,10 @@ public:
         for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) r->stop_.when(stop);
     }
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
+    int lookup_rows() const override { return std::max(window_rows(), copy_rows_); }
+    bool lookup_held() const override { return copy_rows_ > window_rows(); }
     bool keep(int64_t position) override;
+    bool keep_exact(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }
     /// A server proposes the text that followed an earlier occurrence of the reply's last tokens: windows need no draft layer.
     bool lookup_drafts() const { return cli::oldgpu_lookup_windows(o_, lookup_measured_); }
@@ -448,6 +451,7 @@ private:
     /// holds all a layer may lack, so that the link works through the layer's other stages.
     int stream_parts(int64_t rows) const { return one_sum(rows) || !ram_held_ ? kStreamParts : kMostParts; }
     static constexpr double kDraftGain = 0.03;   // what the windows' times, as they vary, do not tell from no gain
+    static constexpr int kCopyExactRows = 64;    // of a cut copy window, at least this many of the last kept rows are read in single rows' bits
     static constexpr int kReadAheadRows = 128;   // a chunk this long uses at least half of a layer's hottest experts
     static constexpr int kStreamRows = 3;     // rows an expert must average before its upload beats the CPU
     uint8_t* d_stream_buf_ = nullptr;
@@ -810,6 +814,23 @@ private:
     void state_of(core::RunningState& s, bool aside) const;
     bool window_open_ = false;           // the chunk under way is such a window
     int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
+    /// A copy window (--copy-window): a decoded feed of more than kRowTokens tokens is read as a prompt is, with its
+    /// arithmetic whatever its length, after the state was set aside. keep() puts that back and reads the kept rows again.
+    bool keep_copy(int64_t position);
+    bool put_back();
+    static constexpr int kCopyRows = 256;
+    int copy_rows_ = 0;                  // the most rows of such a window; 0 without them
+    bool copied_ = false;                // the last feed was one, on every card
+    int cut_rows_ = 0;                   // the rows kept of a copy window that was cut, until the next feed; 0: none
+    bool cutting_ = false;               // keep_copy() feeds the rows behind the whole blocks
+    bool again_ = false;                 // the feed under way reads a copy window's kept rows again
+    int64_t copy_windows_ = 0, copy_tokens_ = 0, copy_broke_ = 0, copy_dropped_ = 0, copy_again_ = 0;   // since the last report
+    int64_t copy_checked_ = 0, copy_differ_ = 0;                                       // --diag-copy-check
+    bool head_alone_ = false;            // the check's rows go through the head one at a time, as a prompt's do
+    bool logits_alone(int row, std::vector<float>& out);
+    void told_check(int rows, const std::vector<float>& first, const std::vector<float>& second);
+    bool read_whole_again(int n);
+    int window_was_ = 0;                 // the rows of the copy window the check reads again
     float* d_gdn_state_before_ = nullptr;
     float* d_gdn_log_ = nullptr;         // [GDN layer]{h, raw, alpha, beta}, each [kRowTokens] rows
     float* d_index_before_ = nullptr;    // [QSA layer][idx_block][idx_key_dim]
@@ -1248,6 +1269,12 @@ void OldGpuQwen4Runtime::report_host(const char* phase) {
                           host_took_.cpu_us / (1e3 * static_cast<double>(host_layers_)), host_took_.card_us / (1e3 * static_cast<double>(host_layers_)));
     host_experts_ = host_off_ = host_tier_ = host_layers_ = 0;
     host_took_ = {};
+    if (copy_windows_ > 0)
+        basalt::log::info("basalt generate", "copy windows: %lld of %lld tokens, %lld of them accepted; %lld windows broke off and %lld tokens were read again; %lld compared, %lld differ",
+                          static_cast<long long>(copy_windows_), static_cast<long long>(copy_tokens_),
+                          static_cast<long long>(copy_tokens_ - copy_dropped_), static_cast<long long>(copy_broke_), static_cast<long long>(copy_again_),
+                          static_cast<long long>(copy_checked_), static_cast<long long>(copy_differ_));
+    copy_windows_ = copy_tokens_ = copy_broke_ = copy_dropped_ = copy_again_ = copy_checked_ = copy_differ_ = 0;
 }
 
 bool OldGpuQwen4Runtime::copy_h2d_async(void* dst, const void* src, size_t bytes, const char* what) {
@@ -1694,6 +1721,14 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = o_.serve && o_.reproducible && o_.suffix_draft > 0
                    ? "--spec needs a drafter: --mtp FILE (a server's lookup in the conversation is off under --reproducible)"
                    : "--spec needs a drafter: --mtp FILE, or a server's lookup in the conversation (--suffix-draft)";
+        return false;
+    }
+    if (o_.copy_window > kCopyRows) {
+        err_ = "--copy-window: at most " + std::to_string(kCopyRows) + " tokens";
+        return false;
+    }
+    if (o_.copy_window > 0 && o_.reproducible) {
+        err_ = "--copy-window reads copied text in a prompt's arithmetic and sizes its windows by measured times: not with --reproducible";
         return false;
     }
     if (!o_.draft_vocab.empty()) {
@@ -5021,8 +5056,8 @@ bool OldGpuQwen4Runtime::compute_logits(int row) {
         return false;
     }
     if (row < logits_from_ || row >= logits_from_ + logits_under_way_) {
-        const bool few = last_rows_ <= kRowTokens;
-        if (!launch_logits(few ? 0 : row, few ? last_rows_ : 1)) return false;
+        const bool few = last_rows_ <= kRowTokens && !copied_;
+        if (!launch_logits(few ? 0 : row, few ? last_rows_ : copied_ && !head_alone_ ? std::min(kRowTokens, last_rows_ - row) : 1)) return false;
     }
     const int rows = std::exchange(logits_under_way_, 0);
     if (!best_found(rows)) return false;
@@ -5717,6 +5752,7 @@ bool OldGpuQwen4Runtime::keep(int64_t position) {
         return false;
     }
     const core::OnDevice here(dev_index_);
+    if (copied_ || cut_rows_ > 0) return keep_copy(position);
     if (!keep_rows(static_cast<int>(kept))) return false;
     if (next_ != nullptr) {
         const core::OnDevice on(next_->dev_index_);
@@ -5726,6 +5762,91 @@ bool OldGpuQwen4Runtime::keep(int64_t position) {
         }
     }
     position_ = position;
+    return true;
+}
+
+bool OldGpuQwen4Runtime::keep_copy(int64_t position) {
+    const int64_t from = position_ - (copied_ ? window_ : cut_rows_);
+    const std::vector<int32_t> kept(history_tokens_.begin() + from, history_tokens_.begin() + position);
+    // The stages that take rows together give a row the bits of its block: the kept rows' whole blocks are read as
+    // they were, and the rows behind them in the exact arithmetic, as the tail of a prompt is. The last kCopyExactRows
+    // kept rows are always among those, and the last one is fed alone: the token behind it is not a copy, it is where
+    // the model is least sure, and it is chosen from single rows' bits over a state that single rows left.
+    const int all = static_cast<int>(kept.size()), whole = std::max(0, all - kCopyExactRows) / block_rows() * block_rows();
+    const bool check = o_.diag_copy_check && copied_ && whole > 0;   // a window cut a second time has its rows no more
+    if (copied_) window_was_ = window_, ++copy_broke_;
+    copy_dropped_ += position_ - position;
+    copy_again_ += all - whole;
+    std::vector<float> first, second;
+    if (check && !logits_alone(whole - 1, first)) return false;
+    if (!settle() || !put_back()) return false;
+    if (next_ != nullptr) {
+        const core::OnDevice on(next_->dev_index_);
+        if (!next_->put_back()) {
+            err_ = next_->err_;
+            return false;
+        }
+    }
+    restored(from);
+    if (whole > 0) {
+        again_ = true;
+        const bool ok = feed(kept.data(), whole, false);
+        again_ = false;
+        if (!ok) return false;
+        if (check) {
+            if (!logits_alone(whole - 1, second)) return false;
+            told_check(whole, first, second);
+        }
+    }
+    cutting_ = true;
+    bool ok = true;
+    for (int done = whole; ok && done < all - 1; done += kRowTokens) ok = feed(kept.data() + done, std::min(kRowTokens, all - 1 - done), false);
+    ok = ok && feed(kept.data() + all - 1, 1, false);
+    cutting_ = false;
+    window_ = cut_rows_ = all;
+    return ok;
+}
+
+bool OldGpuQwen4Runtime::keep_exact(int64_t position) {
+    if (!copied_ && cut_rows_ == 0) return keep(position);
+    if (position > position_ || position <= position_ - (copied_ ? window_ : cut_rows_)) {
+        err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(position_);
+        return false;
+    }
+    const core::OnDevice here(dev_index_);
+    return keep_copy(position);
+}
+
+/// --diag-copy-check: what a second read of `rows` rows changed in their last row's logits.
+void OldGpuQwen4Runtime::told_check(int rows, const std::vector<float>& first, const std::vector<float>& second) {
+    float most = 0.0f;
+    for (size_t i = 0; i < first.size(); ++i) most = std::max(most, std::abs(first[i] - second[i]));
+    const bool same = std::memcmp(first.data(), second.data(), first.size() * sizeof(float)) == 0;
+    ++copy_checked_;
+    if (!same) ++copy_differ_;
+    basalt::log::info("basalt generate", "copy check: %d rows read again of a window of %d: %s, logits apart by at most %g, the likeliest token %s",
+                      rows, window_was_, same ? "the same bits" : "other bits", static_cast<double>(most),
+                      std::max_element(first.begin(), first.end()) - first.begin() == std::max_element(second.begin(), second.end()) - second.begin() ? "the same" : "another");
+}
+
+bool OldGpuQwen4Runtime::logits_alone(int row, std::vector<float>& out) {
+    OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (!settle()) return false;
+    last.logits_rows_ = last.logits_under_way_ = 0;
+    last.head_alone_ = true;
+    const bool ok = logits(row, out);
+    last.head_alone_ = false;
+    last.logits_rows_ = last.logits_under_way_ = 0;
+    return ok;
+}
+
+/// The state set aside becomes the running one again.
+bool OldGpuQwen4Runtime::put_back() {
+    core::RunningState now, before;
+    running_state(now);
+    aside_state(before);
+    for (size_t i = 0; i < now.regions.size(); ++i)
+        if (!copy_dev_to_dev_async(now.regions[i].dev, before.regions[i].dev, now.regions[i].bytes, "state put back")) return false;
     return true;
 }
 
@@ -5988,11 +6109,26 @@ int OldGpuQwen4Runtime::next_rows(int64_t left) const {
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
-    long_ = prompt && (rounded_ || n > kCpuRows);
+    const bool copy = !prompt && (again_ || n > kRowTokens);
+    if (!cutting_ && !again_) cut_rows_ = 0;
+    if (copy) {
+        reading(n, true);
+        if (!again_ && !(settle() && set_aside())) return false;
+        if (!again_ && next_ != nullptr) {
+            const core::OnDevice there(next_->dev_index_);
+            if (!next_->set_aside()) {
+                err_ = next_->err_;
+                return false;
+            }
+        }
+    }
+    const bool read = prompt || copy;
+    long_ = read && (rounded_ || n > kCpuRows);
     if (read_from_ < 0) read_from_ = position_;
-    read_to_ = prompt ? std::max(position_ + n, std::min<int64_t>(read_from_ + reading_, o_.max_context)) : 0;
+    read_to_ = read ? std::max(position_ + n, std::min<int64_t>(read_from_ + reading_, o_.max_context)) : 0;
     written_ = prompt ? 0 : written_ + n;
-    helped_ = help_ != nullptr && next_ != nullptr && long_ && std::max<int64_t>(n, reading_) == n && n >= kReadAheadRows && one_sum(n);
+    // a copy window is one of many in a row: the other card's help costs it more to set up than it saves
+    helped_ = help_ != nullptr && next_ != nullptr && long_ && !copy && std::max<int64_t>(n, reading_) == n && n >= kReadAheadRows && one_sum(n);
     if ((!long_ || helped_) && !settle()) return false;
     if (next_ != nullptr && !next_->behind_.joinable()) next_->helped_ = helped_;
     if (helped_) {   // both cards' buffers at once: each lends its own while the other's layers run
@@ -6019,7 +6155,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     for (int done = 0; done < n; done += last_rows_) {
         last_rows_ = std::min(piece, n - done);
         // a failed feed leaves the position where it was
-        bool ok = run_chunk(history_tokens_, last_rows_, position_, prompt);
+        bool ok = run_chunk(history_tokens_, last_rows_, position_, read);
         if (ok && piece < n && !(ok = last.set_rows_by(done, last_rows_))) err_ = last.err_;
         if (!ok) {
             position_ = from;
@@ -6028,7 +6164,37 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
         position_ += last_rows_;
     }
     if (piece < n) last_rows_ = last.last_rows_ = n, last.rows_at_ = kRowTokens;
-    if (!timing_) report_host("prompt chunk");
+    copied_ = last.copied_ = copy;
+    if (copy) {
+        window_ = again_ ? 0 : n;
+        if (again_) copy_again_ += n;
+        else ++copy_windows_, copy_tokens_ += n;
+    }
+    if (!timing_ && prompt) report_host("prompt chunk");   // a reply's copy windows are told with the next prompt
+    return !(copy && !again_ && o_.diag_copy_check) || read_whole_again(n);
+}
+
+/// --diag-copy-check: the whole window is put back and read again, which must give the same bits.
+bool OldGpuQwen4Runtime::read_whole_again(int n) {
+    std::vector<float> first, second;
+    const int64_t from = position_ - n;
+    const std::vector<int32_t> all(history_tokens_.begin() + from, history_tokens_.begin() + position_);
+    if (!logits_alone(n - 1, first) || !settle() || !put_back()) return false;
+    if (next_ != nullptr) {
+        const core::OnDevice on(next_->dev_index_);
+        if (!next_->put_back()) {
+            err_ = next_->err_;
+            return false;
+        }
+    }
+    restored(from);
+    again_ = true;
+    const bool ok = feed(all.data(), n, false);
+    again_ = false;
+    if (!ok || !logits_alone(n - 1, second)) return false;
+    copy_again_ -= n;
+    window_was_ = window_ = n;
+    told_check(n, first, second);
     return true;
 }
 
@@ -6248,6 +6414,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     }
     if (!load_plans()) return fail(1, err_);
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
+    if (windows_ && o_.serve) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
         usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);

@@ -37,10 +37,10 @@ cards; `cpu` and a GPU number start Basalt's separate encoder program, which no 
 | Card | 256 tokens | 1,024 tokens |
 |---|---|---|
 | RTX 2070 SUPER | 129 ms | 387 ms |
-| GTX 1080 | 0.9 s | 5.3 s |
+| GTX 1080 | 0.67 s | 4.5 s |
 | CPU (Ryzen 5 2600, 6 threads) | 4.2 s | 28.5 s |
 
-Measured with `oldgpu_pictures_parity` on a drawn picture, the second of two runs, at commit 322c8281d. A picture of 448
+Measured with `oldgpu_pictures_parity` on a drawn picture, the second of two runs. A picture of 448
 by 640 pixels is 280 tokens. The card's rows differ from the CPU's by 1 % (relative L2), as Basalt's encoder with cuBLAS
 does (0.7 % on another picture): the card rounds activations to BF16 and attention inputs to FP16.
 

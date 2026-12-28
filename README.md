@@ -46,10 +46,6 @@ has never run on a card.
 
 ### Start
 
-This page describes the next release. The archives of v0.10.0-tegel.1 have no setup and no Python of their own: for them follow
-[the page of that release](https://github.com/inferometer/tegel/blob/v0.10.0-tegel.1/README.md#quickstart), or build this version
-[from source](#build-from-source).
-
 1. Download the archive for your card from the [releases](https://github.com/inferometer/tegel/releases): `gtx16-rtx20-rtx30` or `gtx10`,
    for Linux or Windows.
 2. Unpack it. Python and everything else it needs is inside.
@@ -201,6 +197,8 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
 - **Basalt-Ada:** [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (MIT), Basalt for RTX 40 cards, whose ZHA attention is ported here.
   The idea to use ZHA ([arXiv 2610.42112](https://arxiv.org/abs/2610.42112)) came from CrownedSilverFox's index for Inkling 2 in
   PolyStrata ([#336](https://github.com/simplexai-labs/PolyStrata/pull/336)).
+- **strata-relic:** [KyokoTanaami/strata-relic](https://github.com/KyokoTanaami/strata-relic) (MIT), a Strata fork for one RTX 3060, whose wide
+  windows for copied text gave the idea of `--copy-window`. No code of it is used.
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert

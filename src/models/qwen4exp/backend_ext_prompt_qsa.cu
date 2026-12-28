@@ -5,7 +5,9 @@
 // eight rows and eight query heads.  Adapted from kernels/qsa_prompt_union*.cu, itself from NInfer (Apache-2.0, see
 // THIRD_PARTY_LICENSES).  Differences: only m16n8k8 products, which every one of these cards has, and a union wide
 // enough for eight rows that share nothing, and a form whose queries and softmax weights are two FP16 halves beside the
-// form that rounds them once, as there (Basalt-Ampere 4aaccf2ab).
+// form that rounds them once, as there (Basalt-Ampere 4aaccf2ab).  The tensor-core kernel asks for a stage's keys and
+// values a stage before it uses them, after the staging of Basalt-Ampere's union_attn_kernel
+// (src/models/qwen4exp/kernels/qsa_prompt_union_tile.cuh, 4aaccf2ab), written new here with plain reads into registers.
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include "basalt/core/device.hpp"
@@ -171,8 +173,8 @@ struct Smem {
         alignas(16) uint16_t q[kRows * kHeads * kDim];
     };
     float k_scale[kKeys][kParts], v_scale[kKeys][kParts];
-    int32_t pool_row[kKeys];
-    uint32_t taken[kKeys / kCells];
+    int32_t pool_row[2][kKeys];           ///< of a stage and the one after it, stage n in n % 2
+    uint32_t taken[2][kKeys / kCells];
 };
 
 /// Eight values of a pool row as halves, INT8 ones without their scale.
@@ -240,46 +242,79 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
     float acc[kDim / 16][4] = {};
     float top[2] = {-INFINITY, -INFINITY}, sum[2] = {0.0f, 0.0f};
     constexpr float kScale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(kDim)
-    for (int first = 0; first < count; first += kKeys / kCells) {
-        if (tid < kKeys / kCells) {
-            const UnionBlock b = first + tid < count ? blocks[first + tid] : UnionBlock{0, 0u};
-            uint32_t taken = b.rows;
+    // A stage's keys are asked for while the stage before it sums its values, and its values while its own scores are made:
+    // the card's memory answers under the products.  The pool rows of a stage are looked up a stage before that.
+    constexpr int kPieces = kKeys * (kDim / 8) / 256;
+    struct Rows {
+        uint32_t taken;
+        int32_t row[kCells];
+    };
+    const auto rows_of = [&](int first) {
+        Rows r{0u, {-1, -1, -1, -1}};
+        if (tid < kKeys / kCells && first + tid < count) {
+            const UnionBlock b = blocks[first + tid];
+            r.taken = b.rows;
 #pragma unroll
             for (int c = 0; c < kCells; ++c) {
                 const int cell = b.id * kCells + c;
                 const int page = ((b.rows >> (8 * c)) & 0xffu) != 0u ? a.page_table[cell / a.page_size] : -1;
-                s.pool_row[tid * kCells + c] = page < 0 ? -1 : (page * a.kv_heads + kv) * a.page_size + cell % a.page_size;
-                if (page < 0) taken &= ~(0xffu << (8 * c));
+                r.row[c] = page < 0 ? -1 : (page * a.kv_heads + kv) * a.page_size + cell % a.page_size;
+                if (page < 0) r.taken &= ~(0xffu << (8 * c));
             }
-            s.taken[tid] = taken;
         }
-        __syncthreads();
-        constexpr int kPieces = kKeys * (kDim / 8) / 256;
-        uint4 kv_values[2 * kPieces];
+        return r;
+    };
+    const auto publish = [&](const Rows& r, int to) {
+        if (tid < kKeys / kCells) {
+            s.taken[to][tid] = r.taken;
+#pragma unroll
+            for (int c = 0; c < kCells; ++c) s.pool_row[to][tid * kCells + c] = r.row[c];
+        }
+    };
+    struct Staged {
+        uint4 values[kPieces];
+        float scale;
+    };
+    const auto ask = [&](bool keys, int from) {
+        Staged g;
 #pragma unroll
         for (int p = 0; p < kPieces; ++p) {
-            const int i = tid + p * 256, d = i % (kDim / 8) * 8;
-            const int64_t r = s.pool_row[i / (kDim / 8)];
-            kv_values[2 * p] = pool_values<Int8>(a.k_pool, a.k_q, r, d);
-            kv_values[2 * p + 1] = pool_values<Int8>(a.v_pool, a.v_q, r, d);
+            const int i = tid + p * 256;
+            g.values[p] = pool_values<Int8>(keys ? a.k_pool : a.v_pool, keys ? a.k_q : a.v_q, s.pool_row[from][i / (kDim / 8)], i % (kDim / 8) * 8);
         }
+        g.scale = 0.0f;
+        if constexpr (Int8) {
+            if (tid < kKeys * kParts) g.scale = pool_scale(keys ? a.k_scale : a.v_scale, s.pool_row[from][tid / kParts], tid % kParts);
+        }
+        return g;
+    };
+    const auto put = [&](const Staged& g, bool keys) {
 #pragma unroll
         for (int p = 0; p < kPieces; ++p) {
-            const int i = tid + p * 256, line = i / (kDim / 8), to = line * kDim + spread(line, i % (kDim / 8) * 8);
-            *reinterpret_cast<uint4*>(s.k + to) = kv_values[2 * p];
-            *reinterpret_cast<uint4*>(s.v + to) = kv_values[2 * p + 1];
+            const int i = tid + p * 256, line = i / (kDim / 8);
+            *reinterpret_cast<uint4*>((keys ? s.k : s.v) + line * kDim + spread(line, i % (kDim / 8) * 8)) = g.values[p];
         }
         if constexpr (Int8) {
-            if (tid < kKeys * kParts) {
-                const int key = tid / kParts, part = tid % kParts;
-                s.k_scale[key][part] = pool_scale(a.k_scale, s.pool_row[key], part);
-                s.v_scale[key][part] = pool_scale(a.v_scale, s.pool_row[key], part);
-            }
+            if (tid < kKeys * kParts) (keys ? s.k_scale : s.v_scale)[tid / kParts][tid % kParts] = g.scale;
         }
+    };
+    Rows ahead{};
+    if (count > 0) {
+        publish(rows_of(0), 0);
         __syncthreads();
+        put(ask(true, 0), true);
+        ahead = rows_of(kKeys / kCells);
+    }
+    for (int first = 0, at_stage = 0; first < count; first += kKeys / kCells, at_stage ^= 1) {
+        const bool more = first + kKeys / kCells < count;
+        __syncthreads();   // this stage's keys and rows are there, and the values of the stage before are summed
+        const Staged values = ask(false, at_stage);
+        if (more) publish(ahead, at_stage ^ 1);
+        const uint32_t* const taken = s.taken[at_stage];
         // a stage with none of this row's cells leaves the row as it is
-        if (__any_sync(0xffffffffu, lane < kKeys / kCells && (s.taken[lane & 7] & (0x01010101u << warp)) != 0u)) {
-            float score[kKeys / 16][4] = {};
+        const bool mine = __any_sync(0xffffffffu, lane < kKeys / kCells && (taken[lane & 7] & (0x01010101u << warp)) != 0u);
+        float score[kKeys / 16][4] = {};
+        if (mine) {
 #pragma unroll
             for (int n = 0; n < kKeys / 16; ++n) {
                 for (int part = 0; part < kParts; ++part) {
@@ -299,9 +334,18 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int key = n * 16 + gid + (j / 2) * 8;
-                    if ((s.taken[key / kCells] & (1u << (8 * (key % kCells) + warp))) == 0u) score[n][j] = -INFINITY;
+                    if ((taken[key / kCells] & (1u << (8 * (key % kCells) + warp))) == 0u) score[n][j] = -INFINITY;
                 }
             }
+        }
+        put(values, false);
+        __syncthreads();   // the values are there; every row has its scores, so the keys may go
+        Staged keys{};
+        if (more) {
+            keys = ask(true, at_stage ^ 1);
+            ahead = rows_of(first + 2 * (kKeys / kCells));
+        }
+        if (mine) {
             // the columns of a lane are the heads 2 lid and 2 lid + 1
             float now[2], keep[2], part[2] = {0.0f, 0.0f};
 #pragma unroll
@@ -355,7 +399,7 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
                 }
             }
         }
-        __syncthreads();
+        if (more) put(keys, true);
     }
     if (row >= a.rows) return;
     float inv[2];
