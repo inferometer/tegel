@@ -111,10 +111,12 @@ def test_the_whole_way_and_only_checked_values(page, tmp_path):
 def test_the_answer_about_the_drafter(drafts):  # noqa: F811
     p = setup_page.Page(drafts)
     try:
-        for given in ({"use": "code"}, {"use": "code", "drafts": "yes"}, {"use": "code", "drafts": 1}, {"use": ["code"], "drafts": True}):
+        right = {"use": "code", "drafts": True, "pictures": False}
+        for given in ({"use": "code"}, {**right, "drafts": "yes"}, {**right, "drafts": 1}, {**right, "use": ["code"]}, {**right, "pictures": None}):
             assert ask(p, "POST", "/api/setup/answer", given, **good(p))[0] == 400
-        assert ask(p, "POST", "/api/setup/answer", {"use": "/etc/passwd", "drafts": True}, **good(p))[0] == 409 and drafts.view()["state"] == "use"
-        assert ask(p, "POST", "/api/setup/answer", {"use": "code", "drafts": True}, **good(p))[0] == 200
+        for given in ({**right, "use": "/etc/passwd"}, {**right, "pictures": True}):            # this model reads none
+            assert ask(p, "POST", "/api/setup/answer", given, **good(p))[0] == 409 and drafts.view()["state"] == "use"
+        assert ask(p, "POST", "/api/setup/answer", right, **good(p))[0] == 200
         arrive(drafts, "settings")
     finally:
         p.close()

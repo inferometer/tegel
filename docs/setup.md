@@ -95,6 +95,18 @@ tools), `max-context` 131072 on one card and 262144 on two:
 This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the GTX 1080 commit 42d5c6c1b. There the drafter costs a story
 2 %, so setup leaves it off for stories on a GTX 10 card.
 
+## Pictures
+
+Qwen4-35B-A3B can read pictures that you send it. Setup asks whether you want that; Enter alone means no. For a yes it downloads one more file
+of 903 MB, `mmproj-BF16.gguf` from the model's repository, adds it to the model's own file and sets `vision` to `dynamic`. Nothing else in that
+file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
+
+The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it 211 MiB for a picture of 256 tokens and
+339 MiB for one of 1,024. [Pictures](oldgpu/PICTURES.md) has the times, what was tested, and the command to do it by hand.
+
+For a model you have already, start setup again and choose it under "On this PC". To turn it off, take `vision` out of the settings file.
+A chat kept on disk is read again from the start after such a change.
+
 ## Tune
 
 ```sh

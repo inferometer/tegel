@@ -45,6 +45,8 @@ def _entry(model: dict, size: dict) -> dict:
     source = _source(model | size)
     if "files" in (drafter := out.get("drafter", {})):
         out["drafter"] = {**drafter, "source": _source(drafter), "on": {"mtp": drafter["pack"]}, "off": {}}
+    if pictures := out.get("pictures"):
+        out["pictures"] = {**pictures, "source": _source(model | pictures)}
     return {"pack": pack_name(source["files"][0]["path"]), **out, "id": f"{model['id']}/{size['quant']}", "model": model["id"], "source": source}
 
 
@@ -55,6 +57,17 @@ def _source(entry: dict) -> dict:
 def pack_name(path: str) -> str:
     """The pack's name after the first GGUF file it is made from."""
     return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", path.rsplit("/", 1)[-1]) + ".basalt"
+
+
+def asks(model: dict) -> bool:
+    """Whether there is something to ask about the model before it is downloaded."""
+    return "drafter" in model or "pictures" in model
+
+
+def with_pictures(model: dict) -> dict:
+    """The entry with the part for pictures in it, which waits in RAM."""
+    held = model["memory"]
+    return {**model, "memory": {**held, "table": held["table"] + download_bytes(model["pictures"])}}
 
 
 def bits(quant: str) -> int:
