@@ -584,7 +584,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   reply. The server renders how the next prompt will begin; the engine puts the cells past the turn's checkpoint and the running state aside, reads, and
   either the next request goes on from there or all of it is put back. Bits: only a piece of more than 64 tokens is begun, so its arithmetic is
   certain, and the part ends at a multiple of the kernels' block from the checkpoint. `read_ahead_test` compares cells, state and answers
-  with a server that does not read ahead. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
+  with a server that does not read ahead. Another chat's short request that comes into the read had its first token after 309, 330 and 369 ms, against
+  304, 318 and 344 after a cancelled read: within the spread, but three runs do not rule out about 10 ms more. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
   which sends it back. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 

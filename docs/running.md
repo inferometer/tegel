@@ -101,7 +101,8 @@ what the engine holds where the thinking began, and the reply is read again. A c
 loses nothing: opencode does over chat completions (2.4.2, seen for replies without tool calls). With `--read-ahead` (cards before Blackwell; `auto`: NemoChonk) the engine
 reads it half a second after the reply, once, while no request is there, and stops at the next layer when a request or a command comes. It starts
 with a chat's second reply, when the server has seen that the client drops the thinking, and not while several chats take turns. A request that
-goes on otherwise finds everything as it was. The log says `read ahead:`; the answers are the same with and without it.
+goes on otherwise finds everything as it was. One that comes into the read waits about as long as after a cancelled read (NemoChonk on an
+RTX 3070 and an RTX 2070 SUPER, three each: 330 against 318 ms to the first token, which does not rule out some 10 ms more). The log says `read ahead:`; the answers are the same with and without it.
 
 ### Session affinity
 
