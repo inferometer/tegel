@@ -182,26 +182,34 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   drafter's windows have up to 16.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
-- **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
-  every card and on the CPU. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
-  which stays FP32 when one of the cards has no tensor cores. How the model is spread over cards and host memory changes
-  no bit.
-- **Pictures and video** (`--vision`, new: built for GTX 10, RTX 20 and RTX 30 cards; no picture has been answered right on a
-  card yet, and video has not run). The tower's kernels agree with its CPU steps on an RTX 2070 SUPER (a small tower of random
-  weights), and with the projector file itself a picture of 64 cells agrees to a cosine of 0.99994 a row there (522 ms). The CPU steps
-  agree with llama.cpp's encoder on the release's projector with its matrices widened to FP32: a 448 x 448 picture's rows
-  to a median cosine of 1.0000 (lowest 0.992), a 672 x 448 picture's to 0.9996 (lowest 0.88), and to 1.0000 (lowest 0.97)
-  when the table's edge is read as llama.cpp reads it. The release weighs a tap outside the position table with 0, which
-  the tower does; llama.cpp repeats the edge. A first run on an RTX A4000 kept the text's bits with and without `--vision` and took 1.3 to
-  2.0 s for a picture of 308 to 391 cells, but misread the pictures: two mistakes in the layout, mended since. The pack needs the public projector file (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` of the GGUF's
-  repository, 2.06 GB): `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`. Its weights wait in RAM. While a
-  request's pictures are read the tower takes free memory of the first card, a layer's matrices at a time, and nothing between
-  requests; the plan keeps a picture of 1,024 cells' room free (about 0.3 GiB, calculated) unless `--vram-reserve-mib` is given, which then
-  says what stays free. A picture that finds no room is read by the CPU in FP32, which is slow. A picture's products round their
-  activations as a long prompt's do; the attention and everything else of the tower are FP32. The projector file holds a
-  head's rotary pairs side by side (llama.cpp's converter moves them there) and, as release 1.5 asks, a patch reads the
-  position table at its own row and column; Basalt's encoder for its own packs still reads the table as release 1.0 did.
-- **Limits.** One request at a time, FP16 keys and values.
+- **Rounding.** Written tokens, drafted windows and prompts of up to 64 new tokens have one of two arithmetics, fixed when the model loads.
+  With every MLP on RTX 20 or RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 16 bits, a scale every 256
+  values, and add up in integers (a window of 5 rows or more on the int8 tensor cores, with the same sums); all other products are
+  FP32. With MLPs in host memory or a GeForce 10 or 16 card in the run, every product is
+  FP32, on the CPU too. In both a row has the same bits alone and in a window, so a drafted text is the plain one, and the cut between the cards
+  changes nothing. The two can differ from each other in a late word: a longer context that moves an MLP to host memory may do that.
+  A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
+  which stays FP32 when one of the cards has no tensor cores.
+- **Pictures and video** (`--vision`; built for GTX 10, RTX 20 and RTX 30 cards, run on RTX 20 and RTX 30; video has not
+  run). On an RTX A4000 with the whole model on the card the three drawn test pictures (counted shapes, a number and a word
+  to read, the tallest of four bars) were answered right in three placements each, and the text's logits kept their bits
+  with and without `--vision` at 4,000 and at 64 tokens. A picture of 308 to 391 cells took 1.3 to 2.0 s there with 224 MiB
+  borrowed, which is slow: about 1.2 ms a patch. With the projector file itself the card's rows agree with the CPU steps to
+  a cosine of 0.99994 a row and better (256, 1,024 and 1,536 patches; RTX A4000 and RTX 2070 SUPER). The CPU steps agree
+  with llama.cpp's encoder on the release's projector with its matrices widened to FP32: a 448 x 448 picture's rows to a
+  median cosine of 1.0000 (lowest 0.992), a 672 x 448 picture's to 0.9996 (lowest 0.88), and to 1.0000 (lowest 0.97) when
+  the table's edge is read as llama.cpp reads it. The release weighs a tap outside the position table with 0, which the
+  tower does; llama.cpp repeats the edge. The pack needs the public projector file (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`
+  of the GGUF's repository, 2.06 GB): `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`. Its weights wait
+  in RAM. While a request's pictures are read the tower takes free memory of the first card, a layer's matrices at a time,
+  and nothing between requests; the plan keeps a picture of 1,024 cells' room free (about 0.3 GiB, calculated) unless
+  `--vram-reserve-mib` is given, which then says what stays free. A picture that finds no room is read by the CPU in FP32,
+  which is slow. A picture's products round their activations as a long prompt's do; the attention and everything else of
+  the tower are FP32. The projector file holds a head's rotary pairs side by side (llama.cpp's converter moves them there)
+  and, as release 1.5 asks, a patch reads the position table at its own row and column; Basalt's encoder for its own packs
+  still reads the table as release 1.0 did.
+- **Limits.** One request at a time, FP16 keys and values. 8-bit keys and values missed their limits at 60,000 tokens
+  and are not offered ([figures](../precision/museglimmer.md#old-gpu-build-8-bit-keys-and-values-measured-and-not-offered)).
 
 What has run with the whole model, a pack of 15.1 GB with the older drafter file, with 4,096 tokens of context:
 

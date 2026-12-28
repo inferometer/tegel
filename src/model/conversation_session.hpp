@@ -102,6 +102,10 @@ public:
     virtual bool lookup_held() const { return false; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
     virtual bool keep(int64_t position) { return position == this->position(); }
+    /// After a feed() of more than window_rows() tokens: keep(), also at the feed's end, with the last kept token computed
+    /// again in the bits of single rows. That token is then row 0 of logits(), and the rows before it are gone. The token
+    /// behind a copy is no copy: it is chosen from this row. It may be called again for an earlier position.
+    virtual bool keep_exact(int64_t position) { return keep(position); }
     /// Whether draft() has a drafter behind it.
     virtual bool drafts() const { return false; }
     /// Up to `n` tokens expected after `anchor`, the token at position(), each with its estimated chance to be right; `need`

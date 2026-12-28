@@ -18,10 +18,12 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,7 @@ public:
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
+        uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
         bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
@@ -69,7 +72,15 @@ public:
     bool reset(std::string& err);
 
     /// The rows' streams from their tokens, or as the stage before left them (host memory). They begin a chunk.
-    bool embed(const int32_t* tokens, int rows, std::string& err);
+    bool embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
+    /// Conversation::pictures(): embed() takes a picture's rows in place of the token rows of its cells.
+    void pictures(std::span<const model::PrefillImageSpan> spans) { spans_ = spans; }
+    /// With no feed under way: the experts' last places for a picture encoder (RoutedExperts::lend_pictures), until
+    /// end_pictures() gives them back and the chunk's buffers are where they were.
+    uint8_t* lend_pictures(uint64_t bytes, std::string& err);
+    bool end_pictures(std::string& err);
+    /// Token `id`'s embedding as the pack stores it, in FP32.
+    bool token_row(int32_t id, float* out, std::string& err) const;
     bool take_streams(const float* host, int rows, std::string& err);
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
@@ -206,6 +217,7 @@ private:
     bool counting_ = false;              ///< take() counts and gives nothing (need)
     backend::WeightMemory::Count counted_;
     basalt::oldgpu::ReadStop stop_;
+    std::span<const model::PrefillImageSpan> spans_;   ///< of the read under way
     cudaStream_t stream_ = nullptr;
     cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
     cudaStream_t expert_stream_ = nullptr;   ///< the routed experts' products on this card

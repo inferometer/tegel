@@ -138,6 +138,10 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = model::flag_default::short_read;
+    /// --serve on an old-GPU build: a copy from the conversation that has held takes windows of up to N tokens, which are
+    /// read as a prompt is (0 = off)
+    int copy_window = model::flag_default::copy_window;
+    bool diag_copy_check = false;   // --diag-copy-check: a broken copy window's kept rows give the same logits when read again
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.

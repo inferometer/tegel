@@ -45,9 +45,61 @@ bool launched(const char* what, std::string& err) {
     return false;
 }
 
+__device__ inline float value(float v) { return v; }
+__device__ inline float value(uint16_t bf16) { return __uint_as_float(static_cast<uint32_t>(bf16) << 16); }
+
+// y [m][n] = x [m][k] . w [n][k]: a tile of 64 rows by 64 outputs a block, 4 by 4 of them a thread, 16 values of x and of
+// w a step, so a value read from shared memory serves four products.
+constexpr int kTile = 64, kSide = 4, kStep = 16, kTileThreads = (kTile / kSide) * (kTile / kSide);
+template <typename TX, typename TW>
+__global__ void __launch_bounds__(kTileThreads) product_tile_k(const TX* __restrict__ x, const TW* __restrict__ w, float* __restrict__ y,
+                                                               int m, int n, int k) {
+    __shared__ float sx[kStep][kTile], sw[kStep][kTile];
+    const int r = threadIdx.x / (kTile / kSide) * kSide, o = threadIdx.x % (kTile / kSide) * kSide;
+    const int64_t r0 = static_cast<int64_t>(blockIdx.y) * kTile, o0 = static_cast<int64_t>(blockIdx.x) * kTile;
+    float sum[kSide][kSide];
+#pragma unroll
+    for (int i = 0; i < kSide; ++i)
+#pragma unroll
+        for (int j = 0; j < kSide; ++j) sum[i][j] = 0.0f;
+    for (int k0 = 0; k0 < k; k0 += kStep) {
+        for (int i = threadIdx.x; i < kTile * kStep; i += kTileThreads) {
+            const int a = i / kStep, c = i % kStep;
+            const bool in = k0 + c < k;
+            sx[c][a] = in && r0 + a < m ? value(x[(r0 + a) * k + k0 + c]) : 0.0f;
+            sw[c][a] = in && o0 + a < n ? value(w[(o0 + a) * k + k0 + c]) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < kStep; ++c) {
+            float xs[kSide], ws[kSide];
+#pragma unroll
+            for (int i = 0; i < kSide; ++i) xs[i] = sx[c][r + i], ws[i] = sw[c][o + i];
+#pragma unroll
+            for (int i = 0; i < kSide; ++i)
+#pragma unroll
+                for (int j = 0; j < kSide; ++j) sum[i][j] += xs[i] * ws[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < kSide; ++i)
+#pragma unroll
+        for (int j = 0; j < kSide; ++j)
+            if (r0 + r + i < m && o0 + o + j < n) y[(r0 + r + i) * n + o0 + o + j] = sum[i][j];
+}
+template <typename TX, typename TW>
+void product_tile(cudaStream_t s, const TX* x, const TW* w, float* y, int m, int n, int k) {
+    product_tile_k<TX, TW><<<dim3(blocks(n, kTile), blocks(m, kTile)), kTileThreads, 0, s>>>(x, w, y, m, n, k);
+}
+
 bool product_bf16(void* stream, const uint16_t* x, const uint16_t* w, int top, float* y, int m, int n, int k, uint8_t* work,
                   size_t work_bytes, std::string& err) {
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!core::device_tensor_cores()) {   // FP32 from the BF16 values as they lie
+        product_tile(s, x, w, y, m, n, k);
+        return launched("a product of the vision encoder", err);
+    }
     const int wide = (k + 31) / 32 * 32;   // the products take rows of a multiple of 32 values
     size_t used = 0;
     if (wide != k) {
@@ -74,31 +126,8 @@ bool product_bf16(void* stream, const uint16_t* x, const uint16_t* w, int top, f
     return launched("a product of the vision encoder", err);
 }
 
-// A tile of 16 rows by 16 outputs, 32 values of x and of w a step.
-constexpr int kTile = 16, kStep = 32;
-__global__ void __launch_bounds__(kTile * kTile) product_f32_k(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
-                                                             int m, int n, int k) {
-    __shared__ float sx[kTile][kStep], sw[kTile][kStep];
-    const int r = threadIdx.x / kTile, o = threadIdx.x % kTile;
-    const int64_t r0 = static_cast<int64_t>(blockIdx.y) * kTile, o0 = static_cast<int64_t>(blockIdx.x) * kTile;
-    float sum = 0.0f;
-    for (int k0 = 0; k0 < k; k0 += kStep) {
-        for (int i = threadIdx.x; i < kTile * kStep; i += kTile * kTile) {
-            const int a = i / kStep, c = i % kStep;
-            const bool in = k0 + c < k;
-            sx[a][c] = in && r0 + a < m ? x[(r0 + a) * k + k0 + c] : 0.0f;
-            sw[a][c] = in && o0 + a < n ? w[(o0 + a) * k + k0 + c] : 0.0f;
-        }
-        __syncthreads();
-#pragma unroll
-        for (int c = 0; c < kStep; ++c) sum += sx[r][c] * sw[o][c];
-        __syncthreads();
-    }
-    if (r0 + r < m && o0 + o < n) y[(r0 + r) * n + o0 + o] = sum;
-}
-
 bool product_f32(void* stream, const float* x, const float* w, float* y, int m, int n, int k, std::string& err) {
-    product_f32_k<<<dim3(blocks(n, kTile), blocks(m, kTile)), kTile * kTile, 0, static_cast<cudaStream_t>(stream)>>>(x, w, y, m, n, k);
+    product_tile(static_cast<cudaStream_t>(stream), x, w, y, m, n, k);
     return launched("the patch product of the vision encoder", err);
 }
 
@@ -134,11 +163,15 @@ __global__ void __launch_bounds__(kQueries * kParts) attention_fp32_k(const __ha
         __syncthreads();
         float s[kMine], most = -INFINITY;
 #pragma unroll
+        for (int j = 0; j < kMine; ++j) s[j] = 0.0f;
+        for (int d = 0; d < HD; ++d) {   // a query's value serves the thread's eight keys
+            const float a = sq[q * HD + d];
+#pragma unroll
+            for (int j = 0; j < kMine; ++j) s[j] += a * sk[(part * kMine + j) * HD + d];
+        }
+#pragma unroll
         for (int j = 0; j < kMine; ++j) {
-            const int key = part * kMine + j;
-            float a = 0.0f;
-            for (int d = 0; d < HD; ++d) a += sq[q * HD + d] * sk[key * HD + d];
-            s[j] = k0 + key < n ? a * scale_log2 : -INFINITY;
+            s[j] = k0 + part * kMine + j < n ? s[j] * scale_log2 : -INFINITY;
             most = fmaxf(most, s[j]);
         }
         // a query's four threads are neighbours in a warp
@@ -158,10 +191,11 @@ __global__ void __launch_bounds__(kQueries * kParts) attention_fp32_k(const __ha
         weight = weight * keep + sum;
         __syncthreads();
 #pragma unroll
-        for (int d = 0; d < kOut; ++d) {
-            float a = 0.0f;
-            for (int key = 0; key < kKeys; ++key) a += sp[q * kKeys + key] * sv[key * HD + part * kOut + d];
-            o[d] = o[d] * keep + a;
+        for (int d = 0; d < kOut; ++d) o[d] *= keep;
+        for (int key = 0; key < kKeys; ++key) {   // a weight serves the thread's outputs
+            const float a = sp[q * kKeys + key];
+#pragma unroll
+            for (int d = 0; d < kOut; ++d) o[d] += a * sv[key * HD + part * kOut + d];
         }
     }
     if (q0 + q >= q_end) return;

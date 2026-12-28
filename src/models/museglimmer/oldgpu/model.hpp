@@ -7,10 +7,13 @@
 #include "model/conversation_session.hpp"
 #include "models/museglimmer/oldgpu/stage.hpp"
 #include "models/museglimmer/oldgpu/tower.hpp"
+#include "oldgpu/card_clock.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
 #include "oldgpu/lent_cells.hpp"
+#include "oldgpu/work_ahead.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <string>
@@ -96,6 +99,16 @@ private:
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
     static constexpr int kLookup = 32;                      ///< a window of copies: the widest the server's draft policy prices, exact rows as every window
 
+    /// What the drafter takes from a stage's layers; from the first of two cards by way of `slot`.
+    Stage::Tap taps(const Stage& s, bool cores, int slot);
+    /// The first of two cards' part of a feed, left for the second one in `slot`.
+    bool first_part(const int32_t* tokens, int n, int64_t pos, bool cores, int slot, bool timed, bool pictures = false);
+    /// While the second card has the window of `n` rows that ends at pos_: the block's next rows on the first card. `done`:
+    /// the first card had computed the window ahead.
+    bool go_ahead(int n, bool done);
+    /// `token` is the text's at pos_: what became of the block's drafts up to there.
+    void judge(int32_t token);
+
     /// A chunk's rows between the cards: the residual, then the next layer's input.
     struct Crossing {
         float* rows = nullptr;
@@ -121,6 +134,26 @@ private:
     basalt::oldgpu::LentCells region_;         // what the tower has of the first card while a request's pictures are read
     uint64_t tower_room_ = 0;                  // what the plan left free for it
     std::span<const model::PrefillImageSpan> spans_;
+    // two cards and a drafter (work_ahead.hpp)
+    basalt::oldgpu::WorkAhead plan_;
+    /// The last block: its anchor at `pos`, then its drafts, each with its chance. Judged so far: `judged` of them.
+    struct Block {
+        int64_t pos = 0;
+        std::vector<int32_t> tokens;
+        std::vector<float> chance;
+        size_t judged = 0;
+        bool has(const int32_t* t, int n, int64_t at) const {
+            return at >= pos && at - pos + n <= static_cast<int64_t>(tokens.size()) && std::equal(t, t + n, tokens.begin() + (at - pos));
+        }
+    } block_;
+    /// Rows from `pos` on that the first card has computed, or is computing, for the next window.
+    struct Ahead {
+        int64_t pos = 0;
+        std::vector<int32_t> tokens;
+        int slot = 0;
+    } ahead_;
+    bool works_ahead_ = false;
+    basalt::oldgpu::CardClock clocks_[2];         ///< of the last window on each card
     std::string err_;
 };
 

@@ -29,9 +29,16 @@ a GTX 10 card.
   Follow-up turns are then read faster than on `fp16`'s split at the same context. Two turns of 500 and two of 4,000 new tokens at a depth of 40,000,
   128 written after each: 15.8 and 15.9 s in all, against 20.5 and 20.5 s; 40,000 tokens read cold take 21.7 against 20.3 s (6d9ecf0d0). The gain is the
   helper's: `fp16` at a context of 151,552, where the helper fits too, takes 15.9 s for the same turns, and on the split `fp8` is no faster.
-  `fp8` changes the output a little. On texts of up to 5,120 tokens the next token's log-likelihood lost 0.0005 nats, at most
-  0.0010 with 95 % confidence (62,088 rows); whether that holds at 16,000 tokens and more is still being measured, so `fp16` stays the default.
-- **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
+  `fp8` changes the output. The loss on the next token stayed within the limit set for it up to 60,000 tokens, but the KLD against `fp16` was over its
+  limit at 60,000 (0.00602 against 0.00504), so `fp16` is the default. 120,000 tokens were seen on two texts only, longer ones on none ([figures](../precision/mistral5.md#old-gpu-build---kv-fp8-against-fp16)).
+- **Pictures** (the release reads images, no video): written and compiled, **not yet run with the model**. A pack made from the GGUF
+  holds no image tower; the public projector (`mmproj-BF16.gguf` of Unsloth's page, 3.4 GB) is attached as it is with
+  `tools/convert/convert.py --mmproj mmproj-BF16.gguf --into PACK --undo-dir DIR`, and the start takes `--vision dynamic`. The tower
+  (3.1 GiB) then waits in RAM; a picture is encoded on the first card in the last places of its experts (0.3 GiB for a picture of
+  448 x 336 pixels, 0.9 GiB for the largest, 1,540 x 1,540; calculated), which keep a copy in RAM, or on the CPU when the places
+  are too few. No cuBLAS: the products are the engine's own, FP16 inputs on tensor cores and FP32 without, the attention FP32. The
+  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070); nothing was compared on the release's weights yet.
+- **One request at a time** and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
