@@ -61,7 +61,7 @@ void store(const Shape& s, const float* kv, int64_t ld, const float* norm_w, con
 
 /// Rotates `s.rot` values of every head of every row: head h of row r reads in + r * in_row + h * in_head and writes
 /// out + r * out_row + h * out_head, at position pos[r]. With the per-head key product written at stride rank + rot
-/// (heads_product.hpp) this completes a query row: out = qcur + rank.
+/// (heads_product.hpp) this completes a query row: out = qcur + rank. `out` may be `in`.
 void rotate(const Shape& s, const float* in, int64_t in_head, int64_t in_row, const int32_t* pos, int rows, float* out, int64_t out_head, int64_t out_row, void* stream);
 
 /// The cells each row attends: count[r] of them, from first[r] on in order (modulo the ring), or, where first[r] < 0,

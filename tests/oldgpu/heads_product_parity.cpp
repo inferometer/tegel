@@ -55,10 +55,13 @@ void run(int type, int heads, int n_out, int n_in, int rows, unsigned seed) {
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < heads; ++h) {
             const size_t at = static_cast<size_t>(r) * y_row + static_cast<size_t>(h) * y_head;
-            w_rel = std::max(w_rel, worst(y.data() + at, want.data() + at, static_cast<size_t>(n_out), 1e-2));
+            // against the size of a head's outputs: one near zero is the difference of sums as large as the others
+            double ss = 0.0;
+            for (int o = 0; o < n_out; ++o) ss += want[at + static_cast<size_t>(o)] * want[at + static_cast<size_t>(o)];
+            w_rel = std::max(w_rel, worst(y.data() + at, want.data() + at, static_cast<size_t>(n_out), std::sqrt(ss / n_out) + 1e-6));
             for (int i = n_out; i < y_head; ++i) touched += y[at + i] != 0.0f;
         }
-    check(w_rel < 1e-4, name + ": against the reference, worst relative " + std::to_string(w_rel));
+    check(w_rel < 2e-5, name + ": against the reference, worst error over the outputs' size " + std::to_string(w_rel * 1e6) + "e-6");
     check(touched == 0, name + ": nothing written between the heads' outputs");
     int differ = 0;
     for (int r = 0; r < rows; r += std::max(1, rows / 4)) {

@@ -125,8 +125,8 @@ __global__ void __launch_bounds__(kThreads) store_kernel(const float* __restrict
 }
 
 // A thread a pair; a block per head (x) and row (y).
-__global__ void rotate_kernel(const float* __restrict__ in, int64_t in_head, int64_t in_row, const int32_t* __restrict__ pos, int rot, Turn turn,
-                              float* __restrict__ out, int64_t out_head, int64_t out_row) {
+__global__ void rotate_kernel(const float* in, int64_t in_head, int64_t in_row, const int32_t* __restrict__ pos, int rot, Turn turn,
+                              float* out, int64_t out_head, int64_t out_row) {
     const int h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
     if (i >= rot / 2) return;
     const float* x = in + static_cast<size_t>(r) * in_row + static_cast<size_t>(h) * in_head;
