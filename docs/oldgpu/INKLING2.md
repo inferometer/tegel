@@ -256,6 +256,28 @@ another text.
 Not compared with llama.cpp: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of
 more than one chunk, the second card. The second card gives the same output as one card alone.
 
+## Pictures
+
+The release reads images, no video. The pack needs the release's projector (`mmproj-Inkling-2-Mini-BF16.gguf` of ggml-org's
+page, 642 MB), which a pack made without it takes afterwards, byte for byte; the converter refuses a projector of another model:
+
+```sh
+.venv/bin/python tools/convert/convert.py --mmproj models/mmproj-Inkling-2-Mini-BF16.gguf --into models/Inkling-2-Mini-IQ4_NL.basalt --undo-dir models/undo
+```
+
+Start with `--vision dynamic`. The encoder's weights (0.6 GB) wait in RAM. For a picture the encoder runs on the main card in
+memory that the experts' last places lend, as a long chunk's buffers do, and the places are filled again before the prompt is read;
+the experts of those places keep a copy in RAM, which is what `--vision` costs at rest, and no VRAM. A picture of more than 4,096
+cells of 40 pixels, or a card with too few expert places to lend, is encoded on the CPU, slowly, and never fails for memory. A
+picture's rows take the place of its cells' token rows as they are, without the embedding norm, as upstream does. A pack without
+the projector, or a start without `--vision`, refuses a picture and reads text with the same bits as before.
+
+Checked so far: the encoder on the card against the CPU's on the release's projector (RTX 3070, two drawn pictures of 160 and
+192 cells: the rows differ by at most 0.8 % of the largest value, cosine of every row at least 0.9995; the card took 22 and 26 ms,
+the CPU 1.8 and 2.8 s), and the preprocessing against upstream's test pictures. **Not yet run with the model on any card**: a box job is prepared for an RTX A4000. On a GTX 10 card
+the encoder's products still go through cuBLAS in FP16 (the tower shared with Qwen4, `src/vision`); the FP32 products for cards
+without tensor cores are being added there.
+
 ## Not there yet
 
-One conversation at a time, no images, no drafting, `--kv` fp16 or int8 only.
+One conversation at a time, no video, no drafting, `--kv` fp16 or int8 only.
