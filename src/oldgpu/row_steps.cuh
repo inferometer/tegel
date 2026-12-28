@@ -102,15 +102,12 @@ __global__ void step_kernel(S s) {
     }
 }
 
-/// step_kernel for a type that is read through shared memory. Four threads own a row, with M = 2 a gate row and its up row.
+/// Block `block` of an expert's matrix for the J tokens from item i on, in a type that is read through shared memory. Four threads own
+/// a row, with M = 2 a gate row and its up row.
 template <QuantFormat F, int M, int J, class S>
-__global__ void __launch_bounds__(kThreads) grid_step_kernel(S s) {
-    __shared__ row::BlockRoom<F, M, kThreads> room;
-    room.fill();
-    __syncthreads();
+__device__ __forceinline__ void grid_step_block(const S& s, row::BlockRoom<F, M, kThreads>& room, int block, int i) {
     constexpr int kGroups = row::kBlockGroups;
-    const int t = threadIdx.x, first = (static_cast<int>(blockIdx.x) * (kThreads / 32) + (t >> 5)) * kGroups, r = first + ((t & 31) >> 2);
-    const int i = s.first + static_cast<int>(blockIdx.y) * J;
+    const int t = threadIdx.x, first = (block * (kThreads / 32) + (t >> 5)) * kGroups, r = first + ((t & 31) >> 2);
     if (first >= s.n_out) return;
     mx::Item item[J];
     const float* x[J];
@@ -132,9 +129,42 @@ __global__ void __launch_bounds__(kThreads) grid_step_kernel(S s) {
     }
 }
 
+/// step_kernel for such a type.
+template <QuantFormat F, int M, int J, class S>
+__global__ void __launch_bounds__(kThreads) grid_step_kernel(S s) {
+    __shared__ row::BlockRoom<F, M, kThreads> room;
+    room.fill();
+    __syncthreads();
+    grid_step_block<F, M, J>(s, room, static_cast<int>(blockIdx.x), s.first + static_cast<int>(blockIdx.y) * J);
+}
+/// `n2` runs of 2 and then runs of 1, each of `blocks` blocks. It holds no more registers than the kernel for runs of 2 alone; with runs
+/// of 4 it would hold twice as many, and half the blocks would find room on the card.
+template <QuantFormat F, int M, class S>
+__global__ void __launch_bounds__(kThreads) grid_runs_kernel(S s, int n2, int blocks) {
+    __shared__ row::BlockRoom<F, M, kThreads> room;
+    room.fill();
+    __syncthreads();
+    const int run = static_cast<int>(blockIdx.x) / blocks, block = static_cast<int>(blockIdx.x) % blocks;
+    if (run < n2) grid_step_block<F, M, 2>(s, room, block, 2 * run);
+    else grid_step_block<F, M, 1>(s, room, block, run + n2);
+}
+
+/// Runs of 1 and longer ones in one launch, those of 4 as two of 2: apart, a few runs of a length leave most of the card idle.
+template <QuantFormat F, class S>
+void launch_together(cudaStream_t s, const S& p, const mx::Runs& r) {
+    constexpr int kOf = kThreads / 4;
+    const int n2 = r.n2 + 2 * r.n4, blocks = (p.n_out + kOf - 1) / kOf;
+    const auto all = static_cast<unsigned>(blocks * (n2 + r.n1));
+    if constexpr (!std::is_same_v<S, ApartStep>)
+        if (p.up_from_gate) return void(grid_runs_kernel<F, 2, S><<<all, kThreads, 0, s>>>(p, n2, blocks));
+    grid_runs_kernel<F, 1, S><<<all, kThreads, 0, s>>>(p, n2, blocks);
+}
+
 template <QuantFormat F, class S>
 void launch(cudaStream_t s, S p, const mx::Runs& r) {
     constexpr bool kApart = std::is_same_v<S, ApartStep>;
+    if constexpr (requires { row::Packed<F>::kEntries; })
+        if (r.n1 > 0 && r.n2 + r.n4 > 0) return launch_together<F>(s, p, r);   // without runs of 1 it took 2 to 7 % longer
     const auto runs = [&]<int J>(int n) {
         const auto blocks = [&](int rows, int of) { return dim3(static_cast<unsigned>((rows + of - 1) / of), static_cast<unsigned>(n)); };
         if (n <= 0) return;

@@ -549,13 +549,19 @@ class Tuning:
             raise TuneError(f"The cards are in use: {used}. The numbers would be wrong, so nothing was measured. End that program, then start tune again")
 
     def show(self) -> None:
-        """What a tune would do, before the question whether to."""
+        """What a tune would do, before the question whether to. Why it leaves the other settings out stands there with --full."""
         self.free_cards()
         say(f"Tune measures on this PC what is faster for {self.name}:\n")
         for title, c in self.trials.items():
             say((title, "label"), ": " + (c.text or " or ".join([c.now, *(label for label, _ in c.others)])), indent=2, hang=4)
-        for title, why in self.left_out.items():
-            say((f"Not {title}: {why}", "secondary"), indent=2, hang=4)
+        if self.full:
+            for title, why in self.left_out.items():
+                say((f"Not {title}: {why}", "secondary"), indent=2, hang=4)
+        elif self.left_out:
+            later = [title for title in self.left_out if title in ONLY_FULL and not isinstance(self.choices(title), str)]
+            none = [title for title in self.left_out if title not in later]
+            say((" ".join([*([f"Nothing to choose here: {', '.join(none)}."] if none else []), *([f"Only with --full: {', '.join(later)}."] if later else [])]),
+                 "secondary"), indent=2, hang=4)
         say("\nIt starts the model again for each of them, "
             + ("one to four times, half a minute to some minutes each." if self.full else f"for about {LIMIT_S // 60} minutes at most.")
             + " The cards must stay free, so start no game and no other program that uses them. Ctrl+C stops it and changes nothing.")

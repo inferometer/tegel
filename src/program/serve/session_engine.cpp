@@ -14,6 +14,7 @@ int SessionRuntime::init_before_input() {
     const double off_card = session().off_card_expert_share();
     policy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
     bpolicy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
+    if (const int all = session().every_window_to(); all > 0) policy->whole_tiles_above(all), bpolicy->whole_tiles_above(all);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
