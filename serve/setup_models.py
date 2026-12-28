@@ -24,6 +24,7 @@ PINNED = 1 + 1 / 36                         # the driver's list of page-locked R
 MAPPED = 1 / 512                            # the card's table of it (pin_mapping_bytes)
 NEAR = 0.05                                 # with less than this part of the memory left, setup's sum is not certain
 MOST = 1 / 3                                # of a dense model: with more of it in RAM it writes very slowly
+TRIFLE = 0.05 * GIB                         # bytes outside the memory they should lie in that count as none: the texts would call them 0.0 GB
 BARE = 0.02                                 # a card that holds less of the experts than this holds none that matter
 CONTEXT, LONGER = 128 << 10, 256 << 10      # the tokens a chat can have: what every choice is judged by and offers, and the longer choice
 CONTEXT_MIN = 2048                          # what a person can type
@@ -211,16 +212,19 @@ def _fits(model: dict, report: dict, disk_needed: int, disk_free: int | None, co
         outside = max(0, held["experts"] - max(0, spare))
     else:
         outside = max(0, need - room)                       # a dense model's MLPs that run from RAM
+    if outside < TRIFLE:
+        need, outside = need if held["experts"] else need - outside, 0
     fixed = history * PINNED + held["table"] + PROGRAM
     out |= {"vram": need, "ram": outside * PINNED + fixed, "history": history, "hosted": outside,
             "near": need - held["mlp"] > (1 - NEAR) * room or bool(history) and fixed > (1 - NEAR) * ram_free}
     short = out["ram"] - ram_free
+    out["near"] |= not outside and short >= GIB             # nothing to read from the SSD, but the program itself needs more than is free
     if need - held["mlp"] > room:
         return answer(NO, "vram", vram=need - held["mlp"])
     if history and fixed > ram_free:                        # the program does not start then
         return answer(NO, "ram", ram=fixed)
     if held["experts"]:
-        if short >= GIB:
+        if outside and short >= GIB:
             return answer(SLOW, "ssd", over=min(short, outside))
         return answer(SLOW, "bare") if spare < BARE * held["experts"] else answer(GOOD, "fits")
     if outside and short > 0:

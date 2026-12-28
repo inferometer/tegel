@@ -176,6 +176,17 @@ def test_more_card_memory_takes_less_ram():
     assert ram(big) < ram(small, R2070) < ram(small) and ram(big) >= table.PROGRAM / table.GIB
 
 
+def test_a_share_of_nothing_is_not_named():
+    big = [card(i, "RTX 3090", "8.6", 24) for i in (0, 1)]
+    held = table.fit(by_id("qwen4/Q8_0"), report(*big, ram=64, free=0.25))              # all experts on the cards, RAM short for the program itself
+    assert held["fit"] == table.GOOD and held["near"] and words.verdict(held).startswith("Fits. This is close")
+    for free in range(1, 160):
+        for model, cards in (("qwen38-27b/UD-IQ3_XXS", [R3070, R2070]), ("qwen38-27b/UD-Q3_K_XL", [card(0, "RTX 3080", "8.6", 20)]),
+                             ("muse/GSQ-RCO-IQ3_S", [R3070, R2070]), ("qwen4/UD-IQ1_S", [card(0, "RTX 3060", "8.6", 12)])):
+            for context in (0, 8192, 36864):
+                assert "Slower: 0.0 GB" not in words.verdict(table.fit(by_id(model), report(*cards, ram=64, free=free / 4), context=context))
+
+
 def test_only_cards_this_program_runs_on_are_used():
     ada, tiny = card(2, "RTX 4090", "8.9", 24), card(1, "GTX 1650", "7.5", 1)
     qwen4 = by_id("qwen4/UD-IQ4_XS")
