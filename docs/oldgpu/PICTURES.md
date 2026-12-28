@@ -52,7 +52,9 @@ A4000: all answered right, by the one-shot prompt and through the server, with t
 a chat with a picture reuses the picture's cells; two pictures in one message; a chat with a picture continued from disk
 after the server started again. On the GTX 1080, card and CPU encoder gave the same answers. A drawn clip of four seconds
 (a disc that moves over a printed word) on the RTX A4000: direction and word right, a second turn reuses the clip's cells.
-Decoding and encoding its 32 frames took 0.3 s there. Two cards together have not run a picture yet.
+Decoding and encoding its 32 frames took 0.3 s there. On an RTX 3070 with an RTX 2070 SUPER
+(split, `max-context` 131072, with the DFlash 2 drafter, as `tegel setup` starts it) the three pictures and a second turn were
+answered right too; 250 to 300 tokens each took 79 to 99 ms on the RTX 3070 and borrowed 210 to 219 MiB (ec5b95f49).
 
 ## Limits
 

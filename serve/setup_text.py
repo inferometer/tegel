@@ -97,7 +97,7 @@ def pictures(size: int, card_mib: list[int], there: bool) -> dict:
     part = (f"The part for that is in the model's file already: {gb(size)} that stay in RAM." if there else
             f"That takes one more part of {gb(size)}, which is added to the model's file and stays in RAM.")
     return {"title": "Read pictures too", "text": f"This model can also read pictures that you send it. {part} While a picture is read, it borrows "
-            f"{card_mib[0]} to {card_mib[1]} MB of card memory."}
+            f"{card_mib[0]} to {card_mib[1]} MB of card memory, more for a larger one."}
 
 
 def tokens(n: int) -> str:
