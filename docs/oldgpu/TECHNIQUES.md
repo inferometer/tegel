@@ -45,6 +45,7 @@ The last two are dense: they have no experts.
 | [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | yes | **COULD** | yes | - | - |
 | [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
 | [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | yes | **COULD** | **COULD** |
+| [20 K/V in RAM behind an index of summaries](#20-kv-in-ram-and-in-int8) | - | - | - | - | yes (p) | - | **COULD** |
 | [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** |
 | [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) |
 | [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - |
@@ -76,6 +77,7 @@ The last two are dense: they have no experts.
 - (m) Not tried. It pays only for weights of the types IQ1 to IQ3, and needs a KL comparison for each model.
 - (n) Kernels of their own, not compared with this one.
 - (o) Not tried. It needs a split and a drafter that makes more drafts at once than a window takes.
+- (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000.
 
 ## Experts and the link
 
@@ -690,6 +692,10 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   but 45.4 to 44.3 at 4,000. Same bits.
 - **K/V in INT8:** half the room. It changes the output and needs a KL comparison. Inkling: `src/models/inkling2/oldgpu/cells.cuh`, the kernels
   take the format as a template argument. It costs that model accuracy measurably, so FP16 stays its default ([INKLING2.md](INKLING2.md#kv)).
+- **Full attention with its K/V in RAM, `--kv zha`:** the card holds summaries of every 64 keys, and a row reads only the chunks they rank best.
+  For chats too long for the card; it changes the output more than INT8. The method and most kernels are CrownedSilverFox's (PolyStrata #336, commit
+  8d510bf9e, MIT, after arXiv 2610.42112). Code: `src/oldgpu/zha*`, which takes any model with 128 values a head and three query heads for a
+  key/value head ([INKLING2.md](INKLING2.md#a-longer-chat-than-the-card-holds), with its accuracy).
 
 ### 21 Park chats in RAM
 - **What:** another chat comes, and the first one's K/V and state wait in RAM. Its next turn reads only the new text.

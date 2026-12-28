@@ -106,6 +106,7 @@ The 8 visits of the full-attention layers keep every position: 32 KiB a token wi
   does. **It costs accuracy, so fp16 is the default.** Against exact arithmetic (the mean KL divergence of the last 512 rows of a text, RTX 2070
   SUPER, b7956fb2a and later with the same kernels): 0.0078 for int8 and 0.0049 for fp16 at 8,192 tokens (three texts), 0.0080 and 0.0054
   at 32,768 (two texts). The likeliest token stays the same in 96.7 % and 97.7 % of the rows at 8,192, and in 98.4 % and 98.5 % at 32,768.
+  In three chats int8 stayed nearer to fp16 than on texts, 0.001 against 0.004 ([figures](../precision/inkling2.md#int8-in-chats-on-older-cards)).
   A chat stored on disk with one format is read again by a server with the other.
 - **Not in RAM:** a token's attention reads the whole cache. At 131,072 tokens int8 that is 2.3 GB, about 0.18 s for each
   token over a link of 13 GB/s (calculated).
@@ -137,6 +138,44 @@ The model has run on these cards:
 | One GTX 1080 | 32,767 |
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
+
+### A longer chat than the card holds
+
+`--kv zha` (experimental, off by default) is a trade for chats of 100,000 tokens and more on a small card, for one who accepts the loss it
+brings, most of all in dialogue. **int8 stays the recommendation** wherever it fits; the start says so.
+
+- **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
+  summaries of every 64. A token reads the recent ones, the first 64 and up to 256 of the other chunks of 64, those that their summaries rank
+  best: all of them in a chat of up to about 17,000 tokens, a sixth at 100,000. Every other chunk counts as its best summary. The windows stay
+  in fp16.
+- **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
+- **Accuracy in the long chats it is meant for (measured):** 3 times as far from fp16 as int8 in a coding agent's chat and 15 times in a
+  dialogue between people, and the replies' likelihood gets measurably worse in both. Up to about 38,000 tokens it is 1.5 to 2.7 times as far,
+  without a measurable loss. KL divergence from fp16 on an RTX A4000 (3dfa94465; int8 of the first four rows 1bd090a43), +- 95 % bounds:
+
+  | Read | int8 | zha | Same likeliest token, int8 | zha | Negative log likelihood, zha |
+  |---|---|---|---|---|---|
+  | Four texts, 32,000 tokens | 0.0034 +- 0.0033 | 0.0058 +- 0.0062 | 98.3 % | 97.9 % | +0.002 +- 0.003 |
+  | A coding agent, 34,911 tokens | 0.0009 +- 0.0006 | 0.0015 +- 0.0008 | 99.3 % | 99.3 % | -0.002 +- 0.004 |
+  | A coding agent, 38,243 tokens | 0.0012 +- 0.0007 | 0.0019 +- 0.0007 | 99.4 % | 98.2 % | +0.002 +- 0.008 |
+  | Two people over many days, 23,303 tokens | 0.0008 +- 0.0001 | 0.0021 +- 0.0009 | 98.6 % | 97.5 % | -0.001 +- 0.004 |
+  | The second agent, at 91,600 to 123,900 tokens | 0.0009 +- 0.0003 | 0.0029 +- 0.0010 | 99.4 % | 98.5 % | +0.009 +- 0.008 |
+  | The two people, at 96,000 to 115,300 tokens | 0.0011 +- 0.0002 | 0.0163 +- 0.0020 | 98.6 % | 92.4 % | +0.022 +- 0.015 |
+
+  Chats: public ones that grew turn by turn, the first 48 tokens of 19 to 45 replies; the last two rows are the same replies behind other
+  chats of the same kind. Texts: the last 512 rows of a cold read. Ten access codes in 130,700 tokens, at 5 to 95 % depth, were all found.
+- **Limits:** three chats and four texts, with replies by another model or by people; fp16 is not exact itself.
+- **The published method also stops at 16 % of the chunks,** which binds up to about 103,000 tokens; beyond, the two are the same. It was further
+  off in the three short chats (0.0081, 0.0111 and 0.0207) and the texts (0.0148). Reading up to 256 costs 7 % of the reading speed and 3 to 4 %
+  of the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
+- **Speed (measured on an RTX A4000, 16 GB, where int8 fits too):** `--max-context 131072`, 128 tokens written, 3dfa94465, int8 / zha / zha /
+  int8. After 100,000 tokens read cold zha wrote 40.0 and 40.1 tok/s and int8 33.4 and 36.1, and it read 1,434 and 1,437 against 1,306 and 1,313.
+  After 8,000 it was slower: 47.0 and 42.8 against 49.3 and 47.8, read 1,726 and 1,722 against 1,853 and 1,875. An 8 GB card: not measured yet.
+- **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
+
+The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
+[arXiv 2610.42112](https://arxiv.org/abs/2610.42112)): most kernels are adapted from it. New here: a choice that does not depend on
+the order threads finish in, so that a chat gives the same logits after a restore and however its prompt is cut into chunks.
 
 ### When to use split
 
@@ -258,4 +297,4 @@ more than one chunk, the second card. The second card gives the same output as o
 
 ## Not there yet
 
-One conversation at a time, no images, no drafting, `--kv` fp16 or int8 only.
+One conversation at a time, no images, no drafting, `--kv` fp16, int8 or zha only.
