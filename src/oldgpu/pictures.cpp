@@ -93,6 +93,16 @@ bool PatchPictures::encode_padded(const vision::Image& img, int cells, const Roo
     return true;
 }
 
+int PatchPictures::most_tokens(uint64_t room, int cap) const {
+    int lo = 0, hi = card_ ? cap : 0;   // the region grows with the rows
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (card_->arena_bytes(mid) <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 void PatchPictures::done() {
     if (tokens_ > 0) card_->detach();
     tokens_ = 0;
