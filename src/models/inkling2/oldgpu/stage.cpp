@@ -283,7 +283,8 @@ uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
 
 bool Stage::end_pictures(std::string& err) {
     const core::OnDevice on(s_.device);
-    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(chunk_rows_, err);
+    // as ready() left them: a long chunk's buffers borrowed, or none
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, err);
 }
 
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
