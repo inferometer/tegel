@@ -55,6 +55,9 @@ bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canva
         return true;
     }
     borrowed_ = 0;
+    if (card_ && room)   // said before the wait: the CPU takes seconds for a small picture and minutes for one of thousands of tokens
+        log::warn("basalt vision", "no room on the card for a picture of %d tokens (%.0f MiB): the CPU encodes it, which is far slower", tokens,
+                  (double) card_->arena_bytes(tokens) / 1048576.0);
     if (!cpu_) {   // its own copy of the weights, from the first picture the card has no room for
         auto cpu = std::make_unique<vision::CpuEncoder>();
         if (!cpu->init(mmproj_, threads_, true, false, err)) return false;
