@@ -3,6 +3,7 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace basalt::spec {
 namespace {
@@ -39,6 +40,9 @@ constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // on the same thing); worth 4 observations, so a few real windows override it
 constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
 constexpr double kPriorN = 4.0;
+constexpr double kWholePromise = 0.8;    // the share of a window above every_ that must be expected before its price is known
+constexpr double kTileTrials = 2.0;       // the rounds that make its price
+constexpr int kWholeRuns = 3;             // the windows in a row that must have kept every row before a drafter is asked for a tile's drafts
 constexpr double kKeptN = 2.0;   // what a new reply keeps of counts better than the prior (new_reply)
 constexpr int kProbes = 3;       // a lookup window size is tried this often before its guessed cost can veto it
 // Stated chances: the bins' upper edges. A confidence head is best near 1, where long windows are decided, so the bins
@@ -104,6 +108,25 @@ double DraftPolicy::lookup_rate(int match, bool sampled) const {
     const LookupCount& n = lookups_[sampled ? 1 : 0];
     const int b = bucket(match);
     return (n.ok[b] + kPriorN * kPriorQ[b]) / (n.ok[b] + n.bad[b] + kPriorN);
+}
+
+bool DraftPolicy::offered(int t, int most, double e) const {
+    if (t <= every_) return true;
+    if (t > most || (t & (t - 1)) != 0) return false;
+    const bool known = base_n_[t] >= kTileTrials && round_ - seen_[t] <= std::max(rest_[t], kStale);
+    return known || e >= kWholePromise * t;
+}
+
+bool DraftPolicy::dear_tile(int t) const {
+    return base_n_[t] >= kTileTrials && round_ - seen_[t] <= std::max(rest_[t], kStale) && base_[t] / t >= base(every_) / every_;
+}
+
+int DraftPolicy::drafts(int n, int most) {
+    if (every_ >= kMaxT || most < every_) return n;
+    int tile = every_;
+    while (2 * tile <= std::min(most + 1, max_t_)) tile *= 2;
+    asked_next_ = n + 1 >= every_ && tile > every_ && whole_ >= kWholeRuns && !dear_tile(tile);
+    return asked_next_ ? tile - 1 : std::min(n, every_ - 1);
 }
 
 bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[t] <= kStale; }
@@ -210,6 +233,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
         qi *= q;
         e += qi;
+        if (!offered(k + 1, std::min(lookup_k, max_t_ - 1) + 1, e)) continue;
         const double r = e / cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
@@ -222,7 +246,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
     // round's speed is at stake)
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
-    if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
+    if (t_full > p.t && t_full <= every_ && unmeasured(t_full) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
         return p;
@@ -246,12 +270,13 @@ int DraftPolicy::window(const float* chance, int n) const {
     for (int t = 2; t <= most; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
+        if (!offered(t, most, e)) continue;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
     }
     // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
     // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
-    if (best_t < most && unmeasured(best_t + 1)) {
+    if (best_t < std::min(most, every_) && unmeasured(best_t + 1)) {
         double joint = 1.0;
         for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
         if (joint >= kProbeChance) ++best_t;
@@ -270,6 +295,7 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     for (int t = 2; t <= j + 1; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
+        if (!offered(t, most, e)) continue;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
     }
@@ -278,9 +304,9 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     for (int t = j + 2; t <= most; ++t) {
         all *= t == j + 2 ? chance_rate(chance[j]) : hi;
         e += all;
-        if (e / cost_ms(t) > best) return true;
+        if (offered(t, most, e) && e / cost_ms(t) > best) return true;
     }
-    if (best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance) return true;
+    if (best_t == j + 1 && j + 2 <= every_ && unmeasured(j + 2) && joint >= kProbeChance) return true;
     return j == 0 && best_t == 1 && retry_pays(chance[0]);
 }
 
@@ -304,6 +330,7 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     ++round_;
     if (!timed_) round_ms = shape_[t];
+    if (round_ms > 0 && t > every_ && scale_ > 0) return observe_tile(t, round_ms);
     if (round_ms > 0) {
         if (scale_ <= 0) scale_ = round_ms / shape_[t];          // the first round sets the scale
         const bool retry = t > 1 && retry_due();                 // the first window after a long time without one
@@ -326,9 +353,22 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     }
 }
 
+// A trial's round does not move the scale, which the narrow windows set; of two trials the faster is the price (one may be cold).
+void DraftPolicy::observe_tile(int t, double round_ms) {
+    if (base_n_[t] >= kTileTrials && round_ - seen_[t] > std::max(rest_[t], kStale)) base_n_[t] = 0.0;   // timed long ago: twice again
+    const double now = round_ms / scale_;
+    base_[t] = base_n_[t] == 0.0 ? now : base_n_[t] < kTileTrials ? std::min(base_[t], now) : base_[t] + kCostAlpha * (now - base_[t]);
+    if (base_n_[t] >= kTileTrials) scale_ += kScaleAlpha * (round_ms / base_[t] - scale_);
+    base_n_[t] += 1.0;
+    seen_[t] = windows_at_ = round_;
+    if (base_n_[t] == kTileTrials) rest_[t] = base_[t] / t > base(every_) / every_ ? std::clamp(2 * rest_[t], 2 * kStale, kRetryMost) : 0;
+}
+
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled) {
     if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
     t = std::clamp(t, 1, kMaxT);
+    whole_ = accepted + 1 < t || (asked_ && t <= every_) ? 0 : whole_ + (t >= every_);   // a tile's drafts that no window took were not worth asking for
+    asked_ = std::exchange(asked_next_, false);
     observe_cost(t, round_ms);
     if (lookup) {
         if (!match) return;   // a series has no suffix match to train
