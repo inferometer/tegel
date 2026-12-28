@@ -26,7 +26,7 @@ constexpr uint64_t kAlign = 4096;
 constexpr uint64_t kBlock = 1ull << 20;    // one hash per block
 constexpr uint64_t kStage = 8ull << 20;    // one write
 constexpr uint64_t kPiece = 4ull << 20;    // one read
-constexpr int kReaders = 8;                // reads in flight
+constexpr int kReaders = 8;                // reads in flight; one on a rotating drive, whose head would go back and forth
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
 constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
@@ -233,7 +233,7 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
 // use and kept; one that could not be allocated is tried again on the next read), up to the first failure; a fault
 // names the file it was in.
-Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
+Read read_parts(int readers, const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
                 std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs);
 
 // the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row

@@ -55,14 +55,22 @@ blocks hold at most one checkpoint per slot, the server warns at startup. The fi
 is evicted last. Together they can fill the pool and leave no room for even the newest turn.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
-With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
+With one slot and no conversation cache (`--conversation-cache-mib 0`), a request on another
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
-On cards before Blackwell this works for Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini, NemoChonk and Nemotron Cascade 3. The other
-models there read a chat again from its start when you come back to it after another one. NemoChonk's experts take most of a PC's RAM:
-if too little is left, the server reads the chat again too, and its log says `parking refused`.
+On cards before Blackwell the conversation cache in RAM is on without the flag, for every model: up to 8 chats
+(`--conversation-cache-slots`) share half of the RAM that is left after the load, and at least the room for one chat of the whole
+context where that much is free. The start line `conversations in RAM` names the size. Each chat that leaves the card for RAM still
+leaves `--conversation-cache-min-free-mib` free, and when other programs need RAM, parked chats leave it, the longest unused first,
+until that much is free again. At most half of the RAM that can be spared is page-locked for them; the system may swap out the rest of a
+parked chat before the server acts, and that chat then comes back more slowly. A chat that finds no room is read again from its start at its next turn; the log then says
+`parking refused` or names the evicted ones. A long chat that is read again can go on with slightly other words than one that was resumed: its
+prompt is read in other parts, and the sums inside them round differently. What chats begin with alike, a system prompt with its tools, is stored once
+(`--prompt-cache-root`); put what changes, such as the date, at the end of a system prompt. The log line `chat:` says for each request how much was
+reused, and from where. A short parked chat keeps fewer of its checkpoints, so that they take no more RAM than its K/V: after an edit
+far back in it more is read again. NemoChonk's and Flash-Next's experts take most of a 64 GB PC, so few chats fit there.
 
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
@@ -264,7 +272,8 @@ more; what stops hurting is the switch.
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
 after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
 turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
+they were made with, and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
+(0600); [where they lie and how to delete them](oldgpu/SSD_WEAR.md#where-they-lie-and-who-can-read-them). The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A chat restored this way can go on with other words than one that was never restarted: what is taken up ends at the last prompt, so the
 last reply is read as part of the next prompt, and its rows are computed a little differently from when they were written.

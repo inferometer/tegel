@@ -85,7 +85,10 @@ public:
     /// Goes on from drafted() with its token's embedding, in cell `cell`.
     bool chain(const float* next, int64_t cell, std::string& err);
 
+    /// Layer after layer, so that a saved state has the same bytes wherever the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    /// The keys and values of each head of each attention layer, the drafter's last: a position after the other from 0 on.
+    std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }

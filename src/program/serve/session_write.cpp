@@ -1,9 +1,11 @@
 // src/program/serve/session_write.cpp - the session server's writes of a conversation: its capture, the streamed write
 // and the one beside the slots' windows, parking, the slots' copies and the checkpoints.
 #include "card_kv.hpp"
+#include "park_checkpoints.hpp"
 #include "park_mount.hpp"
 #include "session_runtime.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -22,6 +24,19 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
     const std::vector<int64_t> kv = card_kv_bytes(devices, mapped, sessions_[0]->kv_unmapped_by_card());
     for (size_t i = 0; i < out.size(); ++i) out[i].kv_bytes = kv[i];
     return out;
+}
+
+/// A conversation's root checkpoint, which others may begin with; null: none, or one with pictures.
+static const ConvCheckpoint* root_of(const std::vector<ConvCheckpoint>& checks) {
+    for (const ConvCheckpoint& c : checks)
+        if (c.source == ConvCheckpoint::kRoot && c.imgs.empty() && !c.state_a.empty()) return &c;
+    return nullptr;
+}
+
+/// Whether a conversation that parks may share its start: one slot at most (a model without slots has none), so that the cells in
+/// the session are those of the last one.
+bool SessionRuntime::shares_starts() {
+    return bs.size() <= 1 && cvec_cached && conversations->enabled() && session().shares_starts();
 }
 
 /// The session's conversation as an image: its running state and its positional state by layer.
@@ -57,9 +72,13 @@ bool SessionRuntime::capture_image(basalt::core::SavedConversation& image, const
         auto reuse = conversations->take_reuse(&session());
         if (!reuse_restored) reuse = {};
         size_t reused = 0;
+        const bool shares = !pool && reuse_restored && shares_starts();
+        if (shares) image.start = conversations->origin();
         r = pool ? session().save_park_cells(image.kv, positions, pool)
+                 : shares ? session().save_sharing_cells(image.kv, positions, reuse, &reused, root_of(checks), image.start)
                  : reuse_restored ? session().save_reusing_cells(image.kv, positions, reuse, &reused)
                                   : session().save_cells(image.kv, positions);
+        if (r.ok() && shares) conversations->set_origin(image.start);   // the cells in the session are the stored ones
         if (r.ok() && reused) {
             size_t payload = 0;
             for (const auto& layer : image.kv)
@@ -219,6 +238,22 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     return true;
 }
 
+/// The checkpoints past `kept`, which the conversation leaves behind when the next one takes the session, are thinned out to
+/// what parked_victims keeps for its `cells` bytes of K/V.
+void SessionRuntime::thin_checks(int64_t kept, uint64_t cells) {
+    std::sort(checks.begin(), checks.end(), [](const ConvCheckpoint& a, const ConvCheckpoint& b) { return a.ids.size() < b.ids.size(); });
+    std::vector<int64_t> lengths;
+    size_t anchor = checks.size();
+    uint64_t state = 0;
+    for (size_t i = 0; i < checks.size(); ++i) {
+        lengths.push_back((int64_t) checks[i].ids.size());
+        state = std::max<uint64_t>(state, checks[i].bytes());
+        if (checks[i].anchor) anchor = i;
+    }
+    for (const size_t i : basalt::program::conv_cache::parked_victims(lengths, anchor, kept, state, cells))
+        checks.erase(checks.begin() + (std::ptrdiff_t) i);
+}
+
 // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
 // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
 bool SessionRuntime::park_current(size_t held, int64_t kept) {
@@ -227,7 +262,9 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
-    if (!ram_on && !disk.enabled()) return park_untiered();
+    const bool handoff = bs.size() == 1 && live_imgs.empty() && req_imgs.empty() &&
+                         can_handoff_checkpoints(checks, kept);
+    if (!ram_on && !disk.enabled()) return park_untiered(handoff);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
@@ -247,6 +284,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     bool to_disk = !ram_on;
     if (to_disk && !disk_wants) return true;
     const int64_t positions = (int64_t) live.size();
+    if (const size_t cells = session().cells_bytes(positions); cells > 0) thin_checks(kept, cells);
     size_t warm_credit = park_warm_credit(positions, active_slot());
     if (conversations->peek_reuse(&session())) {
         // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
@@ -255,12 +293,17 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
     if (cell_peak == SIZE_MAX) {
-        conversations->limit_reuse(0);
+        conversations->drop_retained();
         cell_peak = session().cells_bytes(positions);
     }
-    size_t estimate = session().running_bytes() + cell_peak +
-                      live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
-    for (const ConvCheckpoint& c : checks) estimate += c.bytes();
+    if (const auto& start = conversations->origin(); start && !conversations->peek_reuse(&session()))
+        cell_peak -= std::min(cell_peak, start->cell_bytes());
+    else if (const ConvCheckpoint* root = !start && !conversations->peek_reuse(&session()) && shares_starts() ? root_of(checks) : nullptr)
+        cell_peak += root->bytes();   // the start made of this conversation has a copy
+    const size_t base = session().running_bytes() + cell_peak +
+                        live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
+    const auto chain = park_checkpoint_bytes(checks, handoff);
+    const size_t estimate = base + chain.image, allocation = base + chain.allocation;
     size_t warm_extra = o.conversation_cache_prefault_mib > 0
         ? conversations->prefault_bytes() - warm_credit : 0;
     // Discard the optional reserve before it could displace a useful park.
@@ -280,7 +323,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(estimate, floor)) ==
+    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(allocation, floor)) ==
                       basalt::program::serve::ParkRoute::Stream) {
         const auto t0 = Clock::now();
         std::string se;
@@ -341,7 +384,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!to_disk && !ram_room) return true;
     // Try the RAM tier after dropping its optional reserve, then the disk tier's guard floor.
     auto capture_need = [&]() {
-        return estimate - std::min(estimate, warm_credit) + park_prefault_inflight_bytes();
+        return allocation - std::min(allocation, warm_credit) + park_prefault_inflight_bytes();
     };
     if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
         shed_park_pool();
@@ -358,7 +401,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
+    const std::vector<ConvCheckpoint> none;
+    if (!capture(image, live, live_imgs, handoff ? none : checks, cvec_cached, err, nullptr, true)) {
         if (!state_refused) return false;
         image = {};
         // not a failure of the request: the conversation is read again if it comes back
@@ -367,10 +411,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         return true;
     }
     if (to_disk) {
+        if (handoff) handoff_checkpoints(checks, image.checkpoints);
         (void) disk.put(std::move(image), disk_queue_cap());
     } else {
-        const size_t bytes = image.bytes();
-        if (conversations->put(std::move(image), held))
+        size_t bytes = 0;
+        if (put_ram_image(*conversations, std::move(image), held, handoff ? &checks : nullptr, bytes))
             basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                               live.size(), (double) bytes / 1048576.0,
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -385,13 +430,13 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
 // With neither tier on, a one-slot server keeps the outgoing conversation in RAM as pool_park keeps an idle slot's:
 // outside the RAM tier's budget, one at a time, while RAM stays above its floor. The turn after a request on another
 // prefix then resumes from it instead of reading it again.
-bool SessionRuntime::park_untiered() {
+bool SessionRuntime::park_untiered(bool handoff) {
     if (bs.size() != 1) return true;
     const auto t0 = Clock::now();
     size_t full_segments = 0;
     const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);
     size_t est = session().running_bytes() + cells + live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
-    for (const ConvCheckpoint& c : checks) est += c.bytes();
+    est += park_checkpoint_bytes(checks, handoff).allocation;
     est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
     const basalt::core::ConversationFloor floor = untiered_park_floor();
     auto& pool = conversations->segment_pool();
@@ -414,7 +459,9 @@ bool SessionRuntime::park_untiered() {
     }
     const size_t warm_bytes = pool.bytes();
     basalt::core::SavedConversation image;
-    const bool captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+    const std::vector<ConvCheckpoint> none;
+    const bool captured = capture(image, live, live_imgs, handoff ? none : checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+    if (captured && handoff) handoff_checkpoints(checks, image.checkpoints);
     const size_t reused = warm_bytes - pool.bytes();
     pool.clear(/*reclaim_heap=*/false);
     if (!captured) {

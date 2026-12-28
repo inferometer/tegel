@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -17,8 +18,9 @@ namespace basalt::core {
 class ConversationSegmentPool;
 
 // Snapshot-owned host storage. Appending never relocates existing payloads;
-// only the small segment directory can move. No sharing or copy-on-write is
-// needed because a parked image and its retained active buffers have one owner.
+// only the small segment directory can move. A parked image and its retained
+// active buffers have one owner; what several conversations begin with alike
+// lies once in a buffer of its own, the head of theirs, which nobody writes.
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
@@ -33,16 +35,23 @@ public:
     ConversationBuffer(const ConversationBuffer&) = default;
     ConversationBuffer& operator=(const ConversationBuffer&) = default;
     ConversationBuffer(ConversationBuffer&& other) noexcept
-        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
+        : head_(std::move(other.head_)), segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
         if (this == &other) return *this;
+        head_ = std::move(other.head_);
         segments_ = std::move(other.segments_);
         size_ = std::exchange(other.size_, 0);
         return *this;
     }
+    /// An empty buffer that begins with the bytes of `head`, shared with every other buffer that does.
+    explicit ConversationBuffer(std::shared_ptr<const ConversationBuffer> head)
+        : head_(std::move(head)), size_(head_ ? head_->size() : 0) {}
 
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
+    /// The bytes at its start that lie in the shared head.
+    size_t shared_size() const { return head_ ? head_->size() : 0; }
+    /// What it holds itself, the shared head left out.
     size_t bytes() const {
         size_t n = segments_.capacity() * sizeof(Segment);
         for (const auto& segment : segments_) n += segment.capacity();
@@ -64,7 +73,7 @@ public:
         const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
         if (!add(total, full * segment_bytes)) return SIZE_MAX;
         if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
-                segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0, compact_growth))) return SIZE_MAX;
+                segments_.empty() ? 0 : segments_.back().capacity(), size_ != shared_size(), compact_growth))) return SIZE_MAX;
         size_t count = segments_.size();
         if (!add(count, full + (tail != 0))) return SIZE_MAX;
         if (count > segments_.capacity() &&
@@ -78,13 +87,20 @@ public:
     }
     void pop_back() { resize(size_ - 1); }
 
-    // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
+    // fn(pointer, count, absolute_offset); false aborts a transfer immediately. Bytes of a shared head can only be read.
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
-        return visit_impl(*this, offset, count, fn);
+        return (count == 0 || offset >= shared_size()) && visit_impl(*this, offset, count, fn);
     }
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
+        if (offset < shared_size() && offset <= size_ && count <= size_ - offset) {
+            const size_t n = std::min(count, shared_size() - offset);
+            if (!head_->visit(offset, n, fn)) return false;
+            offset += n, count -= n;
+        }
         return visit_impl(*this, offset, count, fn);
     }
+    /// visit() of all bytes it holds itself.
+    template<class Fn> bool visit_own(Fn fn) const { return visit_impl(*this, shared_size(), size_ - shared_size(), fn); }
     bool read(void* target, size_t offset, size_t count) const {
         return visit(offset, count, [&](const uint8_t* p, size_t n, size_t at) {
             std::memcpy(static_cast<uint8_t*>(target) + at - offset, p, n);
@@ -92,18 +108,9 @@ public:
         });
     }
     bool operator==(const ConversationBuffer& other) const {
-        if (size_ != other.size_) return false;
-        size_t a = 0, b = 0, x = 0, y = 0;
-        while (a < segments_.size() && b < other.segments_.size()) {
-            const auto& left = segments_[a];
-            const auto& right = other.segments_[b];
-            const size_t n = std::min(left.size() - x, right.size() - y);
-            if (std::memcmp(left.data() + x, right.data() + y, n)) return false;
-            x += n; y += n;
-            if (x == left.size()) { ++a; x = 0; }
-            if (y == right.size()) { ++b; y = 0; }
-        }
-        return true;
+        return size_ == other.size_ && visit(0, size_, [&](const uint8_t* p, size_t n, size_t at) {
+            return other.visit(at, n, [&](const uint8_t* q, size_t m, size_t o) { return std::memcmp(p + (o - at), q, m) == 0; });
+        });
     }
 
 private:
@@ -145,8 +152,14 @@ private:
     friend class ConversationSegmentPool;
     static Segment take_segment(ConversationSegmentPool* pool, size_t capacity);
     void grow_or_shrink(size_t n, const uint8_t* value, ConversationSegmentPool* pool = nullptr, bool compact_growth = false) {
-        if (n > size_) {
-            const bool growing = size_ != 0;
+        if (n < shared_size()) {   // cut back into the shared bytes: those left become its own
+            const std::shared_ptr<const ConversationBuffer> head = std::move(head_);
+            segments_.clear();
+            size_ = 0;
+            grow_or_shrink(n, nullptr, pool, compact_growth);
+            (void) visit(0, n, [&](uint8_t* p, size_t count, size_t at) { return head->read(p, at, count); });
+        } else if (n > size_) {
+            const bool growing = size_ != shared_size();
             const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
             const size_t extend = std::min(n - size_, spare);
             const size_t extra = n - size_ - extend;
@@ -192,7 +205,7 @@ private:
     }
     template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
         if (offset > self.size_ || count > self.size_ - offset) return false;
-        size_t begin = 0;
+        size_t begin = self.shared_size();
         for (auto& segment : self.segments_) {
             if (!count) break;
             const size_t end = begin + segment.size();
@@ -205,8 +218,9 @@ private:
         }
         return count == 0;
     }
+    std::shared_ptr<const ConversationBuffer> head_;   // the first bytes, not in segments_ (null: none)
     std::vector<Segment> segments_;
-    size_t size_ = 0;
+    size_t size_ = 0;   // the head's included
 };
 
 // Only completed full segments are interchangeable without changing the image's allocation or copy layout.

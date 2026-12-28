@@ -53,10 +53,11 @@ void shared_by_stores(const std::string& dir, uint64_t id) {
     std::string orphan;
     {
         Store b;
-        CHECK(b.open(dir, id, 1ull << 30, err));
+        b.set_readers(1);   // as on a rotating drive
+        CHECK(b.open(dir, id, 1ull << 30, err) && b.readers() == 1);
         {
             Store a;
-            CHECK(a.open(dir, id, 1ull << 30, err));
+            CHECK(a.open(dir, id, 1ull << 30, err) && (a.readers() == 8 || a.readers() == 1));
             CHECK(a.write(source(x), err));
             look_again();   // a store looks at what the others stored at most once a second
             const auto m = b.best(px.data(), px.size(), {}, true);

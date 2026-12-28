@@ -1,6 +1,6 @@
 # src/oldgpu/oldgpu.cmake - what the models share on cards without FP8 tensor cores: dense products, hybrid layers and the
 # tier of routed experts. A model brings its own kernels and an ExpertModel.
-add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/growing_kv.cpp
+add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/growing_kv.cpp src/oldgpu/cell_copies.cpp
   src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu
   src/oldgpu/row_experts.cu src/oldgpu/row_experts_fp.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp
   src/oldgpu/mxfp4_columns.cu src/oldgpu/q4_columns.cu src/oldgpu/by_column.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/q8_window.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu src/oldgpu/gqa.cu
@@ -9,7 +9,7 @@ target_include_directories(tegel_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inclu
 target_link_libraries(tegel_oldgpu PUBLIC tegel_ram_experts tegel_rows basalt_backend_common mmq tiers core platform ${_gpu_runtime_target})
 set_target_properties(tegel_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 if(BUILD_TESTING)
-  foreach(t dense_parity hybrid_parity mxfp4_columns_parity q4_columns_parity q8_columns_parity q8_window_parity experts_test kernels_test top_logits_test head_part_test dflash2_test)
+  foreach(t dense_parity hybrid_parity mxfp4_columns_parity q4_columns_parity q8_columns_parity q8_window_parity experts_test kernels_test top_logits_test head_part_test dflash2_test cell_copies_test)
     add_executable(oldgpu_${t} tests/oldgpu/${t}.cpp)
     target_link_libraries(oldgpu_${t} PRIVATE tegel_oldgpu)
     basalt_gpu_test(MUST_RUN NAME oldgpu_${t} COMMAND oldgpu_${t})
@@ -17,4 +17,5 @@ if(BUILD_TESTING)
   endforeach()
   target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings)
   target_link_libraries(oldgpu_head_part_test PRIVATE model warnings)
+  target_link_libraries(oldgpu_cell_copies_test PRIVATE model warnings)
 endif()

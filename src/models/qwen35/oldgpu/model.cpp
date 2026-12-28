@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen35/meta.hpp"
+#include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -281,6 +282,21 @@ void Model::running_state(core::RunningState& s) const {
     last().running_state(s.peer_regions);
     s.peer_stream = last().stream();
     s.peer_device = last().device();
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    constexpr size_t kRow = basalt::oldgpu::attention::kDim * sizeof(uint16_t);
+    for (const auto& s : stages_)
+        for (const basalt::oldgpu::attention::Cache& c : s->caches())
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, kRow}, {c.v, kRow}}));
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    for (const auto& s : stages_)
+        if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
+    return false;
 }
 
 model::WeightPlaces Model::weight_places() const {

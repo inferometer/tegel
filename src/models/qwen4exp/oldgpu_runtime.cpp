@@ -42,6 +42,7 @@
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/card_rates.hpp"
+#include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
 #include "oldgpu/host_share.hpp"
 #include "oldgpu/miss_share.hpp"
@@ -260,6 +261,7 @@ public:
         return (file_.reads().unbuffered() ? 0 : experts_in_file_) + (next_ != nullptr ? next_->weights_in_file() : 0);
     }
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
+    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     double off_card_expert_share() const override;
@@ -866,6 +868,7 @@ private:
     // A long context's K/V lies in RAM, and the card keeps the blocks attended to lately
     static constexpr int64_t kHistoryCells = shape::kHistoryCells;   // of a layer on the card, unless --kv-resident says more
     History history_;
+    basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back, those of the second card too
     int64_t history_cells_ = 0;             // of a layer on the card; 0: all of the K/V
     bool place_history(OldGpuQwen4Runtime* next, int64_t most);
     uint64_t history_room() const;
@@ -5649,6 +5652,21 @@ bool OldGpuQwen4Runtime::copy_cells(int device, void* to, const void* from, size
     }
     return cudaMemcpyAsync(to, from, bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
            cudaStreamSynchronize(stream_) == cudaSuccess;
+}
+
+bool OldGpuQwen4Runtime::move_cells(std::span<const model::CellPiece> pieces, bool to_host) {
+    std::vector<model::CellPiece> all(pieces.begin(), pieces.end());
+    for (model::CellPiece& p : all)
+        for (const OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get())
+            if (r->dev_index_ == p.device && r->history_.in_ram(p.card)) {   // a history in RAM: no card has a part in it
+                p.device = -1;
+                break;
+            }
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        const core::OnDevice on(r->dev_index_);
+        if (cudaStreamSynchronize(r->stream_) != cudaSuccess) return false;
+    }
+    return cell_copies_.run(all, to_host);
 }
 
 bool OldGpuQwen4Runtime::reset() {

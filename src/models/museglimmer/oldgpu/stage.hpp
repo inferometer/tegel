@@ -80,6 +80,8 @@ public:
 
     /// The cells of the sliding-window layers, which later rows overwrite.
     void rings(std::vector<core::DeviceRegion>& r) const;
+    /// The caches of the others, which keep every position.
+    std::vector<SegKv> full_cells() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int first() const { return s_.first; }

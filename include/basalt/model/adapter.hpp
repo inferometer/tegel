@@ -38,6 +38,8 @@ class GgufFile;
 namespace basalt::core {
 struct ConversationKv;
 struct ConversationKvReuse;
+struct ConversationStart;
+struct ConversationCheckpoint;
 class ConversationSegmentPool;
 struct ConversationKvSource;
 class ConversationKvRead;
@@ -454,6 +456,18 @@ public:
                                      core::ConversationKvReuse&, size_t* reused_bytes) {
         if (reused_bytes) *reused_bytes = 0;
         return save_cells(kv, positions);
+    }
+    /// Whether save_sharing_cells does more than save_reusing_cells.
+    virtual bool shares_starts() const { return false; }
+    /// save_reusing_cells for a conversation whose first cells are stored once for all that begin with them. `start` given: the
+    /// session holds its cells unchanged, and only those after it are copied, with it as the head of each buffer. Null: one is
+    /// made of the cells below `root` (null: none), unless retained buffers hold them already. Null after the call: `kv` shares nothing.
+    virtual Result save_sharing_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationKvReuse& reuse,
+                                      size_t* reused_bytes, const core::ConversationCheckpoint* root,
+                                      std::shared_ptr<const core::ConversationStart>& start) {
+        (void) root;
+        start.reset();
+        return save_reusing_cells(kv, positions, reuse, reused_bytes);
     }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The positional state below `positions` copied device to device from `from`, another session of this model whose

@@ -31,6 +31,14 @@ struct ConversationCells {
     int device = -1;
 };
 
+/// A run of cells and its place in RAM. `device` below 0: the cells lie in RAM too.
+struct CellPiece {
+    int device = -1;
+    uint8_t* card = nullptr;
+    uint8_t* host = nullptr;
+    size_t bytes = 0;
+};
+
 /// Where a loaded model's weights are, in bytes of its file.
 struct WeightPlaces {
     uint64_t experts_vram = 0;
@@ -120,6 +128,12 @@ public:
     virtual bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
         (void) device; (void) to; (void) from; (void) bytes; (void) to_host;
         return false;
+    }
+    /// The same for many pieces at once: a whole conversation on its way to RAM (`to_host`) or back.
+    virtual bool move_cells(std::span<const CellPiece> pieces, bool to_host) {
+        for (const CellPiece& p : pieces)
+            if (!copy_cells(p.device, to_host ? p.host : p.card, to_host ? p.card : p.host, p.bytes, to_host)) return false;
+        return true;
     }
     /// ModelSession::weights_in_file().
     virtual uint64_t weights_in_file() const { return 0; }

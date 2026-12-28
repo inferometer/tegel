@@ -227,6 +227,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
+    case Flag::conversation_cache_disk_readers: o.conversation_cache_disk_readers = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
     case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
@@ -241,7 +242,20 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                                         : text == "image" ? CommonOptions::ConversationParkMode::Image
                                                           : CommonOptions::ConversationParkMode::Auto;
         break;
-    case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
+    case Flag::prompt_cache_root: {
+        const std::string raw = args.next(row.name);
+        const bool at = raw.rfind("at:", 0) == 0;
+        int64_t n = -1;
+        const char* const end = raw.data() + raw.size();
+        const auto r = std::from_chars(raw.data() + (at ? 3 : 0), end, n);
+        if (r.ec != std::errc{} || r.ptr != end || n < (at ? 1 : 0)) {
+            basalt::log::error("basalt", "--prompt-cache-root needs a number of tokens (0 = never) or at:N (like at:32768)");
+            return 2;
+        }
+        o.prompt_cache_root = at ? model::flag_default::prompt_cache_root : n;
+        o.prompt_cache_root_at = at ? n : 0;
+        break;
+    }
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
     case Flag::turn_token: o.turn_token = v.number; o.turn_token_given = true; break;
     case Flag::tail_role_token: o.tail_role_token = v.number; break;

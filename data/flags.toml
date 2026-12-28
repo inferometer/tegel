@@ -101,9 +101,9 @@ stop-eos.doc = {binary = "CLI", default = "off", text = "Stop at an end-of-turn 
 eos-ids.flag = {value = "LIST", type = "custom"}
 eos-ids.help = "the end-of-turn token ids for --stop-eos (default the pack's); implies it"
 eos-ids.doc = {binary = "engine", default = "the pack's", text = "The end-of-turn tokens."}
-prompt-cache-root.flag = {value = "N", type = "i64", min = 0, default = 2048}
-prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary when it is at least N tokens\nlong (default {default}, 0 = never)"
-prompt-cache-root.doc = {type = "tokens", default = "2048 (`0` = never)", text = "Checkpoint the end of the system prompt when it is at least this long."}
+prompt-cache-root.flag = {value = "N|at:N", type = "custom", default = 2048}
+prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary when it is at least N tokens\nlong (default {default}, 0 = never), or earlier where it parts from a kept chat;\nat:N = always after N tokens"
+prompt-cache-root.doc = {type = "tokens or `at:N`", default = "2048 (`0` = never)", text = "Checkpoint the end of the system prompt when it is at least this long: other chats that begin with it start there. Where a new chat's system prompt parts from a kept chat's earlier (a date, a folder), the checkpoint is taken at that point. `at:32768` takes it after 32,768 tokens in every longer prompt."}
 stall-seconds.flag = {value = "N", type = "int", default = 60}
 stall-seconds.help = "--serve: end the engine when a request's heartbeat stops for N s and restart it,\nrather than leave a stuck kernel holding the GPU (default {default}, 0 = never).  A\nprompt layer reading experts from the SSD can take longer than a decode step"
 stall-seconds.doc = {type = "seconds", default = "60 (`0` = never)", text = "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."}
@@ -173,14 +173,14 @@ checkpoint-pool-mib.flag = {value = "N", type = "count", limit = "mib", default 
 checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints share, held from the start\n(default {default}); past it the least recently used checkpoint leaves"
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
 conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
-conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
-conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}
+conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off; cards before Blackwell:\nhalf of the RAM left after the load)"
+conversation-cache-mib.doc = {type = "MiB", default = "0 (off); on cards before Blackwell half of the RAM left after the load", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked as far as the RAM allows while they stay parked."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
-conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 4}
+conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 8}
 conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
-conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget."}
+conversation-cache-slots.doc = {type = "integer", default = "8", text = "Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget."}
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
@@ -199,6 +199,9 @@ conversation-cache-disk-min-tokens.doc = {type = "tokens", default = "the model'
 conversation-cache-disk-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "disk-cache"}
 conversation-cache-disk-mib.help = "--serve: park conversations on disk, at most N MiB, and read them back\nwhen a prompt starts with one, also after a restart (default {default} = off)"
 conversation-cache-disk-mib.doc = {type = "MiB", default = "0 (off)", text = "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
+conversation-cache-disk-readers.flag = {value = "N", type = "count", limit = "i32", default = 0}
+conversation-cache-disk-readers.help = "--serve: read a conversation back from disk with N threads (default {default} =\none on a rotating drive, else 8)"
+conversation-cache-disk-readers.doc = {type = "integer", default = "0 (automatic)", text = "Threads that read a conversation back from disk. `0`: one where the system says that the drive rotates, else 8. Set it where the system cannot tell, such as a hard disk in a USB case or behind a RAID. Not tried on a hard disk yet."}
 conversation-cache-disk-queue-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
 conversation-cache-disk-queue-mib.help = "--serve: at most N MiB of RAM for queued conversation writes\n(default {default}). Direct writes from a session bypass the queue\n(a parked conversation the RAM tier cannot hold is written that way: --conversation-cache-park-mode)"
 conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit; a park the RAM tier cannot hold is written from the session (`conversation-cache-park-mode`). Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}

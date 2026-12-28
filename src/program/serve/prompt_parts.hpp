@@ -120,6 +120,14 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// Where a prompt takes the checkpoint that other chats begin from. `root`: the end of its system prompt (root_boundary);
+/// `fixed`: the place the user gave (0: none), for a prompt that is longer; `common`: how far it begins like a chat that is
+/// kept. Clients put the date or a folder into their system prompt: where two part inside it, what they share ends there.
+inline int64_t start_boundary(int64_t root, int64_t fixed, int64_t common, int64_t below, int64_t min_tokens) {
+    if (fixed > 0 && fixed < below) return fixed;
+    return root > 0 && common < root && common >= min_tokens ? common : root;
+}
+
 /// The exact edge of the final projected media block, using the same pad run as prefill.
 template <class ImageKey, class Token>
 int64_t media_end_boundary(const std::vector<ImageKey>& imgs, const std::vector<Token>& ids,

@@ -35,6 +35,7 @@ int SessionRuntime::init_before_input() {
             o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;
         disk.set_row_cells(session().disk_row_cells());
+        disk.set_readers((int) o.conversation_cache_disk_readers);
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
         } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
@@ -43,11 +44,11 @@ int SessionRuntime::init_before_input() {
             conversations->set_spill(true);
             const auto st = disk.stats();
             basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, %d reader%s, "
                               "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
                               (double) st.bytes / 1073741824.0,
                               (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
-                              park_mode_text(),
+                              park_mode_text(), disk.readers(), disk.readers() == 1 ? "" : "s",
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }

@@ -71,6 +71,8 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
+    std::string drive;
+    if (readers_ <= 0) readers_ = basalt::platform::disk_rotational(dir_, drive) == 1 ? 1 : kReaders;
     if (!basalt::platform::make_dirs(dir_ + "/" + kShared)) {
         error = "conversation store: cannot create " + dir_ + "/" + kShared;
         return false;
@@ -205,7 +207,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
             size_t bad = 0;
             // not read_bufs_: a load on another thread may be using them
             std::vector<std::unique_ptr<ConversationStoreBuffer>> bufs;
-            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, bufs);
+            const Read end = read_parts(readers_, {Source{rf.fd, &hashes}}, parts, read, why, bad, bufs);
             if (end == Read::kStopped) {
                 stopped = true;
                 return nullptr;
@@ -419,7 +421,7 @@ uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
         }
     // the state at the match, once more as its checkpoint, and the root; K/V left in its files passes through the
     // read buffers
-    return n + state * 3 + (kv ? 0 : (uint64_t) kReaders * kPiece);
+    return n + state * 3 + (kv ? 0 : (uint64_t) readers_ * kPiece);
 }
 
 void ConversationStore::release_locked(const std::vector<std::string>& refs) {

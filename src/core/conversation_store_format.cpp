@@ -522,10 +522,10 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     return true;
 }
 
-// Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
+// Reads the parts with up to `readers` threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
 // use and kept; one that could not be allocated is tried again on the next read), up to the first failure; a fault
 // names the file it was in.
-Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
+Read read_parts(int readers, const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
                 std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs) {
     struct Piece { const Part* part; uint64_t from, to; };   // [from, to): whole blocks of one section
     std::vector<Piece> pieces;
@@ -538,7 +538,7 @@ Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
     std::atomic<bool> failed{false}, fault{false};
     std::atomic<uint64_t> got{0};
     std::mutex emu;
-    const int n_threads = (int) std::min<size_t>(kReaders, std::max<size_t>(1, pieces.size()));
+    const int n_threads = (int) std::min<size_t>((size_t) readers, std::max<size_t>(1, pieces.size()));
     while ((int) bufs.size() < n_threads) bufs.push_back(std::make_unique<Aligned>(kPiece));
     for (int t = 0; t < n_threads; ++t)
         if (!bufs[(size_t) t]->p) bufs[(size_t) t] = std::make_unique<Aligned>(kPiece);

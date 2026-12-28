@@ -65,10 +65,26 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
+    const bool whole = read_from == 0 || resumed_from0;
+    const int64_t system_end = runtime_.o.prompt_cache > 0
                   ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
                                   runtime_.o.system_role_token)
                   : -1;
+    int64_t common = 0;   // tokens of the system prompt that a kept chat begins with too
+    if (system_end > read_from && runtime_.req_imgs.empty()) {
+        const auto compare = [&](const std::vector<int32_t>& kept) {
+            const auto end = kept.begin() + (std::ptrdiff_t) std::min(kept.size(), (size_t) system_end);
+            common = std::max<int64_t>(common, std::mismatch(kept.begin(), end, ids.begin()).first - kept.begin());
+        };
+        runtime_.conversations->each_live_ids(runtime_.cvec_cached, compare);
+        runtime_.conversations->each_start_ids(compare);
+        basalt::log::info("basalt serve", "chat: a system prompt of %lld tokens, the first %lld of them as in a chat or start kept in RAM",
+                          (long long) system_end, (long long) common);
+    }
+    root_at = start_boundary(system_end, runtime_.o.prompt_cache > 0 ? runtime_.o.prompt_cache_root_at : 0, common, turn_at,
+                             runtime_.o.prompt_cache_root);
+    // a read that goes on from a kept checkpoint has its root behind it, unless it parts from what is kept before that root
+    if (!whole && (root_at <= read_from || root_at != common)) root_at = -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.

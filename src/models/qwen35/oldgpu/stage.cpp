@@ -274,11 +274,19 @@ bool Stage::reset(std::string& err) {
 }
 
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
-    if (n_recurrent_ > 0) {
-        r.push_back({gdn_state_[now_], static_cast<size_t>(n_recurrent_) * gdn_.state_floats() * 4});
-        r.push_back({gdn_history_[now_], static_cast<size_t>(n_recurrent_) * gdn_.history_floats() * 4});
-    }
+    for (const Layer& l : layers_)
+        if (l.recurrent) {
+            r.push_back({state(l, now_), gdn_.state_floats() * 4});
+            r.push_back({history(l, now_), gdn_.history_floats() * 4});
+        }
     if (carried_ != nullptr) r.push_back({carried_, static_cast<size_t>(s_.pack->geo.n_embd) * 4});
+}
+
+std::vector<attention_ops::Cache> Stage::caches() const {
+    std::vector<attention_ops::Cache> all;
+    const size_t head = attention_ops::Cache::values(1, s_.context);
+    for (size_t i = 0; i < static_cast<size_t>(n_attention_) * static_cast<size_t>(attn_.kv_heads); ++i) all.push_back({kv_k_ + i * head, kv_v_ + i * head, s_.context});
+    return all;
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------

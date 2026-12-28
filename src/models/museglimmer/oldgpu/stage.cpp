@@ -159,6 +159,13 @@ void Stage::rings(std::vector<core::DeviceRegion>& r) const {
             for (void* p : {l.kv.k, l.kv.v}) r.push_back({p, static_cast<size_t>(l.kv.cap) * static_cast<size_t>(g_.n_kv) * static_cast<size_t>(g_.hd) * 2});
 }
 
+std::vector<SegKv> Stage::full_cells() const {
+    std::vector<SegKv> all;
+    for (const Layer& l : layers_)
+        if (l.sh.window == 0) all.push_back(l.kv);
+    return all;
+}
+
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
 bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err) {

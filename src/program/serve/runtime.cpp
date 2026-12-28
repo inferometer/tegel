@@ -336,17 +336,29 @@ void Runtime::shed_if_low() {
     if (drop == shed_drop) return;
     shed_drop = drop;
     if (conversations) {
-        const size_t parked = conversations->size();
-        const size_t freed = conversations->clear();
-        (void) conversations->take_freed();   // the guard reclaims the heap below
+        // the longest parked first, and no more of them than bring the RAM back above the floor a park leaves
+        const size_t held = conversations->bytes();
+        conversations->drop_retained();
         size_t to_disk = 0;
-        for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                disk.put(std::move(sc), disk_queue_cap()))
-                ++to_disk;
+        const size_t left = conversations->evict_until_fits(
+            [&] {
+                (void) conversations->take_freed();
+                (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+                basalt::platform::release_free_heap();
+                const auto now = basalt::core::conversation_memory_reading(untiered_park_floor());
+                return now && now->available >= now->floor;
+            },
+            [&] {
+                for (auto& sc : conversations->take_spilled())
+                    if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                        disk.put(std::move(sc), disk_queue_cap()))
+                        ++to_disk;
+            });
+        if (conversations->size() == 0) conversations->set_origin(nullptr), conversations->drop_last_start();
+        const size_t freed = held - std::min(held, conversations->bytes());
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
-                              "to disk", parked, freed >> 20, to_disk);
+                              "to disk; %zu stay", left, freed >> 20, to_disk, conversations->size());
         if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)

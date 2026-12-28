@@ -433,8 +433,21 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
 ### 21 Park chats in RAM
 - **What:** another chat comes, and the first one's K/V and state wait in RAM. Its next turn reads only the new text.
-- **Where:** the model implements `cells()` and `copy_cells()`; the server does the rest. Same bits as a chat that stayed.
-- **Gap, 27B and Muse:** neither has the two calls. A second chat then costs a full new read of the first.
+- **Where:** the model implements `cells()`, `copy_cells()` and `move_cells()`; the server does the rest. Same bits as a chat that stayed.
+- **The copy** (`src/oldgpu/cell_copies.*`, Tegel's own): most of the time goes into pages the kernel gives out and clears one by one on
+  one thread, not into the link. Four threads fill the RAM from page-locked pieces of 4 MiB while the card sends the next ones, every card at once.
+- **Checkpoints are handed over, not copied:** a parked chat takes the page-locked blocks its checkpoints already lie in (upstream 1b190d5af and
+  2c3e59a12, slow4cyl; here with the disk tier on too).
+- **What comes back stays:** the RAM copy of a chat that returned is kept while there is room, and its next park copies only its new tokens.
+- **How many:** eight chats share half of the RAM that is left after the load. One log of two days, in which several agents
+  shared one slot, is the hard case: 717 of 752 requests went to another chat than the one before. The last chat alone in RAM would have served
+  45 % of them, three 86 %, five 96 %. Who stays in one chat pays nothing: a chat is copied to RAM only when another one wants the card.
+- **The start is stored once:** chats of one client begin with the same system prompt and tools. The first one parked makes a start of the cells
+  below its root checkpoint; the buffers of the others have it as their head, and nobody writes it (`ConversationStart`). The last used one stays
+  when no chat has it. Where two system prompts part early (a date, a folder), the second one's checkpoint is taken there, so the third chat gains
+  first. Replaying that log (calculated): text read again, in % of all, falls from 116 to 54 for NemoChonk with 6.6 GB for parked chats,
+  and from 93 to 38 for Qwen4 with fp16 K/V and 17 GB. Tegel's own.
+- **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
 ## Drafting
 

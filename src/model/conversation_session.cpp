@@ -202,22 +202,46 @@ public:
             for (const ConversationCells::Part& p : l.parts) n += p.bytes;
         return n;
     }
-    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
-        std::vector<ConversationCells> layers;
-        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
-        kv.clear();
-        for (ConversationCells& l : layers) {
-            core::ConversationKv& to = kv.emplace_back(std::move(l.shape));
-            const auto buffers = parts_of(to);
-            for (size_t i = 0; i < buffers.size(); ++i) {
-                buffers[i]->resize_for_overwrite(l.parts[i].bytes);
-                if (!buffers[i]->visit(0, l.parts[i].bytes, [&](uint8_t* p, size_t n, size_t at) {
-                        return c_.copy_cells(l.device, p, l.parts[i].at + at, n, true);
-                    }))
-                    return no_copy();
+    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override { return save(kv, positions, nullptr, nullptr, nullptr, nullptr, nullptr); }
+    size_t park_cells_bytes(int64_t positions, size_t& full_segments) const override {
+        full_segments = 0;
+        size_t n = 0;
+        for (const size_t bytes : buffer_bytes(positions)) n += bytes, full_segments += bytes / core::ConversationBuffer::segment_bytes;
+        return n;
+    }
+    std::vector<size_t> park_prefault_sizes(int64_t positions) const override {
+        std::vector<size_t> sizes;
+        for (size_t left : buffer_bytes(positions))
+            for (; left > 0; left -= sizes.back()) sizes.push_back(std::min(left, core::ConversationBuffer::segment_bytes));
+        return sizes;
+    }
+    Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool* pool) override {
+        return save(kv, positions, pool, nullptr, nullptr, nullptr, nullptr);
+    }
+    bool reuses_restored_cells() const override { return true; }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override {
+        if (reuse == nullptr) return cells_bytes(positions);
+        const std::vector<ConversationCells> layers = c_.cells(positions);
+        if (!reusable(*reuse, layers, positions)) return SIZE_MAX;
+        size_t n = 0;
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j)
+            {
+                const core::ConversationBuffer& held = *parts_of(reuse->kv[i])[j];
+                const size_t whole = layers[i].parts[j].bytes, shared = held.shared_size();
+                n += std::max(whole - std::min(whole, shared), held.allocation_peak(whole, true));
+                if (unchanged_bytes(layers[i], j, reuse->unchanged_tokens) < shared) n += shared;   // save() makes them its own
             }
-        }
-        return {};
+        return n;
+    }
+    Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationKvReuse& reuse,
+                              size_t* reused_bytes) override {
+        return save(kv, positions, nullptr, &reuse, reused_bytes, nullptr, nullptr);
+    }
+    bool shares_starts() const override { return true; }
+    Result save_sharing_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationKvReuse& reuse, size_t* reused_bytes,
+                              const core::ConversationCheckpoint* root, std::shared_ptr<const core::ConversationStart>& start) override {
+        return save(kv, positions, nullptr, &reuse, reused_bytes, root, &start);
     }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         std::vector<ConversationCells> layers;
@@ -227,13 +251,11 @@ public:
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 if (parts_of(kv[i])[j]->size() < layers[i].parts[j].bytes) return other_cells();
+        std::vector<CellPiece> pieces;
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
-                if (!parts_of(kv[i])[j]->visit(0, layers[i].parts[j].bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                        return c_.copy_cells(layers[i].device, layers[i].parts[j].at + at, p, n, false);
-                    }))
-                    return no_copy();
-        return {};
+                add_pieces(pieces, layers[i], j, *parts_of(kv[i])[j], 0);
+        return c_.move_cells(pieces, false) ? Result{} : no_copy();
     }
     /// The cells of a request's positions, asked before its read and before each of its windows: a runtime that lacks the
     /// room refuses the request and keeps what it held.
@@ -307,6 +329,118 @@ private:
             return s.format == k.format && s.heads == k.heads && s.head_dim == k.head_dim && s.page_size == k.page_size && s.idx_dim == k.idx_dim;
         });
     }
+    std::vector<size_t> buffer_bytes(int64_t positions) const {
+        std::vector<size_t> n;
+        for (const ConversationCells& l : c_.cells(positions))
+            for (const ConversationCells::Part& p : l.parts)
+                if (p.bytes > 0) n.push_back(p.bytes);
+        return n;
+    }
+    /// What a part's cells below `unchanged` take, those of whole pages and of closed pooled rows only.
+    size_t unchanged_bytes(const ConversationCells& l, size_t part, int64_t unchanged) const {
+        const bool pooled = part + 1 == l.parts.size();
+        const int64_t row_cells = pooled ? c_.pooled_cells() : l.shape.page_size;
+        const int64_t rows = pooled ? l.shape.pooled_rows : l.shape.cells / std::max<int64_t>(1, row_cells);
+        return rows > 0 ? l.parts[part].bytes / static_cast<size_t>(rows) * static_cast<size_t>(unchanged / row_cells) : 0;
+    }
+    /// Whether buffers retained from a restore still hold the cells below their unchanged_tokens.
+    bool reusable(const core::ConversationKvReuse& r, const std::vector<ConversationCells>& layers, int64_t positions) const {
+        if (r.unchanged_tokens <= 0 || r.unchanged_tokens > r.captured_tokens || r.unchanged_tokens > positions || !same_shapes(layers, r.kv)) return false;
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j)
+                if (const size_t n = unchanged_bytes(layers[i], j, r.unchanged_tokens); n > parts_of(r.kv[i])[j]->size() || n > layers[i].parts[j].bytes) return false;
+        return true;
+    }
+    /// The pieces of a part from byte `from` on, as far as `buffer` reaches, one a segment of it.
+    static void add_pieces(std::vector<CellPiece>& pieces, const ConversationCells& l, size_t part, const core::ConversationBuffer& buffer, size_t from) {
+        (void) buffer.visit(from, std::min(l.parts[part].bytes, buffer.size()) - from, [&](const uint8_t* p, size_t n, size_t at) {
+            pieces.push_back({l.device, l.parts[part].at + at, const_cast<uint8_t*>(p), n});
+            return true;
+        });
+    }
+    /// The cells below `positions` into `kv`: its buffers from `pool` where that has them, or those of `reuse`, of which only
+    /// what was written since the restore is copied. `start`: see save_sharing_cells.
+    Result save(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool* pool, core::ConversationKvReuse* reuse,
+                size_t* reused_bytes, const core::ConversationCheckpoint* root, std::shared_ptr<const core::ConversationStart>* start) {
+        if (reused_bytes != nullptr) *reused_bytes = 0;
+        std::vector<ConversationCells> layers;
+        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
+        const bool again = reuse != nullptr && reusable(*reuse, layers, positions);
+        std::vector<core::ConversationKv> held = again ? std::move(reuse->kv) : std::vector<core::ConversationKv>{};
+        std::vector<CellPiece> pieces;
+        kv.clear();
+        const bool given = start != nullptr && *start;
+        if (given && (again || !continues(**start, layers, positions))) {
+            if (!again || !begins_with(held, **start)) start->reset();
+        } else if (start != nullptr && !*start && !again && root != nullptr && static_cast<int64_t>(root->ids.size()) <= positions) {
+            *start = new_start(*root, layers, pieces);
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            core::ConversationKv& to = kv.emplace_back(std::move(layers[i].shape));
+            const auto buffers = parts_of(to);
+            for (size_t j = 0; j < buffers.size(); ++j) {
+                size_t from = 0;
+                if (again) {
+                    *buffers[j] = std::move(*parts_of(held[i])[j]);
+                    from = unchanged_bytes(layers[i], j, reuse->unchanged_tokens);
+                    if (from < buffers[j]->shared_size()) buffers[j]->resize(from);   // written since: no longer the shared cells
+                    if (reused_bytes != nullptr) *reused_bytes += from;
+                } else if (start != nullptr && *start) {
+                    *buffers[j] = core::ConversationBuffer(std::shared_ptr<const core::ConversationBuffer>(*start, parts_of((*start)->kv[i])[j]));
+                    from = buffers[j]->shared_size();
+                    if (reused_bytes != nullptr && given) *reused_bytes += from;
+                }
+                buffers[j]->resize_for_overwrite(layers[i].parts[j].bytes, pool, again);
+                add_pieces(pieces, layers[i], j, *buffers[j], from);
+            }
+        }
+        return c_.move_cells(pieces, true) ? Result{} : no_copy();
+    }
+
+    /// The start that ends at `root`, with the pieces that fill its buffers.
+    std::shared_ptr<const core::ConversationStart> new_start(const core::ConversationCheckpoint& root, const std::vector<ConversationCells>& layers,
+                                                             std::vector<CellPiece>& pieces) const {
+        const auto s = std::make_shared<core::ConversationStart>();
+        s->root = root;
+        s->kv.reserve(layers.size());
+        for (const ConversationCells& l : layers) {
+            const auto buffers = parts_of(s->kv.emplace_back(l.shape));
+            for (size_t j = 0; j < buffers.size(); ++j) {
+                buffers[j]->resize_for_overwrite(unchanged_bytes(l, j, s->tokens()));
+                add_pieces(pieces, l, j, *buffers[j], 0);
+            }
+        }
+        const std::vector<ConversationCells> ends = c_.cells(s->tokens());
+        s->tail.reserve(ends.size());
+        for (size_t i = 0; i < ends.size(); ++i) {
+            const auto buffers = parts_of(s->tail.emplace_back(ends[i].shape));
+            for (size_t j = 0; j < buffers.size(); ++j) {
+                const size_t from = parts_of(s->kv[i])[j]->size();
+                buffers[j]->resize_for_overwrite(ends[i].parts[j].bytes - from);
+                (void) buffers[j]->visit(0, buffers[j]->size(), [&](uint8_t* p, size_t n, size_t at) {
+                    pieces.push_back({ends[i].device, ends[i].parts[j].at + from + at, p, n});
+                    return true;
+                });
+            }
+        }
+        return s;
+    }
+    /// Whether the session's cells below `positions` can begin with those of `s`.
+    static bool continues(const core::ConversationStart& s, const std::vector<ConversationCells>& layers, int64_t positions) {
+        if (s.tokens() > positions || !same_shapes(layers, s.kv)) return false;
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j)
+                if (parts_of(s.kv[i])[j]->size() > layers[i].parts[j].bytes) return false;
+        return true;
+    }
+    /// Whether the buffers of `kv` have those of `s` as their heads.
+    static bool begins_with(const std::vector<core::ConversationKv>& kv, const core::ConversationStart& s) {
+        for (size_t i = 0; i < kv.size(); ++i)
+            for (size_t j = 0; j < parts_of(kv[i]).size(); ++j)
+                if (parts_of(s.kv[i])[j]->size() != parts_of(kv[i])[j]->shared_size()) return false;
+        return kv.size() == s.kv.size();
+    }
+
     /// The cells below `positions` with no work of a prompt read left on its way to them.
     Result settled_cells(int64_t positions, std::vector<ConversationCells>& layers) {
         if (positions < 0 || positions > c_.max_context()) return {Status::Error, "positions past the context"};
