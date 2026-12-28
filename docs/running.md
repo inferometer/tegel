@@ -98,7 +98,7 @@ of RAM ends the same way, also when RAM comes back at that moment.
 
 Tegel's own chat page sends a model's earlier replies back without their thinking, and so may other clients. The next prompt then parts from
 what the engine holds where the thinking began, and the reply is read again. A client that sends the thinking back gains nothing here, and
-loses nothing: opencode does over chat completions (2.4.2, seen for replies without tool calls). With `--read-ahead` (cards before Blackwell; `auto`: NemoChonk) the engine
+loses nothing: opencode does over chat completions (2.4.2, seen for replies without tool calls). With `--read-ahead` (cards before Blackwell; `auto`: NemoChonk; never on Qwen4, which is always served in a batch slot) the engine
 reads it half a second after the reply, once, while no request is there, and stops at the next layer when a request or a command comes. It starts
 with a chat's second reply, when the server has seen that the client drops the thinking, and not while several chats take turns. A request that
 goes on otherwise finds everything as it was. One that comes into the read waits about as long as after a cancelled read (NemoChonk on an

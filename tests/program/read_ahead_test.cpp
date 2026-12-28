@@ -131,6 +131,10 @@ int main() {
         off.s.opts.read_ahead = basalt::program::CommonOptions::ReadAhead::auto_mode;
         off.foresee(with(off.first, dropped(100)));
         check(!off.held(), "a model that was not measured to gain reads nothing ahead");
+        Case slot;
+        const bool alone = slot.s.rt->reads_ahead();
+        slot.s.rt->bs.resize(1);
+        check(alone && !slot.s.rt->reads_ahead(), "nor does one with a batch slot, asked to or not");
         Case none;
         const Tokens live = none.live();
         none.foresee(with(live, {kTurn}));

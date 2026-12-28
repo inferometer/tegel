@@ -586,7 +586,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   certain, and the part ends at a multiple of the kernels' block from the checkpoint. `read_ahead_test` compares cells, state and answers
   with a server that does not read ahead. Another chat's short request that comes into the read had its first token after 309, 330 and 369 ms, against
   304, 318 and 344 after a cancelled read: within the spread, but three runs do not rule out about 10 ms more. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
-  which sends it back. Tegel's own.
+  which sends it back. Not on Qwen4: its server always has a batch slot. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
 ## Drafting
