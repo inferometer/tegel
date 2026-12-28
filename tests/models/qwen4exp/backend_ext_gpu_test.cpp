@@ -2164,7 +2164,7 @@ void test_route_rows() {
             check(ids[4 * static_cast<size_t>(top_k)] != ext::kRouteOnHost, name + ": the row whose best experts one lane holds is the card's");
         }
     }
-    // the card's exponential against the host's: the routes' margins allow seven ulp
+    // the pairs' exponential against the host's: the routes' margins allow four times this
     {
         const int count = 10'000'000;
         std::vector<float> a(static_cast<size_t>(count)), b(static_cast<size_t>(count));
@@ -2172,7 +2172,7 @@ void test_route_rows() {
         for (int i = 0; i < count; ++i) {
             const float u = below(rng);
             b[static_cast<size_t>(i)] = top(rng);
-            a[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - (i % 4 == 0 ? 750.0f * u : i % 4 == 1 ? 40.0f * u : 8.0f * u * u);
+            a[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - (i % 4 == 0 ? 100.0f * u : i % 4 == 1 ? 40.0f * u : 8.0f * u * u);
         }
         std::vector<double> got(static_cast<size_t>(count));
         void* d_out = nullptr;
@@ -2182,16 +2182,19 @@ void test_route_rows() {
         cu(cudaStreamSynchronize(stream), "route_exp");
         cu(cudaMemcpy(got.data(), d_out, got.size() * sizeof(double), cudaMemcpyDeviceToHost), "readback");
         cu(cudaFree(d_out), "cudaFree");
-        int64_t most = 0, normal = 0;
+        double most = 0.0;   // in 2^-46 for each unit of the difference and one more
+        int64_t counted = 0, zeros = 0;
         for (int i = 0; i < count; ++i) {
-            const double want = std::exp(static_cast<double>(a[static_cast<size_t>(i)]) - static_cast<double>(b[static_cast<size_t>(i)]));
-            if (!std::isnormal(want)) continue;
-            int64_t x = 0, y = 0;
-            std::memcpy(&x, &want, 8), std::memcpy(&y, &got[static_cast<size_t>(i)], 8);
-            most = std::max<int64_t>(most, x > y ? x - y : y - x), ++normal;
+            const double x = static_cast<double>(a[static_cast<size_t>(i)]) - static_cast<double>(b[static_cast<size_t>(i)]), want = std::exp(x);
+            if (x < -85.9) {
+                zeros += static_cast<int64_t>(got[static_cast<size_t>(i)] > 2.0 * want);   // zero, or still right
+                continue;
+            }
+            if (x < -70.0) continue;   // the low part leaves FP32's normal numbers; such rows are the host's
+            most = std::max(most, std::fabs(got[static_cast<size_t>(i)] / want - 1.0) / (1.0 - x) * 0x1p46), ++counted;
         }
-        check(most <= 2 && normal > count / 2, "the card's FP64 exponential is within two ulp of the host's (" + std::to_string(most) + " ulp over " + std::to_string(normal) + " arguments)");
-        std::printf("route_exp: at most %lld ulp from the host's over %lld arguments\n", static_cast<long long>(most), static_cast<long long>(normal));
+        check(most <= 1.0 && zeros == 0 && counted > count / 2, "the exponential in FP32 pairs is within 2^-46 a unit of the host's (" + std::to_string(most) + " of it over " + std::to_string(counted) + " arguments)");
+        std::printf("route_exp: at most %.3f of 2^-46 (1 + x) from the host's over %lld arguments\n", most, static_cast<long long>(counted));
     }
     std::vector<float> one(64 * 4);
     std::vector<int32_t> ids(4 * 8);
@@ -2395,6 +2398,20 @@ void bench_linear() {
     free_all();
 }
 
+/// The routes of a chunk's rows.
+void bench_route_rows() {
+    for (const auto& [n_expert, top_k] : {std::pair{256, 8}, std::pair{512, 10}}) {
+        const int rows = 8192, held = rows / 8;
+        const float* logits = dev(randn(static_cast<size_t>(rows) * n_expert, 3.0f));
+        int32_t *ids = dev_zero<int32_t>(static_cast<size_t>(rows) * top_k), *head = dev_zero<int32_t>(static_cast<size_t>(held) + 1);
+        float *w = dev_zero<float>(static_cast<size_t>(rows) * top_k), *spilled = dev_zero<float>(static_cast<size_t>(held) * n_expert);
+        const ext::RouteSpill spill{head, head + 1, spilled, held};
+        const double us = micros([&] { ops->route_rows(*device, {logits, ids, w, spill, rows, n_expert, top_k, false, -1, bstream()}); }, 50);
+        std::printf("  bench route_rows %d rows, %d experts, top %d: %.1f us\n", rows, n_expert, top_k, us);
+        free_all();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2420,6 +2437,12 @@ int main(int argc, char** argv) {
             for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8})
                 for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
         return 0;
+    }
+    if (argc > 2 && std::string(argv[2]) == "route-rows") {   // a chunk's routes alone, then their test
+        bench_route_rows();
+        test_route_rows();
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
     }
     test_linear();
     test_hc();
