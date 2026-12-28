@@ -3,8 +3,8 @@
 An old-GPU build has a runtime of its own for Gemma 4, `src/models/gemma4/oldgpu`, with the shared kernels of `src/oldgpu`.
 The upstream runtime needs FP8 and FP4 tensor cores.
 
-**State: written and compiled, never run on a model.** The kernels pass their parity test on an RTX 3070 (sm_86); the code
-compiles for sm_61, sm_75 and sm_86. No Gemma 4 file has been converted or loaded, so there is no speed figure and no
+**State: written and compiled, never run on a model.** The kernels pass their parity test on an RTX 3070 (sm_86) and an
+RTX 2070 SUPER (sm_75); the code compiles for sm_61, sm_75 and sm_86. No Gemma 4 file has been converted or loaded, so there is no speed figure and no
 accuracy figure on this page, and the first run may find faults a compiler cannot. What has to be run first is listed
 [below](#owed-before-it-is-called-working).
 
@@ -61,7 +61,7 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 
 ## Owed before it is called working
 
-1. `gemma4_oldgpu_parity` on a GTX 10 card (sm_61) and an RTX 20 card (sm_75); it has passed on sm_86 only.
+1. `gemma4_oldgpu_parity` on a GTX 10 card (sm_61); it has passed on sm_75 and sm_86.
 2. A converted UD-IQ2_XXS 26B loads and answers; the token ids of the engine's prompts equal llama.cpp's tokenizer's.
 3. Logits of short prompts equal bit for bit on the three card families, and with every expert forced to the CPU.
 4. Greedy tokens against llama.cpp on the same GGUF: this decides whether the expert scale and the router's scale are
