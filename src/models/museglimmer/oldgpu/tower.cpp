@@ -108,8 +108,8 @@ bool Tower::geometry(const Tensors& file, const std::function<double(const std::
     g.full.assign(static_cast<size_t>(std::max(g.layers, 0)), false);
     for (int l = 0; l < g.layers; ++l) g.full[static_cast<size_t>(l)] = release_full(l);
     g.max_image_tokens = kMaxImageTokens, g.max_frame_tokens = kMaxFrameTokens, g.video_max_frames = kVideoFrames, g.video_pool = kVideoPool, g.video_fps = kVideoFps;
-    if (g.layers != kReleaseLayers || g.heads < 1 || g.width != g.heads * kHead || g.width % 32 || g.ff % 32 || g.patch != 14 || g.merge != 2 || g.proj_hidden < 32 ||
-        g.proj_hidden % 32 || text_width % 32 || static_cast<uint64_t>(g.grid) * g.grid * static_cast<uint64_t>(g.width) * 4 != table.bytes)
+    if (g.layers != kReleaseLayers || g.heads < 1 || g.width != g.heads * kHead || g.width % 128 || g.ff % 128 || g.patch != 14 || g.merge != 2 || g.proj_hidden < 128 ||
+        g.proj_hidden % 128 || text_width % 128 || static_cast<uint64_t>(g.grid) * g.grid * static_cast<uint64_t>(g.width) * 4 != table.bytes)
         return err = "a Muse Glimmer vision tower this runtime does not run: it knows the release's 50 layers of 96-wide heads, 14-pixel patches and a 2 x 2 merge", false;
     return true;
 }

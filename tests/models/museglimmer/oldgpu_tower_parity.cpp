@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 1) return std::printf("no card\n"), 77;
     Tower::Geometry g;
-    g.layers = 3, g.heads = 2, g.width = 192, g.ff = 512, g.proj_hidden = 256, g.text_width = 320, g.grid = 32;
+    g.layers = 3, g.heads = 4, g.width = 384, g.ff = 640, g.proj_hidden = 256, g.text_width = 512, g.grid = 32;   // widths of whole 128s, as the FP32 products ask
     g.full = {false, true, false};
     g.video_pool = 2;
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width;
