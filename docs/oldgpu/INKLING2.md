@@ -206,12 +206,20 @@ the order threads finish in, so that a chat gives the same logits after a restor
   first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16: 1,154 of the 3,072 experts in
   VRAM with one chat, 1,030 with two slots, 912 with three: about 120 experts (0.55 GiB) a further chat. With int8:
   1,195 with one, 1,055 with three (70 experts, 0.33 GiB, a further chat).
-- **Speed** on that GTX 1080 (fp16, `--max-context 32768`, cold prompts of 3,253 to 4,649 tokens, 146 to 160 tokens
-  written, every count twice): one chat writes 20.0 and 21.0 tokens a second on a start without slots, 20.9 and 21.1 on
-  one with two slots, 19.3 and 19.4 on one with three (6 % less: fewer experts on the card). Two chats at once write
-  18.1 and 19.2 tokens a second together with two slots, three at once 16.4 and 17.0 together with three, 4 to 7 each.
-  A chat's rate includes the time it stands still while another chat's prompt is read; the prompts were read at 477 to
-  610 tokens a second, one after the other, so the third chat's first token came after all three reads.
+- **Speed:** the chats share one chat's speed, and a chat stands still while another chat's prompt is read. On that
+  GTX 1080 (fp16, `--max-context 32768`, three chats of about 4,155 tokens read beforehand, each round a short turn
+  with 160 tokens written, every count twice; tokens a second of all chats together over the round):
+
+  | Start | 1 chat writes | 2 write | 3 write |
+  |---|---|---|---|
+  | no slots | 20.6, 21.7 | | |
+  | `--max-running 2` | 19.9, 21.2 | 21.0, 21.0 | |
+  | `--max-running 3` | 18.1, 18.6 | 19.6, 18.7 | 20.1, 19.3 |
+
+  A start with three slots is about a tenth slower than one without: fewer experts are on the card. With cold prompts
+  of 3,253 to 4,649 tokens that start together, the reads (477 to 610 tokens a second, one after the other) stop the
+  writers: two chats then wrote 18.1 and 19.2 tokens a second together, three 16.4 and 17.0, and the third chat's
+  first token came after all three reads.
 - **The caches share one context:** all chats together hold at most the K/V of one whole `--max-context` in the experts'
   last places; a growth past that is refused before anything moves (the tier's test). The server then moves idle chats
   to RAM, or lets a chat wait for another's window, and a chat that left the card gives back all but its first 2,048
