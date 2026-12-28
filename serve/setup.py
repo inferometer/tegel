@@ -724,7 +724,7 @@ class Setup:
 
     def _size(self, model: dict, fit: dict, installed: bool) -> dict:
         row = {"id": model["id"], "name": model["name"], "quant": model["quant"], "title": words.size_title(model["quant"], model["source"]["repo"]),
-               "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.verdict(fit), "installed": installed,
+               "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.verdict(fit) + (f". {model['note']}" if "note" in model else ""), "installed": installed,
                "ask": words.against(model["name"], fit) if fit["fit"] == table.POOR else "",
                "estimate": bool(model.get("estimate")), "asks": table.asks(model),
                "download_bytes": self._to_download(model), "pack_bytes": model["pack-bytes"]}

@@ -1,8 +1,8 @@
 // src/oldgpu/dense.hpp - the dense matrices of a pack, each in the type the pack stores it in, and their products.
 //
 // Two arithmetics. `cores` false: FP32 on every card, for a decoded window or a short chunk; a row's bits are its own, in any
-// call (row_product.hpp). With Room::few the types of int_rows.hpp meet 16-bit activations there instead, a row's bits again its
-// own. `cores` true: a long prompt chunk on the card's tensor cores or byte dot products, the activations rounded to 8 bits
+// call (row_product.hpp). With Room::few the types IQ1_S to IQ3_S meet 8-bit activations there instead (q8_rows.hpp), a row's
+// bits again its own. `cores` true: a long prompt chunk on the card's tensor cores or byte dot products, the activations rounded to 8 bits
 // (16 against Q8_0, FP16 against BF16 and MXFP8).
 //
 // A stage keeps one Dense per card: need() every matrix, open(), then load() and run() each.
@@ -61,7 +61,7 @@ public:
         bool wide = false;    ///< and their low halves
         bool half_cores = false;  ///< every card of the run has FP16 tensor cores, so a chunk uses them for BF16 and MXFP8
         int columns_out = 0;  ///< the most outputs of a matrix by columns
-        int few = 0;          ///< above 0: rows without `cores` go through int_rows.hpp, so many at a time, where it has the type
+        int few = 0;          ///< above 0: rows without `cores` go through q8_rows.hpp, so many at a time, for the types IQ1_S to IQ3_S
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
     };

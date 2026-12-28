@@ -183,8 +183,8 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
 - **Rounding.** Written tokens, drafted windows and prompts of up to 64 new tokens have one of two arithmetics, fixed when the model loads.
-  With every MLP on RTX 20 or RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 16 bits, a scale every 256
-  values, and add up in integers (a window of 5 rows or more on the int8 tensor cores, with the same sums); all other products are
+  With every MLP on RTX 20 or RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 8 bits, a scale every 32
+  values, and add up in integers (a window of 7 rows or more on the int8 tensor cores, with the same sums); all other products are
   FP32. With MLPs in host memory or a GeForce 10 or 16 card in the run, every product is
   FP32, on the CPU too. In both a row has the same bits alone and in a window, so a drafted text is the plain one, and the cut between the cards
   changes nothing. The two can differ from each other in a late word: a longer context that moves an MLP to host memory may do that.
