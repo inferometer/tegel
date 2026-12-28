@@ -1,0 +1,198 @@
+// tests/oldgpu/mla_parity.cpp - the latent attention (src/oldgpu/mla.hpp). On the host: the E4M3 codes against a table
+// built from the format's definition, the FP8 scale. Then on every visible card: the cache rows against the reference
+// (FP16 and FP8 rows, text and picture positions, a ring), the rotation, the attention against the reference over a
+// ring and over lists with sinks, and a row's bits independent of the rows beside it. Exit 77 without a card when the
+// host part passed.
+#include "oldgpu/mla.hpp"
+#include "oldgpu/mla_math.hpp"
+#include "parity_card.hpp"
+
+using namespace basalt::oldgpu;
+using namespace parity;
+namespace {
+
+void host_part() {
+    // every finite code decodes to the value its fields name, and encodes back to itself
+    for (int c = 0; c < 256; ++c) {
+        if ((c & 0x7f) == 0x7f) continue;
+        const int e = (c >> 3) & 15, m = c & 7;
+        const double v = (e ? std::ldexp(1.0 + m / 8.0, e - 7) : std::ldexp(static_cast<double>(m), -9)) * ((c & 0x80) ? -1.0 : 1.0);
+        check(static_cast<double>(mla::e4m3_decode_host(static_cast<uint8_t>(c))) == v, "E4M3 code " + std::to_string(c) + " decodes");
+        if ((c & 0x7f) != 0) check(mla::e4m3_encode_host(static_cast<float>(v)) == c, "E4M3 value of code " + std::to_string(c) + " encodes");
+    }
+    // nearest, ties to even, against a search over all codes
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> mag(-9.5f, 9.5f);
+    int wrong = 0;
+    for (int i = 0; i < 200000; ++i) {
+        const float v = (i & 1 ? -1.0f : 1.0f) * std::exp2(mag(rng));
+        const uint8_t got = mla::e4m3_encode_host(v);
+        double best = INFINITY;
+        int at = 0;
+        for (int c = 0; c < 128; ++c) {
+            if (c == 0x7f) continue;
+            const double d = std::abs(static_cast<double>(mla::e4m3_decode_host(static_cast<uint8_t>(c))) - std::abs(static_cast<double>(v)));
+            if (d < best || (d == best && (c & 1) == 0)) best = d, at = c;
+        }
+        wrong += (got & 0x7f) != at || ((got & 0x80) != 0) != (v < 0.0f);
+    }
+    check(wrong == 0, "E4M3 rounds to the nearest code, ties to even, saturating: " + std::to_string(wrong) + " of 200,000 differ");
+    check(mla::fp8_scale(448.0f) == 1.0f && mla::fp8_scale(449.0f) == 2.0f && mla::fp8_scale(0.0f) == std::exp2(-13.0f) && mla::fp8_scale(100.0f) == 0.25f,
+          "the FP8 row's scale is the least power of two not below max(largest / 448, 1e-4)");
+    check(mla::bf16_value(mla::bf16_of(1.0f)) == 1.0f && mla::bf16_value(mla::bf16_of(1.00390625f)) == 1.0f && mla::bf16_value(mla::bf16_of(1.01171875f)) == 1.015625f, "BF16 rounds to nearest, ties to even");
+}
+
+struct Case {
+    mla::Shape s;
+    mla::Row row;
+    int ring, rows, cap;
+    bool pictures;
+};
+
+void run(const Case& c, unsigned seed) {
+    const mla::Shape& s = c.s;
+    const int W = s.rank + s.rot, Q = s.plain + s.rot;
+    const std::string name = std::string(c.row == mla::Row::fp8 ? "fp8" : "fp16") + (c.ring ? " ring " : " ") + std::to_string(s.heads) + " heads, " + std::to_string(c.rows) +
+                             " rows" + (c.pictures ? ", pictures" : "");
+    std::mt19937 rng(seed);
+    const size_t rb = mla::row_bytes(c.row, s.rank, s.rot);
+    const int first_pos = c.ring ? 3 * c.ring + 5 : 0;   // a ring that has wrapped
+    const int n_fill = c.ring ? c.ring : c.cap;           // positions written before the tested rows' cells are read
+    // the cache: every position the rows may read, written by store() itself in pieces
+    std::vector<float> kv = bell(static_cast<size_t>(n_fill) * W, 1.5f, rng), norm_w = bell(static_cast<size_t>(s.rank), 1.0f, rng);
+    std::vector<int32_t> pos(static_cast<size_t>(n_fill)), pos3;
+    for (int i = 0; i < n_fill; ++i) pos[static_cast<size_t>(i)] = first_pos + i;
+    const int last = first_pos + n_fill;
+    if (c.pictures) {
+        pos3.resize(static_cast<size_t>(last) * 3);
+        for (int p = 0; p < last; ++p) pos3[3 * p] = p / 2, pos3[3 * p + 1] = p % 37, pos3[3 * p + 2] = (p * 7) % 53;
+    }
+    Dev<int32_t> d_pos3(pos3);
+    mla::Shape ds = s;
+    if (c.pictures) ds.cell_pos = d_pos3.p;
+    Dev<float> d_kv(kv), d_norm(norm_w);
+    Dev<int32_t> d_pos(pos);
+    const size_t cells = static_cast<size_t>(c.ring ? c.ring : c.cap);
+    Dev<uint8_t> d_cache(cells * rb + 64);
+    mla::Cache cache{d_cache.p, c.row, c.ring};
+    for (int at = 0; at < n_fill; at += 100) mla::store(ds, d_kv.p + static_cast<size_t>(at) * W, W, d_norm.p, d_pos.p + at, std::min(100, n_fill - at), cache, nullptr);
+    cu(cudaDeviceSynchronize(), "store");
+    const std::vector<uint8_t> h_cache = d_cache.get();
+    // rows against the reference
+    double w_row = 0.0;
+    int off_codes = 0, far_codes = 0;
+    std::vector<double> ref(static_cast<size_t>(W));
+    for (int i = 0; i < n_fill; ++i) {
+        const int p = first_pos + i;
+        const int32_t text[3] = {p, p, p};
+        mla::row_reference(s, kv.data() + static_cast<size_t>(i) * W, norm_w.data(), c.pictures ? pos3.data() + 3 * static_cast<size_t>(p) : text, ref.data());
+        const uint8_t* row = h_cache.data() + static_cast<size_t>(c.ring ? p % c.ring : p) * rb;
+        for (int e = 0; e < W; ++e) {
+            const double got = mla::row_value_host(row, c.row, s.rank, s.rot, e), want = ref[static_cast<size_t>(e)];
+            if (c.row == mla::Row::fp8 && e < s.rank) {   // a code: the nearest one to the reference, or its neighbour where the reference sits at a tie
+                float scale;
+                std::memcpy(&scale, row + s.rank + (e / 128) * 4, 4);
+                const uint8_t code = mla::e4m3_encode_host(mla::bf16_value(mla::bf16_of(static_cast<float>(want))) / scale);
+                if (code != row[e]) ++off_codes, far_codes += std::abs(got - want) > 0.13 * std::abs(want) + 4e-3 * scale;
+            } else {
+                w_row = std::max(w_row, std::abs(got - want) / (std::abs(want) + 1e-3));
+            }
+        }
+    }
+    // FP16 rounds within 2^-11; BF16's rotated values within 2^-8; the angle's float sine adds a little at large positions
+    check(w_row < (c.row == mla::Row::fp8 ? 5e-3 : 1.5e-3), name + ": cache rows against the reference, worst relative " + std::to_string(w_row));
+    if (c.row == mla::Row::fp8)
+        check(far_codes == 0 && off_codes <= n_fill * s.rank / 500, name + ": FP8 codes, " + std::to_string(off_codes) + " next to the reference's, " + std::to_string(far_codes) + " further");
+
+    // queries: the rotation, then the attention
+    const int R = c.rows;
+    std::vector<float> q_in = bell(static_cast<size_t>(R) * s.heads * Q, 1.0f, rng), sinks = bell(static_cast<size_t>(s.heads), 1.0f, rng);
+    std::vector<float> q_abs = bell(static_cast<size_t>(R) * s.heads * W, 0.6f, rng);   // the latent part; the rotated part is written over
+    std::vector<int32_t> qpos(static_cast<size_t>(R)), first(static_cast<size_t>(R)), count(static_cast<size_t>(R)), list(static_cast<size_t>(R) * c.cap);
+    std::uniform_int_distribution<int> any(0, 1 << 30);
+    for (int r = 0; r < R; ++r) {
+        const int p = last - R + r;   // the last rows written
+        qpos[static_cast<size_t>(r)] = p;
+        if (c.ring) {
+            const int n = 1 + any(rng) % std::min(c.cap, c.ring - R);
+            first[static_cast<size_t>(r)] = p + 1 - n, count[static_cast<size_t>(r)] = n;
+        } else if (r % 3 == 0) {
+            first[static_cast<size_t>(r)] = 0, count[static_cast<size_t>(r)] = std::min(c.cap, p + 1);
+        } else {   // a list in rising order with gaps
+            const int n = 1 + any(rng) % c.cap;
+            first[static_cast<size_t>(r)] = -1, count[static_cast<size_t>(r)] = n;
+            for (int j = 0; j < n; ++j) list[static_cast<size_t>(r) * c.cap + j] = static_cast<int32_t>(static_cast<int64_t>(j) * (p + 1) / n);
+        }
+    }
+    Dev<float> d_qin(q_in), d_q(q_abs), d_sinks(sinks), d_out(static_cast<size_t>(R) * s.heads * s.rank);
+    Dev<int32_t> d_qpos(qpos), d_first(first), d_count(count), d_list(list);
+    mla::rotate(ds, d_qin.p + s.plain, Q, static_cast<int64_t>(s.heads) * Q, d_qpos.p, R, d_q.p + s.rank, W, static_cast<int64_t>(s.heads) * W, nullptr);
+    cu(cudaDeviceSynchronize(), "rotate");
+    const std::vector<float> q = d_q.get();
+    double w_rot = 0.0;
+    int lat_moved = 0;
+    for (int r = 0; r < R; ++r)
+        for (int h = 0; h < s.heads; ++h) {
+            const int p = qpos[static_cast<size_t>(r)];
+            const int32_t text[3] = {p, p, p};
+            const int32_t* p3 = c.pictures ? pos3.data() + 3 * static_cast<size_t>(p) : text;
+            const float* in = q_in.data() + (static_cast<size_t>(r) * s.heads + h) * Q + s.plain;
+            const float* got = q.data() + (static_cast<size_t>(r) * s.heads + h) * W + s.rank;
+            for (int i = 0; i < s.rot / 2; ++i) {
+                const int axis = i % 3 == 1 && i < 3 * s.sec_h ? 1 : i % 3 == 2 && i < 3 * s.sec_w ? 2 : 0;
+                const double th = static_cast<double>(static_cast<float>(p3[axis]) * std::pow(s.base, -static_cast<float>(2 * i) / static_cast<float>(s.rot)));
+                const double want[2] = {in[2 * i] * std::cos(th) - in[2 * i + 1] * std::sin(th), in[2 * i] * std::sin(th) + in[2 * i + 1] * std::cos(th)};
+                w_rot = std::max(w_rot, worst(got + 2 * i, want, 2, 1e-2));
+            }
+            lat_moved += std::memcmp(got - s.rank, q_abs.data() + (static_cast<size_t>(r) * s.heads + h) * W, static_cast<size_t>(s.rank) * 4) != 0;
+        }
+    check(lat_moved == 0, name + ": the rotation left the latent part alone");
+    check(w_rot < 2e-5, name + ": rotated query values, worst relative " + std::to_string(w_rot));
+
+    mla::Cells cl{d_first.p, d_count.p, d_list.p, c.cap};
+    Dev<float> work(mla::attend_work_bytes(s.heads, c.cap, R) / sizeof(float));
+    mla::attend(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work.p, d_out.p, nullptr);
+    cu(cudaDeviceSynchronize(), "attend");
+    const std::vector<float> out = d_out.get();
+    std::vector<double> want(out.size());
+    mla::attend_reference(s, h_cache.data(), c.row, c.ring, q.data(), first.data(), count.data(), list.data(), c.cap, sinks.data(), R, want.data());
+    const double w_att = worst(out.data(), want.data(), out.size(), 1e-2);
+    check(w_att < 2e-4, name + ": attention against the reference, worst relative " + std::to_string(w_att));
+
+    // every row alone: the same bits
+    Dev<float> d_one(static_cast<size_t>(s.heads) * s.rank);
+    int differ = 0;
+    for (int r = 0; r < R; r += std::max(1, R / 5)) {
+        const mla::Cells one{d_first.p + r, d_count.p + r, d_list.p + static_cast<size_t>(r) * c.cap, c.cap};
+        mla::attend(ds, cache, d_q.p + static_cast<size_t>(r) * s.heads * W, one, d_sinks.p, 1, c.cap, work.p, d_one.p, nullptr);
+        const std::vector<float> got = d_one.get();
+        differ += std::memcmp(got.data(), out.data() + static_cast<size_t>(r) * s.heads * s.rank, got.size() * 4) != 0;
+    }
+    check(differ == 0, name + ": a row alone has the bits it has among others");
+}
+
+}  // namespace
+
+int main() {
+    host_part();
+    std::printf("host part: %s\n", failures ? "FAILED" : "passed");
+    return on_cards([] {
+        mla::Shape sparse;   // Hy4's sparse layers: 32 heads over all positions
+        sparse.heads = 32, sparse.plain = 192, sparse.rot = 64, sparse.rank = 512, sparse.base = 1e7f, sparse.scale = 0.0625f;
+        mla::Shape window = sparse;   // its window layers: 64 heads over a ring
+        window.heads = 64, window.base = 1e4f;
+        mla::Shape small = sparse;   // another geometry: 8 heads, a latent of 256
+        small.heads = 8, small.rank = 256, small.rot = 32, small.plain = 64;
+        mla::Shape pic = sparse;
+        pic.sec_h = 10, pic.sec_w = 10;
+        unsigned seed = 1;
+        for (const mla::Row row : {mla::Row::fp16, mla::Row::fp8}) {
+            run({sparse, row, 0, 9, 700, false}, seed++);
+            run({sparse, row, 0, 70, 2052, false}, seed++);
+            run({window, row, 576, 64, 512, false}, seed++);
+            run({window, row, 576, 1, 512, false}, seed++);
+            run({small, row, 0, 5, 300, false}, seed++);
+            run({pic, row, 0, 6, 400, true}, seed++);
+        }
+    });
+}
