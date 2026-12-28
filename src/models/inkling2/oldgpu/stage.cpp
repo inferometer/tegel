@@ -328,8 +328,10 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (const uint64_t need = needs(s_.chunk); need > room) {
         const uint64_t past = need - room, grown = kv_.growth(kv_positions_), cell = std::max<uint64_t>(1, kv_.position_bytes());
         const int64_t fits = grown > past ? static_cast<int64_t>((grown - past) / cell / basalt::oldgpu::kKvStep) * basalt::oldgpu::kKvStep : 0;
+        const bool int8 = s.kv == Kv::Fp16 && grown - grown * kv_cell_bytes(Kv::Int8, 1) / kv_cell_bytes(Kv::Fp16, 1) >= past;
         return err = "card " + std::to_string(s.device) + " lacks " + std::to_string((past + (1u << 20) - 1) >> 20) + " MiB for the K/V of " + std::to_string(s.context) + " tokens (" +
-                     std::to_string(most_kv_bytes() >> 20) + " MiB)" + (fits > 0 ? ": --max-context " + std::to_string(fits) + " fits" : ""), false;
+                     std::to_string(most_kv_bytes() >> 20) + " MiB)" + (fits > 0 ? ": --max-context " + std::to_string(fits) + " fits" : "") +
+                     (int8 ? std::string(fits > 0 ? ", and" : ":") + " --kv int8 fits " + std::to_string(s.context) : ""), false;
     }
     lends_ = s_.chunk > own;
     if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;

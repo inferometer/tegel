@@ -86,7 +86,39 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
-`--max-context` is 32,768 unless given. The KV cache is fp16.
+`--max-context` is 32,768 unless given.
+
+## K/V
+
+The 8 visits of the full-attention layers keep every position: 32 KiB a token with `--kv fp16`, the default, and 17 KiB with
+`--kv int8`. At 131,072 tokens that is 4.0 and 2.1 GiB. The 40 visits of the window layers keep the last 1,536 positions: 240 and
+128 MiB (all calculated).
+
+- **It grows with the chat,** like Qwen4's ([LONG_CONTEXT.md](LONG_CONTEXT.md)): 2,048 positions at the start, then 2,048 more at a time
+  from the places of the least used experts, which get them back once a much shorter chat has written 64 tokens in a row. With the layers
+  on two cards it grows on each. The logits do not change.
+- **The start refuses** a context whose K/V can never fit beside the weights, and names the longest that does.
+- **A prompt's chunks** are 4,096 tokens long, and shorter where the K/V of the whole context leaves too little room for their
+  rows beside it. The log says so (`a prompt is read N tokens at a time`). They read slower, with the same logits.
+- **`--kv int8`** stores codes of 8 bits with an FP16 scale for every 64 values of a head, in the windows too, as the upstream runtime
+  does. It changes the output a little.
+- **Not in RAM:** a token's attention reads the whole cache. At 131,072 tokens int8 that is 2.3 GB, about 0.18 s for each
+  token over a link of 13 GB/s (calculated).
+
+Measured on a GTX 1080 (8 GB, 180 W, PCIe 3.0 x8, Ryzen 5 2600) with `--max-context 131072`, prompts read cold, 64 tokens written, one run
+for each number. Before: ec3e3d813, which reserved the K/V of the whole context at the start. After: b7956fb2a.
+
+| | Experts at the start | At 131,072 tokens | After 300 tokens | After 8,000 | After 32,000 |
+|---|---|---|---|---|---|
+| Before, fp16: written | 263 | 263 | 14.9 tok/s | 13.0 | 12.4 |
+| After, fp16: written | 1,154 | 256 | 24.6 | 23.2 | 19.0 |
+| After, int8: written | 1,195 | 737 | 25.4 | 23.2 | 21.4 |
+| Before, fp16: read | | | | 310 | 244 |
+| After, fp16: read | | | | 311 | 245 |
+| After, int8: read | | | | 306 | 234 |
+
+Both fp16 programs wrote the same tokens. On a GTX 10 int8 reads a little slower: its FP32 prompt attention takes 13 to 16 % longer for
+the full layers from 8,000 positions on.
 
 The model has run on these cards:
 
@@ -174,4 +206,4 @@ more than one chunk, the second card. The second card gives the same output as o
 
 ## Not there yet
 
-One conversation at a time, no images, no drafting, no `--kv` but fp16.
+One conversation at a time, no images, no drafting, `--kv` fp16 or int8 only.
