@@ -1821,6 +1821,10 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "SSM geometry is inconsistent";
         return false;
     }
+    if (o_.attention_once && !shape::attention_once_offered(gm_.ssm_v_heads)) {
+        err_ = "--prompt-attention fast is for Qwen4-35B-A3B: this model's best token did not hold with it at 32,000 tokens";
+        return false;
+    }
     return true;
 }
 
@@ -2133,7 +2137,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_attn_plan.gated_output = true;
             L.qsa_attn_plan.eps = eps_;
             L.qsa_attn_plan.fp32 = fp32_attention_;
-            L.qsa_attn_plan.one_rounding = shape::attention_rounds_once(gm_.ssm_v_heads);
+            L.qsa_attn_plan.one_rounding = o_.attention_once;
         } else {
             L.gdn_slot = n_gdn_++;
             GdnPlan& g = L.gdn;
@@ -2551,7 +2555,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         }
         pa.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
         pa.fp32 = fp32_attention_;
-        pa.one_rounding = shape::attention_rounds_once(gm_.ssm_v_heads);
+        pa.one_rounding = o_.attention_once;
         pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
         pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
         pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
@@ -5220,7 +5224,7 @@ double OldGpuQwen4Runtime::product_speed() {
     pa.rows = pa.items = kPieceRows;
     pa.cols = w.cols;
     pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
-    pa.one_rounding = shape::attention_rounds_once(gm_.ssm_v_heads);
+    pa.one_rounding = o_.attention_once;
     pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
     pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
     pa.bf16_cores = shape::bf16_on_cores(gm_.ssm_v_heads);
@@ -6064,6 +6068,7 @@ std::string OldGpuQwen4Runtime::state_form() const {
     const OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
     std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
     if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
+    if (o_.attention_once) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
     return form;
 }
 
@@ -6428,6 +6433,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     } else {
         cut_.here = one_card();
     }
+    if (o_.attention_once && !half_cores_)
+        basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);

@@ -93,6 +93,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     case Flag::short_read: o.short_read = value.number; break;
+    case Flag::prompt_attention: o.attention_once = text == "fast"; break;
     case Flag::copy_window: o.copy_window = (int) value.number; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
@@ -156,20 +157,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::wait_stats: diag.wait_stats = true; break;
     case Flag::force_zero_doorbell: diag.zero_doorbell = true; break;
     case Flag::decode_timing: diag.decode_timing = true; break;
-    case Flag::exp: {
-        const std::string list = args.next(row.name);   // NAME=VALUE[,NAME=VALUE...]
-        for (size_t at = 0; at < list.size();) {
-            size_t end = list.find(',', at);
-            if (end == std::string::npos) end = list.size();
-            const std::string kv = list.substr(at, end - at);
-            at = end + 1;
-            const size_t eq = kv.find('=');
-            if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
-            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
-        }
-        break;
-    }
     default: return false;
     }
     return true;

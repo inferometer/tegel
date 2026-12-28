@@ -147,6 +147,9 @@ public:
     virtual bool hold(int64_t positions) { (void) positions; return true; }
     /// The last hold() failed for lack of room alone and left the conversation as it was: the request ends, the engine serves on.
     virtual bool refused() const { return false; }
+    /// The room of the cells past `positions` goes where another conversation of the runtime can take it (0: this one left
+    /// the card). A runtime of one conversation gives room back by its own rule.
+    virtual void trim(int64_t positions) { (void) positions; }
     /// The positions behind one pooled row of cells().
     virtual int64_t pooled_cells() const { return 1; }
     /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have
