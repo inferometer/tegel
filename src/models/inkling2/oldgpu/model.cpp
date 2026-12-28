@@ -322,15 +322,7 @@ void Model::note_picture_limit() {
     picture_cells_ = 0;
     if (!pictures_.opened()) return;
     const uint64_t room = first_->picture_room();
-    // the region grows with the cells: the most that fit
-    int lo = 0, hi = kMaxCells;
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) / 2;
-        const uint64_t need = pictures_.card_bytes(mid);
-        if (need > 0 && need <= room) lo = mid;
-        else hi = mid - 1;
-    }
-    picture_cells_ = lo;
+    const int lo = picture_cells_ = pictures_.most_tokens(room, kMaxCells);
     if (lo > 0)
         basalt::log::info("basalt inkling2", "pictures: the vision tower waits in RAM (%.2f GiB page-locked); card %d encodes a picture of up to %d cells in up to %.0f MiB that its experts "
                           "lend while it is read (they keep %.2f GiB of copies in RAM)%s",
