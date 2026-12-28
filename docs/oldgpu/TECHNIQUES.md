@@ -891,6 +891,19 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
     3 of the 42 replies part from the one written without the flag (one at the row behind a copy, two elsewhere); before the rows were read
     again 6 of 42 did. So the flag stays off by default: it is for those who take a reply that may differ in a token for the speed.
+  - **Where it pays, beside exact windows of 8 rows** (RTX 3060 at 100 W, UD-IQ4_XS, greedy, the engine's own time, each arm twice in the
+    order A B B A, a35559c17; the same tokens in every arm of every text):
+
+    | Texts | Tokens | Without | `--copy-window 256` |
+    |---|---|---|---|
+    | 21 texts to return with small changes | 33,093 | 135.5 / 135.7 | 190.9 / 190.8 |
+    | of them 16 code files with one name changed | | 150 to 164 | 220 to 307: 1.45 to 1.94 times |
+    | of them 5 licences quoted in pieces | | 66 to 85 | 0.92 to 1.00 times: the worst 80 to 74 |
+    | 16 ordinary answers (prose, questions, new code, chats) | 8,930 | 67.9 / 68.0 | 67.8 / 67.8 |
+
+    A text quoted in pieces loses because each copy holds just long enough to be tried wide and then ends: every wide window of such a
+    reply broke off. An ordinary answer copies nothing long and loses nothing. Setup may offer the flag to those who edit files, with
+    these figures and the sentence that a reply can differ.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
