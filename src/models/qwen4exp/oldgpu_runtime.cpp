@@ -446,6 +446,9 @@ private:
     static_assert(ExpertFlights::kMost <= kOwnParts * kStreamBlobs);
     static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
     static constexpr int kItemsPerSum = 5 * kItemsPerCall;   // whose outputs join the rows' sums at once
+    /// The same in a chunk that takes several sums, each of which reads and writes the rows' sums in the card's memory: 8,192 rows
+    /// of eight experts take three in place of four. Twice as many outputs (two sums) brought at most 0.6 % more for 168 MB.
+    static constexpr int kItemsPerLongSum = 6 * kItemsPerCall;
     bool one_sum(int64_t rows) const { return rows * gm_.n_expert_used <= kItemsPerSum; }
     /// A chunk whose outputs fill several sums runs its experts in ascending order, none before the routes are known: its buffer
     /// holds all a layer may lack, so that the link works through the layer's other stages.
@@ -2361,7 +2364,7 @@ OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, 
     floats(b.R, rows * gm_.hc * gm_.n_embd);
     floats(b.mixed, rows * gm_.n_embd);
     floats(b.block_out, rows * gm_.n_embd);
-    floats(b.card_slots, std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerSum) * gm_.n_embd);
+    floats(b.card_slots, std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerLongSum) * gm_.n_embd);
     floats(b.inject, rows * gm_.hc);
     floats(b.inject2, rows * gm_.hc);
     floats(b.router_logits, rows * gm_.n_expert + routes_floats(rows));   // behind the logits what the host takes of a routed chunk
@@ -4603,7 +4606,7 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
     }
     for (size_t ci = 0; long_ && ci < c.calls.size(); ++ci) {
         const CardItems::Call& call = c.calls[ci];
-        if (c.sums.empty() || c.sums.back().count + call.count > kItemsPerSum) {
+        if (c.sums.empty() || c.sums.back().count + call.count > kItemsPerLongSum) {
             c.sums.emplace_back();
             c.sums.back().from = call.from;
             c.sums.back().span = call.span;
