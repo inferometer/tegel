@@ -602,6 +602,16 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   reads a stage's keys and values one stage ahead and looks its pool rows up two ahead, `qsa_attn_scores_kernel` and `qsa_attn_few_kernel` for a
   few rows read 8 cells before the first product, `qsa_attn_tile_kernel` reads the next 8 values, and `qsa_select_scores_kernel` holds its
   index keys while the rows pass.
+- **The tensor-core prompt kernel of Qwen4 and Flash-Next** (`qsa_union_attn_kernel`) read a stage's keys, used them, then read its values
+  and used them: three waits a stage. It now asks for the values while the scores are made and for the next stage's keys while the values are
+  summed, and looks the pool rows up a stage earlier, after the staging of Basalt-Ampere's `union_attn_kernel` (4aaccf2ab), written new with
+  plain reads into registers (no `cp.async`, so RTX 20 has it too). The kernel alone at a chunk's shape, 2,048 rows at 8,192 cells, 512 to 780
+  blocks a tile of 8 rows, microseconds before and after, same bits in every line and on every card: RTX A4000, medians of 8 runs, FP16 K/V with
+  two halves 4,415 to 3,941, 5,290 to 4,672 and 6,163 to 5,780, with one rounding 3,446 to 3,060, 4,003 to 3,668 and 4,937 to 4,454, INT8 K/V level
+  within its spread of 13 %. RTX 3070, old first then new first: two halves 6,346 to 5,396 and 6,347 to 5,409, 7,335 to 6,202 and 7,267 to
+  6,200, 9,156 to 7,677 and 8,087 to 7,678; INT8 8 to 15 % faster with the old one first, between 13 % faster and 2 % slower with the new one first. RTX 2070 SUPER, old
+  first then new first: two halves 7,662 to 5,704 and 6,326 to 5,744, 8,378 to 6,593 and 8,830 to 7,957, 8,963 to 8,046 and 10,702 to 8,081; INT8
+  level: between 11 % faster and 8 % slower with the old one first, between 11 % faster and 17 % slower with the new one first.
 - **Muse,** `read_ahead` in `src/oldgpu/gqa.cu`: 4 keys and 8 values ahead for the written rows of its own layers. The kernel alone at position 6,000,
   one row and 16: RTX 3070 0.087 to 0.055 ms and 0.65 to 0.47, RTX 2070 SUPER 0.164 to 0.111 and 1.26 to 0.96. Same bits. An
   earlier form (5b691cdbf) read 7,999 tokens 2.9 % faster on a GTX 1080, where these rows are the prompt's too, and wrote as fast. The drafter's

@@ -613,6 +613,77 @@ void test_norm_rope() {
     free_all();
 }
 
+/// The prompt attention at a chunk's own shape, timed alone: a piece of 2,048 rows at the end of 8,192 cells, each row with the
+/// 512 blocks its scores choose.  `spread`: how far a row's scores are its own (0: every row of a tile chooses the same blocks).
+void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread) {
+    const int64_t H = 16, KV = 2, D = 256, PS = 256, pages = 32, cap = 2051;
+    const int rows = 2048, chosen = 512, cells = static_cast<int>(pages * PS), blocks = cells / 4;
+    ext::cuda::prompt_arithmetic(true);
+    const size_t n = static_cast<size_t>(pages * KV * PS * D);
+    std::vector<int32_t> table(static_cast<size_t>(pages));
+    for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 5 + 3) % pages);
+    std::vector<uint16_t> k16(n), v16(n), ks(n / 64, math::f32_to_fp16(0.03f)), vs(n / 64, math::f32_to_fp16(0.02f));
+    std::vector<int8_t> k8(n), v8(n);
+    {
+        const std::vector<float> rk = randn(n), rv = randn(n);
+        for (size_t i = 0; i < n; ++i) {
+            k16[i] = math::f32_to_fp16(rk[i] * 0.25f), v16[i] = math::f32_to_fp16(rv[i]);
+            k8[i] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, rk[i] * 8.0f)));
+            v8[i] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, rv[i] * 32.0f)));
+        }
+    }
+    const size_t nq = static_cast<size_t>(rows * H * D);
+    std::vector<int32_t> ids(static_cast<size_t>(rows * cap), -1), steps(static_cast<size_t>(rows * ext::kQsaStepCount));
+    const std::vector<float> shared = randn(static_cast<size_t>(blocks));
+    std::vector<float> score(static_cast<size_t>(blocks));
+    std::vector<int32_t> order(static_cast<size_t>(blocks));
+    int64_t union_blocks = 0;
+    std::vector<uint8_t> in_tile(static_cast<size_t>(blocks));
+    for (int r = 0; r < rows; ++r) {
+        const int pos = cells - rows + r, mine = pos / 4;   // whole blocks before the row's own
+        int32_t* st = steps.data() + r * ext::kQsaStepCount;
+        st[ext::kQsaStepPos] = pos, st[ext::kQsaStepNKv] = pos + 1, st[ext::kQsaStepNBid] = (pos + 1) / 4, st[ext::kQsaStepWidth] = chosen * 4;
+        const std::vector<float> own = randn(static_cast<size_t>(mine));
+        for (int b = 0; b < mine; ++b) score[static_cast<size_t>(b)] = shared[static_cast<size_t>(b)] + spread * own[static_cast<size_t>(b)], order[static_cast<size_t>(b)] = b;
+        std::nth_element(order.begin(), order.begin() + chosen, order.begin() + mine, [&](int32_t x, int32_t y) { return score[static_cast<size_t>(x)] > score[static_cast<size_t>(y)]; });
+        std::sort(order.begin(), order.begin() + chosen);
+        if (r % 8 == 0) std::fill(in_tile.begin(), in_tile.end(), uint8_t{0});
+        for (int j = 0; j < chosen; ++j) {
+            const int b = order[static_cast<size_t>(j)];
+            union_blocks += in_tile[static_cast<size_t>(b)] == 0, in_tile[static_cast<size_t>(b)] = 1;
+            for (int c = 0; c < 4; ++c) ids[static_cast<size_t>(r) * cap + j * 4 + c] = b * 4 + c;
+        }
+    }
+    ext::QsaAttnPlan plan;
+    plan.shape.n_head = H, plan.shape.n_head_kv = KV, plan.shape.head_dim = D, plan.shape.page_size = PS;
+    plan.kv_mode = mode, plan.one_rounding = once;
+    ext::QsaAttnArgs d;
+    d.pools = {mode, dev(k16), dev(v16), dev(k8), dev(v8), dev(ks), dev(vs), dev(table)};
+    d.q = dev(randn(nq)), d.q_full = dev(randn(2 * nq)), d.ids = dev(ids), d.steps = dev(steps), d.cap = cap, d.rows = rows;
+    d.new_k = dev(randn(static_cast<size_t>(rows * KV * D))), d.new_v = dev(randn(static_cast<size_t>(rows * KV * D)));
+    d.attn = dev_zero<float>(nq), d.attn_gated = dev_zero<float>(nq);
+    const uint64_t sb = ext::qsa_attn_scratch_bytes(rows, plan.shape, cap);
+    d.scratch = {dev_zero<uint8_t>(sb), sb};
+    d.stream = bstream();
+    run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
+    cu(cudaStreamSynchronize(stream), "bench");
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) ops->qsa_prompt_attn(*device, plan, d);
+    cu(cudaStreamSynchronize(stream), "bench");
+    const double micros = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10;
+    const std::vector<float> got = fetch(d.attn, nq);
+    uint64_t hash = 1469598103934665603ull;
+    for (const float v : got) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        hash = (hash ^ u) * 1099511628211ull;
+    }
+    std::printf("  bench prompt qsa chunk %s %s, 2048 rows at 8192 cells, %.0f blocks a tile of 8 rows: %.1f us, bits %016llx\n",
+                mode == ext::QsaKvMode::F16 ? "F16" : "INT8", once ? "one rounding" : "two halves", static_cast<double>(union_blocks) / (rows / 8),
+                micros, static_cast<unsigned long long>(hash));
+    free_all();
+}
+
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
 /// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
 /// `exact`: queries a half holds, so that the prompt arithmetic rounds the softmax weights alone.
@@ -2244,6 +2315,12 @@ int main(int argc, char** argv) {
     device = d.get();
     ops = ext::extension_ops();
     std::printf("device %d: %s sm_%d%d\n", ordinal, d->caps().name.c_str(), d->caps().cc_major, d->caps().cc_minor);
+    if (argc > 2 && std::string(argv[2]) == "prompt-qsa") {   // the prompt attention alone, at a chunk's shape
+        for (const float spread : {0.0f, 0.1f, 0.3f})
+            for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8})
+                for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
+        return 0;
+    }
     test_linear();
     test_hc();
     test_hc_as_bf16();
