@@ -1,7 +1,7 @@
 # src/oldgpu/oldgpu.cmake - what the models share on cards without FP8 tensor cores: dense products, hybrid layers and the
 # tier of routed experts. A model brings its own kernels and an ExpertModel.
 add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/pictures.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/growing_kv.cpp src/oldgpu/cell_copies.cpp
-  src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu
+  src/oldgpu/picture_products.cu src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu
   src/oldgpu/row_experts.cu src/oldgpu/row_experts_fp.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp
   src/oldgpu/mxfp4_columns.cu src/oldgpu/q4_columns.cu src/oldgpu/by_column.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/q8_window.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu src/oldgpu/gqa.cu
   ${_prompt_host_srcs})
@@ -18,6 +18,9 @@ if(BUILD_TESTING)
   target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings)
   target_link_libraries(oldgpu_head_part_test PRIVATE model warnings)
   target_link_libraries(oldgpu_cell_copies_test PRIVATE model warnings)
+  # the card encoder against the CPU's on a drawn picture, with a tower's file: oldgpu_pictures_parity MMPROJ.gguf [TOKENS]
+  add_executable(oldgpu_pictures_parity tests/oldgpu/pictures_parity.cpp)
+  target_link_libraries(oldgpu_pictures_parity PRIVATE tegel_oldgpu warnings)
   # a conversation's rotary positions by its pictures against the prompt's by its tokens (host only)
   add_executable(oldgpu_picture_positions_test tests/oldgpu/picture_positions_test.cpp)
   target_include_directories(oldgpu_picture_positions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
