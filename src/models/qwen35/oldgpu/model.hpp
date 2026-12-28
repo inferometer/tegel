@@ -52,17 +52,16 @@ private:
     bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
     bool refused() const override { return refused_; }
-    double off_card_expert_share() const override;
+    double off_card_expert_share() const override { return basalt::oldgpu::off_card_expert_share(stages_); }
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
-    model::ModelSession::ExpertCounts expert_counts() const override;
-    std::vector<model::ModelSession::CardExperts> card_experts() const override;
+    model::ModelSession::ExpertCounts expert_counts() const override { return basalt::oldgpu::expert_counts(stages_); }
+    std::vector<model::ModelSession::CardExperts> card_experts() const override { return basalt::oldgpu::card_experts(stages_); }
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
-    static constexpr int64_t kLongAnswer = 64;   ///< tokens written after which a short chat gets back the experts' room a long one took
 
     bool split() const { return stages_.size() > 1; }
     Stage& last() const { return *stages_.back(); }
@@ -71,8 +70,10 @@ private:
     /// The same for the routed-expert variant: one card, a helper card or a split (model_experts.cpp).
     bool open_experts(const std::string& path);
     bool lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>& setups);
-    /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
-    bool hold_kv(int64_t positions, bool give_back);
+    /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed (oldgpu/staged.hpp).
+    bool hold_kv(int64_t positions, bool give_back) {
+        return basalt::oldgpu::hold_kv(stages_, positions, give_back, [this] { return settle(); }, refused_, err_);
+    }
     /// The tokens' embeddings.
     bool embed(const int32_t* tokens, int n, float* out);
     /// The last stage over a prompt's rows at `in`; when it drafts, their embeddings lie behind them.

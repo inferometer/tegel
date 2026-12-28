@@ -175,38 +175,4 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     return true;
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
-    refused_ = false;
-    for (const auto& s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
-    }
-    return true;
-}
-
-double Model::off_card_expert_share() const {
-    int64_t places = 0, all = 0;
-    for (const auto& s : stages_) {
-        const basalt::oldgpu::ExpertTally t = s->tally();
-        places += t.places, all += t.total;
-    }
-    return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
-}
-
-model::ModelSession::ExpertCounts Model::expert_counts() const {
-    model::ModelSession::ExpertCounts c;
-    for (const auto& s : stages_) {
-        const basalt::oldgpu::ExpertTally t = s->tally();
-        c.hits += t.hits, c.lookups += t.lookups;
-    }
-    return c;
-}
-
-std::vector<model::ModelSession::CardExperts> Model::card_experts() const {
-    std::vector<model::ModelSession::CardExperts> v;
-    for (const auto& s : stages_)
-        for (const model::ModelSession::CardExperts& c : s->tally().cards) v.push_back(c);
-    return v;
-}
-
 }  // namespace basalt::models::qwen35::oldgpu

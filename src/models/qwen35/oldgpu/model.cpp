@@ -221,10 +221,8 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && !settle()) return false;
-    // room for the whole read before its first chunk: nothing of a feed may run beside cells on their way
-    if (!prompt) read_to_ = 0;
-    written_ = prompt ? 0 : written_ + n;
-    if (!hold_kv(std::min(std::max(pos_ + n, read_to_), context_), written_ >= kLongAnswer)) return false;
+    const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(pos_, n, prompt, context_, read_to_, written_);
+    if (!hold_kv(room.positions, room.give_back)) return false;
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
     const bool drafting = window_ > 1;
     // a prompt's later chunks leave one cell open, which read() fills

@@ -8,6 +8,7 @@
 
 #include <condition_variable>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -218,12 +219,44 @@ void laying() {
     expect(run(ask, 2000000, out, a, b) && !out.refusal.empty(), "lay: --gpu-share with a helper is refused");
 }
 
+/// The lines a Model with a conversation of its own takes (qwen35's): the same answers as StagedOn's.
+void shared_lines() {
+    std::printf("the free functions\n");
+    std::string err;
+    FakeStage::Setup setup;
+    setup.context = 100, setup.kv_room = 10;
+    std::vector<std::unique_ptr<FakeStage>> stages;
+    for (int i = 0; i < 2; ++i) {
+        stages.push_back(std::make_unique<FakeStage>());
+        setup.device = i;
+        if (!stages.back()->open(setup, err)) return expect(false, "the fake stages open: " + err);
+    }
+    expect(off_card_expert_share(stages) == 0.75, "two stages with 3 of 12 experts on a card each: three quarters off the cards");
+    expect(expert_counts(stages).hits == 10 && expert_counts(stages).lookups == 20, "the counts of both stages");
+    expect(card_experts(stages).size() == 2 && card_experts(stages)[1].device == 1, "a line a card");
+    int64_t read_to = 0, written = 0;
+    FeedRoom r = feed_room(0, 8, true, 100, read_to = 40, written = 5);
+    expect(r.positions == 40 && !r.give_back && written == 0, "a prompt's first chunk asks for the whole read's room");
+    r = feed_room(40, 4, false, 100, read_to, written);
+    expect(r.positions == 44 && read_to == 0 && written == 4 && !r.give_back, "a window asks for its own rows");
+    written = kLongAnswer - 1;
+    r = feed_room(98, 4, false, 100, read_to, written);
+    expect(r.positions == 100 && r.give_back, "never past the context; a long answer gives the experts' room back");
+    bool refused = true;
+    int settled = 0;
+    const auto settle = [&] { return ++settled, true; };
+    expect(hold_kv(stages, 5, false, settle, refused, err) && settled == 0 && !refused, "room that is there moves nothing and waits for nothing");
+    expect(hold_kv(stages, 50, false, settle, refused, err) && settled == 2, "each stage that grows waits for the card behind the first");
+    expect(!hold_kv(stages, 101, false, settle, refused, err) && refused, "past the context: refused, with the reason");
+}
+
 }  // namespace
 
 int main() {
     conversation(false);
     conversation(true);
     laying();
+    shared_lines();
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
