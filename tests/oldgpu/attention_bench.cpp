@@ -8,6 +8,8 @@
 // Random cells and queries: the times are the kernels', the values say nothing about a model.
 #include "models/gemma4/oldgpu/kernels.hpp"
 #include "models/museglimmer/oldgpu/kernels.hpp"
+#include "oldgpu/card_rates.hpp"
+#include "oldgpu/gqa_cores.hpp"
 
 #include <cuda_runtime.h>
 
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <random>
 #include <string>
@@ -90,7 +93,10 @@ double us_of(const std::function<void()>& f, double ms = 40.0) {
 
 /// A line: the case, the arm, the time, and the products of scores and sums a second it stands for (calculated).
 void line(const char* layer, int rows, int64_t keys, const char* arm, double us, double products) {
-    std::printf("%-13s %4d rows %6lld keys  %-26s %10.1f us  %8.2f us/row  %6.2f T products/s (calculated)\n", layer, rows, static_cast<long long>(keys), arm, us,
+    timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    std::printf("%02d:%02d:%02d.%03d %-13s %4d rows %6lld keys  %-26s %10.1f us  %8.2f us/row  %6.2f T products/s (calculated)\n", static_cast<int>(now.tv_sec / 3600 % 24), static_cast<int>(now.tv_sec / 60 % 60), static_cast<int>(now.tv_sec % 60),
+                static_cast<int>(now.tv_nsec / 1000000), layer, rows, static_cast<long long>(keys), arm, us,
                 us / rows, products / us * 1e-6);
     std::fflush(stdout);
 }
@@ -128,6 +134,15 @@ void gemma(const char* name, int n_head, int n_kv, int hd, int rot, int window, 
         if (g4::attend_cores()) line(name, kPrompt, end, "base tensor-core chunk", us_of([&] { g4::attend_chunk(a, kPrompt, nullptr); }), work(kPrompt, end));
     }
     for (const int rows : written) rows_fp32(rows, kDepths[1]);
+    gqa::Cores c;
+    c.q = a.q, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv, c.out = a.out;
+    c.sh.n_head = n_head, c.sh.n_kv = n_kv, c.sh.hd = hd, c.sh.rot = rot, c.sh.window = window;
+    const char* why = nullptr;
+    if (!gqa::cores_can(c, why)) return (void) std::printf("%s: %s\n", name, why);
+    for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores", us_of([&] { gqa::attend_on_cores(c, kPrompt, nullptr); }), work(kPrompt, end));
+    float* parts = dev<float>(gqa::cores_scratch_floats(c, 16));
+    for (const int rows : written)
+        c.pos0 = kDepths[1] - rows, line(name, rows, kDepths[1], "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, kDepths[1]));
 }
 
 void museglimmer(const char* name, int window, std::initializer_list<int> written) {
@@ -155,6 +170,14 @@ void museglimmer(const char* name, int window, std::initializer_list<int> writte
         a.pos0 = kDepths[1] - rows;
         line(name, rows, kDepths[1], "base FP32 rows", us_of([&] { gqa::attend_rows(a, rows, scratch, nullptr); }), work(rows, kDepths[1]));
     }
+    gqa::Cores c;
+    c.q = a.q, c.gate = a.gate, c.sh = sh, c.kv = a.kv, c.out = a.out;
+    const char* why = nullptr;
+    if (!gqa::cores_can(c, why)) return (void) std::printf("%s: %s\n", name, why);
+    for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores", us_of([&] { gqa::attend_on_cores(c, kPrompt, nullptr); }), work(kPrompt, end));
+    float* parts = dev<float>(gqa::cores_scratch_floats(c, 16));
+    for (const int rows : written)
+        c.pos0 = kDepths[1] - rows, line(name, rows, kDepths[1], "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, kDepths[1]));
 }
 
 }  // namespace
@@ -165,6 +188,8 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0));
     std::printf("%s (sm_%d%d), %d multiprocessors\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+    const basalt::oldgpu::CoreSums cores = basalt::oldgpu::core_sum_rates(nullptr, basalt::oldgpu::kClockWait);
+    std::printf("the cores alone: %.1f T products/s with FP32 sums, %.1f with FP16 sums\n", cores.wide * 1e-12, cores.half * 1e-12);
     const std::string only = argc > 1 ? argv[1] : "";
     if (only.empty() || only == "gemma") {
         gemma("gemma full", 16, 2, 512, 64, 0, true, {1, 2, 4, 8});

@@ -5,6 +5,7 @@
 // the position before), and every FP32 result of one card against the first card's.
 // Exit 77 without a card.
 #include "models/gemma4/oldgpu/kernels.hpp"
+#include "oldgpu/gqa_cores.hpp"
 
 #include "models/gemma4/oldgpu/row_math.hpp"
 
@@ -267,6 +268,60 @@ void attention(const Layer& l, std::mt19937& rng) {
         }
         expect(alone, "attend_chunk: a row alone has the bits it has in a chunk" + tag);
         as_first_card("attend_chunk" + tag, on_cores);
+    }
+    // the shared kernel of src/oldgpu on the same cores: the same rounding, the keys' plain values weighted in the query
+    {
+        namespace gqa = basalt::oldgpu::gqa;
+        gqa::Cores c;
+        c.q = dq.p, c.pos0 = l.pos0, c.k_weight = dkn.p, c.rope = {dlo.p, dhi.p}, c.kv = a.kv;
+        c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
+        const char* why = nullptr;
+        if (gqa::cores_can(c, why)) {
+            Dev<float> chunk(q_last.size());
+            c.out = chunk.p;
+            gqa::attend_on_cores(c, l.rows, nullptr);
+            const Floats on_cores = chunk.host();
+            const double e1 = off(on_cores, want);
+            expect(e1 < 2e-2, "attend_on_cores against the reference" + tag + ": off by " + std::to_string(e1) + " of the largest");
+            bool alone = true;
+            for (const int r : {0, l.rows / 2, l.rows - 1}) {
+                Dev<float> one(static_cast<size_t>(qd));
+                gqa::Cores b = c;
+                b.q = dq.p + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.p;
+                gqa::attend_on_cores(b, 1, nullptr);
+                alone = alone && same(one.host(), Floats(on_cores.begin() + static_cast<size_t>(r) * qd, on_cores.begin() + static_cast<size_t>(r + 1) * qd));
+            }
+            expect(alone, "attend_on_cores: a row alone has the bits it has in a chunk" + tag);
+            if (const int m = l.rows / 2 | 1; m < l.rows) {   // two calls divided at an odd row
+                Dev<float> parts2(q_last.size());
+                gqa::Cores b = c;
+                b.out = parts2.p;
+                gqa::attend_on_cores(b, m, nullptr);
+                b.q += static_cast<size_t>(m) * qd, b.pos0 += m, b.out += static_cast<size_t>(m) * qd;
+                gqa::attend_on_cores(b, l.rows - m, nullptr);
+                expect(same(parts2.host(), on_cores), "attend_on_cores: the same bits in two calls" + tag);
+            }
+            as_first_card("attend_on_cores" + tag, on_cores);
+            // a few rows: the keys in parts, a row's parts its own
+            const int few = std::min(l.rows, 8);
+            Dev<float> room(gqa::cores_scratch_floats(c, few)), window(static_cast<size_t>(few) * qd);
+            gqa::Cores w = c;
+            w.out = window.p;
+            gqa::attend_few_on_cores(w, few, room.p, nullptr);
+            const Floats in_window = window.host();
+            const double e2 = off(in_window, Floats(want.begin(), want.begin() + static_cast<size_t>(few) * qd));
+            expect(e2 < 2e-2, "attend_few_on_cores against the reference" + tag + ": off by " + std::to_string(e2) + " of the largest");
+            alone = true;
+            for (const int r : {0, few / 2, few - 1}) {
+                Dev<float> one(static_cast<size_t>(qd));
+                gqa::Cores b = c;
+                b.q = dq.p + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.p;
+                gqa::attend_few_on_cores(b, 1, room.p, nullptr);
+                alone = alone && same(one.host(), Floats(in_window.begin() + static_cast<size_t>(r) * qd, in_window.begin() + static_cast<size_t>(r + 1) * qd));
+            }
+            expect(alone, "attend_few_on_cores: a row alone has the bits it has in a window" + tag);
+            as_first_card("attend_few_on_cores" + tag, in_window);
+        }
     }
 
     // a drafter's row: one query row turned at the anchor's position, the keys up to the position before it
