@@ -200,6 +200,8 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
 - **Basalt-Ada:** [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (MIT), Basalt for RTX 40 cards, whose ZHA attention is ported here.
   The idea to use ZHA ([arXiv 2610.42112](https://arxiv.org/abs/2610.42112)) came from CrownedSilverFox's index for Inkling 2 in
   PolyStrata ([#336](https://github.com/simplexai-labs/PolyStrata/pull/336)).
+- **strata-relic:** [KyokoTanaami/strata-relic](https://github.com/KyokoTanaami/strata-relic) (MIT), a Strata fork for one RTX 3060, whose wide
+  windows for copied text gave the idea of `--copy-window`. No code of it is used.
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert

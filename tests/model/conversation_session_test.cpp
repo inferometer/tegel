@@ -78,7 +78,7 @@ public:
         return true;
     }
 
-private:
+protected:
     int64_t pos_ = 0, left_ = 0;
     bool settled_ = false;
     std::vector<int32_t> fed_;
@@ -482,6 +482,146 @@ private:
 };
 
 /// A draw takes a row's likeliest tokens alone where they decide it, and picks what the whole row gives.
+/// Windows of up to 16 copies that are read as a prompt is. A row is sure of its next token, (3 * position + 1) % 4, but at
+/// position 5, where single rows give 40, 35 and 25 % and a prompt's rows 30, 25 and 45 %.
+class Copying final : public Counting {
+public:
+    static constexpr int64_t kUnsure = 5;
+    static int32_t sure(int64_t position) { return (int32_t) ((3 * position + 1) % 4); }
+    int64_t vocab() const override { return 4; }
+    int lookup_rows() const override { return 16; }
+    bool lookup_held() const override { return true; }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        from_ = pos_;
+        wide_ = !prompt && n > window_rows();
+        return Counting::feed(t, n, prompt);
+    }
+    bool logits(int row, std::vector<float>& out) override {
+        if (row < 0 || row >= (int) fed_.size()) return false;
+        const int64_t at = pos_ - (int64_t) fed_.size() + row;
+        ++asked;
+        if (at != kUnsure) {
+            out.assign(4, -20.0f);
+            out[(size_t) sure(at)] = 0.0f;
+        } else if (wide_) {
+            out = {std::log(0.30f), std::log(0.25f), std::log(0.45f), -20.0f};
+        } else {
+            out = {std::log(0.40f), std::log(0.35f), std::log(0.25f), -20.0f};
+        }
+        return true;
+    }
+    bool keep(int64_t position) override {
+        if (position > pos_ || position <= from_) return false;
+        if (position == pos_) return true;
+        return keep_exact(position);
+    }
+    bool keep_exact(int64_t position) override {
+        if (position > pos_ || position <= from_) return false;
+        ++cuts;
+        pos_ = position;
+        fed_.assign(1, 0);
+        wide_ = false;
+        return true;
+    }
+    int cuts = 0, asked = 0;
+
+private:
+    int64_t from_ = 0;
+    bool wide_ = false;
+};
+
+/// The token behind a copy is no copy: it is drawn from its row computed again as a single row.
+static void copies_end() {
+    const auto window = [](int n, int32_t at_unsure) {
+        std::vector<int32_t> t(1, 0);
+        for (int q = 0; q + 1 < n; ++q) t.push_back(q == Copying::kUnsure ? at_unsure : Copying::sure(q));
+        return t;
+    };
+    int32_t picks[16];
+    int kept = 0;
+    const auto run = [&](Copying& c, ModelSession& s, const std::vector<int32_t>& t, int32_t next, bool wanted, const basalt::kernels::SamplerParams* p = nullptr) {
+        std::fill(picks, picks + 16, -1);
+        kept = (int) t.size();
+        DecodeRequest d;
+        d.tokens = t.data(), d.n_tokens = (int) t.size(), d.row_tokens = picks, d.copy_next = next, d.rows_wanted = wanted, d.rows_kept = &kept, d.sampling = p;
+        c.cuts = 0;
+        return s.decode_window(d).ok();
+    };
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        check(s->max_lookup_window() == 16 && s->lookup_held(), "the session offers the copies' windows");
+        // the copy says 3 where single rows say 0 and a prompt's rows 2
+        check(run(c, *s, window(12, 3), -1, false) && c.cuts == 1 && kept == 6 && c.position() == 6 && picks[5] == 0,
+              "a copy that ends inside a window: the token behind it comes from single rows");
+        float row[4] = {};
+        check(s->copy_logits(5, row).ok() && std::abs(row[0] - std::log(0.40f)) < 1e-6f && !s->copy_logits(6, row).ok(), "and that row's logits are the single row's");
+        int32_t token = -1;
+        const uint32_t not_first = 0b1110;
+        check(s->resample_row(5, &not_first, nullptr, token).ok() && token == 1, "a guard that refuses the pick draws from the single row again");
+        const int three = 3;
+        check(s->decode_kept(nullptr, &three, 1).ok() && c.position() == 3, "a reply that ends inside the copy keeps fewer rows");
+        DecodeRequest d;
+        const int32_t one = Copying::sure(2);
+        d.tokens = &one, d.n_tokens = 1, d.pos = 3, d.next_token = &token;
+        check(s->decode_window(d).ok() && token == Copying::sure(3), "and goes on from there");
+    }
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        std::vector<float> chances(6 * basalt::kernels::kLogprobStride);
+        int32_t token = -1;
+        check(run(c, *s, window(12, 3), -1, true) && picks[5] == 0 && s->resample_row(2, nullptr, nullptr, token).ok() && token == Copying::sure(2) &&
+                  s->row_logprobs(0, 6, picks, 2, chances.data()).ok(),
+              "the rows before it stay for a request that reads them later");
+    }
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        check(run(c, *s, window(12, 0), -1, false) && c.cuts == 1 && kept == 6 && picks[5] == 0,
+              "a pick drawn again that is the copy's token does not bring back the rows behind it");
+    }
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        check(run(c, *s, window(5, 0), Copying::sure(4), false) && c.cuts == 0 && kept == 5 && c.position() == 5 && picks[4] == Copying::sure(4),
+              "a window whose copy goes on is left as it is");
+        Copying e;
+        const auto t = make_conversation_session(e, "none");
+        check(run(e, *t, window(5, 0), -1, false) && e.cuts == 1 && kept == 5 && e.position() == 5 && picks[4] == Copying::sure(4),
+              "a window at the copy's end: its last pick comes from a single row too");
+        Copying f;
+        const auto u = make_conversation_session(f, "none");
+        check(run(f, *u, window(6, 0), 1, false) && f.cuts == 1 && kept == 6 && picks[5] == 0,
+              "a last pick that is not the copy's next token is drawn again, here to another token");
+    }
+    // sampled: the draw the row had, on the single row's logits, is what single rows alone draw
+    basalt::kernels::SamplerParams p;
+    p.top_k = 0, p.top_p = 1.0f;
+    int differ = 0, seen[4] = {};
+    for (p.counter = 0; p.counter < 400; ++p.counter) {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        if (!run(c, *s, window(12, 3), -1, false, &p)) return check(false, "a sampled copy window");
+        if (kept != 6) continue;   // an earlier row's draw left the copy first
+        const int32_t wide = picks[5];
+        Copying e;
+        const auto t = make_conversation_session(e, "none");
+        const std::vector<int32_t> w = window(6, 3);
+        int32_t alone = -1;
+        for (int q = 0; q < 6; ++q) {
+            basalt::kernels::SamplerParams one = p;
+            one.counter = p.counter + (uint64_t) q;
+            DecodeRequest d;
+            d.tokens = &w[(size_t) q], d.n_tokens = 1, d.pos = q, d.next_token = &alone, d.sampling = &one;
+            if (!t->decode_window(d).ok()) return check(false, "single rows");
+        }
+        differ += wide != alone;
+        ++seen[alone];
+    }
+    check(differ == 0 && seen[0] > 100 && seen[1] > 80 && seen[2] > 50, "a sampled request draws the token behind a copy as single rows would");
+}
+
 static void short_lists() {
     Listing c;
     const auto s = make_conversation_session(c, "none");
@@ -988,6 +1128,7 @@ static void pictures() {
 int main() {
     pictures();
     refusals();
+    copies_end();
     stopped_reads();
     short_lists();
     Counting c;
