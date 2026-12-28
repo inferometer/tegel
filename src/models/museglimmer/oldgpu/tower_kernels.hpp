@@ -21,7 +21,10 @@ void patch_rows(const uint8_t* a, const uint8_t* b, int gw, int n, float* rows, 
 /// y [rows][n_out] = x [rows][n_in] w [n_out][n_in]^T, all FP32: the patch embedding, once a picture.
 void product(const float* x, const float* w, float* y, int rows, int n_out, int n_in, cudaStream_t s);
 /// x[i] = LayerNorm(e[order[i]] + the position table at patch order[i]): the table (grid x grid rows of W) read bilinearly
-/// (align_corners false, taps outside weigh 0) at (r / gh, r % gh) of a gw x gh grid, as the reference does.
+/// (align_corners false, taps outside weigh 0) at the patch's own row of gh and column of gw. That is the 1.5 release's
+/// rule (its config's use_ij_pos_encoding; vLLM's port _get_pos_emb_layout and llama.cpp's graph for muse-glimmer-1.5 read
+/// it so). Release 1.0 read (r / gh, r % gh) of a gw x gh grid, which Basalt's encoder still does: the two differ for every
+/// picture that is not square.
 void embed(const float* e, const int32_t* order, const float* table, int grid, const float* w, const float* b, float* x, int n, int W, int gh, int gw, float eps,
            cudaStream_t s);
 /// y[r] = LayerNorm(x[r]) for `rows` rows of W; ld: from one row of y to the next.

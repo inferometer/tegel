@@ -85,8 +85,8 @@ __global__ void embed_k(const float* e, const int32_t* order, const float* table
     const int i = blockIdx.x, r = order[i];
     int ta[2], tb[2];
     float wa[2], wb[2];
-    taps(r / gh, gw, grid, ta, wa);
-    taps(r % gh, gh, grid, tb, wb);
+    taps(r / gw, gh, grid, ta, wa);
+    taps(r % gw, gw, grid, tb, wb);
     for (int c = threadIdx.x; c < W; c += kThreads) {
         float p = 0.f;
 #pragma unroll

@@ -275,8 +275,8 @@ bool Tower::on_host(const Rgb& a, const Rgb* b, int pool, std::vector<float>& ou
         const int r = p.order[static_cast<size_t>(i)];
         int ta[2], tb[2];
         float wa[2], wb[2];
-        taps(r / p.gh, p.gw, g_.grid, ta, wa);
-        taps(r % p.gh, p.gh, g_.grid, tb, wb);
+        taps(r / p.gw, p.gh, g_.grid, ta, wa);   // the patch's own row and column (tower_kernels.hpp's embed)
+        taps(r % p.gw, p.gw, g_.grid, tb, wb);
         std::vector<float> row(static_cast<size_t>(W));
         for (int c = 0; c < W; ++c) {
             float pos = 0.f;
