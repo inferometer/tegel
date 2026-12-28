@@ -24,6 +24,13 @@ public:
     int64_t context() const override { return context_; }
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// The experts' places that prompt chunks over Dense::kPiece tokens borrow for their buffers, over the cards; 0 where such
+    /// chunks have memory of their own (every expert fits beside it, or the places are too few).
+    int64_t lent_places() const {
+        int64_t n = 0;
+        for (const auto& s : stages_) n += s->lends() ? s->experts().lendable() : 0;
+        return n;
+    }
     /// The routed-expert variant's part of a pack whose tensors and geometry `pack` has: where its experts lie, and the pack
     /// mapped for them (model_experts.cpp).
     static bool open_experts(const std::string& path, Pack& pack, platform::MappedFile& map, std::string& err);

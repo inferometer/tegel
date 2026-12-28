@@ -8,8 +8,9 @@
 //   moe                  different experts: a short prompt has the same bits in one call, in pieces and as written tokens; a
 //                        long prompt the same bits in two reads; with almost no room for experts on the card (most computed
 //                        on the CPU or sent up) the same bits as with all of them there, short and long
-//                        the same with a card that holds part of the experts and reads 1,024 or 2,048 tokens at a time,
-//                        where the long chunks' buffers lie in experts' places (when such a load is found)
+//                        the same with a card that holds part of the experts and reads 1,024 or 2,048 tokens at a time:
+//                        once with the long chunks' buffers in memory of their own, once in experts' places (when a load
+//                        lends places; else the output says that this was not tested)
 //   auto rule            what --gpu-mode auto asks of a card (Stage::holds_all): the experts' bytes in the pack are not room
 //                        enough for their places, the places' bytes and what the tier keeps free are, to the byte
 //   drafter              the next-token layer drafts through its own experts; windows of drafts, right ones and wrong ones,
@@ -219,38 +220,47 @@ void pieces_and_places(const std::string& dir) {
         Run probe;
         (probe.open(pack, 0, (lo + hi) / 2) ? lo : hi) = (lo + hi) / 2;
     }
-    Run few;
-    if (!few.open(pack, 0, lo)) return check(false, "the pack loads with " + std::to_string(lo) + " MiB kept free: " + few.err);
-    // the K/V of 6,200 positions takes the places the experts had while the conversation was short
-    Rows few_rows, few_long;
-    ok = long_text(few, 6200, few_long);
-    const double off = few.s().off_card_expert_share();
-    std::printf("     %d MiB kept free of %zu, 6,200 positions: %.0f %% of the experts have no place on the card\n", lo, free >> 20, 100.0 * off);
-    // the model's estimate of its own bytes can leave more than these small experts take: then this card did not test it
-    if (off > 0.0) check(true, "with the card kept nearly full and a long conversation some experts have no place on it");
-    else std::printf("skip every expert still had a place: experts off the card were NOT tested on this card\n");
-    check(ok && few_long == longer, "experts off the card: the long prompt and the tokens written behind it have the same bits" + (ok ? std::string() : ": " + few.err));
-    if (ok && few_long != longer) std::printf("     off by %s of their size\n", num(apart(few_long, longer)).c_str());
-    ok = short_text(few, t, 40, 8, few_rows);
-    check(ok && few_rows == whole, "afterwards a short prompt and written tokens have the bits they had with every expert on the card" + (ok ? std::string() : ": " + few.err));
-    if (ok && few_rows != whole) std::printf("     off by %s of their size\n", num(apart(few_rows, whole)).c_str());
+    {
+        Run few;
+        if (!few.open(pack, 0, lo)) return check(false, "the pack loads with " + std::to_string(lo) + " MiB kept free: " + few.err);
+        // the K/V of 6,200 positions takes the places the experts had while the conversation was short
+        Rows few_rows, few_long;
+        ok = long_text(few, 6200, few_long);
+        const double off = few.s().off_card_expert_share();
+        std::printf("     %d MiB kept free of %zu, 6,200 positions: %.0f %% of the experts have no place on the card\n", lo, free >> 20, 100.0 * off);
+        // the model's estimate of its own bytes can leave more than these small experts take: then this card did not test it
+        if (off > 0.0) check(true, "with the card kept nearly full and a long conversation some experts have no place on it");
+        else std::printf("skip every expert still had a place: experts off the card were NOT tested on this card\n");
+        check(ok && few_long == longer, "experts off the card: the long prompt and the tokens written behind it have the same bits" + (ok ? std::string() : ": " + few.err));
+        if (ok && few_long != longer) std::printf("     off by %s of their size\n", num(apart(few_long, longer)).c_str());
+        ok = short_text(few, t, 40, 8, few_rows);
+        check(ok && few_rows == whole, "afterwards a short prompt and written tokens have the bits they had with every expert on the card" + (ok ? std::string() : ": " + few.err));
+        if (ok && few_rows != whole) std::printf("     off by %s of their size\n", num(apart(few_rows, whole)).c_str());
+    }   // its memory goes before the next loads
     // a card that holds part of the experts and still reads long chunks: their buffers borrow experts' places for the chunk
-    // and give them back to the tokens written behind it (Stage::ready). Less kept free than the least, step by step.
-    for (int less = 2; less <= 48 && less <= lo; less += 2) {
+    // and give them back to the tokens written behind it (Stage::ready). Less kept free than the least, step by step, until
+    // a load lends places: with too few places, or all experts and room to spare, the buffers have memory of their own.
+    bool apart = false;
+    for (int less = 1; less <= 64 && less <= lo; ++less) {
         Run part;
         if (!part.open(pack, 0, lo - less)) return check(false, "the pack loads with " + std::to_string(lo - less) + " MiB kept free: " + part.err);
         const double out = part.s().off_card_expert_share();
-        if (out == 0.0) break;   // from here on the long chunks have memory of their own
+        if (out == 0.0) break;
         if (part.chunk() <= 512) continue;
+        const int64_t lent = part.m.lent_places();
+        if (lent == 0 && apart) continue;   // one load with the buffers apart is run, and every one that lends until one passes
         Rows part_long, part_rows;
         ok = long_text(part, 6200, part_long);
-        std::printf("     %d MiB kept free, %d tokens at a time, %.0f %% of the experts without a place at the start\n", lo - less, part.chunk(), 100.0 * out);
-        check(ok && part_long == longer, "long chunks in experts' places: the long prompt and the tokens written behind it have the same bits" + (ok ? std::string() : ": " + part.err));
+        std::printf("     %d MiB kept free, %d tokens at a time, %.0f %% of the experts without a place at the start, %lld places lent to long chunks\n", lo - less, part.chunk(),
+                    100.0 * out, static_cast<long long>(lent));
+        const std::string where = lent > 0 ? "long chunks' buffers in experts' places" : "long chunks' buffers in memory of their own beside a card of few experts";
+        check(ok && part_long == longer, where + ": the long prompt and the tokens written behind it have the same bits" + (ok ? std::string() : ": " + part.err));
         ok = short_text(part, t, 40, 8, part_rows) && long_text(part, 2100, part_long);
-        check(ok && part_rows == whole && part_long == long_rows, "then a short prompt, written tokens and a long prompt again have their bits" + (ok ? std::string() : ": " + part.err));
-        return;
+        check(ok && part_rows == whole && part_long == long_rows, where + ": then a short prompt, written tokens and a long prompt again have their bits" + (ok ? std::string() : ": " + part.err));
+        if (lent > 0) return;
+        apart = true;
     }
-    std::printf("skip no load held part of the experts with chunks over 512 tokens: buffers in experts' places were NOT tested on this card\n");
+    std::printf("skip no load lent experts' places to chunks over 512 tokens: buffers in experts' places were NOT tested on this card\n");
 }
 
 /// What --gpu-mode auto asks of each card before it divides the layers.
@@ -283,9 +293,10 @@ void auto_rule(const std::string& dir) {
     bool all = true;
     uint64_t places = 0, some = 0;
     bool ok = q::oldgpu::Stage::holds_all(s, beside + n.expert_bytes, all, some, err);
-    check(ok && !all, "a card with room for the experts' bytes in the pack does not hold them all: " + std::to_string(n.experts) + " experts, " + std::to_string(n.expert_bytes) + " bytes");
+    check(ok && !all, "a card with room for just the experts' bytes in the pack does not hold them all (the tier keeps more free): " + std::to_string(n.experts) + " experts, " + std::to_string(n.expert_bytes) + " bytes");
     ok = q::oldgpu::Stage::holds_all(s, beside + (1ull << 40), all, places, err);
-    check(ok && all && places > n.expert_bytes, "their places take more, " + std::to_string(places) + " bytes");
+    // a place is the expert's bytes and what its last loads read past, rounded up to 256: no less than the bytes
+    check(ok && all && places >= n.expert_bytes, "every expert has a place in a card with room to spare; the places take " + std::to_string(places) + " bytes");
     const uint64_t enough = beside + places + core::ExpertCache::kReadPast;
     ok = q::oldgpu::Stage::holds_all(s, enough, all, some, err);
     check(ok && all && some == places, "a card with the places' bytes and what the tier keeps free holds them all");
