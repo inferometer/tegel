@@ -101,7 +101,6 @@ void load_prompt(const Products& p) {
     }
     load_block_kernels();
     if (p.gdn_chunks) load_gdn_chunk();
-    if (p.hc_cores) load_hc_chunk();
     if (p.bf16_cores) load_bf16_cores();
     load_qsa_kernels(a.kv_mode);
     load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32, a.one_rounding);
@@ -140,6 +139,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
+    if (p->hc_cores && (e = load_hc_chunk()) != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
     if (!args.matrices.empty()) load_prompt(*p);
     here = std::move(p);

@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1178,7 +1179,7 @@ double micros(const std::function<void()>& f, int reps) {
 /// `coarse`: 8-bit codes.
 void test_prompt_hc(bool coarse, bool cores = false) {
     inputs_of("prompt hc");
-    const int rows = 130, hc = 4, N = 2048, LR = 256, D = hc * N;
+    const int rows = cores ? 300 : 130, hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
                inj = mat(QuantFormat::Q8_0, hc, D);
     float* R = dev(randn(static_cast<size_t>(rows * D)));
@@ -1209,6 +1210,10 @@ void test_prompt_hc(bool coarse, bool cores = false) {
         same(what, cut[i], got[i]);
         if (cores) {   // FP16 rows on exact weights
             compare_rounded(what, got[i], want[i], 1e-6, 2e-3);
+            if (i == 2) continue;
+            a.R = R, a.mixed = mixed, a.lo = lo, a.rs = rs, a.inject_out = nullptr, a.rows = rows;
+            run(ops->hc_read(*device, p, a), "hc_read without the injection");
+            same(what + " without the injection", i == 0 ? fetch(mixed, got[0].size()) : fetch(lo, got[1].size()), got[i]);
             continue;
         }
         if (coarse) {
@@ -1224,8 +1229,8 @@ void test_prompt_hc(bool coarse, bool cores = false) {
 
 /// `coarse`: the dense products take 8-bit codes (PromptProductsArgs::dense8), else 16-bit ones.
 /// A piece's read of the hyper-connections at the 35B-A3B's sizes.
-void bench_prompt_hc(const char* how) {
-    const int rows = 512, hc = 4, N = 2048, LR = 256, D = hc * N;
+void bench_prompt_hc(const char* how, int rows = 512, bool pending = false) {
+    const int hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
                inj = mat(QuantFormat::Q8_0, hc, D);
     const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
@@ -1237,8 +1242,14 @@ void bench_prompt_hc(const char* how) {
     a.R = dev(randn(static_cast<size_t>(rows) * D)), a.mixed = dev_zero<float>(static_cast<size_t>(rows) * N);
     a.lo = dev_zero<float>(static_cast<size_t>(rows) * LR), a.rs = dev_zero<float>(static_cast<size_t>(rows) * hc);
     a.inject_out = dev_zero<float>(static_cast<size_t>(rows) * hc), a.rows = rows;
+    a.apply = pending;   // the write of a block's output before the read; zeros, so that every call reads the same rows
+    a.bo_prev = dev_zero<float>(static_cast<size_t>(rows) * N), a.inj_prev = dev_zero<float>(static_cast<size_t>(rows) * hc);
     ext::cuda::prompt_arithmetic(true);
-    std::printf("  bench prompt hc_read %d rows, %s: %9.1f us\n", rows, how, micros([&] { ops->hc_read(*device, p, a); }, 20));
+    const double us = micros([&] { ops->hc_read(*device, p, a); }, rows > 512 ? 60 : 20);
+    uint64_t bits = 1469598103934665603ull;
+    for (const std::vector<float>& v : {fetch(a.mixed, static_cast<size_t>(rows) * N), fetch(a.lo, static_cast<size_t>(rows) * LR), fetch(a.inject_out, static_cast<size_t>(rows) * hc)})
+        for (const float f : v) bits = (bits ^ std::bit_cast<uint32_t>(f)) * 1099511628211ull;
+    std::printf("  bench prompt hc_read %d rows, %s: %9.1f us, bits %016llx\n", rows, how, us, static_cast<unsigned long long>(bits));
     ext::cuda::prompt_arithmetic(false);
     free_all();
 }
@@ -2444,6 +2455,13 @@ int main(int argc, char** argv) {
         for (const float spread : {0.0f, 0.1f, 0.3f})
             for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8})
                 for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
+        return 0;
+    }
+    if (argc > 2 && std::string(argv[2]) == "prompt-hc") {   // a long piece's read of the hyper-connections alone
+        ext::PromptProductsArgs sizes{2048, 2048, 2560};
+        sizes.dense8 = sizes.hc_cores = true;
+        if (!ops->prompt_products(*device, sizes).ok()) return 77;
+        for (int i = 0; i < 2; ++i) bench_prompt_hc("FP16 rows on the tensor cores", 2048, true);
         return 0;
     }
     if (argc > 2 && std::string(argv[2]) == "route-rows") {   // a chunk's routes alone, then their test
