@@ -244,7 +244,7 @@ bool Stage::ready(int rows, std::string& err) {
     if (!s_.lends || (rows > kPiece) == (rows_ > kPiece)) return true;
     for (cudaStream_t s : {stream_, beside_, expert_stream_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
-    if (!experts_.ready(rows, err)) return false;
+    if (!experts_.ready(rows, chunk_rows(nullptr, s_.chunk).bytes, err)) return false;
     use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
     return true;
 }

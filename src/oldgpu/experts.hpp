@@ -71,10 +71,12 @@ public:
     bool hold(std::string& err);
 
     /// Before anything of a chunk of `rows` rows, with no work on the stage's streams. A chunk over own_rows rows has its
-    /// buffers in the last places of every card: their experts leave the card, and lent() is the owner's memory. A shorter one,
-    /// or a decoded row, gives the places back, empty, and the experts used next take them.
-    bool ready(int rows, std::string& err);
-    uint8_t* lent() const { return lent_at_; }
+    /// buffers, `bytes` of the owner's (Setup::lent_bytes at most), in the last places of every card: their experts leave the
+    /// card, and lent() is the owner's memory. The buffers end where the longest chunk's do, so a chunk that needs less
+    /// leaves the places before them their experts. A shorter one, or a decoded row, gives the places back, empty, and the
+    /// experts used next take them.
+    bool ready(int rows, uint64_t bytes, std::string& err);
+    uint8_t* lent() const { return lent_at_ + (s_.lent_bytes - lent_now_); }
     /// The places that long chunks borrow, on every card.
     int64_t lendable() const;
     /// The places that stay when the K/V backs the whole context.
@@ -214,8 +216,8 @@ private:
     bool feed_ram_form_ = false;                 ///< this feed's uploaded experts lie in RAM's form on the card
     int64_t slots_ = 0;                          ///< every card's places, the main card's first, those the K/V has taken included
     int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
-    bool lending_ = false;                       ///< since the last ready()
-    uint8_t* lent_at_ = nullptr;                 ///< the owner's
+    uint64_t lent_now_ = 0;                      ///< bytes of the owner's buffers since the last ready()
+    uint8_t* lent_at_ = nullptr;                 ///< the owner's, of the longest chunk
     static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them
     std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card with room for it beside every expert, or for too few experts to lend
     size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer

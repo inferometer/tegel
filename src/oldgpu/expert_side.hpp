@@ -74,6 +74,7 @@ public:
     int32_t first = 0;                           ///< its first place among every card's
     int32_t lent_from = INT32_MAX;               ///< the first of the places whose experts may have to leave: long chunks borrow
     int32_t lent_to = INT32_MAX;                 ///< those before this one, the K/V takes the others as it grows
+    int32_t lent_now = INT32_MAX;                ///< the first of them a chunk has now: lent_to when none has any
     double link = 1.0;                           ///< its share of the uploads, by its link's speed
     CardClock clock;                             ///< of a long feed's products here
 
